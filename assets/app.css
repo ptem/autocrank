@@ -44,6 +44,69 @@
   }
 }
 
+/* =========================================================================
+   Hydrogen Balmer Spectrography Theme (`theme = "balmer"`)
+   H-alpha 656.3nm #ff0000 | H-beta 486.1nm #00efff
+   H-gamma 434.1nm #2800ff | H-delta 410.1nm #7d00db
+   ========================================================================= */
+:root[data-theme="balmer"] {
+  --balmer-red: #ff0000;
+  --balmer-cyan: #00efff;
+  --balmer-blue: #2800ff;
+  --balmer-violet: #7d00db;
+  --balmer-slit: #0c0e18;
+  --balmer-bar-bg: #e7eaf3;
+  --balmer-active-line: #2800ff;
+
+  --bg: #f8f9fc;
+  --surface: #f1f3f9;
+  --card: #ffffff;
+  --border: #d5dae8;
+  --fg: #0c0e18;
+  --muted: #525c75;
+  --primary: #2800ff;
+  --primary-fg: #ffffff;
+  --link: #2800ff;
+  --accent-bg: #e9ecf7;
+  --active-row: rgba(40, 0, 255, 0.065);
+  --success: #007585;
+  --success-bg: rgba(0, 239, 255, 0.14);
+  --warning: #6b00bd;
+  --warning-bg: rgba(125, 0, 219, 0.10);
+  --error: #cc0000;
+  --error-bg: rgba(255, 0, 0, 0.09);
+  --primary-tint: rgba(40, 0, 255, 0.10);
+  --muted-bg: rgba(82, 92, 117, 0.10);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="balmer"] {
+    --balmer-slit: #f4f7ff;
+    --balmer-bar-bg: #05060a;
+    --balmer-active-line: #00efff;
+
+    --bg: #08090e;
+    --surface: #0d0f17;
+    --card: #10131d;
+    --border: #1e2334;
+    --fg: #edf1f8;
+    --muted: #8b95ad;
+    --primary: #2800ff;
+    --primary-fg: #ffffff;
+    --link: #7c9eff;
+    --accent-bg: #161a28;
+    --active-row: rgba(0, 239, 255, 0.08);
+    --success: #00efff;
+    --success-bg: rgba(0, 239, 255, 0.11);
+    --warning: #c88cff;
+    --warning-bg: rgba(125, 0, 219, 0.20);
+    --error: #ff5c5c;
+    --error-bg: rgba(255, 0, 0, 0.14);
+    --primary-tint: rgba(40, 0, 255, 0.24);
+    --muted-bg: rgba(139, 149, 173, 0.14);
+  }
+}
+
 * { box-sizing: border-box; }
 
 html, body {
@@ -79,6 +142,7 @@ code, pre, textarea.code-ed {
 }
 
 .topbar {
+  position: relative;
   flex: 0 0 auto;
   height: 50px;
   background: var(--bg);
@@ -88,6 +152,180 @@ code, pre, textarea.code-ed {
   align-items: center;
   justify-content: space-between;
   gap: 18px;
+}
+
+/* First-order Hydrogen Balmer diffraction bar at physical lambda ratios around 50% central fringe */
+html[data-theme="balmer"] .topbar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    var(--balmer-bar-bg) 0%,
+    var(--balmer-bar-bg) 5.2%,
+    #ff0000 5.8%,
+    #ff0000 6.3%,
+    var(--balmer-bar-bg) 6.9%,
+    var(--balmer-bar-bg) 16.7%,
+    #00efff 17.2%,
+    #00efff 17.7%,
+    var(--balmer-bar-bg) 18.3%,
+    var(--balmer-bar-bg) 20.2%,
+    #2800ff 20.7%,
+    #2800ff 21.1%,
+    var(--balmer-bar-bg) 21.6%,
+    var(--balmer-bar-bg) 22.1%,
+    #7d00db 22.4%,
+    #7d00db 22.8%,
+    var(--balmer-bar-bg) 23.3%,
+    var(--balmer-bar-bg) 49.55%,
+    var(--balmer-slit) 49.9%,
+    var(--balmer-slit) 50.1%,
+    var(--balmer-bar-bg) 50.45%,
+    var(--balmer-bar-bg) 76.7%,
+    #7d00db 77.2%,
+    #7d00db 77.6%,
+    var(--balmer-bar-bg) 77.9%,
+    var(--balmer-bar-bg) 78.4%,
+    #2800ff 78.9%,
+    #2800ff 79.3%,
+    var(--balmer-bar-bg) 79.8%,
+    var(--balmer-bar-bg) 81.7%,
+    #00efff 82.3%,
+    #00efff 82.8%,
+    var(--balmer-bar-bg) 83.3%,
+    var(--balmer-bar-bg) 93.1%,
+    #ff0000 93.7%,
+    #ff0000 94.2%,
+    var(--balmer-bar-bg) 94.8%,
+    var(--balmer-bar-bg) 100%
+  );
+}
+
+html[data-theme="balmer"] .brand-logo {
+  filter: hue-rotate(167deg) saturate(1.25);
+}
+
+html[data-theme="balmer"] .nav a.active {
+  border-bottom-color: var(--balmer-active-line);
+}
+
+html[data-theme="balmer"] .rail-item {
+  border-radius: 3px;
+  border-left: 2px solid transparent;
+}
+html[data-theme="balmer"] .rail-item.active {
+  border-left-color: var(--balmer-active-line);
+}
+
+html[data-theme="balmer"] button,
+html[data-theme="balmer"] .btn,
+html[data-theme="balmer"] select,
+html[data-theme="balmer"] input[type="text"],
+html[data-theme="balmer"] input[type="number"],
+html[data-theme="balmer"] textarea,
+html[data-theme="balmer"] .seg,
+html[data-theme="balmer"] .badge,
+html[data-theme="balmer"] .pane,
+html[data-theme="balmer"] .table-wrap,
+html[data-theme="balmer"] .alert,
+html[data-theme="balmer"] dialog.confirm-dialog {
+  border-radius: 3px;
+}
+
+html[data-theme="balmer"] select:focus,
+html[data-theme="balmer"] input:focus,
+html[data-theme="balmer"] textarea:focus {
+  border-color: var(--balmer-active-line);
+}
+
+html[data-theme="balmer"] .badge.success { border: 1px solid rgba(0, 239, 255, 0.34); }
+html[data-theme="balmer"] .badge.primary { border: 1px solid rgba(40, 0, 255, 0.42); }
+html[data-theme="balmer"] .badge.warning { border: 1px solid rgba(125, 0, 219, 0.42); }
+html[data-theme="balmer"] .badge.error   { border: 1px solid rgba(255, 0, 0, 0.40); }
+html[data-theme="balmer"] .badge.muted   { border: 1px solid var(--border); }
+
+html[data-theme="balmer"] .blocker-item {
+  border-left: 2px solid var(--balmer-violet);
+}
+html[data-theme="balmer"] .blocker-item.err {
+  border-left-color: var(--balmer-red);
+}
+
+.theme-btn {
+  padding: 3px 8px;
+  font-size: 12px;
+  color: var(--muted);
+  background: transparent;
+  border-color: var(--border);
+  gap: 6px;
+}
+.theme-btn:hover { color: var(--fg); background: var(--accent-bg); }
+.balmer-swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 10px;
+}
+.balmer-swatch i {
+  display: block;
+  width: 2px;
+  height: 10px;
+  border-radius: 1px;
+}
+.balmer-swatch i:nth-child(1) { background: #7d00db; }
+.balmer-swatch i:nth-child(2) { background: #2800ff; }
+.balmer-swatch i:nth-child(3) { background: #00efff; }
+.balmer-swatch i:nth-child(4) { background: #ff0000; }
+
+/* Subtle Bruegel Tower of Babel watermark in Library view */
+.lib-landing {
+  position: relative;
+  overflow: hidden;
+}
+.lib-babel-art {
+  position: absolute;
+  right: 20px;
+  bottom: 0;
+  width: min(640px, 68%);
+  max-height: 76%;
+  object-fit: contain;
+  object-position: bottom right;
+  opacity: 0.11;
+  filter: saturate(0.55) contrast(1.04);
+  -webkit-mask-image: radial-gradient(ellipse 78% 76% at 62% 62%, rgba(0, 0, 0, 1) 24%, rgba(0, 0, 0, 0) 82%);
+  mask-image: radial-gradient(ellipse 78% 76% at 62% 62%, rgba(0, 0, 0, 1) 24%, rgba(0, 0, 0, 0) 82%);
+  pointer-events: none;
+  user-select: none;
+  z-index: 0;
+}
+.lib-head {
+  position: relative;
+  overflow: hidden;
+}
+.lib-babel-head-art {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 100%;
+  width: 300px;
+  object-fit: cover;
+  object-position: center 22%;
+  opacity: 0.13;
+  filter: saturate(0.5) contrast(1.06);
+  -webkit-mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 0.85) 68%, rgba(0, 0, 0, 1) 100%);
+  mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 0.85) 68%, rgba(0, 0, 0, 1) 100%);
+  pointer-events: none;
+  user-select: none;
+  z-index: 0;
+}
+html[data-theme="balmer"] .lib-babel-art,
+html[data-theme="balmer"] .lib-babel-head-art {
+  filter: saturate(0.32) contrast(1.12);
 }
 
 .topbar-left, .topbar-right {

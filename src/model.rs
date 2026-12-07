@@ -16,6 +16,9 @@ pub struct ProjectConfig {
     pub default_dev_driver: Option<String>,
     #[serde(default)]
     pub default_referee_driver: Option<String>,
+    /// Optional UI theme: "default" | "balmer" (Hydrogen Balmer spectrography)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 impl Default for ProjectConfig {
@@ -32,6 +35,7 @@ impl Default for ProjectConfig {
             ]),
             default_dev_driver: Some("claude-code".into()),
             default_referee_driver: Some("anthropic-api".into()),
+            theme: None,
         }
     }
 }

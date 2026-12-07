@@ -240,6 +240,7 @@ fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {
         ("assets/favicon-32.png", assets::FAVICON_PNG),
         ("assets/wordmark.svg", assets::WORDMARK_SVG),
         ("assets/icon.svg", assets::ICON_SVG),
+        ("assets/babel.jpg", assets::BABEL_JPG),
         ("assets/app.css", assets::APP_CSS.as_bytes()),
         ("assets/htmx.min.js", assets::HTMX_JS),
         ("assets/katex.min.js", assets::KATEX_JS),

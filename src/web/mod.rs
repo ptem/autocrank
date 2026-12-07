@@ -192,6 +192,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/assets/favicon-32.png", get(serve_favicon_png))
         .route("/assets/wordmark.svg", get(serve_wordmark_svg))
         .route("/assets/icon.svg", get(serve_icon_svg))
+        .route("/assets/babel.jpg", get(serve_babel_jpg))
         .route("/assets/app.css", get(serve_app_css))
         .route("/assets/htmx.min.js", get(serve_htmx))
         .route("/assets/katex.min.js", get(serve_katex_js))
@@ -315,6 +316,9 @@ async fn serve_wordmark_svg() -> impl IntoResponse {
 }
 async fn serve_icon_svg() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/svg+xml")], assets::ICON_SVG)
+}
+async fn serve_babel_jpg() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/jpeg")], assets::BABEL_JPG)
 }
 async fn serve_htmx() -> impl IntoResponse {
     (

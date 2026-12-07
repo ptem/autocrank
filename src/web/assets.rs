@@ -4,6 +4,7 @@ pub const FAVICON_PNG: &[u8] = include_bytes!("../../assets/brand/favicon-32.png
 pub const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../../assets/brand/apple-touch-icon.png");
 pub const WORDMARK_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-wordmark-compact.svg");
 pub const ICON_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-icon.svg");
+pub const BABEL_JPG: &[u8] = include_bytes!("../../assets/brand/babel.jpg");
 pub const HTMX_JS: &[u8] = include_bytes!("../../assets/vendor/htmx.min.js");
 pub const KATEX_JS: &[u8] = include_bytes!("../../assets/vendor/katex.min.js");
 pub const KATEX_CSS: &[u8] = include_bytes!("../../assets/vendor/katex.min.css");

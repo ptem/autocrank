@@ -141,10 +141,19 @@ pub fn page_shell(
     };
 
     let macros_json = katex_macros_json(active_thread);
+    let initial_theme = match ws
+        .config
+        .theme
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+    {
+        Some(ref t) if t == "balmer" => "balmer",
+        _ => "default",
+    };
 
     format!(
         r#"<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="{initial_theme}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -152,6 +161,16 @@ pub fn page_shell(
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <script>
+    (function () {{
+      try {{
+        var saved = localStorage.getItem("autocrank_theme");
+        if (saved === "balmer" || saved === "default") {{
+          document.documentElement.setAttribute("data-theme", saved);
+        }}
+      }} catch (_) {{}}
+    }})();
+  </script>
   <link rel="stylesheet" href="/assets/katex.min.css" />
   <link rel="stylesheet" href="/assets/app.css" />
   <script src="/assets/htmx.min.js" defer></script>
@@ -204,6 +223,21 @@ pub fn page_shell(
       if (persist) {{
         try {{ localStorage.setItem("autocrank_hide_" + side, hidden ? "1" : "0"); }} catch (_) {{}}
       }}
+    }}
+    function syncThemeButton() {{
+      var cur = document.documentElement.getAttribute("data-theme") || "default";
+      var btn = document.getElementById("theme-toggle");
+      if (!btn) return;
+      var lbl = btn.querySelector(".theme-lbl");
+      if (lbl) lbl.textContent = cur === "balmer" ? "Balmer" : "Default";
+      btn.setAttribute("aria-pressed", cur === "balmer" ? "true" : "false");
+    }}
+    function toggleAutocrankTheme() {{
+      var cur = document.documentElement.getAttribute("data-theme") || "default";
+      var next = cur === "balmer" ? "default" : "balmer";
+      document.documentElement.setAttribute("data-theme", next);
+      try {{ localStorage.setItem("autocrank_theme", next); }} catch (_) {{}}
+      syncThemeButton();
     }}
     function toggleRail(side) {{
       var shell = document.querySelector(".shell-3col");
@@ -317,6 +351,7 @@ pub fn page_shell(
       }}
     }});
     document.addEventListener("DOMContentLoaded", function () {{
+      syncThemeButton();
       renderAutocrankMath(document.body);
       var isHalfScreen = window.innerWidth <= 1200 && window.innerWidth > 820;
       var shell = document.querySelector(".shell-3col");
@@ -426,6 +461,7 @@ pub fn page_shell(
         <span>{tmode}</span>
         <span>&middot;</span>
         <span>{mode_label}</span>
+        <button type="button" id="theme-toggle" class="theme-btn" onclick="toggleAutocrankTheme()" title="Switch between Default and Hydrogen Balmer spectrography theme"><span class="balmer-swatch" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span class="theme-lbl">Theme</span></button>
       </div>
     </header>
     {ro_strip}
@@ -2890,15 +2926,16 @@ pub fn render_library_page(
 
             format!(
                 r#"<section class="center-pane">
-  <div class="center-head">
-    <div>
+  <div class="center-head lib-head">
+    <img class="lib-babel-head-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
+    <div style="position:relative;z-index:1">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:2px">
         <span class="badge {st_cls}">{st_lbl}</span>
         <span class="small muted"><code>{sid_esc}#{ex_esc}</code></span>
       </div>
       <h1>{title}</h1>
     </div>
-    <div style="display:flex;gap:8px;align-items:center">{verify_btn}</div>
+    <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center">{verify_btn}</div>
   </div>
   {flash_html}
   <div class="center-body">
@@ -2958,8 +2995,9 @@ pub fn render_library_page(
             .unwrap_or_default();
         format!(
             r#"<section class="center-pane">
-  <div class="center-head">
-    <div>
+  <div class="center-head lib-head">
+    <img class="lib-babel-head-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
+    <div style="position:relative;z-index:1">
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:2px">
         <span class="badge {bcls}">{prov}</span>
         <span class="small muted"><code>{sid_esc}</code>{tex_tag}{url_link}</span>
@@ -2983,8 +3021,9 @@ pub fn render_library_page(
             note = escape_html(&src.ref_note),
         )
     } else {
-        r#"<section class="center-pane" style="padding:36px 28px">
-  <div class="prose" style="margin:0 auto">
+        r#"<section class="center-pane lib-landing" style="padding:36px 28px">
+  <img class="lib-babel-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
+  <div class="prose" style="margin:0 auto;position:relative;z-index:1">
     <h1>Reference library</h1>
     <p>Add arXiv papers (fetches metadata, PDF, and lossless raw <code>.tex</code> source) from the left rail, or register local/scanned PDFs with <code>autocrank source add ./book.pdf</code>.</p>
     <p>For scanned books or load-bearing theorems, add an excerpt under a source, transcribe the exact theorem statement on the left while viewing the PDF page on the right, click <strong>Verify excerpt</strong>, and cite it as <code>source#excerpt</code> in any claim.</p>
