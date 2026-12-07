@@ -111,6 +111,20 @@
             pkgs.git
           ];
         };
+        qa = pkgs.mkShell {
+          packages = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.rustfmt
+            pkgs.clippy
+            pkgs.git
+            pkgs.python3
+            pkgs.poppler-utils
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.chromium ];
+          shellHook = ''
+            echo "autocrank QA shell ready (run ./scripts/check.sh or python3 ./scripts/visual-qa.py)"
+          '';
+        };
       });
 
       templates = {
