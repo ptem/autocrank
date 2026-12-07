@@ -732,6 +732,68 @@ pub async fn find_arxiv_theorems(query: &str, limit: usize) -> Result<Vec<Theore
     parse_matlas_response(&body)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ArxivPreview {
+    pub arxiv_id: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub published: String,
+    pub summary: String,
+}
+
+pub fn parse_arxiv_preview_xml(atom_xml: &str, arxiv_id: &str) -> ArxivPreview {
+    let entry = atom_xml
+        .find("<entry>")
+        .map(|i| &atom_xml[i..])
+        .unwrap_or(atom_xml);
+    let title = extract_xml_tag(entry, "title").unwrap_or_else(|| format!("arXiv:{arxiv_id}"));
+    let published = extract_xml_tag(entry, "published")
+        .map(|d| d.chars().take(10).collect::<String>())
+        .unwrap_or_default();
+    let summary = extract_xml_tag(entry, "summary").unwrap_or_default();
+    let mut authors = Vec::new();
+    let mut cursor = entry;
+    while let Some(a_idx) = cursor.find("<author>") {
+        let rest = &cursor[a_idx + 8..];
+        if let Some(a_end) = rest.find("</author>") {
+            if let Some(name) = extract_xml_tag(&rest[..a_end], "name") {
+                authors.push(name);
+            }
+            cursor = &rest[a_end + 9..];
+        } else {
+            break;
+        }
+    }
+    ArxivPreview {
+        arxiv_id: arxiv_id.to_string(),
+        title,
+        authors,
+        published,
+        summary,
+    }
+}
+
+/// Fetch read-only arXiv metadata & abstract for previewing before importing into `library/`.
+pub async fn fetch_arxiv_preview(arxiv_id: &str) -> Result<ArxivPreview> {
+    let aid = normalize_arxiv_id(arxiv_id)
+        .ok_or_else(|| anyhow!("invalid arXiv ID `{arxiv_id}`"))?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("autocrank/0.1 (+https://github.com/ptem/autocrank)")
+        .build()?;
+    let url = format!("https://export.arxiv.org/api/query?id_list={aid}");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch arXiv metadata for `{aid}`"))?;
+    if !resp.status().is_success() {
+        bail!("arXiv API returned HTTP {}", resp.status().as_u16());
+    }
+    let xml = resp.text().await?;
+    Ok(parse_arxiv_preview_xml(&xml, &aid))
+}
+
 fn search_tex_dir(
     dir: &Path,
     src_id: &str,

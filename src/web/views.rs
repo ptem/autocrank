@@ -154,7 +154,8 @@ pub fn page_shell(
             {{ left: "\\(", right: "\\)", display: false }}
           ],
           macros: window.AUTOCRANK_MACROS || {{}},
-          throwOnError: false
+          throwOnError: false,
+          errorColor: "var(--muted)"
         }});
       }} catch (_) {{}}
     }}
@@ -1333,14 +1334,29 @@ pub fn render_notes_workbench(
                     raw = escape_html(&note.raw_text)
                 )
             };
+            let pdf_exists = td.dir.join(&pdf_rel).is_file();
+            let pdf_view = if pdf_exists {
+                format!(
+                    r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/t/{slug}/pdf/{pdf_esc}" title="LaTeX PDF preview"></iframe>"#
+                )
+            } else {
+                format!(
+                    r#"<div style="flex:1;display:flex;align-items:center;justify-content:center;padding:32px;background:var(--bg)">
+  <div style="max-width:420px;text-align:center">
+    <div style="font-weight:600;margin-bottom:6px">No compiled PDF yet</div>
+    <div class="small muted">Click <strong>Compile TeX</strong> to build <code>{pdf_esc}</code> (requires <code>pdflatex</code> or <code>typst</code> in PATH, e.g. inside <code>nix develop</code>).</div>
+  </div>
+</div>"#
+                )
+            };
             (
                 note.slug.clone(),
                 format!(
                     r#"<div class="split-workspace">
   {editor_col}
   <div style="display:flex;flex-direction:column;min-width:0">
-    <div class="col-bar"><span>PDF preview</span><span id="note-pdf-msg"></span></div>
-    <iframe class="pdf-frame" style="flex:1;height:100%" src="/t/{slug}/pdf/{pdf_esc}" title="LaTeX PDF preview"></iframe>
+    <div class="col-bar"><span>PDF preview</span><span id="note-pdf-msg" class="small"></span></div>
+    {pdf_view}
   </div>
 </div>"#
                 ),
@@ -1827,14 +1843,14 @@ pub fn render_routes_page(
     <form method="post" action="/t/{slug}/routes/add" class="form-stack">
       <input type="hidden" name="csrf" value="{csrf}" />
       <input type="text" name="title" placeholder="Approach title..." required />
-      <div style="display:flex;gap:6px">
-        <select name="status" style="flex:1">
+      <div style="display:flex;gap:6px;min-width:0">
+        <select name="status" style="flex:0 0 118px;min-width:0">
           <option value="dead_end">dead_end</option>
           <option value="active">active</option>
           <option value="parked">parked</option>
           <option value="succeeded">succeeded</option>
         </select>
-        <select name="claims" style="flex:1">
+        <select name="claims" style="flex:1;min-width:0">
           <option value="">No linked claim</option>
           {claim_opts}
         </select>
@@ -2168,30 +2184,51 @@ pub fn render_library_page(
             .map(|e| format!(r#"<div class="alert error" style="margin-bottom:14px">{}</div>"#, escape_html(e)))
             .unwrap_or_default();
         let mut cards = String::new();
-        for h in thm_hits {
+        for (idx, h) in thm_hits.iter().enumerate() {
             let aid_esc = escape_html(&h.arxiv_id);
-            let import_btn = if mode.is_read_only() || h.arxiv_id.is_empty() {
+            let existing_slug = lib.index.sources.iter().find_map(|(sid, s)| {
+                if s.arxiv_id.as_deref() == Some(h.arxiv_id.as_str()) {
+                    Some(sid.as_str())
+                } else {
+                    None
+                }
+            });
+            let preview_btn = if h.arxiv_id.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r##"<button type="button" hx-get="/library/preview-arxiv?id={aid_esc}" hx-target="#thm-prev-{idx}" hx-swap="innerHTML">Preview</button>
+<a href="https://arxiv.org/pdf/{aid_esc}.pdf" target="_blank" rel="noopener" class="small" style="padding:4px 6px">PDF &nearr;</a>"##
+                )
+            };
+            let import_btn = if let Some(es) = existing_slug {
+                format!(
+                    r#"<a href="/library/{es}" class="badge success">In library &rarr;</a>"#,
+                    es = escape_html(es)
+                )
+            } else if mode.is_read_only() || h.arxiv_id.is_empty() {
                 String::new()
             } else {
                 format!(
                     r#"<form method="post" action="/library/add-arxiv" style="display:inline">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
   <input type="hidden" name="arxiv_id" value="{aid_esc}" />
-  <button type="submit" class="primary">Import paper</button>
+  <button type="submit">Import</button>
 </form>"#
                 )
             };
             let thm_rendered = render_markdown_with_math(&h.theorem);
             cards.push_str(&format!(
                 r#"<div style="padding:14px 0;border-top:1px solid var(--border)">
-  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px">
-    <div>
-      <strong>{tid}</strong> &middot; <a href="https://arxiv.org/abs/{aid_esc}" target="_blank"><code>arXiv:{aid_esc}</code></a>
+  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:6px">
+    <div style="min-width:0;flex:1">
+      <strong>{tid}</strong> &middot; <a href="https://arxiv.org/abs/{aid_esc}" target="_blank" rel="noopener"><code>arXiv:{aid_esc}</code></a>
       <div class="small muted">{title}</div>
     </div>
-    {import_btn}
+    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">{preview_btn}{import_btn}</div>
   </div>
   <div class="prose" style="font-size:14.5px">{thm_rendered}</div>
+  <div id="thm-prev-{idx}"></div>
 </div>"#,
                 tid = escape_html(if h.theorem_id.is_empty() { "Result" } else { &h.theorem_id }),
                 title = escape_html(&h.title),
@@ -2204,7 +2241,7 @@ pub fn render_library_page(
             r#"<section class="center-pane" style="padding:20px 24px;overflow-y:auto">
   <div style="margin-bottom:12px">
     <h1 style="font-size:18px;margin:0">arXiv theorem matches for <code>{tv}</code></h1>
-    <div class="small muted" style="margin-top:2px">Verbatim statements via free public <code>leansearch.net/thm/search</code> (no API key). Click <strong>Import paper</strong> to fetch lossless <code>.tex</code> + PDF into your local library.</div>
+    <div class="small muted" style="margin-top:2px">Verbatim statements via free public <code>leansearch.net/thm/search</code> (no API key). Click <strong>Preview</strong> for abstract/authors or <strong>PDF &nearr;</strong> before importing into your local library.</div>
   </div>
   {err_html}
   {cards}

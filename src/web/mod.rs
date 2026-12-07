@@ -4,8 +4,8 @@ pub mod views;
 use crate::cook::{CookOptions, run_cook};
 use crate::drivers::{PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
 use crate::library::{
-    add_arxiv_source, create_excerpt, find_arxiv_theorems, normalize_arxiv_id, search_library,
-    set_excerpt_status, split_excerpt_frontmatter,
+    add_arxiv_source, create_excerpt, fetch_arxiv_preview, find_arxiv_theorems, normalize_arxiv_id,
+    search_library, set_excerpt_status, split_excerpt_frontmatter,
 };
 use crate::manuscript::verify_manuscript;
 use crate::markdown::{escape_html, render_markdown_with_math};
@@ -156,6 +156,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/t/{thread}/ledger", get(ledger_handler))
         .route("/t/{thread}/pdf/{*path}", get(pdf_handler))
         .route("/library", get(library_index_handler))
+        .route("/library/preview-arxiv", get(library_preview_arxiv_handler))
         .route("/library/{source}", get(library_source_handler))
         .route("/library/{source}/e/{excerpt}", get(library_excerpt_handler))
         .route("/library/pdf/{source}", get(library_pdf_handler))
@@ -1021,11 +1022,18 @@ async fn compile_pdf_handler(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     match compile_pdf(&ws, &thread, &form.source).await {
-        Ok((pdf, _)) => Html(format!(
-            r#"<span style="color:var(--success)">Compiled {} cleanly. Reload iframe to refresh.</span>"#,
-            escape_html(pdf.file_name().unwrap_or_default().to_string_lossy().as_ref())
-        ))
-        .into_response(),
+        Ok((pdf, _)) => {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("HX-Refresh", HeaderValue::from_static("true"));
+            (
+                hdrs,
+                Html(format!(
+                    r#"<span style="color:var(--success)">Compiled {}. Refreshing preview...</span>"#,
+                    escape_html(pdf.file_name().unwrap_or_default().to_string_lossy().as_ref())
+                )),
+            )
+                .into_response()
+        }
         Err(e) => Html(format!(
             r#"<span style="color:var(--error)">{}</span>"#,
             escape_html(&e.to_string())
@@ -1219,6 +1227,43 @@ async fn library_index_handler(
         &state.csrf_token,
     ))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct PreviewArxivQuery {
+    id: String,
+}
+
+async fn library_preview_arxiv_handler(Query(q): Query<PreviewArxivQuery>) -> Response {
+    match fetch_arxiv_preview(&q.id).await {
+        Ok(p) => {
+            let authors = if p.authors.is_empty() {
+                "Unknown authors".to_string()
+            } else {
+                p.authors.join(", ")
+            };
+            let aid_esc = escape_html(&p.arxiv_id);
+            let abs_rendered = render_markdown_with_math(&p.summary);
+            Html(format!(
+                r#"<div class="excerpt-inline" style="margin-top:8px">
+  <div class="small muted" style="margin-bottom:6px"><strong>{authors}</strong>{date} &middot; <a href="https://arxiv.org/abs/{aid_esc}" target="_blank" rel="noopener">arXiv abs &nearr;</a> &middot; <a href="https://arxiv.org/pdf/{aid_esc}.pdf" target="_blank" rel="noopener">Open PDF &nearr;</a></div>
+  <div class="prose" style="font-size:13.5px">{abs_rendered}</div>
+</div>"#,
+                authors = escape_html(&authors),
+                date = if p.published.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", escape_html(&p.published))
+                },
+            ))
+            .into_response()
+        }
+        Err(e) => Html(format!(
+            r#"<div class="alert inline error" style="margin-top:8px">{}</div>"#,
+            escape_html(&e.to_string())
+        ))
+        .into_response(),
+    }
 }
 
 async fn library_source_handler(

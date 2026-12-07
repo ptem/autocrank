@@ -196,6 +196,16 @@ code, pre, textarea.code-ed {
   width: 380px;
 }
 
+.pop-menu input,
+.pop-menu select,
+.form-stack input,
+.form-stack select,
+.inline-picker select {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
 .link-row {
   display: flex;
   align-items: center;
