@@ -994,9 +994,11 @@ async fn main() -> Result<()> {
             for bin in [
                 "git",
                 "pdftotext",
+                "pdftoppm",
                 "python3",
                 "sage",
                 "gp",
+                "lean",
                 "lake",
                 "leanchecker",
                 "pdflatex",

@@ -1962,28 +1962,39 @@ pub fn render_notes_workbench(
         let verify_form = if mode.is_read_only() {
             String::new()
         } else {
-            let default_ref = ws.config.default_referee_driver.as_deref().unwrap_or("");
-            let opts: String = drivers
-                .drivers
-                .keys()
-                .map(|name| {
-                    let sel = if name == default_ref { " selected" } else { "" };
-                    format!(
-                        r#"<option value="{n}"{sel}>{n}</option>"#,
-                        n = escape_html(name)
-                    )
-                })
-                .collect();
-            format!(
-                r#"<form method="post" action="/t/{slug}/manuscript/verify" style="display:flex;gap:6px;margin-top:8px">
+            let runnable = runnable_drivers(drivers);
+            if runnable.is_empty() {
+                format!(
+                    r#"<div class="small muted" style="margin-top:8px">No runnable CLI or API driver detected. Run <code>autocrank manuscript verify {slug} notes/{f} --driver &lt;driver&gt;</code> or check <code>autocrank doctor</code>.</div>"#,
+                    f = escape_html(&note.slug),
+                )
+            } else {
+                let default_ref = ws.config.default_referee_driver.as_deref().unwrap_or("");
+                let opts: String = runnable
+                    .iter()
+                    .map(|(name, _)| {
+                        let sel = if *name == default_ref {
+                            " selected"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            r#"<option value="{n}"{sel}>{n}</option>"#,
+                            n = escape_html(name)
+                        )
+                    })
+                    .collect();
+                format!(
+                    r#"<form method="post" action="/t/{slug}/manuscript/verify" style="display:flex;gap:6px;margin-top:8px">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f}" />
   <select name="driver" style="flex:1;min-width:0">{opts}</select>
   <button type="submit" class="primary">Verify seams</button>
 </form>"#,
-                csrf = escape_html(csrf_token),
-                f = escape_html(&note.slug),
-            )
+                    csrf = escape_html(csrf_token),
+                    f = escape_html(&note.slug),
+                )
+            }
         };
 
         format!(
@@ -2014,6 +2025,18 @@ pub fn render_notes_workbench(
         )
     };
 
+    let note_view_toggle = if active_note.is_some_and(|n| !n.is_tex) && !mode.is_read_only() {
+        r#"<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+  <div class="seg" role="group" aria-label="Editor view mode">
+    <button type="button" data-mode-btn="split" class="active" onclick="setViewMode('split')">Split</button>
+    <button type="button" data-mode-btn="preview" onclick="setViewMode('preview')">Preview</button>
+    <button type="button" data-mode-btn="edit" onclick="setViewMode('edit')">Edit</button>
+  </div>
+</div>"#
+    } else {
+        ""
+    };
+
     let body_inner = format!(
         r#"<div class="shell-3col">
   {left_rail}
@@ -2025,6 +2048,7 @@ pub fn render_notes_workbench(
         <div class="small muted">Outside Merkle state machine</div>
         <h1>{title_esc}</h1>
       </div>
+      {note_view_toggle}
     </div>
     <div id="sync-banner" class="sync-banner">
       <span>Workspace changed on disk while editing.</span>
@@ -2445,36 +2469,80 @@ pub fn render_runs_page(
         }
     }
 
+    let runnable = runnable_drivers(drivers);
+    let default_dev = ws.config.default_dev_driver.as_deref().unwrap_or("");
+    let default_ref = ws.config.default_referee_driver.as_deref().unwrap_or("");
     let mut cli_opts = String::new();
     let mut ref_opts = String::new();
-    for (name, cfg) in &drivers.drivers {
+    for (name, cfg) in &runnable {
         let ne = escape_html(name);
+        let dev_sel = if *name == default_dev {
+            " selected"
+        } else {
+            ""
+        };
+        let ref_sel = if *name == default_ref {
+            " selected"
+        } else {
+            ""
+        };
         match cfg {
             DriverConfig::Cli { .. } => {
                 cli_opts.push_str(&format!(
-                    r#"<option value="{ne}">{ne} (official CLI)</option>"#
+                    r#"<option value="{ne}"{dev_sel}>{ne} (official CLI)</option>"#
                 ));
                 ref_opts.push_str(&format!(
-                    r#"<option value="{ne}">{ne} (official CLI)</option>"#
+                    r#"<option value="{ne}"{ref_sel}>{ne} (official CLI)</option>"#
                 ));
             }
             DriverConfig::OpenAiCompat {
                 base_url, model, ..
             } => {
                 ref_opts.push_str(&format!(
-                    r#"<option value="{ne}">{ne} ({model} @ {base_url})</option>"#,
+                    r#"<option value="{ne}"{ref_sel}>{ne} ({model} @ {base_url})</option>"#,
                     model = escape_html(model),
                     base_url = escape_html(base_url)
                 ));
             }
             DriverConfig::Anthropic { model, .. } => {
                 ref_opts.push_str(&format!(
-                    r#"<option value="{ne}">{ne} ({model})</option>"#,
+                    r#"<option value="{ne}"{ref_sel}>{ne} ({model})</option>"#,
                     model = escape_html(model)
                 ));
             }
         }
     }
+
+    let cook_launch_body = if cli_opts.is_empty() || ref_opts.is_empty() {
+        r#"<div class="small muted" style="line-height:1.6">
+  <p style="margin:0 0 8px">No runnable CLI driver detected in <code>PATH</code> (expected <code>claude</code>, <code>codex</code>, <code>agy</code>, or <code>gemini</code>).</p>
+  <p style="margin:0">Run <code>autocrank doctor</code> to inspect available drivers, or work interactively by pointing Claude Code or Antigravity at this repository.</p>
+</div>"#
+            .to_string()
+    } else {
+        format!(
+            r#"<form method="post" action="/t/{slug}/cook" class="form-stack">
+          <input type="hidden" name="csrf" value="{csrf}" />
+          <label>Target scope
+            <select name="claim">{claim_opts}</select>
+          </label>
+          <label>Max steps (1-12)
+            <input type="number" name="max_steps" min="1" max="12" value="4" />
+          </label>
+          <label>Per-step timeout (minutes)
+            <input type="number" name="timeout_mins" min="1" max="60" value="20" />
+          </label>
+          <label>Develop / falsify driver (official CLI)
+            <select name="dev_driver">{cli_opts}</select>
+          </label>
+          <label>Referee driver (fresh context; CLI, API, or local Ollama)
+            <select name="referee_driver">{ref_opts}</select>
+          </label>
+          <button type="submit" class="primary">Start bounded cook run</button>
+        </form>"#,
+            csrf = escape_html(csrf_token)
+        )
+    };
 
     let stream_js = if let Some(jid) = active_job_id {
         format!(
@@ -2509,25 +2577,7 @@ pub fn render_runs_page(
     <div class="pane">
       <div class="pane-head"><span>Launch bounded run</span></div>
       <div class="pane-body">
-        <form method="post" action="/t/{slug}/cook" class="form-stack">
-          <input type="hidden" name="csrf" value="{csrf}" />
-          <label>Target scope
-            <select name="claim">{claim_opts}</select>
-          </label>
-          <label>Max steps (1-12)
-            <input type="number" name="max_steps" min="1" max="12" value="4" />
-          </label>
-          <label>Per-step timeout (minutes)
-            <input type="number" name="timeout_mins" min="1" max="60" value="20" />
-          </label>
-          <label>Develop / falsify driver (official CLI)
-            <select name="dev_driver">{cli_opts}</select>
-          </label>
-          <label>Referee driver (fresh context; CLI, API, or local Ollama)
-            <select name="referee_driver">{ref_opts}</select>
-          </label>
-          <button type="submit" class="primary">Start bounded cook run</button>
-        </form>
+        {cook_launch_body}
       </div>
     </div>
   </div>
@@ -2541,7 +2591,6 @@ pub fn render_runs_page(
         } else {
             "No active cook job.\n"
         },
-        csrf = escape_html(csrf_token),
     );
 
     page_shell(
