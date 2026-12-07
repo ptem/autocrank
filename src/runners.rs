@@ -162,7 +162,9 @@ pub async fn run_bound_check(
         lean_signature: lean_sig,
     };
 
-    let mut ev = thread.evidence.get(claim_id).cloned().unwrap_or_default();
+    // Re-read fresh evidence from disk so running multiple bound checks on the same claim
+    // sequentially on one Workspace handle never clobbers earlier check receipts.
+    let mut ev = ws.load_evidence(thread_slug, claim_id);
     ev.checks.insert(spec.id.clone(), receipt.clone());
     ws.save_evidence(thread_slug, claim_id, &ev)?;
     Ok(receipt)
@@ -473,5 +475,33 @@ mod tests {
         )
         .unwrap();
         assert!(strict.fresh_checker);
+    }
+
+    #[test]
+    fn sequential_checks_preserve_all_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::workspace::init_workspace(dir.path(), "multi", "t1", VerificationMode::Hybrid)
+            .unwrap();
+        let tdir = dir.path().join("threads/t1");
+        std::fs::write(tdir.join("checks/c1.sh"), "echo ok1\n").unwrap();
+        std::fs::write(tdir.join("checks/c2.sh"), "echo ok2\n").unwrap();
+        std::fs::write(
+            tdir.join("claims/m1.md"),
+            "+++\ntitle = \"Multi-check claim\"\n\n[[checks]]\nid = \"chk1\"\nkind = \"falsification\"\npath = \"checks/c1.sh\"\nrunner = \"sh\"\n\n[[checks]]\nid = \"chk2\"\nkind = \"sanity\"\npath = \"checks/c2.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n$1 = 1$.\n\n## Proof\nTrivial.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(run_bound_check(&ws, "t1", "m1", "chk1"))
+            .unwrap();
+        rt.block_on(run_bound_check(&ws, "t1", "m1", "chk2"))
+            .unwrap();
+
+        let ev = ws.load_evidence("t1", "m1");
+        assert!(ev.checks.contains_key("chk1"), "chk1 was clobbered by chk2");
+        assert!(ev.checks.contains_key("chk2"));
+        assert!(ev.checks["chk1"].passed);
+        assert!(ev.checks["chk2"].passed);
     }
 }

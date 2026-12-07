@@ -448,6 +448,17 @@ impl Workspace {
             .join(format!("{claim}.json"))
     }
 
+    pub fn load_evidence(&self, thread: &str, claim: &str) -> EvidenceFile {
+        let p = self.evidence_path(thread, claim);
+        if p.is_file()
+            && let Ok(raw) = fs::read_to_string(&p)
+            && let Ok(ev) = serde_json::from_str::<EvidenceFile>(&raw)
+        {
+            return ev;
+        }
+        EvidenceFile::default()
+    }
+
     pub fn save_evidence(&self, thread: &str, claim: &str, ev: &EvidenceFile) -> Result<()> {
         let p = self.evidence_path(thread, claim);
         if let Some(parent) = p.parent() {
