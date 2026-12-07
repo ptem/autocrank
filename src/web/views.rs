@@ -175,6 +175,7 @@ pub fn page_shell(
         }});
       }} catch (_) {{}}
     }}
+    window.AUTOCRANK_MANUAL_MODE = false;
     function setViewMode(mode, persist) {{
       var el = document.getElementById("split-ws");
       if (!el) return;
@@ -183,8 +184,13 @@ pub fn page_shell(
         b.classList.toggle("active", b.getAttribute("data-mode-btn") === mode);
       }});
       if (persist !== false) {{
-        try {{ localStorage.setItem("autocrank_view_mode", mode); }} catch (_) {{}}
+        window.AUTOCRANK_MANUAL_MODE = true;
       }}
+    }}
+    function applyResponsiveViewMode() {{
+      var ws = document.getElementById("split-ws");
+      if (!ws || ws.hasAttribute("data-readonly") || window.AUTOCRANK_MANUAL_MODE) return;
+      setViewMode(window.innerWidth >= 1720 ? "split" : "preview", false);
     }}
     function applyRailState(side, hidden, persist) {{
       var shell = document.querySelector(".shell-3col");
@@ -228,12 +234,33 @@ pub fn page_shell(
       location.reload();
     }}
     window.AUTOCRANK_DIRTY = false;
+    var pendingUnlinkForm = null;
     document.addEventListener("input", function (e) {{
       if (e.target && e.target.closest && e.target.closest("form[method='post']")) {{
         window.AUTOCRANK_DIRTY = true;
       }}
     }});
-    document.addEventListener("submit", function () {{ window.AUTOCRANK_DIRTY = false; }});
+    document.addEventListener("submit", function (e) {{
+      var form = e.target;
+      if (form && form.classList && form.classList.contains("unlink-form") && form.dataset.confirmed !== "1") {{
+        var dlg = document.getElementById("unlink-dialog");
+        if (dlg && typeof dlg.showModal === "function") {{
+          e.preventDefault();
+          pendingUnlinkForm = form;
+          var kind = form.getAttribute("data-unlink-kind") || "item";
+          var label = form.getAttribute("data-unlink-label") || "";
+          var titleEl = document.getElementById("unlink-dialog-title");
+          var bodyEl = document.getElementById("unlink-dialog-body");
+          if (titleEl) titleEl.textContent = "Unlink " + kind + "?";
+          if (bodyEl) {{
+            bodyEl.textContent = "Remove \"" + label + "\" from this claim? This edits the claim frontmatter and updates its Merkle hash.";
+          }}
+          dlg.showModal();
+          return;
+        }}
+      }}
+      window.AUTOCRANK_DIRTY = false;
+    }});
     document.addEventListener("keydown", function (e) {{
       if ((e.ctrlKey || e.metaKey) && e.key && e.key.toLowerCase() === "s") {{
         var active = document.activeElement;
@@ -266,16 +293,26 @@ pub fn page_shell(
           }}
         }}
       }}
-      var ws = document.getElementById("split-ws");
-      if (ws && !ws.hasAttribute("data-readonly")) {{
-        if (isHalfScreen) {{
-          setViewMode("preview", false);
-        }} else {{
-          try {{
-            var saved = localStorage.getItem("autocrank_view_mode");
-            if (saved === "split" || saved === "preview" || saved === "edit") setViewMode(saved, false);
-          }} catch (_) {{}}
-        }}
+      applyResponsiveViewMode();
+      window.addEventListener("resize", function () {{ applyResponsiveViewMode(); }});
+      var dlg = document.getElementById("unlink-dialog");
+      if (dlg) {{
+        var cancelBtn = document.getElementById("unlink-cancel");
+        var confirmBtn = document.getElementById("unlink-confirm");
+        if (cancelBtn) cancelBtn.addEventListener("click", function () {{ pendingUnlinkForm = null; dlg.close(); }});
+        if (confirmBtn) confirmBtn.addEventListener("click", function () {{
+          var f = pendingUnlinkForm;
+          pendingUnlinkForm = null;
+          dlg.close();
+          if (f) {{
+            f.dataset.confirmed = "1";
+            if (typeof f.requestSubmit === "function") f.requestSubmit();
+            else f.submit();
+          }}
+        }});
+        dlg.addEventListener("click", function (ev) {{
+          if (ev.target === dlg) {{ pendingUnlinkForm = null; dlg.close(); }}
+        }});
       }}
       try {{
         var rawSc = sessionStorage.getItem("autocrank_scroll");
@@ -353,6 +390,7 @@ pub fn page_shell(
     {ro_strip}
     {body_inner}
   </div>
+  {unlink_dialog}
 </body>
 </html>"#,
         title = escape_html(title),
@@ -387,6 +425,18 @@ pub fn page_shell(
         },
         ro_strip = ro_strip,
         body_inner = body_inner,
+        unlink_dialog = if mode.is_read_only() {
+            ""
+        } else {
+            r#"<dialog id="unlink-dialog" class="confirm-dialog" aria-labelledby="unlink-dialog-title">
+    <h2 id="unlink-dialog-title">Unlink item?</h2>
+    <p id="unlink-dialog-body"></p>
+    <div class="confirm-dialog-actions">
+      <button type="button" id="unlink-cancel">Cancel</button>
+      <button type="button" id="unlink-confirm" class="btn-danger">Remove</button>
+    </div>
+  </dialog>"#
+        },
     )
 }
 
@@ -1198,22 +1248,24 @@ pub fn render_claim_workbench(
         ));
     }
 
-    // Premises & Impact block: readable titles, inline KaTeX excerpts, single quiet `+ Link premise` toggle
+    // Premises & Impact block: readable titles, inline KaTeX excerpts, modal-confirmed Unlink (zero inline × buttons)
     let mut deps_html = String::new();
     let csrf_esc = escape_html(csrf_token);
-    let make_remove_btn = |field: &str, val: &str| -> String {
+    let make_unlink_form = |field: &str, val: &str, kind_lbl: &str, display_lbl: &str| -> String {
         if mode.is_read_only() {
             return String::new();
         }
         format!(
-            r#"<form method="post" action="/t/{slug}/c/{cid}/links" style="display:inline">
+            r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="unlink-form" data-unlink-kind="{kind}" data-unlink-label="{disp}" style="display:inline">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
   <input type="hidden" name="field" value="{field}" />
   <input type="hidden" name="value" value="{v}" />
   <input type="hidden" name="op" value="remove" />
-  <button type="submit" class="btn-x" title="Unlink">&times;</button>
+  <button type="submit" class="btn-unlink">Unlink</button>
 </form>"#,
-            v = escape_html(val)
+            kind = escape_html(kind_lbl),
+            disp = escape_html(display_lbl),
+            v = escape_html(val),
         )
     };
 
@@ -1223,16 +1275,20 @@ pub fn render_claim_workbench(
             r#"<div class="small muted" style="margin-bottom:4px">Upstream claims</div>"#,
         );
         for d in &doc.frontmatter.deps {
-            let rm = make_remove_btn("deps", d);
             if let (Some(dc), Some(dst)) = (td.claims.get(d), eval.states.get(d)) {
+                let unlink = make_unlink_form("deps", d, "upstream claim", &dc.frontmatter.title);
+                let foot = if unlink.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
+                };
                 deps_html.push_str(&format!(
                     r#"<div class="premise-item">
   <div class="link-row">
     <a href="/t/{slug}/c/{dep}" style="font-weight:500">{title}</a>
-    <span style="display:flex;align-items:center;gap:4px">
-      <span class="badge {bcls}">{lbl}</span>{rm}
-    </span>
+    <span class="badge {bcls}">{lbl}</span>
   </div>
+  {foot}
 </div>"#,
                     dep = escape_html(d),
                     title = escape_html(&dc.frontmatter.title),
@@ -1240,8 +1296,14 @@ pub fn render_claim_workbench(
                     lbl = escape_html(&dst.label),
                 ));
             } else {
+                let unlink = make_unlink_form("deps", d, "upstream claim", d);
+                let foot = if unlink.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
+                };
                 deps_html.push_str(&format!(
-                    r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (missing)</span>{rm}</div></div>"#,
+                    r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (missing)</span></div>{foot}</div>"#,
                     escape_html(d)
                 ));
             }
@@ -1252,7 +1314,6 @@ pub fn render_claim_workbench(
     if !doc.frontmatter.sources.is_empty() {
         deps_html.push_str(r#"<div class="small muted" style="margin:10px 0 4px">Cited sources &amp; excerpts</div>"#);
         for raw_ref in &doc.frontmatter.sources {
-            let rm = make_remove_btn("sources", raw_ref);
             let (sid, ex_opt) = parse_source_ref(raw_ref);
 
             if let Some(ex) = ex_opt {
@@ -1270,19 +1331,26 @@ pub fn render_claim_workbench(
                         .get(sid)
                         .map(|s| s.citation.as_str())
                         .unwrap_or(sid);
+                    let unlink = make_unlink_form(
+                        "sources",
+                        raw_ref,
+                        "cited excerpt",
+                        &ex_doc.frontmatter.title,
+                    );
                     deps_html.push_str(&format!(
                         r#"<div class="premise-item">
   <div class="link-row">
     <a href="/library/{s}/e/{e}" style="font-weight:500">{t}</a>
-    <span style="display:flex;align-items:center;gap:4px">
-      <span class="badge {bcls}">{st}</span>{rm}
-    </span>
+    <span class="badge {bcls}">{st}</span>
   </div>
   <div class="small muted">{cit}</div>
   <details style="margin-top:4px">
     <summary class="small" style="cursor:pointer;color:var(--link)">Read excerpt inline</summary>
     <div class="excerpt-inline">{ex_rendered}
-      <div class="small" style="margin-top:6px"><a href="/library/{s}/e/{e}">Open side-by-side PDF verifier &rarr;</a></div>
+      <div class="conv-foot">
+        <a href="/library/{s}/e/{e}">Open side-by-side PDF verifier &rarr;</a>
+        {unlink}
+      </div>
     </div>
   </details>
 </div>"#,
@@ -1293,8 +1361,14 @@ pub fn render_claim_workbench(
                         cit = escape_html(src_cit),
                     ));
                 } else {
+                    let unlink = make_unlink_form("sources", raw_ref, "cited excerpt", raw_ref);
+                    let foot = if unlink.is_empty() {
+                        String::new()
+                    } else {
+                        format!(r#"<div class="premise-foot">{unlink}</div>"#)
+                    };
                     deps_html.push_str(&format!(
-                        r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (missing excerpt)</span>{rm}</div></div>"#,
+                        r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (missing excerpt)</span></div>{foot}</div>"#,
                         escape_html(raw_ref)
                     ));
                 }
@@ -1304,14 +1378,19 @@ pub fn render_claim_workbench(
                 } else {
                     "muted"
                 };
+                let unlink = make_unlink_form("sources", raw_ref, "cited source", &ls.citation);
+                let foot = if unlink.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
+                };
                 deps_html.push_str(&format!(
                     r#"<div class="premise-item">
   <div class="link-row">
     <a href="/library/{s}" style="font-weight:500">{cit}</a>
-    <span style="display:flex;align-items:center;gap:4px">
-      <span class="badge {bcls}">{prov}</span>{rm}
-    </span>
+    <span class="badge {bcls}">{prov}</span>
   </div>
+  {foot}
 </div>"#,
                     s = escape_html(sid),
                     cit = escape_html(&ls.citation),
@@ -1323,47 +1402,46 @@ pub fn render_claim_workbench(
                 } else {
                     "muted"
                 };
+                let unlink = make_unlink_form("sources", raw_ref, "cited source", &ts.citation);
+                let foot = if unlink.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
+                };
                 deps_html.push_str(&format!(
                     r#"<div class="premise-item">
   <div class="link-row">
     <a href="/t/{slug}/ledger" style="font-weight:500">{cit}</a>
-    <span style="display:flex;align-items:center;gap:4px">
-      <span class="badge {bcls}">{prov}</span>{rm}
-    </span>
+    <span class="badge {bcls}">{prov}</span>
   </div>
+  {foot}
 </div>"#,
                     cit = escape_html(&ts.citation),
                     prov = ts.provenance.label(),
                 ));
             } else {
+                let unlink = make_unlink_form("sources", raw_ref, "cited source", raw_ref);
+                let foot = if unlink.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
+                };
                 deps_html.push_str(&format!(
-                    r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (undefined)</span>{rm}</div></div>"#,
+                    r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (undefined)</span></div>{foot}</div>"#,
                     escape_html(raw_ref)
                 ));
             }
         }
     }
 
-    // 3. Conventions (clean expandable notation glossary; unlink lives inside expanded detail, never on click)
+    // 3. Conventions (clean expandable notation glossary; modal-confirmed Unlink lives inside expanded detail)
     if !doc.frontmatter.conventions.is_empty() {
         deps_html.push_str(
             r#"<div class="small muted" style="margin:12px 0 4px">Conventions</div><div class="conv-list">"#,
         );
         for k in &doc.frontmatter.conventions {
             let k_esc = escape_html(k);
-            let unlink_form = if mode.is_read_only() {
-                String::new()
-            } else {
-                format!(
-                    r#"<form method="post" action="/t/{slug}/c/{cid}/links" style="display:inline">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="hidden" name="field" value="conventions" />
-  <input type="hidden" name="value" value="{k_esc}" />
-  <input type="hidden" name="op" value="remove" />
-  <button type="submit" class="btn-unlink">Unlink</button>
-</form>"#
-                )
-            };
+            let unlink_form = make_unlink_form("conventions", k, "convention", k);
             if let Some(cv) = td.conventions.symbols.get(k) {
                 let def_html = render_markdown_with_math(&cv.definition);
                 let src_html = cv

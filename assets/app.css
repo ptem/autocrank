@@ -287,15 +287,53 @@ code, pre, textarea.code-ed {
   margin: 4px 0;
 }
 
-.btn-x {
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  padding: 0 5px;
-  font-size: 13px;
-  line-height: 1;
+.premise-foot {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  font-size: 12px;
 }
-.btn-x:hover { color: var(--error); background: transparent; }
+
+.confirm-dialog {
+  margin: auto;
+  padding: 18px 20px;
+  max-width: 400px;
+  width: calc(100% - 32px);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
+}
+.confirm-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+.confirm-dialog h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.confirm-dialog p {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.confirm-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.btn-danger {
+  background: var(--error);
+  border-color: var(--error);
+  color: #fff;
+}
+.btn-danger:hover {
+  opacity: 0.9;
+}
 
 .inline-picker {
   display: flex;
