@@ -506,50 +506,52 @@ pub fn find_executable(bin: &str) -> Option<PathBuf> {
 /// and API keys, preferring cross-family subscription CLIs when multiple are installed.
 pub fn detect_default_drivers() -> (String, String) {
     let cli_candidates = [
-        ("claude", "claude-code"),
-        ("codex", "codex-cli"),
-        ("gemini", "gemini-cli"),
+        ("claude", "claude-code", "anthropic"),
+        ("codex", "codex-cli", "openai"),
+        ("agy", "agy-cli", "google"),
+        ("gemini", "gemini-cli", "google"),
     ];
-    let installed_clis: Vec<&str> = cli_candidates
+    let installed_clis: Vec<(&str, &str)> = cli_candidates
         .iter()
-        .filter(|(bin, _)| find_executable(bin).is_some())
-        .map(|(_, drv)| *drv)
+        .filter(|(bin, _, _)| find_executable(bin).is_some())
+        .map(|(_, drv, fam)| (*drv, *fam))
         .collect();
 
     let api_candidates = [
-        ("ANTHROPIC_API_KEY", "anthropic-api"),
-        ("OPENAI_API_KEY", "openai-api"),
-        ("GEMINI_API_KEY", "gemini-api"),
+        ("ANTHROPIC_API_KEY", "anthropic-api", "anthropic"),
+        ("OPENAI_API_KEY", "openai-api", "openai"),
+        ("GEMINI_API_KEY", "gemini-api", "google"),
     ];
-    let configured_apis: Vec<&str> = api_candidates
+    let configured_apis: Vec<(&str, &str)> = api_candidates
         .iter()
-        .filter(|(env_k, _)| {
+        .filter(|(env_k, _, _)| {
             std::env::var(env_k)
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false)
         })
-        .map(|(_, drv)| *drv)
+        .map(|(_, drv, fam)| (*drv, *fam))
         .collect();
 
-    let dev = installed_clis
+    let (dev, dev_family) = installed_clis
         .first()
         .copied()
-        .unwrap_or("claude-code")
-        .to_string();
+        .unwrap_or(("claude-code", "anthropic"));
 
-    let referee = if installed_clis.len() >= 2 {
-        // Prefer a different subscription CLI family for independent cross-family refereeing at $0 API cost
-        installed_clis[1].to_string()
-    } else if let Some(&api) = configured_apis.first() {
-        api.to_string()
-    } else if let Some(&cli) = installed_clis.first() {
-        // Single subscription CLI installed, no API key set -> fresh-process CLI referee works out of the box
-        cli.to_string()
-    } else {
-        "anthropic-api".to_string()
-    };
+    let referee = installed_clis
+        .iter()
+        .find(|(_, fam)| *fam != dev_family)
+        .map(|(drv, _)| (*drv).to_string())
+        .or_else(|| {
+            configured_apis
+                .iter()
+                .find(|(_, fam)| *fam != dev_family)
+                .or_else(|| configured_apis.first())
+                .map(|(drv, _)| (*drv).to_string())
+        })
+        .or_else(|| installed_clis.first().map(|(drv, _)| (*drv).to_string()))
+        .unwrap_or_else(|| "anthropic-api".to_string());
 
-    (dev, referee)
+    (dev.to_string(), referee)
 }
 
 /// Initialize a clean `autocrank` math research repository with a starter thread.

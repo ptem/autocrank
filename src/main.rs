@@ -892,6 +892,7 @@ async fn main() -> Result<()> {
             for (bin, drv) in [
                 ("claude", "claude-code"),
                 ("codex", "codex-cli"),
+                ("agy", "agy-cli"),
                 ("gemini", "gemini-cli"),
                 ("ollama", "ollama-local"),
             ] {

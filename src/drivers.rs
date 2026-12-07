@@ -79,9 +79,16 @@ impl Default for DriversFile {
             },
         );
         drivers.insert(
+            "agy-cli".into(),
+            DriverConfig::Cli {
+                cmd: vec!["agy".into(), "-p".into()],
+                stdin_prompt: true,
+            },
+        );
+        drivers.insert(
             "gemini-cli".into(),
             DriverConfig::Cli {
-                cmd: vec!["gemini".into()],
+                cmd: vec!["gemini".into(), "-p".into(), String::new()],
                 stdin_prompt: true,
             },
         );
@@ -243,9 +250,22 @@ pub fn compose_prompt(
         if !st.taints.is_empty() {
             out.push_str(&format!("**Active taints:** {}\n\n", st.taints.join("; ")));
         }
-        out.push_str("```markdown\n");
-        out.push_str(claim.raw_text.trim());
-        out.push_str("\n```\n\n");
+        if role == PromptRole::Referee {
+            // Keep the referee strictly blind to unhashed `## Notes` so verdicts
+            // grade only the Merkle-hashed mathematical statement and proof.
+            out.push_str("```markdown\n");
+            out.push_str(&format!(
+                "# {}\n\n## Statement\n\n{}\n\n## Proof\n\n{}\n",
+                claim.frontmatter.title,
+                claim.statement_section.trim(),
+                claim.proof_section.trim()
+            ));
+            out.push_str("```\n\n");
+        } else {
+            out.push_str("```markdown\n");
+            out.push_str(claim.raw_text.trim());
+            out.push_str("\n```\n\n");
+        }
 
         if let Some(ref pf) = claim.frontmatter.proof_file
             && let Ok(p) = safe_join(&thread.dir, pf)
@@ -792,6 +812,29 @@ mod tests {
         assert!(!ref_prompt.contains("Naive Selberg sieve"));
         assert!(ref_prompt.contains("Unused-hypothesis audit"));
         assert!(ref_prompt.contains("CRITICAL_ERRORS:"));
+    }
+
+    #[test]
+    fn hides_unhashed_notes_from_referee_prompt() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+        let claim_path = dir.path().join("threads/t1/claims/c1.md");
+        let raw = fs::read_to_string(&claim_path).unwrap();
+        fs::write(
+            &claim_path,
+            format!("{raw}\nSECRET_UNHASHED_HINT: do not leak to referee\n"),
+        )
+        .unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        let dev_prompt = compose_prompt(&ws, "t1", Some("c1"), PromptRole::Develop).unwrap();
+        assert!(dev_prompt.contains("SECRET_UNHASHED_HINT"));
+
+        let ref_prompt = compose_prompt(&ws, "t1", Some("c1"), PromptRole::Referee).unwrap();
+        assert!(!ref_prompt.contains("SECRET_UNHASHED_HINT"));
+        assert!(ref_prompt.contains("## Statement"));
+        assert!(ref_prompt.contains("## Proof"));
     }
 
     #[test]
