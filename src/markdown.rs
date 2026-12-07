@@ -81,49 +81,47 @@ fn protect_math_spans(src: &str, slots: &mut Vec<String>) -> String {
         }
 
         // Display math $$...$$
-        if src[i..].starts_with("$$") {
-            if let Some(rel_end) = src[i + 2..].find("$$") {
-                let end = i + 2 + rel_end + 2;
-                let idx = slots.len();
-                slots.push(escape_html(&src[i..end]));
-                out.push_str(&format!("AUTOCRANKMATHSLOT{idx}END"));
-                i = end;
-                continue;
-            }
+        if src[i..].starts_with("$$")
+            && let Some(rel_end) = src[i + 2..].find("$$")
+        {
+            let end = i + 2 + rel_end + 2;
+            let idx = slots.len();
+            slots.push(escape_html(&src[i..end]));
+            out.push_str(&format!("AUTOCRANKMATHSLOT{idx}END"));
+            i = end;
+            continue;
         }
         // Display math \[...\]
-        if src[i..].starts_with("\\[") {
-            if let Some(rel_end) = src[i + 2..].find("\\]") {
-                let end = i + 2 + rel_end + 2;
-                let idx = slots.len();
-                slots.push(escape_html(&src[i..end]));
-                out.push_str(&format!("AUTOCRANKMATHSLOT{idx}END"));
-                i = end;
-                continue;
-            }
+        if src[i..].starts_with("\\[")
+            && let Some(rel_end) = src[i + 2..].find("\\]")
+        {
+            let end = i + 2 + rel_end + 2;
+            let idx = slots.len();
+            slots.push(escape_html(&src[i..end]));
+            out.push_str(&format!("AUTOCRANKMATHSLOT{idx}END"));
+            i = end;
+            continue;
         }
         // Inline math \(...\)
-        if src[i..].starts_with("\\(") {
-            if let Some(rel_end) = src[i + 2..].find("\\)") {
-                let end = i + 2 + rel_end + 2;
-                let idx = slots.len();
-                slots.push(escape_html(&src[i..end]));
-                out.push_str(&format!("AUTOCRANKMATHSLOT{idx}END"));
-                i = end;
-                continue;
-            }
+        if src[i..].starts_with("\\(")
+            && let Some(rel_end) = src[i + 2..].find("\\)")
+        {
+            let end = i + 2 + rel_end + 2;
+            let idx = slots.len();
+            slots.push(escape_html(&src[i..end]));
+            out.push_str(&format!("AUTOCRANKMATHSLOT{idx}END"));
+            i = end;
+            continue;
         }
         // Inline math $...$ (single line, not preceded by \, not immediately followed by whitespace)
         if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
             let next_ok = i + 1 < n && !bytes[i + 1].is_ascii_whitespace() && bytes[i + 1] != b'$';
-            if next_ok {
-                if let Some(end) = find_inline_dollar_end(src, i + 1) {
-                    let idx = slots.len();
-                    slots.push(escape_html(&src[i..end]));
-                    out.push_str(&format!("AUTOCRANKMATHSLOT{idx}END"));
-                    i = end;
-                    continue;
-                }
+            if next_ok && let Some(end) = find_inline_dollar_end(src, i + 1) {
+                let idx = slots.len();
+                slots.push(escape_html(&src[i..end]));
+                out.push_str(&format!("AUTOCRANKMATHSLOT{idx}END"));
+                i = end;
+                continue;
             }
         }
 

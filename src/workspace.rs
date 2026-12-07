@@ -253,9 +253,7 @@ impl Workspace {
         let mut threads = BTreeMap::new();
         let threads_dir = root.join("threads");
         if threads_dir.is_dir() {
-            let mut entries: Vec<_> = fs::read_dir(&threads_dir)?
-                .filter_map(|e| e.ok())
-                .collect();
+            let mut entries: Vec<_> = fs::read_dir(&threads_dir)?.filter_map(|e| e.ok()).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 let path = entry.path();
@@ -288,8 +286,7 @@ impl Workspace {
         let mut parse_errors = Vec::new();
         let tc_path = dir.join("thread.toml");
         let config: ThreadConfig = toml::from_str(
-            &fs::read_to_string(&tc_path)
-                .with_context(|| format!("read {}", tc_path.display()))?,
+            &fs::read_to_string(&tc_path).with_context(|| format!("read {}", tc_path.display()))?,
         )
         .with_context(|| format!("parse {}", tc_path.display()))?;
 
@@ -350,9 +347,7 @@ impl Workspace {
         let mut claims = BTreeMap::new();
         let claims_dir = dir.join("claims");
         if claims_dir.is_dir() {
-            let mut entries: Vec<_> = fs::read_dir(&claims_dir)?
-                .filter_map(|e| e.ok())
-                .collect();
+            let mut entries: Vec<_> = fs::read_dir(&claims_dir)?.filter_map(|e| e.ok()).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 let p = entry.path();
@@ -411,9 +406,7 @@ impl Workspace {
         let mut notes = Vec::new();
         let notes_dir = dir.join("notes");
         if notes_dir.is_dir() {
-            let mut entries: Vec<_> = fs::read_dir(&notes_dir)?
-                .filter_map(|e| e.ok())
-                .collect();
+            let mut entries: Vec<_> = fs::read_dir(&notes_dir)?.filter_map(|e| e.ok()).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 let p = entry.path();
@@ -486,7 +479,12 @@ impl Workspace {
 }
 
 /// Initialize a clean `autocrank` math research repository with a starter thread.
-pub fn init_workspace(root: &Path, name: &str, thread_slug: &str, mode: VerificationMode) -> Result<()> {
+pub fn init_workspace(
+    root: &Path,
+    name: &str,
+    thread_slug: &str,
+    mode: VerificationMode,
+) -> Result<()> {
     if !is_valid_slug(thread_slug) {
         bail!("invalid thread slug `{thread_slug}` (use lowercase letters, digits, `-`, `_`)");
     }
@@ -930,7 +928,10 @@ mod tests {
 
     #[test]
     fn slugify_generates_clean_unique_slugs() {
-        assert_eq!(slugify("Upper bound on spectral gap!"), "upper-bound-on-spectral-gap");
+        assert_eq!(
+            slugify("Upper bound on spectral gap!"),
+            "upper-bound-on-spectral-gap"
+        );
         assert_eq!(slugify("  $K_3(D)$ = 24?  "), "k-3-d-24");
         let dir = tempfile::tempdir().unwrap();
         init_workspace(dir.path(), "demo", "main", VerificationMode::Hybrid).unwrap();

@@ -133,12 +133,12 @@ pub fn user_drivers_path() -> Option<PathBuf> {
 
 pub fn load_drivers(ws_root: &Path) -> Result<DriversFile> {
     let mut cfg = DriversFile::default();
-    if let Some(p) = user_drivers_path() {
-        if p.is_file() {
-            let user_cfg: DriversFile = toml::from_str(&fs::read_to_string(&p)?)
-                .with_context(|| format!("parse {}", p.display()))?;
-            cfg.drivers.extend(user_cfg.drivers);
-        }
+    if let Some(p) = user_drivers_path()
+        && p.is_file()
+    {
+        let user_cfg: DriversFile = toml::from_str(&fs::read_to_string(&p)?)
+            .with_context(|| format!("parse {}", p.display()))?;
+        cfg.drivers.extend(user_cfg.drivers);
     }
     let local = ws_root.join("drivers.toml");
     if local.is_file() {
@@ -187,8 +187,14 @@ pub fn compose_prompt(
         "# autocrank task: {:?} on thread `{}`\n\n",
         role, thread.slug
     ));
-    out.push_str(&format!("**Thread question:** {}\n", thread.config.question));
-    out.push_str(&format!("**Verification mode:** {}\n\n", thread.config.mode));
+    out.push_str(&format!(
+        "**Thread question:** {}\n",
+        thread.config.question
+    ));
+    out.push_str(&format!(
+        "**Verification mode:** {}\n\n",
+        thread.config.mode
+    ));
 
     if !thread.conventions.symbols.is_empty() {
         out.push_str("## Thread conventions (do not deviate silently)\n");
@@ -208,7 +214,10 @@ pub fn compose_prompt(
                 out.push_str(&format!(" — {}", r.summary.trim()));
             }
             if !r.obstacle.trim().is_empty() {
-                out.push_str(&format!("\n  Obstacle/counterexample: {}", r.obstacle.trim()));
+                out.push_str(&format!(
+                    "\n  Obstacle/counterexample: {}",
+                    r.obstacle.trim()
+                ));
             }
             if !r.revisit_when.trim().is_empty() {
                 out.push_str(&format!("\n  Revisit when: {}", r.revisit_when.trim()));
@@ -238,12 +247,14 @@ pub fn compose_prompt(
         out.push_str(claim.raw_text.trim());
         out.push_str("\n```\n\n");
 
-        if let Some(ref pf) = claim.frontmatter.proof_file {
-            if let Ok(p) = safe_join(&thread.dir, pf) {
-                if let Ok(tex) = fs::read_to_string(&p) {
-                    out.push_str(&format!("### External proof file (`{pf}`)\n```latex\n{}\n```\n\n", tex.trim()));
-                }
-            }
+        if let Some(ref pf) = claim.frontmatter.proof_file
+            && let Ok(p) = safe_join(&thread.dir, pf)
+            && let Ok(tex) = fs::read_to_string(&p)
+        {
+            out.push_str(&format!(
+                "### External proof file (`{pf}`)\n```latex\n{}\n```\n\n",
+                tex.trim()
+            ));
         }
 
         if !claim.frontmatter.deps.is_empty() {
@@ -279,15 +290,15 @@ pub fn compose_prompt(
                         ls.ref_note
                     ));
                 }
-                if let Some(ex_slug) = ex_opt {
-                    if let Some(ex) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug)) {
-                        out.push_str(&format!(
-                            "  > Excerpt `{sid}#{ex_slug}` ({}, status={}):\n  > {}\n",
-                            ex.frontmatter.title,
-                            ex.frontmatter.status.label(),
-                            ex.body.trim().replace('\n', "\n  > ")
-                        ));
-                    }
+                if let Some(ex_slug) = ex_opt
+                    && let Some(ex) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug))
+                {
+                    out.push_str(&format!(
+                        "  > Excerpt `{sid}#{ex_slug}` ({}, status={}):\n  > {}\n",
+                        ex.frontmatter.title,
+                        ex.frontmatter.status.label(),
+                        ex.body.trim().replace('\n', "\n  > ")
+                    ));
                 }
             }
             out.push('\n');
@@ -320,20 +331,22 @@ pub fn compose_prompt(
             }
 
             // Inject prior referee bug report into Develop/Falsify prompts so revisions address it.
-            if matches!(role, PromptRole::Develop | PromptRole::Falsify) {
-                if let Some(ref r) = ev.referee {
-                    if r.verdict != RefereeVerdict::Pass {
-                        let fresh = if r.claim_hash == st.merkle_hash {
-                            "current hash"
-                        } else {
-                            "prior hash"
-                        };
-                        out.push_str(&format!(
-                            "### Prior referee bug report ({} by {}, {})\n{}\n\n",
-                            r.verdict, r.reviewer, fresh, r.notes.trim()
-                        ));
-                    }
-                }
+            if matches!(role, PromptRole::Develop | PromptRole::Falsify)
+                && let Some(ref r) = ev.referee
+                && r.verdict != RefereeVerdict::Pass
+            {
+                let fresh = if r.claim_hash == st.merkle_hash {
+                    "current hash"
+                } else {
+                    "prior hash"
+                };
+                out.push_str(&format!(
+                    "### Prior referee bug report ({} by {}, {})\n{}\n\n",
+                    r.verdict,
+                    r.reviewer,
+                    fresh,
+                    r.notes.trim()
+                ));
             }
         }
 
@@ -409,11 +422,7 @@ pub fn compose_prompt(
 }
 
 /// Invoke a configured driver (official CLI, OpenAI-compat HTTP, or Anthropic Messages API).
-pub async fn invoke_driver(
-    driver: &DriverConfig,
-    prompt: &str,
-    cwd: &Path,
-) -> Result<String> {
+pub async fn invoke_driver(driver: &DriverConfig, prompt: &str, cwd: &Path) -> Result<String> {
     match driver {
         DriverConfig::Cli { cmd, stdin_prompt } => {
             let (bin, args) = cmd
@@ -603,7 +612,6 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
         if upper.starts_with("VERDICT:") {
             let rest = &trimmed["VERDICT:".len()..];
             let token = rest
-                .trim()
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
@@ -628,7 +636,8 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
             if !rest.is_empty() {
                 gap_lines.push(rest.to_string());
             }
-        } else if upper.starts_with("UNUSED_HYPOTHESES:") || upper.starts_with("UNUSED HYPOTHESES:") {
+        } else if upper.starts_with("UNUSED_HYPOTHESES:") || upper.starts_with("UNUSED HYPOTHESES:")
+        {
             let colon = trimmed.find(':').unwrap();
             let rest = trimmed[colon + 1..].trim();
             active = Field::UnusedHypotheses;
@@ -667,9 +676,8 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
         ));
         verdict = RefereeVerdict::Fail;
     } else if has_gaps && verdict == RefereeVerdict::Pass {
-        guard_note = Some(
-            "[autocrank guard: demoted PASS -> GAP because GAPS is non-empty]".to_string(),
-        );
+        guard_note =
+            Some("[autocrank guard: demoted PASS -> GAP because GAPS is non-empty]".to_string());
         verdict = RefereeVerdict::Gap;
     }
 
@@ -790,10 +798,16 @@ mod tests {
     fn parses_openai_compat_and_legacy_alias() {
         let toml_new = "[drivers.local]\nkind = \"openai_compat\"\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"qwen2.5:32b\"\n";
         let df: DriversFile = toml::from_str(toml_new).unwrap();
-        assert!(matches!(df.drivers["local"], DriverConfig::OpenAiCompat { .. }));
+        assert!(matches!(
+            df.drivers["local"],
+            DriverConfig::OpenAiCompat { .. }
+        ));
 
         let toml_old = "[drivers.local]\nkind = \"open_ai_compat\"\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"qwen2.5:32b\"\n";
         let df2: DriversFile = toml::from_str(toml_old).unwrap();
-        assert!(matches!(df2.drivers["local"], DriverConfig::OpenAiCompat { .. }));
+        assert!(matches!(
+            df2.drivers["local"],
+            DriverConfig::OpenAiCompat { .. }
+        ));
     }
 }

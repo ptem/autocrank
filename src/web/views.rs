@@ -1,8 +1,6 @@
 use crate::drivers::{DriverConfig, DriversFile};
 use crate::library::{SearchHit, TheoremSearchHit, parse_source_ref};
-use crate::manuscript::{
-    ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks,
-};
+use crate::manuscript::{ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks};
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::merkle::{ThreadEvaluation, is_check_receipt_current, sha256_bytes, sha256_file};
 use crate::model::*;
@@ -215,10 +213,18 @@ pub fn page_shell(
         hx_headers = hx_headers,
         slug_esc = slug_esc,
         thread_opts = thread_opts,
-        wb_cls = if active_tab == "workbench" { "active" } else { "" },
+        wb_cls = if active_tab == "workbench" {
+            "active"
+        } else {
+            ""
+        },
         rt_cls = if active_tab == "routes" { "active" } else { "" },
         led_cls = if active_tab == "ledger" { "active" } else { "" },
-        lib_cls = if active_tab == "library" { "active" } else { "" },
+        lib_cls = if active_tab == "library" {
+            "active"
+        } else {
+            ""
+        },
         cook_nav = cook_nav,
         new_thread_pop = new_thread_pop,
         tmode = active_thread.config.mode,
@@ -233,6 +239,7 @@ pub fn page_shell(
 }
 
 /// Shared left rail: filterable claims list + notes/scratch list, always visible in 16:9 Workbench.
+#[allow(clippy::too_many_arguments)]
 fn render_left_rail(
     td: &ThreadData,
     eval: &ThreadEvaluation,
@@ -287,7 +294,9 @@ fn render_left_rail(
         ));
     }
     if claim_items.is_empty() {
-        claim_items.push_str(r#"<div class="small muted" style="padding:6px 4px">No matching claims.</div>"#);
+        claim_items.push_str(
+            r#"<div class="small muted" style="padding:6px 4px">No matching claims.</div>"#,
+        );
     }
 
     let new_claim_form = if mode.is_read_only() {
@@ -332,7 +341,11 @@ fn render_left_rail(
     };
 
     let toggle_inact = if show_inactive { "" } else { "&inactive=1" };
-    let inact_txt = if show_inactive { "Hide archived" } else { "Show archived" };
+    let inact_txt = if show_inactive {
+        "Hide archived"
+    } else {
+        "Show archived"
+    };
 
     format!(
         r#"<aside class="left-rail">
@@ -430,7 +443,8 @@ pub fn render_claim_workbench(
 
     let mut diags_html = String::new();
     if !eval.diagnostics.is_empty() {
-        diags_html.push_str(r#"<div class="alert warning"><strong>Workspace diagnostics:</strong> "#);
+        diags_html
+            .push_str(r#"<div class="alert warning"><strong>Workspace diagnostics:</strong> "#);
         diags_html.push_str(&escape_html(&eval.diagnostics.join(" | ")));
         diags_html.push_str("</div>");
     }
@@ -611,14 +625,23 @@ pub fn render_claim_workbench(
     // ---------- Right Rail: Blockers (if any), Actions, Checks, Referee/Sign-off, Premises & Impact ----------
     let mut blocker_items: Vec<(bool, String)> = Vec::new();
     if st.state == EpistemicState::Falsified {
-        blocker_items.push((true, "Claim is falsified (failed falsification check or FAIL referee verdict).".into()));
+        blocker_items.push((
+            true,
+            "Claim is falsified (failed falsification check or FAIL referee verdict).".into(),
+        ));
     } else if st.has_failed_check {
         blocker_items.push((true, "A bound check failed on the current revision.".into()));
     }
     if st.state == EpistemicState::Stale {
-        blocker_items.push((false, "Edited since last verdict; rerun checks and referee.".into()));
+        blocker_items.push((
+            false,
+            "Edited since last verdict; rerun checks and referee.".into(),
+        ));
     } else if st.state == EpistemicState::RefereeGap {
-        blocker_items.push((false, "Referee flagged a gap on the current revision.".into()));
+        blocker_items.push((
+            false,
+            "Referee flagged a gap on the current revision.".into(),
+        ));
     } else if !st.referee_current && !st.human_current && st.state != EpistemicState::Falsified {
         blocker_items.push((false, "No referee pass on the current revision yet.".into()));
     }
@@ -636,7 +659,11 @@ pub fn render_claim_workbench(
                     r#"Upstream: <a href="/t/{slug}/c/{did}">{dt}</a> ({reason})"#,
                     did = escape_html(dep_id),
                     dt = escape_html(dep_title),
-                    reason = escape_html(rest.trim_start_matches(dep_id).trim().trim_matches(|c| c == '(' || c == ')'))
+                    reason = escape_html(
+                        rest.trim_start_matches(dep_id)
+                            .trim()
+                            .trim_matches(|c| c == '(' || c == ')')
+                    )
                 ),
             ));
         } else if let Some((prefix, ex_ref)) = t.split_once(" excerpt: ") {
@@ -888,7 +915,9 @@ pub fn render_claim_workbench(
             escape_html(&r.notes)
         ));
     } else {
-        ref_html.push_str(r#"<div class="small muted" style="margin-bottom:8px">No referee record yet.</div>"#);
+        ref_html.push_str(
+            r#"<div class="small muted" style="margin-bottom:8px">No referee record yet.</div>"#,
+        );
     }
 
     if let Some(hs) = ev.and_then(|e| e.human_signoff.as_ref()) {
@@ -958,7 +987,11 @@ pub fn render_claim_workbench(
             } else {
                 "Override reason (required)"
             },
-            req_attr = if override_warns.is_empty() { "" } else { "required" },
+            req_attr = if override_warns.is_empty() {
+                ""
+            } else {
+                "required"
+            },
         ));
     }
 
@@ -983,7 +1016,9 @@ pub fn render_claim_workbench(
 
     // 1. Upstream claims (by human title + derived badge)
     if !doc.frontmatter.deps.is_empty() {
-        deps_html.push_str(r#"<div class="small muted" style="margin-bottom:4px">Upstream claims</div>"#);
+        deps_html.push_str(
+            r#"<div class="small muted" style="margin-bottom:4px">Upstream claims</div>"#,
+        );
         for d in &doc.frontmatter.deps {
             let rm = make_remove_btn("deps", d);
             if let (Some(dc), Some(dst)) = (td.claims.get(d), eval.states.get(d)) {
@@ -1061,7 +1096,11 @@ pub fn render_claim_workbench(
                     ));
                 }
             } else if let Some(ls) = ws.library.index.sources.get(sid) {
-                let bcls = if ls.provenance.is_tainted() { "warning" } else { "muted" };
+                let bcls = if ls.provenance.is_tainted() {
+                    "warning"
+                } else {
+                    "muted"
+                };
                 deps_html.push_str(&format!(
                     r#"<div class="premise-item">
   <div class="link-row">
@@ -1076,7 +1115,11 @@ pub fn render_claim_workbench(
                     prov = ls.provenance.label(),
                 ));
             } else if let Some(ts) = td.sources.sources.get(sid) {
-                let bcls = if ts.provenance.is_tainted() { "warning" } else { "muted" };
+                let bcls = if ts.provenance.is_tainted() {
+                    "warning"
+                } else {
+                    "muted"
+                };
                 deps_html.push_str(&format!(
                     r#"<div class="premise-item">
   <div class="link-row">
@@ -1100,7 +1143,9 @@ pub fn render_claim_workbench(
 
     // 3. Conventions (rendered math symbols with definition tooltip)
     if !doc.frontmatter.conventions.is_empty() {
-        deps_html.push_str(r#"<div class="small muted" style="margin:10px 0 4px">Conventions</div><div>"#);
+        deps_html.push_str(
+            r#"<div class="small muted" style="margin:10px 0 4px">Conventions</div><div>"#,
+        );
         for k in &doc.frontmatter.conventions {
             let rm = make_remove_btn("conventions", k);
             if let Some(cv) = td.conventions.symbols.get(k) {
@@ -1126,7 +1171,9 @@ pub fn render_claim_workbench(
         .filter(|(_, other)| other.frontmatter.deps.iter().any(|x| x == cid_raw))
         .collect();
     if !downstream.is_empty() {
-        deps_html.push_str(r#"<div class="small muted" style="margin:10px 0 4px">Used by (staled on edit)</div>"#);
+        deps_html.push_str(
+            r#"<div class="small muted" style="margin:10px 0 4px">Used by (staled on edit)</div>"#,
+        );
         for (oid, odoc) in downstream {
             deps_html.push_str(&format!(
                 r#"<div class="small" style="margin:3px 0"><a href="/t/{slug}/c/{o}">{t}</a></div>"#,
@@ -1156,7 +1203,9 @@ pub fn render_claim_workbench(
             })
             .collect();
         if !dep_opts.is_empty() {
-            optgroups.push_str(&format!(r#"<optgroup label="Upstream claims">{dep_opts}</optgroup>"#));
+            optgroups.push_str(&format!(
+                r#"<optgroup label="Upstream claims">{dep_opts}</optgroup>"#
+            ));
         }
 
         let mut src_opts = String::new();
@@ -1191,7 +1240,9 @@ pub fn render_claim_workbench(
             }
         }
         if !src_opts.is_empty() {
-            optgroups.push_str(&format!(r#"<optgroup label="Excerpts &amp; sources">{src_opts}</optgroup>"#));
+            optgroups.push_str(&format!(
+                r#"<optgroup label="Excerpts &amp; sources">{src_opts}</optgroup>"#
+            ));
         }
 
         let conv_opts: String = td
@@ -1199,10 +1250,17 @@ pub fn render_claim_workbench(
             .symbols
             .keys()
             .filter(|k| !doc.frontmatter.conventions.contains(*k))
-            .map(|k| format!(r#"<option value="conventions:{k}">{k}</option>"#, k = escape_html(k)))
+            .map(|k| {
+                format!(
+                    r#"<option value="conventions:{k}">{k}</option>"#,
+                    k = escape_html(k)
+                )
+            })
             .collect();
         if !conv_opts.is_empty() {
-            optgroups.push_str(&format!(r#"<optgroup label="Conventions">{conv_opts}</optgroup>"#));
+            optgroups.push_str(&format!(
+                r#"<optgroup label="Conventions">{conv_opts}</optgroup>"#
+            ));
         }
 
         if !optgroups.is_empty() {
@@ -1239,7 +1297,8 @@ pub fn render_claim_workbench(
 </aside>"#
     );
 
-    let body_inner = format!(r#"<div class="shell-3col">{left_rail}{center_pane}{right_rail}</div>"#);
+    let body_inner =
+        format!(r#"<div class="shell-3col">{left_rail}{center_pane}{right_rail}</div>"#);
     page_shell(
         ws,
         td,
@@ -1318,7 +1377,10 @@ pub fn render_notes_workbench(
                 )
             };
             let editor_col = if mode.is_read_only() {
-                format!(r#"<div class="ws-editor-col"><pre class="log-out">{}</pre></div>"#, escape_html(&note.raw_text))
+                format!(
+                    r#"<div class="ws-editor-col"><pre class="log-out">{}</pre></div>"#,
+                    escape_html(&note.raw_text)
+                )
             } else {
                 format!(
                     r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col">
@@ -1398,7 +1460,9 @@ pub fn render_notes_workbench(
         )
     };
 
-    let manuscript_block = if let Some(note) = active_note.filter(|n| n.is_tex || n.slug.ends_with(".typ")) {
+    let manuscript_block = if let Some(note) =
+        active_note.filter(|n| n.is_tex || n.slug.ends_with(".typ"))
+    {
         let rel_path = format!("notes/{}", note.slug);
         let cur_hash = sha256_file(&td.dir.join(&rel_path)).unwrap_or_default();
         let pre = run_manuscript_prechecks(&note.raw_text);
@@ -1407,7 +1471,13 @@ pub fn render_notes_workbench(
             let blist: String = pre
                 .blockers
                 .iter()
-                .map(|b| format!("<li><code>{}</code>: {}</li>", escape_html(&b.code), escape_html(&b.message)))
+                .map(|b| {
+                    format!(
+                        "<li><code>{}</code>: {}</li>",
+                        escape_html(&b.code),
+                        escape_html(&b.message)
+                    )
+                })
                 .collect();
             status_html.push_str(&format!(
                 r#"<div class="alert inline error" style="margin-bottom:8px"><strong>Pre-check blockers:</strong><ul style="margin:4px 0 0 16px;padding:0">{blist}</ul></div>"#
@@ -1481,7 +1551,10 @@ pub fn render_notes_workbench(
                 .keys()
                 .map(|name| {
                     let sel = if name == default_ref { " selected" } else { "" };
-                    format!(r#"<option value="{n}"{sel}>{n}</option>"#, n = escape_html(name))
+                    format!(
+                        r#"<option value="{n}"{sel}>{n}</option>"#,
+                        n = escape_html(name)
+                    )
                 })
                 .collect();
             format!(
@@ -1596,7 +1669,12 @@ pub fn render_ledger_page(
                 "unused".into()
             } else {
                 used.iter()
-                    .map(|u| format!(r#"<a href="/t/{slug}/c/{u}"><code>{u}</code></a>"#, u = escape_html(u)))
+                    .map(|u| {
+                        format!(
+                            r#"<a href="/t/{slug}/c/{u}"><code>{u}</code></a>"#,
+                            u = escape_html(u)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             }
@@ -1623,7 +1701,11 @@ pub fn render_ledger_page(
                     p = escape_html(p)
                 )
             } else {
-                format!("{} (<code>{}</code>)", escape_html(&s.ref_note), escape_html(p))
+                format!(
+                    "{} (<code>{}</code>)",
+                    escape_html(&s.ref_note),
+                    escape_html(p)
+                )
             }
         } else {
             escape_html(&s.ref_note)
@@ -1694,7 +1776,12 @@ pub fn render_routes_page(
     let slug = escape_html(&td.slug);
     let csrf = escape_html(csrf_token);
     let flash_html = flash
-        .map(|m| format!(r#"<div class="alert success" style="margin-bottom:14px">{}</div>"#, escape_html(m)))
+        .map(|m| {
+            format!(
+                r#"<div class="alert success" style="margin-bottom:14px">{}</div>"#,
+                escape_html(m)
+            )
+        })
         .unwrap_or_default();
 
     let mut n_active = 0usize;
@@ -1721,7 +1808,10 @@ pub fn render_routes_page(
         };
         let mut details = String::new();
         if !r.summary.trim().is_empty() {
-            details.push_str(&format!("<div>{}</div>", render_markdown_with_math(&r.summary)));
+            details.push_str(&format!(
+                "<div>{}</div>",
+                render_markdown_with_math(&r.summary)
+            ));
         }
         if !r.obstacle.trim().is_empty() {
             details.push_str(&format!(
@@ -1927,10 +2017,16 @@ pub fn render_runs_page(
         let ne = escape_html(name);
         match cfg {
             DriverConfig::Cli { .. } => {
-                cli_opts.push_str(&format!(r#"<option value="{ne}">{ne} (official CLI)</option>"#));
-                ref_opts.push_str(&format!(r#"<option value="{ne}">{ne} (official CLI)</option>"#));
+                cli_opts.push_str(&format!(
+                    r#"<option value="{ne}">{ne} (official CLI)</option>"#
+                ));
+                ref_opts.push_str(&format!(
+                    r#"<option value="{ne}">{ne} (official CLI)</option>"#
+                ));
             }
-            DriverConfig::OpenAiCompat { base_url, model, .. } => {
+            DriverConfig::OpenAiCompat {
+                base_url, model, ..
+            } => {
                 ref_opts.push_str(&format!(
                     r#"<option value="{ne}">{ne} ({model} @ {base_url})</option>"#,
                     model = escape_html(model),
@@ -2121,7 +2217,8 @@ pub fn render_library_page(
             }
         }
         if ex_items.is_empty() {
-            ex_items.push_str(r#"<div class="small muted" style="padding:4px">No excerpts yet.</div>"#);
+            ex_items
+                .push_str(r#"<div class="small muted" style="padding:4px">No excerpts yet.</div>"#);
         }
         let add_ex_form = if mode.is_read_only() {
             String::new()
@@ -2181,7 +2278,12 @@ pub fn render_library_page(
     // Main area: Live arXiv theorem search OR Local search OR Excerpt Verifier OR Source PDF
     let main_html = if !thm_val.trim().is_empty() {
         let err_html = thm_error
-            .map(|e| format!(r#"<div class="alert error" style="margin-bottom:14px">{}</div>"#, escape_html(e)))
+            .map(|e| {
+                format!(
+                    r#"<div class="alert error" style="margin-bottom:14px">{}</div>"#,
+                    escape_html(e)
+                )
+            })
             .unwrap_or_default();
         let mut cards = String::new();
         for (idx, h) in thm_hits.iter().enumerate() {
@@ -2252,7 +2354,11 @@ pub fn render_library_page(
         let mut rows = String::new();
         for h in search_hits {
             let link = match &h.excerpt_slug {
-                Some(ex) => format!("/library/{}/e/{}", escape_html(&h.source_id), escape_html(ex)),
+                Some(ex) => format!(
+                    "/library/{}/e/{}",
+                    escape_html(&h.source_id),
+                    escape_html(ex)
+                ),
                 None => format!("/library/{}", escape_html(&h.source_id)),
             };
             rows.push_str(&format!(

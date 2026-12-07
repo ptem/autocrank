@@ -150,9 +150,10 @@ fn contains_word_ci(haystack: &str, needle_upper: &str) -> bool {
     while let Some(pos) = h_upper[start..].find(needle_upper) {
         let abs = start + pos;
         let end = abs + needle_upper.len();
-        let before_ok = abs == 0 || !h_bytes[abs - 1].is_ascii_alphanumeric() && h_bytes[abs - 1] != b'_';
-        let after_ok = end == h_bytes.len()
-            || !h_bytes[end].is_ascii_alphanumeric() && h_bytes[end] != b'_';
+        let before_ok =
+            abs == 0 || !h_bytes[abs - 1].is_ascii_alphanumeric() && h_bytes[abs - 1] != b'_';
+        let after_ok =
+            end == h_bytes.len() || !h_bytes[end].is_ascii_alphanumeric() && h_bytes[end] != b'_';
         if before_ok && after_ok {
             return true;
         }
@@ -177,9 +178,7 @@ fn contains_tex_macro(text: &str, macro_name: &str) -> bool {
             .as_bytes()
             .last()
             .is_some_and(|b| b.is_ascii_alphabetic());
-        let after_ok = !last_is_alpha
-            || end == bytes.len()
-            || !bytes[end].is_ascii_alphabetic();
+        let after_ok = !last_is_alpha || end == bytes.len() || !bytes[end].is_ascii_alphabetic();
         if after_ok {
             return true;
         }
@@ -330,15 +329,15 @@ pub fn run_referee_prechecks(
         if doc.frontmatter.conventions.iter().any(|k| k == key) {
             continue;
         }
-        if let Some((ref macro_name, _)) = conv.katex_macro {
-            if contains_tex_macro(&full_math, macro_name) {
-                report.warnings.push(PrecheckFinding {
+        if let Some((ref macro_name, _)) = conv.katex_macro
+            && contains_tex_macro(&full_math, macro_name)
+        {
+            report.warnings.push(PrecheckFinding {
                     code: "unlinked_convention",
                     message: format!(
                         "Uses macro `{macro_name}` from thread convention `{key}`, but `{key}` is not listed in `conventions = [...]` (edits to `{key}` will not invalidate this claim's Merkle hash)."
                     ),
                 });
-            }
         }
     }
 
@@ -374,7 +373,11 @@ mod tests {
         let eval = evaluate_thread(td, &ws.library);
         let rep = run_referee_prechecks(td, &eval, "c1");
         assert!(rep.has_blockers());
-        assert!(rep.blockers.iter().any(|b| b.code == "placeholder_statement"));
+        assert!(
+            rep.blockers
+                .iter()
+                .any(|b| b.code == "placeholder_statement")
+        );
         assert!(rep.blockers.iter().any(|b| b.code == "placeholder_proof"));
 
         // Handwave + TODO should be blocked
@@ -410,7 +413,11 @@ mod tests {
         let td = &ws.threads["t1"];
         let eval = evaluate_thread(td, &ws.library);
         let rep = run_referee_prechecks(td, &eval, "c1");
-        assert!(!rep.has_blockers(), "unexpected blockers: {:?}", rep.blockers);
+        assert!(
+            !rep.has_blockers(),
+            "unexpected blockers: {:?}",
+            rep.blockers
+        );
         assert!(
             rep.warnings.iter().any(|w| w.code == "unlinked_convention"),
             "expected unlinked_convention warning, got {:?}",

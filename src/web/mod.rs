@@ -2,7 +2,9 @@ pub mod assets;
 pub mod views;
 
 use crate::cook::{CookOptions, run_cook};
-use crate::drivers::{PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
+use crate::drivers::{
+    PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
+};
 use crate::library::{
     add_arxiv_source, create_excerpt, fetch_arxiv_preview, find_arxiv_theorems, normalize_arxiv_id,
     search_library, set_excerpt_status, split_excerpt_frontmatter,
@@ -43,6 +45,9 @@ use views::AccessMode;
 
 const MAX_JOBS_RETAINED: usize = 50;
 
+type JobRecord = (Vec<String>, broadcast::Sender<String>);
+type JobStore = (VecDeque<String>, HashMap<String, JobRecord>);
+
 pub struct AppState {
     pub root: PathBuf,
     pub mode: AccessMode,
@@ -50,7 +55,7 @@ pub struct AppState {
     pub allowed_hosts: Vec<String>,
     /// Serializes writes to `.evidence/` across concurrent async checks and web actions.
     pub evidence_lock: AsyncMutex<()>,
-    pub jobs: Mutex<(VecDeque<String>, HashMap<String, (Vec<String>, broadcast::Sender<String>)>)>,
+    pub jobs: Mutex<JobStore>,
 }
 
 fn register_job(state: &AppState, job_id: String) -> broadcast::Sender<String> {
@@ -68,11 +73,11 @@ fn register_job(state: &AppState, job_id: String) -> broadcast::Sender<String> {
 }
 
 fn append_job_line(state: &AppState, job_id: &str, line: String) {
-    if let Ok(mut guard) = state.jobs.lock() {
-        if let Some((buf, tx)) = guard.1.get_mut(job_id) {
-            buf.push(line.clone());
-            let _ = tx.send(line);
-        }
+    if let Ok(mut guard) = state.jobs.lock()
+        && let Some((buf, tx)) = guard.1.get_mut(job_id)
+    {
+        buf.push(line.clone());
+        let _ = tx.send(line);
     }
 }
 
@@ -111,10 +116,14 @@ fn verify_mutation(
         ));
     }
 
-    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        if !state.allowed_hosts.is_empty() && !state.allowed_hosts.iter().any(|h| h == host) {
-            return Err((StatusCode::FORBIDDEN, format!("Disallowed Host header: {host}")));
-        }
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+        && !state.allowed_hosts.is_empty()
+        && !state.allowed_hosts.iter().any(|h| h == host)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Disallowed Host header: {host}"),
+        ));
     }
 
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
@@ -126,21 +135,30 @@ fn verify_mutation(
                     Some(p) => format!("{h}:{p}"),
                     None => h.to_string(),
                 };
-                Some(state.allowed_hosts.is_empty() || state.allowed_hosts.iter().any(|a| a == &hp || a == h))
+                Some(
+                    state.allowed_hosts.is_empty()
+                        || state.allowed_hosts.iter().any(|a| a == &hp || a == h),
+                )
             })
             .unwrap_or(false);
         if !ok {
-            return Err((StatusCode::FORBIDDEN, format!("Cross-origin POST rejected: {origin}")));
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("Cross-origin POST rejected: {origin}"),
+            ));
         }
     }
 
     let hdr_tok = headers
         .get("x-autocrank-csrf")
         .and_then(|v| v.to_str().ok());
-    let matched = hdr_tok == Some(state.csrf_token.as_str())
-        || form_csrf == Some(state.csrf_token.as_str());
+    let matched =
+        hdr_tok == Some(state.csrf_token.as_str()) || form_csrf == Some(state.csrf_token.as_str());
     if !matched {
-        return Err((StatusCode::FORBIDDEN, "Missing or invalid CSRF token".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Missing or invalid CSRF token".into(),
+        ));
     }
 
     Ok(())
@@ -158,7 +176,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/library", get(library_index_handler))
         .route("/library/preview-arxiv", get(library_preview_arxiv_handler))
         .route("/library/{source}", get(library_source_handler))
-        .route("/library/{source}/e/{excerpt}", get(library_excerpt_handler))
+        .route(
+            "/library/{source}/e/{excerpt}",
+            get(library_excerpt_handler),
+        )
         .route("/library/pdf/{source}", get(library_pdf_handler))
         .route("/favicon.svg", get(serve_favicon_svg))
         .route("/apple-touch-icon.png", get(serve_apple_touch_icon))
@@ -178,22 +199,43 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         read_routes
             .route("/threads/new", post(new_thread_handler))
             .route("/library/add-arxiv", post(library_add_arxiv_handler))
-            .route("/library/{source}/excerpts/new", post(library_new_excerpt_handler))
-            .route("/library/{source}/e/{excerpt}/save", post(library_save_excerpt_handler))
-            .route("/library/{source}/e/{excerpt}/verify", post(library_verify_excerpt_handler))
+            .route(
+                "/library/{source}/excerpts/new",
+                post(library_new_excerpt_handler),
+            )
+            .route(
+                "/library/{source}/e/{excerpt}/save",
+                post(library_save_excerpt_handler),
+            )
+            .route(
+                "/library/{source}/e/{excerpt}/verify",
+                post(library_verify_excerpt_handler),
+            )
             .route("/t/{thread}/runs", get(runs_handler))
             .route("/t/{thread}/claims/new", post(new_claim_handler))
             .route("/t/{thread}/notes/new", post(new_note_handler))
             .route("/t/{thread}/routes/add", post(add_route_handler))
             .route("/t/{thread}/routes/update", post(update_route_handler))
             .route("/t/{thread}/c/{claim}/save", post(save_claim_handler))
-            .route("/t/{thread}/c/{claim}/links", post(update_claim_links_handler))
+            .route(
+                "/t/{thread}/c/{claim}/links",
+                post(update_claim_links_handler),
+            )
             .route("/t/{thread}/c/{claim}/run-check", post(run_check_handler))
-            .route("/t/{thread}/c/{claim}/run-referee", post(run_referee_handler))
-            .route("/t/{thread}/c/{claim}/referee", post(record_referee_handler))
+            .route(
+                "/t/{thread}/c/{claim}/run-referee",
+                post(run_referee_handler),
+            )
+            .route(
+                "/t/{thread}/c/{claim}/referee",
+                post(record_referee_handler),
+            )
             .route("/t/{thread}/c/{claim}/verify", post(verify_claim_handler))
             .route("/t/{thread}/notes/save", post(save_note_handler))
-            .route("/t/{thread}/manuscript/verify", post(verify_manuscript_handler))
+            .route(
+                "/t/{thread}/manuscript/verify",
+                post(verify_manuscript_handler),
+            )
             .route("/t/{thread}/compile-pdf", post(compile_pdf_handler))
             .route("/t/{thread}/api/preview", post(preview_claim_handler))
             .route("/t/{thread}/api/preview-md", post(preview_md_handler))
@@ -203,12 +245,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     }
 }
 
-pub async fn serve(
-    root: PathBuf,
-    host: &str,
-    port: u16,
-    mode: AccessMode,
-) -> Result<()> {
+pub async fn serve(root: PathBuf, host: &str, port: u16, mode: AccessMode) -> Result<()> {
     let csrf_token = generate_csrf_token();
     let allowed_hosts = vec![
         format!("{host}:{port}"),
@@ -242,32 +279,50 @@ pub async fn serve(
 // ---------- Static vendored assets ----------
 
 async fn serve_app_css() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], assets::APP_CSS)
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        assets::APP_CSS,
+    )
 }
 async fn serve_favicon_svg() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/svg+xml")], assets::FAVICON_SVG)
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        assets::FAVICON_SVG,
+    )
 }
 async fn serve_favicon_png() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/png")], assets::FAVICON_PNG)
 }
 async fn serve_apple_touch_icon() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/png")], assets::APPLE_TOUCH_ICON)
+    (
+        [(header::CONTENT_TYPE, "image/png")],
+        assets::APPLE_TOUCH_ICON,
+    )
 }
 async fn serve_wordmark_svg() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/svg+xml")], assets::WORDMARK_SVG)
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        assets::WORDMARK_SVG,
+    )
 }
 async fn serve_icon_svg() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/svg+xml")], assets::ICON_SVG)
 }
 async fn serve_htmx() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
         assets::HTMX_JS,
     )
 }
 async fn serve_katex_js() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
         assets::KATEX_JS,
     )
 }
@@ -279,7 +334,10 @@ async fn serve_katex_css() -> impl IntoResponse {
 }
 async fn serve_katex_autorender() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
         assets::KATEX_AUTORENDER_JS,
     )
 }
@@ -320,7 +378,11 @@ async fn thread_workbench_handler(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     let Some(td) = ws.threads.get(&thread) else {
-        return (StatusCode::NOT_FOUND, format!("Thread `{thread}` not found")).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            format!("Thread `{thread}` not found"),
+        )
+            .into_response();
     };
     let eval = evaluate_thread(td, &ws.library);
     let drivers = load_drivers(&state.root).unwrap_or_default();
@@ -434,7 +496,13 @@ async fn ledger_handler(
     let Some(td) = ws.threads.get(&thread) else {
         return (StatusCode::NOT_FOUND, "Thread not found").into_response();
     };
-    Html(views::render_ledger_page(&ws, td, state.mode, &state.csrf_token)).into_response()
+    Html(views::render_ledger_page(
+        &ws,
+        td,
+        state.mode,
+        &state.csrf_token,
+    ))
+    .into_response()
 }
 
 /// Serve local PDFs inline for in-browser viewing (strictly confined to thread dir or repo root).
@@ -463,12 +531,19 @@ async fn pdf_handler(
             .into_response();
     };
     if path.extension().and_then(|e| e.to_str()) != Some("pdf") {
-        return (StatusCode::FORBIDDEN, "Only .pdf files are served on this endpoint").into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            "Only .pdf files are served on this endpoint",
+        )
+            .into_response();
     }
     match fs::read(&path) {
         Ok(bytes) => {
             let mut hdrs = HeaderMap::new();
-            hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
+            hdrs.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/pdf"),
+            );
             hdrs.insert(
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_static("inline"),
@@ -501,7 +576,12 @@ async fn new_claim_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
-    match create_claim_from_title(&state.root, &thread, form.title.trim(), form.slug.as_deref()) {
+    match create_claim_from_title(
+        &state.root,
+        &thread,
+        form.title.trim(),
+        form.slug.as_deref(),
+    ) {
         Ok((slug, _)) => Redirect::to(&format!("/t/{thread}/c/{slug}")).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
@@ -578,7 +658,11 @@ async fn run_referee_handler(
             }
         };
         let Some(td) = ws.threads.get(&thread_bg) else {
-            append_job_line(&state_bg, &jid_bg, format!("[error] unknown thread `{thread_bg}`"));
+            append_job_line(
+                &state_bg,
+                &jid_bg,
+                format!("[error] unknown thread `{thread_bg}`"),
+            );
             return;
         };
         let eval_pre = evaluate_thread(td, &ws.library);
@@ -616,7 +700,10 @@ async fn run_referee_handler(
                 append_job_line(
                     &state_bg,
                     &jid_bg,
-                    format!("[done] verdict=GAP (blocked by pre-check on {})", st.short_hash),
+                    format!(
+                        "[done] verdict=GAP (blocked by pre-check on {})",
+                        st.short_hash
+                    ),
                 );
             }
             return;
@@ -630,7 +717,11 @@ async fn run_referee_handler(
             }
         };
         let Some(drv) = drivers.drivers.get(&driver_bg).cloned() else {
-            append_job_line(&state_bg, &jid_bg, format!("[error] unknown driver `{driver_bg}`"));
+            append_job_line(
+                &state_bg,
+                &jid_bg,
+                format!("[error] unknown driver `{driver_bg}`"),
+            );
             return;
         };
         let prompt = match compose_prompt(&ws, &thread_bg, Some(&claim_bg), PromptRole::Referee) {
@@ -664,7 +755,11 @@ async fn run_referee_handler(
                             recorded_at: Utc::now(),
                         });
                         if let Err(e) = ws_now.save_evidence(&thread_bg, &claim_bg, &ev) {
-                            append_job_line(&state_bg, &jid_bg, format!("[error] save evidence: {e:#}"));
+                            append_job_line(
+                                &state_bg,
+                                &jid_bg,
+                                format!("[error] save evidence: {e:#}"),
+                            );
                             return;
                         }
                         append_job_line(
@@ -679,7 +774,11 @@ async fn run_referee_handler(
                         return;
                     }
                 }
-                append_job_line(&state_bg, &jid_bg, "[error] claim disappeared before save".into());
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    "[error] claim disappeared before save".into(),
+                );
             }
             Err(e) => {
                 append_job_line(&state_bg, &jid_bg, format!("[error] driver failed: {e:#}"));
@@ -799,7 +898,10 @@ async fn run_check_handler(
     append_job_line(
         &state,
         &job_id,
-        format!("[check] starting `{}` on `{thread}/{claim}` ...", form.check_id),
+        format!(
+            "[check] starting `{}` on `{thread}/{claim}` ...",
+            form.check_id
+        ),
     );
 
     let state_bg = state.clone();
@@ -812,7 +914,11 @@ async fn run_check_handler(
         let ws = match Workspace::load(&state_bg.root) {
             Ok(w) => w,
             Err(e) => {
-                append_job_line(&state_bg, &jid_bg, format!("[error] workspace load failed: {e:#}"));
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!("[error] workspace load failed: {e:#}"),
+                );
                 return;
             }
         };
@@ -915,7 +1021,10 @@ async fn record_referee_handler(
     if let Err(e) = ws.save_evidence(&thread, &claim, &ev) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
-    Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Referee%20verdict%20recorded")).into_response()
+    Redirect::to(&format!(
+        "/t/{thread}/c/{claim}?msg=Referee%20verdict%20recorded"
+    ))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -966,7 +1075,10 @@ async fn verify_claim_handler(
     if let Err(e) = ws.save_evidence(&thread, &claim, &ev) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
-    Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Human%20sign-off%20recorded")).into_response()
+    Redirect::to(&format!(
+        "/t/{thread}/c/{claim}?msg=Human%20sign-off%20recorded"
+    ))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1113,10 +1225,10 @@ async fn start_cook_handler(
         let jid_log = jid_bg.clone();
         tokio::spawn(async move {
             while let Ok(line) = rx_store.recv().await {
-                if let Ok(mut guard) = state_log.jobs.lock() {
-                    if let Some((buf, _)) = guard.1.get_mut(&jid_log) {
-                        buf.push(line);
-                    }
+                if let Ok(mut guard) = state_log.jobs.lock()
+                    && let Some((buf, _)) = guard.1.get_mut(&jid_log)
+                {
+                    buf.push(line);
                 }
             }
         });
@@ -1192,12 +1304,11 @@ async fn library_index_handler(
     let Some(td) = default_thread_ref(&ws) else {
         return (StatusCode::NOT_FOUND, "No threads initialized").into_response();
     };
-    let hits = q
-        .q
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| search_library(&state.root, s, None, 50))
-        .unwrap_or_default();
+    let hits =
+        q.q.as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| search_library(&state.root, s, None, 50))
+            .unwrap_or_default();
     let (thm_hits, thm_err) = match q.thm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(tq) => match find_arxiv_theorems(tq, 8).await {
             Ok(list) => (list, None),
@@ -1352,7 +1463,10 @@ async fn library_pdf_handler(
     match fs::read(&path) {
         Ok(bytes) => {
             let mut hdrs = HeaderMap::new();
-            hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
+            hdrs.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/pdf"),
+            );
             hdrs.insert(
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_static("inline"),
@@ -1512,7 +1626,10 @@ async fn library_save_excerpt_handler(
         return (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response();
     }
     if let Err(e) = split_excerpt_frontmatter(&form.raw_text) {
-        return (StatusCode::BAD_REQUEST, format!("Invalid excerpt frontmatter: {e}"))
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid excerpt frontmatter: {e}"),
+        )
             .into_response();
     }
     let path = state
@@ -1558,13 +1675,19 @@ async fn verify_manuscript_handler(
         append_job_line(
             &state_bg,
             &jid_bg,
-            format!("Starting standalone whole-manuscript seam audit on `{thread_bg}/{rel_bg}` via `{driver_bg}`..."),
+            format!(
+                "Starting standalone whole-manuscript seam audit on `{thread_bg}/{rel_bg}` via `{driver_bg}`..."
+            ),
         );
         match Workspace::load(&state_bg.root) {
             Ok(ws) => match verify_manuscript(&ws, &thread_bg, &rel_bg, &driver_bg, false).await {
                 Ok((pre, rec)) => {
                     for w in &pre.warnings {
-                        append_job_line(&state_bg, &jid_bg, format!("[precheck:warn:{}] {}", w.code, w.message));
+                        append_job_line(
+                            &state_bg,
+                            &jid_bg,
+                            format!("[precheck:warn:{}] {}", w.code, w.message),
+                        );
                     }
                     append_job_line(
                         &state_bg,
@@ -1578,14 +1701,22 @@ async fn verify_manuscript_handler(
                         append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
                     }
                     if !rec.summary.trim().is_empty() {
-                        append_job_line(&state_bg, &jid_bg, format!("Summary: {}", rec.summary.trim()));
+                        append_job_line(
+                            &state_bg,
+                            &jid_bg,
+                            format!("Summary: {}", rec.summary.trim()),
+                        );
                     }
                 }
                 Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
             },
             Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
         }
-        append_job_line(&state_bg, &jid_bg, "[done] Reload page to see updated receipt.".into());
+        append_job_line(
+            &state_bg,
+            &jid_bg,
+            "[done] Reload page to see updated receipt.".into(),
+        );
     });
 
     let f_enc = percent_encode_query(&form.file);
@@ -1825,11 +1956,20 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK, "asset failed: {uri}");
-            let ct = r.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+            let ct = r
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
             assert!(ct.contains(expected_ct), "unexpected ct for {uri}: {ct}");
         }
 
-        fs::write(dir.path().join("threads/t1/notes/sample.pdf"), b"%PDF-1.4\n").unwrap();
+        fs::write(
+            dir.path().join("threads/t1/notes/sample.pdf"),
+            b"%PDF-1.4\n",
+        )
+        .unwrap();
         let pdf_resp = ro_app
             .oneshot(
                 Request::builder()
@@ -1850,7 +1990,11 @@ mod tests {
         );
 
         // 5. Async check execution redirects immediately with a job id and persists receipt
-        fs::write(dir.path().join("threads/t1/checks/ok.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(
+            dir.path().join("threads/t1/checks/ok.sh"),
+            "#!/bin/sh\necho ok\n",
+        )
+        .unwrap();
         fs::write(
             dir.path().join("threads/t1/claims/c1.md"),
             "+++\ntitle = \"Claim 1\"\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nTrue.\n",
@@ -1865,8 +2009,16 @@ mod tests {
             .unwrap();
         let resp5 = app.oneshot(req5).await.unwrap();
         assert_eq!(resp5.status(), StatusCode::SEE_OTHER);
-        let loc = resp5.headers().get(header::LOCATION).unwrap().to_str().unwrap();
-        assert!(loc.starts_with("/t/t1/c/c1?job=check-"), "unexpected redirect: {loc}");
+        let loc = resp5
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            loc.starts_with("/t/t1/c/c1?job=check-"),
+            "unexpected redirect: {loc}"
+        );
         // Wait briefly for the spawned check task to persist `.evidence/t1/c1.json`
         for _ in 0..40 {
             if dir.path().join(".evidence/t1/c1.json").is_file() {
@@ -1941,8 +2093,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let html = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec())
-            .unwrap();
+        let html = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
         assert!(html.contains("<h2>Blockers</h2>"));
         assert!(html.contains(r#"href="/t/t1/c/base-lemma""#));
         assert!(html.contains("Base Lemma"));
@@ -1992,8 +2151,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page_resp.status(), StatusCode::OK);
-        let html = String::from_utf8(page_resp.into_body().collect().await.unwrap().to_bytes().to_vec())
-            .unwrap();
+        let html = String::from_utf8(
+            page_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
         assert!(html.contains("Direct sieve"));
         assert!(html.contains("Parity barrier"));
         assert!(html.contains("+ Log route"));
@@ -2019,8 +2186,12 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        assert!(ev_path.is_file(), "precheck should have written GAP evidence receipt");
-        let ev: EvidenceFile = serde_json::from_str(&fs::read_to_string(&ev_path).unwrap()).unwrap();
+        assert!(
+            ev_path.is_file(),
+            "precheck should have written GAP evidence receipt"
+        );
+        let ev: EvidenceFile =
+            serde_json::from_str(&fs::read_to_string(&ev_path).unwrap()).unwrap();
         let rec = ev.referee.expect("referee record missing");
         assert_eq!(rec.verdict, RefereeVerdict::Gap);
         assert_eq!(rec.reviewer, "precheck:deterministic");
@@ -2037,7 +2208,9 @@ mod tests {
             .uri("/t/t1/manuscript/verify")
             .header("host", "127.0.0.1:8765")
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from("csrf=tok&file=paper.tex&driver=nonexistent-driver"))
+            .body(Body::from(
+                "csrf=tok&file=paper.tex&driver=nonexistent-driver",
+            ))
             .unwrap();
         let ms_resp = app.clone().oneshot(ms_req).await.unwrap();
         assert_eq!(ms_resp.status(), StatusCode::SEE_OTHER);
@@ -2061,7 +2234,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(notes_resp.status(), StatusCode::OK);
-        let nhtml = String::from_utf8(notes_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        let nhtml = String::from_utf8(
+            notes_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
         assert!(nhtml.contains("Manuscript seam audit"));
         assert!(nhtml.contains("NEEDS_REVISION"));
         assert!(nhtml.contains("unfinished_marker"));

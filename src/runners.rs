@@ -49,12 +49,13 @@ pub fn parse_lean_signature(stdout: &str, target: &str) -> Option<String> {
     let mut buf = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with(&format!("@{target}")) || trimmed.starts_with(target) {
-            if !trimmed.contains("depends on axioms") && !trimmed.contains("does not depend") {
-                collecting = true;
-                buf.push(trimmed.to_string());
-                continue;
-            }
+        if (trimmed.starts_with(&format!("@{target}")) || trimmed.starts_with(target))
+            && !trimmed.contains("depends on axioms")
+            && !trimmed.contains("does not depend")
+        {
+            collecting = true;
+            buf.push(trimmed.to_string());
+            continue;
         }
         if collecting {
             if trimmed.contains("depends on axioms")
@@ -289,7 +290,10 @@ async fn run_lean_formal_check(
             ));
         };
         let (lc_bin, lc_args): (&str, Vec<&str>) = if bin == "lake" {
-            ("lake", vec!["env", "leanchecker", "--fresh", module.as_str()])
+            (
+                "lake",
+                vec!["env", "leanchecker", "--fresh", module.as_str()],
+            )
         } else {
             ("leanchecker", vec!["--fresh", module.as_str()])
         };
@@ -328,9 +332,8 @@ async fn run_lean_formal_check(
                 sig,
             ));
         }
-        let combined_out = format!(
-            "{stdout}\n[autocrank] leanchecker --fresh {module}: OK\n{lc_stdout}"
-        );
+        let combined_out =
+            format!("{stdout}\n[autocrank] leanchecker --fresh {module}: OK\n{lc_stdout}");
         return Ok((true, 0, combined_out, stderr, Some(axioms), sig));
     }
 
@@ -338,7 +341,11 @@ async fn run_lean_formal_check(
 }
 
 /// Opt-in LaTeX / Typst compilation to PDF (strictly confined to workspace; `-no-shell-escape`).
-pub async fn compile_pdf(ws: &Workspace, thread_slug: &str, rel_source: &str) -> Result<(PathBuf, String)> {
+pub async fn compile_pdf(
+    ws: &Workspace,
+    thread_slug: &str,
+    rel_source: &str,
+) -> Result<(PathBuf, String)> {
     let thread = ws
         .threads
         .get(thread_slug)
@@ -347,10 +354,7 @@ pub async fn compile_pdf(ws: &Workspace, thread_slug: &str, rel_source: &str) ->
     if !src_path.is_file() {
         bail!("source document not found: {}", src_path.display());
     }
-    let ext = src_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
+    let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let cmd_parts = if ext == "typ" {
         match ws.resolve_pdf_compiler(thread) {
             Some(c) if c.first().is_some_and(|b| b.contains("typst")) => c,
@@ -412,7 +416,10 @@ pub async fn compile_pdf(ws: &Workspace, thread_slug: &str, rel_source: &str) ->
     }
     let pdf_path = src_path.with_extension("pdf");
     if !pdf_path.is_file() {
-        bail!("compiler exited 0 but PDF was not created at {}", pdf_path.display());
+        bail!(
+            "compiler exited 0 but PDF was not created at {}",
+            pdf_path.display()
+        );
     }
     Ok((pdf_path, tail_string(&combined, 1500)))
 }

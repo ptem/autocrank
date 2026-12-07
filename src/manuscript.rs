@@ -314,7 +314,10 @@ pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
                 .to_ascii_uppercase();
             verdict = if val.starts_with("PASS") {
                 Some(ManuscriptVerdict::Pass)
-            } else if val.starts_with("NEEDS_REVISION") || val.starts_with("NEEDS-REVISION") || val.starts_with("GAP") {
+            } else if val.starts_with("NEEDS_REVISION")
+                || val.starts_with("NEEDS-REVISION")
+                || val.starts_with("GAP")
+            {
                 Some(ManuscriptVerdict::NeedsRevision)
             } else if val.starts_with("FAIL") || val.starts_with("WRONG") {
                 Some(ManuscriptVerdict::Fail)
@@ -370,7 +373,9 @@ pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
     }
 
     let mut v = verdict.ok_or_else(|| {
-        anyhow!("could not parse `VERDICT: PASS | NEEDS_REVISION | FAIL` from manuscript referee output")
+        anyhow!(
+            "could not parse `VERDICT: PASS | NEEDS_REVISION | FAIL` from manuscript referee output"
+        )
     })?;
     let mut demoted_reason = None;
     if v == ManuscriptVerdict::Pass && !must_fix.is_empty() {
@@ -529,7 +534,11 @@ We still need to resolve [GAP: check boundary case p=3] and check claim_hash bef
         assert!(pre.blockers.iter().any(|b| b.code == "unfinished_marker"));
         assert!(pre.blockers.iter().any(|b| b.code == "metadata_leak"));
         assert!(!pre.blockers.iter().any(|b| b.message.contains("TODO")));
-        assert!(pre.warnings.iter().any(|w| w.code == "unresolved_ref" && w.message.contains("lem:missing")));
+        assert!(
+            pre.warnings
+                .iter()
+                .any(|w| w.code == "unresolved_ref" && w.message.contains("lem:missing"))
+        );
     }
 
     #[test]

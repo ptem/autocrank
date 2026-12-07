@@ -263,8 +263,8 @@ fn derive_claim(
     for raw_ref in &claim.frontmatter.sources {
         let (sid, ex_opt) = parse_source_ref(raw_ref);
         let excerpt_doc = ex_opt.and_then(|ex| library.excerpts.get(sid).and_then(|m| m.get(ex)));
-        let excerpt_verified = excerpt_doc
-            .is_some_and(|d| d.frontmatter.status == ExcerptStatus::Verified);
+        let excerpt_verified =
+            excerpt_doc.is_some_and(|d| d.frontmatter.status == ExcerptStatus::Verified);
 
         if let Some(ex_slug) = ex_opt {
             match excerpt_doc {
@@ -353,19 +353,19 @@ fn derive_claim(
 
     if let Some(ev) = ev {
         for ch in &claim.frontmatter.checks {
-            if let Some(rec) = ev.checks.get(&ch.id) {
-                if is_check_receipt_current(thread, ch, rec, &merkle_hash) {
-                    if !rec.passed {
-                        has_failed_check = true;
-                        if ch.kind == CheckKind::Falsification {
-                            has_failed_falsify = true;
-                        }
-                    } else {
-                        match ch.kind {
-                            CheckKind::Falsification => has_passed_falsification = true,
-                            CheckKind::FormalProof => has_passed_formal = true,
-                            CheckKind::Sanity => {} // explicitly non-proving!
-                        }
+            if let Some(rec) = ev.checks.get(&ch.id)
+                && is_check_receipt_current(thread, ch, rec, &merkle_hash)
+            {
+                if !rec.passed {
+                    has_failed_check = true;
+                    if ch.kind == CheckKind::Falsification {
+                        has_failed_falsify = true;
+                    }
+                } else {
+                    match ch.kind {
+                        CheckKind::Falsification => has_passed_falsification = true,
+                        CheckKind::FormalProof => has_passed_formal = true,
+                        CheckKind::Sanity => {} // explicitly non-proving!
                     }
                 }
             }
@@ -472,7 +472,7 @@ fn derive_claim(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{create_claim, init_workspace, Workspace};
+    use crate::workspace::{Workspace, create_claim, init_workspace};
     use chrono::Utc;
     use tempfile::tempdir;
 
@@ -485,7 +485,9 @@ mod tests {
 
         // Wire lemma-b -> lemma-a
         let b_path = dir.path().join("threads/ko/claims/lemma-b.md");
-        let b_raw = fs::read_to_string(&b_path).unwrap().replace("deps = []", "deps = [\"lemma-a\"]");
+        let b_raw = fs::read_to_string(&b_path)
+            .unwrap()
+            .replace("deps = []", "deps = [\"lemma-a\"]");
         fs::write(&b_path, b_raw).unwrap();
 
         let ws = Workspace::load(dir.path()).unwrap();
@@ -689,11 +691,20 @@ mod tests {
         assert!(!st1.taints.is_empty());
 
         // Verify excerpt side-by-side -> taint clears AND Merkle hash updates!
-        crate::library::set_excerpt_status(dir.path(), "old-book", &ex_slug, ExcerptStatus::Verified)
-            .unwrap();
+        crate::library::set_excerpt_status(
+            dir.path(),
+            "old-book",
+            &ex_slug,
+            ExcerptStatus::Verified,
+        )
+        .unwrap();
         let ws2 = Workspace::load(dir.path()).unwrap();
         let st2 = &evaluate_thread(&ws2.threads["t1"], &ws2.library).states["c1"];
-        assert!(st2.taints.is_empty(), "expected clean after verified excerpt, got {:?}", st2.taints);
+        assert!(
+            st2.taints.is_empty(),
+            "expected clean after verified excerpt, got {:?}",
+            st2.taints
+        );
         assert_ne!(st1.merkle_hash, st2.merkle_hash);
     }
 }

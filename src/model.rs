@@ -42,7 +42,10 @@ pub fn default_runners() -> BTreeMap<String, Vec<String>> {
     m.insert("sage".into(), vec!["sage".into()]);
     m.insert("gp".into(), vec!["gp".into(), "-q".into()]);
     m.insert("sh".into(), vec!["bash".into()]);
-    m.insert("lean".into(), vec!["lake".into(), "env".into(), "lean".into()]);
+    m.insert(
+        "lean".into(),
+        vec!["lake".into(), "env".into(), "lean".into()],
+    );
     m
 }
 

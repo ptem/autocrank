@@ -1,4 +1,6 @@
-use crate::drivers::{DriverConfig, PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
+use crate::drivers::{
+    DriverConfig, PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
+};
 use crate::merkle::evaluate_thread;
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
@@ -172,7 +174,9 @@ pub async fn run_cook(
                     None => {
                         emit(
                             &log_tx,
-                            format!("[cook] step {step}: no active claims need attention; stopping cleanly."),
+                            format!(
+                                "[cook] step {step}: no active claims need attention; stopping cleanly."
+                            ),
                         );
                         break;
                     }
@@ -195,9 +199,13 @@ pub async fn run_cook(
 
         // 1. If untested, run falsification-first step!
         if cur_state == EpistemicState::Untested {
-            emit(&log_tx, format!("[cook] invoking falsify ({}) ...", opts.dev_driver));
+            emit(
+                &log_tx,
+                format!("[cook] invoking falsify ({}) ...", opts.dev_driver),
+            );
             let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
-            let prompt = compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Falsify)?;
+            let prompt =
+                compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Falsify)?;
             let _ = timeout(step_dur, invoke_driver(&dev_drv, &prompt, &wt_dir))
                 .await
                 .context("falsify step timed out")??;
@@ -205,7 +213,11 @@ pub async fn run_cook(
             let _ = run_git(&wt_dir, &["add", "-A"]).await;
             let _ = run_git(
                 &wt_dir,
-                &["commit", "-m", &format!("cook({}): falsify {target_claim}", opts.thread)],
+                &[
+                    "commit",
+                    "-m",
+                    &format!("cook({}): falsify {target_claim}", opts.thread),
+                ],
             )
             .await;
 
@@ -216,17 +228,31 @@ pub async fn run_cook(
                 .checks
                 .clone();
             for ch in checks {
-                emit(&log_tx, format!("[cook] running bound check `{}` ({}) ...", ch.id, ch.kind.label()));
+                emit(
+                    &log_tx,
+                    format!(
+                        "[cook] running bound check `{}` ({}) ...",
+                        ch.id,
+                        ch.kind.label()
+                    ),
+                );
                 let rec = run_bound_check(&ws_after, &opts.thread, &target_claim, &ch.id).await?;
                 emit(
                     &log_tx,
-                    format!("[cook] check `{}` passed={} (exit {})", ch.id, rec.passed, rec.exit_code),
+                    format!(
+                        "[cook] check `{}` passed={} (exit {})",
+                        ch.id, rec.passed, rec.exit_code
+                    ),
                 );
                 if ch.kind == CheckKind::Falsification && !rec.passed {
                     let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
                     let _ = run_git(
                         &wt_dir,
-                        &["commit", "-m", &format!("evidence({}): falsified {target_claim}", opts.thread)],
+                        &[
+                            "commit",
+                            "-m",
+                            &format!("evidence({}): falsified {target_claim}", opts.thread),
+                        ],
                     )
                     .await;
                     emit(
@@ -242,17 +268,28 @@ pub async fn run_cook(
             let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
             let _ = run_git(
                 &wt_dir,
-                &["commit", "-m", &format!("evidence({}): falsify checks {target_claim}", opts.thread)],
+                &[
+                    "commit",
+                    "-m",
+                    &format!("evidence({}): falsify checks {target_claim}", opts.thread),
+                ],
             )
             .await;
             continue;
         }
 
         // 2. Develop step (if RefereeGap or Stale)
-        if matches!(cur_state, EpistemicState::RefereeGap | EpistemicState::Stale) {
-            emit(&log_tx, format!("[cook] invoking develop ({}) ...", opts.dev_driver));
+        if matches!(
+            cur_state,
+            EpistemicState::RefereeGap | EpistemicState::Stale
+        ) {
+            emit(
+                &log_tx,
+                format!("[cook] invoking develop ({}) ...", opts.dev_driver),
+            );
             let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
-            let prompt = compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Develop)?;
+            let prompt =
+                compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Develop)?;
             let _ = timeout(step_dur, invoke_driver(&dev_drv, &prompt, &wt_dir))
                 .await
                 .context("develop step timed out")??;
@@ -260,7 +297,11 @@ pub async fn run_cook(
             let _ = run_git(&wt_dir, &["add", "-A"]).await;
             let _ = run_git(
                 &wt_dir,
-                &["commit", "-m", &format!("cook({}): develop {target_claim}", opts.thread)],
+                &[
+                    "commit",
+                    "-m",
+                    &format!("cook({}): develop {target_claim}", opts.thread),
+                ],
             )
             .await;
         }
@@ -272,11 +313,17 @@ pub async fn run_cook(
             .checks
             .clone();
         for ch in checks {
-            emit(&log_tx, format!("[cook] gate check `{}` ({}) ...", ch.id, ch.kind.label()));
+            emit(
+                &log_tx,
+                format!("[cook] gate check `{}` ({}) ...", ch.id, ch.kind.label()),
+            );
             let rec = run_bound_check(&ws_gate, &opts.thread, &target_claim, &ch.id).await?;
             emit(
                 &log_tx,
-                format!("[cook] check `{}` passed={} (exit {})", ch.id, rec.passed, rec.exit_code),
+                format!(
+                    "[cook] check `{}` passed={} (exit {})",
+                    ch.id, rec.passed, rec.exit_code
+                ),
             );
             if ch.kind == CheckKind::Falsification && !rec.passed {
                 emit(
@@ -286,7 +333,11 @@ pub async fn run_cook(
                 let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
                 let _ = run_git(
                     &wt_dir,
-                    &["commit", "-m", &format!("evidence({}): failed check {target_claim}", opts.thread)],
+                    &[
+                        "commit",
+                        "-m",
+                        &format!("evidence({}): failed check {target_claim}", opts.thread),
+                    ],
                 )
                 .await;
                 return Ok(branch);
@@ -345,11 +396,17 @@ pub async fn run_cook(
                 &claim_hash[..7.min(claim_hash.len())]
             ),
         );
-        let ref_prompt = compose_prompt(&ws_ref, &opts.thread, Some(&target_claim), PromptRole::Referee)?;
+        let ref_prompt = compose_prompt(
+            &ws_ref,
+            &opts.thread,
+            Some(&target_claim),
+            PromptRole::Referee,
+        )?;
         let ref_out = timeout(step_dur, invoke_driver(&ref_drv, &ref_prompt, &wt_dir))
             .await
             .context("referee step timed out")??;
-        let (verdict, notes) = parse_referee_output(&ref_out).unwrap_or((RefereeVerdict::Gap, ref_out));
+        let (verdict, notes) =
+            parse_referee_output(&ref_out).unwrap_or((RefereeVerdict::Gap, ref_out));
 
         let mut ev = ws_ref.threads[&opts.thread]
             .evidence
@@ -389,7 +446,9 @@ pub async fn run_cook(
         if verdict == RefereeVerdict::Pass && opts.claim.is_some() {
             emit(
                 &log_tx,
-                format!("[cook] target claim `{target_claim}` reached RefereedPass; stopping cleanly."),
+                format!(
+                    "[cook] target claim `{target_claim}` reached RefereedPass; stopping cleanly."
+                ),
             );
             break;
         }

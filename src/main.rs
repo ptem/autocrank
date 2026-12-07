@@ -19,7 +19,9 @@ use std::path::PathBuf;
 
 use crate::cook::{CookOptions, run_cook};
 use crate::digest::render_digest;
-use crate::drivers::{PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
+use crate::drivers::{
+    PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
+};
 use crate::library::{
     add_arxiv_source, add_local_pdf, create_excerpt, find_arxiv_theorems, load_library,
     normalize_arxiv_id, search_library, set_excerpt_status,
@@ -222,10 +224,7 @@ enum SourceAction {
         ocr: bool,
     },
     /// Mark an excerpt as human-verified against the source PDF
-    VerifyExcerpt {
-        source: String,
-        excerpt: String,
-    },
+    VerifyExcerpt { source: String, excerpt: String },
     /// Fast deterministic search across excerpts, arXiv .tex sources, and PDF page caches
     Search {
         query: String,
@@ -308,19 +307,13 @@ enum ManuscriptAction {
         skip_prechecks: bool,
     },
     /// Show the latest content-hashed verification status for a manuscript
-    Status {
-        thread: String,
-        path: String,
-    },
+    Status { thread: String, path: String },
 }
 
 #[derive(Subcommand)]
 enum RefereeAction {
     /// Run zero-token deterministic pre-checks (vacuous stubs, handwaves, unlinked conventions)
-    Precheck {
-        thread: String,
-        claim: String,
-    },
+    Precheck { thread: String, claim: String },
     /// Record a verdict manually or parse a fenced `autocrank-verdict` block from stdin
     Record {
         thread: String,
@@ -394,17 +387,20 @@ async fn main() -> Result<()> {
             let root = resolve_root(cli.root)?;
             let (resolved_slug, p) =
                 create_claim_from_title(&root, &thread, &title, slug.as_deref())?;
-            println!("Created claim `{thread}/{resolved_slug}` at {}", p.display());
+            println!(
+                "Created claim `{thread}/{resolved_slug}` at {}",
+                p.display()
+            );
         }
         Commands::Check { thread } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
             let mut total_errors = 0usize;
             for (slug, td) in &ws.threads {
-                if let Some(ref tf) = thread {
-                    if tf != slug {
-                        continue;
-                    }
+                if let Some(ref tf) = thread
+                    && tf != slug
+                {
+                    continue;
                 }
                 let eval = evaluate_thread(td, &ws.library);
                 for d in &eval.diagnostics {
@@ -429,10 +425,10 @@ async fn main() -> Result<()> {
             if json {
                 let mut out = serde_json::Map::new();
                 for (slug, td) in &ws.threads {
-                    if let Some(ref tf) = thread {
-                        if tf != slug {
-                            continue;
-                        }
+                    if let Some(ref tf) = thread
+                        && tf != slug
+                    {
+                        continue;
                     }
                     let eval = evaluate_thread(td, &ws.library);
                     out.insert(slug.clone(), serde_json::to_value(&eval.states)?);
@@ -440,10 +436,10 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
                 for (slug, td) in &ws.threads {
-                    if let Some(ref tf) = thread {
-                        if tf != slug {
-                            continue;
-                        }
+                    if let Some(ref tf) = thread
+                        && tf != slug
+                    {
+                        continue;
                     }
                     let eval = evaluate_thread(td, &ws.library);
                     println!("== Thread: {slug} ({}) ==", td.config.mode);
@@ -479,7 +475,12 @@ async fn main() -> Result<()> {
                 .ok_or_else(|| anyhow!("unknown claim `{thread}/{claim}`"))?;
             let ids: Vec<String> = match check {
                 Some(c) => vec![c],
-                None => doc.frontmatter.checks.iter().map(|c| c.id.clone()).collect(),
+                None => doc
+                    .frontmatter
+                    .checks
+                    .iter()
+                    .map(|c| c.id.clone())
+                    .collect(),
             };
             if ids.is_empty() {
                 bail!("no checks declared on `{thread}/{claim}`");
@@ -655,7 +656,10 @@ async fn main() -> Result<()> {
                     recorded_at: Utc::now(),
                 });
                 ws.save_evidence(&thread, &claim, &ev)?;
-                println!("Referee ({driver}) verdict: {v} on {}\n{notes}", &claim_hash[..7]);
+                println!(
+                    "Referee ({driver}) verdict: {v} on {}\n{notes}",
+                    &claim_hash[..7]
+                );
             }
         },
         Commands::Verify {
@@ -804,7 +808,10 @@ async fn main() -> Result<()> {
                     println!("No matches for `{query}`.");
                 } else {
                     for h in hits {
-                        println!("[{}] {} ({})  {}", h.tier, h.source_id, h.location, h.snippet);
+                        println!(
+                            "[{}] {} ({})  {}",
+                            h.tier, h.source_id, h.location, h.snippet
+                        );
                     }
                 }
             }
@@ -820,12 +827,23 @@ async fn main() -> Result<()> {
                             "{}. [arXiv:{}] {} — {}",
                             i + 1,
                             h.arxiv_id,
-                            if h.theorem_id.is_empty() { "Result" } else { &h.theorem_id },
+                            if h.theorem_id.is_empty() {
+                                "Result"
+                            } else {
+                                &h.theorem_id
+                            },
                             h.title
                         );
                         let compact = h.theorem.replace('\n', " ");
                         let preview: String = compact.chars().take(280).collect();
-                        println!("   {preview}{}", if compact.chars().count() > 280 { "..." } else { "" });
+                        println!(
+                            "   {preview}{}",
+                            if compact.chars().count() > 280 {
+                                "..."
+                            } else {
+                                ""
+                            }
+                        );
                         if !h.arxiv_id.is_empty() {
                             println!("   -> import: autocrank source add {}", h.arxiv_id);
                         }
@@ -972,7 +990,10 @@ async fn main() -> Result<()> {
                     println!("[WARN:{}] {}", w.code, w.message);
                 }
                 if pre.has_blockers() {
-                    bail!("manuscript pre-check failed with {} blocker(s)", pre.blockers.len());
+                    bail!(
+                        "manuscript pre-check failed with {} blocker(s)",
+                        pre.blockers.len()
+                    );
                 }
                 println!(
                     "OK: manuscript pre-checks passed ({} chars / {} budget, {} warning(s)).",
@@ -992,7 +1013,8 @@ async fn main() -> Result<()> {
                 let drv = driver
                     .or_else(|| ws.config.default_referee_driver.clone())
                     .unwrap_or_else(|| "anthropic-api".into());
-                let (pre, receipt) = verify_manuscript(&ws, &thread, &path, &drv, skip_prechecks).await?;
+                let (pre, receipt) =
+                    verify_manuscript(&ws, &thread, &path, &drv, skip_prechecks).await?;
                 println!(
                     "Manuscript `{thread}/{path}` (sha {}) -> {} [{}]",
                     &receipt.file_hash[..7.min(receipt.file_hash.len())],
@@ -1031,13 +1053,19 @@ async fn main() -> Result<()> {
                 let abs = crate::workspace::safe_join(&td.dir, &path)?;
                 let cur_hash = sha256_file(&abs).unwrap_or_default();
                 match load_manuscript_receipt(&root, &thread, &path) {
-                    None => println!("No manuscript verification receipt recorded for `{thread}/{path}`."),
+                    None => println!(
+                        "No manuscript verification receipt recorded for `{thread}/{path}`."
+                    ),
                     Some(rec) => {
                         let fresh = rec.file_hash == cur_hash;
                         println!(
                             "Manuscript `{thread}/{path}`: {} ({}) by {} at {}",
                             rec.verdict,
-                            if fresh { "current" } else { "STALE - edited since verify" },
+                            if fresh {
+                                "current"
+                            } else {
+                                "STALE - edited since verify"
+                            },
                             rec.reviewer,
                             rec.verified_at.format("%Y-%m-%d %H:%M UTC")
                         );

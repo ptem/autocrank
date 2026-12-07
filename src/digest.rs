@@ -12,16 +12,13 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
     }
 
     for (slug, td) in &ws.threads {
-        if let Some(tf) = thread_filter {
-            if tf != slug {
-                continue;
-            }
+        if let Some(tf) = thread_filter
+            && tf != slug
+        {
+            continue;
         }
         let eval = evaluate_thread(td, &ws.library);
-        out.push_str(&format!(
-            "## Thread `{}` — {}\n\n",
-            slug, td.config.title
-        ));
+        out.push_str(&format!("## Thread `{}` — {}\n\n", slug, td.config.title));
         out.push_str(&format!(
             "- **Question:** {}\n- **Verification mode:** `{}`\n- **Tools:** {}\n\n",
             td.config.question,
