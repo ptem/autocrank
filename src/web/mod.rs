@@ -23,8 +23,9 @@ use crate::workspace::{
 use anyhow::Result;
 use axum::{
     Form, Router,
-    extract::{Path as AxPath, Query, State},
+    extract::{Path as AxPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{
         Html, IntoResponse, Redirect, Response,
         sse::{Event, KeepAlive, Sse},
@@ -100,9 +101,63 @@ pub fn generate_csrf_token() -> String {
     hex::encode(buf)
 }
 
+fn is_host_allowed(allowed_hosts: &[String], host: &str) -> bool {
+    if allowed_hosts.is_empty() {
+        return true;
+    }
+    allowed_hosts.iter().any(|a| {
+        a.eq_ignore_ascii_case(host)
+            || (!a.contains(':')
+                && (host.eq_ignore_ascii_case(&format!("{a}:80"))
+                    || host.eq_ignore_ascii_case(&format!("{a}:443"))))
+    })
+}
+
+async fn security_headers_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.allowed_hosts.is_empty()
+        && let Some(host) = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+        && !is_host_allowed(&state.allowed_hosts, host)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            format!("Disallowed Host header: {host}"),
+        )
+            .into_response();
+    }
+
+    let mut resp = next.run(req).await;
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    hdrs.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    hdrs.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    hdrs.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-src 'self'; frame-ancestors 'self'; object-src 'self'; base-uri 'self'; form-action 'self'",
+        ),
+    );
+    resp
+}
+
 /// Strict localhost security check:
 /// 1. Rejects all POSTs in ReadOnly mode (403).
-/// 2. Validates `Host` header against bound host:port.
+/// 2. Validates `Host` header against bound host:port (and any `--allow-host` values).
 /// 3. Validates `Origin` (or `Referer` if present) matches allowed host.
 /// 4. Verifies per-launch CSRF token via `X-Autocrank-Csrf` header OR form field.
 fn verify_mutation(
@@ -118,8 +173,7 @@ fn verify_mutation(
     }
 
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
-        && !state.allowed_hosts.is_empty()
-        && !state.allowed_hosts.iter().any(|h| h == host)
+        && !is_host_allowed(&state.allowed_hosts, host)
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -201,8 +255,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/assets/auto-render.min.js", get(serve_katex_autorender))
         .route("/assets/fonts/{name}", get(serve_katex_font));
 
-    if state.mode.is_read_only() {
-        read_routes.with_state(state)
+    let router = if state.mode.is_read_only() {
+        read_routes
     } else {
         read_routes
             .route("/threads/new", post(new_thread_handler))
@@ -257,20 +311,42 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/t/{thread}/api/preview-md", post(preview_md_handler))
             .route("/t/{thread}/cook", post(start_cook_handler))
             .route("/api/jobs/{job_id}/stream", get(stream_job_handler))
-            .with_state(state)
-    }
+    };
+
+    router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_middleware,
+        ))
+        .with_state(state)
 }
 
-pub async fn serve(root: PathBuf, host: &str, port: u16, mode: AccessMode) -> Result<()> {
+pub async fn serve(
+    root: PathBuf,
+    host: &str,
+    port: u16,
+    mode: AccessMode,
+    extra_allow_hosts: &[String],
+) -> Result<()> {
     let bind_addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     let actual_port = listener.local_addr()?.port();
     let csrf_token = generate_csrf_token();
-    let allowed_hosts = vec![
+    let mut allowed_hosts = vec![
         format!("{host}:{actual_port}"),
         format!("localhost:{actual_port}"),
         format!("127.0.0.1:{actual_port}"),
     ];
+    for extra in extra_allow_hosts {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty()
+            && !allowed_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(trimmed))
+        {
+            allowed_hosts.push(trimmed.to_string());
+        }
+    }
     let state = Arc::new(AppState {
         root: root.canonicalize()?,
         mode,
@@ -1627,15 +1703,18 @@ async fn library_index_handler(
             .filter(|s| !s.trim().is_empty())
             .map(|s| search_library(&state.root, s, None, 50))
             .unwrap_or_default();
-    let (thm_hits, thm_err) = match q.thm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(tq) => match find_arxiv_theorems(tq, 8).await {
-            Ok(list) => (list, None),
-            Err(e) => (Vec::new(), Some(e.to_string())),
-        },
-        None => (Vec::new(), None),
+    let (thm_query, thm_hits, thm_err) = if state.mode.is_read_only() {
+        (None, Vec::new(), None)
+    } else {
+        match q.thm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tq) => match find_arxiv_theorems(tq, 8).await {
+                Ok(list) => (Some(tq), list, None),
+                Err(e) => (Some(tq), Vec::new(), Some(e.to_string())),
+            },
+            None => (None, Vec::new(), None),
+        }
     };
-    let has_search = !q.q.as_deref().unwrap_or("").trim().is_empty()
-        || !q.thm.as_deref().unwrap_or("").trim().is_empty();
+    let has_search = !q.q.as_deref().unwrap_or("").trim().is_empty() || thm_query.is_some();
     let first_src = if !has_search {
         ws.library.index.sources.keys().next().map(|s| s.as_str())
     } else {
@@ -1648,7 +1727,7 @@ async fn library_index_handler(
         None,
         q.q.as_deref(),
         &hits,
-        q.thm.as_deref(),
+        thm_query,
         &thm_hits,
         thm_err.as_deref(),
         q.msg.as_deref(),
@@ -1663,7 +1742,17 @@ struct PreviewArxivQuery {
     id: String,
 }
 
-async fn library_preview_arxiv_handler(Query(q): Query<PreviewArxivQuery>) -> Response {
+async fn library_preview_arxiv_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PreviewArxivQuery>,
+) -> Response {
+    if state.mode.is_read_only() {
+        return (
+            StatusCode::FORBIDDEN,
+            "Outbound arXiv preview is disabled in --read-only mode",
+        )
+            .into_response();
+    }
     match fetch_arxiv_preview(&q.id).await {
         Ok(p) => {
             let authors = if p.authors.is_empty() {
@@ -3075,5 +3164,104 @@ mod tests {
             ws.threads["t1"].claims["c1"].frontmatter.lifecycle,
             Lifecycle::Parked
         );
+    }
+
+    #[tokio::test]
+    async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_headers() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
+
+        let st = Arc::new(AppState {
+            root: root.canonicalize().unwrap(),
+            mode: AccessMode::ReadOnly,
+            csrf_token: String::new(),
+            allowed_hosts: vec!["127.0.0.1:8765".into(), "math.example.com".into()],
+            evidence_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        });
+        let app = build_router(st);
+
+        // 1. Disallowed Host rejected with 403
+        let bad_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1")
+                    .header(header::HOST, "evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+        // 2. Allowed --allow-host succeeds and emits CSP + nosniff + SAMEORIGIN + no-referrer
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/library")
+                    .header(header::HOST, "math.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("SAMEORIGIN")
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let csp = ok_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("frame-src 'self'"));
+        let lib_html = String::from_utf8(
+            ok_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!lib_html.contains("leansearch.net"));
+        assert!(!lib_html.contains("Find arXiv theorems"));
+
+        // 3. Outbound preview-arxiv proxy route is explicitly blocked (403) in ReadOnly mode
+        let proxy_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/library/preview-arxiv?id=2412.04241")
+                    .header(header::HOST, "math.example.com:443")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxy_resp.status(), StatusCode::FORBIDDEN);
     }
 }

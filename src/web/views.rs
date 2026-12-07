@@ -2818,14 +2818,11 @@ pub fn render_library_page(
     let search_sections = if mode.is_static_export() {
         String::new()
     } else {
-        format!(
-            r#"  <div class="rail-section">
-    <div class="rail-head"><span>Local search (offline)</span></div>
-    <form method="get" action="/library" class="quick-add" style="margin-top:0">
-      <input type="text" name="q" value="{qv}" placeholder="Search excerpts, .tex, PDFs..." />
-      <button type="submit">Go</button>
-    </form>
-  </div>
+        let thm_section = if mode.is_read_only() {
+            String::new()
+        } else {
+            format!(
+                r#"
   <div class="rail-section">
     <div class="rail-head"><span>Find arXiv theorems (free)</span></div>
     <form method="get" action="/library" class="quick-add" style="margin-top:0">
@@ -2833,8 +2830,18 @@ pub fn render_library_page(
       <button type="submit">Find</button>
     </form>
   </div>"#,
+                tv = escape_html(thm_val),
+            )
+        };
+        format!(
+            r#"  <div class="rail-section">
+    <div class="rail-head"><span>Local search (offline)</span></div>
+    <form method="get" action="/library" class="quick-add" style="margin-top:0">
+      <input type="text" name="q" value="{qv}" placeholder="Search excerpts, .tex, PDFs..." />
+      <button type="submit">Go</button>
+    </form>
+  </div>{thm_section}"#,
             qv = escape_html(q_val),
-            tv = escape_html(thm_val),
         )
     };
 

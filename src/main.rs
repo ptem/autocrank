@@ -230,9 +230,12 @@ enum Commands {
         host: String,
         #[arg(long, default_value_t = 8765)]
         port: u16,
-        /// Disable all mutating routes and cook controls at the router boundary
+        /// Disable all mutating routes, cook controls, and outbound lookup proxies at the router boundary
         #[arg(long)]
         read_only: bool,
+        /// Additional allowed Host header values (repeatable; e.g. --allow-host math.example.com)
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
     },
     /// Export a self-contained static offline HTML bundle (for GitHub Pages or collaborator sharing)
     Export {
@@ -1515,6 +1518,7 @@ async fn main() -> Result<()> {
             host,
             port,
             read_only,
+            allow_hosts,
         } => {
             let root = resolve_root(cli.root)?;
             let mode = if read_only {
@@ -1522,7 +1526,7 @@ async fn main() -> Result<()> {
             } else {
                 AccessMode::LocalEdit
             };
-            web::serve(root, &host, port, mode).await?;
+            web::serve(root, &host, port, mode, &allow_hosts).await?;
         }
         Commands::Export { out, include_pdfs } => {
             let root = resolve_root(cli.root)?;
