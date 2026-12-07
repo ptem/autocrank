@@ -2,6 +2,7 @@ mod cook;
 mod digest;
 mod drivers;
 mod export;
+mod harness;
 mod library;
 mod manuscript;
 mod markdown;
@@ -23,6 +24,7 @@ use crate::digest::render_digest;
 use crate::drivers::{
     DriverConfig, PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
 };
+use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
     add_arxiv_source, add_local_pdf, add_url_pdf, create_excerpt_with_body, find_arxiv_theorems,
     load_library, normalize_arxiv_id, render_pdf_pages, search_library, set_excerpt_status,
@@ -241,6 +243,38 @@ enum Commands {
         #[arg(long)]
         include_pdfs: bool,
     },
+    /// Scaffold Claude Code and Antigravity repo skills, instructions, and fast hooks
+    SetupHarness {
+        /// Overwrite existing AGENTS.md, CLAUDE.md, skills, and hook configs
+        #[arg(long)]
+        force: bool,
+    },
+    /// Execute a deterministic agent-harness hook (reads JSON payload on stdin)
+    Hook {
+        /// Event handler: claude-pre-edit | claude-post-edit | agy-post-edit
+        #[arg(value_enum)]
+        event: HookEventArg,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HookEventArg {
+    #[value(name = "claude-pre-edit")]
+    ClaudePre,
+    #[value(name = "claude-post-edit")]
+    ClaudePost,
+    #[value(name = "agy-post-edit")]
+    AgyPost,
+}
+
+impl From<HookEventArg> for EditHookEvent {
+    fn from(e: HookEventArg) -> Self {
+        match e {
+            HookEventArg::ClaudePre => EditHookEvent::ClaudePre,
+            HookEventArg::ClaudePost => EditHookEvent::ClaudePost,
+            HookEventArg::AgyPost => EditHookEvent::AgyPost,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -1498,6 +1532,42 @@ async fn main() -> Result<()> {
                 stats.assets,
                 stats.pdfs
             );
+        }
+        Commands::SetupHarness { force } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            let rep = write_harness_files(&root, &ws.config.name, force)?;
+            for p in &rep.written {
+                let rel = p.strip_prefix(&root).unwrap_or(p);
+                println!("Wrote {}", rel.display());
+            }
+            for p in &rep.skipped {
+                let rel = p.strip_prefix(&root).unwrap_or(p);
+                println!(
+                    "Skipped {} (exists; pass --force to overwrite)",
+                    rel.display()
+                );
+            }
+            println!(
+                "Harness pack ready ({} written, {} skipped).",
+                rep.written.len(),
+                rep.skipped.len()
+            );
+        }
+        Commands::Hook { event } => {
+            let mut buf = String::new();
+            let _ = std::io::stdin().read_to_string(&mut buf);
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let out = evaluate_hook(event.into(), &buf, &cwd);
+            if !out.stdout.is_empty() {
+                print!("{}", out.stdout);
+            }
+            if !out.stderr.is_empty() {
+                eprint!("{}", out.stderr);
+            }
+            if out.exit_code != 0 {
+                std::process::exit(out.exit_code);
+            }
         }
     }
 

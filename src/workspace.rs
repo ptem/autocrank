@@ -601,19 +601,8 @@ pub fn init_workspace(
     }
     fs::create_dir_all(root.join("library").join("excerpts"))?;
 
-    // Generate repo-native AGENTS.md (plus CLAUDE.md pointer) so agents living in the repo
-    // know the exact autocrank protocol without manual prompt copying.
-    let agents_md = root.join("AGENTS.md");
-    if !agents_md.exists() {
-        fs::write(&agents_md, default_agents_md(name))?;
-    }
-    let claude_md = root.join("CLAUDE.md");
-    if !claude_md.exists() {
-        fs::write(
-            &claude_md,
-            "Read and follow `AGENTS.md` for all workspace conventions and `autocrank` commands.\n",
-        )?;
-    }
+    // Scaffold repo-native instructions, Claude Code + Antigravity skills, and fast hooks.
+    crate::harness::write_harness_files(root, name, false)?;
 
     create_thread(
         root,
@@ -623,60 +612,6 @@ pub fn init_workspace(
         mode,
     )?;
     Ok(())
-}
-
-pub fn default_agents_md(project_name: &str) -> String {
-    format!(
-        "# {project_name} — Agent Instructions (`autocrank`)\n\n\
-         This repository is managed by `autocrank`. All epistemic claim states are derived from\n\
-         SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.\n\n\
-         ## Hard rules\n\n\
-         1. **Never edit `.evidence/` directly.** Only `autocrank run-check`, `autocrank referee run/record`,\n\
-            `autocrank manuscript verify`, and `autocrank verify` write receipts.\n\
-         2. **Orient cheaply at session start:** run `autocrank context <thread> [claim]` (instead of reading\n\
-            every file manually) and `autocrank check` to see active claims, blockers, conventions, and dead ends.\n\
-         3. **Never self-referee in the same chat session:** if you drafted or edited a claim in the current\n\
-            conversation, do NOT grade your own proof with `autocrank referee record --verdict PASS`. Always\n\
-            shell out to `autocrank referee run <thread> <claim> --driver <driver>` (fresh process, zero chat\n\
-            history) or hand off to a separate fresh chat/subagent.\n\
-         4. **Two-stage funnel (prevent card bloat):** keep rough brainstorming, heuristics, and half-baked\n\
-            hunches in `threads/<thread>/notes/scratch.md` or a claim's unhashed `## Notes` section. Promote to\n\
-            `claims/` via `autocrank new-claim` only once a statement is concrete enough to falsify.\n\
-         5. **Preserve working intuition before ending a chat:** `## Statement`, `## Proof`, and `proof_file`\n\
-            are Merkle-hashed; `## Notes` is excluded. Before closing a long chat, distill key heuristics or\n\
-            open `?` questions into `## Notes` or `notes/scratch.md` so the next session inherits intuition.\n\
-         6. **Use CLI helpers for metadata & links:** follow `threads/<thread>/conventions.toml` and use\n\
-            `autocrank link`, `autocrank convention add`, and `autocrank claim set-lifecycle` instead of\n\
-            hand-editing TOML frontmatter arrays.\n\
-         7. **Honest source provenance & excerpts:** discover verbatim arXiv theorems with\n\
-            `autocrank source find-theorem \"<statement>\"` (free, no API key), register papers via\n\
-            `autocrank source add <arxiv-id|pdf>` (fetches lossless `.tex` for arXiv; tags scans `scanned_pdf`),\n\
-            and search locally with `autocrank source search <query>`. Capture load-bearing statements with\n\
-            `autocrank source add-excerpt <source> \"<title>\" --stdin` and cite as `sources = [\"<source>#<thm>\"]`.\n\
-         8. **Separate check scopes:** tag scripts in claim frontmatter as `falsification` (actively tries to\n\
-            break the claim on boundary/small cases), `sanity` (auxiliary non-proving check), or `formal_proof`\n\
-            (Lean 4 target; set `fresh_checker = true` with `module` for `leanchecker --fresh` replay).\n\
-         9. **Log dead ends and parked routes:** whenever an approach fails or stalls, record the concrete\n\
-            obstruction or counterexample in `threads/<thread>/routes.toml` via `autocrank route add/set`.\n\
-         10. **Whole-manuscript seam check:** before sharing or submitting a `.tex`/`.typ` writeup, run\n\
-             `autocrank manuscript precheck <thread> notes/<paper>.tex` and\n\
-             `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone draft with zero\n\
-             claim-card side context.\n\n\
-         ## Role workflows\n\n\
-         - **Scout (`scout <thread>`):** Run `autocrank context <thread>` first so you do not repeat logged\n\
-           dead ends. Map 3 to 5 candidate approaches in `notes/scratch.md` (registering key ones with\n\
-           `autocrank route add`) with dependencies and cheapest falsification tests. Do not write proofs yet.\n\
-         - **Falsify (`falsify <thread>/<claim>`):** Try to break the claim on small, boundary, or degenerate\n\
-           cases. Write a runnable script under `threads/<thread>/checks/`, bind it with `kind = \"falsification\"`,\n\
-           and run `autocrank run-check <thread> <claim>`.\n\
-         - **Develop (`develop <thread>/<claim>`):** Develop the proof in `## Proof` (or `proof_file` `.tex`,\n\
-           or `formal/*.lean`), then run `autocrank check` and `autocrank run-check <thread> <claim>`. If a prior\n\
-           referee flagged a genuine issue, fix it; if the referee misunderstood a valid step, add an explicit\n\
-           clarifying justification rather than blindly rewriting.\n\
-         - **Referee (`referee <thread>/<claim>` — fresh context ONLY):** Act adversarially as a bug-report-only\n\
-           reviewer (never rewrite the proof). Audit unused hypotheses, expand external definitions against\n\
-           `conventions.toml`, and verify Lean types. Invoke via `autocrank referee run <thread> <claim>`.\n"
-    )
 }
 
 pub fn create_thread(
