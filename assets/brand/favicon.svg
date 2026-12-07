@@ -8,28 +8,26 @@
     </style>
   </defs>
 
-  <!-- Bolder stroke and solid cells tuned for 16px-32px browser tabs -->
+  <!-- Bold auto-loop + pixel-aligned (2,1) Ferrers mark tuned for 16px-32px tabs -->
   <path
     d="M 67.28 110.89 A 47 47 0 1 1 109.60 75.37"
     fill="none"
     stroke="#E85D26"
-    stroke-width="10.5"
+    stroke-width="11.5"
     stroke-linecap="round"
   />
   <path
-    d="M 105.6 89.2 L 122.4 74.6 L 99.6 68.4 Z"
+    d="M 103.5 91.5 L 124.2 74.4 L 97.6 67.2 Z"
     fill="#E85D26"
     stroke="#E85D26"
     stroke-width="2.2"
     stroke-linejoin="round"
   />
 
+  <!-- 3-block (2,1) partition snapped to 16px grid (18x18 blocks, 9-unit gap = >1 full px at 16x16) -->
   <g class="ink" fill="#18181B">
-    <rect x="41.0" y="41.0" width="14" height="14" rx="3.2" />
-    <rect x="58.5" y="41.0" width="14" height="14" rx="3.2" />
-    <rect x="41.0" y="58.5" width="14" height="14" rx="3.2" />
-    <rect x="58.5" y="58.5" width="14" height="14" rx="3.2" />
-    <rect x="41.0" y="76.0" width="14" height="14" rx="3.2" />
+    <rect x="39.0" y="39.0" width="18" height="18" rx="4.0" />
+    <rect x="39.0" y="66.0" width="18" height="18" rx="4.0" />
   </g>
-  <rect x="76.0" y="41.0" width="14" height="14" rx="3.2" fill="#E85D26" />
+  <rect x="66.0" y="39.0" width="18" height="18" rx="4.0" fill="#E85D26" />
 </svg>
