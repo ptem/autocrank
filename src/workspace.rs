@@ -1,0 +1,535 @@
+use crate::model::*;
+use anyhow::{Context, Result, anyhow, bail};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct ThreadData {
+    pub slug: String,
+    pub dir: PathBuf,
+    pub config: ThreadConfig,
+    pub conventions: ConventionsFile,
+    pub sources: SourcesFile,
+    pub claims: BTreeMap<String, ClaimDoc>,
+    pub evidence: BTreeMap<String, EvidenceFile>,
+    pub notes: Vec<NoteDoc>,
+    pub parse_errors: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    pub root: PathBuf,
+    pub config: ProjectConfig,
+    pub threads: BTreeMap<String, ThreadData>,
+}
+
+/// Strictly confine a relative path inside `base` (blocks `..`, root paths, and symlink escapes).
+pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        bail!("absolute path is not allowed: {rel}");
+    }
+    for comp in rel_path.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("path escapes workspace root: {rel}");
+            }
+            _ => {}
+        }
+    }
+    let joined = base.join(rel_path);
+    // If target already exists, canonicalize and verify containment.
+    if joined.exists() {
+        let base_c = base
+            .canonicalize()
+            .with_context(|| format!("canonicalize base {}", base.display()))?;
+        let joined_c = joined
+            .canonicalize()
+            .with_context(|| format!("canonicalize {}", joined.display()))?;
+        if !joined_c.starts_with(&base_c) {
+            bail!("symlink escapes workspace root: {rel}");
+        }
+        return Ok(joined_c);
+    }
+    // Otherwise check nearest existing ancestor.
+    let base_c = base
+        .canonicalize()
+        .with_context(|| format!("canonicalize base {}", base.display()))?;
+    let mut anc = joined.parent();
+    while let Some(p) = anc {
+        if p.exists() {
+            let p_c = p.canonicalize()?;
+            if !p_c.starts_with(&base_c) {
+                bail!("path ancestor escapes workspace root: {rel}");
+            }
+            break;
+        }
+        anc = p.parent();
+    }
+    Ok(joined)
+}
+
+/// Split TOML frontmatter delimited by `+++` (canonical) or `---` from markdown body.
+pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
+    let norm = raw.replace("\r\n", "\n");
+    let (delim, rest) = if let Some(r) = norm.strip_prefix("+++\n") {
+        ("\n+++", r)
+    } else if let Some(r) = norm.strip_prefix("---\n") {
+        ("\n---", r)
+    } else {
+        bail!("missing TOML frontmatter (expected opening `+++` or `---`)");
+    };
+
+    let end = rest
+        .find(delim)
+        .ok_or_else(|| anyhow!("unterminated frontmatter block"))?;
+    let fm_str = &rest[..end];
+    let after = &rest[end + delim.len()..];
+    let body = after.strip_prefix('\n').unwrap_or(after).to_string();
+
+    let fm: ClaimFrontmatter =
+        toml::from_str(fm_str).with_context(|| "invalid TOML frontmatter")?;
+    Ok((fm, body))
+}
+
+/// Partition markdown body into `## Statement`, `## Proof`, and `## Notes` (case-insensitive heading match).
+/// Anything before `## Notes` (including `## Statement`, `## Proof`, or other math sections)
+/// is included in the mathematical payload; `## Notes` is excluded from the Merkle hash.
+pub fn split_body_sections(body: &str) -> (String, String, String) {
+    let mut statement = Vec::new();
+    let mut proof = Vec::new();
+    let mut notes = Vec::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Sec {
+        Pre,
+        Statement,
+        Proof,
+        Notes,
+    }
+    let mut cur = Sec::Pre;
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(h) = trimmed.strip_prefix("## ") {
+            let low = h.trim().to_ascii_lowercase();
+            if low.starts_with("statement") {
+                cur = Sec::Statement;
+                continue;
+            } else if low.starts_with("proof") {
+                cur = Sec::Proof;
+                continue;
+            } else if low.starts_with("notes") {
+                cur = Sec::Notes;
+                continue;
+            }
+        }
+        match cur {
+            Sec::Pre | Sec::Statement => statement.push(line),
+            Sec::Proof => proof.push(line),
+            Sec::Notes => notes.push(line),
+        }
+    }
+
+    (
+        statement.join("\n").trim().to_string(),
+        proof.join("\n").trim().to_string(),
+        notes.join("\n").trim().to_string(),
+    )
+}
+
+pub fn parse_claim_file(raw: &str) -> Result<ClaimDoc> {
+    let (frontmatter, body) = split_frontmatter(raw)?;
+    let (statement_section, proof_section, _notes_section) = split_body_sections(&body);
+    Ok(ClaimDoc {
+        raw_text: raw.to_string(),
+        frontmatter,
+        body,
+        statement_section,
+        proof_section,
+    })
+}
+
+pub fn is_valid_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        && !s.starts_with('-')
+}
+
+impl Workspace {
+    pub fn find_root(start: &Path) -> Result<PathBuf> {
+        let mut cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+        loop {
+            if cur.join("project.toml").is_file() {
+                return Ok(cur);
+            }
+            if !cur.pop() {
+                bail!(
+                    "not inside an autocrank workspace (no project.toml found upward from {})",
+                    start.display()
+                );
+            }
+        }
+    }
+
+    pub fn load(root: &Path) -> Result<Self> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("canonicalize workspace {}", root.display()))?;
+        let proj_path = root.join("project.toml");
+        let proj_str = fs::read_to_string(&proj_path)
+            .with_context(|| format!("read {}", proj_path.display()))?;
+        let config: ProjectConfig =
+            toml::from_str(&proj_str).with_context(|| format!("parse {}", proj_path.display()))?;
+
+        let mut threads = BTreeMap::new();
+        let threads_dir = root.join("threads");
+        if threads_dir.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(&threads_dir)?
+                .filter_map(|e| e.ok())
+                .collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let slug = entry.file_name().to_string_lossy().to_string();
+                if slug.starts_with('.') {
+                    continue;
+                }
+                if !path.join("thread.toml").is_file() {
+                    continue;
+                }
+                let td = Self::load_thread(&root, &slug, &path)?;
+                threads.insert(slug, td);
+            }
+        }
+
+        Ok(Self {
+            root,
+            config,
+            threads,
+        })
+    }
+
+    fn load_thread(root: &Path, slug: &str, dir: &Path) -> Result<ThreadData> {
+        let mut parse_errors = Vec::new();
+        let tc_path = dir.join("thread.toml");
+        let config: ThreadConfig = toml::from_str(
+            &fs::read_to_string(&tc_path)
+                .with_context(|| format!("read {}", tc_path.display()))?,
+        )
+        .with_context(|| format!("parse {}", tc_path.display()))?;
+
+        let conventions = {
+            let p = dir.join("conventions.toml");
+            if p.is_file() {
+                match fs::read_to_string(&p).and_then(|s| {
+                    toml::from_str::<ConventionsFile>(&s)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        parse_errors.push(format!("threads/{slug}/conventions.toml: {e}"));
+                        ConventionsFile::default()
+                    }
+                }
+            } else {
+                ConventionsFile::default()
+            }
+        };
+
+        let sources = {
+            let p = dir.join("sources.toml");
+            if p.is_file() {
+                match fs::read_to_string(&p).and_then(|s| {
+                    toml::from_str::<SourcesFile>(&s)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        parse_errors.push(format!("threads/{slug}/sources.toml: {e}"));
+                        SourcesFile::default()
+                    }
+                }
+            } else {
+                SourcesFile::default()
+            }
+        };
+
+        let mut claims = BTreeMap::new();
+        let claims_dir = dir.join("claims");
+        if claims_dir.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(&claims_dir)?
+                .filter_map(|e| e.ok())
+                .collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let p = entry.path();
+                if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("md") {
+                    continue;
+                }
+                let id = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let rel = format!("threads/{slug}/claims/{id}.md");
+                match fs::read_to_string(&p)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|raw| parse_claim_file(&raw))
+                {
+                    Ok(doc) => {
+                        claims.insert(id, doc);
+                    }
+                    Err(e) => {
+                        parse_errors.push(format!("{rel}: {e}"));
+                    }
+                }
+            }
+        }
+
+        // Load CLI-owned evidence files
+        let mut evidence = BTreeMap::new();
+        let ev_dir = root.join(".evidence").join(slug);
+        if ev_dir.is_dir() {
+            for entry in fs::read_dir(&ev_dir)?.filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let id = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                match fs::read_to_string(&p)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|raw| Ok(serde_json::from_str::<EvidenceFile>(&raw)?))
+                {
+                    Ok(ev) => {
+                        evidence.insert(id, ev);
+                    }
+                    Err(e) => {
+                        parse_errors.push(format!(".evidence/{slug}/{id}.json: {e}"));
+                    }
+                }
+            }
+        }
+
+        // Load thread scratch / reading notes (explicitly outside the epistemic state machine)
+        let mut notes = Vec::new();
+        let notes_dir = dir.join("notes");
+        if notes_dir.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(&notes_dir)?
+                .filter_map(|e| e.ok())
+                .collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if ext != "md" && ext != "tex" {
+                    continue;
+                }
+                let fname = p.file_name().unwrap().to_string_lossy().to_string();
+                let raw_text = fs::read_to_string(&p).unwrap_or_default();
+                notes.push(NoteDoc {
+                    slug: fname,
+                    raw_text,
+                    is_tex: ext == "tex",
+                });
+            }
+        }
+
+        Ok(ThreadData {
+            slug: slug.to_string(),
+            dir: dir.to_path_buf(),
+            config,
+            conventions,
+            sources,
+            claims,
+            evidence,
+            notes,
+            parse_errors,
+        })
+    }
+
+    pub fn evidence_path(&self, thread: &str, claim: &str) -> PathBuf {
+        self.root
+            .join(".evidence")
+            .join(thread)
+            .join(format!("{claim}.json"))
+    }
+
+    pub fn save_evidence(&self, thread: &str, claim: &str, ev: &EvidenceFile) -> Result<()> {
+        let p = self.evidence_path(thread, claim);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = p.with_extension("json.tmp");
+        let data = serde_json::to_string_pretty(ev)?;
+        fs::write(&tmp, data + "\n")?;
+        fs::rename(&tmp, &p)?;
+        Ok(())
+    }
+
+    pub fn resolve_runner(&self, thread: &ThreadData, key: &str) -> Option<Vec<String>> {
+        thread
+            .config
+            .runners
+            .get(key)
+            .or_else(|| self.config.runners.get(key))
+            .cloned()
+    }
+
+    pub fn resolve_pdf_compiler(&self, thread: &ThreadData) -> Option<Vec<String>> {
+        thread
+            .config
+            .pdf_compiler
+            .clone()
+            .or_else(|| self.config.pdf_compiler.clone())
+    }
+}
+
+/// Initialize a clean `autocrank` math research repository with a starter thread.
+pub fn init_workspace(root: &Path, name: &str, thread_slug: &str, mode: VerificationMode) -> Result<()> {
+    if !is_valid_slug(thread_slug) {
+        bail!("invalid thread slug `{thread_slug}` (use lowercase letters, digits, `-`, `_`)");
+    }
+    fs::create_dir_all(root)?;
+    let proj_path = root.join("project.toml");
+    if proj_path.exists() {
+        bail!("workspace already initialized at {}", proj_path.display());
+    }
+
+    let proj = ProjectConfig {
+        name: name.to_string(),
+        description: format!("autocrank mathematics research workspace for {name}"),
+        ..ProjectConfig::default()
+    };
+    fs::write(&proj_path, toml::to_string_pretty(&proj)?)?;
+    fs::create_dir_all(root.join(".evidence"))?;
+
+    let gitignore = root.join(".gitignore");
+    if !gitignore.exists() {
+        fs::write(
+            &gitignore,
+            ".autocrank-worktrees/\n*.aux\n*.log\n*.out\n*.fls\n*.fdb_latexmk\n__pycache__/\n.lake/\n",
+        )?;
+    }
+
+    create_thread(
+        root,
+        thread_slug,
+        &format!("{thread_slug} research thread"),
+        "State the main research question for this thread here.",
+        mode,
+    )?;
+    Ok(())
+}
+
+pub fn create_thread(
+    root: &Path,
+    slug: &str,
+    title: &str,
+    question: &str,
+    mode: VerificationMode,
+) -> Result<()> {
+    if !is_valid_slug(slug) {
+        bail!("invalid thread slug `{slug}`");
+    }
+    let tdir = root.join("threads").join(slug);
+    if tdir.exists() {
+        bail!("thread `{slug}` already exists");
+    }
+    fs::create_dir_all(tdir.join("claims"))?;
+    fs::create_dir_all(tdir.join("checks"))?;
+    fs::create_dir_all(tdir.join("notes"))?;
+    if matches!(mode, VerificationMode::Hybrid | VerificationMode::Formal) {
+        fs::create_dir_all(tdir.join("formal"))?;
+    }
+
+    let tools = match mode {
+        VerificationMode::Informal => vec!["python".into()],
+        VerificationMode::Hybrid => vec!["python".into(), "lean4".into()],
+        VerificationMode::Formal => vec!["lean4".into()],
+    };
+    let tc = ThreadConfig {
+        title: title.to_string(),
+        question: question.to_string(),
+        mode,
+        tools,
+        runners: BTreeMap::new(),
+        pdf_compiler: None,
+    };
+    fs::write(tdir.join("thread.toml"), toml::to_string_pretty(&tc)?)?;
+
+    fs::write(
+        tdir.join("conventions.toml"),
+        "# Thread-scoped notation and conventions. Duplicate symbol keys fail parsing.\n\
+         # Example:\n\
+         # [symbols.q_param]\n\
+         # symbol = \"$q$\"\n\
+         # definition = \"Fix your exact normalization here.\"\n\
+         # katex_macro = [\"\\\\cO\", \"\\\\mathcal{O}\"]\n\n\
+         [symbols]\n",
+    )?;
+
+    fs::write(
+        tdir.join("sources.toml"),
+        "# Load-bearing external papers/preprints with explicit provenance.\n\
+         # provenance: local_pdf | opened_tex | abstract_only | unrefereed_preprint | recalled_unverified\n\n\
+         [sources]\n",
+    )?;
+
+    fs::write(
+        tdir.join("notes").join("scratch.md"),
+        format!(
+            "# Scratch & ideas ({slug})\n\n\
+             Free-form mathematical notes, hunches, and literature summaries.\n\
+             This file sits outside the epistemic state machine; promote solid ideas to `claims/`.\n"
+        ),
+    )?;
+    Ok(())
+}
+
+pub fn create_claim(root: &Path, thread: &str, slug: &str, title: &str) -> Result<PathBuf> {
+    if !is_valid_slug(slug) {
+        bail!("invalid claim slug `{slug}`");
+    }
+    let path = root
+        .join("threads")
+        .join(thread)
+        .join("claims")
+        .join(format!("{slug}.md"));
+    if path.exists() {
+        bail!("claim `{thread}/{slug}` already exists");
+    }
+    let content = format!(
+        "+++\n\
+         title = {:?}\n\
+         lifecycle = \"active\"\n\
+         deps = []\n\
+         conventions = []\n\
+         sources = []\n\
+         checks = []\n\
+         +++\n\n\
+         ## Statement\n\n\
+         State the precise claim, objects, maps, and reduction to the known classical case.\n\n\
+         ## Proof\n\n\
+         Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
+         ## Notes\n\n\
+         Working notes, cheapest falsification idea, and most likely failure mode.\n\
+         Edits under `## Notes` do not invalidate the Merkle hash.\n",
+        title
+    );
+    fs::write(&path, content)?;
+    Ok(path)
+}

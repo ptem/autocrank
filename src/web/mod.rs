@@ -1,0 +1,944 @@
+pub mod assets;
+pub mod views;
+
+use crate::cook::{CookOptions, run_cook};
+use crate::drivers::{PromptRole, compose_prompt, load_drivers, parse_referee_output};
+use crate::markdown::{escape_html, render_markdown_with_math};
+use crate::merkle::{evaluate_thread, sha256_bytes};
+use crate::model::*;
+use crate::runners::{compile_pdf, run_bound_check};
+use crate::workspace::{Workspace, create_claim, is_valid_slug, safe_join, split_frontmatter};
+use anyhow::Result;
+use axum::{
+    Form, Router,
+    extract::{Path as AxPath, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{
+        Html, IntoResponse, Redirect, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post},
+};
+use chrono::Utc;
+use futures_core::Stream;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::ReceiverStream;
+use url::Url;
+use views::AccessMode;
+
+pub struct AppState {
+    pub root: PathBuf,
+    pub mode: AccessMode,
+    pub csrf_token: String,
+    pub allowed_hosts: Vec<String>,
+    pub jobs: Mutex<HashMap<String, (Vec<String>, broadcast::Sender<String>)>>,
+}
+
+pub fn generate_csrf_token() -> String {
+    let mut buf = [0u8; 24];
+    getrandom::fill(&mut buf).expect("OS RNG failed");
+    hex::encode(buf)
+}
+
+/// Strict localhost security check:
+/// 1. Rejects all POSTs in ReadOnly mode (403).
+/// 2. Validates `Host` header against bound host:port.
+/// 3. Validates `Origin` (or `Referer` if present) matches allowed host.
+/// 4. Verifies per-launch CSRF token via `X-Autocrank-Csrf` header OR form field.
+fn verify_mutation(
+    state: &AppState,
+    headers: &HeaderMap,
+    form_csrf: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    if state.mode.is_read_only() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Server is running in --read-only mode".into(),
+        ));
+    }
+
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if !state.allowed_hosts.is_empty() && !state.allowed_hosts.iter().any(|h| h == host) {
+            return Err((StatusCode::FORBIDDEN, format!("Disallowed Host header: {host}")));
+        }
+    }
+
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let ok = Url::parse(origin)
+            .ok()
+            .and_then(|u| {
+                let h = u.host_str()?;
+                let hp = match u.port() {
+                    Some(p) => format!("{h}:{p}"),
+                    None => h.to_string(),
+                };
+                Some(state.allowed_hosts.is_empty() || state.allowed_hosts.iter().any(|a| a == &hp || a == h))
+            })
+            .unwrap_or(false);
+        if !ok {
+            return Err((StatusCode::FORBIDDEN, format!("Cross-origin POST rejected: {origin}")));
+        }
+    }
+
+    let hdr_tok = headers
+        .get("x-autocrank-csrf")
+        .and_then(|v| v.to_str().ok());
+    let matched = hdr_tok == Some(state.csrf_token.as_str())
+        || form_csrf == Some(state.csrf_token.as_str());
+    if !matched {
+        return Err((StatusCode::FORBIDDEN, "Missing or invalid CSRF token".into()));
+    }
+
+    Ok(())
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let read_routes = Router::new()
+        .route("/", get(index_redirect))
+        .route("/t/{thread}", get(queue_handler))
+        .route("/t/{thread}/c/{claim}", get(workbench_handler))
+        .route("/t/{thread}/notes", get(notes_handler))
+        .route("/t/{thread}/ledger", get(ledger_handler))
+        .route("/t/{thread}/pdf/{*path}", get(pdf_handler))
+        .route("/t/{thread}/api/prompt", get(prompt_handler))
+        .route("/assets/app.css", get(serve_app_css))
+        .route("/assets/htmx.min.js", get(serve_htmx))
+        .route("/assets/katex.min.js", get(serve_katex_js))
+        .route("/assets/katex.min.css", get(serve_katex_css))
+        .route("/assets/auto-render.min.js", get(serve_katex_autorender))
+        .route("/assets/fonts/{name}", get(serve_katex_font));
+
+    if state.mode.is_read_only() {
+        read_routes.with_state(state)
+    } else {
+        read_routes
+            .route("/t/{thread}/runs", get(runs_handler))
+            .route("/t/{thread}/claims/new", post(new_claim_handler))
+            .route("/t/{thread}/c/{claim}/save", post(save_claim_handler))
+            .route("/t/{thread}/c/{claim}/run-check", post(run_check_handler))
+            .route("/t/{thread}/c/{claim}/referee", post(record_referee_handler))
+            .route("/t/{thread}/c/{claim}/verify", post(verify_claim_handler))
+            .route("/t/{thread}/notes/save", post(save_note_handler))
+            .route("/t/{thread}/compile-pdf", post(compile_pdf_handler))
+            .route("/t/{thread}/api/preview", post(preview_claim_handler))
+            .route("/t/{thread}/api/preview-md", post(preview_md_handler))
+            .route("/t/{thread}/cook", post(start_cook_handler))
+            .route("/api/jobs/{job_id}/stream", get(stream_job_handler))
+            .with_state(state)
+    }
+}
+
+pub async fn serve(
+    root: PathBuf,
+    host: &str,
+    port: u16,
+    mode: AccessMode,
+) -> Result<()> {
+    let csrf_token = generate_csrf_token();
+    let allowed_hosts = vec![
+        format!("{host}:{port}"),
+        format!("localhost:{port}"),
+        format!("127.0.0.1:{port}"),
+    ];
+    let state = Arc::new(AppState {
+        root: root.canonicalize()?,
+        mode,
+        csrf_token,
+        allowed_hosts,
+        jobs: Mutex::new(HashMap::new()),
+    });
+
+    let app = build_router(state);
+    let addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    println!(
+        "autocrank server listening on http://{addr} ({})",
+        if mode.is_read_only() {
+            "READ-ONLY"
+        } else {
+            "local edit + CSRF protected"
+        }
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+// ---------- Static vendored assets ----------
+
+async fn serve_app_css() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], assets::APP_CSS)
+}
+async fn serve_htmx() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        assets::HTMX_JS,
+    )
+}
+async fn serve_katex_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        assets::KATEX_JS,
+    )
+}
+async fn serve_katex_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        assets::KATEX_CSS,
+    )
+}
+async fn serve_katex_autorender() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        assets::KATEX_AUTORENDER_JS,
+    )
+}
+async fn serve_katex_font(AxPath(name): AxPath<String>) -> Response {
+    match assets::katex_font(&name) {
+        Some(bytes) => ([(header::CONTENT_TYPE, "font/woff2")], bytes).into_response(),
+        None => (StatusCode::NOT_FOUND, "font not found").into_response(),
+    }
+}
+
+// ---------- Read routes ----------
+
+async fn index_redirect(State(state): State<Arc<AppState>>) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if let Some(first) = ws.threads.keys().next() {
+        Redirect::temporary(&format!("/t/{first}")).into_response()
+    } else {
+        Html("<h1>autocrank</h1><p>No threads found. Run <code>autocrank new-thread &lt;slug&gt;</code>.</p>").into_response()
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct QueueQuery {
+    filter: Option<String>,
+    inactive: Option<String>,
+}
+
+async fn queue_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    Query(q): Query<QueueQuery>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (StatusCode::NOT_FOUND, format!("Thread `{thread}` not found")).into_response();
+    };
+    let eval = evaluate_thread(td);
+    let html = views::render_queue_page(
+        &ws,
+        td,
+        &eval,
+        q.filter.as_deref().unwrap_or("all"),
+        q.inactive.is_some(),
+        state.mode,
+        &state.csrf_token,
+    );
+    Html(html).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct FlashQuery {
+    msg: Option<String>,
+}
+
+async fn workbench_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Query(q): Query<FlashQuery>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
+    };
+    if !td.claims.contains_key(&claim) {
+        return (StatusCode::NOT_FOUND, "Claim not found").into_response();
+    }
+    let eval = evaluate_thread(td);
+    let html = views::render_workbench_page(
+        &ws,
+        td,
+        &eval,
+        &claim,
+        q.msg.as_deref(),
+        state.mode,
+        &state.csrf_token,
+    );
+    Html(html).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct NotesQuery {
+    file: Option<String>,
+    msg: Option<String>,
+}
+
+async fn notes_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    Query(q): Query<NotesQuery>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
+    };
+    let html = views::render_notes_page(
+        &ws,
+        td,
+        q.file.as_deref(),
+        q.msg.as_deref(),
+        state.mode,
+        &state.csrf_token,
+    );
+    Html(html).into_response()
+}
+
+async fn ledger_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
+    };
+    Html(views::render_ledger_page(&ws, td, state.mode, &state.csrf_token)).into_response()
+}
+
+/// Serve local PDFs inline for in-browser viewing (strictly confined to thread dir or repo root).
+async fn pdf_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, rel)): AxPath<(String, String)>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
+    };
+    let clean = rel.trim_start_matches('/');
+    let resolved = safe_join(&td.dir, clean)
+        .ok()
+        .filter(|p| p.is_file())
+        .or_else(|| safe_join(&ws.root, clean).ok().filter(|p| p.is_file()));
+
+    let Some(path) = resolved else {
+        return (
+            StatusCode::NOT_FOUND,
+            "PDF not found (compile the .tex/.typ source first if not yet generated)",
+        )
+            .into_response();
+    };
+    if path.extension().and_then(|e| e.to_str()) != Some("pdf") {
+        return (StatusCode::FORBIDDEN, "Only .pdf files are served on this endpoint").into_response();
+    }
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
+            hdrs.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("inline"),
+            );
+            (hdrs, bytes).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PromptQuery {
+    claim: Option<String>,
+    role: String,
+}
+
+async fn prompt_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    Query(q): Query<PromptQuery>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let role = match PromptRole::from_str(&q.role) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    match compose_prompt(&ws, &thread, q.claim.as_deref(), role) {
+        Ok(txt) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], txt).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+// ---------- Mutating routes (CSRF + Origin/Host protected; omitted in --read-only) ----------
+
+#[derive(Deserialize)]
+struct NewClaimForm {
+    csrf: String,
+    slug: String,
+    title: String,
+}
+
+async fn new_claim_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<NewClaimForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    match create_claim(&state.root, &thread, form.slug.trim(), form.title.trim()) {
+        Ok(_) => Redirect::to(&format!("/t/{thread}/c/{}", form.slug.trim())).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveClaimForm {
+    csrf: String,
+    expected_sha256: String,
+    raw_text: String,
+}
+
+async fn save_claim_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<SaveClaimForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+    }
+    // Validate frontmatter BEFORE writing to disk!
+    if let Err(e) = split_frontmatter(&form.raw_text) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Refusing to save invalid claim frontmatter: {e}"),
+        )
+            .into_response();
+    }
+    let path = state
+        .root
+        .join("threads")
+        .join(&thread)
+        .join("claims")
+        .join(format!("{claim}.md"));
+    if let Ok(existing) = fs::read(&path) {
+        let cur_sha = sha256_bytes(&existing);
+        if cur_sha != form.expected_sha256 {
+            return (
+                StatusCode::CONFLICT,
+                "File changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering.",
+            )
+                .into_response();
+        }
+    }
+    if let Err(e) = fs::write(&path, form.raw_text.replace("\r\n", "\n")) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Saved")).into_response()
+}
+
+#[derive(Deserialize)]
+struct PreviewForm {
+    raw_text: String,
+}
+
+async fn preview_claim_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<PreviewForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, None) {
+        return e.into_response();
+    }
+    match split_frontmatter(&form.raw_text) {
+        Ok((_, body)) => {
+            let html = render_markdown_with_math(&body);
+            Html(format!(r#"<div class="prose">{html}</div>"#)).into_response()
+        }
+        Err(e) => Html(format!(
+            r#"<div class="alert error">Frontmatter parse error: {}</div>"#,
+            escape_html(&e.to_string())
+        ))
+        .into_response(),
+    }
+}
+
+async fn preview_md_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<PreviewForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, None) {
+        return e.into_response();
+    }
+    Html(render_markdown_with_math(&form.raw_text)).into_response()
+}
+
+#[derive(Deserialize)]
+struct RunCheckForm {
+    csrf: String,
+    check_id: String,
+}
+
+async fn run_check_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<RunCheckForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    match run_bound_check(&ws, &thread, &claim, &form.check_id).await {
+        Ok(rec) => {
+            let msg = if rec.passed {
+                format!("Check%20{}%20PASSED", form.check_id)
+            } else {
+                format!("Check%20{}%20FAILED", form.check_id)
+            };
+            Redirect::to(&format!("/t/{thread}/c/{claim}?msg={msg}")).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RecordRefereeForm {
+    csrf: String,
+    verdict: String,
+    reviewer: String,
+    notes: String,
+}
+
+async fn record_referee_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<RecordRefereeForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
+    };
+    if !td.claims.contains_key(&claim) {
+        return (StatusCode::NOT_FOUND, "Claim not found").into_response();
+    }
+    let (verdict, notes) = if form.verdict.eq_ignore_ascii_case("AUTO") {
+        match parse_referee_output(&form.notes) {
+            Ok(pair) => pair,
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        }
+    } else {
+        let v = match form.verdict.to_ascii_uppercase().as_str() {
+            "PASS" => RefereeVerdict::Pass,
+            "GAP" => RefereeVerdict::Gap,
+            "FAIL" => RefereeVerdict::Fail,
+            _ => return (StatusCode::BAD_REQUEST, "Invalid verdict").into_response(),
+        };
+        (v, form.notes.trim().to_string())
+    };
+
+    let eval = evaluate_thread(td);
+    let claim_hash = eval.states[&claim].merkle_hash.clone();
+    let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+    ev.referee = Some(RefereeRecord {
+        verdict,
+        claim_hash,
+        reviewer: form.reviewer.trim().to_string(),
+        notes,
+        recorded_at: Utc::now(),
+    });
+    if let Err(e) = ws.save_evidence(&thread, &claim, &ev) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Referee%20verdict%20recorded")).into_response()
+}
+
+#[derive(Deserialize)]
+struct VerifyForm {
+    csrf: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn verify_claim_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<VerifyForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
+    };
+    let eval = evaluate_thread(td);
+    let Some(st) = eval.states.get(&claim) else {
+        return (StatusCode::NOT_FOUND, "Claim not found").into_response();
+    };
+    let mut warnings = st.taints.clone();
+    if !st.referee_current {
+        warnings.push("no current referee pass".into());
+    }
+    if st.has_failed_check {
+        warnings.push("failed check present".into());
+    }
+    let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+    ev.human_signoff = Some(HumanSignoff {
+        claim_hash: st.merkle_hash.clone(),
+        note: form.note.trim().to_string(),
+        signed_at: Utc::now(),
+        had_override_warnings: warnings,
+    });
+    if let Err(e) = ws.save_evidence(&thread, &claim, &ev) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Human%20sign-off%20recorded")).into_response()
+}
+
+#[derive(Deserialize)]
+struct SaveNoteForm {
+    csrf: String,
+    file: String,
+    raw_text: String,
+}
+
+async fn save_note_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<SaveNoteForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let notes_dir = state.root.join("threads").join(&thread).join("notes");
+    let path = match safe_join(&notes_dir, &form.file) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    if let Err(e) = fs::write(&path, form.raw_text.replace("\r\n", "\n")) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Redirect::to(&format!("/t/{thread}/notes?file={}&msg=Saved", form.file)).into_response()
+}
+
+#[derive(Deserialize)]
+struct CompilePdfForm {
+    source: String,
+}
+
+async fn compile_pdf_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<CompilePdfForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, None) {
+        return e.into_response();
+    }
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    match compile_pdf(&ws, &thread, &form.source).await {
+        Ok((pdf, _)) => Html(format!(
+            r#"<span style="color:var(--success)">Compiled {} cleanly. Reload iframe to refresh.</span>"#,
+            escape_html(pdf.file_name().unwrap_or_default().to_string_lossy().as_ref())
+        ))
+        .into_response(),
+        Err(e) => Html(format!(
+            r#"<span style="color:var(--error)">{}</span>"#,
+            escape_html(&e.to_string())
+        ))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RunsQuery {
+    job: Option<String>,
+}
+
+async fn runs_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    Query(q): Query<RunsQuery>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
+    };
+    let drivers = load_drivers(&state.root).unwrap_or_default();
+    Html(views::render_runs_page(
+        &ws,
+        td,
+        &drivers,
+        q.job.as_deref(),
+        state.mode,
+        &state.csrf_token,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct StartCookForm {
+    csrf: String,
+    claim: Option<String>,
+    max_steps: usize,
+    timeout_mins: u64,
+    dev_driver: String,
+    referee_driver: String,
+}
+
+async fn start_cook_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<StartCookForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let job_id = format!("cook-{}", Utc::now().timestamp_millis());
+    let (tx, _) = broadcast::channel::<String>(256);
+    {
+        let mut guard = state.jobs.lock().unwrap();
+        guard.insert(job_id.clone(), (Vec::new(), tx.clone()));
+    }
+
+    let opts = CookOptions {
+        thread: thread.clone(),
+        claim: form.claim.filter(|s| !s.trim().is_empty()),
+        max_steps: form.max_steps.clamp(1, 12),
+        step_timeout_secs: form.timeout_mins.clamp(1, 60) * 60,
+        dev_driver: form.dev_driver,
+        referee_driver: form.referee_driver,
+    };
+
+    let state_bg = state.clone();
+    let jid_bg = job_id.clone();
+    tokio::spawn(async move {
+        let mut rx_store = tx.subscribe();
+        let state_log = state_bg.clone();
+        let jid_log = jid_bg.clone();
+        tokio::spawn(async move {
+            while let Ok(line) = rx_store.recv().await {
+                if let Ok(mut guard) = state_log.jobs.lock() {
+                    if let Some((buf, _)) = guard.get_mut(&jid_log) {
+                        buf.push(line);
+                    }
+                }
+            }
+        });
+
+        match run_cook(&state_bg.root, opts, Some(tx.clone())).await {
+            Ok(branch) => {
+                let _ = tx.send(format!("[done] branch={branch}"));
+            }
+            Err(e) => {
+                let _ = tx.send(format!("[error] {e:#}"));
+            }
+        }
+    });
+
+    Redirect::to(&format!("/t/{thread}/runs?job={job_id}")).into_response()
+}
+
+async fn stream_job_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(job_id): AxPath<String>,
+) -> Response {
+    let (history, mut rx) = {
+        let guard = state.jobs.lock().unwrap();
+        match guard.get(&job_id) {
+            Some((buf, tx)) => (buf.clone(), tx.subscribe()),
+            None => return (StatusCode::NOT_FOUND, "Job not found").into_response(),
+        }
+    };
+
+    let (mpsc_tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
+    tokio::spawn(async move {
+        for line in history {
+            if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
+                return;
+            }
+        }
+        while let Ok(line) = rx.recv().await {
+            if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+        Box::pin(ReceiverStream::new(mpsc_rx));
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::{create_claim, init_workspace};
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn csrf_and_readonly_boundaries_are_enforced() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+
+        // 1. LocalEdit rejects POST without CSRF token
+        let st = Arc::new(AppState {
+            root: dir.path().canonicalize().unwrap(),
+            mode: AccessMode::LocalEdit,
+            csrf_token: "secret-token-123".into(),
+            allowed_hosts: vec!["127.0.0.1:8765".into()],
+            jobs: Mutex::new(HashMap::new()),
+        });
+        let app = build_router(st.clone());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/t/t1/claims/new")
+            .header("host", "127.0.0.1:8765")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("csrf=wrong&slug=c2&title=Claim2"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Cross-origin POST is rejected even with valid CSRF token
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/t/t1/claims/new")
+            .header("host", "127.0.0.1:8765")
+            .header("origin", "https://evil.example")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("csrf=secret-token-123&slug=c2&title=Claim2"))
+            .unwrap();
+        let resp2 = app.clone().oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+
+        // 3. ReadOnly mode omits mutating & runs routes completely
+        let ro_st = Arc::new(AppState {
+            root: dir.path().canonicalize().unwrap(),
+            mode: AccessMode::ReadOnly,
+            csrf_token: String::new(),
+            allowed_hosts: vec![],
+            jobs: Mutex::new(HashMap::new()),
+        });
+        let ro_app = build_router(ro_st);
+        let req3 = Request::builder()
+            .method("GET")
+            .uri("/t/t1/runs")
+            .body(Body::empty())
+            .unwrap();
+        let resp3 = ro_app.clone().oneshot(req3).await.unwrap();
+        assert_eq!(resp3.status(), StatusCode::NOT_FOUND);
+
+        // Read-only queue renders cleanly and does not link to /runs
+        let req4 = Request::builder()
+            .method("GET")
+            .uri("/t/t1")
+            .body(Body::empty())
+            .unwrap();
+        let resp4 = ro_app.clone().oneshot(req4).await.unwrap();
+        assert_eq!(resp4.status(), StatusCode::OK);
+        let body = resp4.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("Claim 1"));
+        assert!(!html.contains("/runs"));
+
+        // 4. Vendored offline assets & inline PDF route
+        for (uri, expected_ct) in [
+            ("/assets/htmx.min.js", "application/javascript"),
+            ("/assets/katex.min.js", "application/javascript"),
+            ("/assets/katex.min.css", "text/css"),
+            ("/assets/fonts/KaTeX_Main-Regular.woff2", "font/woff2"),
+        ] {
+            let r = ro_app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "asset failed: {uri}");
+            let ct = r.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+            assert!(ct.contains(expected_ct), "unexpected ct for {uri}: {ct}");
+        }
+
+        fs::write(dir.path().join("threads/t1/notes/sample.pdf"), b"%PDF-1.4\n").unwrap();
+        let pdf_resp = ro_app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/pdf/notes/sample.pdf")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pdf_resp.status(), StatusCode::OK);
+        assert_eq!(
+            pdf_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/pdf"
+        );
+        assert_eq!(
+            pdf_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "inline"
+        );
+    }
+}

@@ -1,0 +1,338 @@
+use crate::merkle::{evaluate_thread, sha256_file};
+use crate::model::*;
+use crate::workspace::{Workspace, safe_join};
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Instant;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
+
+/// Parse Lean 4 `#print axioms <Target>` output and verify every axiom is standard.
+pub fn parse_and_validate_lean_axioms(stdout: &str, target: &str) -> Result<(Vec<String>, bool)> {
+    // Lean 4 prints either:
+    //   `'Foo.bar' depends on axioms: [propext, Classical.choice, Quot.sound]`
+    // or:
+    //   `'Foo.bar' does not depend on any axioms`
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("does not depend on any axioms") {
+            return Ok((vec![], true));
+        }
+        if let Some(idx) = trimmed.find("depends on axioms:") {
+            let rest = trimmed[idx + "depends on axioms:".len()..].trim();
+            let inner = rest.trim_start_matches('[').trim_end_matches(']');
+            let axioms: Vec<String> = inner
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let valid = axioms
+                .iter()
+                .all(|a| ALLOWED_LEAN_AXIOMS.contains(&a.as_str()));
+            return Ok((axioms, valid));
+        }
+    }
+    Err(anyhow!(
+        "could not find `#print axioms` output for `{target}` in Lean stdout"
+    ))
+}
+
+/// Extract `#check @<Target>` signature line from Lean output.
+pub fn parse_lean_signature(stdout: &str, target: &str) -> Option<String> {
+    let mut collecting = false;
+    let mut buf = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(&format!("@{target}")) || trimmed.starts_with(target) {
+            if !trimmed.contains("depends on axioms") && !trimmed.contains("does not depend") {
+                collecting = true;
+                buf.push(trimmed.to_string());
+                continue;
+            }
+        }
+        if collecting {
+            if trimmed.contains("depends on axioms")
+                || trimmed.contains("does not depend")
+                || trimmed.is_empty()
+            {
+                break;
+            }
+            buf.push(trimmed.to_string());
+        }
+    }
+    if buf.is_empty() {
+        None
+    } else {
+        Some(buf.join(" "))
+    }
+}
+
+fn tail_string(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else {
+        chars[chars.len() - max_chars..].iter().collect()
+    }
+}
+
+/// Execute a single bound check for `<thread>/<claim>` and persist the receipt in `.evidence/`.
+pub async fn run_bound_check(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: &str,
+    check_id: &str,
+) -> Result<CheckReceipt> {
+    let thread = ws
+        .threads
+        .get(thread_slug)
+        .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
+    let claim = thread
+        .claims
+        .get(claim_id)
+        .ok_or_else(|| anyhow!("unknown claim `{thread_slug}/{claim_id}`"))?;
+    let spec = claim
+        .frontmatter
+        .checks
+        .iter()
+        .find(|c| c.id == check_id)
+        .ok_or_else(|| anyhow!("unknown check `{check_id}` on `{thread_slug}/{claim_id}`"))?;
+
+    let eval = evaluate_thread(thread);
+    let claim_hash = eval.states[claim_id].merkle_hash.clone();
+    let check_path = safe_join(&thread.dir, &spec.path)?;
+    if !check_path.is_file() {
+        bail!("check file not found: {}", check_path.display());
+    }
+    let file_hash = sha256_file(&check_path).unwrap_or_default();
+
+    let t0 = Instant::now();
+    let (passed, exit_code, stdout, stderr, lean_axioms, lean_sig) = match spec.kind {
+        CheckKind::FormalProof => run_lean_formal_check(ws, thread, spec, &check_path).await?,
+        CheckKind::Falsification | CheckKind::Sanity => {
+            let runner_key = spec.runner.clone().unwrap_or_else(|| {
+                check_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("sh")
+                    .to_string()
+            });
+            let cmd_parts = ws.resolve_runner(thread, &runner_key).ok_or_else(|| {
+                anyhow!("no runner configured for `{runner_key}` in project.toml or thread.toml")
+            })?;
+            let (bin, args) = cmd_parts
+                .split_first()
+                .ok_or_else(|| anyhow!("empty runner command for `{runner_key}`"))?;
+
+            let output = Command::new(bin)
+                .args(args)
+                .arg(&check_path)
+                .current_dir(&thread.dir)
+                .output()
+                .await
+                .with_context(|| format!("failed to spawn runner `{bin}` for {}", spec.path))?;
+
+            let code = output.status.code().unwrap_or(-1);
+            let out_s = String::from_utf8_lossy(&output.stdout).to_string();
+            let err_s = String::from_utf8_lossy(&output.stderr).to_string();
+            (code == 0, code, out_s, err_s, None, None)
+        }
+    };
+    let duration_ms = t0.elapsed().as_millis() as u64;
+
+    let receipt = CheckReceipt {
+        check_id: spec.id.clone(),
+        kind: spec.kind,
+        claim_hash,
+        file_hash,
+        passed,
+        exit_code,
+        duration_ms,
+        ran_at: Utc::now(),
+        stdout_tail: tail_string(&stdout, 4000),
+        stderr_tail: tail_string(&stderr, 2000),
+        lean_axioms,
+        lean_signature: lean_sig,
+    };
+
+    let mut ev = thread.evidence.get(claim_id).cloned().unwrap_or_default();
+    ev.checks.insert(spec.id.clone(), receipt.clone());
+    ws.save_evidence(thread_slug, claim_id, &ev)?;
+    Ok(receipt)
+}
+
+async fn run_lean_formal_check(
+    ws: &Workspace,
+    thread: &crate::workspace::ThreadData,
+    spec: &CheckSpec,
+    check_path: &PathBuf,
+) -> Result<(
+    bool,
+    i32,
+    String,
+    String,
+    Option<Vec<String>>,
+    Option<String>,
+)> {
+    let target = spec
+        .target
+        .as_deref()
+        .ok_or_else(|| anyhow!("formal_proof check `{}` missing `target`", spec.id))?;
+    let runner_key = spec.runner.as_deref().unwrap_or("lean");
+    let cmd_parts = ws
+        .resolve_runner(thread, runner_key)
+        .unwrap_or_else(|| vec!["lake".into(), "env".into(), "lean".into()]);
+    let (bin, args) = cmd_parts
+        .split_first()
+        .ok_or_else(|| anyhow!("empty Lean runner command"))?;
+
+    // Build verification snippet: if `module` is set, import it via Lake;
+    // otherwise append `#check` + `#print axioms` directly after the standalone Lean file source.
+    let snippet = if let Some(ref module) = spec.module {
+        format!("import {module}\n#check @{target}\n#print axioms {target}\n")
+    } else {
+        let src = tokio::fs::read_to_string(check_path).await?;
+        format!("{src}\n#check @{target}\n#print axioms {target}\n")
+    };
+
+    let workdir = if thread.dir.join("lakefile.lean").is_file()
+        || thread.dir.join("lakefile.toml").is_file()
+    {
+        thread.dir.clone()
+    } else if ws.root.join("lakefile.lean").is_file() || ws.root.join("lakefile.toml").is_file() {
+        ws.root.clone()
+    } else {
+        check_path.parent().unwrap_or(&thread.dir).to_path_buf()
+    };
+
+    let mut child = Command::new(bin)
+        .args(args)
+        .arg("--stdin")
+        .current_dir(&workdir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn Lean runner `{bin}`"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(snippet.as_bytes()).await?;
+    }
+    let output = child.wait_with_output().await?;
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+    if code != 0 {
+        return Ok((false, code, stdout, stderr, None, None));
+    }
+
+    let sig = parse_lean_signature(&stdout, target);
+    match parse_and_validate_lean_axioms(&stdout, target) {
+        Ok((axioms, valid)) => Ok((valid, if valid { 0 } else { 2 }, stdout, stderr, Some(axioms), sig)),
+        Err(e) => Ok((
+            false,
+            3,
+            stdout,
+            format!("{stderr}\n[autocrank] {e}"),
+            None,
+            sig,
+        )),
+    }
+}
+
+/// Opt-in LaTeX / Typst compilation to PDF (strictly confined to workspace; `-no-shell-escape`).
+pub async fn compile_pdf(ws: &Workspace, thread_slug: &str, rel_source: &str) -> Result<(PathBuf, String)> {
+    let thread = ws
+        .threads
+        .get(thread_slug)
+        .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
+    let src_path = safe_join(&thread.dir, rel_source)?;
+    if !src_path.is_file() {
+        bail!("source document not found: {}", src_path.display());
+    }
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let cmd_parts = ws.resolve_pdf_compiler(thread).unwrap_or_else(|| {
+        if ext == "typ" {
+            vec!["typst".into(), "compile".into()]
+        } else {
+            vec![
+                "pdflatex".into(),
+                "-no-shell-escape".into(),
+                "-interaction=nonstopmode".into(),
+                "-halt-on-error".into(),
+            ]
+        }
+    });
+    let (bin, args) = cmd_parts
+        .split_first()
+        .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
+    let parent = src_path.parent().unwrap_or(&thread.dir);
+    let fname = src_path
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid source filename"))?;
+
+    let output = Command::new(bin)
+        .args(args)
+        .arg(fname)
+        .current_dir(parent)
+        .output()
+        .await
+        .with_context(|| format!("failed to spawn PDF compiler `{bin}`"))?;
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success() {
+        bail!(
+            "PDF compilation failed (exit {:?}):\n{}",
+            output.status.code(),
+            tail_string(&combined, 2500)
+        );
+    }
+    let pdf_path = src_path.with_extension("pdf");
+    if !pdf_path.is_file() {
+        bail!("compiler exited 0 but PDF was not created at {}", pdf_path.display());
+    }
+    Ok((pdf_path, tail_string(&combined, 1500)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_sorry_ax_and_custom_axioms() {
+        let clean = "@Rees.iso : Nat -> Nat\n'Rees.iso' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
+        let (ax, ok) = parse_and_validate_lean_axioms(clean, "Rees.iso").unwrap();
+        assert!(ok);
+        assert_eq!(ax.len(), 3);
+        assert_eq!(
+            parse_lean_signature(clean, "Rees.iso").as_deref(),
+            Some("@Rees.iso : Nat -> Nat")
+        );
+
+        let with_sorry = "'Rees.iso' depends on axioms: [propext, sorryAx]\n";
+        let (ax2, ok2) = parse_and_validate_lean_axioms(with_sorry, "Rees.iso").unwrap();
+        assert!(!ok2);
+        assert!(ax2.contains(&"sorryAx".to_string()));
+
+        let custom = "'Rees.iso' depends on axioms: [myUnprovedAxiom]\n";
+        let (_, ok3) = parse_and_validate_lean_axioms(custom, "Rees.iso").unwrap();
+        assert!(!ok3);
+
+        let none = "'Rees.iso' does not depend on any axioms\n";
+        let (ax4, ok4) = parse_and_validate_lean_axioms(none, "Rees.iso").unwrap();
+        assert!(ok4);
+        assert!(ax4.is_empty());
+    }
+}

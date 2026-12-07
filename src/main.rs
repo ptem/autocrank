@@ -1,0 +1,544 @@
+mod cook;
+mod digest;
+mod drivers;
+mod markdown;
+mod merkle;
+mod model;
+mod runners;
+mod web;
+mod workspace;
+
+use anyhow::{Result, anyhow, bail};
+use chrono::Utc;
+use clap::{Parser, Subcommand, ValueEnum};
+use std::io::Read;
+use std::path::PathBuf;
+
+use crate::cook::{CookOptions, run_cook};
+use crate::digest::render_digest;
+use crate::drivers::{PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
+use crate::merkle::evaluate_thread;
+use crate::model::*;
+use crate::runners::{compile_pdf, run_bound_check};
+use crate::web::views::AccessMode;
+use crate::workspace::{Workspace, create_claim, create_thread, init_workspace};
+
+#[derive(Parser)]
+#[command(
+    name = "autocrank",
+    version,
+    about = "Local-first, Merkle-verified iterative mathematics workbench"
+)]
+struct Cli {
+    /// Path to workspace root (defaults to searching upward for project.toml)
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Informal,
+    Hybrid,
+    Formal,
+}
+
+impl From<ModeArg> for VerificationMode {
+    fn from(m: ModeArg) -> Self {
+        match m {
+            ModeArg::Informal => VerificationMode::Informal,
+            ModeArg::Hybrid => VerificationMode::Hybrid,
+            ModeArg::Formal => VerificationMode::Formal,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize a new math research workspace
+    Init {
+        /// Project name
+        #[arg(long, default_value = "math-research")]
+        name: String,
+        /// Initial thread slug
+        #[arg(long, default_value = "main")]
+        thread: String,
+        /// Verification mode for the initial thread
+        #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
+        mode: ModeArg,
+        /// Target directory (defaults to current directory)
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Create a new scoped research thread
+    NewThread {
+        slug: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, default_value = "State the thread research question.")]
+        question: String,
+        #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
+        mode: ModeArg,
+    },
+    /// Create a new claim card inside a thread
+    NewClaim {
+        thread: String,
+        slug: String,
+        #[arg(long)]
+        title: String,
+    },
+    /// Validate schemas, references, cycles, and Merkle receipts (exits non-zero on errors)
+    Check {
+        /// Optional single thread to check
+        #[arg(long)]
+        thread: Option<String>,
+    },
+    /// Print derived epistemic status table
+    Status {
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute bound falsification / sanity / Lean 4 formal checks and write receipts
+    RunCheck {
+        thread: String,
+        claim: String,
+        /// Specific check id (runs all checks on the claim if omitted)
+        #[arg(long)]
+        check: Option<String>,
+    },
+    /// Compile an opt-in .tex or .typ file to PDF (uses -no-shell-escape)
+    CompilePdf {
+        thread: String,
+        /// Relative path inside thread (e.g. notes/rees_lemma.tex)
+        source: String,
+    },
+    /// Record or run an adversarial referee verdict bound to current Merkle hash
+    Referee {
+        #[command(subcommand)]
+        action: RefereeAction,
+    },
+    /// Record human sign-off on a claim's current Merkle hash
+    Verify {
+        thread: String,
+        claim: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Export a self-contained prompt packet for HITL paste or piping into an agent CLI
+    Prompt {
+        /// Role: scout | falsify | develop | referee
+        role: String,
+        thread: String,
+        claim: Option<String>,
+    },
+    /// Generate a deterministic Markdown digest from validated states
+    Digest {
+        #[arg(long)]
+        thread: Option<String>,
+    },
+    /// Run a bounded unattended cook loop on an isolated git worktree
+    Cook {
+        #[arg(long)]
+        thread: String,
+        #[arg(long)]
+        claim: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        max_steps: usize,
+        #[arg(long, default_value_t = 1200)]
+        step_timeout_secs: u64,
+        #[arg(long, default_value = "claude-code")]
+        dev_driver: String,
+        #[arg(long, default_value = "anthropic-api")]
+        referee_driver: String,
+    },
+    /// Launch the local HTMX + offline KaTeX web workbench
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        /// Disable all mutating routes and cook controls at the router boundary
+        #[arg(long)]
+        read_only: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RefereeAction {
+    /// Record a verdict manually or parse a fenced `autocrank-verdict` block from stdin
+    Record {
+        thread: String,
+        claim: String,
+        /// PASS | GAP | FAIL (omit to auto-parse from stdin)
+        #[arg(long)]
+        verdict: Option<String>,
+        #[arg(long, default_value = "manual-hitl")]
+        reviewer: String,
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Run a configured referee driver (CLI, OpenAI-compat, Anthropic, or local Ollama) and record verdict
+    Run {
+        thread: String,
+        claim: String,
+        #[arg(long, default_value = "anthropic-api")]
+        driver: String,
+    },
+}
+
+fn resolve_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    match explicit {
+        Some(p) => Ok(p),
+        None => Workspace::find_root(&std::env::current_dir()?),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Init {
+            name,
+            thread,
+            mode,
+            dir,
+        } => {
+            init_workspace(&dir, &name, &thread, mode.into())?;
+            println!(
+                "Initialized autocrank workspace `{name}` at {} (thread `{thread}`, mode `{}`)",
+                dir.display(),
+                VerificationMode::from(mode)
+            );
+        }
+        Commands::NewThread {
+            slug,
+            title,
+            question,
+            mode,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let t = title.unwrap_or_else(|| slug.clone());
+            create_thread(&root, &slug, &t, &question, mode.into())?;
+            println!("Created thread `threads/{slug}`");
+        }
+        Commands::NewClaim {
+            thread,
+            slug,
+            title,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let p = create_claim(&root, &thread, &slug, &title)?;
+            println!("Created claim {}", p.display());
+        }
+        Commands::Check { thread } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            let mut total_errors = 0usize;
+            for (slug, td) in &ws.threads {
+                if let Some(ref tf) = thread {
+                    if tf != slug {
+                        continue;
+                    }
+                }
+                let eval = evaluate_thread(td);
+                for d in &eval.diagnostics {
+                    eprintln!("[ERROR] {d}");
+                    total_errors += 1;
+                }
+                for (cid, st) in &eval.states {
+                    if st.state == EpistemicState::Cycle {
+                        eprintln!("[ERROR] {slug}/{cid}: dependency cycle");
+                        total_errors += 1;
+                    }
+                }
+            }
+            if total_errors > 0 {
+                bail!("check failed with {total_errors} structural error(s)");
+            }
+            println!("OK: all threads, schemas, references, and DAG checks passed.");
+        }
+        Commands::Status { thread, json } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            if json {
+                let mut out = serde_json::Map::new();
+                for (slug, td) in &ws.threads {
+                    if let Some(ref tf) = thread {
+                        if tf != slug {
+                            continue;
+                        }
+                    }
+                    let eval = evaluate_thread(td);
+                    out.insert(slug.clone(), serde_json::to_value(&eval.states)?);
+                }
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                for (slug, td) in &ws.threads {
+                    if let Some(ref tf) = thread {
+                        if tf != slug {
+                            continue;
+                        }
+                    }
+                    let eval = evaluate_thread(td);
+                    println!("== Thread: {slug} ({}) ==", td.config.mode);
+                    for (cid, doc) in &td.claims {
+                        let st = &eval.states[cid];
+                        let taint_s = if st.taints.is_empty() {
+                            "clean".to_string()
+                        } else {
+                            format!("TAINT: {}", st.taints.join("; "))
+                        };
+                        println!(
+                            "  {:<24} {:<24} {}  [{}]  {}",
+                            cid, st.label, st.short_hash, doc.frontmatter.lifecycle, taint_s
+                        );
+                    }
+                }
+            }
+        }
+        Commands::RunCheck {
+            thread,
+            claim,
+            check,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            let td = ws
+                .threads
+                .get(&thread)
+                .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+            let doc = td
+                .claims
+                .get(&claim)
+                .ok_or_else(|| anyhow!("unknown claim `{thread}/{claim}`"))?;
+            let ids: Vec<String> = match check {
+                Some(c) => vec![c],
+                None => doc.frontmatter.checks.iter().map(|c| c.id.clone()).collect(),
+            };
+            if ids.is_empty() {
+                bail!("no checks declared on `{thread}/{claim}`");
+            }
+            let mut any_failed = false;
+            for cid in ids {
+                let rec = run_bound_check(&ws, &thread, &claim, &cid).await?;
+                println!(
+                    "[{}] {} ({}) exit={} {}ms hash={}",
+                    if rec.passed { "PASS" } else { "FAIL" },
+                    rec.check_id,
+                    rec.kind.label(),
+                    rec.exit_code,
+                    rec.duration_ms,
+                    &rec.claim_hash[..7.min(rec.claim_hash.len())]
+                );
+                if let Some(ref ax) = rec.lean_axioms {
+                    println!("  Lean axioms: {:?}", ax);
+                }
+                if let Some(ref sig) = rec.lean_signature {
+                    println!("  Lean type:   {sig}");
+                }
+                if !rec.passed {
+                    any_failed = true;
+                    if !rec.stderr_tail.trim().is_empty() {
+                        eprintln!("{}", rec.stderr_tail.trim());
+                    }
+                }
+            }
+            if any_failed {
+                bail!("one or more checks failed");
+            }
+        }
+        Commands::CompilePdf { thread, source } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            let (pdf, _) = compile_pdf(&ws, &thread, &source).await?;
+            println!("Compiled PDF: {}", pdf.display());
+        }
+        Commands::Referee { action } => match action {
+            RefereeAction::Record {
+                thread,
+                claim,
+                verdict,
+                reviewer,
+                notes,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                if !td.claims.contains_key(&claim) {
+                    bail!("unknown claim `{thread}/{claim}`");
+                }
+                let raw_notes = match notes {
+                    Some(n) => n,
+                    None => {
+                        let mut buf = String::new();
+                        std::io::stdin().read_to_string(&mut buf)?;
+                        buf
+                    }
+                };
+                let (v, parsed_notes) = match verdict {
+                    Some(vs) => {
+                        let parsed_v = match vs.to_ascii_uppercase().as_str() {
+                            "PASS" => RefereeVerdict::Pass,
+                            "GAP" => RefereeVerdict::Gap,
+                            "FAIL" => RefereeVerdict::Fail,
+                            _ => bail!("invalid verdict `{vs}` (expected PASS | GAP | FAIL)"),
+                        };
+                        (parsed_v, raw_notes.trim().to_string())
+                    }
+                    None => parse_referee_output(&raw_notes)?,
+                };
+                let eval = evaluate_thread(td);
+                let claim_hash = eval.states[&claim].merkle_hash.clone();
+                let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+                ev.referee = Some(RefereeRecord {
+                    verdict: v,
+                    claim_hash: claim_hash.clone(),
+                    reviewer,
+                    notes: parsed_notes,
+                    recorded_at: Utc::now(),
+                });
+                ws.save_evidence(&thread, &claim, &ev)?;
+                println!(
+                    "Recorded referee verdict `{v}` for `{thread}/{claim}` on hash {}",
+                    &claim_hash[..7.min(claim_hash.len())]
+                );
+            }
+            RefereeAction::Run {
+                thread,
+                claim,
+                driver,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                let drivers = load_drivers(&root)?;
+                let drv = drivers
+                    .drivers
+                    .get(&driver)
+                    .ok_or_else(|| anyhow!("unknown driver `{driver}`"))?;
+                let prompt = compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee)?;
+                let out = invoke_driver(drv, &prompt, &root).await?;
+                let (v, notes) = parse_referee_output(&out).unwrap_or((RefereeVerdict::Gap, out));
+                let eval = evaluate_thread(td);
+                let claim_hash = eval.states[&claim].merkle_hash.clone();
+                let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+                ev.referee = Some(RefereeRecord {
+                    verdict: v,
+                    claim_hash: claim_hash.clone(),
+                    reviewer: format!("driver:{driver}"),
+                    notes: notes.clone(),
+                    recorded_at: Utc::now(),
+                });
+                ws.save_evidence(&thread, &claim, &ev)?;
+                println!("Referee ({driver}) verdict: {v} on {}\n{notes}", &claim_hash[..7]);
+            }
+        },
+        Commands::Verify {
+            thread,
+            claim,
+            note,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            let td = ws
+                .threads
+                .get(&thread)
+                .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+            let eval = evaluate_thread(td);
+            let st = eval
+                .states
+                .get(&claim)
+                .ok_or_else(|| anyhow!("unknown claim `{thread}/{claim}`"))?;
+            let mut warnings = st.taints.clone();
+            if !st.referee_current {
+                warnings.push("no current referee pass".into());
+            }
+            if st.has_failed_check {
+                warnings.push("failed check present".into());
+            }
+            if !warnings.is_empty() && note.trim().is_empty() {
+                bail!(
+                    "override warnings present ({}); pass `--note \"...\"` to confirm human override",
+                    warnings.join(", ")
+                );
+            }
+            let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+            ev.human_signoff = Some(HumanSignoff {
+                claim_hash: st.merkle_hash.clone(),
+                note,
+                signed_at: Utc::now(),
+                had_override_warnings: warnings,
+            });
+            ws.save_evidence(&thread, &claim, &ev)?;
+            println!(
+                "Recorded human sign-off on `{thread}/{claim}` (hash {})",
+                st.short_hash
+            );
+        }
+        Commands::Prompt {
+            role,
+            thread,
+            claim,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            let r = PromptRole::from_str(&role)?;
+            print!("{}", compose_prompt(&ws, &thread, claim.as_deref(), r)?);
+        }
+        Commands::Digest { thread } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            print!("{}", render_digest(&ws, thread.as_deref()));
+        }
+        Commands::Cook {
+            thread,
+            claim,
+            max_steps,
+            step_timeout_secs,
+            dev_driver,
+            referee_driver,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let branch = run_cook(
+                &root,
+                CookOptions {
+                    thread,
+                    claim,
+                    max_steps,
+                    step_timeout_secs,
+                    dev_driver,
+                    referee_driver,
+                },
+                None,
+            )
+            .await?;
+            println!("Cook finished on branch `{branch}`");
+        }
+        Commands::Serve {
+            host,
+            port,
+            read_only,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let mode = if read_only {
+                AccessMode::ReadOnly
+            } else {
+                AccessMode::LocalEdit
+            };
+            web::serve(root, &host, port, mode).await?;
+        }
+    }
+
+    Ok(())
+}

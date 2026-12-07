@@ -1,0 +1,358 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Top-level `project.toml` configuration for a math research repository.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectConfig {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_runners")]
+    pub runners: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub pdf_compiler: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_dev_driver: Option<String>,
+    #[serde(default)]
+    pub default_referee_driver: Option<String>,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            name: "math-research".to_string(),
+            description: String::new(),
+            runners: default_runners(),
+            pdf_compiler: Some(vec![
+                "pdflatex".into(),
+                "-no-shell-escape".into(),
+                "-interaction=nonstopmode".into(),
+                "-halt-on-error".into(),
+            ]),
+            default_dev_driver: Some("claude-code".into()),
+            default_referee_driver: Some("anthropic-api".into()),
+        }
+    }
+}
+
+pub fn default_runners() -> BTreeMap<String, Vec<String>> {
+    let mut m = BTreeMap::new();
+    m.insert("py".into(), vec!["python3".into()]);
+    m.insert("sage".into(), vec!["sage".into()]);
+    m.insert("gp".into(), vec!["gp".into(), "-q".into()]);
+    m.insert("sh".into(), vec!["bash".into()]);
+    m.insert("lean".into(), vec!["lake".into(), "env".into(), "lean".into()]);
+    m
+}
+
+/// Per-thread verification strategy in `threads/<slug>/thread.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VerificationMode {
+    Informal,
+    #[default]
+    Hybrid,
+    Formal,
+}
+
+impl std::fmt::Display for VerificationMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VerificationMode::Informal => write!(f, "informal"),
+            VerificationMode::Hybrid => write!(f, "hybrid"),
+            VerificationMode::Formal => write!(f, "formal"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadConfig {
+    pub title: String,
+    pub question: String,
+    #[serde(default)]
+    pub mode: VerificationMode,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub runners: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub pdf_compiler: Option<Vec<String>>,
+}
+
+/// Thread-scoped notation/symbol entry in `conventions.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Convention {
+    pub symbol: String,
+    pub definition: String,
+    /// Optional KaTeX macro expansion, e.g. `katex_macro = ["\\cO", "\\mathcal{O}"]`.
+    #[serde(default)]
+    pub katex_macro: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConventionsFile {
+    #[serde(default)]
+    pub symbols: BTreeMap<String, Convention>,
+}
+
+/// Typed citation provenance — prevents citation laundering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceProvenance {
+    LocalPdf,
+    OpenedTex,
+    AbstractOnly,
+    UnrefereedPreprint,
+    RecalledUnverified,
+}
+
+impl SourceProvenance {
+    pub fn is_tainted(self) -> bool {
+        matches!(
+            self,
+            SourceProvenance::AbstractOnly
+                | SourceProvenance::UnrefereedPreprint
+                | SourceProvenance::RecalledUnverified
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceProvenance::LocalPdf => "local_pdf",
+            SourceProvenance::OpenedTex => "opened_tex",
+            SourceProvenance::AbstractOnly => "abstract_only",
+            SourceProvenance::UnrefereedPreprint => "unrefereed_preprint",
+            SourceProvenance::RecalledUnverified => "recalled_unverified",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceEntry {
+    pub citation: String,
+    pub provenance: SourceProvenance,
+    #[serde(default)]
+    pub ref_note: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SourcesFile {
+    #[serde(default)]
+    pub sources: BTreeMap<String, SourceEntry>,
+}
+
+/// Authored lifecycle disposition (separate from derived epistemic state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Lifecycle {
+    #[default]
+    Active,
+    Parked,
+    Superseded,
+    Abandoned,
+}
+
+impl std::fmt::Display for Lifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Lifecycle::Active => write!(f, "active"),
+            Lifecycle::Parked => write!(f, "parked"),
+            Lifecycle::Superseded => write!(f, "superseded"),
+            Lifecycle::Abandoned => write!(f, "abandoned"),
+        }
+    }
+}
+
+/// Scope of a bound check script or formal target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    /// Actively tries to break the claim on boundary/small cases.
+    Falsification,
+    /// Auxiliary algebra/special-case check; explicitly non-proving.
+    Sanity,
+    /// Formal kernel verification (e.g. Lean 4 `#print axioms` + `#check`).
+    FormalProof,
+}
+
+impl CheckKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CheckKind::Falsification => "falsification",
+            CheckKind::Sanity => "sanity",
+            CheckKind::FormalProof => "formal_proof",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckSpec {
+    pub id: String,
+    pub kind: CheckKind,
+    /// Path relative to the thread directory (e.g. `checks/rees.py` or `formal/Rees.lean`).
+    pub path: String,
+    /// Runner key from `project.toml` (e.g. `py`, `sage`, `gp`, `lean`). Inferred from extension if omitted.
+    #[serde(default)]
+    pub runner: Option<String>,
+    /// Lean theorem fully-qualified name when `kind = "formal_proof"` (e.g. `Rees.graded_iso`).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Lean module import name when `kind = "formal_proof"` (e.g. `Rees`).
+    #[serde(default)]
+    pub module: Option<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimFrontmatter {
+    pub title: String,
+    #[serde(default)]
+    pub lifecycle: Lifecycle,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub deps: Vec<String>,
+    #[serde(default)]
+    pub conventions: Vec<String>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub proof_file: Option<String>,
+    #[serde(default)]
+    pub pdf_file: Option<String>,
+    #[serde(default)]
+    pub checks: Vec<CheckSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimDoc {
+    pub raw_text: String,
+    pub frontmatter: ClaimFrontmatter,
+    pub body: String,
+    pub statement_section: String,
+    pub proof_section: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteDoc {
+    pub slug: String,
+    pub raw_text: String,
+    pub is_tex: bool,
+}
+
+// ---------- CLI-owned evidence records in `.evidence/<thread>/<claim>.json` ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RefereeVerdict {
+    Pass,
+    Gap,
+    Fail,
+}
+
+impl std::fmt::Display for RefereeVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RefereeVerdict::Pass => write!(f, "PASS"),
+            RefereeVerdict::Gap => write!(f, "GAP"),
+            RefereeVerdict::Fail => write!(f, "FAIL"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckReceipt {
+    pub check_id: String,
+    pub kind: CheckKind,
+    pub claim_hash: String,
+    pub file_hash: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub ran_at: DateTime<Utc>,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    #[serde(default)]
+    pub lean_axioms: Option<Vec<String>>,
+    #[serde(default)]
+    pub lean_signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefereeRecord {
+    pub verdict: RefereeVerdict,
+    pub claim_hash: String,
+    pub reviewer: String,
+    pub notes: String,
+    pub recorded_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HumanSignoff {
+    pub claim_hash: String,
+    pub note: String,
+    pub signed_at: DateTime<Utc>,
+    #[serde(default)]
+    pub had_override_warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EvidenceFile {
+    #[serde(default)]
+    pub checks: BTreeMap<String, CheckReceipt>,
+    #[serde(default)]
+    pub referee: Option<RefereeRecord>,
+    #[serde(default)]
+    pub human_signoff: Option<HumanSignoff>,
+}
+
+// ---------- Derived Epistemic State ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpistemicState {
+    Untested,
+    Falsified,
+    NeedsReferee,
+    RefereeGap,
+    RefereedPass,
+    FormalProved,
+    HumanVerified,
+    Stale,
+    Cycle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BadgeTone {
+    Success,
+    Primary,
+    Warning,
+    Error,
+    Muted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DerivedClaimState {
+    pub merkle_hash: String,
+    pub short_hash: String,
+    pub state: EpistemicState,
+    pub label: String,
+    pub tone: BadgeTone,
+    pub is_clean_green: bool,
+    pub taints: Vec<String>,
+    pub diagnostics: Vec<String>,
+    pub referee_current: bool,
+    pub referee_stale: bool,
+    pub human_current: bool,
+    pub human_stale: bool,
+    pub has_passed_falsification: bool,
+    pub has_passed_formal: bool,
+    pub has_failed_check: bool,
+}

@@ -1,0 +1,106 @@
+{
+  description = "autocrank — local-first, Merkle-verified iterative mathematics workbench";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  };
+
+  outputs = { self, nixpkgs }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
+
+      # Composable tool bundles for math research repositories.
+      # Keeps the core autocrank binary lightweight while letting each math project
+      # declare its exact computation/proof toolchain in a few lines.
+      mkResearchShell =
+        { system
+        , pkgs ? nixpkgs.legacyPackages.${system}
+        , tools ? [ "python" ]
+        , extraPackages ? (_: [ ])
+        }:
+        let
+          has = name: builtins.elem name tools;
+          pyPkgs =
+            (pkgs.lib.optional (has "sympy") "sympy")
+            ++ (pkgs.lib.optional (has "numpy") "numpy")
+            ++ (pkgs.lib.optional (has "scipy") "scipy")
+            ++ (pkgs.lib.optional (has "mpmath") "mpmath");
+          needPython = (has "python") || (pyPkgs != [ ]);
+          pythonEnv = pkgs.python3.withPackages (ps: map (p: ps.${p}) pyPkgs);
+          toolPkgs =
+            [ self.packages.${system}.default pkgs.git ]
+            ++ (pkgs.lib.optional needPython pythonEnv)
+            ++ (pkgs.lib.optional (has "pari") pkgs.pari)
+            ++ (pkgs.lib.optional (has "sage") pkgs.sage)
+            ++ (pkgs.lib.optional (has "lean4") pkgs.lean4)
+            ++ (pkgs.lib.optional (has "elan") pkgs.elan)
+            ++ (pkgs.lib.optional (has "typst") pkgs.typst)
+            ++ (pkgs.lib.optional (has "tex") pkgs.texliveMedium)
+            ++ (extraPackages pkgs);
+        in
+        pkgs.mkShell {
+          packages = toolPkgs;
+          shellHook = ''
+            echo "autocrank research shell ready (tools: ${builtins.concatStringsSep ", " tools})"
+          '';
+        };
+    in
+    {
+      lib = {
+        inherit mkResearchShell;
+      };
+
+      packages = forAllSystems (system: pkgs: rec {
+        autocrank = pkgs.rustPlatform.buildRustPackage {
+          pname = "autocrank";
+          version = "0.1.0";
+          src = self;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+          };
+          # Tests that spawn git or bind sockets work cleanly in the Nix build sandbox.
+          nativeBuildInputs = [ pkgs.git ];
+        };
+        default = autocrank;
+      });
+
+      apps = forAllSystems (system: _pkgs: {
+        default = {
+          type = "app";
+          program = "${self.packages.${system}.default}/bin/autocrank";
+        };
+      });
+
+      devShells = forAllSystems (system: pkgs: {
+        default = pkgs.mkShell {
+          packages = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.rustfmt
+            pkgs.clippy
+            pkgs.git
+          ];
+        };
+      });
+
+      templates = {
+        python = {
+          path = ./templates/python;
+          description = "Python + SymPy + mpmath math research workspace for autocrank";
+        };
+        hybrid = {
+          path = ./templates/hybrid;
+          description = "Hybrid Python + PARI/GP + Lean 4 math research workspace for autocrank";
+        };
+        formal = {
+          path = ./templates/formal;
+          description = "Lean 4 formal verification workspace for autocrank";
+        };
+        default = {
+          path = ./templates/hybrid;
+          description = "Hybrid math research workspace for autocrank";
+        };
+      };
+    };
+}
