@@ -565,16 +565,150 @@ pub fn detect_default_drivers() -> (String, String) {
     (dev.to_string(), referee)
 }
 
-/// Initialize a clean `autocrank` math research repository with a starter thread.
+pub const VALID_NIX_TOOLS: &[&str] = &[
+    "python", "sympy", "numpy", "scipy", "mpmath", "pari", "sage", "lean4", "elan", "typst", "tex",
+];
+
+#[derive(Debug, Clone)]
+pub struct InitOptions {
+    pub name: String,
+    pub thread_slug: String,
+    pub mode: VerificationMode,
+    pub theme: Option<String>,
+    pub tools: Vec<String>,
+    pub with_nix: bool,
+    pub init_git: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InitReport {
+    pub nix_scaffolded: bool,
+    pub git_initialized: bool,
+    pub tools: Vec<String>,
+}
+
+fn default_nix_tools(mode: VerificationMode) -> Vec<String> {
+    match mode {
+        VerificationMode::Informal => vec!["python".into()],
+        VerificationMode::Hybrid => vec!["python".into(), "lean4".into()],
+        VerificationMode::Formal => vec!["lean4".into()],
+    }
+}
+
+fn has_git_ancestor(dir: &Path) -> bool {
+    let mut cur = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    loop {
+        if cur.join(".git").exists() {
+            return true;
+        }
+        if !cur.pop() {
+            return false;
+        }
+    }
+}
+
+fn render_project_flake(name: &str, tools: &[String]) -> String {
+    let tools_nix = tools
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let safe_desc = name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        r#"{{
+  description = "autocrank math research workspace ({safe_desc})";
+
+  inputs = {{
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    autocrank.url = "github:ptem/autocrank";
+  }};
+
+  outputs = {{ self, nixpkgs, autocrank }}:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems f;
+    in
+    {{
+      devShells = forAllSystems (system: {{
+        default = autocrank.lib.mkResearchShell {{
+          inherit system;
+          # Available keys: "python" "sympy" "numpy" "scipy" "mpmath" "pari" "sage" "lean4" "elan" "typst" "tex"
+          tools = [ {tools_nix} ];
+          extraPackages = pkgs: [ ];
+        }};
+      }});
+    }};
+}}
+"#
+    )
+}
+
+/// Initialize a clean `autocrank` math research repository with default library options
+/// (no implicit `flake.nix` or `git init` — deterministic for tests and programmatic callers).
+#[cfg(test)]
 pub fn init_workspace(
     root: &Path,
     name: &str,
     thread_slug: &str,
     mode: VerificationMode,
 ) -> Result<()> {
-    if !is_valid_slug(thread_slug) {
-        bail!("invalid thread slug `{thread_slug}` (use lowercase letters, digits, `-`, `_`)");
+    init_workspace_with_options(
+        root,
+        &InitOptions {
+            name: name.to_string(),
+            thread_slug: thread_slug.to_string(),
+            mode,
+            theme: None,
+            tools: Vec::new(),
+            with_nix: false,
+            init_git: false,
+        },
+    )?;
+    Ok(())
+}
+
+/// Initialize an `autocrank` math research repository with full CLI ergonomics
+/// (optional `flake.nix` + `.envrc`, theme, smart Lean runner, and `git init`).
+pub fn init_workspace_with_options(root: &Path, opts: &InitOptions) -> Result<InitReport> {
+    if !is_valid_slug(&opts.thread_slug) {
+        bail!(
+            "invalid thread slug `{}` (use lowercase letters, digits, `-`, `_`)",
+            opts.thread_slug
+        );
     }
+    let clean_theme = match opts.theme.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        None => None,
+        Some(ref t) if t.is_empty() || t == "default" => None,
+        Some(ref t) if t == "balmer" => Some("balmer".to_string()),
+        Some(other) => bail!("unknown theme `{other}` (expected `default` or `balmer`)"),
+    };
+
+    let resolved_tools: Vec<String> = if opts.tools.is_empty() {
+        default_nix_tools(opts.mode)
+    } else {
+        let mut out = Vec::new();
+        for raw in &opts.tools {
+            let t = raw.trim().to_ascii_lowercase();
+            if t.is_empty() {
+                continue;
+            }
+            if !VALID_NIX_TOOLS.contains(&t.as_str()) {
+                bail!(
+                    "unknown tool `{t}` (valid keys: {})",
+                    VALID_NIX_TOOLS.join(", ")
+                );
+            }
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        if out.is_empty() {
+            default_nix_tools(opts.mode)
+        } else {
+            out
+        }
+    };
+
     fs::create_dir_all(root)?;
     let proj_path = root.join("project.toml");
     if proj_path.exists() {
@@ -582,11 +716,17 @@ pub fn init_workspace(
     }
 
     let (dev_drv, ref_drv) = detect_default_drivers();
+    let mut runners = default_runners();
+    if !(root.join("lakefile.lean").exists() || root.join("lakefile.toml").exists()) {
+        runners.insert("lean".into(), vec!["lean".into()]);
+    }
     let proj = ProjectConfig {
-        name: name.to_string(),
-        description: format!("autocrank mathematics research workspace for {name}"),
+        name: opts.name.clone(),
+        description: format!("autocrank mathematics research workspace for {}", opts.name),
+        runners,
         default_dev_driver: Some(dev_drv),
         default_referee_driver: Some(ref_drv),
+        theme: clean_theme,
         ..ProjectConfig::default()
     };
     fs::write(&proj_path, toml::to_string_pretty(&proj)?)?;
@@ -596,22 +736,61 @@ pub fn init_workspace(
     if !gitignore.exists() {
         fs::write(
             &gitignore,
-            ".autocrank-worktrees/\nlibrary/blobs/\nlibrary/cache/\n*.aux\n*.log\n*.out\n*.fls\n*.fdb_latexmk\n__pycache__/\n.lake/\n",
+            ".direnv/\n.autocrank-worktrees/\nlibrary/blobs/\nlibrary/cache/\n*.aux\n*.log\n*.out\n*.fls\n*.fdb_latexmk\n__pycache__/\n.lake/\n",
         )?;
     }
     fs::create_dir_all(root.join("library").join("excerpts"))?;
 
+    let mut report = InitReport {
+        tools: resolved_tools.clone(),
+        ..InitReport::default()
+    };
+
+    if opts.with_nix {
+        let flake_path = root.join("flake.nix");
+        if !flake_path.exists() {
+            fs::write(
+                &flake_path,
+                render_project_flake(&opts.name, &resolved_tools),
+            )?;
+            report.nix_scaffolded = true;
+        }
+        let envrc_path = root.join(".envrc");
+        if !envrc_path.exists() {
+            fs::write(&envrc_path, "use flake\n")?;
+        }
+    }
+
     // Scaffold repo-native instructions, Claude Code + Antigravity skills, and fast hooks.
-    crate::harness::write_harness_files(root, name, false)?;
+    crate::harness::write_harness_files(root, &opts.name, false)?;
 
     create_thread(
         root,
-        thread_slug,
-        &format!("{thread_slug} research thread"),
+        &opts.thread_slug,
+        &format!("{} research thread", opts.thread_slug),
         "State the main research question for this thread here.",
-        mode,
+        opts.mode,
     )?;
-    Ok(())
+
+    if opts.init_git && !has_git_ancestor(root) && find_executable("git").is_some() {
+        let ok = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(root)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            report.git_initialized = true;
+            if root.join("flake.nix").is_file() {
+                let _ = std::process::Command::new("git")
+                    .args(["add", "flake.nix"])
+                    .current_dir(root)
+                    .output();
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 pub fn create_thread(
@@ -1313,5 +1492,85 @@ mod tests {
         let (s2, _) = create_claim_from_title(dir.path(), "main", "Spectral Gap", None).unwrap();
         assert_eq!(s1, "spectral-gap");
         assert_eq!(s2, "spectral-gap-2");
+    }
+
+    #[test]
+    fn one_shot_init_handles_nix_non_nix_theme_tools_and_lean_runner() {
+        // 1. Nix project with tools + theme + standalone lean runner + git init
+        let d_nix = tempfile::tempdir().unwrap();
+        let rep = init_workspace_with_options(
+            d_nix.path(),
+            &InitOptions {
+                name: "shimura-lab".into(),
+                thread_slug: "main".into(),
+                mode: VerificationMode::Hybrid,
+                theme: Some("balmer".into()),
+                tools: vec!["python".into(), "lean4".into()],
+                with_nix: true,
+                init_git: true,
+            },
+        )
+        .unwrap();
+        assert!(rep.nix_scaffolded);
+        assert!(rep.git_initialized);
+        assert!(d_nix.path().join("flake.nix").is_file());
+        assert_eq!(
+            fs::read_to_string(d_nix.path().join(".envrc")).unwrap(),
+            "use flake\n"
+        );
+        assert!(
+            fs::read_to_string(d_nix.path().join(".gitignore"))
+                .unwrap()
+                .contains(".direnv/")
+        );
+        let flake = fs::read_to_string(d_nix.path().join("flake.nix")).unwrap();
+        assert!(flake.contains("\"python\" \"lean4\""));
+        let ws = Workspace::load(d_nix.path()).unwrap();
+        assert_eq!(ws.config.theme.as_deref(), Some("balmer"));
+        assert_eq!(ws.config.runners["lean"], vec!["lean".to_string()]);
+
+        // 2. Non-Nix project skips flake.nix and .envrc; respects existing lakefile.toml
+        let d_plain = tempfile::tempdir().unwrap();
+        fs::write(d_plain.path().join("lakefile.toml"), "name = \"demo\"\n").unwrap();
+        let rep2 = init_workspace_with_options(
+            d_plain.path(),
+            &InitOptions {
+                name: "plain-math".into(),
+                thread_slug: "main".into(),
+                mode: VerificationMode::Formal,
+                theme: None,
+                tools: vec![],
+                with_nix: false,
+                init_git: false,
+            },
+        )
+        .unwrap();
+        assert!(!rep2.nix_scaffolded);
+        assert!(!d_plain.path().join("flake.nix").exists());
+        assert!(!d_plain.path().join(".envrc").exists());
+        let ws2 = Workspace::load(d_plain.path()).unwrap();
+        assert_eq!(ws2.config.theme, None);
+        assert_eq!(
+            ws2.config.runners["lean"],
+            vec!["lake".to_string(), "env".to_string(), "lean".to_string()]
+        );
+
+        // 3. Invalid tool or theme fails fast
+        let d_bad = tempfile::tempdir().unwrap();
+        assert!(
+            init_workspace_with_options(
+                d_bad.path(),
+                &InitOptions {
+                    name: "bad".into(),
+                    thread_slug: "main".into(),
+                    mode: VerificationMode::Hybrid,
+                    theme: None,
+                    tools: vec!["pyhton".into()],
+                    with_nix: true,
+                    init_git: false,
+                },
+            )
+            .is_err()
+        );
     }
 }

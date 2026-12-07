@@ -90,14 +90,13 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 
 ## Environment & workspace navigation
 
-- **Nix devShell (`flake.nix`):** If `flake.nix` exists in this repo and `autocrank` or math/PDF tools
-  (`python3`, `lean`, `sage`, `gp`, `pdftoppm`, `pdftotext`, `pdflatex`, `typst`) are not directly on `PATH`,
-  run commands through the flake shell:
-  `nix develop --command autocrank <subcommand> ...`
-  (or `nix develop --command bash -c '...'` for shell pipelines/heredocs).
-  Always use `nix develop --command` for `run-check`, `source add`, `source render-page`, and `compile-pdf`
-  whenever the runners live inside `flake.nix` (even if `autocrank` itself is installed globally).
-  Do not install packages globally or work around missing tools outside the project shell.
+- **Running `autocrank` and math tools (Nix + non-Nix safe):**
+  1. If `autocrank` and the needed math/PDF tools (`python3`, `lean`, `sage`, `gp`, `pdftoppm`, `pdftotext`, `pdflatex`, `typst`) are already on `PATH`, run `autocrank ...` directly.
+  2. Otherwise, if `flake.nix` is present **and `nix` is installed**:
+     - If `.direnv/` exists and `direnv` is on `PATH`, prefer `direnv exec . autocrank ...` (fast cached project shell).
+     - Otherwise run `nix develop --command autocrank ...` (or `nix develop --command bash -c '...'` for pipelines/heredocs).
+     - Always run `run-check`, `source add`, `source render-page`, and `compile-pdf` through the project shell whenever those runners live in `flake.nix`. Do not install packages globally.
+  3. On non-Nix machines (`nix` not installed), ignore `flake.nix`/`.envrc` and use native `autocrank` and local runners directly.
 - **Directory map:**
   - `project.toml` — project config, runners, optional `theme = "balmer"`
   - `threads/<thread>/claims/*.md` — atomic claim cards (`## Statement` + `## Proof` hashed; `## Notes` unhashed)
@@ -187,8 +186,9 @@ Stay read-only during orientation unless the user asks for an edit.
 
 ## Steps
 
-1. **Shell check:** If `autocrank` is not on `PATH` and `flake.nix` is present, prefix every `autocrank`
-   command below with `nix develop --command` (e.g. `nix develop --command autocrank check`).
+1. **Shell check:** If `autocrank` is not on `PATH` and both `flake.nix` and `nix` are present, prefix
+   `autocrank` commands with `direnv exec .` (when `.direnv/` exists and `direnv` is installed) or
+   `nix develop --command` (e.g. `nix develop --command autocrank check`). On non-Nix machines, run `autocrank` directly.
 2. Run `autocrank check` and `autocrank status` from the repository root.
 3. For the active thread (or a specific claim), run `autocrank context <thread> [claim]`
    instead of reading every claim file by hand.
@@ -213,9 +213,9 @@ atomic, Merkle-tracked claim cards with refactored notation and machine-checked 
 
 ## Steps
 
-0. **Shell check:** If `flake.nix` is present and `autocrank`, `pdftoppm`, `python3`, or `lean` are not on `PATH`,
-   run commands inside the project shell (`nix develop --command autocrank ...` or
-   `nix develop --command bash -c '...'` for heredocs).
+0. **Shell check:** If `flake.nix` and `nix` are present and `autocrank`, `pdftoppm`, `python3`, or `lean` are not on `PATH`,
+   run commands inside the project shell (`direnv exec . autocrank ...` if `.direnv/` + `direnv` exist, else
+   `nix develop --command autocrank ...` or `nix develop --command bash -c '...'` for heredocs). On non-Nix machines, run natively.
 1. **Ingest the source:**
    - Register the paper with `autocrank source add <arxiv-id|https://...pdf|local.pdf> --id <slug> --citation "..."`.
    - If the paper only has a PDF (no arXiv `.tex`), render target pages to PNG:
@@ -267,8 +267,8 @@ The referee MUST run in a fresh zero-history process or subagent and see ONLY th
 
 ## Steps
 
-0. **Shell check:** If `autocrank` is not on `PATH` and `flake.nix` is present, prefix commands below with
-   `nix develop --command` (or `nix develop --command bash -c '...'` when piping verdicts on stdin).
+0. **Shell check:** If `autocrank` is not on `PATH` and both `flake.nix` and `nix` are present, prefix commands below with
+   `direnv exec .` (if `.direnv/` + `direnv` exist) or `nix develop --command` (use `bash -c '...'` when piping verdicts on stdin).
 1. Run `autocrank referee precheck <thread> <claim>` to catch mechanical blockers first
    (missing checks, `sorry` markers, unverified excerpts, or broken links).
 2. Choose the strongest isolated execution path:
@@ -296,7 +296,7 @@ pub fn claude_settings_json() -> &'static str {
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; command -v autocrank >/dev/null 2>&1 && exec autocrank hook claude-pre-edit || exit 0'"
+            "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; if command -v autocrank >/dev/null 2>&1; then exec autocrank hook claude-pre-edit; elif [ -d .direnv ] && command -v direnv >/dev/null 2>&1; then exec direnv exec . autocrank hook claude-pre-edit; fi; exit 0'"
           }
         ]
       }
@@ -307,7 +307,7 @@ pub fn claude_settings_json() -> &'static str {
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; command -v autocrank >/dev/null 2>&1 && exec autocrank hook claude-post-edit || exit 0'"
+            "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; if command -v autocrank >/dev/null 2>&1; then exec autocrank hook claude-post-edit; elif [ -d .direnv ] && command -v direnv >/dev/null 2>&1; then exec direnv exec . autocrank hook claude-post-edit; fi; exit 0'"
           }
         ]
       }
@@ -326,7 +326,7 @@ pub fn agy_hooks_json() -> &'static str {
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; if command -v autocrank >/dev/null 2>&1; then exec autocrank hook agy-post-edit; else printf \"%s\\n\" \"{}\"; fi'",
+            "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; if command -v autocrank >/dev/null 2>&1; then exec autocrank hook agy-post-edit; elif [ -d ../.direnv ] && command -v direnv >/dev/null 2>&1; then exec direnv exec .. autocrank hook agy-post-edit; elif [ -d .direnv ] && command -v direnv >/dev/null 2>&1; then exec direnv exec . autocrank hook agy-post-edit; else printf \"%s\\n\" \"{}\"; fi'",
             "timeout": 10
           }
         ]

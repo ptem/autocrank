@@ -38,8 +38,8 @@ use crate::prechecks::run_referee_prechecks;
 use crate::runners::{compile_pdf, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
-    Workspace, add_convention, add_route, create_claim_from_title, create_thread,
-    detect_default_drivers, find_executable, init_workspace, render_thread_context,
+    InitOptions, Workspace, add_convention, add_route, create_claim_from_title, create_thread,
+    detect_default_drivers, find_executable, init_workspace_with_options, render_thread_context,
     set_claim_lifecycle, slugify, unique_slug_in, update_claim_link, update_route,
 };
 
@@ -77,20 +77,35 @@ impl From<ModeArg> for VerificationMode {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize a new math research workspace
+    /// Initialize a new math research workspace in one step
     Init {
-        /// Project name
-        #[arg(long, default_value = "math-research")]
-        name: String,
+        /// Target directory (defaults to current directory)
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Project name (defaults to the target directory name)
+        #[arg(long)]
+        name: Option<String>,
         /// Initial thread slug
         #[arg(long, default_value = "main")]
         thread: String,
         /// Verification mode for the initial thread
         #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
         mode: ModeArg,
-        /// Target directory (defaults to current directory)
-        #[arg(default_value = ".")]
-        dir: PathBuf,
+        /// Optional UI theme: default | balmer
+        #[arg(long)]
+        theme: Option<String>,
+        /// Math tools for flake.nix mkResearchShell (comma-separated, e.g. python,lean4)
+        #[arg(long, value_delimiter = ',')]
+        tools: Vec<String>,
+        /// Scaffold flake.nix and .envrc (default: auto when `nix` is in PATH or --tools is passed)
+        #[arg(long, conflicts_with = "no_nix")]
+        nix: bool,
+        /// Skip scaffolding flake.nix and .envrc
+        #[arg(long, conflicts_with = "nix")]
+        no_nix: bool,
+        /// Skip `git init` when creating a new directory
+        #[arg(long)]
+        no_git: bool,
     },
     /// Create a new scoped research thread (slug auto-derived from title unless --slug is set)
     NewThread {
@@ -485,17 +500,79 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Init {
+            dir,
             name,
             thread,
             mode,
-            dir,
+            theme,
+            tools,
+            nix,
+            no_nix,
+            no_git,
         } => {
-            init_workspace(&dir, &name, &thread, mode.into())?;
+            let inferred_name = name.unwrap_or_else(|| {
+                let abs = if dir.is_absolute() {
+                    dir.clone()
+                } else {
+                    std::env::current_dir()
+                        .map(|c| c.join(&dir))
+                        .unwrap_or_else(|_| dir.clone())
+                };
+                abs.canonicalize()
+                    .ok()
+                    .or(Some(abs))
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                    .filter(|s| !s.is_empty() && s != "." && s != "..")
+                    .unwrap_or_else(|| "math-research".to_string())
+            });
+            let with_nix = if no_nix {
+                false
+            } else if nix || !tools.is_empty() {
+                true
+            } else {
+                find_executable("nix").is_some()
+            };
+            let rep = init_workspace_with_options(
+                &dir,
+                &InitOptions {
+                    name: inferred_name.clone(),
+                    thread_slug: thread.clone(),
+                    mode: mode.into(),
+                    theme,
+                    tools,
+                    with_nix,
+                    init_git: !no_git,
+                },
+            )?;
             println!(
-                "Initialized autocrank workspace `{name}` at {} (thread `{thread}`, mode `{}`)",
+                "Initialized autocrank workspace `{inferred_name}` at {} (thread `{thread}`, mode `{}`)",
                 dir.display(),
                 VerificationMode::from(mode)
             );
+            if rep.nix_scaffolded {
+                println!(
+                    "Scaffolded flake.nix + .envrc (tools: {})",
+                    rep.tools.join(", ")
+                );
+            }
+            if rep.git_initialized {
+                println!("Initialized git repository (branch `main`).");
+            }
+            let dir_hint = if dir.as_os_str() == "." {
+                String::new()
+            } else {
+                format!("cd {} && ", dir.display())
+            };
+            if rep.nix_scaffolded {
+                if find_executable("direnv").is_some() {
+                    println!("Next: {dir_hint}direnv allow && autocrank serve");
+                } else {
+                    println!("Next: {dir_hint}nix develop --command autocrank serve");
+                    println!("      (Tip: with direnv + nix-direnv, run `direnv allow` once.)");
+                }
+            } else {
+                println!("Next: {dir_hint}autocrank doctor && autocrank serve");
+            }
         }
         Commands::NewThread {
             title,
@@ -1086,7 +1163,7 @@ async fn main() -> Result<()> {
                         },
                     }
                 }
-                if root.join("flake.nix").is_file() {
+                if root.join("flake.nix").is_file() && find_executable("nix").is_some() {
                     let missing_runners: Vec<String> = ws
                         .config
                         .runners
@@ -1100,10 +1177,17 @@ async fn main() -> Result<()> {
                         .cloned()
                         .collect();
                     if !missing_runners.is_empty() {
-                        println!(
-                            "  [hint]    flake.nix present and runner(s) missing from PATH ({}) — enter `nix develop` or run `nix develop --command autocrank ...`",
-                            missing_runners.join(", ")
-                        );
+                        if find_executable("direnv").is_some() {
+                            println!(
+                                "  [hint]    flake.nix present and runner(s) missing from PATH ({}) — run `direnv allow` (then `direnv exec . autocrank ...`) or `nix develop --command autocrank ...`",
+                                missing_runners.join(", ")
+                            );
+                        } else {
+                            println!(
+                                "  [hint]    flake.nix present and runner(s) missing from PATH ({}) — enter `nix develop` or run `nix develop --command autocrank ...`",
+                                missing_runners.join(", ")
+                            );
+                        }
                     }
                 }
             }
