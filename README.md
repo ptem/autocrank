@@ -1,8 +1,8 @@
-<p>
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/autocrank-wordmark-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="./assets/brand/autocrank-wordmark-light.svg" />
-    <img alt="autocrank" src="./assets/brand/autocrank-wordmark-light.svg" width="280" />
+    <img alt="autocrank" src="./assets/brand/autocrank-wordmark-light.svg" width="320" />
   </picture>
 </p>
 
