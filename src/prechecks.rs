@@ -1,0 +1,420 @@
+use crate::merkle::{ThreadEvaluation, is_check_receipt_current};
+use crate::model::*;
+use crate::workspace::{ThreadData, safe_join};
+use std::fs;
+
+const MIN_STATEMENT_CHARS: usize = 15;
+const MIN_STATEMENT_WORDS: usize = 3;
+const MIN_PROOF_CHARS: usize = 30;
+const MIN_PROOF_WORDS: usize = 5;
+
+const VACUOUS_PROOF_MARKERS: &[&str] = &[
+    "todo",
+    "fixme",
+    "tbd",
+    "to be done",
+    "see above",
+    "see below",
+    "obvious",
+    "obviously",
+    "obviously true",
+    "trivial",
+    "trivially true",
+    "left as exercise",
+    "left as an exercise",
+    "left to the reader",
+    "exercise for the reader",
+    "by inspection",
+    "by definition",
+    "clear",
+    "clearly",
+    "qed",
+];
+
+const HANDWAVE_PHRASES: &[&str] = &[
+    "as is well known",
+    "it is well known that",
+    "well-known in the literature",
+    "well known in the literature",
+    "left to the reader",
+    "left as an exercise",
+    "left as exercise",
+    "exercise for the reader",
+    "proof omitted",
+    "proof is omitted",
+    "details are omitted",
+    "details omitted",
+    "by a standard argument",
+    "by an obvious argument",
+    "by an elementary argument",
+    "by a routine argument",
+];
+
+const PLACEHOLDER_STATEMENT: &str =
+    "state the precise claim, objects, maps, and reduction to the known classical case.";
+const PLACEHOLDER_PROOF: &str = "write the proof here";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecheckFinding {
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PrecheckReport {
+    /// Hard pre-check failures that reject before spending LLM referee tokens.
+    pub blockers: Vec<PrecheckFinding>,
+    /// Advisory warnings injected into the referee prompt for scrutiny.
+    pub warnings: Vec<PrecheckFinding>,
+}
+
+impl PrecheckReport {
+    pub fn has_blockers(&self) -> bool {
+        !self.blockers.is_empty()
+    }
+
+    pub fn format_blocker_notes(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push("Deterministic pre-check blocked referee run before invoking LLM:".to_string());
+        for b in &self.blockers {
+            lines.push(format!("- [{}] {}", b.code, b.message));
+        }
+        if !self.warnings.is_empty() {
+            lines.push("Additional warnings:".to_string());
+            for w in &self.warnings {
+                lines.push(format!("- [{}] {}", w.code, w.message));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+/// Strip markdown structural noise (code fences, inline backticks, heading prefixes, quotes, HRs)
+/// so empty wrappers cannot disguise a vacuous statement or proof.
+fn strip_markdown_noise(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_fence = false;
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-')
+                || trimmed.chars().all(|c| c == '*')
+                || trimmed.chars().all(|c| c == '_'))
+        {
+            continue;
+        }
+        let s = trimmed
+            .trim_start_matches('>')
+            .trim_start()
+            .trim_start_matches('#')
+            .trim();
+        if !s.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(s);
+        }
+    }
+    // Strip inline code spans (`...`) so prose mentions of markers do not trigger false positives.
+    let mut no_code = String::with_capacity(out.len());
+    let mut in_tick = false;
+    for ch in out.chars() {
+        if ch == '`' {
+            in_tick = !in_tick;
+            continue;
+        }
+        if !in_tick {
+            no_code.push(ch);
+        }
+    }
+    no_code.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn word_count(s: &str) -> usize {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .count()
+}
+
+fn contains_word_ci(haystack: &str, needle_upper: &str) -> bool {
+    let h_bytes = haystack.as_bytes();
+    let h_upper = haystack.to_ascii_uppercase();
+    let mut start = 0;
+    while let Some(pos) = h_upper[start..].find(needle_upper) {
+        let abs = start + pos;
+        let end = abs + needle_upper.len();
+        let before_ok = abs == 0 || !h_bytes[abs - 1].is_ascii_alphanumeric() && h_bytes[abs - 1] != b'_';
+        let after_ok = end == h_bytes.len()
+            || !h_bytes[end].is_ascii_alphanumeric() && h_bytes[end] != b'_';
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Check if a LaTeX macro like `\cL` appears as a full control sequence in `text`.
+fn contains_tex_macro(text: &str, macro_name: &str) -> bool {
+    if !macro_name.starts_with('\\') || macro_name.len() < 2 {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(macro_name) {
+        let abs = start + pos;
+        let end = abs + macro_name.len();
+        // If macro name ends with an ASCII letter, the next char must NOT be an ASCII letter
+        // (so `\c` does not match `\cos`).
+        let last_is_alpha = macro_name
+            .as_bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_alphabetic());
+        let after_ok = !last_is_alpha
+            || end == bytes.len()
+            || !bytes[end].is_ascii_alphabetic();
+        if after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Run deterministic, zero-token pre-checks on a claim before invoking an LLM referee.
+/// Purely additive: can only catch broken/vacuous drafts or surface warnings, never upgrade status.
+pub fn run_referee_prechecks(
+    td: &ThreadData,
+    eval: &ThreadEvaluation,
+    claim_id: &str,
+) -> PrecheckReport {
+    let mut report = PrecheckReport::default();
+    let Some(doc) = td.claims.get(claim_id) else {
+        report.blockers.push(PrecheckFinding {
+            code: "missing_claim",
+            message: format!("Claim `{claim_id}` does not exist in thread `{}`.", td.slug),
+        });
+        return report;
+    };
+
+    // 1. Statement vacuousness / starter placeholder check
+    let stmt_clean = strip_markdown_noise(&doc.statement_section);
+    let stmt_low = stmt_clean.to_ascii_lowercase();
+    if stmt_low.contains(PLACEHOLDER_STATEMENT) {
+        report.blockers.push(PrecheckFinding {
+            code: "placeholder_statement",
+            message: "`## Statement` still contains the default starter placeholder text.".into(),
+        });
+    } else if stmt_clean.chars().count() < MIN_STATEMENT_CHARS
+        || word_count(&stmt_clean) < MIN_STATEMENT_WORDS
+    {
+        report.blockers.push(PrecheckFinding {
+            code: "vacuous_statement",
+            message: format!(
+                "`## Statement` is too short ({} chars, {} words; minimum {MIN_STATEMENT_CHARS} chars / {MIN_STATEMENT_WORDS} words).",
+                stmt_clean.chars().count(),
+                word_count(&stmt_clean)
+            ),
+        });
+    }
+
+    // 2. Resolve proof text (inline `## Proof` + optional `proof_file`)
+    let mut external_proof = String::new();
+    if let Some(ref pf) = doc.frontmatter.proof_file {
+        match safe_join(&td.dir, pf).and_then(|p| Ok(fs::read_to_string(p)?)) {
+            Ok(txt) => external_proof = txt,
+            Err(e) => {
+                report.blockers.push(PrecheckFinding {
+                    code: "missing_proof_file",
+                    message: format!("Declared `proof_file = \"{pf}\"` cannot be read: {e}"),
+                });
+            }
+        }
+    }
+
+    let combined_proof = if external_proof.is_empty() {
+        doc.proof_section.clone()
+    } else if doc.proof_section.trim().is_empty() {
+        external_proof.clone()
+    } else {
+        format!("{}\n\n{}", doc.proof_section, external_proof)
+    };
+
+    // Check if a current passing formal Lean proof exists on this Merkle hash
+    let has_current_formal_pass = eval.states.get(claim_id).is_some_and(|st| {
+        td.evidence.get(claim_id).is_some_and(|ev| {
+            doc.frontmatter.checks.iter().any(|ch| {
+                ch.kind == CheckKind::FormalProof
+                    && ev.checks.get(&ch.id).is_some_and(|rec| {
+                        rec.passed && is_check_receipt_current(td, ch, rec, &st.merkle_hash)
+                    })
+            })
+        })
+    });
+
+    let proof_clean = strip_markdown_noise(&combined_proof);
+    let proof_low = proof_clean.to_ascii_lowercase();
+
+    if !has_current_formal_pass {
+        if proof_low.contains(PLACEHOLDER_PROOF) {
+            report.blockers.push(PrecheckFinding {
+                code: "placeholder_proof",
+                message: "`## Proof` still contains the default starter placeholder text.".into(),
+            });
+        } else if proof_clean.chars().count() < MIN_PROOF_CHARS
+            || word_count(&proof_clean) < MIN_PROOF_WORDS
+        {
+            report.blockers.push(PrecheckFinding {
+                code: "vacuous_proof",
+                message: format!(
+                    "Proof text is too short ({} chars, {} words; minimum {MIN_PROOF_CHARS} chars / {MIN_PROOF_WORDS} words, and no passing formal Lean proof is bound).",
+                    proof_clean.chars().count(),
+                    word_count(&proof_clean)
+                ),
+            });
+        } else {
+            let alpha_only: String = proof_low
+                .chars()
+                .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if VACUOUS_PROOF_MARKERS.contains(&alpha_only.as_str()) {
+                report.blockers.push(PrecheckFinding {
+                    code: "vacuous_proof",
+                    message: format!("Proof reduces to vacuous marker `{alpha_only}`."),
+                });
+            }
+        }
+    }
+
+    // 3. Unresolved stub markers inside proof (TODO, FIXME, TBD, [FILL IN], ???)
+    for token in ["TODO", "FIXME", "TBD"] {
+        if contains_word_ci(&proof_clean, token) {
+            report.blockers.push(PrecheckFinding {
+                code: "stub_marker",
+                message: format!("Proof contains unresolved stub marker `{token}`."),
+            });
+        }
+    }
+    if proof_clean.contains("???") || proof_low.contains("[fill in") {
+        report.blockers.push(PrecheckFinding {
+            code: "stub_marker",
+            message: "Proof contains unresolved placeholder (`???` or `[fill in...]`).".into(),
+        });
+    }
+
+    // 4. Vague handwave gestures inside proof
+    for phrase in HANDWAVE_PHRASES {
+        if proof_low.contains(phrase) {
+            report.blockers.push(PrecheckFinding {
+                code: "handwave_gesture",
+                message: format!(
+                    "Proof uses vague handwave phrase \"{phrase}\". Replace with an explicit derivation, upstream dep, or pinned source excerpt."
+                ),
+            });
+        }
+    }
+
+    // 5. Advisory: thread convention macros used in Statement/Proof but omitted from frontmatter `conventions = [...]`
+    let full_math = format!("{}\n{}", doc.statement_section, combined_proof);
+    for (key, conv) in &td.conventions.symbols {
+        if doc.frontmatter.conventions.iter().any(|k| k == key) {
+            continue;
+        }
+        if let Some((ref macro_name, _)) = conv.katex_macro {
+            if contains_tex_macro(&full_math, macro_name) {
+                report.warnings.push(PrecheckFinding {
+                    code: "unlinked_convention",
+                    message: format!(
+                        "Uses macro `{macro_name}` from thread convention `{key}`, but `{key}` is not listed in `conventions = [...]` (edits to `{key}` will not invalidate this claim's Merkle hash)."
+                    ),
+                });
+            }
+        }
+    }
+
+    // 6. Advisory: surface structural diagnostics from Merkle evaluator (missing deps/sources/conventions)
+    if let Some(st) = eval.states.get(claim_id) {
+        for d in &st.diagnostics {
+            report.warnings.push(PrecheckFinding {
+                code: "structural_diagnostic",
+                message: d.clone(),
+            });
+        }
+    }
+
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle::evaluate_thread;
+    use crate::workspace::{Workspace, create_claim, init_workspace};
+    use tempfile::tempdir;
+
+    #[test]
+    fn blocks_vacuous_and_handwave_proofs() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+
+        // Starter template should be blocked as placeholder statement & proof
+        let ws = Workspace::load(dir.path()).unwrap();
+        let td = &ws.threads["t1"];
+        let eval = evaluate_thread(td, &ws.library);
+        let rep = run_referee_prechecks(td, &eval, "c1");
+        assert!(rep.has_blockers());
+        assert!(rep.blockers.iter().any(|b| b.code == "placeholder_statement"));
+        assert!(rep.blockers.iter().any(|b| b.code == "placeholder_proof"));
+
+        // Handwave + TODO should be blocked
+        fs::write(
+            dir.path().join("threads/t1/claims/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nFor every prime $p \\ge 5$, the sequence $a_p$ converges.\n\n## Proof\n\nAs is well known, the tail vanishes by a standard argument. TODO: fill in the constant bound.\n",
+        )
+        .unwrap();
+        let ws2 = Workspace::load(dir.path()).unwrap();
+        let td2 = &ws2.threads["t1"];
+        let eval2 = evaluate_thread(td2, &ws2.library);
+        let rep2 = run_referee_prechecks(td2, &eval2, "c1");
+        assert!(rep2.blockers.iter().any(|b| b.code == "handwave_gesture"));
+        assert!(rep2.blockers.iter().any(|b| b.code == "stub_marker"));
+    }
+
+    #[test]
+    fn passes_clean_proof_and_warns_on_unlinked_convention_macro() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
+        fs::write(
+            dir.path().join("threads/t1/conventions.toml"),
+            "[symbols.laplacian]\nsymbol = '$\\cL$'\ndefinition = 'Normalized graph Laplacian'\nkatex_macro = ['\\cL', '\\mathcal{L}']\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/claims/c1.md"),
+            "+++\ntitle = \"Spectral bound\"\nconventions = []\n+++\n\n## Statement\n\nThe smallest nonzero eigenvalue of $\\cL$ satisfies $\\lambda_2 \\ge h(G)^2 / 2$.\n\n## Proof\n\nApply the discrete coarea formula to the eigenvector $f$ normalized so that $\\sum_v d_v f(v) = 0$, then bound the Rayleigh quotient by Cauchy-Schwarz.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        let td = &ws.threads["t1"];
+        let eval = evaluate_thread(td, &ws.library);
+        let rep = run_referee_prechecks(td, &eval, "c1");
+        assert!(!rep.has_blockers(), "unexpected blockers: {:?}", rep.blockers);
+        assert!(
+            rep.warnings.iter().any(|w| w.code == "unlinked_convention"),
+            "expected unlinked_convention warning, got {:?}",
+            rep.warnings
+        );
+    }
+}

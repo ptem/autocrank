@@ -8,6 +8,8 @@
 - **Propagates taint across dependencies.** If an upstream claim has an open gap, or cites an unverified or unrefereed source, downstream badges stay amber (`tainted`) instead of green.
 - **Selects verification mode per thread.** Set `mode` in `thread.toml` to `informal`, `hybrid`, or `formal`. Lean 4 checks run `#check` and `#print axioms`, rejecting `sorryAx` and any axiom outside `{propext, Classical.choice, Quot.sound}`.
 - **Supports interactive and unattended loops.** `autocrank init` writes an `AGENTS.md` (and `CLAUDE.md` pointer) at the repo root so any agent living in the repo knows the `scout`, `falsify`, `develop`, and `referee` protocol and CLI commands directly, with no prompt copying. For unattended runs, `autocrank cook` works in an isolated git worktree and runs bound checks plus a fresh-context referee after every `develop` step.
+- **Tracks routes and dead ends per thread.** `threads/<slug>/routes.toml` logs active, parked, dead-end, and succeeded approaches with concrete obstacles and revisit conditions, auto-injected into `scout`, `falsify`, and `develop` prompts (and kept hidden from the referee).
+- **Runs deterministic referee pre-checks and enforces verdict consistency.** Before spending LLM tokens on a referee pass, `autocrank` blocks vacuous stubs, placeholders, and vague handwave phrases, flags unlinked convention macros, audits unused hypotheses and external definitions in the referee prompt, and deterministically demotes `PASS` if `CRITICAL_ERRORS` or `GAPS` is non-empty.
 - **Serves an offline 16:9 web workbench.** The binary embeds vendored HTMX and KaTeX assets. It uses a full-width three-column layout (claims and notes rail, split full-file editor and live KaTeX preview, and right-hand checks/referee/dependencies rail), supports opt-in in-browser PDF viewing, enforces per-launch CSRF and `Origin`/`Host` checks, and provides a `--read-only` flag that disables all mutating routes.
 
 ## Quick start
@@ -64,6 +66,7 @@ threads/<slug>/
   thread.toml                    # question, mode (informal | hybrid | formal), tools
   conventions.toml               # thread-scoped symbols and optional KaTeX macros
   sources.toml                   # optional thread-local source overrides
+  routes.toml                    # active/parked/dead_end routes & obstacles (injected into prompts)
   claims/<slug>.md               # +++ TOML frontmatter +++ plus ## Statement / ## Proof / ## Notes
   checks/<slug>.py               # falsification or sanity scripts
   formal/<slug>.lean             # optional Lean 4 proof targets
@@ -130,6 +133,8 @@ autocrank new-claim main "Upper bound on spectral gap"
 autocrank check
 autocrank status
 autocrank run-check main upper-bound-on-spectral-gap
+autocrank route add main "Naive Selberg sieve" --status dead_end --obstacle "Parity barrier"
+autocrank referee precheck main upper-bound-on-spectral-gap
 autocrank referee run main upper-bound-on-spectral-gap --driver anthropic-api
 autocrank verify main upper-bound-on-spectral-gap --note "Checked every step"
 autocrank digest

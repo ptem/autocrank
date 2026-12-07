@@ -33,6 +33,24 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
             }
         ));
 
+        if !td.routes.routes.is_empty() {
+            out.push_str("### Routes & dead ends\n");
+            for (rid, r) in &td.routes.routes {
+                out.push_str(&format!("- `{rid}` [{}] **{}**", r.status.label(), r.title));
+                if !r.summary.trim().is_empty() {
+                    out.push_str(&format!(" — {}", r.summary.trim()));
+                }
+                if !r.obstacle.trim().is_empty() {
+                    out.push_str(&format!(" | obstacle: {}", r.obstacle.trim()));
+                }
+                if !r.revisit_when.trim().is_empty() {
+                    out.push_str(&format!(" | revisit when: {}", r.revisit_when.trim()));
+                }
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+
         if !eval.diagnostics.is_empty() {
             out.push_str("### Structural warnings\n");
             for d in &eval.diagnostics {

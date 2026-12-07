@@ -1,6 +1,7 @@
 use crate::library::parse_source_ref;
 use crate::merkle::evaluate_thread;
 use crate::model::*;
+use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -197,6 +198,29 @@ pub fn compose_prompt(
         out.push('\n');
     }
 
+    // Inject route board & dead ends for exploratory/proving roles, never for Referee
+    // (keep the referee blind to search-history bias).
+    if role != PromptRole::Referee && !thread.routes.routes.is_empty() {
+        out.push_str("## Thread routes & dead ends (do not repeat refuted paths)\n");
+        for (rid, r) in &thread.routes.routes {
+            out.push_str(&format!("- `{rid}` [{}] **{}**", r.status.label(), r.title));
+            if !r.summary.trim().is_empty() {
+                out.push_str(&format!(" — {}", r.summary.trim()));
+            }
+            if !r.obstacle.trim().is_empty() {
+                out.push_str(&format!("\n  Obstacle/counterexample: {}", r.obstacle.trim()));
+            }
+            if !r.revisit_when.trim().is_empty() {
+                out.push_str(&format!("\n  Revisit when: {}", r.revisit_when.trim()));
+            }
+            if !r.claims.is_empty() {
+                out.push_str(&format!("\n  Claims: {}", r.claims.join(", ")));
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
     if let Some(cid) = claim_id {
         let claim = thread
             .claims
@@ -294,6 +318,37 @@ pub fn compose_prompt(
                 }
                 out.push('\n');
             }
+
+            // Inject prior referee bug report into Develop/Falsify prompts so revisions address it.
+            if matches!(role, PromptRole::Develop | PromptRole::Falsify) {
+                if let Some(ref r) = ev.referee {
+                    if r.verdict != RefereeVerdict::Pass {
+                        let fresh = if r.claim_hash == st.merkle_hash {
+                            "current hash"
+                        } else {
+                            "prior hash"
+                        };
+                        out.push_str(&format!(
+                            "### Prior referee bug report ({} by {}, {})\n{}\n\n",
+                            r.verdict, r.reviewer, fresh, r.notes.trim()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if role == PromptRole::Referee {
+            let pre = run_referee_prechecks(thread, &eval, cid);
+            if !pre.blockers.is_empty() || !pre.warnings.is_empty() {
+                out.push_str("### Deterministic pre-check notes\n");
+                for b in &pre.blockers {
+                    out.push_str(&format!("- [BLOCKER:{}] {}\n", b.code, b.message));
+                }
+                for w in &pre.warnings {
+                    out.push_str(&format!("- [WARN:{}] {}\n", w.code, w.message));
+                }
+                out.push('\n');
+            }
         }
     }
 
@@ -303,6 +358,7 @@ pub fn compose_prompt(
                 "## Instructions (Scout)\n\
                  Map 3-5 distinct candidate approaches to the thread question (<=150 words each): \
                  core idea, key dependencies (mark recalled citations `[UNVERIFIED]`), and cheapest falsification test. \
+                 Check `Thread routes & dead ends` above and skip already-refuted paths unless their revisit condition now holds. \
                  Do not write proofs yet.\n",
             );
         }
@@ -311,6 +367,7 @@ pub fn compose_prompt(
                 "## Instructions (Falsification First)\n\
                  Your ONLY goal is to BREAK the target claim on small, boundary, or degenerate cases.\n\
                  Write a runnable falsification script under `checks/` (and register it with `kind = \"falsification\"` in frontmatter).\n\
+                 If you find a counterexample, record the dead end in `threads/<thread>/routes.toml` (via `autocrank route add`).\n\
                  Do not touch `.evidence/`. Exit non-zero if a counterexample is found.\n",
             );
         }
@@ -320,19 +377,28 @@ pub fn compose_prompt(
                  Develop the proof of ONLY this claim (or its `proof_file` / Lean target if formal/hybrid).\n\
                  - Never edit `.evidence/` (state is derived by autocrank).\n\
                  - Keep working remarks in `## Notes`; put rigorous mathematics in `## Statement` and `## Proof`.\n\
-                 - Register every load-bearing external paper in `sources.toml` with honest provenance.\n",
+                 - Register every load-bearing external paper in `library/` (or `sources.toml`) with honest provenance and verified `#excerpt` pins.\n\
+                 - If a prior referee bug report is attached above: fix every genuine error or gap rigorously. \
+                 If you believe a referee item misunderstood a valid step, do NOT blindly rewrite it—add an explicit justification right where the confusion arose so a fresh referee cannot misread it.\n\
+                 - If this approach hits a decisive obstruction, log it as a `dead_end` in `routes.toml` instead of papering over the gap.\n",
             );
         }
         PromptRole::Referee => {
             out.push_str(
-                "## Instructions (Adversarial Referee)\n\
-                 Your job is to FIND ERRORS, not to agree.\n\
-                 Check: (1) every unjustified step, (2) every cited source and its hypotheses/provenance, \
-                 (3) sign/normalization consistency with thread conventions, (4) whether bound checks actually test the main claim \
-                 (and if Lean is present, whether the printed Lean type matches the mathematical statement without vacuous hypotheses).\n\n\
+                "## Instructions (Adversarial Referee — Bug Report Only)\n\
+                 Your job is to FIND ERRORS and GAPS, NOT to agree and NOT to rewrite or fix the proof.\n\
+                 Audit systematically:\n\
+                 1. **Step-by-step logical validity:** flag every unjustified leap, handwave, sign/normalization slip, or circular step.\n\
+                 2. **Unused-hypothesis audit:** list every assumption stated in `## Statement`. If any assumption is never used in `## Proof`, judge whether it is genuinely redundant or signals a missing argument/gap.\n\
+                 3. **External citation & definition expansion:** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses match this thread's `conventions.toml` and ambient objects.\n\
+                 4. **Bound checks & Lean signatures:** verify whether bound checks actually test the main claim (and if Lean is present, that the printed Lean type matches the mathematical statement without vacuous hypotheses).\n\n\
+                 Strict verdict rule: return `PASS` ONLY if BOTH `CRITICAL_ERRORS` and `GAPS` are `none`.\n\
                  End your response with this exact fenced verdict block so autocrank can record it:\n\
                  ```autocrank-verdict\n\
                  VERDICT: PASS | GAP | FAIL\n\
+                 CRITICAL_ERRORS: none | <critical logical errors, false implications, invalid theorem uses>\n\
+                 GAPS: none | <missing steps, unjustified transitions, unexplained unused hypotheses>\n\
+                 UNUSED_HYPOTHESES: none | <any hypothesis in Statement not used in Proof>\n\
                  SUMMARY: <concise technical findings>\n\
                  ```\n",
             );
@@ -477,7 +543,32 @@ pub async fn invoke_driver(
     }
 }
 
+fn is_empty_finding_field(lines: &[String]) -> bool {
+    let joined = lines
+        .iter()
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('-')
+                .trim_start_matches('*')
+                .trim()
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let norm = joined
+        .trim()
+        .trim_matches(|c: char| matches!(c, '`' | '*' | '_' | '.' | ',' | ';'))
+        .to_ascii_lowercase();
+    norm.is_empty()
+        || matches!(
+            norm.as_str(),
+            "none" | "n/a" | "na" | "nil" | "null" | "[]" | "0" | "no" | "none found"
+        )
+}
+
 /// Parse a fenced `autocrank-verdict` block (or plain `VERDICT: PASS|GAP|FAIL` line) from LLM/HITL output.
+/// Deterministically enforces verdict consistency: non-empty `CRITICAL_ERRORS` forces `FAIL`,
+/// and non-empty `GAPS` demotes `PASS` to `GAP` so an LLM cannot sneak a `PASS` past its own findings.
 pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     let block = if let Some(start) = text.find("```autocrank-verdict") {
         let after = &text[start + "```autocrank-verdict".len()..];
@@ -490,9 +581,21 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
         text
     };
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Field {
+        None,
+        CriticalErrors,
+        Gaps,
+        UnusedHypotheses,
+        Summary,
+    }
+
     let mut verdict = None;
+    let mut critical_lines = Vec::new();
+    let mut gap_lines = Vec::new();
+    let mut unused_lines = Vec::new();
     let mut summary_lines = Vec::new();
-    let mut in_summary = false;
+    let mut active = Field::None;
 
     for line in block.lines() {
         let trimmed = line.trim();
@@ -511,25 +614,92 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
                 "FAIL" => Some(RefereeVerdict::Fail),
                 _ => None,
             };
-            in_summary = false;
-        } else if upper.starts_with("SUMMARY:") {
-            let rest = &trimmed["SUMMARY:".len()..];
-            in_summary = true;
-            if !rest.trim().is_empty() {
-                summary_lines.push(rest.trim().to_string());
+            active = Field::None;
+        } else if upper.starts_with("CRITICAL_ERRORS:") || upper.starts_with("CRITICAL ERRORS:") {
+            let colon = trimmed.find(':').unwrap();
+            let rest = trimmed[colon + 1..].trim();
+            active = Field::CriticalErrors;
+            if !rest.is_empty() {
+                critical_lines.push(rest.to_string());
             }
-        } else if in_summary {
-            summary_lines.push(line.to_string());
+        } else if upper.starts_with("GAPS:") {
+            let rest = trimmed["GAPS:".len()..].trim();
+            active = Field::Gaps;
+            if !rest.is_empty() {
+                gap_lines.push(rest.to_string());
+            }
+        } else if upper.starts_with("UNUSED_HYPOTHESES:") || upper.starts_with("UNUSED HYPOTHESES:") {
+            let colon = trimmed.find(':').unwrap();
+            let rest = trimmed[colon + 1..].trim();
+            active = Field::UnusedHypotheses;
+            if !rest.is_empty() {
+                unused_lines.push(rest.to_string());
+            }
+        } else if upper.starts_with("SUMMARY:") {
+            let rest = trimmed["SUMMARY:".len()..].trim();
+            active = Field::Summary;
+            if !rest.is_empty() {
+                summary_lines.push(rest.to_string());
+            }
+        } else {
+            match active {
+                Field::CriticalErrors => critical_lines.push(line.to_string()),
+                Field::Gaps => gap_lines.push(line.to_string()),
+                Field::UnusedHypotheses => unused_lines.push(line.to_string()),
+                Field::Summary => summary_lines.push(line.to_string()),
+                Field::None => {}
+            }
         }
     }
 
-    let verdict = verdict.ok_or_else(|| {
+    let mut verdict = verdict.ok_or_else(|| {
         anyhow!("could not parse `VERDICT: PASS | GAP | FAIL` from referee output")
     })?;
-    let notes = if summary_lines.is_empty() {
+
+    let has_critical = !is_empty_finding_field(&critical_lines);
+    let has_gaps = !is_empty_finding_field(&gap_lines);
+    let has_unused = !is_empty_finding_field(&unused_lines);
+
+    let mut guard_note: Option<String> = None;
+    if has_critical && verdict != RefereeVerdict::Fail {
+        guard_note = Some(format!(
+            "[autocrank guard: demoted {verdict} -> FAIL because CRITICAL_ERRORS is non-empty]"
+        ));
+        verdict = RefereeVerdict::Fail;
+    } else if has_gaps && verdict == RefereeVerdict::Pass {
+        guard_note = Some(
+            "[autocrank guard: demoted PASS -> GAP because GAPS is non-empty]".to_string(),
+        );
+        verdict = RefereeVerdict::Gap;
+    }
+
+    let mut parts = Vec::new();
+    if let Some(g) = guard_note {
+        parts.push(g);
+    }
+    if !summary_lines.is_empty() {
+        parts.push(summary_lines.join("\n").trim().to_string());
+    }
+    if has_critical {
+        parts.push(format!(
+            "Critical errors: {}",
+            critical_lines.join("\n").trim()
+        ));
+    }
+    if has_gaps {
+        parts.push(format!("Gaps: {}", gap_lines.join("\n").trim()));
+    }
+    if has_unused {
+        parts.push(format!(
+            "Unused hypotheses: {}",
+            unused_lines.join("\n").trim()
+        ));
+    }
+
+    let notes = if parts.is_empty() {
         text.trim().to_string()
     } else {
-        summary_lines.join("\n").trim().to_string()
+        parts.join("\n")
     };
     Ok((verdict, notes))
 }
@@ -537,6 +707,8 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::{add_route, create_claim, init_workspace};
+    use tempfile::tempdir;
 
     #[test]
     fn parses_fenced_referee_verdict() {
@@ -551,6 +723,67 @@ mod tests {
         let (v2, n2) = parse_referee_output(formatted).unwrap();
         assert_eq!(v2, RefereeVerdict::Pass);
         assert_eq!(n2, "Clean proof.");
+    }
+
+    #[test]
+    fn enforces_verdict_consistency_against_errors_and_gaps() {
+        // PASS with critical error -> demoted to FAIL
+        let bad_pass_crit = "```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS: Division by zero when p = 2.\nGAPS: none\nUNUSED_HYPOTHESES: none\nSUMMARY: Looks mostly fine.\n```";
+        let (v1, n1) = parse_referee_output(bad_pass_crit).unwrap();
+        assert_eq!(v1, RefereeVerdict::Fail);
+        assert!(n1.contains("demoted PASS -> FAIL"));
+        assert!(n1.contains("Division by zero"));
+
+        // PASS with gap -> demoted to GAP
+        let bad_pass_gap = "```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS: none\nGAPS: Convergence of tail not justified.\nSUMMARY: Almost complete.\n```";
+        let (v2, n2) = parse_referee_output(bad_pass_gap).unwrap();
+        assert_eq!(v2, RefereeVerdict::Gap);
+        assert!(n2.contains("demoted PASS -> GAP"));
+        assert!(n2.contains("Convergence of tail"));
+
+        // GAP with critical error -> upgraded to FAIL
+        let gap_with_crit = "```autocrank-verdict\nVERDICT: GAP\nCRITICAL_ERRORS: Counterexample at n = 3.\nGAPS: none\nSUMMARY: Broken.\n```";
+        let (v3, n3) = parse_referee_output(gap_with_crit).unwrap();
+        assert_eq!(v3, RefereeVerdict::Fail);
+        assert!(n3.contains("demoted GAP -> FAIL"));
+
+        // Clean PASS with explicit `none` fields stays PASS
+        let clean = "```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS: none\nGAPS: None.\nUNUSED_HYPOTHESES: none\nSUMMARY: All steps verified.\n```";
+        let (v4, n4) = parse_referee_output(clean).unwrap();
+        assert_eq!(v4, RefereeVerdict::Pass);
+        assert_eq!(n4, "All steps verified.");
+    }
+
+    #[test]
+    fn injects_routes_for_develop_but_hides_from_referee() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+        add_route(
+            dir.path(),
+            "t1",
+            Some("naive-sieve"),
+            RouteEntry {
+                title: "Naive Selberg sieve".into(),
+                status: RouteStatus::DeadEnd,
+                summary: "Try direct upper bound".into(),
+                obstacle: "Parity barrier blocks factor of 2".into(),
+                revisit_when: "If bilinear estimate improves".into(),
+                claims: vec!["c1".into()],
+                updated_at: None,
+            },
+        )
+        .unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        let dev_prompt = compose_prompt(&ws, "t1", Some("c1"), PromptRole::Develop).unwrap();
+        assert!(dev_prompt.contains("Naive Selberg sieve"));
+        assert!(dev_prompt.contains("Parity barrier blocks factor of 2"));
+
+        let ref_prompt = compose_prompt(&ws, "t1", Some("c1"), PromptRole::Referee).unwrap();
+        assert!(!ref_prompt.contains("Naive Selberg sieve"));
+        assert!(ref_prompt.contains("Unused-hypothesis audit"));
+        assert!(ref_prompt.contains("CRITICAL_ERRORS:"));
     }
 
     #[test]

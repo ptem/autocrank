@@ -3,6 +3,7 @@ use crate::library::{SearchHit, parse_source_ref};
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::merkle::{ThreadEvaluation, is_check_receipt_current, sha256_bytes};
 use crate::model::*;
+use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::BTreeMap;
 
@@ -185,6 +186,7 @@ pub fn page_shell(
         {new_thread_pop}
         <nav class="nav" aria-label="Main navigation">
           <a href="/t/{slug_esc}" class="{wb_cls}">Workbench</a>
+          <a href="/t/{slug_esc}/routes" class="{rt_cls}">Routes</a>
           <a href="/t/{slug_esc}/ledger" class="{led_cls}">Conventions &amp; sources</a>
           <a href="/library" class="{lib_cls}">Library</a>
           {cook_nav}
@@ -207,6 +209,7 @@ pub fn page_shell(
         slug_esc = slug_esc,
         thread_opts = thread_opts,
         wb_cls = if active_tab == "workbench" { "active" } else { "" },
+        rt_cls = if active_tab == "routes" { "active" } else { "" },
         led_cls = if active_tab == "ledger" { "active" } else { "" },
         lib_cls = if active_tab == "library" { "active" } else { "" },
         cook_nav = cook_nav,
@@ -827,6 +830,38 @@ pub fn render_claim_workbench(
 
     // Referee & Sign-off block
     let mut ref_html = String::new();
+    let precheck = run_referee_prechecks(td, eval, cid_raw);
+    if !precheck.blockers.is_empty() || !precheck.warnings.is_empty() {
+        let mut items = String::new();
+        for b in &precheck.blockers {
+            items.push_str(&format!(
+                r#"<li style="color:var(--error)"><strong>{}</strong>: {}</li>"#,
+                escape_html(b.code),
+                escape_html(&b.message)
+            ));
+        }
+        for w in &precheck.warnings {
+            items.push_str(&format!(
+                r#"<li style="color:var(--warning)"><strong>{}</strong>: {}</li>"#,
+                escape_html(w.code),
+                escape_html(&w.message)
+            ));
+        }
+        let alert_cls = if precheck.has_blockers() {
+            "error"
+        } else {
+            "warning"
+        };
+        ref_html.push_str(&format!(
+            r#"<details class="alert inline {alert_cls}" style="margin-bottom:8px"{open}>
+  <summary style="cursor:pointer;font-weight:600">Pre-check: {nb} blocker(s), {nw} warning(s)</summary>
+  <ul class="small" style="margin:6px 0 0 16px;padding:0">{items}</ul>
+</details>"#,
+            open = if precheck.has_blockers() { " open" } else { "" },
+            nb = precheck.blockers.len(),
+            nw = precheck.warnings.len(),
+        ));
+    }
     if let Some(r) = ev.and_then(|e| e.referee.as_ref()) {
         if st.referee_stale {
             ref_html.push_str(&format!(
@@ -1481,6 +1516,198 @@ pub fn render_ledger_page(
         td,
         "ledger",
         &format!("{} — Conventions & sources", td.slug),
+        mode,
+        csrf_token,
+        &body_inner,
+    )
+}
+
+pub fn render_routes_page(
+    ws: &Workspace,
+    td: &ThreadData,
+    flash: Option<&str>,
+    mode: AccessMode,
+    csrf_token: &str,
+) -> String {
+    let slug = escape_html(&td.slug);
+    let csrf = escape_html(csrf_token);
+    let flash_html = flash
+        .map(|m| format!(r#"<div class="alert success" style="margin-bottom:14px">{}</div>"#, escape_html(m)))
+        .unwrap_or_default();
+
+    let mut n_active = 0usize;
+    let mut n_parked = 0usize;
+    let mut n_dead = 0usize;
+    let mut n_done = 0usize;
+    for r in td.routes.routes.values() {
+        match r.status {
+            RouteStatus::Active => n_active += 1,
+            RouteStatus::Parked => n_parked += 1,
+            RouteStatus::DeadEnd => n_dead += 1,
+            RouteStatus::Succeeded => n_done += 1,
+        }
+    }
+
+    let mut rows = String::new();
+    for (rid, r) in &td.routes.routes {
+        let rid_esc = escape_html(rid);
+        let bcls = match r.status {
+            RouteStatus::Active => "primary",
+            RouteStatus::Parked => "warning",
+            RouteStatus::DeadEnd => "error",
+            RouteStatus::Succeeded => "success",
+        };
+        let mut details = String::new();
+        if !r.summary.trim().is_empty() {
+            details.push_str(&format!("<div>{}</div>", render_markdown_with_math(&r.summary)));
+        }
+        if !r.obstacle.trim().is_empty() {
+            details.push_str(&format!(
+                r#"<div class="small" style="margin-top:4px;color:var(--error)"><strong>Obstacle:</strong> {}</div>"#,
+                render_markdown_with_math(&r.obstacle)
+            ));
+        }
+        if !r.revisit_when.trim().is_empty() {
+            details.push_str(&format!(
+                r#"<div class="small muted" style="margin-top:4px"><strong>Revisit when:</strong> {}</div>"#,
+                render_markdown_with_math(&r.revisit_when)
+            ));
+        }
+        if details.is_empty() {
+            details.push_str(r#"<span class="muted small">No notes recorded.</span>"#);
+        }
+
+        let claims_col = if r.claims.is_empty() {
+            r#"<span class="muted small">None</span>"#.to_string()
+        } else {
+            r.claims
+                .iter()
+                .map(|c| {
+                    format!(
+                        r#"<a href="/t/{slug}/c/{c}"><code>{c}</code></a>"#,
+                        c = escape_html(c)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let action_col = if mode.is_read_only() {
+            String::new()
+        } else {
+            let sel = |st: RouteStatus| if r.status == st { " selected" } else { "" };
+            format!(
+                r#"<td>
+  <details>
+    <summary class="small" style="cursor:pointer;color:var(--link)">Update</summary>
+    <form method="post" action="/t/{slug}/routes/update" class="form-stack" style="margin-top:6px;min-width:220px">
+      <input type="hidden" name="csrf" value="{csrf}" />
+      <input type="hidden" name="route_id" value="{rid_esc}" />
+      <select name="status">
+        <option value="active"{s_act}>active</option>
+        <option value="parked"{s_prk}>parked</option>
+        <option value="dead_end"{s_ded}>dead_end</option>
+        <option value="succeeded"{s_suc}>succeeded</option>
+      </select>
+      <input type="text" name="obstacle" value="{obs}" placeholder="Obstacle / counterexample" />
+      <input type="text" name="revisit_when" value="{rev}" placeholder="Revisit condition" />
+      <button type="submit">Save</button>
+    </form>
+  </details>
+</td>"#,
+                s_act = sel(RouteStatus::Active),
+                s_prk = sel(RouteStatus::Parked),
+                s_ded = sel(RouteStatus::DeadEnd),
+                s_suc = sel(RouteStatus::Succeeded),
+                obs = escape_html(&r.obstacle),
+                rev = escape_html(&r.revisit_when),
+            )
+        };
+
+        rows.push_str(&format!(
+            r#"<tr>
+  <td>
+    <div style="font-weight:600">{title}</div>
+    <div class="small muted"><code>{rid_esc}</code></div>
+  </td>
+  <td><span class="badge {bcls}">{st}</span></td>
+  <td>{details}</td>
+  <td>{claims_col}</td>
+  {action_col}
+</tr>"#,
+            title = escape_html(&r.title),
+            st = r.status.label(),
+        ));
+    }
+
+    let colspan = if mode.is_read_only() { 4 } else { 5 };
+    if rows.is_empty() {
+        rows.push_str(&format!(
+            r#"<tr><td colspan="{colspan}" class="muted" style="text-align:center;padding:18px">No routes or dead ends logged yet. Add one below or run <code>autocrank route add {slug} "..."</code>.</td></tr>"#
+        ));
+    }
+
+    let action_th = if mode.is_read_only() {
+        ""
+    } else {
+        "<th>Actions</th>"
+    };
+
+    let add_form = if mode.is_read_only() {
+        String::new()
+    } else {
+        format!(
+            r#"<div style="margin-top:24px;padding-top:18px;border-top:1px solid var(--border)">
+  <h2 style="font-size:15px;margin:0 0 10px">Log route or dead end</h2>
+  <form method="post" action="/t/{slug}/routes/add" class="form-stack" style="max-width:680px">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <input type="text" name="title" placeholder="Approach title (e.g. Direct Selberg sieve)" required style="flex:2;min-width:220px" />
+      <select name="status" style="flex:1;min-width:140px">
+        <option value="active">active</option>
+        <option value="parked">parked</option>
+        <option value="dead_end">dead_end</option>
+        <option value="succeeded">succeeded</option>
+      </select>
+    </div>
+    <input type="text" name="summary" placeholder="Core mechanism / idea" />
+    <input type="text" name="obstacle" placeholder="Decisive obstacle or counterexample (for dead_end / parked)" />
+    <input type="text" name="revisit_when" placeholder="Revisit condition (optional, for parked routes)" />
+    <input type="text" name="claims" placeholder="Related claim slugs, comma-separated (optional)" />
+    <div><button type="submit" class="primary">Add route</button></div>
+  </form>
+</div>"#
+        )
+    };
+
+    let body_inner = format!(
+        r#"<div class="wide-page"><div class="wide-inner">
+  {flash_html}
+  <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;gap:12px;flex-wrap:wrap">
+    <h1 style="font-size:17px;margin:0">Routes &amp; dead ends</h1>
+    <span class="small muted"><code>threads/{slug}/routes.toml</code> &middot; auto-injected into scout / falsify / develop prompts</span>
+  </div>
+  <div class="small muted tabular" style="margin-bottom:14px;display:flex;gap:14px;flex-wrap:wrap">
+    <span>Active: <strong>{n_active}</strong></span>
+    <span>Parked: <strong>{n_parked}</strong></span>
+    <span>Dead ends: <strong>{n_dead}</strong></span>
+    <span>Succeeded: <strong>{n_done}</strong></span>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Route</th><th>Status</th><th>Mechanism, obstacle &amp; revisit condition</th><th>Claims</th>{action_th}</tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+  </div>
+  {add_form}
+</div></div>"#
+    );
+
+    page_shell(
+        ws,
+        td,
+        "routes",
+        &format!("{} — Routes & dead ends", td.slug),
         mode,
         csrf_token,
         &body_inner,

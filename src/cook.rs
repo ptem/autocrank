@@ -1,6 +1,7 @@
 use crate::drivers::{DriverConfig, PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
 use crate::merkle::evaluate_thread;
 use crate::model::*;
+use crate::prechecks::run_referee_prechecks;
 use crate::runners::run_bound_check;
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
@@ -292,10 +293,50 @@ pub async fn run_cook(
             }
         }
 
-        // 4. Mandatory fresh-context adversarial referee pass
+        // 4. Deterministic referee pre-checks before paying for an LLM referee call
         let ws_ref = Workspace::load(&wt_dir)?;
         let ref_eval = evaluate_thread(&ws_ref.threads[&opts.thread], &ws_ref.library);
         let claim_hash = ref_eval.states[&target_claim].merkle_hash.clone();
+        let pre = run_referee_prechecks(&ws_ref.threads[&opts.thread], &ref_eval, &target_claim);
+        if pre.has_blockers() {
+            let notes = pre.format_blocker_notes();
+            emit(
+                &log_tx,
+                format!(
+                    "[cook] pre-check blocked LLM referee on `{target_claim}` ({} blocker(s))",
+                    pre.blockers.len()
+                ),
+            );
+            for b in &pre.blockers {
+                emit(&log_tx, format!("  [precheck:{}] {}", b.code, b.message));
+            }
+            let mut ev = ws_ref.threads[&opts.thread]
+                .evidence
+                .get(&target_claim)
+                .cloned()
+                .unwrap_or_default();
+            ev.referee = Some(RefereeRecord {
+                verdict: RefereeVerdict::Gap,
+                claim_hash,
+                reviewer: "precheck:deterministic".into(),
+                notes,
+                recorded_at: Utc::now(),
+            });
+            ws_ref.save_evidence(&opts.thread, &target_claim, &ev)?;
+            let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
+            let _ = run_git(
+                &wt_dir,
+                &[
+                    "commit",
+                    "-m",
+                    &format!("precheck({}): GAP on {target_claim}", opts.thread),
+                ],
+            )
+            .await;
+            continue;
+        }
+
+        // 5. Mandatory fresh-context adversarial referee pass
         emit(
             &log_tx,
             format!(

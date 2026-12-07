@@ -5,6 +5,7 @@ mod library;
 mod markdown;
 mod merkle;
 mod model;
+mod prechecks;
 mod runners;
 mod web;
 mod workspace;
@@ -24,10 +25,12 @@ use crate::library::{
 };
 use crate::merkle::evaluate_thread;
 use crate::model::*;
+use crate::prechecks::run_referee_prechecks;
 use crate::runners::{compile_pdf, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
-    Workspace, create_claim_from_title, create_thread, init_workspace, slugify, unique_slug_in,
+    Workspace, add_route, create_claim_from_title, create_thread, init_workspace, slugify,
+    unique_slug_in, update_route,
 };
 
 #[derive(Parser)]
@@ -167,6 +170,11 @@ enum Commands {
         #[command(subcommand)]
         action: SourceAction,
     },
+    /// Manage per-thread route board and dead-end log (`routes.toml`)
+    Route {
+        #[command(subcommand)]
+        action: RouteAction,
+    },
     /// Launch the local HTMX + offline KaTeX web workbench
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
@@ -224,7 +232,51 @@ enum SourceAction {
 }
 
 #[derive(Subcommand)]
+enum RouteAction {
+    /// List active, parked, dead-end, and succeeded routes for a thread
+    List { thread: String },
+    /// Add a new route or dead end to `threads/<thread>/routes.toml`
+    Add {
+        thread: String,
+        title: String,
+        #[arg(long)]
+        slug: Option<String>,
+        /// active | parked | dead_end | succeeded
+        #[arg(long, default_value = "active")]
+        status: String,
+        #[arg(long, default_value = "")]
+        summary: String,
+        #[arg(long, default_value = "")]
+        obstacle: String,
+        #[arg(long, default_value = "")]
+        revisit_when: String,
+        /// Related claim slug(s) in this thread (repeatable)
+        #[arg(long = "claim")]
+        claims: Vec<String>,
+    },
+    /// Update status, obstacle, or revisit condition on an existing route
+    Set {
+        thread: String,
+        route_id: String,
+        /// active | parked | dead_end | succeeded
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        obstacle: Option<String>,
+        #[arg(long)]
+        revisit_when: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum RefereeAction {
+    /// Run zero-token deterministic pre-checks (vacuous stubs, handwaves, unlinked conventions)
+    Precheck {
+        thread: String,
+        claim: String,
+    },
     /// Record a verdict manually or parse a fenced `autocrank-verdict` block from stdin
     Record {
         thread: String,
@@ -237,12 +289,15 @@ enum RefereeAction {
         #[arg(long)]
         notes: Option<String>,
     },
-    /// Run a configured referee driver (CLI, OpenAI-compat, Anthropic, or local Ollama) and record verdict
+    /// Run deterministic pre-checks then a configured referee driver and record verdict
     Run {
         thread: String,
         claim: String,
         #[arg(long, default_value = "anthropic-api")]
         driver: String,
+        /// Bypass deterministic pre-check blockers and invoke the LLM referee anyway
+        #[arg(long)]
+        skip_prechecks: bool,
     },
 }
 
@@ -421,6 +476,32 @@ async fn main() -> Result<()> {
             println!("Compiled PDF: {}", pdf.display());
         }
         Commands::Referee { action } => match action {
+            RefereeAction::Precheck { thread, claim } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                let eval = evaluate_thread(td, &ws.library);
+                let rep = run_referee_prechecks(td, &eval, &claim);
+                for b in &rep.blockers {
+                    eprintln!("[BLOCKER:{}] {}", b.code, b.message);
+                }
+                for w in &rep.warnings {
+                    println!("[WARN:{}] {}", w.code, w.message);
+                }
+                if rep.has_blockers() {
+                    bail!(
+                        "referee pre-check failed with {} blocker(s)",
+                        rep.blockers.len()
+                    );
+                }
+                println!(
+                    "OK: referee pre-check passed for `{thread}/{claim}` ({} warning(s)).",
+                    rep.warnings.len()
+                );
+            }
             RefereeAction::Record {
                 thread,
                 claim,
@@ -477,6 +558,7 @@ async fn main() -> Result<()> {
                 thread,
                 claim,
                 driver,
+                skip_prechecks,
             } => {
                 let root = resolve_root(cli.root)?;
                 let ws = Workspace::load(&root)?;
@@ -484,6 +566,34 @@ async fn main() -> Result<()> {
                     .threads
                     .get(&thread)
                     .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                if !td.claims.contains_key(&claim) {
+                    bail!("unknown claim `{thread}/{claim}`");
+                }
+                let eval = evaluate_thread(td, &ws.library);
+                let claim_hash = eval.states[&claim].merkle_hash.clone();
+
+                let pre = run_referee_prechecks(td, &eval, &claim);
+                for w in &pre.warnings {
+                    eprintln!("[precheck:warn:{}] {}", w.code, w.message);
+                }
+                if !skip_prechecks && pre.has_blockers() {
+                    let notes = pre.format_blocker_notes();
+                    let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+                    ev.referee = Some(RefereeRecord {
+                        verdict: RefereeVerdict::Gap,
+                        claim_hash: claim_hash.clone(),
+                        reviewer: "precheck:deterministic".into(),
+                        notes: notes.clone(),
+                        recorded_at: Utc::now(),
+                    });
+                    ws.save_evidence(&thread, &claim, &ev)?;
+                    println!(
+                        "Pre-check blocked LLM referee on `{thread}/{claim}` (hash {}); recorded GAP:\n{notes}",
+                        &claim_hash[..7.min(claim_hash.len())]
+                    );
+                    return Ok(());
+                }
+
                 let drivers = load_drivers(&root)?;
                 let drv = drivers
                     .drivers
@@ -492,8 +602,6 @@ async fn main() -> Result<()> {
                 let prompt = compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee)?;
                 let out = invoke_driver(drv, &prompt, &root).await?;
                 let (v, notes) = parse_referee_output(&out).unwrap_or((RefereeVerdict::Gap, out));
-                let eval = evaluate_thread(td, &ws.library);
-                let claim_hash = eval.states[&claim].merkle_hash.clone();
                 let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
                 ev.referee = Some(RefereeRecord {
                     verdict: v,
@@ -695,6 +803,87 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
+            }
+        },
+        Commands::Route { action } => match action {
+            RouteAction::List { thread } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                if td.routes.routes.is_empty() {
+                    println!(
+                        "No routes logged for `{thread}`. Run `autocrank route add {thread} \"...\"`."
+                    );
+                } else {
+                    for (rid, r) in &td.routes.routes {
+                        println!("  {:<24} [{:<9}] {}", rid, r.status.label(), r.title);
+                        if !r.summary.trim().is_empty() {
+                            println!("    summary:  {}", r.summary.trim());
+                        }
+                        if !r.obstacle.trim().is_empty() {
+                            println!("    obstacle: {}", r.obstacle.trim());
+                        }
+                        if !r.revisit_when.trim().is_empty() {
+                            println!("    revisit:  {}", r.revisit_when.trim());
+                        }
+                    }
+                }
+            }
+            RouteAction::Add {
+                thread,
+                title,
+                slug,
+                status,
+                summary,
+                obstacle,
+                revisit_when,
+                claims,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let st = RouteStatus::from_str(&status).ok_or_else(|| {
+                    anyhow!("invalid route status `{status}` (expected active | parked | dead_end | succeeded)")
+                })?;
+                let id = add_route(
+                    &root,
+                    &thread,
+                    slug.as_deref(),
+                    RouteEntry {
+                        title,
+                        status: st,
+                        summary,
+                        obstacle,
+                        revisit_when,
+                        claims,
+                        updated_at: None,
+                    },
+                )?;
+                println!("Added route `{thread}/{id}` [{}]", st.label());
+            }
+            RouteAction::Set {
+                thread,
+                route_id,
+                status,
+                summary,
+                obstacle,
+                revisit_when,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let st = RouteStatus::from_str(&status).ok_or_else(|| {
+                    anyhow!("invalid route status `{status}` (expected active | parked | dead_end | succeeded)")
+                })?;
+                update_route(
+                    &root,
+                    &thread,
+                    &route_id,
+                    st,
+                    summary.as_deref(),
+                    obstacle.as_deref(),
+                    revisit_when.as_deref(),
+                )?;
+                println!("Updated route `{thread}/{route_id}` -> [{}]", st.label());
             }
         },
         Commands::Serve {

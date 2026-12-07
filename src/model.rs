@@ -216,6 +216,72 @@ pub struct SourcesFile {
     pub sources: BTreeMap<String, SourceEntry>,
 }
 
+/// Status of an exploratory approach / route tracked in `threads/<slug>/routes.toml`.
+/// Lives outside the claim Merkle hash (search memory, never a correctness brick).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteStatus {
+    #[default]
+    Active,
+    Parked,
+    DeadEnd,
+    Succeeded,
+}
+
+impl RouteStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            RouteStatus::Active => "active",
+            RouteStatus::Parked => "parked",
+            RouteStatus::DeadEnd => "dead_end",
+            RouteStatus::Succeeded => "succeeded",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active" => Some(Self::Active),
+            "parked" => Some(Self::Parked),
+            "dead_end" | "dead-end" | "deadend" | "refuted" => Some(Self::DeadEnd),
+            "succeeded" | "proved" | "done" => Some(Self::Succeeded),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for RouteStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteEntry {
+    pub title: String,
+    #[serde(default)]
+    pub status: RouteStatus,
+    /// Core idea / mechanism of this approach.
+    #[serde(default)]
+    pub summary: String,
+    /// Decisive obstacle, counterexample, or failure reason (especially for `dead_end` / `parked`).
+    #[serde(default)]
+    pub obstacle: String,
+    /// Concrete condition under which a parked route should be revisited.
+    #[serde(default)]
+    pub revisit_when: String,
+    /// Related claim slugs in this thread.
+    #[serde(default)]
+    pub claims: Vec<String>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoutesFile {
+    #[serde(default)]
+    pub routes: BTreeMap<String, RouteEntry>,
+}
+
 /// Authored lifecycle disposition (separate from derived epistemic state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]

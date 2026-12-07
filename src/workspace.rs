@@ -12,6 +12,7 @@ pub struct ThreadData {
     pub config: ThreadConfig,
     pub conventions: ConventionsFile,
     pub sources: SourcesFile,
+    pub routes: RoutesFile,
     pub claims: BTreeMap<String, ClaimDoc>,
     pub evidence: BTreeMap<String, EvidenceFile>,
     pub notes: Vec<NoteDoc>,
@@ -328,6 +329,24 @@ impl Workspace {
             }
         };
 
+        let routes = {
+            let p = dir.join("routes.toml");
+            if p.is_file() {
+                match fs::read_to_string(&p).and_then(|s| {
+                    toml::from_str::<RoutesFile>(&s)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        parse_errors.push(format!("threads/{slug}/routes.toml: {e}"));
+                        RoutesFile::default()
+                    }
+                }
+            } else {
+                RoutesFile::default()
+            }
+        };
+
         let mut claims = BTreeMap::new();
         let claims_dir = dir.join("claims");
         if claims_dir.is_dir() {
@@ -421,6 +440,7 @@ impl Workspace {
             config,
             conventions,
             sources,
+            routes,
             claims,
             evidence,
             notes,
@@ -536,19 +556,26 @@ pub fn default_agents_md(project_name: &str) -> String {
             theorems, transcribe exact statements into `library/excerpts/<source>/<thm>.md` via\n\
             `autocrank source add-excerpt` and cite them as `sources = [\"<source>#<thm>\"]`.\n\
          6. **Separate check scopes:** tag scripts in claim frontmatter as `falsification` (attacks the\n\
-            claim), `sanity` (auxiliary non-proving check), or `formal_proof` (Lean 4 target).\n\n\
+            claim), `sanity` (auxiliary non-proving check), or `formal_proof` (Lean 4 target).\n\
+         7. **Log dead ends and parked routes:** whenever an approach fails or stalls, record the concrete\n\
+            obstruction or counterexample in `threads/<thread>/routes.toml` via `autocrank route add` or\n\
+            `autocrank route set` so later sessions do not re-walk refuted paths.\n\n\
          ## Role workflows\n\n\
-         - **Scout (`scout <thread>`):** Map 3 to 5 candidate approaches in `threads/<thread>/notes/scratch.md`\n\
-           with dependencies and cheapest falsification tests. Do not write proofs yet.\n\
+         - **Scout (`scout <thread>`):** Check `threads/<thread>/routes.toml` first so you do not repeat\n\
+           logged dead ends. Map 3 to 5 candidate approaches in `notes/scratch.md` (and register key ones\n\
+           with `autocrank route add`) with dependencies and cheapest falsification tests. Do not write proofs yet.\n\
          - **Falsify (`falsify <thread>/<claim>`):** Try to break the claim on small, boundary, or\n\
            degenerate cases. Write a runnable script under `threads/<thread>/checks/`, register it with\n\
            `kind = \"falsification\"`, and run `autocrank run-check <thread> <claim>`.\n\
          - **Develop (`develop <thread>/<claim>`):** Develop the proof in `## Proof` (or `proof_file` `.tex`\n\
            for multi-page LaTeX proofs, or `formal/*.lean` for `hybrid`/`formal` threads), then run\n\
-           `autocrank check` and `autocrank run-check <thread> <claim>`.\n\
-         - **Referee (`referee <thread>/<claim>`):** Act adversarially to find errors, unjustified steps,\n\
-           convention collisions, missing hypotheses, or vacuous Lean signatures. Run checks, then record\n\
-           your verdict via:\n\
+           `autocrank check` and `autocrank run-check <thread> <claim>`. If a prior referee flagged a\n\
+           genuine issue, fix it; if the referee misunderstood a valid step, add an explicit clarifying\n\
+           justification rather than blindly rewriting.\n\
+         - **Referee (`referee <thread>/<claim>`):** Act adversarially as a bug-report-only reviewer (do\n\
+           not rewrite the proof). Check every step, audit unused hypotheses from `## Statement`, expand\n\
+           local definitions of cited sources/excerpts against `conventions.toml`, and verify Lean types.\n\
+           Record your verdict via:\n\
            `autocrank referee record <thread> <claim> --verdict PASS|GAP|FAIL --reviewer <model> --notes \"...\"`\n"
     )
 }
@@ -606,6 +633,14 @@ pub fn create_thread(
         "# Load-bearing external papers/preprints with explicit provenance.\n\
          # provenance: local_pdf | opened_tex | abstract_only | unrefereed_preprint | recalled_unverified\n\n\
          [sources]\n",
+    )?;
+
+    fs::write(
+        tdir.join("routes.toml"),
+        "# Thread route board & dead-end log (outside the claim Merkle hash).\n\
+         # status: active | parked | dead_end | succeeded\n\
+         # Entries here are auto-injected into scout/falsify/develop prompts so failed paths are not re-walked.\n\n\
+         [routes]\n",
     )?;
 
     fs::write(
@@ -754,6 +789,115 @@ pub fn update_claim_link(
     }
     let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
     fs::write(&path, updated)?;
+    Ok(())
+}
+
+fn load_routes_file(path: &Path) -> Result<RoutesFile> {
+    if !path.is_file() {
+        return Ok(RoutesFile::default());
+    }
+    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    toml::from_str::<RoutesFile>(&raw).with_context(|| format!("parse {}", path.display()))
+}
+
+fn save_routes_file(path: &Path, rf: &RoutesFile) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    let body = format!(
+        "# Thread route board & dead-end log (outside the claim Merkle hash).\n\
+         # status: active | parked | dead_end | succeeded\n\n{}",
+        toml::to_string_pretty(rf)?
+    );
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Add a new route or dead-end entry to `threads/<thread>/routes.toml`. Returns the assigned slug.
+pub fn add_route(
+    root: &Path,
+    thread: &str,
+    explicit_slug: Option<&str>,
+    mut entry: RouteEntry,
+) -> Result<String> {
+    if !is_valid_slug(thread) {
+        bail!("invalid thread slug `{thread}`");
+    }
+    let tdir = root.join("threads").join(thread);
+    if !tdir.join("thread.toml").is_file() {
+        bail!("unknown thread `{thread}`");
+    }
+    let rpath = tdir.join("routes.toml");
+    let mut rf = load_routes_file(&rpath)?;
+
+    let slug = match explicit_slug {
+        Some(s) if !s.trim().is_empty() => {
+            let trimmed = s.trim();
+            if !is_valid_slug(trimmed) {
+                bail!("invalid route slug `{trimmed}`");
+            }
+            if rf.routes.contains_key(trimmed) {
+                bail!("route `{thread}/{trimmed}` already exists (use `route set` to update)");
+            }
+            trimmed.to_string()
+        }
+        _ => {
+            let base = slugify(&entry.title);
+            if !rf.routes.contains_key(&base) {
+                base
+            } else {
+                let mut picked = format!("{base}-new");
+                for n in 2..1000 {
+                    let cand = format!("{base}-{n}");
+                    if !rf.routes.contains_key(&cand) {
+                        picked = cand;
+                        break;
+                    }
+                }
+                picked
+            }
+        }
+    };
+
+    entry.updated_at = Some(chrono::Utc::now());
+    rf.routes.insert(slug.clone(), entry);
+    save_routes_file(&rpath, &rf)?;
+    Ok(slug)
+}
+
+/// Update status and optional fields on an existing route in `threads/<thread>/routes.toml`.
+pub fn update_route(
+    root: &Path,
+    thread: &str,
+    route_id: &str,
+    status: RouteStatus,
+    summary: Option<&str>,
+    obstacle: Option<&str>,
+    revisit_when: Option<&str>,
+) -> Result<()> {
+    if !is_valid_slug(thread) || !is_valid_slug(route_id) {
+        bail!("invalid thread or route slug");
+    }
+    let rpath = root.join("threads").join(thread).join("routes.toml");
+    let mut rf = load_routes_file(&rpath)?;
+    let entry = rf
+        .routes
+        .get_mut(route_id)
+        .ok_or_else(|| anyhow!("unknown route `{thread}/{route_id}`"))?;
+    entry.status = status;
+    if let Some(s) = summary {
+        entry.summary = s.trim().to_string();
+    }
+    if let Some(o) = obstacle {
+        entry.obstacle = o.trim().to_string();
+    }
+    if let Some(r) = revisit_when {
+        entry.revisit_when = r.trim().to_string();
+    }
+    entry.updated_at = Some(chrono::Utc::now());
+    save_routes_file(&rpath, &rf)?;
     Ok(())
 }
 

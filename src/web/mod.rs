@@ -10,10 +10,11 @@ use crate::library::{
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::merkle::{evaluate_thread, sha256_bytes};
 use crate::model::*;
+use crate::prechecks::run_referee_prechecks;
 use crate::runners::{compile_pdf, run_bound_check};
 use crate::workspace::{
-    Workspace, create_claim_from_title, create_note, create_thread, is_valid_slug, safe_join,
-    slugify, split_frontmatter, unique_slug_in, update_claim_link,
+    Workspace, add_route, create_claim_from_title, create_note, create_thread, is_valid_slug,
+    safe_join, slugify, split_frontmatter, unique_slug_in, update_claim_link, update_route,
 };
 use anyhow::Result;
 use axum::{
@@ -150,6 +151,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/t/{thread}", get(thread_workbench_handler))
         .route("/t/{thread}/c/{claim}", get(workbench_handler))
         .route("/t/{thread}/notes", get(notes_handler))
+        .route("/t/{thread}/routes", get(routes_handler))
         .route("/t/{thread}/ledger", get(ledger_handler))
         .route("/t/{thread}/pdf/{*path}", get(pdf_handler))
         .route("/library", get(library_index_handler))
@@ -175,6 +177,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/t/{thread}/runs", get(runs_handler))
             .route("/t/{thread}/claims/new", post(new_claim_handler))
             .route("/t/{thread}/notes/new", post(new_note_handler))
+            .route("/t/{thread}/routes/add", post(add_route_handler))
+            .route("/t/{thread}/routes/update", post(update_route_handler))
             .route("/t/{thread}/c/{claim}/save", post(save_claim_handler))
             .route("/t/{thread}/c/{claim}/links", post(update_claim_links_handler))
             .route("/t/{thread}/c/{claim}/run-check", post(run_check_handler))
@@ -546,6 +550,51 @@ async fn run_referee_handler(
                 return;
             }
         };
+        let Some(td) = ws.threads.get(&thread_bg) else {
+            append_job_line(&state_bg, &jid_bg, format!("[error] unknown thread `{thread_bg}`"));
+            return;
+        };
+        let eval_pre = evaluate_thread(td, &ws.library);
+        let pre = run_referee_prechecks(td, &eval_pre, &claim_bg);
+        for w in &pre.warnings {
+            append_job_line(
+                &state_bg,
+                &jid_bg,
+                format!("[precheck:warn:{}] {}", w.code, w.message),
+            );
+        }
+        if pre.has_blockers() {
+            let notes = pre.format_blocker_notes();
+            for b in &pre.blockers {
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!("[precheck:blocker:{}] {}", b.code, b.message),
+                );
+            }
+            let _guard = state_bg.evidence_lock.lock().await;
+            if let Some(st) = eval_pre.states.get(&claim_bg) {
+                let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
+                ev.referee = Some(RefereeRecord {
+                    verdict: RefereeVerdict::Gap,
+                    claim_hash: st.merkle_hash.clone(),
+                    reviewer: "precheck:deterministic".into(),
+                    notes,
+                    recorded_at: Utc::now(),
+                });
+                if let Err(e) = ws.save_evidence(&thread_bg, &claim_bg, &ev) {
+                    append_job_line(&state_bg, &jid_bg, format!("[error] save evidence: {e:#}"));
+                    return;
+                }
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!("[done] verdict=GAP (blocked by pre-check on {})", st.short_hash),
+                );
+            }
+            return;
+        }
+
         let drivers = match load_drivers(&state_bg.root) {
             Ok(d) => d,
             Err(e) => {
@@ -1410,6 +1459,118 @@ async fn library_verify_excerpt_handler(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct RoutesQuery {
+    msg: Option<String>,
+}
+
+async fn routes_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    Query(q): Query<RoutesQuery>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
+    };
+    Html(views::render_routes_page(
+        &ws,
+        td,
+        q.msg.as_deref(),
+        state.mode,
+        &state.csrf_token,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AddRouteForm {
+    csrf: String,
+    title: String,
+    status: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    obstacle: String,
+    #[serde(default)]
+    revisit_when: String,
+    #[serde(default)]
+    claims: String,
+}
+
+async fn add_route_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<AddRouteForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let Some(status) = RouteStatus::from_str(&form.status) else {
+        return (StatusCode::BAD_REQUEST, "Invalid route status").into_response();
+    };
+    let claims: Vec<String> = form
+        .claims
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let entry = RouteEntry {
+        title: form.title.trim().to_string(),
+        status,
+        summary: form.summary.trim().to_string(),
+        obstacle: form.obstacle.trim().to_string(),
+        revisit_when: form.revisit_when.trim().to_string(),
+        claims,
+        updated_at: None,
+    };
+    match add_route(&state.root, &thread, None, entry) {
+        Ok(_) => Redirect::to(&format!("/t/{thread}/routes?msg=Route%20added")).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateRouteForm {
+    csrf: String,
+    route_id: String,
+    status: String,
+    #[serde(default)]
+    obstacle: String,
+    #[serde(default)]
+    revisit_when: String,
+}
+
+async fn update_route_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<UpdateRouteForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let Some(status) = RouteStatus::from_str(&form.status) else {
+        return (StatusCode::BAD_REQUEST, "Invalid route status").into_response();
+    };
+    match update_route(
+        &state.root,
+        &thread,
+        &form.route_id,
+        status,
+        None,
+        Some(&form.obstacle),
+        Some(&form.revisit_when),
+    ) {
+        Ok(_) => Redirect::to(&format!("/t/{thread}/routes?msg=Route%20updated")).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1627,5 +1788,78 @@ mod tests {
         assert!(html.contains(r#"href="/library/book-1990/e/proposition-2""#));
         assert!(html.contains("Read excerpt inline"));
         assert!(html.contains("Open side-by-side PDF verifier"));
+    }
+
+    #[tokio::test]
+    async fn routes_board_and_deterministic_referee_precheck_work() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+
+        let st = Arc::new(AppState {
+            root: dir.path().canonicalize().unwrap(),
+            mode: AccessMode::LocalEdit,
+            csrf_token: "tok".into(),
+            allowed_hosts: vec!["127.0.0.1:8765".into()],
+            evidence_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        });
+        let app = build_router(st);
+
+        // 1. Add a dead_end route via POST and confirm it renders on /t/t1/routes
+        let add_req = Request::builder()
+            .method("POST")
+            .uri("/t/t1/routes/add")
+            .header("host", "127.0.0.1:8765")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(
+                "csrf=tok&title=Direct+sieve&status=dead_end&obstacle=Parity+barrier&claims=c1",
+            ))
+            .unwrap();
+        let add_resp = app.clone().oneshot(add_req).await.unwrap();
+        assert_eq!(add_resp.status(), StatusCode::SEE_OTHER);
+
+        let page_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/routes")
+                    .header("host", "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(page_resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+        assert!(html.contains("Direct sieve"));
+        assert!(html.contains("Parity barrier"));
+
+        // 2. Trigger run-referee on placeholder claim c1 with a nonexistent driver:
+        //    deterministic precheck must block BEFORE loading/invoking any driver and write GAP evidence.
+        let ref_req = Request::builder()
+            .method("POST")
+            .uri("/t/t1/c/c1/run-referee")
+            .header("host", "127.0.0.1:8765")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("csrf=tok&driver=nonexistent-driver"))
+            .unwrap();
+        let ref_resp = app.oneshot(ref_req).await.unwrap();
+        assert_eq!(ref_resp.status(), StatusCode::SEE_OTHER);
+
+        let ev_path = dir.path().join(".evidence/t1/c1.json");
+        for _ in 0..40 {
+            if ev_path.is_file() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(ev_path.is_file(), "precheck should have written GAP evidence receipt");
+        let ev: EvidenceFile = serde_json::from_str(&fs::read_to_string(&ev_path).unwrap()).unwrap();
+        let rec = ev.referee.expect("referee record missing");
+        assert_eq!(rec.verdict, RefereeVerdict::Gap);
+        assert_eq!(rec.reviewer, "precheck:deterministic");
+        assert!(rec.notes.contains("placeholder_proof"));
     }
 }
