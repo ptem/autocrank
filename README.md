@@ -6,48 +6,35 @@
   </picture>
 </p>
 
-`autocrank` is a local CLI and offline web workbench for iterative mathematics research and paper decompilation. It builds as a single Rust binary and Nix flake with no Node runtime, no database, and no external CDN calls.
+A local notebook and browser workbench for working through hard math papers and developing new proofs — with Python, Lean 4, and your own coding agent (Claude Code, Antigravity, etc.).
+
+Everything is plain Markdown, TOML, and code inside a normal Git folder. No cloud account, no database, works offline.
 
 <p align="center">
-  <img alt="autocrank workbench showing a claim card, rendered KaTeX proof, Lean 4 and Python PASS receipts, and upstream blockers" src="./docs/images/workbench-balmer-dark.png" width="960" />
+  <img alt="autocrank workbench showing a claim card, rendered math, passing Lean 4 and Python checks, and upstream dependencies" src="./docs/images/workbench-balmer-dark.png" width="960" />
 </p>
 
-## Documentation
+## Why it exists
 
-Full guides and screenshots live at [ptem.github.io/autocrank](https://ptem.github.io/autocrank/) and in [`docs/`](./docs/index.md):
+Long math projects fall apart in boring, predictable ways: you change a sign in lemma 2 and forget lemma 5 depended on it, you lose track of which paper notation maps to yours, or an LLM signs off on its own shaky proof.
 
-- [Overview & mental model](./docs/index.md) — Merkle hashes, `.evidence/` receipts, taint propagation, and unhashed `## Notes`.
-- [Getting started](./docs/getting-started.md) — one-shot `autocrank init`, per-project Nix + `direnv` setup, non-Nix Cargo install, and `autocrank serve`.
-- [Workflows](./docs/workflows.md) — step-by-step guides for **Paper decompilation** and **Original research**.
-- [Working with agents](./docs/agents.md) — Claude Code and Antigravity repo skills, `direnv`-aware `.evidence/` and `check` hooks, blind refereeing, and optional `cook`.
-- [The web workbench](./docs/workbench.md) — 16:9 layout, keyboard shortcuts (`[`, `]`, `Ctrl+S`), browser conventions editor, claim lifecycle controls, live disk sync, Library excerpt verifier, and `Default` / `Balmer` themes.
-- [Sharing & collaboration](./docs/sharing.md) — static offline HTML export (`autocrank export`), hardened `--read-only` hosting (`--allow-host`, CSP), and Git sync.
-- [CLI reference](./docs/cli-reference.md) — exact syntax for every subcommand and flag.
+`autocrank` keeps the bookkeeping honest:
 
-## What it does
-
-- **Derives claim state from Merkle hashes and receipts.** Every card hashes its `## Statement`, `## Proof`, external `proof_file`, referenced conventions, referenced excerpts, and upstream claims. Check runs, blind referee verdicts, and human sign-offs live in `.evidence/` bound to that exact hash. Editing `## Notes` leaves verdicts intact; editing a premise marks downstream cards `Stale`.
-- **Propagates taint.** If an upstream claim has an open gap or cites an unverified excerpt or scanned PDF, downstream badges stay amber (`Tainted`) instead of turning green.
-- **Supports Python, Sage, PARI/GP, and Lean 4.** Per-thread verification modes (`informal`, `hybrid`, `formal`) separate `falsification`, `sanity`, and `formal_proof` checks. Lean 4 checks run `#check` and `#print axioms`, rejecting `sorryAx` and any axiom outside `{propext, Classical.choice, Quot.sound}`.
-- **Integrates with your own agent harness.** `autocrank init` and `autocrank setup-harness` write `AGENTS.md`, `CLAUDE.md`, three portable skills (`autocrank-orient`, `autocrank-decompile`, `autocrank-referee`) into both `.claude/skills/` and `.agents/skills/`, and fast Rust hooks that block direct `.evidence/` edits and run `autocrank check` on thread/library edits.
-- **Decompiles dense PDFs honestly.** `autocrank source add` fetches arXiv `.tex`/PDFs, direct PDF URLs, or local scans; `autocrank source render-page` renders dense pages to PNG for visual reading; `conventions.toml` maps refactored symbols back to `source_notation`; and the Library verifies verbatim excerpts side by side with the PDF.
-- **Serves offline and exports static bundles.** `autocrank serve` runs a local 16:9 HTMX + KaTeX workbench with live disk sync, `Default` and Hydrogen `Balmer` themes, and hardened `--read-only` hosting (`--allow-host`, CSP, no outbound lookup proxies). `autocrank export --out ./site` writes a self-contained offline HTML bundle for zipping or GitHub Pages.
+- **Changes mark downstream proofs stale automatically.** Edit a statement, proof, or notation entry, and everything depending on it flags itself for re-checking. Scratch notes stay separate so you can jot down intuition freely.
+- **Checks and reviews come from real runs.** Bind Python, Sage, PARI/GP, or Lean 4 scripts to any claim card, and run blind adversarial reviews in a fresh context so an agent never grades its own work.
+- **Read dense PDFs without guessing.** Pull in arXiv papers or PDF URLs, render dense pages as images, keep a clean notation glossary mapped back to the paper, and check excerpts side by side with the PDF.
+- **Works with the agent you already use.** Each project includes built-in skills and fast checks for Claude Code and Antigravity. Open the project folder in your agent, keep the browser open beside it, and watch changes sync live.
+- **Easy to share.** Collaborate over Git, export the whole project as a standalone offline HTML site, or run a read-only web view.
 
 ## Quick start
 
-### With Nix (strict per-project isolation, zero global install)
+### With Nix (isolated per project)
 
 ```bash
-# One command creates the folder, flake.nix, .envrc, project.toml, agent skills/hooks, and git repo
 nix run github:ptem/autocrank -- init my-research --tools python,lean4 --theme balmer
 cd my-research
-
-# With direnv + nix-direnv (recommended):
-direnv allow
+direnv allow          # or: nix develop
 autocrank serve
-
-# Or with plain nix develop:
-nix develop --command autocrank serve
 ```
 
 ### Without Nix (macOS / Linux)
@@ -56,8 +43,19 @@ nix develop --command autocrank serve
 cargo install --git https://github.com/ptem/autocrank
 autocrank init my-research --theme balmer
 cd my-research
-autocrank doctor
 autocrank serve
 ```
 
-Install `poppler-utils` (`pdftoppm`, `pdftotext`) for PDF rendering and text indexing. See [Getting started](./docs/getting-started.md) for `mkResearchShell` tool keys, `direnv`, and `project.toml` runner setup.
+Open `http://127.0.0.1:8765`, then open `my-research` in Antigravity or Claude Code.
+
+## Docs
+
+Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocrank/)** (and in [`docs/`](./docs/index.md)):
+
+- [Overview](./docs/index.md)
+- [Getting started](./docs/getting-started.md) — Nix + `direnv`, non-Nix install, and math tools
+- [Workflows](./docs/workflows.md) — decompiling papers vs. original research
+- [Working with agents](./docs/agents.md) — Claude Code & Antigravity skills, hooks, and blind reviews
+- [The web workbench](./docs/workbench.md) — shortcuts, live sync, Library PDF verifier, and themes
+- [Sharing](./docs/sharing.md) — offline HTML export, read-only hosting, and Git
+- [CLI reference](./docs/cli-reference.md)
