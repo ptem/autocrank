@@ -88,6 +88,28 @@ pub fn default_agents_md(project_name: &str) -> String {
 This repository is managed by `autocrank`. All epistemic claim states are derived from
 SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 
+## Environment & workspace navigation
+
+- **Nix devShell (`flake.nix`):** If `flake.nix` exists in this repo and `autocrank` or math/PDF tools
+  (`python3`, `lean`, `sage`, `gp`, `pdftoppm`, `pdftotext`, `pdflatex`, `typst`) are not directly on `PATH`,
+  run commands through the flake shell:
+  `nix develop --command autocrank <subcommand> ...`
+  (or `nix develop --command bash -c '...'` for shell pipelines/heredocs).
+  Always use `nix develop --command` for `run-check`, `source add`, `source render-page`, and `compile-pdf`
+  whenever the runners live inside `flake.nix` (even if `autocrank` itself is installed globally).
+  Do not install packages globally or work around missing tools outside the project shell.
+- **Directory map:**
+  - `project.toml` — project config, runners, optional `theme = "balmer"`
+  - `threads/<thread>/claims/*.md` — atomic claim cards (`## Statement` + `## Proof` hashed; `## Notes` unhashed)
+  - `threads/<thread>/conventions.toml` — thread notation, KaTeX macros, and `source_notation` mappings
+  - `threads/<thread>/routes.toml` — active strategies and logged dead ends
+  - `threads/<thread>/checks/` & `formal/` — Python/Sage/PARI/Lean 4 checks bound in claim frontmatter
+  - `threads/<thread>/notes/` — `scratch.md` and full `.tex`/`.typ` manuscripts
+  - `library/index.toml` & `library/excerpts/` — registered papers and verified theorem excerpts
+  - `.evidence/` — CLI-owned JSON receipts (read-only for agents)
+- **Live browser sync:** The user may already have `autocrank serve` open beside you. Your file edits
+  and CLI receipt updates sync to the browser automatically; do not start another server unless asked.
+
 ## Hard rules
 
 1. **Never edit `.evidence/` directly.** Only `autocrank run-check`, `autocrank referee run/record`,
@@ -165,11 +187,13 @@ Stay read-only during orientation unless the user asks for an edit.
 
 ## Steps
 
-1. Run `autocrank check` and `autocrank status` from the repository root.
-2. For the active thread (or a specific claim), run `autocrank context <thread> [claim]`
+1. **Shell check:** If `autocrank` is not on `PATH` and `flake.nix` is present, prefix every `autocrank`
+   command below with `nix develop --command` (e.g. `nix develop --command autocrank check`).
+2. Run `autocrank check` and `autocrank status` from the repository root.
+3. For the active thread (or a specific claim), run `autocrank context <thread> [claim]`
    instead of reading every claim file by hand.
-3. Check `threads/<thread>/routes.toml` and any open `?` questions in `threads/<thread>/notes/scratch.md`.
-4. Report concisely:
+4. Check `threads/<thread>/routes.toml` and any open `?` questions in `threads/<thread>/notes/scratch.md`.
+5. Report concisely:
    - Current epistemic state of active claims and any structural/taint blockers.
    - Logged dead ends or source errata so we do not repeat refuted work.
    - The single highest-leverage next action (e.g. falsify, formal check, blind referee, or decompile next section).
@@ -189,6 +213,9 @@ atomic, Merkle-tracked claim cards with refactored notation and machine-checked 
 
 ## Steps
 
+0. **Shell check:** If `flake.nix` is present and `autocrank`, `pdftoppm`, `python3`, or `lean` are not on `PATH`,
+   run commands inside the project shell (`nix develop --command autocrank ...` or
+   `nix develop --command bash -c '...'` for heredocs).
 1. **Ingest the source:**
    - Register the paper with `autocrank source add <arxiv-id|https://...pdf|local.pdf> --id <slug> --citation "..."`.
    - If the paper only has a PDF (no arXiv `.tex`), render target pages to PNG:
@@ -240,6 +267,8 @@ The referee MUST run in a fresh zero-history process or subagent and see ONLY th
 
 ## Steps
 
+0. **Shell check:** If `autocrank` is not on `PATH` and `flake.nix` is present, prefix commands below with
+   `nix develop --command` (or `nix develop --command bash -c '...'` when piping verdicts on stdin).
 1. Run `autocrank referee precheck <thread> <claim>` to catch mechanical blockers first
    (missing checks, `sorry` markers, unverified excerpts, or broken links).
 2. Choose the strongest isolated execution path:
@@ -267,7 +296,7 @@ pub fn claude_settings_json() -> &'static str {
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'command -v autocrank >/dev/null 2>&1 && exec autocrank hook claude-pre-edit || exit 0'"
+            "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; command -v autocrank >/dev/null 2>&1 && exec autocrank hook claude-pre-edit || exit 0'"
           }
         ]
       }
@@ -278,7 +307,7 @@ pub fn claude_settings_json() -> &'static str {
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'command -v autocrank >/dev/null 2>&1 && exec autocrank hook claude-post-edit || exit 0'"
+            "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; command -v autocrank >/dev/null 2>&1 && exec autocrank hook claude-post-edit || exit 0'"
           }
         ]
       }
@@ -297,7 +326,7 @@ pub fn agy_hooks_json() -> &'static str {
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'if command -v autocrank >/dev/null 2>&1; then exec autocrank hook agy-post-edit; else printf \"%s\\n\" \"{}\"; fi'",
+            "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; if command -v autocrank >/dev/null 2>&1; then exec autocrank hook agy-post-edit; else printf \"%s\\n\" \"{}\"; fi'",
             "timeout": 10
           }
         ]

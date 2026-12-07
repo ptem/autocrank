@@ -1086,6 +1086,26 @@ async fn main() -> Result<()> {
                         },
                     }
                 }
+                if root.join("flake.nix").is_file() {
+                    let missing_runners: Vec<String> = ws
+                        .config
+                        .runners
+                        .values()
+                        .filter_map(|cmd| cmd.first())
+                        .filter(|bin| {
+                            !bin.is_empty()
+                                && find_executable(bin).is_none()
+                                && !std::path::Path::new(bin).is_file()
+                        })
+                        .cloned()
+                        .collect();
+                    if !missing_runners.is_empty() {
+                        println!(
+                            "  [hint]    flake.nix present and runner(s) missing from PATH ({}) — enter `nix develop` or run `nix develop --command autocrank ...`",
+                            missing_runners.join(", ")
+                        );
+                    }
+                }
             }
         }
         Commands::Digest { thread } => {
