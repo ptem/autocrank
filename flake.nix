@@ -29,7 +29,7 @@
           needPython = (has "python") || (pyPkgs != [ ]);
           pythonEnv = pkgs.python3.withPackages (ps: map (p: ps.${p}) pyPkgs);
           toolPkgs =
-            [ self.packages.${system}.default pkgs.git ]
+            [ self.packages.${system}.default pkgs.git pkgs.poppler-utils ]
             ++ (pkgs.lib.optional needPython pythonEnv)
             ++ (pkgs.lib.optional (has "pari") pkgs.pari)
             ++ (pkgs.lib.optional (has "sage") pkgs.sage)

@@ -141,6 +141,7 @@ pub async fn run_cook(
     );
 
     let step_dur = Duration::from_secs(opts.step_timeout_secs.max(30));
+    let mut last_stagnation_key: Option<(String, String, String)> = None;
 
     for step in 1..=opts.max_steps {
         let ws = Workspace::load(&wt_dir)?;
@@ -283,6 +284,7 @@ pub async fn run_cook(
         }
 
         // 2. Develop step (if RefereeGap or Stale)
+        let before_develop_hash = eval.states[&target_claim].merkle_hash.clone();
         if matches!(
             cur_state,
             EpistemicState::RefereeGap | EpistemicState::Stale
@@ -308,6 +310,24 @@ pub async fn run_cook(
                 ],
             )
             .await;
+
+            // If a RefereeGap develop step left the claim's Merkle hash completely unchanged,
+            // stop early instead of paying for a redundant referee pass on identical bytes.
+            if cur_state == EpistemicState::RefereeGap {
+                let ws_post = Workspace::load(&wt_dir)?;
+                let post_eval = evaluate_thread(&ws_post.threads[&opts.thread], &ws_post.library);
+                let after_hash = &post_eval.states[&target_claim].merkle_hash;
+                if *after_hash == before_develop_hash {
+                    emit(
+                        &log_tx,
+                        format!(
+                            "[cook] stagnation detected: develop step left `{target_claim}` hash unchanged ({}); skipping redundant referee call and stopping early.",
+                            &after_hash[..7.min(after_hash.len())]
+                        ),
+                    );
+                    break;
+                }
+            }
         }
 
         // 3. Deterministic gate: re-run all bound checks on current Merkle hash
@@ -388,6 +408,25 @@ pub async fn run_cook(
                 ],
             )
             .await;
+            let stag_key = (
+                target_claim.clone(),
+                ev.referee
+                    .as_ref()
+                    .map(|r| r.claim_hash.clone())
+                    .unwrap_or_default(),
+                "precheck:gap".to_string(),
+            );
+            if last_stagnation_key.as_ref() == Some(&stag_key) {
+                emit(
+                    &log_tx,
+                    format!(
+                        "[cook] stagnation detected: consecutive steps on `{target_claim}` repeated pre-check blocker on unchanged hash {}; stopping early to preserve quota.",
+                        &stag_key.1[..7.min(stag_key.1.len())]
+                    ),
+                );
+                break;
+            }
+            last_stagnation_key = Some(stag_key);
             continue;
         }
 
@@ -456,6 +495,25 @@ pub async fn run_cook(
             );
             break;
         }
+        let stag_key = (
+            target_claim.clone(),
+            ev.referee
+                .as_ref()
+                .map(|r| r.claim_hash.clone())
+                .unwrap_or_default(),
+            format!("referee:{verdict}"),
+        );
+        if last_stagnation_key.as_ref() == Some(&stag_key) {
+            emit(
+                &log_tx,
+                format!(
+                    "[cook] stagnation detected: consecutive steps on `{target_claim}` produced unchanged hash {} ({verdict}); stopping early to preserve quota.",
+                    &stag_key.1[..7.min(stag_key.1.len())]
+                ),
+            );
+            break;
+        }
+        last_stagnation_key = Some(stag_key);
     }
 
     emit(

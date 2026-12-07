@@ -20,10 +20,10 @@ use std::path::PathBuf;
 use crate::cook::{CookOptions, run_cook};
 use crate::digest::render_digest;
 use crate::drivers::{
-    PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
+    DriverConfig, PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
 };
 use crate::library::{
-    add_arxiv_source, add_local_pdf, create_excerpt, find_arxiv_theorems, load_library,
+    add_arxiv_source, add_local_pdf, create_excerpt_with_body, find_arxiv_theorems, load_library,
     normalize_arxiv_id, search_library, set_excerpt_status,
 };
 use crate::manuscript::{
@@ -35,8 +35,9 @@ use crate::prechecks::run_referee_prechecks;
 use crate::runners::{compile_pdf, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
-    Workspace, add_route, create_claim_from_title, create_thread, init_workspace, slugify,
-    unique_slug_in, update_route,
+    Workspace, add_convention, add_route, create_claim_from_title, create_thread,
+    detect_default_drivers, find_executable, init_workspace, render_thread_context,
+    set_claim_lifecycle, slugify, unique_slug_in, update_claim_link, update_route,
 };
 
 #[derive(Parser)]
@@ -151,6 +152,38 @@ enum Commands {
         thread: String,
         claim: Option<String>,
     },
+    /// Compact, token-lean orientation dump for a thread or single claim (exact slug or title match)
+    Context {
+        thread: String,
+        /// Optional claim slug or unique title substring
+        claim: Option<String>,
+    },
+    /// Link or unlink upstream claims, sources/excerpts, or conventions on a claim
+    Link {
+        thread: String,
+        claim: String,
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+        #[arg(long = "source")]
+        sources: Vec<String>,
+        #[arg(long = "conv")]
+        conventions: Vec<String>,
+        /// Remove the specified links instead of adding them
+        #[arg(long)]
+        unlink: bool,
+    },
+    /// Manage thread conventions (`conventions.toml`)
+    Convention {
+        #[command(subcommand)]
+        action: ConventionAction,
+    },
+    /// Update claim metadata (lifecycle disposition)
+    Claim {
+        #[command(subcommand)]
+        action: ClaimAction,
+    },
+    /// Check installed subscription CLIs, API keys, PDF tools, and math runners
+    Doctor,
     /// Generate a deterministic Markdown digest from validated states
     Digest {
         #[arg(long)]
@@ -166,10 +199,12 @@ enum Commands {
         max_steps: usize,
         #[arg(long, default_value_t = 1200)]
         step_timeout_secs: u64,
-        #[arg(long, default_value = "claude-code")]
-        dev_driver: String,
-        #[arg(long, default_value = "anthropic-api")]
-        referee_driver: String,
+        /// Driver for falsify/develop steps (defaults to project.toml default_dev_driver)
+        #[arg(long)]
+        dev_driver: Option<String>,
+        /// Driver for fresh-context referee steps (defaults to project.toml default_referee_driver)
+        #[arg(long)]
+        referee_driver: Option<String>,
     },
     /// Manage repo-wide reference library, arXiv TeX/PDF fetches, excerpts, and search
     Source {
@@ -222,6 +257,12 @@ enum SourceAction {
         page: Option<u32>,
         #[arg(long)]
         ocr: bool,
+        /// Inline excerpt statement body (mutually exclusive with --stdin)
+        #[arg(long)]
+        body: Option<String>,
+        /// Read excerpt statement body from stdin
+        #[arg(long)]
+        stdin: bool,
     },
     /// Mark an excerpt as human-verified against the source PDF
     VerifyExcerpt { source: String, excerpt: String },
@@ -311,6 +352,35 @@ enum ManuscriptAction {
 }
 
 #[derive(Subcommand)]
+enum ConventionAction {
+    /// List symbols and KaTeX macros declared in `threads/<thread>/conventions.toml`
+    List { thread: String },
+    /// Add or update a symbol in `threads/<thread>/conventions.toml`
+    Add {
+        thread: String,
+        key: String,
+        #[arg(long)]
+        symbol: String,
+        #[arg(long)]
+        def: String,
+        /// Optional KaTeX macro mapping as `\\macro=\\expansion`
+        #[arg(long = "macro")]
+        katex_macro: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClaimAction {
+    /// Set lifecycle disposition (`active`, `parked`, `superseded`, `abandoned`)
+    SetLifecycle {
+        thread: String,
+        claim: String,
+        /// active | parked | superseded | abandoned
+        lifecycle: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum RefereeAction {
     /// Run zero-token deterministic pre-checks (vacuous stubs, handwaves, unlinked conventions)
     Precheck { thread: String, claim: String },
@@ -330,8 +400,9 @@ enum RefereeAction {
     Run {
         thread: String,
         claim: String,
-        #[arg(long, default_value = "anthropic-api")]
-        driver: String,
+        /// Driver name from drivers.toml (defaults to project.toml default_referee_driver)
+        #[arg(long)]
+        driver: Option<String>,
         /// Bypass deterministic pre-check blockers and invoke the LLM referee anyway
         #[arg(long)]
         skip_prechecks: bool,
@@ -639,11 +710,14 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
 
+                let driver_name = driver
+                    .or_else(|| ws.config.default_referee_driver.clone())
+                    .unwrap_or_else(|| "anthropic-api".into());
                 let drivers = load_drivers(&root)?;
                 let drv = drivers
                     .drivers
-                    .get(&driver)
-                    .ok_or_else(|| anyhow!("unknown driver `{driver}`"))?;
+                    .get(&driver_name)
+                    .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
                 let prompt = compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee)?;
                 let out = invoke_driver(drv, &prompt, &root).await?;
                 let (v, notes) = parse_referee_output(&out).unwrap_or((RefereeVerdict::Gap, out));
@@ -651,13 +725,13 @@ async fn main() -> Result<()> {
                 ev.referee = Some(RefereeRecord {
                     verdict: v,
                     claim_hash: claim_hash.clone(),
-                    reviewer: format!("driver:{driver}"),
+                    reviewer: format!("driver:{driver_name}"),
                     notes: notes.clone(),
                     recorded_at: Utc::now(),
                 });
                 ws.save_evidence(&thread, &claim, &ev)?;
                 println!(
-                    "Referee ({driver}) verdict: {v} on {}\n{notes}",
+                    "Referee ({driver_name}) verdict: {v} on {}\n{notes}",
                     &claim_hash[..7]
                 );
             }
@@ -714,6 +788,225 @@ async fn main() -> Result<()> {
             let r = PromptRole::from_str(&role)?;
             print!("{}", compose_prompt(&ws, &thread, claim.as_deref(), r)?);
         }
+        Commands::Context { thread, claim } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            print!("{}", render_thread_context(&ws, &thread, claim.as_deref())?);
+        }
+        Commands::Link {
+            thread,
+            claim,
+            deps,
+            sources,
+            conventions,
+            unlink,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let add = !unlink;
+            let mut ops = 0usize;
+            for d in deps {
+                update_claim_link(&root, &thread, &claim, "deps", &d, add)?;
+                ops += 1;
+            }
+            for s in sources {
+                update_claim_link(&root, &thread, &claim, "sources", &s, add)?;
+                ops += 1;
+            }
+            for c in conventions {
+                update_claim_link(&root, &thread, &claim, "conventions", &c, add)?;
+                ops += 1;
+            }
+            if ops == 0 {
+                bail!("pass at least one of --dep, --source, or --conv");
+            }
+            println!(
+                "{} {ops} premise link(s) on `{thread}/{claim}`",
+                if add { "Added" } else { "Removed" }
+            );
+        }
+        Commands::Convention { action } => match action {
+            ConventionAction::List { thread } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                if td.conventions.symbols.is_empty() {
+                    println!("No conventions defined in `{thread}`.");
+                } else {
+                    for (k, cv) in &td.conventions.symbols {
+                        let m = cv
+                            .katex_macro
+                            .as_ref()
+                            .map(|(a, b)| format!(" [macro {a} -> {b}]"))
+                            .unwrap_or_default();
+                        println!("  {k:<18} {} — {}{m}", cv.symbol, cv.definition);
+                    }
+                }
+            }
+            ConventionAction::Add {
+                thread,
+                key,
+                symbol,
+                def,
+                katex_macro,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let parsed_macro = match katex_macro {
+                    Some(raw) => {
+                        let (k, v) = raw.split_once('=').ok_or_else(|| {
+                            anyhow!("--macro must be formatted as `\\macro=\\expansion`")
+                        })?;
+                        Some((k.trim().to_string(), v.trim().to_string()))
+                    }
+                    None => None,
+                };
+                add_convention(&root, &thread, &key, &symbol, &def, parsed_macro)?;
+                println!("Saved convention `{key}` in `{thread}/conventions.toml`");
+            }
+        },
+        Commands::Claim { action } => match action {
+            ClaimAction::SetLifecycle {
+                thread,
+                claim,
+                lifecycle,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let lc = match lifecycle.trim().to_ascii_lowercase().as_str() {
+                    "active" => Lifecycle::Active,
+                    "parked" => Lifecycle::Parked,
+                    "superseded" => Lifecycle::Superseded,
+                    "abandoned" => Lifecycle::Abandoned,
+                    _ => bail!(
+                        "invalid lifecycle `{lifecycle}` (expected active | parked | superseded | abandoned)"
+                    ),
+                };
+                set_claim_lifecycle(&root, &thread, &claim, lc)?;
+                println!("Updated `{thread}/{claim}` lifecycle -> {lc}");
+            }
+        },
+        Commands::Doctor => {
+            println!("== autocrank doctor ==");
+            println!("\nSubscription CLIs & local models:");
+            for (bin, drv) in [
+                ("claude", "claude-code"),
+                ("codex", "codex-cli"),
+                ("gemini", "gemini-cli"),
+                ("ollama", "ollama-local"),
+            ] {
+                match find_executable(bin) {
+                    Some(p) => println!("  [ok]      {bin:<12} ({drv}) -> {}", p.display()),
+                    None => println!("  [missing] {bin:<12} ({drv})"),
+                }
+            }
+            println!("\nAPI keys (optional):");
+            for (env_k, drv) in [
+                ("ANTHROPIC_API_KEY", "anthropic-api"),
+                ("OPENAI_API_KEY", "openai-api"),
+                ("GEMINI_API_KEY", "gemini-api"),
+            ] {
+                let present = std::env::var(env_k)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+                println!(
+                    "  [{}] {env_k:<18} ({drv})",
+                    if present { "set    " } else { "unset  " }
+                );
+            }
+            println!("\nMath, PDF, & VCS tools:");
+            for bin in [
+                "git",
+                "pdftotext",
+                "python3",
+                "sage",
+                "gp",
+                "lake",
+                "leanchecker",
+                "pdflatex",
+                "typst",
+            ] {
+                match find_executable(bin) {
+                    Some(p) => println!("  [ok]      {bin:<12} -> {}", p.display()),
+                    None => println!("  [missing] {bin:<12}"),
+                }
+            }
+            let (rec_dev, rec_ref) = detect_default_drivers();
+            println!("\nRecommended drivers on this machine: dev=`{rec_dev}`, referee=`{rec_ref}`");
+
+            if let Ok(root) = resolve_root(cli.root.clone())
+                && let Ok(ws) = Workspace::load(&root)
+                && let Ok(drivers) = load_drivers(&root)
+            {
+                println!("\nWorkspace `{}` ({}):", ws.config.name, root.display());
+                for (role, drv_opt) in [
+                    (
+                        "default_dev_driver",
+                        ws.config.default_dev_driver.as_deref(),
+                    ),
+                    (
+                        "default_referee_driver",
+                        ws.config.default_referee_driver.as_deref(),
+                    ),
+                ] {
+                    let Some(name) = drv_opt else {
+                        println!("  [warn]    {role} is unset");
+                        continue;
+                    };
+                    match drivers.drivers.get(name) {
+                        None => println!("  [error]   {role} = `{name}` not found in drivers.toml"),
+                        Some(DriverConfig::Cli { cmd, .. }) => {
+                            let bin = cmd.first().map(|s| s.as_str()).unwrap_or("");
+                            if find_executable(bin).is_some() || std::path::Path::new(bin).is_file()
+                            {
+                                println!("  [ok]      {role} = `{name}` (CLI `{bin}` found)");
+                            } else {
+                                println!(
+                                    "  [warn]    {role} = `{name}` requires CLI `{bin}`, which is not in PATH"
+                                );
+                            }
+                        }
+                        Some(DriverConfig::Anthropic { api_key_env, .. }) => {
+                            let set = std::env::var(api_key_env)
+                                .map(|v| !v.trim().is_empty())
+                                .unwrap_or(false);
+                            if set {
+                                println!("  [ok]      {role} = `{name}` ({api_key_env} set)");
+                            } else if rec_ref != name {
+                                println!(
+                                    "  [warn]    {role} = `{name}` needs `{api_key_env}` (unset; consider setting `{rec_ref}` in project.toml)"
+                                );
+                            } else {
+                                println!(
+                                    "  [warn]    {role} = `{name}` needs `{api_key_env}` (unset; export it or install a subscription CLI like claude/codex/gemini)"
+                                );
+                            }
+                        }
+                        Some(DriverConfig::OpenAiCompat {
+                            api_key_env,
+                            base_url,
+                            ..
+                        }) => match api_key_env {
+                            Some(env_k) => {
+                                let set = std::env::var(env_k)
+                                    .map(|v| !v.trim().is_empty())
+                                    .unwrap_or(false);
+                                if set {
+                                    println!("  [ok]      {role} = `{name}` ({env_k} set)");
+                                } else {
+                                    println!(
+                                        "  [warn]    {role} = `{name}` needs `{env_k}` (unset; consider `{rec_ref}`)"
+                                    );
+                                }
+                            }
+                            None => println!(
+                                "  [ok]      {role} = `{name}` (local endpoint {base_url})"
+                            ),
+                        },
+                    }
+                }
+            }
+        }
         Commands::Digest { thread } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
@@ -728,6 +1021,13 @@ async fn main() -> Result<()> {
             referee_driver,
         } => {
             let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            let dev = dev_driver
+                .or_else(|| ws.config.default_dev_driver.clone())
+                .unwrap_or_else(|| "claude-code".into());
+            let ref_d = referee_driver
+                .or_else(|| ws.config.default_referee_driver.clone())
+                .unwrap_or_else(|| "anthropic-api".into());
             let branch = run_cook(
                 &root,
                 CookOptions {
@@ -735,8 +1035,8 @@ async fn main() -> Result<()> {
                     claim,
                     max_steps,
                     step_timeout_secs,
-                    dev_driver,
-                    referee_driver,
+                    dev_driver: dev,
+                    referee_driver: ref_d,
                 },
                 None,
             )
@@ -781,6 +1081,8 @@ async fn main() -> Result<()> {
                 pages,
                 page,
                 ocr,
+                body,
+                stdin,
             } => {
                 let root = resolve_root(cli.root)?;
                 let st = if ocr {
@@ -788,8 +1090,22 @@ async fn main() -> Result<()> {
                 } else {
                     ExcerptStatus::Draft
                 };
-                let (slug, path) =
-                    create_excerpt(&root, &source, &title, pages.as_deref(), page, st)?;
+                let content_body = if stdin {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    Some(buf)
+                } else {
+                    body
+                };
+                let (slug, path) = create_excerpt_with_body(
+                    &root,
+                    &source,
+                    &title,
+                    pages.as_deref(),
+                    page,
+                    st,
+                    content_body.as_deref(),
+                )?;
                 println!("Created excerpt `{source}#{slug}` at {}", path.display());
             }
             SourceAction::VerifyExcerpt { source, excerpt } => {

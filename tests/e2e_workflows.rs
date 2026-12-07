@@ -600,3 +600,275 @@ fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
         post_resp.lines().next().unwrap_or("")
     );
 }
+
+#[test]
+fn e2e_agent_cli_context_link_convention_lifecycle_excerpt_and_doctor() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init", "--name", "cli-e2e", "--thread", "main", "--mode", "hybrid",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    // AGENTS.md enforces anti-self-refereeing and two-stage funnel
+    let agents_md = fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    assert!(agents_md.contains("Never self-referee"));
+    assert!(agents_md.contains("autocrank context"));
+
+    // 1. Add claims, convention with macro, and excerpt via --stdin
+    assert!(
+        run_ac(root, &["new-claim", "main", "Cheeger base lemma"])
+            .status
+            .success()
+    );
+    assert!(
+        run_ac(root, &["new-claim", "main", "Logarithmic mixing time"])
+            .status
+            .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "convention",
+                "add",
+                "main",
+                "laplacian",
+                "--symbol",
+                "$\\mathcal{L}_G$",
+                "--def",
+                "Normalized graph Laplacian",
+                "--macro",
+                "\\cL=\\mathcal{L}"
+            ]
+        )
+        .status
+        .success()
+    );
+    let conv_list =
+        String::from_utf8_lossy(&run_ac(root, &["convention", "list", "main"]).stdout).to_string();
+    assert!(conv_list.contains("laplacian") && conv_list.contains("\\cL -> \\mathcal{L}"));
+
+    let pdf = root.join("paper.pdf");
+    fs::write(&pdf, b"%PDF-1.4\nscan\n").unwrap();
+    assert!(
+        run_ac(
+            root,
+            &[
+                "source",
+                "add",
+                pdf.to_str().unwrap(),
+                "--id",
+                "bg-2008",
+                "--citation",
+                "Bourgain-Gamburd (2008)"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    let mut ex_child = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args([
+            "source",
+            "add-excerpt",
+            "bg-2008",
+            "Theorem 1",
+            "--page",
+            "3",
+            "--stdin",
+        ])
+        .env("HOME", root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ex_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Uniform spectral gap $\\lambda_1 \\ge c > 0$ for $SL_2(F_p)$.\n")
+        .unwrap();
+    let ex_out = ex_child.wait_with_output().unwrap();
+    assert!(ex_out.status.success());
+
+    // 2. Link dep + source excerpt + convention via CLI (and verify unlink)
+    assert!(
+        run_ac(
+            root,
+            &[
+                "link",
+                "main",
+                "logarithmic-mixing-time",
+                "--dep",
+                "cheeger-base-lemma",
+                "--source",
+                "bg-2008#theorem-1",
+                "--conv",
+                "laplacian"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    // Append an open `?` question to ## Notes
+    let mix_path = root.join("threads/main/claims/logarithmic-mixing-time.md");
+    let mix_raw = fs::read_to_string(&mix_path).unwrap();
+    fs::write(
+        &mix_path,
+        format!("{mix_raw}\n- ? Why does the factor of 1/2 appear for lazy walks?\n"),
+    )
+    .unwrap();
+
+    // 3. Compact thread context + fuzzy title-substring claim context
+    let ctx_thread =
+        String::from_utf8_lossy(&run_ac(root, &["context", "main"]).stdout).to_string();
+    assert!(ctx_thread.contains("## Active Claims"));
+    assert!(ctx_thread.contains("## Open Questions"));
+    assert!(ctx_thread.contains("factor of 1/2"));
+    assert!(ctx_thread.contains("## Conventions"));
+
+    let ctx_claim =
+        String::from_utf8_lossy(&run_ac(root, &["context", "main", "mixing time"]).stdout)
+            .to_string();
+    assert!(ctx_claim.contains("Target Claim: `main/logarithmic-mixing-time`"));
+    assert!(ctx_claim.contains("cheeger-base-lemma"));
+    assert!(ctx_claim.contains("Uniform spectral gap"));
+    assert!(ctx_claim.contains("Normalized graph Laplacian"));
+
+    // 4. Lifecycle change hides parked claim from active context list; unlink removes dep
+    assert!(
+        run_ac(
+            root,
+            &[
+                "claim",
+                "set-lifecycle",
+                "main",
+                "cheeger-base-lemma",
+                "parked"
+            ]
+        )
+        .status
+        .success()
+    );
+    let ctx_after_park =
+        String::from_utf8_lossy(&run_ac(root, &["context", "main"]).stdout).to_string();
+    assert!(!ctx_after_park.contains("- `cheeger-base-lemma`"));
+
+    assert!(
+        run_ac(
+            root,
+            &[
+                "link",
+                "main",
+                "logarithmic-mixing-time",
+                "--dep",
+                "cheeger-base-lemma",
+                "--unlink"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    // 5. Doctor runs cleanly and reports workspace driver status
+    let doc_out = run_ac(root, &["doctor"]);
+    assert!(doc_out.status.success());
+    let doc_txt = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(doc_txt.contains("== autocrank doctor =="));
+    assert!(doc_txt.contains("Recommended drivers on this machine"));
+    assert!(doc_txt.contains("Workspace `cli-e2e`"));
+}
+
+#[test]
+fn e2e_cook_stagnation_circuit_breaker_stops_early() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init", "--name", "stag-e2e", "--thread", "main", "--mode", "hybrid",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    write_exec_script(
+        &root.join("threads/main/checks/ok.sh"),
+        "#!/bin/sh\necho 'check ok'\nexit 0\n",
+    );
+    fs::write(
+        root.join("threads/main/claims/c1.md"),
+        "+++\ntitle = \"Stagnating lemma\"\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, the sequence $a_n = n^2 + 1$ is strictly positive.\n\n## Proof\n\nSince $n^2 \\ge 0$ for every integer $n \\ge 1$, adding $1$ gives $a_n = n^2 + 1 \\ge 1 > 0$.\n",
+    )
+    .unwrap();
+
+    // No-op dev driver + always-GAP referee: step 1 and step 2 produce identical hash + GAP
+    let dev_noop = root.join("mock-dev-noop.sh");
+    write_exec_script(&dev_noop, "#!/bin/sh\ncat >/dev/null\nexit 0\n");
+    let ref_gap = root.join("mock-ref-gap.sh");
+    write_exec_script(
+        &ref_gap,
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: GAP\nCRITICAL_ERRORS:\n- none\nGAPS:\n- Missing justification for edge case.\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Still has a gap.\n```\nEOF\n",
+    );
+    fs::write(
+        root.join("drivers.toml"),
+        format!(
+            "[drivers.dev-noop]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.ref-gap]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+            dev_noop.display(),
+            ref_gap.display()
+        ),
+    )
+    .unwrap();
+
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "init"]);
+
+    let cook_out = run_ac(
+        root,
+        &[
+            "cook",
+            "--thread",
+            "main",
+            "--claim",
+            "c1",
+            "--max-steps",
+            "4",
+            "--dev-driver",
+            "dev-noop",
+            "--referee-driver",
+            "ref-gap",
+        ],
+    );
+    assert!(
+        cook_out.status.success(),
+        "cook failed:\n{}",
+        String::from_utf8_lossy(&cook_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&cook_out.stdout);
+    assert!(
+        stdout.contains("stagnation detected"),
+        "expected stagnation circuit-breaker to fire, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("step 4/4"),
+        "circuit-breaker should stop before step 4/4, got:\n{stdout}"
+    );
+    assert_eq!(
+        stdout.matches("invoking fresh-context referee").count(),
+        1,
+        "stagnant no-op develop step must not burn a second referee call:\n{stdout}"
+    );
+}

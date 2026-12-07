@@ -478,6 +478,80 @@ impl Workspace {
     }
 }
 
+/// Locate an executable binary on `PATH` without spawning a shell subprocess.
+pub fn find_executable(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(md) = fs::metadata(&cand)
+                    && (md.permissions().mode() & 0o111) != 0
+                {
+                    return Some(cand);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Choose sensible default `(dev_driver, referee_driver)` based on installed subscription CLIs
+/// and API keys, preferring cross-family subscription CLIs when multiple are installed.
+pub fn detect_default_drivers() -> (String, String) {
+    let cli_candidates = [
+        ("claude", "claude-code"),
+        ("codex", "codex-cli"),
+        ("gemini", "gemini-cli"),
+    ];
+    let installed_clis: Vec<&str> = cli_candidates
+        .iter()
+        .filter(|(bin, _)| find_executable(bin).is_some())
+        .map(|(_, drv)| *drv)
+        .collect();
+
+    let api_candidates = [
+        ("ANTHROPIC_API_KEY", "anthropic-api"),
+        ("OPENAI_API_KEY", "openai-api"),
+        ("GEMINI_API_KEY", "gemini-api"),
+    ];
+    let configured_apis: Vec<&str> = api_candidates
+        .iter()
+        .filter(|(env_k, _)| {
+            std::env::var(env_k)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        })
+        .map(|(_, drv)| *drv)
+        .collect();
+
+    let dev = installed_clis
+        .first()
+        .copied()
+        .unwrap_or("claude-code")
+        .to_string();
+
+    let referee = if installed_clis.len() >= 2 {
+        // Prefer a different subscription CLI family for independent cross-family refereeing at $0 API cost
+        installed_clis[1].to_string()
+    } else if let Some(&api) = configured_apis.first() {
+        api.to_string()
+    } else if let Some(&cli) = installed_clis.first() {
+        // Single subscription CLI installed, no API key set -> fresh-process CLI referee works out of the box
+        cli.to_string()
+    } else {
+        "anthropic-api".to_string()
+    };
+
+    (dev, referee)
+}
+
 /// Initialize a clean `autocrank` math research repository with a starter thread.
 pub fn init_workspace(
     root: &Path,
@@ -494,9 +568,12 @@ pub fn init_workspace(
         bail!("workspace already initialized at {}", proj_path.display());
     }
 
+    let (dev_drv, ref_drv) = detect_default_drivers();
     let proj = ProjectConfig {
         name: name.to_string(),
         description: format!("autocrank mathematics research workspace for {name}"),
+        default_dev_driver: Some(dev_drv),
+        default_referee_driver: Some(ref_drv),
         ..ProjectConfig::default()
     };
     fs::write(&proj_path, toml::to_string_pretty(&proj)?)?;
@@ -541,46 +618,51 @@ pub fn default_agents_md(project_name: &str) -> String {
          This repository is managed by `autocrank`. All epistemic claim states are derived from\n\
          SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.\n\n\
          ## Hard rules\n\n\
-         1. **Never edit `.evidence/` directly.** Only `autocrank run-check`, `autocrank referee record`,\n\
-            and `autocrank verify` write receipts.\n\
-         2. **Start every session by checking live state:** run `autocrank status` and `autocrank check`.\n\
-         3. **Follow thread conventions:** read `threads/<thread>/conventions.toml` and `sources.toml`\n\
-            before writing math. Never silently change a sign or normalization.\n\
-         4. **Keep working remarks in `## Notes`:** `## Statement`, `## Proof`, and optional `proof_file`\n\
-            are Merkle-hashed; `## Notes` is excluded so commentary edits do not invalidate verdicts.\n\
-         5. **Honest source provenance & excerpts:** discover verbatim arXiv theorems with\n\
-            `autocrank source find-theorem \"<statement>\"` (free, no API key), then register load-bearing\n\
-            papers in `library/` via `autocrank source add <arxiv-id|pdf>` (fetches lossless `.tex` for\n\
-            arXiv papers; tags scans `scanned_pdf`). Search locally with `autocrank source search <query>`.\n\
-            For load-bearing theorems, transcribe exact statements into `library/excerpts/<source>/<thm>.md`\n\
-            via `autocrank source add-excerpt` and cite them as `sources = [\"<source>#<thm>\"]`.\n\
-         6. **Separate check scopes:** tag scripts in claim frontmatter as `falsification` (attacks the\n\
-            claim), `sanity` (auxiliary non-proving check), or `formal_proof` (Lean 4 target; set\n\
-            `fresh_checker = true` with `module` to also replay via `leanchecker --fresh`).\n\
-         7. **Log dead ends and parked routes:** whenever an approach fails or stalls, record the concrete\n\
-            obstruction or counterexample in `threads/<thread>/routes.toml` via `autocrank route add` or\n\
-            `autocrank route set` so later sessions do not re-walk refuted paths.\n\
-         8. **Whole-manuscript seam check:** before sharing or submitting a compiled `.tex`/`.typ` writeup,\n\
-            run `autocrank manuscript precheck <thread> notes/<paper>.tex` and\n\
-            `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone paper with\n\
-            zero claim-card side context.\n\n\
+         1. **Never edit `.evidence/` directly.** Only `autocrank run-check`, `autocrank referee run/record`,\n\
+            `autocrank manuscript verify`, and `autocrank verify` write receipts.\n\
+         2. **Orient cheaply at session start:** run `autocrank context <thread> [claim]` (instead of reading\n\
+            every file manually) and `autocrank check` to see active claims, blockers, conventions, and dead ends.\n\
+         3. **Never self-referee in the same chat session:** if you drafted or edited a claim in the current\n\
+            conversation, do NOT grade your own proof with `autocrank referee record --verdict PASS`. Always\n\
+            shell out to `autocrank referee run <thread> <claim> --driver <driver>` (fresh process, zero chat\n\
+            history) or hand off to a separate fresh chat/subagent.\n\
+         4. **Two-stage funnel (prevent card bloat):** keep rough brainstorming, heuristics, and half-baked\n\
+            hunches in `threads/<thread>/notes/scratch.md` or a claim's unhashed `## Notes` section. Promote to\n\
+            `claims/` via `autocrank new-claim` only once a statement is concrete enough to falsify.\n\
+         5. **Preserve working intuition before ending a chat:** `## Statement`, `## Proof`, and `proof_file`\n\
+            are Merkle-hashed; `## Notes` is excluded. Before closing a long chat, distill key heuristics or\n\
+            open `?` questions into `## Notes` or `notes/scratch.md` so the next session inherits intuition.\n\
+         6. **Use CLI helpers for metadata & links:** follow `threads/<thread>/conventions.toml` and use\n\
+            `autocrank link`, `autocrank convention add`, and `autocrank claim set-lifecycle` instead of\n\
+            hand-editing TOML frontmatter arrays.\n\
+         7. **Honest source provenance & excerpts:** discover verbatim arXiv theorems with\n\
+            `autocrank source find-theorem \"<statement>\"` (free, no API key), register papers via\n\
+            `autocrank source add <arxiv-id|pdf>` (fetches lossless `.tex` for arXiv; tags scans `scanned_pdf`),\n\
+            and search locally with `autocrank source search <query>`. Capture load-bearing statements with\n\
+            `autocrank source add-excerpt <source> \"<title>\" --stdin` and cite as `sources = [\"<source>#<thm>\"]`.\n\
+         8. **Separate check scopes:** tag scripts in claim frontmatter as `falsification` (actively tries to\n\
+            break the claim on boundary/small cases), `sanity` (auxiliary non-proving check), or `formal_proof`\n\
+            (Lean 4 target; set `fresh_checker = true` with `module` for `leanchecker --fresh` replay).\n\
+         9. **Log dead ends and parked routes:** whenever an approach fails or stalls, record the concrete\n\
+            obstruction or counterexample in `threads/<thread>/routes.toml` via `autocrank route add/set`.\n\
+         10. **Whole-manuscript seam check:** before sharing or submitting a `.tex`/`.typ` writeup, run\n\
+             `autocrank manuscript precheck <thread> notes/<paper>.tex` and\n\
+             `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone draft with zero\n\
+             claim-card side context.\n\n\
          ## Role workflows\n\n\
-         - **Scout (`scout <thread>`):** Check `threads/<thread>/routes.toml` first so you do not repeat\n\
-           logged dead ends. Map 3 to 5 candidate approaches in `notes/scratch.md` (and register key ones\n\
-           with `autocrank route add`) with dependencies and cheapest falsification tests. Do not write proofs yet.\n\
-         - **Falsify (`falsify <thread>/<claim>`):** Try to break the claim on small, boundary, or\n\
-           degenerate cases. Write a runnable script under `threads/<thread>/checks/`, register it with\n\
-           `kind = \"falsification\"`, and run `autocrank run-check <thread> <claim>`.\n\
-         - **Develop (`develop <thread>/<claim>`):** Develop the proof in `## Proof` (or `proof_file` `.tex`\n\
-           for multi-page LaTeX proofs, or `formal/*.lean` for `hybrid`/`formal` threads), then run\n\
-           `autocrank check` and `autocrank run-check <thread> <claim>`. If a prior referee flagged a\n\
-           genuine issue, fix it; if the referee misunderstood a valid step, add an explicit clarifying\n\
-           justification rather than blindly rewriting.\n\
-         - **Referee (`referee <thread>/<claim>`):** Act adversarially as a bug-report-only reviewer (do\n\
-           not rewrite the proof). Check every step, audit unused hypotheses from `## Statement`, expand\n\
-           local definitions of cited sources/excerpts against `conventions.toml`, and verify Lean types.\n\
-           Record your verdict via:\n\
-           `autocrank referee record <thread> <claim> --verdict PASS|GAP|FAIL --reviewer <model> --notes \"...\"`\n"
+         - **Scout (`scout <thread>`):** Run `autocrank context <thread>` first so you do not repeat logged\n\
+           dead ends. Map 3 to 5 candidate approaches in `notes/scratch.md` (registering key ones with\n\
+           `autocrank route add`) with dependencies and cheapest falsification tests. Do not write proofs yet.\n\
+         - **Falsify (`falsify <thread>/<claim>`):** Try to break the claim on small, boundary, or degenerate\n\
+           cases. Write a runnable script under `threads/<thread>/checks/`, bind it with `kind = \"falsification\"`,\n\
+           and run `autocrank run-check <thread> <claim>`.\n\
+         - **Develop (`develop <thread>/<claim>`):** Develop the proof in `## Proof` (or `proof_file` `.tex`,\n\
+           or `formal/*.lean`), then run `autocrank check` and `autocrank run-check <thread> <claim>`. If a prior\n\
+           referee flagged a genuine issue, fix it; if the referee misunderstood a valid step, add an explicit\n\
+           clarifying justification rather than blindly rewriting.\n\
+         - **Referee (`referee <thread>/<claim>` — fresh context ONLY):** Act adversarially as a bug-report-only\n\
+           reviewer (never rewrite the proof). Audit unused hypotheses, expand external definitions against\n\
+           `conventions.toml`, and verify Lean types. Invoke via `autocrank referee run <thread> <claim>`.\n"
     )
 }
 
@@ -903,6 +985,325 @@ pub fn update_route(
     entry.updated_at = Some(chrono::Utc::now());
     save_routes_file(&rpath, &rf)?;
     Ok(())
+}
+
+/// Add or update a symbol entry in `threads/<thread>/conventions.toml`.
+pub fn add_convention(
+    root: &Path,
+    thread: &str,
+    key: &str,
+    symbol: &str,
+    definition: &str,
+    katex_macro: Option<(String, String)>,
+) -> Result<()> {
+    if !is_valid_slug(thread) || !is_valid_slug(key) {
+        bail!("invalid thread slug `{thread}` or convention key `{key}`");
+    }
+    let tdir = root.join("threads").join(thread);
+    if !tdir.join("thread.toml").is_file() {
+        bail!("unknown thread `{thread}`");
+    }
+    let cpath = tdir.join("conventions.toml");
+    let mut cf: ConventionsFile = if cpath.is_file() {
+        toml::from_str(&fs::read_to_string(&cpath)?)
+            .with_context(|| format!("parse {}", cpath.display()))?
+    } else {
+        ConventionsFile::default()
+    };
+    cf.symbols.insert(
+        key.to_string(),
+        Convention {
+            symbol: symbol.trim().to_string(),
+            definition: definition.trim().to_string(),
+            katex_macro,
+        },
+    );
+    let body = toml::to_string_pretty(&cf)?;
+    fs::write(&cpath, body)?;
+    Ok(())
+}
+
+/// Update `lifecycle` on a claim without disturbing its Markdown body or notes.
+pub fn set_claim_lifecycle(
+    root: &Path,
+    thread: &str,
+    claim_id: &str,
+    lifecycle: Lifecycle,
+) -> Result<()> {
+    if !is_valid_slug(thread) || !is_valid_slug(claim_id) {
+        bail!("invalid thread or claim slug");
+    }
+    let path = root
+        .join("threads")
+        .join(thread)
+        .join("claims")
+        .join(format!("{claim_id}.md"));
+    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let (mut fm, body) = split_frontmatter(&raw)?;
+    fm.lifecycle = lifecycle;
+    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
+    fs::write(&path, updated)?;
+    Ok(())
+}
+
+/// Resolve a claim reference by exact slug first, or unique case-insensitive substring on slug/title.
+pub fn resolve_claim_ref<'a>(td: &'a ThreadData, query: &str) -> Result<&'a str> {
+    let q = query.trim();
+    if td.claims.contains_key(q) {
+        return Ok(td.claims.get_key_value(q).unwrap().0.as_str());
+    }
+    let ql = q.to_ascii_lowercase();
+    let matches: Vec<(&str, &str)> = td
+        .claims
+        .iter()
+        .filter(|(id, doc)| {
+            id.to_ascii_lowercase().contains(&ql)
+                || doc.frontmatter.title.to_ascii_lowercase().contains(&ql)
+        })
+        .map(|(id, doc)| (id.as_str(), doc.frontmatter.title.as_str()))
+        .collect();
+    match matches.len() {
+        0 => bail!("no claim matching `{q}` in thread `{}`", td.slug),
+        1 => Ok(matches[0].0),
+        _ => {
+            let list = matches
+                .iter()
+                .map(|(id, t)| format!("`{id}` ({t})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "ambiguous claim `{q}` in thread `{}`; matches: {list}",
+                td.slug
+            )
+        }
+    }
+}
+
+/// Render a compact, token-budgeted orientation dump for an agent chat (thread overview or expanded single claim).
+pub fn render_thread_context(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_query: Option<&str>,
+) -> Result<String> {
+    let td = ws
+        .threads
+        .get(thread_slug)
+        .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
+    let eval = crate::merkle::evaluate_thread(td, &ws.library);
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Context: `{}` ({}) — {}\nQuestion: {}\n",
+        td.slug, td.config.mode, td.config.title, td.config.question
+    ));
+
+    if let Some(q) = claim_query {
+        let cid = resolve_claim_ref(td, q)?;
+        let doc = &td.claims[cid];
+        let st = &eval.states[cid];
+        out.push_str(&format!(
+            "\n## Target Claim: `{}/{}` — {}\nState: {} | Hash: {} | Lifecycle: {}\n",
+            td.slug, cid, doc.frontmatter.title, st.label, st.short_hash, doc.frontmatter.lifecycle
+        ));
+        if !st.taints.is_empty() {
+            out.push_str(&format!("Blockers/Taints: {}\n", st.taints.join("; ")));
+        }
+        if let Some(ref pf) = doc.frontmatter.proof_file {
+            out.push_str(&format!("Proof file: `{pf}`\n"));
+        }
+        out.push_str(&format!("\n### Statement\n{}\n", doc.statement_section));
+        out.push_str(&format!("\n### Proof\n{}\n", doc.proof_section));
+        let (_, _, notes_sec) = split_body_sections(&doc.body);
+        if !notes_sec.is_empty() {
+            out.push_str(&format!("\n### Notes (unhashed)\n{notes_sec}\n"));
+        }
+
+        if let Some(ev) = td.evidence.get(cid)
+            && let Some(ref rr) = ev.referee
+        {
+            let stale_tag = if st.referee_stale { " [STALE]" } else { "" };
+            out.push_str(&format!(
+                "\n### Latest Referee ({}{} by {})\n{}\n",
+                rr.verdict, stale_tag, rr.reviewer, rr.notes
+            ));
+        }
+
+        if !doc.frontmatter.deps.is_empty() {
+            out.push_str("\n### Upstream Claims (1-hop)\n");
+            for d in &doc.frontmatter.deps {
+                if let (Some(dc), Some(dst)) = (td.claims.get(d), eval.states.get(d)) {
+                    let st_one = dc.statement_section.replace('\n', " ");
+                    out.push_str(&format!(
+                        "- `{d}` [{}]: {} — {}\n",
+                        dst.label,
+                        dc.frontmatter.title,
+                        st_one.chars().take(200).collect::<String>()
+                    ));
+                } else {
+                    out.push_str(&format!("- `{d}` [MISSING]\n"));
+                }
+            }
+        }
+
+        if !doc.frontmatter.sources.is_empty() {
+            out.push_str("\n### Cited Sources & Excerpts\n");
+            for raw_ref in &doc.frontmatter.sources {
+                let (sid, ex_opt) = crate::library::parse_source_ref(raw_ref);
+                if let Some(ex) = ex_opt {
+                    if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                        out.push_str(&format!(
+                            "- `{raw_ref}` [{}] — {}:\n  {}\n",
+                            ed.frontmatter.status.label(),
+                            ed.frontmatter.title,
+                            ed.body.trim().replace('\n', "\n  ")
+                        ));
+                    } else {
+                        out.push_str(&format!("- `{raw_ref}` [MISSING EXCERPT]\n"));
+                    }
+                } else if let Some(ls) = ws.library.index.sources.get(sid) {
+                    out.push_str(&format!(
+                        "- `{sid}` [{}]: {}\n",
+                        ls.provenance.label(),
+                        ls.citation
+                    ));
+                } else if let Some(ts) = td.sources.sources.get(sid) {
+                    out.push_str(&format!(
+                        "- `{sid}` [{}]: {}\n",
+                        ts.provenance.label(),
+                        ts.citation
+                    ));
+                } else {
+                    out.push_str(&format!("- `{raw_ref}` [UNDEFINED]\n"));
+                }
+            }
+        }
+
+        if !doc.frontmatter.conventions.is_empty() {
+            out.push_str("\n### Conventions Used\n");
+            for k in &doc.frontmatter.conventions {
+                if let Some(cv) = td.conventions.symbols.get(k) {
+                    out.push_str(&format!("- `{k}` ({}): {}\n", cv.symbol, cv.definition));
+                } else {
+                    out.push_str(&format!("- `{k}` [UNDEFINED]\n"));
+                }
+            }
+        }
+
+        let downstream: Vec<&str> = td
+            .claims
+            .iter()
+            .filter(|(_, other)| other.frontmatter.deps.iter().any(|x| x == cid))
+            .map(|(oid, _)| oid.as_str())
+            .collect();
+        if !downstream.is_empty() {
+            out.push_str(&format!(
+                "\n### Used By (staled on edit)\n- {}\n",
+                downstream.join(", ")
+            ));
+        }
+
+        let rel_routes: Vec<_> = td
+            .routes
+            .routes
+            .iter()
+            .filter(|(_, r)| r.claims.iter().any(|c| c == cid))
+            .collect();
+        if !rel_routes.is_empty() {
+            out.push_str("\n### Linked Routes & Dead Ends\n");
+            for (rid, r) in rel_routes {
+                out.push_str(&format!("- `{rid}` [{}] {}", r.status.label(), r.title));
+                if !r.obstacle.trim().is_empty() {
+                    out.push_str(&format!(" | obstacle: {}", r.obstacle.trim()));
+                }
+                out.push('\n');
+            }
+        }
+
+        return Ok(out);
+    }
+
+    // Thread-level compact overview
+    out.push_str("\n## Active Claims\n");
+    let mut open_questions: Vec<String> = Vec::new();
+    let mut active_count = 0usize;
+    for (id, doc) in &td.claims {
+        if doc.frontmatter.lifecycle != Lifecycle::Active {
+            continue;
+        }
+        active_count += 1;
+        let st = &eval.states[id];
+        let taint = if st.taints.is_empty() {
+            String::new()
+        } else {
+            format!(" | TAINT: {}", st.taints.join("; "))
+        };
+        out.push_str(&format!(
+            "- `{id}` [{} | {}] {}{taint}\n",
+            st.label, st.short_hash, doc.frontmatter.title
+        ));
+        let (_, _, notes_sec) = split_body_sections(&doc.body);
+        for line in notes_sec.lines() {
+            let t = line.trim().trim_start_matches(['-', '*', ' ']);
+            if t.starts_with('?') || t.starts_with("[?]") {
+                open_questions.push(format!("- `{id}`: {t}"));
+            }
+        }
+    }
+    if active_count == 0 {
+        out.push_str("- (none)\n");
+    }
+
+    if !open_questions.is_empty() {
+        out.push_str("\n## Open Questions (from `## Notes`)\n");
+        for q in open_questions {
+            out.push_str(&format!("{q}\n"));
+        }
+    }
+
+    if !td.routes.routes.is_empty() {
+        out.push_str("\n## Routes & Dead Ends\n");
+        for (rid, r) in &td.routes.routes {
+            out.push_str(&format!("- `{rid}` [{}] {}", r.status.label(), r.title));
+            if !r.obstacle.trim().is_empty() {
+                out.push_str(&format!(" | obstacle: {}", r.obstacle.trim()));
+            }
+            if !r.revisit_when.trim().is_empty() {
+                out.push_str(&format!(" | revisit: {}", r.revisit_when.trim()));
+            }
+            out.push('\n');
+        }
+    }
+
+    if !td.conventions.symbols.is_empty() {
+        out.push_str("\n## Conventions\n");
+        for (k, cv) in &td.conventions.symbols {
+            out.push_str(&format!("- `{k}` ({}): {}\n", cv.symbol, cv.definition));
+        }
+    }
+
+    if !td.notes.is_empty() {
+        out.push_str("\n## Notes & Scratch\n");
+        for n in &td.notes {
+            let headings: Vec<&str> = n
+                .raw_text
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("## ") || l.starts_with("# "))
+                .take(5)
+                .collect();
+            if headings.is_empty() {
+                out.push_str(&format!("- `notes/{}`\n", n.slug));
+            } else {
+                out.push_str(&format!(
+                    "- `notes/{}` ({})\n",
+                    n.slug,
+                    headings.join(" / ")
+                ));
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 #[cfg(test)]

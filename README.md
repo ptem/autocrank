@@ -131,12 +131,16 @@ model = "qwen2.5:32b"
 
 ```bash
 autocrank init --name demo --thread main --mode hybrid
+autocrank doctor                                   # check installed CLIs, API keys, pdftotext, and runners
+autocrank context main                             # compact orientation dump for a fresh agent chat
+autocrank convention add main laplacian --symbol '$\mathcal{L}_G$' --def 'Normalized Laplacian' --macro '\cL=\mathcal{L}'
 autocrank source find-theorem "Cheeger inequality graph Laplacian" # free live arXiv theorem search (leansearch.net)
 autocrank source add 2412.04241                    # fetches arXiv metadata, PDF, and raw .tex
 autocrank source add ./reiner-maximal-orders.pdf   # registers local/scanned PDF (git-ignored blob)
 autocrank source add-excerpt reiner-maximal-orders "Theorem 18.7" --page 176 --ocr
 autocrank source search "hereditary"               # searches excerpts, .tex sources, and PDF caches
 autocrank new-claim main "Upper bound on spectral gap"
+autocrank link main upper-bound-on-spectral-gap --conv laplacian --source reiner-maximal-orders#theorem-18-7
 autocrank check
 autocrank status
 autocrank run-check main upper-bound-on-spectral-gap

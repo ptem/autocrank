@@ -489,6 +489,26 @@ pub fn create_excerpt(
     page_start: Option<u32>,
     initial_status: ExcerptStatus,
 ) -> Result<(String, PathBuf)> {
+    create_excerpt_with_body(
+        root,
+        source_id,
+        title,
+        pages,
+        page_start,
+        initial_status,
+        None,
+    )
+}
+
+pub fn create_excerpt_with_body(
+    root: &Path,
+    source_id: &str,
+    title: &str,
+    pages: Option<&str>,
+    page_start: Option<u32>,
+    initial_status: ExcerptStatus,
+    body: Option<&str>,
+) -> Result<(String, PathBuf)> {
     if !is_valid_slug(source_id) {
         bail!("invalid source id `{source_id}`");
     }
@@ -507,11 +527,11 @@ pub fn create_excerpt(
         page_start,
         status: initial_status,
     };
-    let content = format!(
-        "+++\n{}+++\n\n\
-         Transcribe the exact theorem statement and hypotheses here, then verify side-by-side against the PDF page.\n",
-        toml::to_string_pretty(&fm)?
-    );
+    let text = match body.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => format!("{b}\n"),
+        None => "Transcribe the exact theorem statement and hypotheses here, then verify side-by-side against the PDF page.\n".to_string(),
+    };
+    let content = format!("+++\n{}+++\n\n{text}", toml::to_string_pretty(&fm)?);
     fs::write(&path, content)?;
     Ok((slug, path))
 }
