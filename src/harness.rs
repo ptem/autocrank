@@ -71,219 +71,241 @@ pub fn write_harness_files(
 }
 
 pub fn default_claude_md() -> String {
-    "Read and follow `AGENTS.md` for all `autocrank` rules, CLI commands, and workflows.\n\n\
-     Repo skills in `.claude/skills/`:\n\
-     - `/autocrank-orient` — cheap orientation dump, active blockers, and next-step recommendation\n\
-     - `/autocrank-decompile` — visual PDF page decompilation into conventions, excerpts, atomic cards, and Lean 4/Python checks\n\
-     - `/autocrank-referee` — blind fresh-context adversarial proof audit and Merkle-bound verdict recording\n"
-        .to_string()
+    r#"Read and follow `AGENTS.md` for all `autocrank` rules, CLI commands, and workflows.
+
+Repo skills in `.claude/skills/`:
+- `/autocrank-orient` — cheap orientation dump, active blockers, and next-step recommendation
+- `/autocrank-decompile` — visual PDF page decompilation into conventions, excerpts, atomic cards, and Lean 4/Python checks
+- `/autocrank-referee` — blind fresh-context adversarial proof audit and Merkle-bound verdict recording
+"#
+    .to_string()
 }
 
 pub fn default_agents_md(project_name: &str) -> String {
     format!(
-        "# {project_name} — Agent Instructions (`autocrank`)\n\n\
-         This repository is managed by `autocrank`. All epistemic claim states are derived from\n\
-         SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.\n\n\
-         ## Hard rules\n\n\
-         1. **Never edit `.evidence/` directly.** Only `autocrank run-check`, `autocrank referee run/record`,\n\
-            `autocrank manuscript verify`, and `autocrank verify` write receipts.\n\
-         2. **Orient cheaply at session start:** run `autocrank context <thread> [claim]` (instead of reading\n\
-            every file manually) and `autocrank check` to see active claims, blockers, conventions, and dead ends.\n\
-         3. **Never self-referee in the same chat session:** if you drafted or edited a claim in the current\n\
-            conversation, do NOT grade your own proof with `autocrank referee record --verdict PASS`. Always\n\
-            run `autocrank referee run <thread> <claim> --driver <driver>` (fresh process, zero chat history)\n\
-            or pass `autocrank prompt referee <thread> <claim>` to a fresh zero-history subagent.\n\
-         4. **Two-stage funnel and clean card titles:** keep rough brainstorming, heuristics, and half-baked\n\
-            hunches in `threads/<thread>/notes/scratch.md` or a claim's unhashed `## Notes` section. Promote to\n\
-            `claims/` via `autocrank new-claim` only once a statement is concrete enough to falsify. Keep card\n\
-            titles in clean prose (put dense formulas and heavy TeX inside `## Statement`, not the title).\n\
-         5. **Preserve working intuition before ending a chat:** `## Statement`, `## Proof`, and `proof_file`\n\
-            are Merkle-hashed; `## Notes` is excluded. Before closing a long chat, distill key heuristics, source\n\
-            errata, or open `?` questions into `## Notes` or `notes/scratch.md` so the next session inherits intuition.\n\
-         6. **Use CLI helpers for metadata & links:** follow `threads/<thread>/conventions.toml` and use\n\
-            `autocrank link`, `autocrank convention add`, and `autocrank claim set-lifecycle` instead of\n\
-            hand-editing TOML frontmatter arrays.\n\
-         7. **Honest source provenance & visual reading:** register papers via\n\
-            `autocrank source add <arxiv-id|https://...pdf|local.pdf>` (or discover verbatim arXiv theorems with\n\
-            `autocrank source find-theorem \"<statement>\"`). For dense PDFs without `.tex`, render pages with\n\
-            `autocrank source render-page <source> <pages> --dpi 180` and read the PNGs visually rather than\n\
-            trusting `pdftotext`. Capture load-bearing statements with a single-quoted heredoc so TeX backslashes\n\
-            are never shell-escaped: `autocrank source add-excerpt <source> \"<title>\" --pages \"...\" --stdin <<'EOF'`.\n\
-         8. **Separate check scopes & Lean axiom hygiene:** tag scripts in claim frontmatter as `falsification`\n\
-            (actively tries to break the claim on small/boundary/non-abelian cases), `sanity` (auxiliary check),\n\
-            or `formal_proof` (Lean 4 target; forbid `sorry`/`admit`/custom axioms and verify `#print axioms`\n\
-            stays within `propext`, `Quot.sound`, `Classical.choice`).\n\
-         9. **Log dead ends, parked routes, and source typos:** whenever an approach stalls or a paper has a\n\
-            printed typo, record the concrete obstruction or counterexample in `routes.toml` via\n\
-            `autocrank route add/set` and in the affected claim's `## Notes`.\n\
-         10. **Whole-manuscript seam check:** before sharing or submitting a `.tex`/`.typ` writeup, run\n\
-             `autocrank manuscript precheck <thread> notes/<paper>.tex` and\n\
-             `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone draft with zero\n\
-             claim-card side context.\n\n\
-         ## Workflows & repo skills\n\n\
-         Portable skills are installed in both `.claude/skills/` (Claude Code) and `.agents/skills/` (Antigravity):\n\n\
-         - **`autocrank-orient`** (`/autocrank-orient`): Run `autocrank check` and `autocrank context <thread>`,\n\
-           surface active blockers and open `?` questions, and recommend the next claim or action.\n\
-         - **`autocrank-decompile`** (`/autocrank-decompile`): Paper Decompilation mode — ingest a PDF/arXiv paper,\n\
-           render dense pages visually, build a refactored `conventions.toml` Rosetta stone with `--source-notation`,\n\
-           save verbatim excerpts via `--stdin`, split into atomic prose-titled cards, and bind Lean 4 + Python checks.\n\
-         - **`autocrank-referee`** (`/autocrank-referee`): Blind Adversarial Referee — run prechecks, invoke a fresh\n\
-           zero-history reviewer (`autocrank referee run` or `autocrank prompt referee` in a fresh read-only subagent),\n\
-           and record the verdict via `autocrank referee record`.\n\n\
-         ### Original research loop\n\n\
-         - **Scout:** Run `autocrank context <thread>` first so you do not repeat logged dead ends. Map 3 to 5\n\
-           candidate routes in `notes/scratch.md` (`autocrank route add`) with cheapest falsification tests.\n\
-         - **Falsify:** Try to break the claim on small, boundary, or degenerate cases. Bind a runnable script\n\
-           under `threads/<thread>/checks/` with `kind = \"falsification\"` and run `autocrank run-check`.\n\
-         - **Develop:** Develop the proof in `## Proof` (or `proof_file` `.tex`, or `formal/*.lean`), then run\n\
-           `autocrank check` and `autocrank run-check <thread> <claim>`.\n\
-         - **Referee (fresh context ONLY):** Run `autocrank-referee` — bug-report-only review, never rewrite.\n"
+        r#"# {project_name} — Agent Instructions (`autocrank`)
+
+This repository is managed by `autocrank`. All epistemic claim states are derived from
+SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
+
+## Hard rules
+
+1. **Never edit `.evidence/` directly.** Only `autocrank run-check`, `autocrank referee run/record`,
+   `autocrank manuscript verify`, and `autocrank verify` write receipts.
+2. **Orient cheaply at session start:** run `autocrank context <thread> [claim]` (instead of reading
+   every file manually) and `autocrank check` to see active claims, blockers, conventions, and dead ends.
+3. **Never self-referee in the same chat session:** if you drafted or edited a claim in the current
+   conversation, do NOT grade your own proof with `autocrank referee record --verdict PASS`. Always
+   run `autocrank referee run <thread> <claim> --driver <driver>` (fresh process, zero chat history)
+   or pass `autocrank prompt referee <thread> <claim>` to a fresh zero-history subagent.
+4. **Two-stage funnel and clean card titles:** keep rough brainstorming, heuristics, and half-baked
+   hunches in `threads/<thread>/notes/scratch.md` or a claim's unhashed `## Notes` section. Promote to
+   `claims/` via `autocrank new-claim` only once a statement is concrete enough to falsify. Keep card
+   titles in clean prose (put dense formulas and heavy TeX inside `## Statement`, not the title).
+5. **Preserve working intuition before ending a chat:** `## Statement`, `## Proof`, and `proof_file`
+   are Merkle-hashed; `## Notes` is excluded. Before closing a long chat, distill key heuristics, source
+   errata, or open `?` questions into `## Notes` or `notes/scratch.md` so the next session inherits intuition.
+6. **Use CLI helpers for metadata & links:** follow `threads/<thread>/conventions.toml` and use
+   `autocrank link`, `autocrank convention add`, and `autocrank claim set-lifecycle` instead of
+   hand-editing TOML frontmatter arrays.
+7. **Honest source provenance & visual reading:** register papers via
+   `autocrank source add <arxiv-id|https://...pdf|local.pdf>` (or discover verbatim arXiv theorems with
+   `autocrank source find-theorem "<statement>"`). For dense PDFs without `.tex`, render pages with
+   `autocrank source render-page <source> <pages> --dpi 180` and read the PNGs visually rather than
+   trusting `pdftotext`. Capture load-bearing statements with a single-quoted heredoc so TeX backslashes
+   are never shell-escaped: `autocrank source add-excerpt <source> "<title>" --pages "..." --stdin <<'EOF'`.
+8. **Separate check scopes & Lean axiom hygiene:** tag scripts in claim frontmatter as `falsification`
+   (actively tries to break the claim on small/boundary/non-abelian cases), `sanity` (auxiliary check),
+   or `formal_proof` (Lean 4 target; forbid `sorry`/`admit`/custom axioms and verify `#print axioms`
+   stays within `propext`, `Quot.sound`, `Classical.choice`).
+9. **Log dead ends, parked routes, and source typos:** whenever an approach stalls or a paper has a
+   printed typo, record the concrete obstruction or counterexample in `routes.toml` via
+   `autocrank route add/set` and in the affected claim's `## Notes`.
+10. **Whole-manuscript seam check:** before sharing or submitting a `.tex`/`.typ` writeup, run
+    `autocrank manuscript precheck <thread> notes/<paper>.tex` and
+    `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone draft with zero
+    claim-card side context.
+
+## Workflows & repo skills
+
+Portable skills are installed in both `.claude/skills/` (Claude Code) and `.agents/skills/` (Antigravity):
+
+- **`autocrank-orient`** (`/autocrank-orient`): Run `autocrank check` and `autocrank context <thread>`,
+  surface active blockers and open `?` questions, and recommend the next claim or action.
+- **`autocrank-decompile`** (`/autocrank-decompile`): Paper Decompilation mode — ingest a PDF/arXiv paper,
+  render dense pages visually, build a refactored `conventions.toml` Rosetta stone with `--source-notation`,
+  save verbatim excerpts via `--stdin`, split into atomic prose-titled cards, and bind Lean 4 + Python checks.
+- **`autocrank-referee`** (`/autocrank-referee`): Blind Adversarial Referee — run prechecks, invoke a fresh
+  zero-history reviewer (`autocrank referee run` or `autocrank prompt referee` in a fresh read-only subagent),
+  and record the verdict via `autocrank referee record`.
+
+### Original research loop
+
+- **Scout:** Run `autocrank context <thread>` first so you do not repeat logged dead ends. Map 3 to 5
+  candidate routes in `notes/scratch.md` (`autocrank route add`) with cheapest falsification tests.
+- **Falsify:** Try to break the claim on small, boundary, or degenerate cases. Bind a runnable script
+  under `threads/<thread>/checks/` with `kind = "falsification"` and run `autocrank run-check`.
+- **Develop:** Develop the proof in `## Proof` (or `proof_file` `.tex`, or `formal/*.lean`), then run
+  `autocrank check` and `autocrank run-check <thread> <claim>`.
+- **Referee (fresh context ONLY):** Run `autocrank-referee` — bug-report-only review, never rewrite.
+"#
     )
 }
 
 pub fn skill_orient_md() -> &'static str {
-    "---\n\
-     name: autocrank-orient\n\
-     description: >-\n\
-       Orient cheaply in an autocrank mathematics repository using autocrank check,\n\
-       autocrank status, and autocrank context; summarize active blockers, open questions,\n\
-       and recommend the next concrete step.\n\
-     ---\n\n\
-     # Orient in an `autocrank` workspace\n\n\
-     Use this skill at the start of a session or before switching threads/claims.\n\
-     Stay read-only during orientation unless the user asks for an edit.\n\n\
-     ## Steps\n\n\
-     1. Run `autocrank check` and `autocrank status` from the repository root.\n\
-     2. For the active thread (or a specific claim), run `autocrank context <thread> [claim]`\n\
-        instead of reading every claim file by hand.\n\
-     3. Check `threads/<thread>/routes.toml` and any open `?` questions in `threads/<thread>/notes/scratch.md`.\n\
-     4. Report concisely:\n\
-        - Current epistemic state of active claims and any structural/taint blockers.\n\
-        - Logged dead ends or source errata so we do not repeat refuted work.\n\
-        - The single highest-leverage next action (e.g. falsify, formal check, blind referee, or decompile next section).\n"
+    r#"---
+name: autocrank-orient
+description: "Orient cheaply in an autocrank mathematics repository using autocrank check, autocrank status, and autocrank context; summarize active blockers, open questions, and recommend the next concrete step."
+---
+
+# Orient in an `autocrank` workspace
+
+Use this skill at the start of a session or before switching threads/claims.
+Stay read-only during orientation unless the user asks for an edit.
+
+## Steps
+
+1. Run `autocrank check` and `autocrank status` from the repository root.
+2. For the active thread (or a specific claim), run `autocrank context <thread> [claim]`
+   instead of reading every claim file by hand.
+3. Check `threads/<thread>/routes.toml` and any open `?` questions in `threads/<thread>/notes/scratch.md`.
+4. Report concisely:
+   - Current epistemic state of active claims and any structural/taint blockers.
+   - Logged dead ends or source errata so we do not repeat refuted work.
+   - The single highest-leverage next action (e.g. falsify, formal check, blind referee, or decompile next section).
+"#
 }
 
 pub fn skill_decompile_md() -> &'static str {
-    "---\n\
-     name: autocrank-decompile\n\
-     description: >-\n\
-       Decompile a dense mathematics paper (PDF or arXiv source) into autocrank conventions\n\
-       with source_notation mappings, verbatim excerpts, atomic prose-titled claim cards,\n\
-       and runnable Lean 4 or Python falsification checks.\n\
-     ---\n\n\
-     # Paper Decompilation (`autocrank`)\n\n\
-     Use this skill when unpacking a dense theorem/lemma chain from a PDF or arXiv paper into\n\
-     atomic, Merkle-tracked claim cards with refactored notation and machine-checked evidence.\n\n\
-     ## Steps\n\n\
-     1. **Ingest the source:**\n\
-        - Register the paper with `autocrank source add <arxiv-id|https://...pdf|local.pdf> --id <slug> --citation \"...\"`.\n\
-        - If the paper only has a PDF (no arXiv `.tex`), render target pages to PNG:\n\
-          `autocrank source render-page <slug> <page-or-range> --dpi 180`\n\
-        - Visually inspect the rendered PNGs directly. Never trust `pdftotext` alone for subscripts, accents, or commutative diagrams.\n\
-     2. **Build the notation Rosetta stone (`conventions.toml`):**\n\
-        - If the paper's notation is overloaded or hard to read, introduce clean canonical symbols in `conventions.toml`\n\
-          and record the paper's original symbol via `--source-notation`:\n\
-          `autocrank convention add <thread> <key> --symbol '$...$' --def '...' --source-notation '<paper symbol and section>'`\n\
-        - Keep definitions crisp and verify KaTeX syntax (avoid invalid brace-less superscripts like `\\,^{(x)}`; use `\\,{}^{(x)}`).\n\
-     3. **Capture verbatim load-bearing excerpts:**\n\
-        - Always use `--stdin` with a single-quoted heredoc so TeX escapes (`\\beta`, `\\tau`, `\\rho`) are never mangled:\n\
-          ```bash\n\
-          autocrank source add-excerpt <slug> \"<Section & lemma title>\" --pages \"77-83\" --stdin <<'EOF'\n\
-          ...\n\
-          EOF\n\
-          ```\n\
-        - Once visually checked against the rendered PNGs, mark it verified: `autocrank source verify-excerpt <slug> <excerpt-slug>`.\n\
-     4. **Split into atomic, prose-titled claim cards:**\n\
-        - Create one card per logical lemma or sub-step: `autocrank new-claim <thread> \"<clean prose title>\"`.\n\
-        - Keep titles readable in plain prose (no raw ASCII TeX clutter in titles); put exact formulas in `## Statement` and `## Proof`.\n\
-        - Wire dependencies, excerpts, and conventions using `autocrank link <thread> <claim> --dep ... --source <slug>#<excerpt> --conv ...`.\n\
-     5. **Bind computational falsification and/or formal Lean 4 checks:**\n\
-        - Write a fast Python script under `threads/<thread>/checks/` (`kind = \"falsification\"`) that tests the exact formula on\n\
-          non-trivial finite/non-abelian cases and explicitly checks any suspected paper typo.\n\
-        - Where an algebraic/cohomological identity can be isolated cleanly, write a standalone Lean 4 file (`checks/*.lean`,\n\
-          `kind = \"formal_proof\"`) with zero `sorry`/`admit`/custom axioms.\n\
-        - Run `autocrank run-check <thread> <claim>` and `autocrank check` to record receipts and verify DAG integrity.\n\
-     6. **Log paper errata explicitly:**\n\
-        - If a formula in the printed paper has a typo or silent re-indexing, prove the discrepancy via counterexample or Lean witness\n\
-          and document the exact page/line discrepancy in the claim's `## Notes` (unhashed) and `routes.toml` if relevant.\n"
+    r#"---
+name: autocrank-decompile
+description: "Decompile a dense mathematics paper (PDF or arXiv source) into autocrank conventions with source_notation mappings, verbatim excerpts, atomic prose-titled claim cards, and runnable Lean 4 or Python falsification checks."
+---
+
+# Paper Decompilation (`autocrank`)
+
+Use this skill when unpacking a dense theorem/lemma chain from a PDF or arXiv paper into
+atomic, Merkle-tracked claim cards with refactored notation and machine-checked evidence.
+
+## Steps
+
+1. **Ingest the source:**
+   - Register the paper with `autocrank source add <arxiv-id|https://...pdf|local.pdf> --id <slug> --citation "..."`.
+   - If the paper only has a PDF (no arXiv `.tex`), render target pages to PNG:
+     `autocrank source render-page <slug> <page-or-range> --dpi 180`
+   - Visually inspect the rendered PNGs directly. Never trust `pdftotext` alone for subscripts, accents, or commutative diagrams.
+2. **Build the notation Rosetta stone (`conventions.toml`):**
+   - If the paper's notation is overloaded or hard to read, introduce clean canonical symbols in `conventions.toml`
+     and record the paper's original symbol via `--source-notation`:
+     `autocrank convention add <thread> <key> --symbol '$...$' --def '...' --source-notation '<paper symbol and section>'`
+   - Keep definitions crisp and verify KaTeX syntax (avoid invalid brace-less superscripts like `\,^{(x)}`; use `\,{}^{(x)}`).
+3. **Capture verbatim load-bearing excerpts:**
+   - Always use `--stdin` with a single-quoted heredoc so TeX escapes (`\beta`, `\tau`, `\rho`) are never mangled:
+     ```bash
+     autocrank source add-excerpt <slug> "<Section & lemma title>" --pages "77-83" --stdin <<'EOF'
+     ...
+     EOF
+     ```
+   - Once visually checked against the rendered PNGs, mark it verified: `autocrank source verify-excerpt <slug> <excerpt-slug>`.
+4. **Split into atomic, prose-titled claim cards:**
+   - Create one card per logical lemma or sub-step: `autocrank new-claim <thread> "<clean prose title>"`.
+   - Keep titles readable in plain prose (no raw ASCII TeX clutter in titles); put exact formulas in `## Statement` and `## Proof`.
+   - Wire dependencies, excerpts, and conventions using `autocrank link <thread> <claim> --dep ... --source <slug>#<excerpt> --conv ...`.
+5. **Bind computational falsification and/or formal Lean 4 checks:**
+   - Write a fast Python script under `threads/<thread>/checks/` (`kind = "falsification"`) that tests the exact formula on
+     non-trivial finite/non-abelian cases and explicitly checks any suspected paper typo.
+   - Where an algebraic/cohomological identity can be isolated cleanly, write a standalone Lean 4 file (`checks/*.lean`,
+     `kind = "formal_proof"`) with zero `sorry`/`admit`/custom axioms.
+   - Run `autocrank run-check <thread> <claim>` and `autocrank check` to record receipts and verify DAG integrity.
+6. **Log paper errata explicitly:**
+   - If a formula in the printed paper has a typo or silent re-indexing, prove the discrepancy via counterexample or Lean witness
+     and document the exact page/line discrepancy in the claim's `## Notes` (unhashed) and `routes.toml` if relevant.
+"#
 }
 
 pub fn skill_referee_md() -> &'static str {
-    "---\n\
-     name: autocrank-referee\n\
-     description: >-\n\
-       Run a strict blind adversarial referee pass on an autocrank claim card using a fresh\n\
-       zero-history context and record the Merkle-bound verdict.\n\
-     ---\n\n\
-     # Blind Adversarial Referee (`autocrank`)\n\n\
-     Use this skill to audit a claim card's proof adversarially without confirmation bias.\n\n\
-     ## Hard rule\n\n\
-     Never grade a proof you drafted or edited in the current conversation history.\n\
-     The referee MUST run in a fresh zero-history process or subagent and see ONLY the blind prompt packet.\n\n\
-     ## Steps\n\n\
-     1. Run `autocrank referee precheck <thread> <claim>` to catch mechanical blockers first\n\
-        (missing checks, `sorry` markers, unverified excerpts, or broken links).\n\
-     2. Choose the strongest isolated execution path:\n\
-        - **Preferred (external CLI/API configured):** check `autocrank doctor`; if a cross-family driver\n\
-          is available, run `autocrank referee run <thread> <claim> --driver <driver>`.\n\
-        - **Harness-native (Claude Code / Antigravity without separate CLI):**\n\
-          a. Generate the blind prompt packet (automatically strips unhashed `## Notes` and route history):\n\
-             `autocrank prompt referee <thread> <claim>`\n\
-          b. Spawn a **fresh, zero-history, read-only subagent** and pass ONLY that prompt packet.\n\
-             Instruct the subagent to return a bug-report-only audit ending with the fenced `autocrank-verdict` block\n\
-             (`VERDICT: PASS`, `GAP`, or `FAIL`). Do not give it our scratch notes or chat history.\n\
-          c. Pipe the subagent's verdict output directly into:\n\
-             `autocrank referee record <thread> <claim> --reviewer \"<model-or-harness>\"`\n\
-     3. Never rewrite the proof inside the referee step. If the verdict is `GAP` or `FAIL`, present the\n\
-        concrete defects so the author or a separate development turn can address them.\n"
+    r#"---
+name: autocrank-referee
+description: "Run a strict blind adversarial referee pass on an autocrank claim card using a fresh zero-history context and record the Merkle-bound verdict."
+---
+
+# Blind Adversarial Referee (`autocrank`)
+
+Use this skill to audit a claim card's proof adversarially without confirmation bias.
+
+## Hard rule
+
+Never grade a proof you drafted or edited in the current conversation history.
+The referee MUST run in a fresh zero-history process or subagent and see ONLY the blind prompt packet.
+
+## Steps
+
+1. Run `autocrank referee precheck <thread> <claim>` to catch mechanical blockers first
+   (missing checks, `sorry` markers, unverified excerpts, or broken links).
+2. Choose the strongest isolated execution path:
+   - **Preferred (external CLI/API configured):** check `autocrank doctor`; if a cross-family driver
+     is available, run `autocrank referee run <thread> <claim> --driver <driver>`.
+   - **Harness-native (Claude Code / Antigravity without separate CLI):**
+     a. Generate the blind prompt packet (automatically strips unhashed `## Notes` and route history):
+        `autocrank prompt referee <thread> <claim>`
+     b. Spawn a **fresh, zero-history, read-only subagent** and pass ONLY that prompt packet.
+        Instruct the subagent to return a bug-report-only audit ending with the fenced `autocrank-verdict` block
+        (`VERDICT: PASS`, `GAP`, or `FAIL`). Do not give it our scratch notes or chat history.
+     c. Pipe the subagent's verdict output directly into:
+        `autocrank referee record <thread> <claim> --reviewer "<model-or-harness>"`
+3. Never rewrite the proof inside the referee step. If the verdict is `GAP` or `FAIL`, present the
+   concrete defects so the author or a separate development turn can address them.
+"#
 }
 
 pub fn claude_settings_json() -> &'static str {
-    "{\n\
-       \"hooks\": {\n\
-         \"PreToolUse\": [\n\
-           {\n\
-             \"matcher\": \"Edit|Write|MultiEdit\",\n\
-             \"hooks\": [\n\
-               {\n\
-                 \"type\": \"command\",\n\
-                 \"command\": \"sh -c 'command -v autocrank >/dev/null 2>&1 && exec autocrank hook claude-pre-edit || exit 0'\"\n\
-               }\n\
-             ]\n\
-           }\n\
-         ],\n\
-         \"PostToolUse\": [\n\
-           {\n\
-             \"matcher\": \"Edit|Write|MultiEdit\",\n\
-             \"hooks\": [\n\
-               {\n\
-                 \"type\": \"command\",\n\
-                 \"command\": \"sh -c 'command -v autocrank >/dev/null 2>&1 && exec autocrank hook claude-post-edit || exit 0'\"\n\
-               }\n\
-             ]\n\
-           }\n\
-         ]\n\
-       }\n\
-     }\n"
+    r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'command -v autocrank >/dev/null 2>&1 && exec autocrank hook claude-pre-edit || exit 0'"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'command -v autocrank >/dev/null 2>&1 && exec autocrank hook claude-post-edit || exit 0'"
+          }
+        ]
+      }
+    ]
+  }
+}
+"#
 }
 
 pub fn agy_hooks_json() -> &'static str {
-    "{\n\
-       \"autocrank-check\": {\n\
-         \"PostToolUse\": [\n\
-           {\n\
-             \"matcher\": \"edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file\",\n\
-             \"hooks\": [\n\
-               {\n\
-                 \"type\": \"command\",\n\
-                 \"command\": \"sh -c 'if command -v autocrank >/dev/null 2>&1; then exec autocrank hook agy-post-edit; else printf \\\"{}\\n\\\"; fi'\",\n\
-                 \"timeout\": 10\n\
-               }\n\
-             ]\n\
-           }\n\
-         ]\n\
-       }\n\
-     }\n"
+    r#"{
+  "autocrank-check": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'if command -v autocrank >/dev/null 2>&1; then exec autocrank hook agy-post-edit; else printf \"%s\\n\" \"{}\"; fi'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+"#
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -564,6 +586,36 @@ mod tests {
         )
         .unwrap();
         assert!(agy_json["autocrank-check"]["PostToolUse"].is_array());
+        let agy_cmd = agy_json["autocrank-check"]["PostToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !agy_cmd.contains('\n'),
+            "hook command must stay single-line"
+        );
+
+        // Every SKILL.md has valid single-line YAML frontmatter (`name:` + quoted `description:`)
+        for rel in [
+            ".claude/skills/autocrank-orient/SKILL.md",
+            ".claude/skills/autocrank-decompile/SKILL.md",
+            ".claude/skills/autocrank-referee/SKILL.md",
+            ".agents/skills/autocrank-orient/SKILL.md",
+            ".agents/skills/autocrank-decompile/SKILL.md",
+            ".agents/skills/autocrank-referee/SKILL.md",
+        ] {
+            let txt = fs::read_to_string(dir.path().join(rel)).unwrap();
+            let lines: Vec<&str> = txt.lines().collect();
+            assert_eq!(lines[0], "---", "{rel} missing opening ---");
+            assert!(
+                lines[1].starts_with("name: autocrank-"),
+                "{rel} bad name line"
+            );
+            assert!(
+                lines[2].starts_with("description: \"") && lines[2].ends_with('"'),
+                "{rel} description must be a single quoted YAML string"
+            );
+            assert_eq!(lines[3], "---", "{rel} missing closing ---");
+        }
 
         // Custom AGENTS.md preserved when force=false, overwritten when force=true
         fs::write(dir.path().join("AGENTS.md"), "custom instructions\n").unwrap();
