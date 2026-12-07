@@ -2513,12 +2513,12 @@ mod tests {
                 "external CDN asset leaked on {uri}"
             );
 
-            // 2. Valid inline nesting: no <p> inside <span class="conv-chip">
-            for seg in html.split(r#"class="conv-chip""#).skip(1) {
-                let chip_inner = seg.split("</span>").next().unwrap_or("");
+            // 2. Valid inline nesting: no <p> inside <summary class="conv-summary">
+            for seg in html.split(r#"class="conv-summary""#).skip(1) {
+                let sum_inner = seg.split("</summary>").next().unwrap_or("");
                 assert!(
-                    !chip_inner.contains("<p>"),
-                    "invalid <p> inside .conv-chip on {uri}: {chip_inner}"
+                    !sum_inner.contains("<p>"),
+                    "invalid <p> inside .conv-summary on {uri}: {sum_inner}"
                 );
             }
 

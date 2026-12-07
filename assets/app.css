@@ -364,16 +364,105 @@ code, pre, textarea.code-ed {
 .excerpt-inline p:first-child { margin-top: 0; }
 .excerpt-inline p:last-child { margin-bottom: 0; }
 
-.conv-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  margin: 0 5px 5px 0;
-  border-radius: 4px;
-  background: var(--bg);
-  border: 1px solid var(--border);
+.conv-list {
+  display: flex;
+  flex-direction: column;
+}
+.conv-row {
+  border-top: 1px solid var(--border);
+}
+.conv-row:first-child {
+  border-top: 0;
+}
+.conv-summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 2px;
+  cursor: pointer;
   font-size: 13px;
+  line-height: 1.4;
+  list-style: none;
+  color: var(--text);
+}
+.conv-summary::-webkit-details-marker {
+  display: none;
+}
+.conv-summary:hover {
+  color: var(--link);
+}
+.conv-sym {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.conv-sym::before {
+  content: "\25B8";
+  font-size: 10px;
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: transform 150ms ease-out;
+}
+.conv-row[open] > .conv-summary .conv-sym::before {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .conv-sym::before {
+    transition: none;
+  }
+}
+.conv-key {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.conv-detail {
+  padding: 2px 2px 8px 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+}
+.conv-detail p {
+  margin: 0 0 4px;
+}
+.conv-detail p:last-child {
+  margin-bottom: 0;
+}
+.conv-src {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.conv-src p {
+  display: inline;
+  margin: 0;
+}
+.conv-foot {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.btn-unlink {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.btn-unlink:hover {
+  color: var(--error);
+  text-decoration: underline;
+}
+tr[id^="conv-"]:target {
+  background: var(--accent-soft, rgba(59, 130, 246, 0.1));
 }
 
 .left-rail {

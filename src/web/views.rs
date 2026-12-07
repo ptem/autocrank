@@ -1344,31 +1344,71 @@ pub fn render_claim_workbench(
         }
     }
 
-    // 3. Conventions (rendered math symbols with definition tooltip)
+    // 3. Conventions (clean expandable notation glossary; unlink lives inside expanded detail, never on click)
     if !doc.frontmatter.conventions.is_empty() {
         deps_html.push_str(
-            r#"<div class="small muted" style="margin:10px 0 4px">Conventions</div><div>"#,
+            r#"<div class="small muted" style="margin:12px 0 4px">Conventions</div><div class="conv-list">"#,
         );
         for k in &doc.frontmatter.conventions {
-            let rm = make_remove_btn("conventions", k);
+            let k_esc = escape_html(k);
+            let unlink_form = if mode.is_read_only() {
+                String::new()
+            } else {
+                format!(
+                    r#"<form method="post" action="/t/{slug}/c/{cid}/links" style="display:inline">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="field" value="conventions" />
+  <input type="hidden" name="value" value="{k_esc}" />
+  <input type="hidden" name="op" value="remove" />
+  <button type="submit" class="btn-unlink">Unlink</button>
+</form>"#
+                )
+            };
             if let Some(cv) = td.conventions.symbols.get(k) {
-                let tooltip = match cv
+                let def_html = render_markdown_with_math(&cv.definition);
+                let src_html = cv
                     .source_notation
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                {
-                    Some(sn) => format!("{} [source: {}]", cv.definition, sn.trim()),
-                    None => cv.definition.clone(),
-                };
+                    .map(|sn| {
+                        format!(
+                            r#"<div class="conv-src">Source: {}</div>"#,
+                            render_markdown_with_math(sn.trim())
+                        )
+                    })
+                    .unwrap_or_default();
                 deps_html.push_str(&format!(
-                    r#"<span class="conv-chip" title="{def}">{sym}{rm}</span>"#,
-                    def = escape_html(&tooltip),
+                    r#"<details class="conv-row">
+  <summary class="conv-summary">
+    <span class="conv-sym">{sym}</span>
+    <span class="conv-key">{k_esc}</span>
+  </summary>
+  <div class="conv-detail">
+    <div class="conv-def">{def_html}</div>
+    {src_html}
+    <div class="conv-foot">
+      <a href="/t/{slug}/ledger#conv-{k_esc}">View in ledger &rarr;</a>
+      {unlink_form}
+    </div>
+  </div>
+</details>"#,
                     sym = escape_html(&cv.symbol),
                 ));
             } else {
                 deps_html.push_str(&format!(
-                    r#"<span class="conv-chip" style="color:var(--error)"><code>{}</code>{rm}</span>"#,
-                    escape_html(k)
+                    r#"<details class="conv-row">
+  <summary class="conv-summary" style="color:var(--error)">
+    <span class="conv-sym"><code>{k_esc}</code></span>
+    <span class="conv-key">undefined</span>
+  </summary>
+  <div class="conv-detail">
+    <div class="small muted">Not declared in <code>conventions.toml</code>.</div>
+    <div class="conv-foot">
+      <a href="/t/{slug}/ledger">Open ledger &rarr;</a>
+      {unlink_form}
+    </div>
+  </div>
+</details>"#,
                 ));
             }
         }
@@ -1885,7 +1925,7 @@ pub fn render_ledger_page(
             })
             .unwrap_or_default();
         conv_rows.push_str(&format!(
-            r#"<tr>
+            r#"<tr id="conv-{k}">
   <td><code>{k}</code></td>
   <td>{sym}</td>
   <td>{def}{src_note_html}</td>
