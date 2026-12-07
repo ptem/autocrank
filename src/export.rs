@@ -89,7 +89,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             &mut stats,
         )?;
 
-        let ledger_html = render_ledger_page(&ws, td, mode, "");
+        let ledger_html = render_ledger_page(&ws, td, None, mode, "");
         write_page(
             out_dir,
             &format!("t/{slug}/ledger"),

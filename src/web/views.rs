@@ -1320,9 +1320,27 @@ pub fn render_claim_workbench(
     <textarea name="notes" rows="3" required placeholder="Findings..."></textarea>
     <button type="submit">Record verdict</button>
   </form>
+</details>
+<details style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+  <summary class="small muted" style="cursor:pointer">Lifecycle: <code>{lc}</code></summary>
+  <form method="post" action="/t/{slug}/c/{cid}/lifecycle" style="display:flex;gap:6px;margin-top:6px">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select name="lifecycle" aria-label="Claim lifecycle" style="flex:1;min-width:0">
+      <option value="active"{lc_act}>active</option>
+      <option value="parked"{lc_prk}>parked</option>
+      <option value="superseded"{lc_sup}>superseded</option>
+      <option value="abandoned"{lc_abn}>abandoned</option>
+    </select>
+    <button type="submit">Update</button>
+  </form>
 </details>"#,
             csrf = escape_html(csrf_token),
             h = escape_html(&st.short_hash),
+            lc = doc.frontmatter.lifecycle,
+            lc_act = if doc.frontmatter.lifecycle == Lifecycle::Active { " selected" } else { "" },
+            lc_prk = if doc.frontmatter.lifecycle == Lifecycle::Parked { " selected" } else { "" },
+            lc_sup = if doc.frontmatter.lifecycle == Lifecycle::Superseded { " selected" } else { "" },
+            lc_abn = if doc.frontmatter.lifecycle == Lifecycle::Abandoned { " selected" } else { "" },
             ph = if override_warns.is_empty() {
                 "Optional sign-off note"
             } else {
@@ -2084,12 +2102,24 @@ pub fn render_notes_workbench(
 pub fn render_ledger_page(
     ws: &Workspace,
     td: &ThreadData,
+    flash: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
 ) -> String {
     let slug = escape_html(&td.slug);
+    let csrf = escape_html(csrf_token);
+    let flash_html = flash
+        .map(|m| {
+            format!(
+                r#"<div class="alert success" style="margin-bottom:14px">{}</div>"#,
+                escape_html(m)
+            )
+        })
+        .unwrap_or_default();
+
     let mut conv_rows = String::new();
     for (key, cv) in &td.conventions.symbols {
+        let k_esc = escape_html(key);
         let used: Vec<&str> = td
             .claims
             .iter()
@@ -2101,6 +2131,11 @@ pub fn render_ledger_page(
             .as_ref()
             .map(|(k, v)| format!("<code>{} &rarr; {}</code>", escape_html(k), escape_html(v)))
             .unwrap_or_else(|| r#"<span class="muted">None</span>"#.into());
+        let macro_val = cv
+            .katex_macro
+            .as_ref()
+            .map(|(k, v)| format!("{k}={v}"))
+            .unwrap_or_default();
         let src_note_html = cv
             .source_notation
             .as_deref()
@@ -2112,15 +2147,39 @@ pub fn render_ledger_page(
                 )
             })
             .unwrap_or_default();
+        let action_col = if mode.is_read_only() {
+            String::new()
+        } else {
+            format!(
+                r#"<td>
+  <details>
+    <summary class="small" style="cursor:pointer;color:var(--link)">Edit</summary>
+    <form method="post" action="/t/{slug}/conventions/save" class="form-stack" style="margin-top:6px;min-width:250px">
+      <input type="hidden" name="csrf" value="{csrf}" />
+      <input type="hidden" name="key" value="{k_esc}" />
+      <input type="text" name="symbol" value="{sym_v}" placeholder="Symbol (e.g. $L$)" required />
+      <textarea name="definition" rows="2" required>{def_v}</textarea>
+      <input type="text" name="source_notation" value="{src_v}" placeholder="Source paper notation (optional)" />
+      <input type="text" name="katex_macro" value="{mac_v}" placeholder="KaTeX macro e.g. \cO=\mathcal{{O}}" />
+      <button type="submit" class="primary">Save</button>
+    </form>
+  </details>
+</td>"#,
+                sym_v = escape_html(&cv.symbol),
+                def_v = escape_html(&cv.definition),
+                src_v = escape_html(cv.source_notation.as_deref().unwrap_or("")),
+                mac_v = escape_html(&macro_val),
+            )
+        };
         conv_rows.push_str(&format!(
-            r#"<tr id="conv-{k}">
-  <td><code>{k}</code></td>
+            r#"<tr id="conv-{k_esc}">
+  <td><code>{k_esc}</code></td>
   <td>{sym}</td>
   <td>{def}{src_note_html}</td>
   <td>{macro_col}</td>
   <td class="muted">{used}</td>
+  {action_col}
 </tr>"#,
-            k = escape_html(key),
             sym = render_markdown_with_math(&cv.symbol),
             def = render_markdown_with_math(&cv.definition),
             used = if used.is_empty() {
@@ -2138,11 +2197,37 @@ pub fn render_ledger_page(
             }
         ));
     }
+    let conv_colspan = if mode.is_read_only() { 5 } else { 6 };
     if conv_rows.is_empty() {
-        conv_rows.push_str(
-            r#"<tr><td colspan="5" class="muted" style="text-align:center;padding:18px">No conventions defined in <code>conventions.toml</code> yet.</td></tr>"#,
-        );
+        conv_rows.push_str(&format!(
+            r#"<tr><td colspan="{conv_colspan}" class="muted" style="text-align:center;padding:18px">No conventions defined in <code>conventions.toml</code> yet.</td></tr>"#
+        ));
     }
+    let conv_action_th = if mode.is_read_only() {
+        ""
+    } else {
+        "<th>Actions</th>"
+    };
+    let add_conv_pop = if mode.is_read_only() {
+        String::new()
+    } else {
+        format!(
+            r#"<details class="pop-wrap">
+  <summary class="btn">+ Add convention</summary>
+  <div class="pop-menu pop-right" style="min-width:340px">
+    <form method="post" action="/t/{slug}/conventions/save" class="form-stack">
+      <input type="hidden" name="csrf" value="{csrf}" />
+      <input type="text" name="key" placeholder="Key slug (e.g. split_field)" required />
+      <input type="text" name="symbol" placeholder="Symbol (e.g. $L$)" required />
+      <textarea name="definition" rows="2" placeholder="Definition (KaTeX supported)" required></textarea>
+      <input type="text" name="source_notation" placeholder="Source notation (optional, e.g. D in kott5 §8)" />
+      <input type="text" name="katex_macro" placeholder="KaTeX macro (optional, e.g. \cO=\mathcal{{O}})" />
+      <button type="submit" class="primary">Save convention</button>
+    </form>
+  </div>
+</details>"#
+        )
+    };
 
     let mut src_rows = String::new();
     for (sid, s) in &td.sources.sources {
@@ -2189,13 +2274,17 @@ pub fn render_ledger_page(
 
     let body_inner = format!(
         r#"<div class="wide-page"><div class="wide-inner">
-  <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px">
-    <h1 style="font-size:17px;margin:0">Thread conventions</h1>
-    <span class="small muted"><code>threads/{slug}/conventions.toml</code></span>
+  {flash_html}
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:12px;flex-wrap:wrap">
+    <div>
+      <h1 style="font-size:17px;margin:0">Thread conventions</h1>
+      <div class="small muted" style="margin-top:2px"><code>threads/{slug}/conventions.toml</code></div>
+    </div>
+    {add_conv_pop}
   </div>
   <div class="table-wrap" style="margin-bottom:28px">
     <table>
-      <thead><tr><th>Key</th><th>Symbol</th><th>Definition</th><th>KaTeX macro</th><th>Used by</th></tr></thead>
+      <thead><tr><th>Key</th><th>Symbol</th><th>Definition</th><th>KaTeX macro</th><th>Used by</th>{conv_action_th}</tr></thead>
       <tbody>{conv_rows}</tbody>
     </table>
   </div>
@@ -2660,7 +2749,7 @@ pub fn render_library_page(
         format!(
             r#"<form method="post" action="/library/add-arxiv" class="quick-add">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="text" name="arxiv_id" placeholder="Add arXiv ID (e.g. 2412.04241)" required />
+  <input type="text" name="arxiv_id" placeholder="arXiv ID or https://...pdf" required />
   <button type="submit">+</button>
 </form>"#
         )

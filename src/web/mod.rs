@@ -6,8 +6,8 @@ use crate::drivers::{
     PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
 };
 use crate::library::{
-    add_arxiv_source, create_excerpt, fetch_arxiv_preview, find_arxiv_theorems, normalize_arxiv_id,
-    search_library, set_excerpt_status, split_excerpt_frontmatter,
+    add_arxiv_source, add_url_pdf, create_excerpt, fetch_arxiv_preview, find_arxiv_theorems,
+    normalize_arxiv_id, search_library, set_excerpt_status, split_excerpt_frontmatter,
 };
 use crate::manuscript::verify_manuscript;
 use crate::markdown::{escape_html, render_markdown_with_math};
@@ -16,8 +16,9 @@ use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::runners::{compile_pdf, run_bound_check};
 use crate::workspace::{
-    Workspace, add_route, create_claim_from_title, create_note, create_thread, is_valid_slug,
-    safe_join, slugify, split_frontmatter, unique_slug_in, update_claim_link, update_route,
+    Workspace, add_convention, add_route, create_claim_from_title, create_note, create_thread,
+    is_valid_slug, safe_join, set_claim_lifecycle, slugify, split_frontmatter, unique_slug_in,
+    update_claim_link, update_route,
 };
 use anyhow::Result;
 use axum::{
@@ -223,7 +224,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/t/{thread}/notes/new", post(new_note_handler))
             .route("/t/{thread}/routes/add", post(add_route_handler))
             .route("/t/{thread}/routes/update", post(update_route_handler))
+            .route(
+                "/t/{thread}/conventions/save",
+                post(save_convention_handler),
+            )
             .route("/t/{thread}/c/{claim}/save", post(save_claim_handler))
+            .route(
+                "/t/{thread}/c/{claim}/lifecycle",
+                post(set_claim_lifecycle_handler),
+            )
             .route(
                 "/t/{thread}/c/{claim}/links",
                 post(update_claim_links_handler),
@@ -685,6 +694,7 @@ async fn notes_handler(
 async fn ledger_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
+    Query(q): Query<FlashQuery>,
 ) -> Response {
     let ws = match Workspace::load(&state.root) {
         Ok(w) => w,
@@ -696,10 +706,121 @@ async fn ledger_handler(
     Html(views::render_ledger_page(
         &ws,
         td,
+        q.msg.as_deref(),
         state.mode,
         &state.csrf_token,
     ))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct SaveConventionForm {
+    csrf: String,
+    key: String,
+    symbol: String,
+    definition: String,
+    #[serde(default)]
+    source_notation: String,
+    #[serde(default)]
+    katex_macro: String,
+}
+
+async fn save_convention_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<SaveConventionForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let key = form.key.trim();
+    let sym = form.symbol.trim();
+    let def = form.definition.trim();
+    if key.is_empty() || sym.is_empty() || def.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Convention key, symbol, and definition are required",
+        )
+            .into_response();
+    }
+    let katex_macro = if form.katex_macro.trim().is_empty() {
+        None
+    } else if let Some((k, v)) = form.katex_macro.trim().split_once('=') {
+        let kt = k.trim();
+        let vt = v.trim();
+        if kt.is_empty() || vt.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Invalid KaTeX macro (expected `\\macro=\\expansion`)",
+            )
+                .into_response();
+        }
+        Some((kt.to_string(), vt.to_string()))
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid KaTeX macro (expected `\\macro=\\expansion`)",
+        )
+            .into_response();
+    };
+    let src_note = if form.source_notation.trim().is_empty() {
+        None
+    } else {
+        Some(form.source_notation.trim().to_string())
+    };
+    match add_convention(&state.root, &thread, key, sym, def, katex_macro, src_note) {
+        Ok(()) => Redirect::to(&format!(
+            "/t/{thread}/ledger?msg=Saved%20convention#conv-{}",
+            percent_encode_query(key)
+        ))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetLifecycleForm {
+    csrf: String,
+    lifecycle: String,
+}
+
+async fn set_claim_lifecycle_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<SetLifecycleForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let lc = match form.lifecycle.trim().to_ascii_lowercase().as_str() {
+        "active" => Lifecycle::Active,
+        "parked" => Lifecycle::Parked,
+        "superseded" => Lifecycle::Superseded,
+        "abandoned" => Lifecycle::Abandoned,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid lifecycle `{other}`"),
+            )
+                .into_response();
+        }
+    };
+    match set_claim_lifecycle(&state.root, &thread, &claim, lc) {
+        Ok(()) => {
+            let extra = if lc == Lifecycle::Active {
+                ""
+            } else {
+                "&inactive=1"
+            };
+            Redirect::to(&format!(
+                "/t/{thread}/c/{claim}?msg=Lifecycle%20updated{extra}"
+            ))
+            .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
 }
 
 /// Serve local PDFs inline for in-browser viewing (strictly confined to thread dir or repo root).
@@ -1757,18 +1878,27 @@ async fn library_add_arxiv_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let Some(aid) = normalize_arxiv_id(&form.arxiv_id) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "Invalid arXiv ID (expected e.g. 2412.04241 or math/0502183)",
-        )
-            .into_response();
-    };
-    match add_arxiv_source(&state.root, &aid, None).await {
-        Ok((slug, _)) => {
-            Redirect::to(&format!("/library/{slug}?msg=Added%20arXiv%20source")).into_response()
+    let target = form.arxiv_id.trim();
+    if let Some(aid) = normalize_arxiv_id(target) {
+        match add_arxiv_source(&state.root, &aid, None).await {
+            Ok((slug, _)) => {
+                Redirect::to(&format!("/library/{slug}?msg=Added%20arXiv%20source")).into_response()
+            }
+            Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    } else if target.starts_with("https://") || target.starts_with("http://") {
+        match add_url_pdf(&state.root, target, None, None).await {
+            Ok((slug, _)) => {
+                Redirect::to(&format!("/library/{slug}?msg=Added%20PDF%20source")).into_response()
+            }
+            Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        }
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            "Expected an arXiv ID (e.g. 2412.04241) or direct http(s):// PDF URL",
+        )
+            .into_response()
     }
 }
 
@@ -2672,7 +2802,9 @@ mod tests {
             "/t/t1/notes/new",
             "/t/t1/routes/add",
             "/t/t1/routes/update",
+            "/t/t1/conventions/save",
             "/t/t1/c/c1/save",
+            "/t/t1/c/c1/lifecycle",
             "/t/t1/c/c1/links",
             "/t/t1/c/c1/run-check",
             "/t/t1/c/c1/run-referee",
@@ -2879,5 +3011,69 @@ mod tests {
         assert!(html_some.contains("local-sh (CLI)"));
         assert!(!html_some.contains("missing-cli"));
         assert!(html_some.contains("Copy blind referee prompt"));
+    }
+
+    #[tokio::test]
+    async fn browser_conventions_editor_and_claim_lifecycle_handlers() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(root, "t1", "c1", "Claim 1").unwrap();
+
+        let st = Arc::new(AppState {
+            root: root.canonicalize().unwrap(),
+            mode: AccessMode::LocalEdit,
+            csrf_token: "tok".into(),
+            allowed_hosts: vec![],
+            evidence_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        });
+        let app = build_router(st);
+
+        // Save convention via browser POST
+        let r_conv = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/t1/conventions/save")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "csrf=tok&key=split_field&symbol=%24L%24&definition=Splitting+field&source_notation=D+in+kott5&katex_macro=%5CcL%3D%5Cmathcal%7BL%7D",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_conv.status(), StatusCode::SEE_OTHER);
+
+        // Update claim lifecycle via browser POST
+        let r_lc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/t1/c/c1/lifecycle")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("csrf=tok&lifecycle=parked"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_lc.status(), StatusCode::SEE_OTHER);
+
+        let ws = Workspace::load(root).unwrap();
+        let cv = &ws.threads["t1"].conventions.symbols["split_field"];
+        assert_eq!(cv.symbol, "$L$");
+        assert_eq!(cv.definition, "Splitting field");
+        assert_eq!(cv.source_notation.as_deref(), Some("D in kott5"));
+        assert_eq!(
+            cv.katex_macro.as_ref(),
+            Some(&("\\cL".to_string(), "\\mathcal{L}".to_string()))
+        );
+        assert_eq!(
+            ws.threads["t1"].claims["c1"].frontmatter.lifecycle,
+            Lifecycle::Parked
+        );
     }
 }
