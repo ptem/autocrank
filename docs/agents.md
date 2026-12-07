@@ -2,7 +2,7 @@
 
 # Working with agents
 
-`autocrank` does not try to replace your coding agent with an in-browser chat window. Point the harness you already use (**Claude Code**, **Antigravity**, Codex CLI, or Gemini CLI) at the research repository, and keep the browser open beside it.
+`autocrank` does not try to replace your coding agent with an in-browser chat window. Open the **math project folder itself** (e.g. `shimura-cards`) directly in **Antigravity** or **Claude Code**, and keep `autocrank serve` open in a browser beside it.
 
 As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on disk, the browser workbench detects the change via `/api/version` and refreshes automatically.
 
@@ -18,22 +18,32 @@ autocrank setup-harness --force
 
 This writes:
 
-- `AGENTS.md` — hard rules, CLI helpers, and workflows read by any repo-aware agent.
+- `AGENTS.md` — environment/shell rules, directory map, hard rules, and CLI recipes read by any repo-aware agent.
 - `CLAUDE.md` — short pointer to `AGENTS.md` plus the Claude Code slash-skill index.
 - `.claude/skills/autocrank-{orient,decompile,referee}/SKILL.md` — slash skills for **Claude Code**.
 - `.agents/skills/autocrank-{orient,decompile,referee}/SKILL.md` — identical skills for **Antigravity**.
 - `.claude/settings.json` — deterministic `PreToolUse` and `PostToolUse` hooks for Claude Code.
 - `.agents/hooks.json` — deterministic `PostToolUse` hook for Antigravity.
 
-## 2. The three built-in skills
+## 2. Per-project Nix shells and non-Nix safety
 
-In Claude Code you can invoke these directly as slash commands (`/autocrank-orient`, `/autocrank-decompile`, `/autocrank-referee`). In Antigravity they load automatically from `.agents/skills/` when relevant or when you ask for them by name.
+`AGENTS.md` and all three skills instruct agents to resolve `autocrank` and math tools cleanly without ever installing global packages:
+
+1. If `autocrank` and the needed runners (`python3`, `lean`, `pdftoppm`, etc.) are already on `PATH`, run `autocrank ...` directly.
+2. Otherwise, if `flake.nix` is present **and `nix` is installed**:
+   - Prefer `direnv exec . autocrank ...` when `.direnv/` exists and `direnv` is installed (~50 ms cached).
+   - Otherwise run `nix develop --command autocrank ...` (or `nix develop --command bash -c '...'` for heredocs and pipes).
+3. On non-Nix machines (`nix` not installed), ignore `flake.nix` and `.envrc` and run native `autocrank` and local runners directly.
+
+## 3. The three built-in skills
+
+In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-decompile`, `/autocrank-referee`). In Antigravity they load automatically from `.agents/skills/`.
 
 ### `autocrank-orient`
-Use this at the start of any fresh chat so the agent does not burn context reading every file by hand. It runs `autocrank check`, `autocrank status`, and `autocrank context <thread> [claim]`, inspects `routes.toml` and open `?` questions in `notes/scratch.md`, and recommends the next concrete step without editing files.
+Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank status`, and `autocrank context <thread> [claim]`, checks `routes.toml` and open `?` questions in `notes/scratch.md`, and recommends the next concrete step without editing files.
 
 ### `autocrank-decompile`
-Walks the agent through the full paper-decompilation pipeline: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs, creating atomic prose-titled cards, binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
+Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs, creating atomic prose-titled cards, binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
 
 ### `autocrank-referee`
 Runs a strict blind adversarial audit without confirmation bias:
@@ -42,22 +52,22 @@ Runs a strict blind adversarial audit without confirmation bias:
 2. Never grades a proof inside the chat that drafted it. If a separate CLI or API driver is configured, it runs `autocrank referee run <thread> <claim> --driver <driver>`.
 3. Otherwise it calls `autocrank prompt referee <thread> <claim>` (which automatically strips unhashed `## Notes` and route history), passes **only** that prompt packet to a fresh zero-history read-only subagent, and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
 
-## 3. Fast deterministic hooks
+## 4. Fast deterministic hooks
 
-Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq` or Python needed), and no-op safely if `autocrank` is not on `PATH` yet:
+Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq` or Python required). They check `PATH` first, then fall back to `direnv exec` if `.direnv/` already exists (~50 ms cached; never invokes slow `nix develop` on file edits, and no-ops cleanly otherwise):
 
 - **Claude Code (`PreToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-pre-edit` blocks direct edits under `.evidence/` with exit code `2`.
-- **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, or `project.toml`, and returns any schema, link, or cycle error immediately.
+- **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, or `project.toml`, surfacing schema, link, or cycle errors immediately.
 - **Antigravity (`PostToolUse` on file edit/write tools):** `autocrank hook agy-post-edit` returns `{}` when clean, or returns `overwriteResult` with exact diagnostics if `.evidence/` was edited or `autocrank check` fails.
 
-## 4. Blind refereeing without external API keys
+## 5. Blind refereeing without external API keys
 
 You do not need an Anthropic or OpenAI API key to run blind referee passes:
 
 - **Inside Claude Code or Antigravity:** run `/autocrank-referee` (spawns a fresh read-only subagent with only the stripped referee packet).
-- **From the browser workbench:** if no external CLI binary or API key is configured, the right-rail **Actions** box hides the driver dropdown and gives you a single **Copy blind referee prompt** button (backed by `GET /t/{thread}/c/{claim}/referee-prompt`). Paste it into a fresh chat, then paste the `autocrank-verdict` block into `autocrank referee record <thread> <claim>` or the **Record manual referee verdict** drawer in the right rail.
+- **From the browser workbench:** when no external CLI binary or API key is runnable, the right-rail **Actions** box hides the driver dropdown and shows a single **Copy blind referee prompt** button (backed by `GET /t/{thread}/c/{claim}/referee-prompt`). Paste it into a fresh chat, then paste the `autocrank-verdict` block into `autocrank referee record <thread> <claim>` or the **Record manual referee verdict** drawer in the right rail.
 
-## 5. Optional: external drivers and unattended `cook`
+## 6. Optional: external drivers and unattended `cook`
 
 If you want one-click cross-family referee runs or unattended multi-step loops (`autocrank cook`), configure official CLIs, official HTTP APIs, or local OpenAI-compatible endpoints in `~/.config/autocrank/drivers.toml` (or per repo in `drivers.toml`).
 

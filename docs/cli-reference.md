@@ -8,9 +8,9 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 
 | Command | What it does |
 | --- | --- |
-| `autocrank init [--name <name>] [--thread <slug>] [--mode informal\|hybrid\|formal] [dir]` | Initialize a workspace, starter thread, `.gitignore`, and full Claude Code + Antigravity harness pack. |
+| `autocrank init [dir] [--name <name>] [--thread <slug>] [--mode informal\|hybrid\|formal] [--theme default\|balmer] [--tools python,lean4,...] [--nix\|--no-nix] [--no-git]` | Initialize a complete workspace in one step (infers `--name` from `dir`, writes `flake.nix` + `.envrc` when `nix` is on `PATH` or `--nix`/`--tools` is set, defaults standalone `lean = ["lean"]` unless a Lakefile exists, scaffolds skills/hooks, and initializes Git + stages `flake.nix`). |
 | `autocrank setup-harness [--force]` | Scaffold or refresh `AGENTS.md`, `CLAUDE.md`, `.claude/skills/`, `.agents/skills/`, `.claude/settings.json`, and `.agents/hooks.json`. |
-| `autocrank doctor` | Check installed CLI agents, API key env vars, `pdftotext`/`pdftoppm`, and math runners. |
+| `autocrank doctor` | Check installed CLI agents, API key env vars, `pdftotext`/`pdftoppm`, and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`). |
 | `autocrank check [--thread <slug>]` | Validate schemas, links, conventions, excerpts, and DAG acyclicity. Exits non-zero on errors. |
 | `autocrank status [--thread <slug>] [--json]` | Print derived epistemic states, short Merkle hashes, lifecycle, and active taints. |
 | `autocrank context <thread> [claim]` | Print a compact orientation dump for a thread or single claim (matches slug or unique title substring). |
@@ -72,7 +72,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 
 | Command | What it does |
 | --- | --- |
-| `autocrank serve [--host 127.0.0.1] [--port 8765] [--read-only]` | Run the local offline HTMX + KaTeX web workbench. |
+| `autocrank serve [--host 127.0.0.1] [--port 8765] [--read-only] [--allow-host <host>]` | Run the local offline HTMX + KaTeX web workbench (repeat `--allow-host` for reverse-proxy domains). |
 | `autocrank export --out <dir> [--include-pdfs]` | Export a self-contained static offline HTML bundle. |
 | `autocrank cook --thread <slug> [--claim <c>] [--max-steps 4] [--step-timeout-secs 1200] [--dev-driver <d>] [--referee-driver <d>]` | Run a bounded unattended loop in an isolated git worktree with automatic check + blind referee gates. |
 | `autocrank hook claude-pre-edit\|claude-post-edit\|agy-post-edit` | Deterministic JSON hook handler invoked by `.claude/settings.json` and `.agents/hooks.json`. |

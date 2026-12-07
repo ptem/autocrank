@@ -2,57 +2,65 @@
 
 # Getting started
 
-You can run `autocrank` with Nix (easiest way to keep Python, PARI/GP, Sage, and Lean 4 pinned per project) or build it directly with Cargo.
+Each `autocrank` workspace is a self-contained Git repository — either a single paper decompilation or a broader research space with one shared `library/` and multiple `threads/`.
 
-## 1. Install `autocrank`
+## 1. Start a new project (one command)
 
-### With Nix (Linux / macOS / NixOS)
+### With Nix (NixOS, Linux, macOS)
 
-Start from a ready-made flake template (`python`, `hybrid`, or `formal`):
-
-```bash
-mkdir my-math-project && cd my-math-project
-nix flake init -t github:ptem/autocrank#hybrid
-nix develop
-```
-
-Or run `autocrank` once without creating a flake first:
+You do not need to install `autocrank` globally. Run `init` once via `nix run`, and each project pins its own isolated `autocrank`, Python, Sage, PARI/GP, and Lean 4 toolchain in its own `flake.nix`:
 
 ```bash
-nix run github:ptem/autocrank -- init --name my-math --thread main --mode hybrid
+nix run github:ptem/autocrank -- init my-research --tools python,lean4 --theme balmer
+cd my-research
 ```
 
-### Without Nix (Cargo)
+In one step, `autocrank init`:
+- Creates `my-research/` and infers the project name from the folder name (override with `--name`).
+- Writes `flake.nix` (`mkResearchShell` with your `--tools`) and a 1-line `.envrc` (`use flake`).
+- Writes `project.toml` with `lean = ["lean"]` for standalone Lean 4 files (or `["lake", "env", "lean"]` if a `lakefile.lean` / `lakefile.toml` already exists).
+- Scaffolds `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `.gitignore` (ignoring `.direnv/`, `library/blobs/`, `library/cache/`, `.lake/`), and the initial thread under `threads/main/`.
+- Runs `git init -b main` (if not already inside a Git repo) and stages `flake.nix` so Nix sees it immediately.
 
-Install Rust (2024 edition), then build from a local checkout:
+Then activate the project's isolated shell:
+
+- **With `direnv` + `nix-direnv` (recommended):** run `direnv allow` once. Every `cd` into `my-research` loads the exact pinned `autocrank` + math tools in ~50 ms, caches them in `.direnv/`, protects them from `nix-collect-garbage`, and lets Antigravity/Claude Code run fast `direnv exec . autocrank ...` commands and hooks without any global install.
+  ```nix
+  # NixOS home-manager (enables shell hooks + nix-direnv caching):
+  programs.direnv = {
+    enable = true;
+    nix-direnv.enable = true;
+  };
+  ```
+- **With plain `nix develop`:** run `nix develop` (or `nix develop --command autocrank serve`).
+
+### Without Nix (macOS / Linux / WSL)
+
+Install Rust (2024 edition), install the single binary, and initialize a clean non-Nix repo:
 
 ```bash
-git clone https://github.com/ptem/autocrank.git
-cd autocrank
-cargo install --path .
+cargo install --git https://github.com/ptem/autocrank
+autocrank init my-research --theme balmer
+cd my-research
 ```
 
-If you want `autocrank source render-page` and automatic PDF text indexing, also install `poppler-utils` (`pdftoppm` and `pdftotext`).
+When `nix` is not on `PATH` (or you pass `--no-nix`), `init` skips `flake.nix` and `.envrc` completely. Your workspace uses whatever `python3`, `elan`/`lean`, `sage`, `gp`, or `pdflatex` is installed on your machine. Install `poppler-utils` (`pdftoppm` and `pdftotext`) for PDF page rendering and text indexing.
 
-## 2. Initialize a workspace
+## 2. Verification modes and workspace layout
 
-Run `autocrank init` inside your math repo (or pass a target directory):
-
-```bash
-autocrank init --name shimura-notes --thread main --mode hybrid .
-```
-
-Verification modes set what a thread expects before calling a claim clean:
+Pass `--mode` to `init` or `new-thread` to set what a thread expects before calling a claim clean:
 
 - `informal` — computational checks (`python`, `sage`, `gp`, `sh`) plus blind referee review.
-- `hybrid` — informal proofs plus optional Lean 4 formal checks where they pay off.
+- `hybrid` (default) — informal proofs plus optional Lean 4 formal checks where they pay off.
 - `formal` — Lean 4 formal proofs required.
 
-`autocrank init` creates:
+Workspace layout:
 
 ```text
-AGENTS.md                            # rules and CLI recipes for any coding agent
-CLAUDE.md                            # short pointer + slash-skill index for Claude Code
+flake.nix                            # (Nix only) per-project autocrank + math toolchain
+.envrc                               # (Nix only) `use flake` for direnv / nix-direnv
+AGENTS.md                            # environment rules, directory map, and CLI recipes
+CLAUDE.md                            # pointer + slash-skill index for Claude Code
 .claude/skills/autocrank-*/SKILL.md  # portable skills for Claude Code
 .claude/settings.json                # PreToolUse (.evidence guard) + PostToolUse (check)
 .agents/skills/autocrank-*/SKILL.md  # identical skills for Antigravity
@@ -75,46 +83,27 @@ threads/<thread>/
 .evidence/                           # CLI-owned JSON receipts (never edit by hand)
 ```
 
-Notice that `.gitignore` ignores `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts, **not** `.claude/` or `.agents/`. Your collaborators inherit the exact same agent skills and hooks on `git clone`.
+`.gitignore` ignores `.direnv/`, `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts — **not** `.claude/` or `.agents/`. Collaborators get the exact same skills and hooks on `git clone`.
 
-## 3. Check your local environment
+## 3. Check your environment and customize math tools
 
-Run `autocrank doctor` to see which runners, PDF utilities, CLI agents, and API keys are available in your shell:
+Run `autocrank doctor` to inspect available CLI agents, API keys, PDF tools (`pdftotext`, `pdftoppm`), and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`):
 
 ```bash
 autocrank doctor
 ```
 
-## 4. Add math tools to your project
-
-### Using `mkResearchShell` in `flake.nix`
-
-Keep the `autocrank` binary small and declare each project's math stack in that project's own `flake.nix`:
+To add or change Nix tools later, edit the `tools = [ ... ]` list in `flake.nix`:
 
 ```nix
-{
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    autocrank.url = "github:ptem/autocrank";
-  };
-
-  outputs = { nixpkgs, autocrank, ... }: {
-    devShells.x86_64-linux.default = autocrank.lib.mkResearchShell {
-      system = "x86_64-linux";
-      # Available keys:
-      # "python" "sympy" "numpy" "scipy" "mpmath" "pari" "sage" "lean4" "elan" "typst" "tex"
-      tools = [ "python" "sympy" "lean4" ];
-      extraPackages = pkgs: [ ];
-    };
-  };
-}
+# Available mkResearchShell tool keys:
+# "python" "sympy" "numpy" "scipy" "mpmath" "pari" "sage" "lean4" "elan" "typst" "tex"
+tools = [ "python" "sympy" "mpmath" "lean4" ];
 ```
 
-`mkResearchShell` always includes `autocrank`, `git`, and `poppler-utils` (`pdftoppm` and `pdftotext`).
+`mkResearchShell` always bundles `autocrank`, `git`, and `poppler-utils`.
 
-### Runner commands in `project.toml`
-
-`project.toml` maps file extensions to shell commands. The defaults are:
+To override how a file extension runs (for example switching from standalone `["lean"]` to a Lake project `["lake", "env", "lean"]`), edit `[runners]` in `project.toml` or per-thread `thread.toml`:
 
 ```toml
 [runners]
@@ -122,22 +111,15 @@ py = ["python3"]
 sage = ["sage"]
 gp = ["gp", "-q"]
 sh = ["bash"]
-lean = ["lake", "env", "lean"]
-```
-
-If you write standalone Lean 4 files without a Lake project (which check in ~200–400 ms with no Mathlib overhead), override `lean` in `project.toml` (or per thread in `thread.toml`):
-
-```toml
-[runners]
 lean = ["lean"]
 ```
 
-## 5. Start the local web workbench
+## 4. Start the local workbench
 
 ```bash
 autocrank serve
 ```
 
-Open `http://127.0.0.1:8765` in your browser. Pass `--port 8766` if you want to run two projects side by side.
+Open `http://127.0.0.1:8765` in your browser (pass `--port 8766` if running a second project alongside it), and open your project folder directly in Antigravity or Claude Code.
 
-Next: pick your workflow in [Workflows](./workflows.md), or wire up Claude Code and Antigravity in [Agents](./agents.md).
+Next: pick your workflow in [Workflows](./workflows.md), or see how Claude Code and Antigravity interact with the repo in [Agents](./agents.md).

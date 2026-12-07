@@ -2,7 +2,7 @@
 
 # Sharing and collaboration
 
-Because an `autocrank` workspace is just plain files in Git, collaborators have three ways to view or contribute without installing anything heavy.
+Because an `autocrank` workspace is plain files in Git, collaborators have three ways to view or contribute without heavy infrastructure.
 
 ## 1. Static offline HTML bundle (zero server)
 
@@ -18,35 +18,38 @@ Pass `--include-pdfs` if you also want local PDF blobs from `library/blobs/` emb
 autocrank export --out ./site --include-pdfs
 ```
 
-Every internal link in the export uses relative paths, so the bundle works:
+Every internal link uses relative paths, so the bundle works:
 
 - Opened straight from disk (`file:///.../site/index.html`) after zipping and sending to a collaborator.
 - Hosted on GitHub Pages, Cloudflare Pages, or any static file server under any URL subpath.
 
 Static exports strip all mutating forms, editor panes, and cook routes.
 
-## 2. Live read-only server (`--read-only`)
+## 2. Hardened live read-only server (`--read-only`)
 
-If you host a live view of a Git-synced workspace (for example on a VPS or behind Tailscale/Caddy), pass `--read-only`:
+If you host a live view of a Git-synced workspace (for example on a VPS behind Caddy or Tailscale), pass `--read-only` and `--allow-host`:
 
 ```bash
-autocrank serve --host 127.0.0.1 --port 8765 --read-only
+autocrank serve --host 127.0.0.1 --port 8765 --read-only --allow-host math.example.com
 ```
 
-In `--read-only` mode:
+What `--read-only` + server middleware enforce:
 
 - Every `POST` route, editor save handler, check runner, and `cook` route is omitted at the Axum router boundary (not merely hidden in HTML).
-- Local `Host`, `Origin`, and per-launch CSRF checks guard normal edit mode when `--read-only` is not set.
+- Outbound lookup proxies are disabled (`/library/preview-arxiv` returns `403`; `/library?thm=...` skips `leansearch.net` and hides the form).
+- Every request checks the `Host` header against the bound localhost addresses plus any `--allow-host` values (rejecting unknown hosts with `403`).
+- Every response sets strict headers: `Content-Security-Policy` (`default-src 'self'`, `frame-src 'self'`, `object-src 'self'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `X-Frame-Options: SAMEORIGIN`.
 
 ## 3. Shared Git repository
 
-Commit `project.toml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `threads/`, `library/index.toml`, `library/excerpts/`, and `.evidence/` to Git.
+Commit `project.toml`, `flake.nix` / `.envrc` (if using Nix), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `threads/`, `library/index.toml`, `library/excerpts/`, and `.evidence/` to Git.
 
-Do **not** commit `library/blobs/` or `library/cache/` (already in `.gitignore`). When a collaborator clones the repository, they re-hydrate arXiv papers and direct PDF URLs in one command:
+Do **not** commit `.direnv/`, `library/blobs/`, or `library/cache/` (already in `.gitignore`). When a collaborator clones the repository, they re-hydrate arXiv papers and direct PDF URLs in one command:
 
 ```bash
 autocrank source fetch
 autocrank check
 ```
 
-If they use Nix, `nix develop` gives them the exact same `autocrank`, Python, Sage, and Lean 4 versions defined in `flake.nix`.
+- On Nix machines, `direnv allow` (with `direnv` + `nix-direnv`) or `nix develop` loads the exact pinned `autocrank`, Python, Sage, and Lean 4 versions from `flake.nix`.
+- On non-Nix machines, `flake.nix` and `.envrc` sit inertly and collaborators run their local `autocrank` and native math tools directly.

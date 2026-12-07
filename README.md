@@ -14,14 +14,14 @@
 
 ## Documentation
 
-Full guides and screenshots live in [`docs/`](./docs/index.md):
+Full guides and screenshots live at [ptem.github.io/autocrank](https://ptem.github.io/autocrank/) and in [`docs/`](./docs/index.md):
 
 - [Overview & mental model](./docs/index.md) — Merkle hashes, `.evidence/` receipts, taint propagation, and unhashed `## Notes`.
-- [Getting started](./docs/getting-started.md) — Nix flake or Cargo install, `autocrank init`, `mkResearchShell`, and `autocrank serve`.
+- [Getting started](./docs/getting-started.md) — one-shot `autocrank init`, per-project Nix + `direnv` setup, non-Nix Cargo install, and `autocrank serve`.
 - [Workflows](./docs/workflows.md) — step-by-step guides for **Paper decompilation** and **Original research**.
-- [Working with agents](./docs/agents.md) — Claude Code and Antigravity repo skills, deterministic `.evidence/` and `check` hooks, blind refereeing, and optional `cook`.
-- [The web workbench](./docs/workbench.md) — 16:9 layout, keyboard shortcuts (`[`, `]`, `Ctrl+S`), live disk sync, Library excerpt verifier, and `Default` / `Balmer` themes.
-- [Sharing & collaboration](./docs/sharing.md) — static offline HTML export (`autocrank export`), `--read-only` hosting, and Git sync.
+- [Working with agents](./docs/agents.md) — Claude Code and Antigravity repo skills, `direnv`-aware `.evidence/` and `check` hooks, blind refereeing, and optional `cook`.
+- [The web workbench](./docs/workbench.md) — 16:9 layout, keyboard shortcuts (`[`, `]`, `Ctrl+S`), browser conventions editor, claim lifecycle controls, live disk sync, Library excerpt verifier, and `Default` / `Balmer` themes.
+- [Sharing & collaboration](./docs/sharing.md) — static offline HTML export (`autocrank export`), hardened `--read-only` hosting (`--allow-host`, CSP), and Git sync.
 - [CLI reference](./docs/cli-reference.md) — exact syntax for every subcommand and flag.
 
 ## What it does
@@ -31,17 +31,33 @@ Full guides and screenshots live in [`docs/`](./docs/index.md):
 - **Supports Python, Sage, PARI/GP, and Lean 4.** Per-thread verification modes (`informal`, `hybrid`, `formal`) separate `falsification`, `sanity`, and `formal_proof` checks. Lean 4 checks run `#check` and `#print axioms`, rejecting `sorryAx` and any axiom outside `{propext, Classical.choice, Quot.sound}`.
 - **Integrates with your own agent harness.** `autocrank init` and `autocrank setup-harness` write `AGENTS.md`, `CLAUDE.md`, three portable skills (`autocrank-orient`, `autocrank-decompile`, `autocrank-referee`) into both `.claude/skills/` and `.agents/skills/`, and fast Rust hooks that block direct `.evidence/` edits and run `autocrank check` on thread/library edits.
 - **Decompiles dense PDFs honestly.** `autocrank source add` fetches arXiv `.tex`/PDFs, direct PDF URLs, or local scans; `autocrank source render-page` renders dense pages to PNG for visual reading; `conventions.toml` maps refactored symbols back to `source_notation`; and the Library verifies verbatim excerpts side by side with the PDF.
-- **Serves offline and exports static bundles.** `autocrank serve` runs a local 16:9 HTMX + KaTeX workbench with live disk sync, `Default` and Hydrogen `Balmer` themes, and `--read-only` mode. `autocrank export --out ./site` writes a self-contained offline HTML bundle for zipping or GitHub Pages.
+- **Serves offline and exports static bundles.** `autocrank serve` runs a local 16:9 HTMX + KaTeX workbench with live disk sync, `Default` and Hydrogen `Balmer` themes, and hardened `--read-only` hosting (`--allow-host`, CSP, no outbound lookup proxies). `autocrank export --out ./site` writes a self-contained offline HTML bundle for zipping or GitHub Pages.
 
 ## Quick start
 
+### With Nix (strict per-project isolation, zero global install)
+
 ```bash
-# Nix: start from a workspace template (python, hybrid, or formal)
-nix flake init -t github:ptem/autocrank#hybrid
-nix develop
-autocrank init --name my-research --thread main --mode hybrid .
+# One command creates the folder, flake.nix, .envrc, project.toml, agent skills/hooks, and git repo
+nix run github:ptem/autocrank -- init my-research --tools python,lean4 --theme balmer
+cd my-research
+
+# With direnv + nix-direnv (recommended):
+direnv allow
+autocrank serve
+
+# Or with plain nix develop:
+nix develop --command autocrank serve
+```
+
+### Without Nix (macOS / Linux)
+
+```bash
+cargo install --git https://github.com/ptem/autocrank
+autocrank init my-research --theme balmer
+cd my-research
 autocrank doctor
 autocrank serve
 ```
 
-Without Nix, install Rust (2024 edition) and run `cargo install --path .` (install `poppler-utils` for `pdftoppm` and `pdftotext`). See [Getting started](./docs/getting-started.md) for `mkResearchShell` and `project.toml` runner setup.
+Install `poppler-utils` (`pdftoppm`, `pdftotext`) for PDF rendering and text indexing. See [Getting started](./docs/getting-started.md) for `mkResearchShell` tool keys, `direnv`, and `project.toml` runner setup.
