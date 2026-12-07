@@ -157,23 +157,152 @@ pub fn page_shell(
         }});
       }} catch (_) {{}}
     }}
-    function setViewMode(mode) {{
+    function setViewMode(mode, persist) {{
       var el = document.getElementById("split-ws");
       if (!el) return;
       el.setAttribute("data-view-mode", mode);
       document.querySelectorAll("[data-mode-btn]").forEach(function (b) {{
         b.classList.toggle("active", b.getAttribute("data-mode-btn") === mode);
       }});
-      try {{ localStorage.setItem("autocrank_view_mode", mode); }} catch (_) {{}}
+      if (persist !== false) {{
+        try {{ localStorage.setItem("autocrank_view_mode", mode); }} catch (_) {{}}
+      }}
     }}
+    function applyRailState(side, hidden, persist) {{
+      var shell = document.querySelector(".shell-3col");
+      if (!shell) return;
+      var attr = side === "left" ? "data-hide-left" : "data-hide-right";
+      if (hidden) shell.setAttribute(attr, "1");
+      else shell.removeAttribute(attr);
+      document.querySelectorAll("[data-rail-btn='" + side + "']").forEach(function (b) {{
+        b.classList.toggle("active", !hidden);
+      }});
+      if (persist) {{
+        try {{ localStorage.setItem("autocrank_hide_" + side, hidden ? "1" : "0"); }} catch (_) {{}}
+      }}
+    }}
+    function toggleRail(side) {{
+      var shell = document.querySelector(".shell-3col");
+      if (!shell) return;
+      var attr = side === "left" ? "data-hide-left" : "data-hide-right";
+      var nextHidden = !shell.hasAttribute(attr);
+      applyRailState(side, nextHidden, window.innerWidth > 1200);
+    }}
+    function copyAutocrankRef(el, text) {{
+      if (!navigator.clipboard || !navigator.clipboard.writeText) return;
+      var orig = el.textContent;
+      navigator.clipboard.writeText(text).then(function () {{
+        el.textContent = "copied";
+        setTimeout(function () {{ el.textContent = orig; }}, 1100);
+      }}).catch(function () {{}});
+    }}
+    function reloadPreservingScroll() {{
+      try {{
+        var p = document.querySelector(".ws-preview-col");
+        var r = document.querySelector(".right-rail");
+        sessionStorage.setItem("autocrank_scroll", JSON.stringify({{
+          path: location.pathname + location.search,
+          preview: p ? p.scrollTop : 0,
+          right: r ? r.scrollTop : 0,
+          win: window.scrollY || 0
+        }}));
+      }} catch (_) {{}}
+      location.reload();
+    }}
+    window.AUTOCRANK_DIRTY = false;
+    document.addEventListener("input", function (e) {{
+      if (e.target && e.target.closest && e.target.closest("form[method='post']")) {{
+        window.AUTOCRANK_DIRTY = true;
+      }}
+    }});
+    document.addEventListener("submit", function () {{ window.AUTOCRANK_DIRTY = false; }});
+    document.addEventListener("keydown", function (e) {{
+      if ((e.ctrlKey || e.metaKey) && e.key && e.key.toLowerCase() === "s") {{
+        var active = document.activeElement;
+        var form = (active && active.closest && active.closest("form[method='post']"))
+          || document.querySelector("form#split-ws[method='post']")
+          || document.querySelector("form.ws-editor-col[method='post']");
+        if (form) {{
+          e.preventDefault();
+          window.AUTOCRANK_DIRTY = false;
+          if (typeof form.requestSubmit === "function") form.requestSubmit();
+          else form.submit();
+        }}
+      }}
+    }});
     document.addEventListener("DOMContentLoaded", function () {{
       renderAutocrankMath(document.body);
+      var isHalfScreen = window.innerWidth <= 1200 && window.innerWidth > 820;
+      var shell = document.querySelector(".shell-3col");
+      if (shell) {{
+        if (isHalfScreen) {{
+          applyRailState("left", true, false);
+          applyRailState("right", false, false);
+        }} else {{
+          try {{
+            applyRailState("left", localStorage.getItem("autocrank_hide_left") === "1", false);
+            applyRailState("right", localStorage.getItem("autocrank_hide_right") === "1", false);
+          }} catch (_) {{
+            applyRailState("left", false, false);
+            applyRailState("right", false, false);
+          }}
+        }}
+      }}
       var ws = document.getElementById("split-ws");
       if (ws && !ws.hasAttribute("data-readonly")) {{
-        try {{
-          var saved = localStorage.getItem("autocrank_view_mode");
-          if (saved === "split" || saved === "preview" || saved === "edit") setViewMode(saved);
-        }} catch (_) {{}}
+        if (isHalfScreen) {{
+          setViewMode("preview", false);
+        }} else {{
+          try {{
+            var saved = localStorage.getItem("autocrank_view_mode");
+            if (saved === "split" || saved === "preview" || saved === "edit") setViewMode(saved, false);
+          }} catch (_) {{}}
+        }}
+      }}
+      try {{
+        var rawSc = sessionStorage.getItem("autocrank_scroll");
+        if (rawSc) {{
+          sessionStorage.removeItem("autocrank_scroll");
+          var sc = JSON.parse(rawSc);
+          if (sc && sc.path === location.pathname + location.search) {{
+            var p = document.querySelector(".ws-preview-col");
+            var r = document.querySelector(".right-rail");
+            if (p && sc.preview) p.scrollTop = sc.preview;
+            if (r && sc.right) r.scrollTop = sc.right;
+            if (sc.win) window.scrollTo(0, sc.win);
+          }}
+        }}
+      }} catch (_) {{}}
+      if (typeof fetch === "function" && !location.search.includes("job=")) {{
+        var lastFp = null;
+        var pollTimer = null;
+        function checkWorkspaceVersion() {{
+          if (document.visibilityState === "hidden") return;
+          fetch("/api/version", {{ cache: "no-store" }})
+            .then(function (r) {{ return r.ok ? r.text() : null; }})
+            .then(function (fp) {{
+              if (!fp) return;
+              if (lastFp === null) {{ lastFp = fp; return; }}
+              if (fp !== lastFp) {{
+                lastFp = fp;
+                var typing = document.activeElement && document.activeElement.tagName === "TEXTAREA";
+                var openPop = document.querySelector("details.pop-wrap[open]");
+                if (window.AUTOCRANK_DIRTY || typing || openPop) {{
+                  var b = document.getElementById("sync-banner");
+                  if (b) b.classList.add("visible");
+                }} else {{
+                  if (pollTimer) clearInterval(pollTimer);
+                  reloadPreservingScroll();
+                }}
+              }}
+            }})
+            .catch(function () {{}});
+        }}
+        checkWorkspaceVersion();
+        pollTimer = setInterval(checkWorkspaceVersion, 2000);
+        document.addEventListener("visibilitychange", function () {{
+          if (document.visibilityState === "visible") checkWorkspaceVersion();
+        }});
       }}
     }});
     document.addEventListener("htmx:afterSwap", function (e) {{ renderAutocrankMath(e.detail && e.detail.target); }});
@@ -192,7 +321,7 @@ pub fn page_shell(
         <nav class="nav" aria-label="Main navigation">
           <a href="/t/{slug_esc}" class="{wb_cls}">Workbench</a>
           <a href="/t/{slug_esc}/routes" class="{rt_cls}">Routes</a>
-          <a href="/t/{slug_esc}/ledger" class="{led_cls}">Conventions &amp; sources</a>
+          <a href="/t/{slug_esc}/ledger" class="{led_cls}">Conventions</a>
           <a href="/library" class="{lib_cls}">Library</a>
           {cook_nav}
         </nav>
@@ -545,20 +674,36 @@ pub fn render_claim_workbench(
     };
 
     let view_toggle = if mode.is_read_only() {
-        String::new()
+        format!(
+            r##"<div class="head-controls">
+  <button type="button" class="rail-toggle active" data-rail-btn="left" onclick="toggleRail('left')" title="Toggle claims rail">Claims</button>
+  <button type="button" class="rail-toggle active" data-rail-btn="right" onclick="toggleRail('right')" title="Toggle inspector rail">Inspector</button>
+  <div class="seg" aria-label="View mode">
+    <button type="button" data-mode-btn="preview" class="active" onclick="setViewMode('preview', false)">Preview</button>
+    <button type="button" data-mode-btn="diff" onclick="setViewMode('diff', false)" hx-get="/t/{slug}/c/{cid}/diff" hx-target="#claim-diff-body" hx-swap="innerHTML">Diff</button>
+  </div>
+</div>"##
+        )
     } else {
-        r#"<div class="seg" aria-label="Editor layout">
-  <button type="button" data-mode-btn="split" class="active" onclick="setViewMode('split')">Split</button>
-  <button type="button" data-mode-btn="preview" onclick="setViewMode('preview')">Preview</button>
-  <button type="button" data-mode-btn="edit" onclick="setViewMode('edit')">Edit</button>
-</div>"#
-            .to_string()
+        format!(
+            r##"<div class="head-controls">
+  <button type="button" class="rail-toggle active" data-rail-btn="left" onclick="toggleRail('left')" title="Toggle claims rail">Claims</button>
+  <button type="button" class="rail-toggle active" data-rail-btn="right" onclick="toggleRail('right')" title="Toggle inspector rail">Inspector</button>
+  <div class="seg" aria-label="Editor layout">
+    <button type="button" data-mode-btn="split" class="active" onclick="setViewMode('split')">Split</button>
+    <button type="button" data-mode-btn="preview" onclick="setViewMode('preview')">Preview</button>
+    <button type="button" data-mode-btn="edit" onclick="setViewMode('edit')">Edit</button>
+    <button type="button" data-mode-btn="diff" onclick="setViewMode('diff', false)" hx-get="/t/{slug}/c/{cid}/diff" hx-target="#claim-diff-body" hx-swap="innerHTML">Diff</button>
+  </div>
+</div>"##
+        )
     };
 
     let split_area = if mode.is_read_only() {
         format!(
             r#"<div id="split-ws" class="split-workspace" data-view-mode="preview" data-readonly="1">
   <div class="ws-preview-col"><div class="prose">{rendered_body}</div></div>
+  <div class="ws-diff-col"><div id="claim-diff-body" class="muted small">Click Diff to load changes...</div></div>
 </div>"#
         )
     } else {
@@ -568,7 +713,7 @@ pub fn render_claim_workbench(
   <input type="hidden" name="expected_sha256" value="{raw_sha}" />
   <div class="ws-editor-col">
     <div class="col-bar">
-      <span><code>claims/{cid}.md</code> (frontmatter + Markdown/math)</span>
+      <span><code>claims/{cid}.md</code> (Ctrl/Cmd+S to save)</span>
       <button type="submit" class="primary">Save</button>
     </div>
     <textarea name="raw_text" class="code-ed" spellcheck="false"
@@ -581,6 +726,9 @@ pub fn render_claim_workbench(
     <div id="live-preview-wrap">
       <div class="prose">{rendered_body}</div>
     </div>
+  </div>
+  <div class="ws-diff-col">
+    <div id="claim-diff-body" class="muted small">Click Diff to load git changes...</div>
   </div>
 </form>"##,
             csrf = escape_html(csrf_token),
@@ -597,11 +745,15 @@ pub fn render_claim_workbench(
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:2px">
         <span class="badge {bcls}">{label}</span>
         {taint_badge}
-        <span class="small muted tabular"><code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
+        <span class="small muted tabular"><code class="copy-slug" title="Click to copy {slug}/{cid}" onclick="copyAutocrankRef(this, '{slug}/{cid}')">{slug}/{cid}</code> &middot; <code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
       </div>
       <h1>{title}</h1>
     </div>
     {view_toggle}
+  </div>
+  <div id="sync-banner" class="sync-banner">
+    <span>Workspace changed on disk while editing.</span>
+    <button type="button" onclick="reloadPreservingScroll()">Reload</button>
   </div>
   {diags_html}
   {flash_html}
@@ -1606,6 +1758,14 @@ pub fn render_notes_workbench(
         <div class="small muted">Outside Merkle state machine</div>
         <h1>{title_esc}</h1>
       </div>
+      <div class="head-controls">
+        <button type="button" class="rail-toggle active" data-rail-btn="left" onclick="toggleRail('left')" title="Toggle claims rail">Claims</button>
+        <button type="button" class="rail-toggle active" data-rail-btn="right" onclick="toggleRail('right')" title="Toggle inspector rail">Inspector</button>
+      </div>
+    </div>
+    <div id="sync-banner" class="sync-banner">
+      <span>Workspace changed on disk while editing.</span>
+      <button type="button" onclick="reloadPreservingScroll()">Reload</button>
     </div>
     {flash_html}
     <div class="center-body">{center_main}</div>
@@ -1809,19 +1969,19 @@ pub fn render_routes_page(
         let mut details = String::new();
         if !r.summary.trim().is_empty() {
             details.push_str(&format!(
-                "<div>{}</div>",
+                r#"<div class="route-note">{}</div>"#,
                 render_markdown_with_math(&r.summary)
             ));
         }
         if !r.obstacle.trim().is_empty() {
             details.push_str(&format!(
-                r#"<div class="small" style="margin-top:4px;color:var(--error)"><strong>Obstacle:</strong> {}</div>"#,
+                r#"<div class="small route-note" style="margin-top:4px;color:var(--error)"><strong>Obstacle:</strong> {}</div>"#,
                 render_markdown_with_math(&r.obstacle)
             ));
         }
         if !r.revisit_when.trim().is_empty() {
             details.push_str(&format!(
-                r#"<div class="small muted" style="margin-top:4px"><strong>Revisit when:</strong> {}</div>"#,
+                r#"<div class="small muted route-note" style="margin-top:4px"><strong>Revisit when:</strong> {}</div>"#,
                 render_markdown_with_math(&r.revisit_when)
             ));
         }

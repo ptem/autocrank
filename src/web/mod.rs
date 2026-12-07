@@ -169,10 +169,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(index_redirect))
         .route("/t/{thread}", get(thread_workbench_handler))
         .route("/t/{thread}/c/{claim}", get(workbench_handler))
+        .route("/t/{thread}/c/{claim}/diff", get(claim_diff_handler))
         .route("/t/{thread}/notes", get(notes_handler))
         .route("/t/{thread}/routes", get(routes_handler))
         .route("/t/{thread}/ledger", get(ledger_handler))
         .route("/t/{thread}/pdf/{*path}", get(pdf_handler))
+        .route("/api/version", get(workspace_version_handler))
         .route("/library", get(library_index_handler))
         .route("/library/preview-arxiv", get(library_preview_arxiv_handler))
         .route("/library/{source}", get(library_source_handler))
@@ -457,6 +459,164 @@ struct NotesQuery {
     file: Option<String>,
     msg: Option<String>,
     job: Option<String>,
+}
+
+async fn claim_diff_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+) -> Response {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+    }
+    let rel = format!("threads/{thread}/claims/{claim}.md");
+    let claim_abs = state.root.join(&rel);
+    if !claim_abs.is_file() {
+        return (StatusCode::NOT_FOUND, "Claim file not found").into_response();
+    }
+
+    let git_out = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&state.root)
+            .output()
+    };
+
+    let in_git = git_out(&["rev-parse", "--is-inside-work-tree"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !in_git {
+        return Html(
+            r#"<div class="diff-meta">Not a git repository yet. Initialize git (<code>git init</code>) to inspect claim diffs here.</div>"#
+                .to_string(),
+        )
+        .into_response();
+    }
+
+    let (heading, raw_diff) = match git_out(&["diff", "HEAD", "--", &rel]) {
+        Ok(o) if o.status.success() && !o.stdout.is_empty() => (
+            format!(
+                "Uncommitted changes vs HEAD (<code>{}</code>)",
+                escape_html(&rel)
+            ),
+            String::from_utf8_lossy(&o.stdout).to_string(),
+        ),
+        _ => match git_out(&["diff", "HEAD~1", "HEAD", "--", &rel]) {
+            Ok(o) if o.status.success() && !o.stdout.is_empty() => (
+                format!(
+                    "Last commit diff (<code>HEAD~1..HEAD</code> on <code>{}</code>)",
+                    escape_html(&rel)
+                ),
+                String::from_utf8_lossy(&o.stdout).to_string(),
+            ),
+            _ => (
+                format!(
+                    "No uncommitted or recent git changes on <code>{}</code>.",
+                    escape_html(&rel)
+                ),
+                String::new(),
+            ),
+        },
+    };
+
+    if raw_diff.is_empty() {
+        return Html(format!(r#"<div class="diff-meta">{heading}</div>"#)).into_response();
+    }
+
+    let mut lines_html = String::new();
+    for line in raw_diff.lines() {
+        let cls = if line.starts_with("+++")
+            || line.starts_with("---")
+            || line.starts_with("diff ")
+            || line.starts_with("index ")
+        {
+            "diff-line muted"
+        } else if line.starts_with("@@") {
+            "diff-line diff-hunk"
+        } else if line.starts_with('+') {
+            "diff-line diff-add"
+        } else if line.starts_with('-') {
+            "diff-line diff-del"
+        } else {
+            "diff-line"
+        };
+        lines_html.push_str(&format!(
+            r#"<div class="{cls}">{}</div>"#,
+            escape_html(line)
+        ));
+    }
+
+    Html(format!(
+        r#"<div class="diff-meta">{heading}</div><div class="diff-view">{lines_html}</div>"#
+    ))
+    .into_response()
+}
+
+fn hash_dir_metadata(
+    dir: &std::path::Path,
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+) {
+    use std::hash::Hash;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for p in paths {
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(
+            name,
+            ".git" | "blobs" | "cache" | "target" | ".autocrank-worktrees"
+        ) {
+            continue;
+        }
+        name.hash(hasher);
+        if let Ok(md) = fs::metadata(&p) {
+            if md.is_dir() {
+                hash_dir_metadata(&p, hasher);
+            } else {
+                md.len().hash(hasher);
+                if let Ok(modified) = md.modified()
+                    && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+                {
+                    dur.as_secs().hash(hasher);
+                    dur.subsec_nanos().hash(hasher);
+                }
+            }
+        }
+    }
+}
+
+fn workspace_fingerprint(root: &std::path::Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for rel in ["project.toml", "library/index.toml"] {
+        let p = root.join(rel);
+        if let Ok(md) = fs::metadata(&p) {
+            rel.hash(&mut hasher);
+            md.len().hash(&mut hasher);
+            if let Ok(m) = md.modified()
+                && let Ok(dur) = m.duration_since(std::time::UNIX_EPOCH)
+            {
+                dur.as_secs().hash(&mut hasher);
+                dur.subsec_nanos().hash(&mut hasher);
+            }
+        }
+    }
+    for sub in ["threads", "library/excerpts", ".evidence"] {
+        hash_dir_metadata(&root.join(sub), &mut hasher);
+    }
+    hasher.finish()
+}
+
+async fn workspace_version_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let fp = workspace_fingerprint(&state.root);
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        format!("{fp:016x}"),
+    )
 }
 
 async fn notes_handler(
@@ -2510,5 +2670,80 @@ mod tests {
                 resp.status()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn claim_diff_and_workspace_fingerprint_detect_edits() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(root, "t1", "c1", "Claim 1").unwrap();
+
+        let fp1 = workspace_fingerprint(root);
+        let claim_path = root.join("threads/t1/claims/c1.md");
+        let orig = fs::read_to_string(&claim_path).unwrap();
+
+        let st = Arc::new(AppState {
+            root: root.canonicalize().unwrap(),
+            mode: AccessMode::ReadOnly,
+            csrf_token: String::new(),
+            allowed_hosts: vec![],
+            evidence_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        });
+        let app = build_router(st);
+
+        // Non-git workspace reports gracefully
+        let r0 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/c/c1/diff")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::OK);
+        let b0 =
+            String::from_utf8(r0.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(b0.contains("Not a git repository"));
+
+        // Initialize git, commit, then edit claim -> diff endpoint returns colorized +/- lines and fingerprint changes
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        fs::write(&claim_path, format!("{orig}\nAdded proof clarification.\n")).unwrap();
+        let fp2 = workspace_fingerprint(root);
+        assert_ne!(fp1, fp2);
+
+        let r1 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/c/c1/diff")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 =
+            String::from_utf8(r1.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(b1.contains("Uncommitted changes vs HEAD"));
+        assert!(b1.contains("diff-add"));
+        assert!(b1.contains("Added proof clarification."));
     }
 }

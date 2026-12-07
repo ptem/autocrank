@@ -190,10 +190,16 @@ GEOMETRY_JS = r"""
     }
   }
   const katexErrors = Array.from(document.querySelectorAll('.katex-error')).map(e => e.textContent.trim());
+  const nav = document.querySelector('nav.nav');
+  const navOverflow = nav ? (nav.scrollWidth > nav.clientWidth + 1) : false;
+  const center = document.querySelector('.center-pane');
+  const centerWidth = center ? Math.round(center.getBoundingClientRect().width) : null;
   return {
     vw,
     sw,
     pageOverflow: sw > vw + 1,
+    navOverflow,
+    centerWidth,
     containerOverflows: overflows,
     katexErrors
   };
@@ -356,6 +362,10 @@ def main() -> int:
                     page_fail = []
                     if geom.get("pageOverflow"):
                         page_fail.append(f"page overflow scrollWidth={geom.get('sw')} > vw={geom.get('vw')}")
+                    if geom.get("navOverflow"):
+                        page_fail.append("topbar nav has horizontal overflow/scrollbar")
+                    if geom.get("centerWidth") is not None and geom["centerWidth"] < 300:
+                        page_fail.append(f".center-pane collapsed to {geom['centerWidth']}px")
                     if geom.get("containerOverflows"):
                         page_fail.append(f"container escape: {geom['containerOverflows']}")
                     if geom.get("katexErrors"):
