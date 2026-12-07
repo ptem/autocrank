@@ -1,0 +1,523 @@
+use crate::drivers::DriversFile;
+use crate::markdown::escape_html;
+use crate::merkle::evaluate_thread;
+use crate::model::Lifecycle;
+use crate::web::assets;
+use crate::web::views::{
+    AccessMode, render_claim_workbench, render_ledger_page, render_library_page,
+    render_notes_workbench, render_routes_page,
+};
+use crate::workspace::{Workspace, safe_join};
+use anyhow::{Result, bail};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Default)]
+pub struct ExportStats {
+    pub pages: usize,
+    pub assets: usize,
+    pub pdfs: usize,
+}
+
+fn note_file_slug(note_slug: &str) -> String {
+    note_slug.replace(['/', '\\'], "__")
+}
+
+/// Export a self-contained static read-only HTML bundle that works both directly via
+/// `file://.../index.html` and when hosted under any HTTP subpath (e.g. GitHub Pages).
+pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Result<ExportStats> {
+    let ws = Workspace::load(root)?;
+    if ws.threads.is_empty() {
+        bail!("workspace has no threads to export");
+    }
+
+    fs::create_dir_all(out_dir)?;
+    let mut stats = ExportStats::default();
+    let mode = AccessMode::StaticExport { include_pdfs };
+    let drivers = DriversFile::default();
+
+    // 1. Write bundled offline CSS/JS/brand/KaTeX fonts
+    write_assets(out_dir, &mut stats)?;
+
+    // 2. Render every thread (workbench index, every claim, routes, ledger, notes)
+    for (slug, td) in &ws.threads {
+        let eval = evaluate_thread(td, &ws.library);
+        let first_claim = td
+            .claims
+            .iter()
+            .find(|(_, d)| d.frontmatter.lifecycle == Lifecycle::Active)
+            .or_else(|| td.claims.iter().next())
+            .map(|(id, _)| id.as_str());
+
+        let index_html = render_claim_workbench(
+            &ws,
+            td,
+            &eval,
+            &drivers,
+            first_claim,
+            "all",
+            false,
+            None,
+            None,
+            mode,
+            "",
+        );
+        write_page(out_dir, &format!("t/{slug}"), &index_html, &mut stats)?;
+
+        for cid in td.claims.keys() {
+            let html = render_claim_workbench(
+                &ws,
+                td,
+                &eval,
+                &drivers,
+                Some(cid.as_str()),
+                "all",
+                false,
+                None,
+                None,
+                mode,
+                "",
+            );
+            write_page(out_dir, &format!("t/{slug}/c/{cid}"), &html, &mut stats)?;
+        }
+
+        let routes_html = render_routes_page(&ws, td, None, mode, "");
+        write_page(
+            out_dir,
+            &format!("t/{slug}/routes"),
+            &routes_html,
+            &mut stats,
+        )?;
+
+        let ledger_html = render_ledger_page(&ws, td, mode, "");
+        write_page(
+            out_dir,
+            &format!("t/{slug}/ledger"),
+            &ledger_html,
+            &mut stats,
+        )?;
+
+        let notes_default_html =
+            render_notes_workbench(&ws, td, &eval, &drivers, None, None, None, mode, "");
+        write_page(
+            out_dir,
+            &format!("t/{slug}/notes"),
+            &notes_default_html,
+            &mut stats,
+        )?;
+
+        for n in &td.notes {
+            let nh = render_notes_workbench(
+                &ws,
+                td,
+                &eval,
+                &drivers,
+                Some(&n.slug),
+                None,
+                None,
+                mode,
+                "",
+            );
+            let ns = note_file_slug(&n.slug);
+            write_page(out_dir, &format!("t/{slug}/notes/{ns}"), &nh, &mut stats)?;
+        }
+
+        // Copy thread-authored PDFs (compiled notes/*.pdf + thread-local PDF sources)
+        copy_thread_pdfs(td, out_dir, slug, &mut stats)?;
+    }
+
+    // 3. Render library index, sources, and excerpts
+    let active_thread = ws.threads.values().next().unwrap();
+    let lib_index_html = render_library_page(
+        &ws,
+        active_thread,
+        None,
+        None,
+        None,
+        &[],
+        None,
+        &[],
+        None,
+        None,
+        mode,
+        "",
+    );
+    write_page(out_dir, "library", &lib_index_html, &mut stats)?;
+
+    for (sid, src) in &ws.library.index.sources {
+        let src_html = render_library_page(
+            &ws,
+            active_thread,
+            Some(sid.as_str()),
+            None,
+            None,
+            &[],
+            None,
+            &[],
+            None,
+            None,
+            mode,
+            "",
+        );
+        write_page(out_dir, &format!("library/{sid}"), &src_html, &mut stats)?;
+
+        if let Some(ex_map) = ws.library.excerpts.get(sid) {
+            for ex_slug in ex_map.keys() {
+                let ex_html = render_library_page(
+                    &ws,
+                    active_thread,
+                    Some(sid.as_str()),
+                    Some(ex_slug.as_str()),
+                    None,
+                    &[],
+                    None,
+                    &[],
+                    None,
+                    None,
+                    mode,
+                    "",
+                );
+                write_page(
+                    out_dir,
+                    &format!("library/{sid}/e/{ex_slug}"),
+                    &ex_html,
+                    &mut stats,
+                )?;
+            }
+        }
+
+        if include_pdfs
+            && let Some(ref blob_rel) = src.pdf_blob
+            && let Ok(src_pdf) = safe_join(&ws.root.join("library"), blob_rel)
+            && src_pdf.is_file()
+        {
+            let dest = out_dir
+                .join("library")
+                .join("pdf")
+                .join(format!("{sid}.pdf"));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src_pdf, &dest)?;
+            stats.pdfs += 1;
+        }
+    }
+
+    // 4. Write root index.html redirecting to the first thread
+    let first_slug = ws.threads.keys().next().unwrap();
+    let target = format!("t/{}/index.html", escape_html(first_slug));
+    let root_html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="refresh" content="0; url={target}" />
+  <title>{name} — autocrank</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body style="padding:36px">
+  <p>Opening <a href="{target}">{name}</a>&hellip;</p>
+  <script>location.replace("{target}");</script>
+</body>
+</html>
+"#,
+        name = escape_html(&ws.config.name),
+    );
+    fs::write(out_dir.join("index.html"), root_html)?;
+    stats.pages += 1;
+
+    Ok(stats)
+}
+
+fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {
+    let assets_dir = out_dir.join("assets");
+    let fonts_dir = assets_dir.join("fonts");
+    fs::create_dir_all(&fonts_dir)?;
+
+    let files: &[(&str, &[u8])] = &[
+        ("favicon.svg", assets::FAVICON_SVG),
+        ("apple-touch-icon.png", assets::APPLE_TOUCH_ICON),
+        ("assets/favicon-32.png", assets::FAVICON_PNG),
+        ("assets/wordmark.svg", assets::WORDMARK_SVG),
+        ("assets/icon.svg", assets::ICON_SVG),
+        ("assets/app.css", assets::APP_CSS.as_bytes()),
+        ("assets/htmx.min.js", assets::HTMX_JS),
+        ("assets/katex.min.js", assets::KATEX_JS),
+        ("assets/katex.min.css", assets::KATEX_CSS),
+        ("assets/auto-render.min.js", assets::KATEX_AUTORENDER_JS),
+    ];
+    for (rel, bytes) in files {
+        fs::write(out_dir.join(rel), bytes)?;
+        stats.assets += 1;
+    }
+    for font in assets::KATEX_FONT_NAMES {
+        if let Some(bytes) = assets::katex_font(font) {
+            fs::write(fonts_dir.join(font), bytes)?;
+            stats.assets += 1;
+        }
+    }
+    Ok(())
+}
+
+fn copy_thread_pdfs(
+    td: &crate::workspace::ThreadData,
+    out_dir: &Path,
+    slug: &str,
+    stats: &mut ExportStats,
+) -> Result<()> {
+    let mut copied = std::collections::BTreeSet::new();
+
+    let notes_dir = td.dir.join("notes");
+    if notes_dir.is_dir() {
+        for entry in fs::read_dir(&notes_dir)?.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("pdf") {
+                let name = p.file_name().unwrap().to_string_lossy();
+                let rel = format!("notes/{name}");
+                if copied.insert(rel.clone()) {
+                    let dest = out_dir.join("t").join(slug).join("pdf").join(&rel);
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&p, &dest)?;
+                    stats.pdfs += 1;
+                }
+            }
+        }
+    }
+
+    for src in td.sources.sources.values() {
+        if let Some(ref rel) = src.path
+            && rel.ends_with(".pdf")
+            && copied.insert(rel.clone())
+            && let Ok(src_path) = safe_join(&td.dir, rel)
+            && src_path.is_file()
+        {
+            let dest = out_dir.join("t").join(slug).join("pdf").join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src_path, &dest)?;
+            stats.pdfs += 1;
+        }
+    }
+
+    Ok(())
+}
+
+fn write_page(
+    out_dir: &Path,
+    rel_dir: &str,
+    raw_html: &str,
+    stats: &mut ExportStats,
+) -> Result<()> {
+    let clean_dir = rel_dir.trim_matches('/');
+    let depth = if clean_dir.is_empty() {
+        0
+    } else {
+        clean_dir.split('/').count()
+    };
+    let rewritten = rewrite_html_links(raw_html, depth);
+    let target_dir = out_dir.join(clean_dir);
+    fs::create_dir_all(&target_dir)?;
+    fs::write(target_dir.join("index.html"), rewritten)?;
+    stats.pages += 1;
+    Ok(())
+}
+
+fn map_static_url(raw_url: &str, prefix: &str) -> Option<String> {
+    if !raw_url.starts_with('/') || raw_url.starts_with("//") {
+        return None;
+    }
+    let (before_frag, frag) = match raw_url.split_once('#') {
+        Some((a, b)) => (a, format!("#{b}")),
+        None => (raw_url, String::new()),
+    };
+    let (path, query) = match before_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_frag, None),
+    };
+
+    if path.starts_with("/assets/") || path == "/favicon.svg" || path == "/apple-touch-icon.png" {
+        return Some(format!("{prefix}{}{frag}", &path[1..]));
+    }
+    if path.starts_with("/t/") && path.contains("/pdf/") {
+        return Some(format!("{prefix}{}{frag}", &path[1..]));
+    }
+    if let Some(sid) = path.strip_prefix("/library/pdf/") {
+        return Some(format!("{prefix}library/pdf/{sid}.pdf{frag}"));
+    }
+    if path.starts_with("/t/") && path.ends_with("/notes") {
+        if let Some(q) = query {
+            for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                if k == "file" && !v.is_empty() {
+                    let ns = note_file_slug(&v);
+                    return Some(format!("{prefix}{}/{ns}/index.html{frag}", &path[1..]));
+                }
+            }
+        }
+        return Some(format!("{prefix}{}/index.html{frag}", &path[1..]));
+    }
+    if path == "/" {
+        return Some(format!("{prefix}index.html{frag}"));
+    }
+    let trimmed = path.trim_matches('/');
+    Some(format!("{prefix}{trimmed}/index.html{frag}"))
+}
+
+/// Rewrite root-absolute `/...` links and the topbar thread selector into relative paths.
+pub fn rewrite_html_links(html: &str, depth: usize) -> String {
+    let prefix = "../".repeat(depth);
+    let step1 = html.replace(
+        "window.location='/t/' + encodeURIComponent(this.value)",
+        &format!("window.location='{prefix}t/' + encodeURIComponent(this.value) + '/index.html'"),
+    );
+
+    let mut out = String::with_capacity(step1.len() + 256);
+    let bytes = step1.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let matched = if step1[i..].starts_with("href=\"/") {
+            Some("href=\"")
+        } else if step1[i..].starts_with("src=\"/") {
+            Some("src=\"")
+        } else {
+            None
+        };
+
+        if let Some(attr) = matched {
+            let val_start = i + attr.len();
+            if let Some(rel_end) = step1[val_start..].find('"') {
+                let val_end = val_start + rel_end;
+                let raw_url = &step1[val_start..val_end];
+                out.push_str(attr);
+                if let Some(mapped) = map_static_url(raw_url, &prefix) {
+                    out.push_str(&mapped);
+                } else {
+                    out.push_str(raw_url);
+                }
+                out.push('"');
+                i = val_end + 1;
+                continue;
+            }
+        }
+
+        let ch = step1[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{add_local_pdf, create_excerpt_with_body};
+    use crate::model::{ExcerptStatus, VerificationMode};
+    use crate::workspace::{create_claim, create_note, init_workspace};
+    use tempfile::tempdir;
+
+    fn collect_html_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in fs::read_dir(dir).unwrap().filter_map(|x| x.ok()) {
+            let p = e.path();
+            if p.is_dir() {
+                collect_html_files(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("html") {
+                out.push(p);
+            }
+        }
+    }
+
+    #[test]
+    fn static_export_resolves_every_internal_link_and_has_no_post_forms() {
+        let dir = tempdir().unwrap();
+        let out = tempdir().unwrap();
+        init_workspace(dir.path(), "export-demo", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(dir.path(), "t1", "c1", "Main Lemma").unwrap();
+        create_note(dir.path(), "t1", "draft.tex").unwrap();
+        fs::write(
+            dir.path().join("threads/t1/notes/draft.pdf"),
+            b"%PDF-1.4\nfake",
+        )
+        .unwrap();
+
+        let pdf_src = dir.path().join("src.pdf");
+        fs::write(&pdf_src, b"%PDF-1.4\nfake").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(add_local_pdf(
+            dir.path(),
+            &pdf_src,
+            Some("Taylor Notes"),
+            Some("taylor"),
+            false,
+        ))
+        .unwrap();
+        create_excerpt_with_body(
+            dir.path(),
+            "taylor",
+            "Lemma 8.2",
+            Some("83"),
+            Some(83),
+            ExcerptStatus::Verified,
+            Some("Let $G$ be a group."),
+        )
+        .unwrap();
+
+        let stats = export_static_site(dir.path(), out.path(), true).unwrap();
+        assert!(stats.pages >= 8);
+        assert!(stats.assets >= 25);
+        assert_eq!(stats.pdfs, 2);
+
+        let mut html_files = Vec::new();
+        collect_html_files(out.path(), &mut html_files);
+        assert!(!html_files.is_empty());
+
+        for f in html_files {
+            let html = fs::read_to_string(&f).unwrap();
+            assert!(
+                !html.to_ascii_lowercase().contains("method=\"post\""),
+                "exported {} contains POST form",
+                f.display()
+            );
+            assert!(
+                !html.contains("if (true && typeof fetch"),
+                "exported {} still polls /api/version",
+                f.display()
+            );
+
+            // Verify every relative href/src target exists on disk!
+            let base = f.parent().unwrap();
+            for pat in ["href=\"", "src=\""] {
+                let mut rest = html.as_str();
+                while let Some(idx) = rest.find(pat) {
+                    let after = &rest[idx + pat.len()..];
+                    let Some(end) = after.find('"') else {
+                        break;
+                    };
+                    let url = &after[..end];
+                    rest = &after[end + 1..];
+                    if url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with('#')
+                        || url.starts_with("mailto:")
+                    {
+                        continue;
+                    }
+                    assert!(
+                        !url.starts_with('/'),
+                        "unrewritten root-absolute link `{url}` in {}",
+                        f.display()
+                    );
+                    let clean = url.split(['#', '?']).next().unwrap();
+                    let resolved = base.join(clean);
+                    assert!(
+                        resolved.exists(),
+                        "broken relative link `{url}` in {} -> {} missing",
+                        f.display(),
+                        resolved.display()
+                    );
+                }
+            }
+        }
+    }
+}

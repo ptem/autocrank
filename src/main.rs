@@ -1,6 +1,7 @@
 mod cook;
 mod digest;
 mod drivers;
+mod export;
 mod library;
 mod manuscript;
 mod markdown;
@@ -230,6 +231,15 @@ enum Commands {
         /// Disable all mutating routes and cook controls at the router boundary
         #[arg(long)]
         read_only: bool,
+    },
+    /// Export a self-contained static offline HTML bundle (for GitHub Pages or collaborator sharing)
+    Export {
+        /// Output directory for the static HTML bundle
+        #[arg(long)]
+        out: PathBuf,
+        /// Also bundle local library PDF blobs into the export (default: omitted; thread notes PDFs are always included)
+        #[arg(long)]
+        include_pdfs: bool,
     },
 }
 
@@ -1477,6 +1487,17 @@ async fn main() -> Result<()> {
                 AccessMode::LocalEdit
             };
             web::serve(root, &host, port, mode).await?;
+        }
+        Commands::Export { out, include_pdfs } => {
+            let root = resolve_root(cli.root)?;
+            let stats = export::export_static_site(&root, &out, include_pdfs)?;
+            println!(
+                "Exported static bundle to {} ({} page(s), {} asset(s), {} PDF(s))",
+                out.display(),
+                stats.pages,
+                stats.assets,
+                stats.pdfs
+            );
         }
     }
 

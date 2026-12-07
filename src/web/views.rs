@@ -12,11 +12,25 @@ use std::collections::BTreeMap;
 pub enum AccessMode {
     LocalEdit,
     ReadOnly,
+    StaticExport { include_pdfs: bool },
 }
 
 impl AccessMode {
     pub fn is_read_only(self) -> bool {
-        matches!(self, AccessMode::ReadOnly)
+        matches!(self, AccessMode::ReadOnly | AccessMode::StaticExport { .. })
+    }
+
+    pub fn is_static_export(self) -> bool {
+        matches!(self, AccessMode::StaticExport { .. })
+    }
+
+    pub fn static_omits_library_pdfs(self) -> bool {
+        matches!(
+            self,
+            AccessMode::StaticExport {
+                include_pdfs: false
+            }
+        )
     }
 }
 
@@ -107,10 +121,14 @@ pub fn page_shell(
         )
     };
 
-    let ro_strip = if mode.is_read_only() {
-        r#"<div class="ro-strip">Read-only mode active. Mutating routes and cook controls are disabled at the server router.</div>"#
-    } else {
-        ""
+    let ro_strip = match mode {
+        AccessMode::StaticExport { .. } => {
+            r#"<div class="ro-strip">Static offline bundle exported from autocrank.</div>"#
+        }
+        AccessMode::ReadOnly => {
+            r#"<div class="ro-strip">Read-only mode active. Mutating routes and cook controls are disabled at the server router.</div>"#
+        }
+        AccessMode::LocalEdit => "",
     };
 
     let hx_headers = if mode.is_read_only() {
@@ -273,7 +291,7 @@ pub fn page_shell(
           }}
         }}
       }} catch (_) {{}}
-      if (typeof fetch === "function" && !location.search.includes("job=")) {{
+      if ({live_sync_enabled} && typeof fetch === "function" && location.protocol !== "file:" && !location.search.includes("job=")) {{
         var lastFp = null;
         var pollTimer = null;
         function checkWorkspaceVersion() {{
@@ -357,10 +375,15 @@ pub fn page_shell(
         cook_nav = cook_nav,
         new_thread_pop = new_thread_pop,
         tmode = active_thread.config.mode,
-        mode_label = if mode.is_read_only() {
-            "read-only"
+        live_sync_enabled = if mode.is_static_export() {
+            "false"
         } else {
-            "local"
+            "true"
+        },
+        mode_label = match mode {
+            AccessMode::StaticExport { .. } => "static bundle",
+            AccessMode::ReadOnly => "read-only",
+            AccessMode::LocalEdit => "local",
         },
         ro_strip = ro_strip,
         body_inner = body_inner,
@@ -406,16 +429,23 @@ fn render_left_rail(
         }
         let is_act = active_claim == Some(id.as_str());
         let act_cls = if is_act { " active" } else { "" };
+        let claim_href = if mode.is_static_export() {
+            format!("/t/{slug}/c/{cid}", cid = escape_html(id))
+        } else {
+            format!(
+                "/t/{slug}/c/{cid}?filter={f}{inact_q}",
+                cid = escape_html(id),
+                f = escape_html(filter)
+            )
+        };
         claim_items.push_str(&format!(
-            r#"<a href="/t/{slug}/c/{cid}?filter={f}{inact_q}" class="rail-item{act_cls}">
+            r#"<a href="{claim_href}" class="rail-item{act_cls}">
   <div class="rail-item-title">{title}</div>
   <div class="rail-item-meta">
     <span class="badge {bcls}">{label}</span>
     <span class="muted tabular"><code>{hash}</code></span>
   </div>
 </a>"#,
-            cid = escape_html(id),
-            f = escape_html(filter),
             title = escape_html(&doc.frontmatter.title),
             bcls = badge_class(st.tone),
             label = escape_html(&st.label),
@@ -476,19 +506,39 @@ fn render_left_rail(
         "Show archived"
     };
 
+    let rail_head_right = if mode.is_static_export() {
+        String::new()
+    } else {
+        format!(
+            r#"<a class="small muted" href="/t/{slug}?filter={f_cur}{toggle_inact}">{inact_txt}</a>"#,
+            f_cur = escape_html(filter)
+        )
+    };
+    let rail_filters = if mode.is_static_export() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="rail-filters">
+      <a href="/t/{slug}?filter=all{inact_q}" class="{f_all}">All</a>
+      <a href="/t/{slug}?filter=attention{inact_q}" class="{f_att}">Todo</a>
+      <a href="/t/{slug}?filter=verified{inact_q}" class="{f_ver}">Clean</a>
+      <a href="/t/{slug}?filter=stale{inact_q}" class="{f_st}">Taint</a>
+    </div>"#,
+            f_all = if filter == "all" { "active" } else { "" },
+            f_att = if filter == "attention" { "active" } else { "" },
+            f_ver = if filter == "verified" { "active" } else { "" },
+            f_st = if filter == "stale" { "active" } else { "" },
+        )
+    };
+
     format!(
         r#"<aside class="left-rail">
   <div class="rail-section">
     <div class="rail-head">
       <span>Claims</span>
-      <a class="small muted" href="/t/{slug}?filter={f_cur}{toggle_inact}">{inact_txt}</a>
+      {rail_head_right}
     </div>
-    <div class="rail-filters">
-      <a href="/t/{slug}?filter=all{inact_q}" class="{f_all}">All</a>
-      <a href="/t/{slug}?filter=attention{inact_q}" class="{f_att}">Todo</a>
-      <a href="/t/{slug}?filter=verified{inact_q}" class="{f_ver}">Clean</a>
-      <a href="/t/{slug}?filter=stale{inact_q}" class="{f_st}">Taint</a>
-    </div>
+    {rail_filters}
     <div class="rail-list">{claim_items}</div>
     {new_claim_form}
   </div>
@@ -497,12 +547,7 @@ fn render_left_rail(
     <div class="rail-list">{note_items}</div>
     {new_note_form}
   </div>
-</aside>"#,
-        f_cur = escape_html(filter),
-        f_all = if filter == "all" { "active" } else { "" },
-        f_att = if filter == "attention" { "active" } else { "" },
-        f_ver = if filter == "verified" { "active" } else { "" },
-        f_st = if filter == "stale" { "active" } else { "" },
+</aside>"#
     )
 }
 
@@ -673,7 +718,13 @@ pub fn render_claim_workbench(
         )
     };
 
-    let view_toggle = if mode.is_read_only() {
+    let view_toggle = if mode.is_static_export() {
+        r#"<div class="head-controls">
+  <button type="button" class="rail-toggle active" data-rail-btn="left" onclick="toggleRail('left')" title="Toggle claims rail">Claims</button>
+  <button type="button" class="rail-toggle active" data-rail-btn="right" onclick="toggleRail('right')" title="Toggle inspector rail">Inspector</button>
+</div>"#
+            .to_string()
+    } else if mode.is_read_only() {
         format!(
             r##"<div class="head-controls">
   <button type="button" class="rail-toggle active" data-rail-btn="left" onclick="toggleRail('left')" title="Toggle claims rail">Claims</button>
@@ -2422,9 +2473,11 @@ pub fn render_library_page(
         );
     }
 
-    let left_rail = format!(
-        r#"<aside class="left-rail">
-  <div class="rail-section">
+    let search_sections = if mode.is_static_export() {
+        String::new()
+    } else {
+        format!(
+            r#"  <div class="rail-section">
     <div class="rail-head"><span>Local search (offline)</span></div>
     <form method="get" action="/library" class="quick-add" style="margin-top:0">
       <input type="text" name="q" value="{qv}" placeholder="Search excerpts, .tex, PDFs..." />
@@ -2437,7 +2490,15 @@ pub fn render_library_page(
       <input type="text" name="thm" value="{tv}" placeholder="Statement (via leansearch.net)..." />
       <button type="submit">Find</button>
     </form>
-  </div>
+  </div>"#,
+            qv = escape_html(q_val),
+            tv = escape_html(thm_val),
+        )
+    };
+
+    let left_rail = format!(
+        r#"<aside class="left-rail">
+{search_sections}
   <div class="rail-section">
     <div class="rail-head"><span>Library sources ({cnt})</span></div>
     <div class="rail-list">{src_items}</div>
@@ -2445,8 +2506,6 @@ pub fn render_library_page(
   </div>
   {ex_section}
 </aside>"#,
-        qv = escape_html(q_val),
-        tv = escape_html(thm_val),
         cnt = lib.index.sources.len(),
     );
 
@@ -2578,7 +2637,9 @@ pub fn render_library_page(
                 .page_start
                 .map(|p| format!("#page={p}"))
                 .unwrap_or_default();
-            let pdf_pane = if src.and_then(|s| s.pdf_blob.as_ref()).is_some() {
+            let pdf_pane = if src.and_then(|s| s.pdf_blob.as_ref()).is_some()
+                && !mode.static_omits_library_pdfs()
+            {
                 format!(
                     r#"<div style="display:flex;flex-direction:column;min-width:0;height:100%">
   <div class="col-bar">
@@ -2592,6 +2653,25 @@ pub fn render_library_page(
                         .page_start
                         .map(|p| format!("(page {p})"))
                         .unwrap_or_default()
+                )
+            } else if mode.static_omits_library_pdfs() {
+                let ext = src
+                    .and_then(|s| {
+                        s.url.clone().or_else(|| {
+                            s.arxiv_id
+                                .as_ref()
+                                .map(|aid| format!("https://arxiv.org/pdf/{aid}.pdf"))
+                        })
+                    })
+                    .map(|u| {
+                        format!(
+                            r#"<p style="margin-top:10px"><a href="{u}{page_frag}" target="_blank" rel="noopener">Open original PDF online</a></p>"#,
+                            u = escape_html(&u)
+                        )
+                    })
+                    .unwrap_or_default();
+                format!(
+                    r#"<div style="padding:24px" class="muted"><div>Source PDF blob was omitted from this static bundle (re-export with <code>autocrank export --include-pdfs</code> to embed PDFs offline).</div>{ext}</div>"#
                 )
             } else {
                 r#"<div style="padding:24px" class="muted">No local PDF blob cached for this source. Run <code>autocrank source fetch</code> or add a local PDF.</div>"#.to_string()
@@ -2671,9 +2751,28 @@ pub fn render_library_page(
         } else {
             "muted"
         };
-        let pdf_view = if src.pdf_blob.is_some() {
+        let pdf_view = if src.pdf_blob.is_some() && !mode.static_omits_library_pdfs() {
             format!(
                 r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/library/pdf/{sid_esc}" title="Source PDF"></iframe>"#
+            )
+        } else if mode.static_omits_library_pdfs() {
+            let ext = src
+                .url
+                .clone()
+                .or_else(|| {
+                    src.arxiv_id
+                        .as_ref()
+                        .map(|aid| format!("https://arxiv.org/pdf/{aid}.pdf"))
+                })
+                .map(|u| {
+                    format!(
+                        r#"<p style="margin-top:10px"><a href="{u}" target="_blank" rel="noopener">Open original PDF online</a></p>"#,
+                        u = escape_html(&u)
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                r#"<div style="padding:28px" class="muted"><div>Source PDF blob was omitted from this static bundle (re-export with <code>autocrank export --include-pdfs</code> to embed PDFs offline).</div>{ext}</div>"#
             )
         } else {
             r#"<div style="padding:28px" class="muted">No PDF blob present locally. Run <code>autocrank source fetch</code> for arXiv entries.</div>"#.to_string()
