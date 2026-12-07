@@ -4,9 +4,10 @@ pub mod views;
 use crate::cook::{CookOptions, run_cook};
 use crate::drivers::{PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
 use crate::library::{
-    add_arxiv_source, create_excerpt, normalize_arxiv_id, search_library, set_excerpt_status,
-    split_excerpt_frontmatter,
+    add_arxiv_source, create_excerpt, find_arxiv_theorems, normalize_arxiv_id, search_library,
+    set_excerpt_status, split_excerpt_frontmatter,
 };
+use crate::manuscript::verify_manuscript;
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::merkle::{evaluate_thread, sha256_bytes};
 use crate::model::*;
@@ -191,6 +192,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/t/{thread}/c/{claim}/referee", post(record_referee_handler))
             .route("/t/{thread}/c/{claim}/verify", post(verify_claim_handler))
             .route("/t/{thread}/notes/save", post(save_note_handler))
+            .route("/t/{thread}/manuscript/verify", post(verify_manuscript_handler))
             .route("/t/{thread}/compile-pdf", post(compile_pdf_handler))
             .route("/t/{thread}/api/preview", post(preview_claim_handler))
             .route("/t/{thread}/api/preview-md", post(preview_md_handler))
@@ -389,6 +391,7 @@ async fn workbench_handler(
 struct NotesQuery {
     file: Option<String>,
     msg: Option<String>,
+    job: Option<String>,
 }
 
 async fn notes_handler(
@@ -404,12 +407,15 @@ async fn notes_handler(
         return (StatusCode::NOT_FOUND, "Thread not found").into_response();
     };
     let eval = evaluate_thread(td, &ws.library);
+    let drivers = load_drivers(&state.root).unwrap_or_default();
     let html = views::render_notes_workbench(
         &ws,
         td,
         &eval,
+        &drivers,
         q.file.as_deref(),
         q.msg.as_deref(),
+        q.job.as_deref(),
         state.mode,
         &state.csrf_token,
     );
@@ -1159,6 +1165,7 @@ async fn stream_job_handler(
 #[derive(Deserialize, Default)]
 struct LibraryQuery {
     q: Option<String>,
+    thm: Option<String>,
     msg: Option<String>,
 }
 
@@ -1180,9 +1187,19 @@ async fn library_index_handler(
     let hits = q
         .q
         .as_deref()
+        .filter(|s| !s.trim().is_empty())
         .map(|s| search_library(&state.root, s, None, 50))
         .unwrap_or_default();
-    let first_src = if q.q.as_deref().unwrap_or("").trim().is_empty() {
+    let (thm_hits, thm_err) = match q.thm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tq) => match find_arxiv_theorems(tq, 8).await {
+            Ok(list) => (list, None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        },
+        None => (Vec::new(), None),
+    };
+    let has_search = !q.q.as_deref().unwrap_or("").trim().is_empty()
+        || !q.thm.as_deref().unwrap_or("").trim().is_empty();
+    let first_src = if !has_search {
         ws.library.index.sources.keys().next().map(|s| s.as_str())
     } else {
         None
@@ -1194,6 +1211,9 @@ async fn library_index_handler(
         None,
         q.q.as_deref(),
         &hits,
+        q.thm.as_deref(),
+        &thm_hits,
+        thm_err.as_deref(),
         q.msg.as_deref(),
         state.mode,
         &state.csrf_token,
@@ -1220,6 +1240,9 @@ async fn library_source_handler(
         None,
         None,
         &[],
+        None,
+        &[],
+        None,
         q.msg.as_deref(),
         state.mode,
         &state.csrf_token,
@@ -1246,6 +1269,9 @@ async fn library_excerpt_handler(
         Some(&excerpt),
         None,
         &[],
+        None,
+        &[],
+        None,
         q.msg.as_deref(),
         state.mode,
         &state.csrf_token,
@@ -1454,6 +1480,71 @@ async fn library_save_excerpt_handler(
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     Redirect::to(&format!("/library/{source}/e/{excerpt}?msg=Saved")).into_response()
+}
+
+#[derive(Deserialize)]
+struct VerifyManuscriptForm {
+    csrf: String,
+    file: String,
+    driver: String,
+}
+
+async fn verify_manuscript_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<VerifyManuscriptForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let rel_path = format!("notes/{}", form.file.trim_start_matches("notes/"));
+    let job_id = format!("manuscript-{}", Utc::now().timestamp_millis());
+    register_job(&state, job_id.clone());
+
+    let state_bg = state.clone();
+    let thread_bg = thread.clone();
+    let rel_bg = rel_path.clone();
+    let driver_bg = form.driver.clone();
+    let jid_bg = job_id.clone();
+
+    tokio::spawn(async move {
+        let _guard = state_bg.evidence_lock.lock().await;
+        append_job_line(
+            &state_bg,
+            &jid_bg,
+            format!("Starting standalone whole-manuscript seam audit on `{thread_bg}/{rel_bg}` via `{driver_bg}`..."),
+        );
+        match Workspace::load(&state_bg.root) {
+            Ok(ws) => match verify_manuscript(&ws, &thread_bg, &rel_bg, &driver_bg, false).await {
+                Ok((pre, rec)) => {
+                    for w in &pre.warnings {
+                        append_job_line(&state_bg, &jid_bg, format!("[precheck:warn:{}] {}", w.code, w.message));
+                    }
+                    append_job_line(
+                        &state_bg,
+                        &jid_bg,
+                        format!("Verdict: {} ({})", rec.verdict, rec.reviewer),
+                    );
+                    for m in &rec.must_fix {
+                        append_job_line(&state_bg, &jid_bg, format!("[MUST_FIX] {m}"));
+                    }
+                    for ig in &rec.ignorable {
+                        append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
+                    }
+                    if !rec.summary.trim().is_empty() {
+                        append_job_line(&state_bg, &jid_bg, format!("Summary: {}", rec.summary.trim()));
+                    }
+                }
+                Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
+            },
+            Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
+        }
+        append_job_line(&state_bg, &jid_bg, "[done] Reload page to see updated receipt.".into());
+    });
+
+    let f_enc = percent_encode_query(&form.file);
+    Redirect::to(&format!("/t/{thread}/notes?file={f_enc}&job={job_id}")).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1860,6 +1951,9 @@ mod tests {
             .unwrap();
         assert!(html.contains("Direct sieve"));
         assert!(html.contains("Parity barrier"));
+        assert!(html.contains("+ Log route"));
+        assert!(html.contains("Claim 1"));
+        assert!(!html.contains("Log route or dead end"));
 
         // 2. Trigger run-referee on placeholder claim c1 with a nonexistent driver:
         //    deterministic precheck must block BEFORE loading/invoking any driver and write GAP evidence.
@@ -1870,7 +1964,7 @@ mod tests {
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from("csrf=tok&driver=nonexistent-driver"))
             .unwrap();
-        let ref_resp = app.oneshot(ref_req).await.unwrap();
+        let ref_resp = app.clone().oneshot(ref_req).await.unwrap();
         assert_eq!(ref_resp.status(), StatusCode::SEE_OTHER);
 
         let ev_path = dir.path().join(".evidence/t1/c1.json");
@@ -1886,5 +1980,45 @@ mod tests {
         assert_eq!(rec.verdict, RefereeVerdict::Gap);
         assert_eq!(rec.reviewer, "precheck:deterministic");
         assert!(rec.notes.contains("placeholder_proof"));
+
+        // 3. Whole-manuscript seam verification endpoint blocks unfinished .tex before invoking driver
+        fs::write(
+            dir.path().join("threads/t1/notes/paper.tex"),
+            "\\begin{document}\nThis draft has a TODO marker and enough text to pass the length threshold for testing manuscript verification.\n\\end{document}\n",
+        )
+        .unwrap();
+        let ms_req = Request::builder()
+            .method("POST")
+            .uri("/t/t1/manuscript/verify")
+            .header("host", "127.0.0.1:8765")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("csrf=tok&file=paper.tex&driver=nonexistent-driver"))
+            .unwrap();
+        let ms_resp = app.clone().oneshot(ms_req).await.unwrap();
+        assert_eq!(ms_resp.status(), StatusCode::SEE_OTHER);
+
+        let ms_ev = crate::manuscript::manuscript_receipt_path(dir.path(), "t1", "notes/paper.tex");
+        for _ in 0..40 {
+            if ms_ev.is_file() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(ms_ev.is_file(), "manuscript precheck should write receipt");
+        let notes_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/notes?file=paper.tex")
+                    .header("host", "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notes_resp.status(), StatusCode::OK);
+        let nhtml = String::from_utf8(notes_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(nhtml.contains("Manuscript seam audit"));
+        assert!(nhtml.contains("NEEDS_REVISION"));
+        assert!(nhtml.contains("unfinished_marker"));
     }
 }

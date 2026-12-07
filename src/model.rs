@@ -341,6 +341,10 @@ pub struct CheckSpec {
     /// Lean module import name when `kind = "formal_proof"` (e.g. `Rees`).
     #[serde(default)]
     pub module: Option<String>,
+    /// When true on a `formal_proof` check with `module` set, also replay the built `.olean`
+    /// through `leanchecker --fresh <module>` after `#print axioms` passes.
+    #[serde(default)]
+    pub fresh_checker: bool,
     #[serde(default)]
     pub description: String,
 }

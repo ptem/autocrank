@@ -2,6 +2,7 @@ mod cook;
 mod digest;
 mod drivers;
 mod library;
+mod manuscript;
 mod markdown;
 mod merkle;
 mod model;
@@ -20,10 +21,13 @@ use crate::cook::{CookOptions, run_cook};
 use crate::digest::render_digest;
 use crate::drivers::{PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
 use crate::library::{
-    add_arxiv_source, add_local_pdf, create_excerpt, load_library, normalize_arxiv_id,
-    search_library, set_excerpt_status,
+    add_arxiv_source, add_local_pdf, create_excerpt, find_arxiv_theorems, load_library,
+    normalize_arxiv_id, search_library, set_excerpt_status,
 };
-use crate::merkle::evaluate_thread;
+use crate::manuscript::{
+    ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks, verify_manuscript,
+};
+use crate::merkle::{evaluate_thread, sha256_file};
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::runners::{compile_pdf, run_bound_check};
@@ -175,6 +179,11 @@ enum Commands {
         #[command(subcommand)]
         action: RouteAction,
     },
+    /// Whole-manuscript standalone seam verification (.tex / .typ)
+    Manuscript {
+        #[command(subcommand)]
+        action: ManuscriptAction,
+    },
     /// Launch the local HTMX + offline KaTeX web workbench
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
@@ -225,6 +234,14 @@ enum SourceAction {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
+    /// Free, zero-auth live search for verbatim arXiv theorem statements (leansearch.net)
+    FindTheorem {
+        query: String,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Re-fetch missing arXiv PDF/TeX blobs listed in library/index.toml
     Fetch,
     /// List registered library sources and excerpts
@@ -267,6 +284,33 @@ enum RouteAction {
         obstacle: Option<String>,
         #[arg(long)]
         revisit_when: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ManuscriptAction {
+    /// Run zero-token deterministic pre-checks on a standalone .tex/.typ manuscript
+    Precheck {
+        thread: String,
+        /// Path relative to the thread directory (e.g. notes/paper.tex)
+        path: String,
+    },
+    /// Run standalone whole-manuscript seam verification (no claim-card side context)
+    Verify {
+        thread: String,
+        /// Path relative to the thread directory (e.g. notes/paper.tex)
+        path: String,
+        /// Driver name from drivers.toml (defaults to project.toml default_referee_driver)
+        #[arg(long)]
+        driver: Option<String>,
+        /// Bypass deterministic pre-check blockers and invoke the LLM referee anyway
+        #[arg(long)]
+        skip_prechecks: bool,
+    },
+    /// Show the latest content-hashed verification status for a manuscript
+    Status {
+        thread: String,
+        path: String,
     },
 }
 
@@ -764,6 +808,30 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            SourceAction::FindTheorem { query, limit, json } => {
+                let hits = find_arxiv_theorems(&query, limit).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&hits)?);
+                } else if hits.is_empty() {
+                    println!("No arXiv theorems found for `{query}`.");
+                } else {
+                    for (i, h) in hits.iter().enumerate() {
+                        println!(
+                            "{}. [arXiv:{}] {} — {}",
+                            i + 1,
+                            h.arxiv_id,
+                            if h.theorem_id.is_empty() { "Result" } else { &h.theorem_id },
+                            h.title
+                        );
+                        let compact = h.theorem.replace('\n', " ");
+                        let preview: String = compact.chars().take(280).collect();
+                        println!("   {preview}{}", if compact.chars().count() > 280 { "..." } else { "" });
+                        if !h.arxiv_id.is_empty() {
+                            println!("   -> import: autocrank source add {}", h.arxiv_id);
+                        }
+                    }
+                }
+            }
             SourceAction::Fetch => {
                 let root = resolve_root(cli.root)?;
                 let lib = load_library(&root);
@@ -884,6 +952,109 @@ async fn main() -> Result<()> {
                     revisit_when.as_deref(),
                 )?;
                 println!("Updated route `{thread}/{route_id}` -> [{}]", st.label());
+            }
+        },
+        Commands::Manuscript { action } => match action {
+            ManuscriptAction::Precheck { thread, path } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                let abs = crate::workspace::safe_join(&td.dir, &path)?;
+                let raw = std::fs::read_to_string(&abs)?;
+                let pre = run_manuscript_prechecks(&raw);
+                for b in &pre.blockers {
+                    println!("[BLOCKER:{}] {}", b.code, b.message);
+                }
+                for w in &pre.warnings {
+                    println!("[WARN:{}] {}", w.code, w.message);
+                }
+                if pre.has_blockers() {
+                    bail!("manuscript pre-check failed with {} blocker(s)", pre.blockers.len());
+                }
+                println!(
+                    "OK: manuscript pre-checks passed ({} chars / {} budget, {} warning(s)).",
+                    pre.body_chars,
+                    pre.char_budget,
+                    pre.warnings.len()
+                );
+            }
+            ManuscriptAction::Verify {
+                thread,
+                path,
+                driver,
+                skip_prechecks,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let drv = driver
+                    .or_else(|| ws.config.default_referee_driver.clone())
+                    .unwrap_or_else(|| "anthropic-api".into());
+                let (pre, receipt) = verify_manuscript(&ws, &thread, &path, &drv, skip_prechecks).await?;
+                println!(
+                    "Manuscript `{thread}/{path}` (sha {}) -> {} [{}]",
+                    &receipt.file_hash[..7.min(receipt.file_hash.len())],
+                    receipt.verdict,
+                    receipt.reviewer
+                );
+                if !pre.warnings.is_empty() {
+                    println!("Pre-check warnings: {}", pre.warnings.len());
+                }
+                if !receipt.must_fix.is_empty() {
+                    println!("MUST_FIX:");
+                    for m in &receipt.must_fix {
+                        println!("  - {m}");
+                    }
+                }
+                if !receipt.ignorable.is_empty() {
+                    println!("IGNORABLE (non-blocking):");
+                    for ig in &receipt.ignorable {
+                        println!("  - {ig}");
+                    }
+                }
+                if !receipt.summary.trim().is_empty() {
+                    println!("Summary:\n{}", receipt.summary.trim());
+                }
+                if receipt.verdict != ManuscriptVerdict::Pass {
+                    bail!("manuscript verification did not pass ({})", receipt.verdict);
+                }
+            }
+            ManuscriptAction::Status { thread, path } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                let abs = crate::workspace::safe_join(&td.dir, &path)?;
+                let cur_hash = sha256_file(&abs).unwrap_or_default();
+                match load_manuscript_receipt(&root, &thread, &path) {
+                    None => println!("No manuscript verification receipt recorded for `{thread}/{path}`."),
+                    Some(rec) => {
+                        let fresh = rec.file_hash == cur_hash;
+                        println!(
+                            "Manuscript `{thread}/{path}`: {} ({}) by {} at {}",
+                            rec.verdict,
+                            if fresh { "current" } else { "STALE - edited since verify" },
+                            rec.reviewer,
+                            rec.verified_at.format("%Y-%m-%d %H:%M UTC")
+                        );
+                        if !rec.must_fix.is_empty() {
+                            println!("MUST_FIX ({}):", rec.must_fix.len());
+                            for m in &rec.must_fix {
+                                println!("  - {m}");
+                            }
+                        }
+                        if !rec.ignorable.is_empty() {
+                            println!("IGNORABLE ({}):", rec.ignorable.len());
+                            for ig in &rec.ignorable {
+                                println!("  - {ig}");
+                            }
+                        }
+                    }
+                }
             }
         },
         Commands::Serve {

@@ -255,17 +255,86 @@ async fn run_lean_formal_check(
     }
 
     let sig = parse_lean_signature(&stdout, target);
-    match parse_and_validate_lean_axioms(&stdout, target) {
-        Ok((axioms, valid)) => Ok((valid, if valid { 0 } else { 2 }, stdout, stderr, Some(axioms), sig)),
-        Err(e) => Ok((
-            false,
-            3,
-            stdout,
-            format!("{stderr}\n[autocrank] {e}"),
-            None,
-            sig,
-        )),
+    let (axioms, valid) = match parse_and_validate_lean_axioms(&stdout, target) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return Ok((
+                false,
+                3,
+                stdout,
+                format!("{stderr}\n[autocrank] {e}"),
+                None,
+                sig,
+            ));
+        }
+    };
+
+    if !valid {
+        return Ok((false, 2, stdout, stderr, Some(axioms), sig));
     }
+
+    // Optional independent fresh-environment kernel replay via `leanchecker --fresh <module>`.
+    if spec.fresh_checker {
+        let Some(ref module) = spec.module else {
+            return Ok((
+                false,
+                4,
+                stdout,
+                format!(
+                    "{stderr}\n[autocrank] `fresh_checker = true` requires `module` to be set on formal_proof check `{}`",
+                    spec.id
+                ),
+                Some(axioms),
+                sig,
+            ));
+        };
+        let (lc_bin, lc_args): (&str, Vec<&str>) = if bin == "lake" {
+            ("lake", vec!["env", "leanchecker", "--fresh", module.as_str()])
+        } else {
+            ("leanchecker", vec!["--fresh", module.as_str()])
+        };
+        let lc_out = match Command::new(lc_bin)
+            .args(&lc_args)
+            .current_dir(&workdir)
+            .output()
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                return Ok((
+                    false,
+                    5,
+                    stdout,
+                    format!(
+                        "{stderr}\n[autocrank] failed to spawn `{lc_bin} {}`: {e} (install `leanchecker` or disable `fresh_checker`)",
+                        lc_args.join(" ")
+                    ),
+                    Some(axioms),
+                    sig,
+                ));
+            }
+        };
+        let lc_stdout = String::from_utf8_lossy(&lc_out.stdout);
+        let lc_stderr = String::from_utf8_lossy(&lc_out.stderr);
+        if !lc_out.status.success() {
+            return Ok((
+                false,
+                lc_out.status.code().unwrap_or(5),
+                format!("{stdout}\n{lc_stdout}"),
+                format!(
+                    "{stderr}\n[autocrank] `leanchecker --fresh {module}` failed:\n{lc_stderr}"
+                ),
+                Some(axioms),
+                sig,
+            ));
+        }
+        let combined_out = format!(
+            "{stdout}\n[autocrank] leanchecker --fresh {module}: OK\n{lc_stdout}"
+        );
+        return Ok((true, 0, combined_out, stderr, Some(axioms), sig));
+    }
+
+    Ok((true, 0, stdout, stderr, Some(axioms), sig))
 }
 
 /// Opt-in LaTeX / Typst compilation to PDF (strictly confined to workspace; `-no-shell-escape`).
@@ -382,5 +451,20 @@ mod tests {
         let (ax5, ok5) = parse_and_validate_lean_axioms(shadowed, "Rees.iso").unwrap();
         assert!(!ok5);
         assert!(ax5.contains(&"sorryAx".to_string()));
+    }
+
+    #[test]
+    fn check_spec_fresh_checker_defaults_false_and_parses_true() {
+        let base: CheckSpec = toml::from_str(
+            "id = \"lean1\"\nkind = \"formal_proof\"\npath = \"formal/Main.lean\"\ntarget = \"Main.thm\"\nmodule = \"Main\"\n",
+        )
+        .unwrap();
+        assert!(!base.fresh_checker);
+
+        let strict: CheckSpec = toml::from_str(
+            "id = \"lean1\"\nkind = \"formal_proof\"\npath = \"formal/Main.lean\"\ntarget = \"Main.thm\"\nmodule = \"Main\"\nfresh_checker = true\n",
+        )
+        .unwrap();
+        assert!(strict.fresh_checker);
     }
 }

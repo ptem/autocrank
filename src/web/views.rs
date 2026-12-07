@@ -1,7 +1,10 @@
 use crate::drivers::{DriverConfig, DriversFile};
-use crate::library::{SearchHit, parse_source_ref};
+use crate::library::{SearchHit, TheoremSearchHit, parse_source_ref};
+use crate::manuscript::{
+    ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks,
+};
 use crate::markdown::{escape_html, render_markdown_with_math};
-use crate::merkle::{ThreadEvaluation, is_check_receipt_current, sha256_bytes};
+use crate::merkle::{ThreadEvaluation, is_check_receipt_current, sha256_bytes, sha256_file};
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{ThreadData, Workspace};
@@ -1248,12 +1251,15 @@ pub fn render_claim_workbench(
 }
 
 /// Note / Scratch editor inside the exact same 16:9 left-rail shell.
+#[allow(clippy::too_many_arguments)]
 pub fn render_notes_workbench(
     ws: &Workspace,
     td: &ThreadData,
     eval: &ThreadEvaluation,
+    drivers: &DriversFile,
     selected_file: Option<&str>,
     flash: Option<&str>,
+    active_job: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
 ) -> String {
@@ -1266,6 +1272,31 @@ pub fn render_notes_workbench(
 
     let flash_html = flash
         .map(|m| format!(r#"<div class="alert success">{}</div>"#, escape_html(m)))
+        .unwrap_or_default();
+
+    let job_stream_html = active_job
+        .map(|jid| {
+            format!(
+                r#"<div class="rail-block">
+  <h2>Live job output</h2>
+  <pre id="note-job-log" class="log-out" style="max-height:220px;border:1px solid var(--border);border-radius:4px">Streaming...</pre>
+  <script>
+    (function () {{
+      var pre = document.getElementById("note-job-log");
+      pre.textContent = "";
+      var es = new EventSource("/api/jobs/{jid}/stream");
+      es.onmessage = function (e) {{
+        pre.textContent += e.data + "\n";
+        pre.scrollTop = pre.scrollHeight;
+        if (e.data.indexOf("[done]") === 0) {{ es.close(); }}
+      }};
+      es.onerror = function () {{ es.close(); }};
+    }})();
+  </script>
+</div>"#,
+                jid = escape_html(jid)
+            )
+        })
         .unwrap_or_default();
 
     let (title_str, center_main) = if let Some(note) = active_note {
@@ -1351,6 +1382,116 @@ pub fn render_notes_workbench(
         )
     };
 
+    let manuscript_block = if let Some(note) = active_note.filter(|n| n.is_tex || n.slug.ends_with(".typ")) {
+        let rel_path = format!("notes/{}", note.slug);
+        let cur_hash = sha256_file(&td.dir.join(&rel_path)).unwrap_or_default();
+        let pre = run_manuscript_prechecks(&note.raw_text);
+        let mut status_html = String::new();
+        if pre.has_blockers() {
+            let blist: String = pre
+                .blockers
+                .iter()
+                .map(|b| format!("<li><code>{}</code>: {}</li>", escape_html(&b.code), escape_html(&b.message)))
+                .collect();
+            status_html.push_str(&format!(
+                r#"<div class="alert inline error" style="margin-bottom:8px"><strong>Pre-check blockers:</strong><ul style="margin:4px 0 0 16px;padding:0">{blist}</ul></div>"#
+            ));
+        } else if !pre.warnings.is_empty() {
+            let wlist: String = pre
+                .warnings
+                .iter()
+                .map(|w| format!("<li>{}</li>", escape_html(&w.message)))
+                .collect();
+            status_html.push_str(&format!(
+                r#"<div class="alert inline warning" style="margin-bottom:8px"><strong>Pre-check warnings:</strong><ul style="margin:4px 0 0 16px;padding:0">{wlist}</ul></div>"#
+            ));
+        }
+
+        if let Some(rec) = load_manuscript_receipt(&ws.root, &td.slug, &rel_path) {
+            let fresh = rec.file_hash == cur_hash;
+            let bcls = if !fresh {
+                "warning"
+            } else {
+                match rec.verdict {
+                    ManuscriptVerdict::Pass => "success",
+                    ManuscriptVerdict::NeedsRevision => "warning",
+                    ManuscriptVerdict::Fail => "error",
+                }
+            };
+            let lbl = if fresh {
+                rec.verdict.to_string()
+            } else {
+                format!("Stale ({})", rec.verdict)
+            };
+            status_html.push_str(&format!(
+                r#"<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+  <span class="badge {bcls}">{lbl}</span>
+  <span class="small muted">{rev}</span>
+</div>"#,
+                rev = escape_html(&rec.reviewer)
+            ));
+            if !rec.must_fix.is_empty() {
+                let items: String = rec
+                    .must_fix
+                    .iter()
+                    .map(|m| format!("<li>{}</li>", escape_html(m)))
+                    .collect();
+                status_html.push_str(&format!(
+                    r#"<div class="small" style="color:var(--error);margin-bottom:6px"><strong>Must fix ({})</strong><ul style="margin:3px 0 0 16px;padding:0">{items}</ul></div>"#,
+                    rec.must_fix.len()
+                ));
+            }
+            if !rec.ignorable.is_empty() {
+                let items: String = rec
+                    .ignorable
+                    .iter()
+                    .map(|m| format!("<li>{}</li>", escape_html(m)))
+                    .collect();
+                status_html.push_str(&format!(
+                    r#"<details style="margin-bottom:6px"><summary class="small muted" style="cursor:pointer">Ignorable notes ({})</summary><ul class="small muted" style="margin:4px 0 0 16px;padding:0">{items}</ul></details>"#,
+                    rec.ignorable.len()
+                ));
+            }
+        } else {
+            status_html.push_str(r#"<div class="small muted" style="margin-bottom:8px">No whole-manuscript seam audit yet.</div>"#);
+        }
+
+        let verify_form = if mode.is_read_only() {
+            String::new()
+        } else {
+            let default_ref = ws.config.default_referee_driver.as_deref().unwrap_or("");
+            let opts: String = drivers
+                .drivers
+                .keys()
+                .map(|name| {
+                    let sel = if name == default_ref { " selected" } else { "" };
+                    format!(r#"<option value="{n}"{sel}>{n}</option>"#, n = escape_html(name))
+                })
+                .collect();
+            format!(
+                r#"<form method="post" action="/t/{slug}/manuscript/verify" style="display:flex;gap:6px;margin-top:8px">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="file" value="{f}" />
+  <select name="driver" style="flex:1;min-width:0">{opts}</select>
+  <button type="submit" class="primary">Verify seams</button>
+</form>"#,
+                csrf = escape_html(csrf_token),
+                f = escape_html(&note.slug),
+            )
+        };
+
+        format!(
+            r#"<div class="rail-block">
+  <h2>Manuscript seam audit</h2>
+  <div class="small muted" style="margin-bottom:8px">Standalone whole-document check (no claim-card side context).</div>
+  {status_html}
+  {verify_form}
+</div>"#
+        )
+    } else {
+        String::new()
+    };
+
     let promote_block = if mode.is_read_only() {
         String::new()
     } else {
@@ -1381,6 +1522,8 @@ pub fn render_notes_workbench(
     <div class="center-body">{center_main}</div>
   </section>
   <aside class="right-rail">
+    {job_stream_html}
+    {manuscript_block}
     {promote_block}
     <div class="rail-block">
       <h2>About notes</h2>
@@ -1586,9 +1729,15 @@ pub fn render_routes_page(
             r.claims
                 .iter()
                 .map(|c| {
+                    let title = td
+                        .claims
+                        .get(c)
+                        .map(|doc| doc.frontmatter.title.as_str())
+                        .unwrap_or(c.as_str());
                     format!(
-                        r#"<a href="/t/{slug}/c/{c}"><code>{c}</code></a>"#,
-                        c = escape_html(c)
+                        r#"<a href="/t/{slug}/c/{c}">{t}</a>"#,
+                        c = escape_html(c),
+                        t = escape_html(title)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1646,7 +1795,7 @@ pub fn render_routes_page(
     let colspan = if mode.is_read_only() { 4 } else { 5 };
     if rows.is_empty() {
         rows.push_str(&format!(
-            r#"<tr><td colspan="{colspan}" class="muted" style="text-align:center;padding:18px">No routes or dead ends logged yet. Add one below or run <code>autocrank route add {slug} "..."</code>.</td></tr>"#
+            r#"<tr><td colspan="{colspan}" class="muted" style="text-align:center;padding:18px">No routes or dead ends logged yet. Agents log them via <code>autocrank route add {slug} "..."</code>, or use <strong>+ Log route</strong> above.</td></tr>"#
         ));
     }
 
@@ -1656,39 +1805,59 @@ pub fn render_routes_page(
         "<th>Actions</th>"
     };
 
-    let add_form = if mode.is_read_only() {
+    let claim_opts: String = td
+        .claims
+        .iter()
+        .map(|(cid, doc)| {
+            format!(
+                r#"<option value="{cid}">{t}</option>"#,
+                cid = escape_html(cid),
+                t = escape_html(&doc.frontmatter.title)
+            )
+        })
+        .collect();
+
+    let add_popover = if mode.is_read_only() {
         String::new()
     } else {
         format!(
-            r#"<div style="margin-top:24px;padding-top:18px;border-top:1px solid var(--border)">
-  <h2 style="font-size:15px;margin:0 0 10px">Log route or dead end</h2>
-  <form method="post" action="/t/{slug}/routes/add" class="form-stack" style="max-width:680px">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <input type="text" name="title" placeholder="Approach title (e.g. Direct Selberg sieve)" required style="flex:2;min-width:220px" />
-      <select name="status" style="flex:1;min-width:140px">
-        <option value="active">active</option>
-        <option value="parked">parked</option>
-        <option value="dead_end">dead_end</option>
-        <option value="succeeded">succeeded</option>
-      </select>
-    </div>
-    <input type="text" name="summary" placeholder="Core mechanism / idea" />
-    <input type="text" name="obstacle" placeholder="Decisive obstacle or counterexample (for dead_end / parked)" />
-    <input type="text" name="revisit_when" placeholder="Revisit condition (optional, for parked routes)" />
-    <input type="text" name="claims" placeholder="Related claim slugs, comma-separated (optional)" />
-    <div><button type="submit" class="primary">Add route</button></div>
-  </form>
-</div>"#
+            r#"<details class="pop-wrap">
+  <summary class="btn-like" style="padding:5px 10px;border:1px solid var(--border);border-radius:5px;background:var(--card);font-size:13px;font-weight:500">+ Log route</summary>
+  <div class="pop-menu right">
+    <form method="post" action="/t/{slug}/routes/add" class="form-stack">
+      <input type="hidden" name="csrf" value="{csrf}" />
+      <input type="text" name="title" placeholder="Approach title..." required />
+      <div style="display:flex;gap:6px">
+        <select name="status" style="flex:1">
+          <option value="dead_end">dead_end</option>
+          <option value="active">active</option>
+          <option value="parked">parked</option>
+          <option value="succeeded">succeeded</option>
+        </select>
+        <select name="claims" style="flex:1">
+          <option value="">No linked claim</option>
+          {claim_opts}
+        </select>
+      </div>
+      <input type="text" name="obstacle" placeholder="Obstacle / why it failed (optional)" />
+      <input type="text" name="summary" placeholder="Short mechanism note (optional)" />
+      <input type="text" name="revisit_when" placeholder="Revisit condition (optional)" />
+      <button type="submit" class="primary">Save route</button>
+    </form>
+  </div>
+</details>"#
         )
     };
 
     let body_inner = format!(
         r#"<div class="wide-page"><div class="wide-inner">
   {flash_html}
-  <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;gap:12px;flex-wrap:wrap">
-    <h1 style="font-size:17px;margin:0">Routes &amp; dead ends</h1>
-    <span class="small muted"><code>threads/{slug}/routes.toml</code> &middot; auto-injected into scout / falsify / develop prompts</span>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:12px;flex-wrap:wrap">
+    <div>
+      <h1 style="font-size:17px;margin:0">Routes &amp; dead ends</h1>
+      <div class="small muted" style="margin-top:2px"><code>threads/{slug}/routes.toml</code> &middot; injected into scout / falsify / develop prompts (hidden from referee)</div>
+    </div>
+    {add_popover}
   </div>
   <div class="small muted tabular" style="margin-bottom:14px;display:flex;gap:14px;flex-wrap:wrap">
     <span>Active: <strong>{n_active}</strong></span>
@@ -1702,7 +1871,6 @@ pub fn render_routes_page(
       <tbody>{rows}</tbody>
     </table>
   </div>
-  {add_form}
 </div></div>"#
     );
 
@@ -1850,6 +2018,9 @@ pub fn render_library_page(
     selected_excerpt: Option<&str>,
     search_query: Option<&str>,
     search_hits: &[SearchHit],
+    thm_query: Option<&str>,
+    thm_hits: &[TheoremSearchHit],
+    thm_error: Option<&str>,
     flash: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
@@ -1857,6 +2028,7 @@ pub fn render_library_page(
     let lib = &ws.library;
     let csrf_esc = escape_html(csrf_token);
     let q_val = search_query.unwrap_or("");
+    let thm_val = thm_query.unwrap_or("");
 
     let mut src_items = String::new();
     for (sid, src) in &lib.index.sources {
@@ -1961,10 +2133,17 @@ pub fn render_library_page(
     let left_rail = format!(
         r#"<aside class="left-rail">
   <div class="rail-section">
-    <div class="rail-head"><span>Deterministic search</span></div>
+    <div class="rail-head"><span>Local search (offline)</span></div>
     <form method="get" action="/library" class="quick-add" style="margin-top:0">
       <input type="text" name="q" value="{qv}" placeholder="Search excerpts, .tex, PDFs..." />
       <button type="submit">Go</button>
+    </form>
+  </div>
+  <div class="rail-section">
+    <div class="rail-head"><span>Find arXiv theorems (free)</span></div>
+    <form method="get" action="/library" class="quick-add" style="margin-top:0">
+      <input type="text" name="thm" value="{tv}" placeholder="Statement (via leansearch.net)..." />
+      <button type="submit">Find</button>
     </form>
   </div>
   <div class="rail-section">
@@ -1975,6 +2154,7 @@ pub fn render_library_page(
   {ex_section}
 </aside>"#,
         qv = escape_html(q_val),
+        tv = escape_html(thm_val),
         cnt = lib.index.sources.len(),
     );
 
@@ -1982,8 +2162,56 @@ pub fn render_library_page(
         .map(|m| format!(r#"<div class="alert success">{}</div>"#, escape_html(m)))
         .unwrap_or_default();
 
-    // Main area: Search results OR Side-by-side Excerpt + PDF Verifier OR Source PDF Overview
-    let main_html = if !q_val.trim().is_empty() {
+    // Main area: Live arXiv theorem search OR Local search OR Excerpt Verifier OR Source PDF
+    let main_html = if !thm_val.trim().is_empty() {
+        let err_html = thm_error
+            .map(|e| format!(r#"<div class="alert error" style="margin-bottom:14px">{}</div>"#, escape_html(e)))
+            .unwrap_or_default();
+        let mut cards = String::new();
+        for h in thm_hits {
+            let aid_esc = escape_html(&h.arxiv_id);
+            let import_btn = if mode.is_read_only() || h.arxiv_id.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#"<form method="post" action="/library/add-arxiv" style="display:inline">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="arxiv_id" value="{aid_esc}" />
+  <button type="submit" class="primary">Import paper</button>
+</form>"#
+                )
+            };
+            let thm_rendered = render_markdown_with_math(&h.theorem);
+            cards.push_str(&format!(
+                r#"<div style="padding:14px 0;border-top:1px solid var(--border)">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px">
+    <div>
+      <strong>{tid}</strong> &middot; <a href="https://arxiv.org/abs/{aid_esc}" target="_blank"><code>arXiv:{aid_esc}</code></a>
+      <div class="small muted">{title}</div>
+    </div>
+    {import_btn}
+  </div>
+  <div class="prose" style="font-size:14.5px">{thm_rendered}</div>
+</div>"#,
+                tid = escape_html(if h.theorem_id.is_empty() { "Result" } else { &h.theorem_id }),
+                title = escape_html(&h.title),
+            ));
+        }
+        if cards.is_empty() && thm_error.is_none() {
+            cards.push_str(r#"<div class="muted" style="padding:20px 0">No matching arXiv theorems returned.</div>"#);
+        }
+        format!(
+            r#"<section class="center-pane" style="padding:20px 24px;overflow-y:auto">
+  <div style="margin-bottom:12px">
+    <h1 style="font-size:18px;margin:0">arXiv theorem matches for <code>{tv}</code></h1>
+    <div class="small muted" style="margin-top:2px">Verbatim statements via free public <code>leansearch.net/thm/search</code> (no API key). Click <strong>Import paper</strong> to fetch lossless <code>.tex</code> + PDF into your local library.</div>
+  </div>
+  {err_html}
+  {cards}
+</section>"#,
+            tv = escape_html(thm_val)
+        )
+    } else if !q_val.trim().is_empty() {
         let mut rows = String::new();
         for h in search_hits {
             let link = match &h.excerpt_slug {

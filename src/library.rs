@@ -647,6 +647,91 @@ pub fn search_library(
     hits
 }
 
+const DEFAULT_MATLAS_URL: &str = "https://leansearch.net/thm/search";
+const MATLAS_TASK: &str = "Given a math statement, retrieve useful references, such as theorems, lemmas, and definitions, that are useful for solving the given problem.";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct TheoremSearchHit {
+    #[serde(default)]
+    pub arxiv_id: String,
+    #[serde(default)]
+    pub theorem_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub theorem: String,
+}
+
+pub fn parse_matlas_response(body: &str) -> Result<Vec<TheoremSearchHit>> {
+    let items: Vec<serde_json::Value> = serde_json::from_str(body)
+        .context("theorem search endpoint did not return a JSON list")?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let get_s = |k: &str| {
+            obj.get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let theorem = get_s("theorem");
+        let arxiv_id = get_s("arxiv_id");
+        if theorem.is_empty() && arxiv_id.is_empty() {
+            continue;
+        }
+        out.push(TheoremSearchHit {
+            arxiv_id,
+            theorem_id: get_s("theorem_id"),
+            title: get_s("title"),
+            theorem,
+        });
+    }
+    Ok(out)
+}
+
+/// Free, zero-auth semantic search over verbatim arXiv theorem/lemma/definition statements
+/// via `leansearch.net/thm/search` (overrideable with `AUTOCRANK_MATLAS_URL`).
+pub async fn find_arxiv_theorems(query: &str, limit: usize) -> Result<Vec<TheoremSearchHit>> {
+    let q = query.trim();
+    if q.is_empty() {
+        bail!("theorem search query cannot be empty");
+    }
+    let url = std::env::var("AUTOCRANK_MATLAS_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_MATLAS_URL.to_string());
+    let num_results = limit.clamp(1, 20);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .user_agent("autocrank/0.1 (+https://github.com/ptem/autocrank)")
+        .build()?;
+    let payload = serde_json::json!({
+        "query": q,
+        "task": MATLAS_TASK,
+        "num_results": num_results,
+    });
+    let resp = client
+        .post(&url)
+        .header("Accept", "application/json")
+        .json(&payload)
+        .send()
+        .await
+        .with_context(|| format!("failed to contact theorem search endpoint `{url}`"))?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    if !status.is_success() {
+        bail!(
+            "theorem search endpoint returned HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(240).collect::<String>()
+        );
+    }
+    parse_matlas_response(&body)
+}
+
 fn search_tex_dir(
     dir: &Path,
     src_id: &str,
@@ -756,5 +841,18 @@ mod tests {
             lib.excerpts["reiner"]["theorem-18-7"].frontmatter.status,
             ExcerptStatus::Verified
         );
+    }
+
+    #[test]
+    fn parses_matlas_theorem_search_json() {
+        let raw = r#"[
+            {"arxiv_id": "1910.07247", "theorem_id": "Theorem 1", "title": "Harmonic Clustering", "theorem": "Then $2h(G) \\ge \\lambda_1$."},
+            {"arxiv_id": "", "theorem": ""}
+        ]"#;
+        let hits = parse_matlas_response(raw).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].arxiv_id, "1910.07247");
+        assert_eq!(hits[0].theorem_id, "Theorem 1");
+        assert!(hits[0].theorem.contains("\\lambda_1"));
     }
 }

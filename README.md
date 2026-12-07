@@ -12,10 +12,10 @@
 
 - **Derives claim status from hashes and receipts.** `autocrank` computes each claim's status from SHA-256 Merkle hashes and CLI-owned JSON receipts under `.evidence/`. Editing `## Notes` leaves verdicts intact. Editing `## Statement`, `## Proof`, `proof_file`, referenced conventions, or upstream claims marks downstream claims stale.
 - **Propagates taint across dependencies.** If an upstream claim has an open gap, or cites an unverified or unrefereed source, downstream badges stay amber (`tainted`) instead of green.
-- **Selects verification mode per thread.** Set `mode` in `thread.toml` to `informal`, `hybrid`, or `formal`. Lean 4 checks run `#check` and `#print axioms`, rejecting `sorryAx` and any axiom outside `{propext, Classical.choice, Quot.sound}`.
+- **Selects verification mode per thread.** Set `mode` in `thread.toml` to `informal`, `hybrid`, or `formal`. Lean 4 checks run `#check` and `#print axioms`, rejecting `sorryAx` and any axiom outside `{propext, Classical.choice, Quot.sound}`, and support optional `fresh_checker = true` replay via `leanchecker --fresh <module>`.
 - **Supports interactive and unattended loops.** `autocrank init` writes an `AGENTS.md` (and `CLAUDE.md` pointer) at the repo root so any agent living in the repo knows the `scout`, `falsify`, `develop`, and `referee` protocol and CLI commands directly, with no prompt copying. For unattended runs, `autocrank cook` works in an isolated git worktree and runs bound checks plus a fresh-context referee after every `develop` step.
 - **Tracks routes and dead ends per thread.** `threads/<slug>/routes.toml` logs active, parked, dead-end, and succeeded approaches with concrete obstacles and revisit conditions, auto-injected into `scout`, `falsify`, and `develop` prompts (and kept hidden from the referee).
-- **Runs deterministic referee pre-checks and enforces verdict consistency.** Before spending LLM tokens on a referee pass, `autocrank` blocks vacuous stubs, placeholders, and vague handwave phrases, flags unlinked convention macros, audits unused hypotheses and external definitions in the referee prompt, and deterministically demotes `PASS` if `CRITICAL_ERRORS` or `GAPS` is non-empty.
+- **Runs deterministic referee pre-checks, whole-manuscript seam audits, and verdict consistency guards.** Before spending LLM tokens on a referee pass, `autocrank` blocks vacuous stubs, placeholders, and vague handwave phrases, flags unlinked convention macros, audits unused hypotheses and external definitions in the referee prompt, and deterministically demotes `PASS` if `CRITICAL_ERRORS` or `GAPS` is non-empty. For compiled `.tex`/`.typ` drafts, `autocrank manuscript verify` checks the standalone document with zero claim-card context and splits findings into `MUST_FIX` vs `IGNORABLE`.
 - **Serves an offline 16:9 web workbench.** The binary embeds vendored HTMX and KaTeX assets. It uses a full-width three-column layout (claims and notes rail, split full-file editor and live KaTeX preview, and right-hand checks/referee/dependencies rail), supports opt-in in-browser PDF viewing, enforces per-launch CSRF and `Origin`/`Host` checks, and provides a `--read-only` flag that disables all mutating routes.
 
 ## Quick start
@@ -131,6 +131,7 @@ model = "qwen2.5:32b"
 
 ```bash
 autocrank init --name demo --thread main --mode hybrid
+autocrank source find-theorem "Cheeger inequality graph Laplacian" # free live arXiv theorem search (leansearch.net)
 autocrank source add 2412.04241                    # fetches arXiv metadata, PDF, and raw .tex
 autocrank source add ./reiner-maximal-orders.pdf   # registers local/scanned PDF (git-ignored blob)
 autocrank source add-excerpt reiner-maximal-orders "Theorem 18.7" --page 176 --ocr
@@ -142,6 +143,7 @@ autocrank run-check main upper-bound-on-spectral-gap
 autocrank route add main "Naive Selberg sieve" --status dead_end --obstacle "Parity barrier"
 autocrank referee precheck main upper-bound-on-spectral-gap
 autocrank referee run main upper-bound-on-spectral-gap --driver anthropic-api
+autocrank manuscript verify main notes/paper.tex --driver anthropic-api
 autocrank verify main upper-bound-on-spectral-gap --note "Checked every step"
 autocrank digest
 autocrank serve                    # local 16:9 workbench on 127.0.0.1:8765

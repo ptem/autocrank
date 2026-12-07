@@ -550,16 +550,22 @@ pub fn default_agents_md(project_name: &str) -> String {
             before writing math. Never silently change a sign or normalization.\n\
          4. **Keep working remarks in `## Notes`:** `## Statement`, `## Proof`, and optional `proof_file`\n\
             are Merkle-hashed; `## Notes` is excluded so commentary edits do not invalidate verdicts.\n\
-         5. **Honest source provenance & excerpts:** register load-bearing papers in `library/` via\n\
-            `autocrank source add <arxiv-id|pdf>` (fetches lossless `.tex` for arXiv papers; tags scans\n\
-            `scanned_pdf`). Search locally with `autocrank source search <query>`. For load-bearing\n\
-            theorems, transcribe exact statements into `library/excerpts/<source>/<thm>.md` via\n\
-            `autocrank source add-excerpt` and cite them as `sources = [\"<source>#<thm>\"]`.\n\
+         5. **Honest source provenance & excerpts:** discover verbatim arXiv theorems with\n\
+            `autocrank source find-theorem \"<statement>\"` (free, no API key), then register load-bearing\n\
+            papers in `library/` via `autocrank source add <arxiv-id|pdf>` (fetches lossless `.tex` for\n\
+            arXiv papers; tags scans `scanned_pdf`). Search locally with `autocrank source search <query>`.\n\
+            For load-bearing theorems, transcribe exact statements into `library/excerpts/<source>/<thm>.md`\n\
+            via `autocrank source add-excerpt` and cite them as `sources = [\"<source>#<thm>\"]`.\n\
          6. **Separate check scopes:** tag scripts in claim frontmatter as `falsification` (attacks the\n\
-            claim), `sanity` (auxiliary non-proving check), or `formal_proof` (Lean 4 target).\n\
+            claim), `sanity` (auxiliary non-proving check), or `formal_proof` (Lean 4 target; set\n\
+            `fresh_checker = true` with `module` to also replay via `leanchecker --fresh`).\n\
          7. **Log dead ends and parked routes:** whenever an approach fails or stalls, record the concrete\n\
             obstruction or counterexample in `threads/<thread>/routes.toml` via `autocrank route add` or\n\
-            `autocrank route set` so later sessions do not re-walk refuted paths.\n\n\
+            `autocrank route set` so later sessions do not re-walk refuted paths.\n\
+         8. **Whole-manuscript seam check:** before sharing or submitting a compiled `.tex`/`.typ` writeup,\n\
+            run `autocrank manuscript precheck <thread> notes/<paper>.tex` and\n\
+            `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone paper with\n\
+            zero claim-card side context.\n\n\
          ## Role workflows\n\n\
          - **Scout (`scout <thread>`):** Check `threads/<thread>/routes.toml` first so you do not repeat\n\
            logged dead ends. Map 3 to 5 candidate approaches in `notes/scratch.md` (and register key ones\n\
