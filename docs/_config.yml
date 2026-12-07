@@ -1,0 +1,8 @@
+title: autocrank
+description: Local-first, Merkle-verified workbench for iterative mathematics research and paper decompilation.
+theme: jekyll-theme-primer
+plugins:
+  - jekyll-relative-links
+relative_links:
+  enabled: true
+  collections: true
