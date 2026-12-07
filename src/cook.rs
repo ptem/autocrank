@@ -98,7 +98,11 @@ pub async fn run_cook(
         "autocrank cook requires a git repository with at least one commit (run `git init && git add -A && git commit -m init`)",
     )?;
 
-    let ts = Utc::now().format("%Y%m%d-%H%M%S");
+    let ts = format!(
+        "{}-{}",
+        Utc::now().format("%Y%m%d-%H%M%S-%3f"),
+        std::process::id()
+    );
     let branch = format!("cook/{}/{}", opts.thread, ts);
     let wt_base = ws_root.join(".autocrank-worktrees");
     tokio::fs::create_dir_all(&wt_base).await?;

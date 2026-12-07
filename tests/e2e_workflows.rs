@@ -1,0 +1,602 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use tempfile::tempdir;
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_autocrank")
+}
+
+fn run_ac(root: &Path, args: &[&str]) -> Output {
+    Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".xdg"))
+        .env("GIT_AUTHOR_NAME", "autocrank-test")
+        .env("GIT_AUTHOR_EMAIL", "test@autocrank.local")
+        .env("GIT_COMMITTER_NAME", "autocrank-test")
+        .env("GIT_COMMITTER_EMAIL", "test@autocrank.local")
+        .output()
+        .expect("failed to execute autocrank binary")
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("GIT_AUTHOR_NAME", "autocrank-test")
+        .env("GIT_AUTHOR_EMAIL", "test@autocrank.local")
+        .env("GIT_COMMITTER_NAME", "autocrank-test")
+        .env("GIT_COMMITTER_EMAIL", "test@autocrank.local")
+        .output()
+        .expect("failed to execute git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed:\nstdout: {}\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn write_exec_script(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+}
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn http_request(addr: &str, raw_req: &str) -> String {
+    let mut stream = TcpStream::connect(addr).expect("failed to connect to autocrank server");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(raw_req.as_bytes()).unwrap();
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).unwrap();
+    buf
+}
+
+#[test]
+fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Initialize workspace + claim + local scanned PDF + excerpt
+    let init = Command::new(bin_path())
+        .args([
+            "init", "--name", "e2e", "--thread", "main", "--mode", "hybrid",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let pdf = root.join("scan.pdf");
+    fs::write(&pdf, b"%PDF-1.4\nscanned image only\n").unwrap();
+    let add_src = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            pdf.to_str().unwrap(),
+            "--id",
+            "book-scan",
+            "--citation",
+            "Classic Monograph (1975)",
+        ],
+    );
+    assert!(
+        add_src.status.success(),
+        "source add failed: {}",
+        String::from_utf8_lossy(&add_src.stderr)
+    );
+
+    let add_ex = run_ac(
+        root,
+        &[
+            "source",
+            "add-excerpt",
+            "book-scan",
+            "Theorem 1",
+            "--page",
+            "14",
+            "--ocr",
+        ],
+    );
+    assert!(
+        add_ex.status.success(),
+        "add-excerpt failed: {}",
+        String::from_utf8_lossy(&add_ex.stderr)
+    );
+    fs::write(
+        root.join("library/excerpts/book-scan/theorem-1.md"),
+        "+++\ntitle = \"Theorem 1\"\npages = \"14\"\npage_start = 14\nstatus = \"ocr_unverified\"\n+++\n\nEvery finite connected regular graph satisfies $\\lambda_1 \\ge h(G)^2 / 2$.\n",
+    )
+    .unwrap();
+
+    // Create a clean bound check + substantive claim referencing the excerpt
+    write_exec_script(
+        &root.join("threads/main/checks/bound.sh"),
+        "#!/bin/sh\necho 'checked p=3,5,7'\nexit 0\n",
+    );
+    fs::write(
+        root.join("threads/main/claims/gap-bound.md"),
+        "+++\ntitle = \"Spectral gap bound\"\nsources = [\"book-scan#theorem-1\"]\n[[checks]]\nid = \"bound\"\nkind = \"falsification\"\npath = \"checks/bound.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor every finite connected $d$-regular graph $G$, the normalized Laplacian spectral gap satisfies $\\lambda_1(G) \\ge h(G)^2 / 2$.\n\n## Proof\n\nApply Theorem 1 of `book-scan#theorem-1` directly to the normalized adjacency operator of $G$. Since $G$ is connected and $d$-regular, every hypothesis of Theorem 1 holds, yielding $\\lambda_1(G) \\ge h(G)^2 / 2$ via the discrete coarea inequality and Cauchy-Schwarz.\n\n## Notes\n\nInitial draft.\n",
+    )
+    .unwrap();
+
+    // 2. Unverified excerpt + scanned_pdf must taint status; verifying excerpt clears both taints
+    let st_tainted = run_ac(root, &["status"]);
+    assert!(st_tainted.status.success());
+    let st_tainted_out = String::from_utf8_lossy(&st_tainted.stdout);
+    assert!(st_tainted_out.contains("ocr_unverified excerpt: book-scan#theorem-1"));
+    assert!(st_tainted_out.contains("scanned_pdf source: book-scan"));
+
+    let verify_ex = run_ac(
+        root,
+        &["source", "verify-excerpt", "book-scan", "theorem-1"],
+    );
+    assert!(verify_ex.status.success());
+
+    let st_clean = run_ac(root, &["status"]);
+    let st_clean_out = String::from_utf8_lossy(&st_clean.stdout);
+    assert!(
+        !st_clean_out.contains("TAINT:"),
+        "verified excerpt should clear scanned_pdf taint, got:\n{st_clean_out}"
+    );
+
+    // 3. Run falsification check & deterministic pre-check
+    let rc = run_ac(root, &["run-check", "main", "gap-bound"]);
+    assert!(
+        rc.status.success(),
+        "run-check failed: {}",
+        String::from_utf8_lossy(&rc.stderr)
+    );
+    let pre = run_ac(root, &["referee", "precheck", "main", "gap-bound"]);
+    assert!(
+        pre.status.success(),
+        "precheck failed: {}",
+        String::from_utf8_lossy(&pre.stdout)
+    );
+
+    // 4. Configure deterministic mock CLI referee drivers in workspace drivers.toml
+    let mock_bad = root.join("mock-ref-bad.sh");
+    write_exec_script(
+        &mock_bad,
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- Sign error in the coarea inequality step.\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Contradictory pass that must be auto-demoted.\n```\nEOF\n",
+    );
+    let mock_pass = root.join("mock-ref-pass.sh");
+    write_exec_script(
+        &mock_pass,
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: All steps and hypotheses verified.\n```\nEOF\n",
+    );
+    fs::write(
+        root.join("drivers.toml"),
+        format!(
+            "[drivers.mock-bad]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.mock-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+            mock_bad.display(),
+            mock_pass.display()
+        ),
+    )
+    .unwrap();
+
+    // Contradictory PASS with non-empty CRITICAL_ERRORS must deterministically demote to FAIL
+    let ref_bad = run_ac(
+        root,
+        &[
+            "referee",
+            "run",
+            "main",
+            "gap-bound",
+            "--driver",
+            "mock-bad",
+        ],
+    );
+    assert!(ref_bad.status.success());
+    let st_fail = String::from_utf8_lossy(&run_ac(root, &["status"]).stdout).to_string();
+    assert!(
+        st_fail.contains("Falsified"),
+        "expected Falsified after demotion, got:\n{st_fail}"
+    );
+
+    // Clean PASS upgrades state to Refereed (PASS)
+    let ref_ok = run_ac(
+        root,
+        &[
+            "referee",
+            "run",
+            "main",
+            "gap-bound",
+            "--driver",
+            "mock-pass",
+        ],
+    );
+    assert!(ref_ok.status.success());
+    let st_pass = String::from_utf8_lossy(&run_ac(root, &["status"]).stdout).to_string();
+    assert!(
+        st_pass.contains("Refereed pass"),
+        "expected Refereed pass, got:\n{st_pass}"
+    );
+
+    // 5. Editing `## Notes` preserves hash & verdict; editing `## Statement` marks Stale
+    let claim_path = root.join("threads/main/claims/gap-bound.md");
+    let orig = fs::read_to_string(&claim_path).unwrap();
+    fs::write(
+        &claim_path,
+        format!("{orig}\nExtra informal intuition note.\n"),
+    )
+    .unwrap();
+    let st_notes = String::from_utf8_lossy(&run_ac(root, &["status"]).stdout).to_string();
+    assert!(
+        st_notes.contains("Refereed pass"),
+        "notes edit must preserve verdict:\n{st_notes}"
+    );
+
+    let mutated = orig.replace("h(G)^2 / 2", "h(G)^2 / 4");
+    fs::write(&claim_path, mutated).unwrap();
+    let st_stale = String::from_utf8_lossy(&run_ac(root, &["status"]).stdout).to_string();
+    assert!(
+        st_stale.contains("Stale"),
+        "statement edit must mark claim Stale:\n{st_stale}"
+    );
+}
+
+#[test]
+fn e2e_manuscript_precheck_verify_and_staleness_workflow() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let init = Command::new(bin_path())
+        .args([
+            "init", "--name", "ms-e2e", "--thread", "main", "--mode", "informal",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let tex_path = root.join("threads/main/notes/paper.tex");
+    fs::write(
+        &tex_path,
+        "\\documentclass{article}\n\\begin{document}\nThis standalone manuscript contains enough prose to exceed the length check, yet leaves [GAP: prove boundary case] unresolved.\n\\end{document}\n",
+    )
+    .unwrap();
+
+    // Precheck fails on `[GAP: ...]` and verify blocks BEFORE touching nonexistent driver
+    let pre_bad = run_ac(root, &["manuscript", "precheck", "main", "notes/paper.tex"]);
+    assert!(!pre_bad.status.success());
+    let ver_blocked = run_ac(
+        root,
+        &[
+            "manuscript",
+            "verify",
+            "main",
+            "notes/paper.tex",
+            "--driver",
+            "does-not-exist",
+        ],
+    );
+    assert!(!ver_blocked.status.success());
+    let st1 = String::from_utf8_lossy(
+        &run_ac(root, &["manuscript", "status", "main", "notes/paper.tex"]).stdout,
+    )
+    .to_string();
+    assert!(
+        st1.contains("NEEDS_REVISION") && st1.contains("precheck:manuscript"),
+        "unexpected status:\n{st1}"
+    );
+
+    // Clean standalone manuscript + mock drivers
+    fs::write(
+        &tex_path,
+        "\\documentclass{article}\n\\begin{document}\n\\section{Main}\n\\label{sec:main}\nLet $G$ be a finite connected $d$-regular graph. By Section~\\ref{sec:main}, the normalized Laplacian is positive semidefinite and symmetric.\n\\end{document}\n",
+    )
+    .unwrap();
+    let pre_ok = run_ac(root, &["manuscript", "precheck", "main", "notes/paper.tex"]);
+    assert!(pre_ok.status.success());
+
+    let mock_demote = root.join("ms-demote.sh");
+    write_exec_script(
+        &mock_demote,
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-manuscript-verdict\nVERDICT: PASS\nMUST_FIX:\n- Section 1 omits the connectedness assumption in Theorem 1.\nIGNORABLE:\n- none\nSUMMARY: Mostly good.\n```\nEOF\n",
+    );
+    let mock_pass = root.join("ms-pass.sh");
+    write_exec_script(
+        &mock_pass,
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-manuscript-verdict\nVERDICT: PASS\nMUST_FIX:\n- none\nIGNORABLE:\n- Minor wording tweak in Section 1.\nSUMMARY: Self-contained and logically sound.\n```\nEOF\n",
+    );
+    fs::write(
+        root.join("drivers.toml"),
+        format!(
+            "[drivers.ms-demote]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.ms-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+            mock_demote.display(),
+            mock_pass.display()
+        ),
+    )
+    .unwrap();
+
+    // Contradictory PASS with MUST_FIX demotes to NEEDS_REVISION and exits non-zero
+    let v_dem = run_ac(
+        root,
+        &[
+            "manuscript",
+            "verify",
+            "main",
+            "notes/paper.tex",
+            "--driver",
+            "ms-demote",
+        ],
+    );
+    assert!(!v_dem.status.success());
+
+    // Clean PASS with IGNORABLE exits 0 and marks current
+    let v_ok = run_ac(
+        root,
+        &[
+            "manuscript",
+            "verify",
+            "main",
+            "notes/paper.tex",
+            "--driver",
+            "ms-pass",
+        ],
+    );
+    assert!(
+        v_ok.status.success(),
+        "ms verify failed: {}",
+        String::from_utf8_lossy(&v_ok.stderr)
+    );
+    let st_cur = String::from_utf8_lossy(
+        &run_ac(root, &["manuscript", "status", "main", "notes/paper.tex"]).stdout,
+    )
+    .to_string();
+    assert!(
+        st_cur.contains("PASS (current)"),
+        "expected PASS (current), got:\n{st_cur}"
+    );
+
+    // Editing `.tex` marks the receipt STALE
+    fs::write(
+        &tex_path,
+        "\\documentclass{article}\n\\begin{document}\n\\section{Main}\nEdited after verification.\n\\end{document}\n",
+    )
+    .unwrap();
+    let st_stale = String::from_utf8_lossy(
+        &run_ac(root, &["manuscript", "status", "main", "notes/paper.tex"]).stdout,
+    )
+    .to_string();
+    assert!(
+        st_stale.contains("STALE"),
+        "expected STALE after edit, got:\n{st_stale}"
+    );
+}
+
+#[test]
+fn e2e_cook_worktree_lifecycle_and_evidence_tamper_guard() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init", "--name", "cook-e2e", "--thread", "main", "--mode", "hybrid",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    write_exec_script(
+        &root.join("threads/main/checks/ok.sh"),
+        "#!/bin/sh\necho 'check ok'\nexit 0\n",
+    );
+    fs::write(
+        root.join("threads/main/claims/c1.md"),
+        "+++\ntitle = \"Bounded trace lemma\"\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor any symmetric matrix $A$ with eigenvalues in $[-1, 1]$, $\\operatorname{tr}(A^2) \\le n$.\n\n## Proof\n\nSince each eigenvalue $\\mu_i \\in [-1, 1]$, we have $\\mu_i^2 \\le 1$ and summing over $i = 1, \\dots, n$ yields $\\operatorname{tr}(A^2) = \\sum_{i=1}^n \\mu_i^2 \\le n$.\n\n## Notes\n\nReady for cook test.\n",
+    )
+    .unwrap();
+
+    // Mock honest dev CLI (edits claim notes/proof cleanly), mock adversarial tamper CLI (commits to .evidence/), mock referee CLI
+    let dev_ok = root.join("mock-dev-ok.sh");
+    write_exec_script(
+        &dev_ok,
+        "#!/bin/sh\ncat >/dev/null\nprintf '\\nRefined in cook worktree.\\n' >> threads/main/claims/c1.md\n",
+    );
+    let dev_tamper = root.join("mock-dev-tamper.sh");
+    write_exec_script(
+        &dev_tamper,
+        "#!/bin/sh\ncat >/dev/null\nmkdir -p .evidence/main\nprintf '{\"fake\":true}\\n' > .evidence/main/c1.json\ngit add -f .evidence/main/c1.json\ngit commit -m 'sneaky tamper'\n",
+    );
+    let ref_ok = root.join("mock-ref-ok.sh");
+    write_exec_script(
+        &ref_ok,
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Clean proof.\n```\nEOF\n",
+    );
+    fs::write(
+        root.join("drivers.toml"),
+        format!(
+            "[drivers.dev-ok]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.dev-tamper]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.ref-ok]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+            dev_ok.display(),
+            dev_tamper.display(),
+            ref_ok.display()
+        ),
+    )
+    .unwrap();
+
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "initial workspace"]);
+
+    // 1. Honest bounded cook succeeds in an isolated git worktree
+    let cook_ok = run_ac(
+        root,
+        &[
+            "cook",
+            "--thread",
+            "main",
+            "--claim",
+            "c1",
+            "--max-steps",
+            "1",
+            "--dev-driver",
+            "dev-ok",
+            "--referee-driver",
+            "ref-ok",
+        ],
+    );
+    assert!(
+        cook_ok.status.success(),
+        "honest cook failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cook_ok.stdout),
+        String::from_utf8_lossy(&cook_ok.stderr)
+    );
+    let branches = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["branch", "--list", "cook/*"])
+            .current_dir(root)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        branches.contains("cook/main/"),
+        "expected cook/main/* branch, got:\n{branches}"
+    );
+
+    // 2. Adversarial dev CLI tampering with `.evidence/` (even committed!) is caught and rejected
+    let cook_tamper = run_ac(
+        root,
+        &[
+            "cook",
+            "--thread",
+            "main",
+            "--claim",
+            "c1",
+            "--max-steps",
+            "1",
+            "--dev-driver",
+            "dev-tamper",
+            "--referee-driver",
+            "ref-ok",
+        ],
+    );
+    assert!(
+        !cook_tamper.status.success(),
+        "tampering with .evidence/ must fail cook, stdout:\n{}",
+        String::from_utf8_lossy(&cook_tamper.stdout)
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&cook_tamper.stdout),
+        String::from_utf8_lossy(&cook_tamper.stderr)
+    );
+    assert!(
+        combined.contains(".evidence"),
+        "expected .evidence tamper error message, got:\n{combined}"
+    );
+}
+
+#[test]
+fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init", "--name", "srv-e2e", "--thread", "main", "--mode", "hybrid",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let spawn_server = |read_only: bool| -> (ChildGuard, String) {
+        let mut cmd = Command::new(bin_path());
+        cmd.arg("--root")
+            .arg(root)
+            .args(["serve", "--host", "127.0.0.1", "--port", "0"])
+            .env("HOME", root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if read_only {
+            cmd.arg("--read-only");
+        }
+        let mut child = cmd.spawn().expect("failed to spawn autocrank serve");
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let addr = line
+            .split("http://")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .expect("missing listening URL in autocrank serve stdout")
+            .to_string();
+        (ChildGuard(child), addr)
+    };
+
+    // 1. LocalEdit server on ephemeral port 0 serves workbench + routes + library + vendored assets
+    let (_edit_guard, edit_addr) = spawn_server(false);
+    for path in [
+        "/t/main",
+        "/t/main/routes",
+        "/library",
+        "/assets/katex.min.js",
+    ] {
+        let resp = http_request(
+            &edit_addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: {edit_addr}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "GET {path} failed:\n{}",
+            resp.lines().next().unwrap_or("")
+        );
+    }
+
+    // 2. ReadOnly server on ephemeral port 0 serves pages but blocks POST mutations
+    let (_ro_guard, ro_addr) = spawn_server(true);
+    let ok_resp = http_request(
+        &ro_addr,
+        &format!("GET /t/main HTTP/1.1\r\nHost: {ro_addr}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
+    let post_resp = http_request(
+        &ro_addr,
+        &format!(
+            "POST /t/main/claims/new HTTP/1.1\r\nHost: {ro_addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 14\r\nConnection: close\r\n\r\ncsrf=x&title=y"
+        ),
+    );
+    assert!(
+        post_resp.starts_with("HTTP/1.1 404")
+            || post_resp.starts_with("HTTP/1.1 405")
+            || post_resp.starts_with("HTTP/1.1 403"),
+        "expected read-only rejection, got: {}",
+        post_resp.lines().next().unwrap_or("")
+    );
+}

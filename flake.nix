@@ -65,6 +65,35 @@
         default = autocrank;
       });
 
+      checks = forAllSystems (system: pkgs: {
+        autocrank = self.packages.${system}.autocrank;
+        fmt = pkgs.runCommand "autocrank-fmt-check" {
+          nativeBuildInputs = [ pkgs.rustfmt ];
+        } ''
+          cd ${self}
+          rustfmt --edition 2024 --check src/*.rs src/web/*.rs tests/*.rs
+          mkdir -p $out
+        '';
+        clippy = pkgs.rustPlatform.buildRustPackage {
+          pname = "autocrank-clippy";
+          version = "0.1.0";
+          src = self;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+          };
+          nativeBuildInputs = [ pkgs.clippy pkgs.git ];
+          buildPhase = ''
+            runHook preBuild
+            cargo clippy --offline --all-targets -- -D warnings
+            runHook postBuild
+          '';
+          installPhase = ''
+            mkdir -p $out
+          '';
+          doCheck = false;
+        };
+      });
+
       apps = forAllSystems (system: _pkgs: {
         default = {
           type = "app";

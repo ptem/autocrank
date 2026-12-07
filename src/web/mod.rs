@@ -246,11 +246,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 pub async fn serve(root: PathBuf, host: &str, port: u16, mode: AccessMode) -> Result<()> {
+    let bind_addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let actual_port = listener.local_addr()?.port();
     let csrf_token = generate_csrf_token();
     let allowed_hosts = vec![
-        format!("{host}:{port}"),
-        format!("localhost:{port}"),
-        format!("127.0.0.1:{port}"),
+        format!("{host}:{actual_port}"),
+        format!("localhost:{actual_port}"),
+        format!("127.0.0.1:{actual_port}"),
     ];
     let state = Arc::new(AppState {
         root: root.canonicalize()?,
@@ -262,16 +265,15 @@ pub async fn serve(root: PathBuf, host: &str, port: u16, mode: AccessMode) -> Re
     });
 
     let app = build_router(state);
-    let addr = format!("{host}:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!(
-        "autocrank server listening on http://{addr} ({})",
+        "autocrank server listening on http://{host}:{actual_port} ({})",
         if mode.is_read_only() {
             "READ-ONLY"
         } else {
             "local edit + CSRF protected"
         }
     );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -2247,5 +2249,266 @@ mod tests {
         assert!(nhtml.contains("Manuscript seam audit"));
         assert!(nhtml.contains("NEEDS_REVISION"));
         assert!(nhtml.contains("unfinished_marker"));
+    }
+
+    #[tokio::test]
+    async fn offline_contract_and_html_invariants_hold_across_pages() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(dir.path(), "t1", "c1", "Spectral gap claim").unwrap();
+        fs::write(
+            dir.path().join("threads/t1/conventions.toml"),
+            "[symbols.lap]\nsymbol = '$\\mathcal{L}_G$'\ndefinition = 'Normalized Laplacian'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/claims/c1.md"),
+            "+++\ntitle = \"Spectral gap claim\"\nconventions = [\"lap\"]\n+++\n\n## Statement\n\n$\\lambda_1(\\mathcal{L}_G) > 0$.\n\n## Proof\n\nDirect bound.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/notes/draft.tex"),
+            "\\begin{document}\nUncompiled draft without a PDF file yet.\n\\end{document}\n",
+        )
+        .unwrap();
+        let pdf_src = dir.path().join("book.pdf");
+        fs::write(&pdf_src, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
+        crate::library::add_local_pdf(
+            dir.path(),
+            &pdf_src,
+            Some("Book (1990)"),
+            Some("book-1990"),
+            false,
+        )
+        .await
+        .unwrap();
+        crate::library::create_excerpt(
+            dir.path(),
+            "book-1990",
+            "Theorem 1",
+            Some("1"),
+            Some(1),
+            ExcerptStatus::OcrUnverified,
+        )
+        .unwrap();
+
+        // Embedded CSS must never pull external stylesheets or fonts
+        let css_lower = assets::APP_CSS.to_ascii_lowercase();
+        assert!(
+            !css_lower.contains("http://") && !css_lower.contains("https://"),
+            "assets/app.css must remain 100% offline (no external URLs)"
+        );
+
+        let st = Arc::new(AppState {
+            root: dir.path().canonicalize().unwrap(),
+            mode: AccessMode::LocalEdit,
+            csrf_token: "tok".into(),
+            allowed_hosts: vec!["127.0.0.1:8765".into()],
+            evidence_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        });
+        let app = build_router(st);
+
+        let pages = [
+            "/t/t1",
+            "/t/t1/c/c1",
+            "/t/t1/notes",
+            "/t/t1/notes?file=draft.tex",
+            "/t/t1/routes",
+            "/t/t1/ledger",
+            "/t/t1/runs",
+            "/library",
+            "/library/book-1990",
+            "/library/book-1990/e/theorem-1",
+        ];
+
+        for uri in pages {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", "127.0.0.1:8765")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "page failed: {uri}");
+            let html = String::from_utf8(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            let lower = html.to_ascii_lowercase();
+
+            // 1. Offline asset contract: zero external <script src="http..."> or <link href="http...">
+            assert!(
+                !lower.contains(r#"<script src="http"#)
+                    && !lower.contains(r#"<link rel="stylesheet" href="http"#),
+                "external CDN asset leaked on {uri}"
+            );
+
+            // 2. Valid inline nesting: no <p> inside <span class="conv-chip">
+            for seg in html.split(r#"class="conv-chip""#).skip(1) {
+                let chip_inner = seg.split("</span>").next().unwrap_or("");
+                assert!(
+                    !chip_inner.contains("<p>"),
+                    "invalid <p> inside .conv-chip on {uri}: {chip_inner}"
+                );
+            }
+
+            // 3. Every internal <iframe src="/..."> must resolve to HTTP 200 (never a 404 black void)
+            let mut rest = html.as_str();
+            while let Some(idx) = rest.find("<iframe ") {
+                let tag_end = rest[idx..].find('>').map(|e| idx + e).unwrap_or(rest.len());
+                let tag = &rest[idx..tag_end];
+                if let Some(sidx) = tag.find(r#"src=""#) {
+                    let after = &tag[sidx + 5..];
+                    if let Some(qend) = after.find('"') {
+                        let raw_src = &after[..qend];
+                        let clean_src = raw_src.split('#').next().unwrap_or(raw_src);
+                        if clean_src.starts_with('/') {
+                            let ir = app
+                                .clone()
+                                .oneshot(
+                                    Request::builder()
+                                        .uri(clean_src)
+                                        .header("host", "127.0.0.1:8765")
+                                        .body(Body::empty())
+                                        .unwrap(),
+                                )
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                ir.status(),
+                                StatusCode::OK,
+                                "broken iframe `{raw_src}` on page `{uri}`"
+                            );
+                        }
+                    }
+                }
+                rest = &rest[tag_end..];
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+        let pdf_src = dir.path().join("book.pdf");
+        fs::write(&pdf_src, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
+        crate::library::add_local_pdf(
+            dir.path(),
+            &pdf_src,
+            Some("Book (1990)"),
+            Some("book-1990"),
+            false,
+        )
+        .await
+        .unwrap();
+        crate::library::create_excerpt(
+            dir.path(),
+            "book-1990",
+            "Theorem 1",
+            Some("1"),
+            Some(1),
+            ExcerptStatus::OcrUnverified,
+        )
+        .unwrap();
+
+        let ro_st = Arc::new(AppState {
+            root: dir.path().canonicalize().unwrap(),
+            mode: AccessMode::ReadOnly,
+            csrf_token: String::new(),
+            allowed_hosts: vec![],
+            evidence_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        });
+        let ro_app = build_router(ro_st);
+
+        // 1. Zero `<form method="post"` rendered on any read-only page
+        for uri in [
+            "/t/t1",
+            "/t/t1/c/c1",
+            "/t/t1/notes",
+            "/t/t1/routes",
+            "/t/t1/ledger",
+            "/library",
+            "/library/book-1990",
+            "/library/book-1990/e/theorem-1",
+        ] {
+            let resp = ro_app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "ro page failed: {uri}");
+            let html = String::from_utf8(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap()
+            .to_ascii_lowercase();
+            assert!(
+                !html.contains(r#"method="post""#),
+                "read-only page `{uri}` unexpectedly rendered a POST form"
+            );
+        }
+
+        // 2. Every mutating route is unregistered (404/405/403) in ReadOnly mode
+        let mutating_posts = [
+            "/threads/new",
+            "/library/add-arxiv",
+            "/library/book-1990/excerpts/new",
+            "/library/book-1990/e/theorem-1/save",
+            "/library/book-1990/e/theorem-1/verify",
+            "/t/t1/claims/new",
+            "/t/t1/notes/new",
+            "/t/t1/routes/add",
+            "/t/t1/routes/update",
+            "/t/t1/c/c1/save",
+            "/t/t1/c/c1/links",
+            "/t/t1/c/c1/run-check",
+            "/t/t1/c/c1/run-referee",
+            "/t/t1/c/c1/referee",
+            "/t/t1/c/c1/verify",
+            "/t/t1/notes/save",
+            "/t/t1/manuscript/verify",
+            "/t/t1/compile-pdf",
+            "/t/t1/cook",
+        ];
+        for uri in mutating_posts {
+            let resp = ro_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from("csrf="))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::FORBIDDEN
+                ),
+                "mutating route `{uri}` was not blocked in ReadOnly mode (got {})",
+                resp.status()
+            );
+        }
     }
 }
