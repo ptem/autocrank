@@ -199,7 +199,7 @@ pub fn page_shell(
       if (hidden) shell.setAttribute(attr, "1");
       else shell.removeAttribute(attr);
       document.querySelectorAll("[data-rail-btn='" + side + "']").forEach(function (b) {{
-        b.classList.toggle("active", !hidden);
+        b.setAttribute("aria-expanded", hidden ? "false" : "true");
       }});
       if (persist) {{
         try {{ localStorage.setItem("autocrank_hide_" + side, hidden ? "1" : "0"); }} catch (_) {{}}
@@ -272,6 +272,19 @@ pub fn page_shell(
           window.AUTOCRANK_DIRTY = false;
           if (typeof form.requestSubmit === "function") form.requestSubmit();
           else form.submit();
+        }}
+        return;
+      }}
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "[" || e.key === "]")) {{
+        var t = e.target;
+        var tag = t && t.tagName ? t.tagName.toUpperCase() : "";
+        var dlg = document.getElementById("unlink-dialog");
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable) || (dlg && dlg.open)) {{
+          return;
+        }}
+        if (document.querySelector(".shell-3col")) {{
+          e.preventDefault();
+          toggleRail(e.key === "[" ? "left" : "right");
         }}
       }}
     }});
@@ -769,16 +782,10 @@ pub fn render_claim_workbench(
     };
 
     let view_toggle = if mode.is_static_export() {
-        r#"<div class="head-controls">
-  <button type="button" class="rail-toggle active" data-rail-btn="left" onclick="toggleRail('left')" title="Toggle claims rail">Claims</button>
-  <button type="button" class="rail-toggle active" data-rail-btn="right" onclick="toggleRail('right')" title="Toggle inspector rail">Inspector</button>
-</div>"#
-            .to_string()
+        String::new()
     } else if mode.is_read_only() {
         format!(
             r##"<div class="head-controls">
-  <button type="button" class="rail-toggle active" data-rail-btn="left" onclick="toggleRail('left')" title="Toggle claims rail">Claims</button>
-  <button type="button" class="rail-toggle active" data-rail-btn="right" onclick="toggleRail('right')" title="Toggle inspector rail">Inspector</button>
   <div class="seg" aria-label="View mode">
     <button type="button" data-mode-btn="preview" class="active" onclick="setViewMode('preview', false)">Preview</button>
     <button type="button" data-mode-btn="diff" onclick="setViewMode('diff', false)" hx-get="/t/{slug}/c/{cid}/diff" hx-target="#claim-diff-body" hx-swap="innerHTML">Diff</button>
@@ -788,8 +795,6 @@ pub fn render_claim_workbench(
     } else {
         format!(
             r##"<div class="head-controls">
-  <button type="button" class="rail-toggle active" data-rail-btn="left" onclick="toggleRail('left')" title="Toggle claims rail">Claims</button>
-  <button type="button" class="rail-toggle active" data-rail-btn="right" onclick="toggleRail('right')" title="Toggle inspector rail">Inspector</button>
   <div class="seg" aria-label="Editor layout">
     <button type="button" data-mode-btn="split" class="active" onclick="setViewMode('split')">Split</button>
     <button type="button" data-mode-btn="preview" onclick="setViewMode('preview')">Preview</button>
@@ -841,6 +846,8 @@ pub fn render_claim_workbench(
 
     let center_pane = format!(
         r#"<section class="center-pane">
+  <button type="button" class="rail-edge rail-edge-left" data-rail-btn="left" onclick="toggleRail('left')" aria-label="Toggle claims sidebar" title="Toggle claims sidebar ([)"><span aria-hidden="true">&#8249;</span></button>
+  <button type="button" class="rail-edge rail-edge-right" data-rail-btn="right" onclick="toggleRail('right')" aria-label="Toggle inspector sidebar" title="Toggle inspector sidebar (])"><span aria-hidden="true">&#8250;</span></button>
   <div class="center-head">
     <div style="min-width:0">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:2px">
@@ -1930,14 +1937,12 @@ pub fn render_notes_workbench(
         r#"<div class="shell-3col">
   {left_rail}
   <section class="center-pane">
+    <button type="button" class="rail-edge rail-edge-left" data-rail-btn="left" onclick="toggleRail('left')" aria-label="Toggle claims sidebar" title="Toggle claims sidebar ([)"><span aria-hidden="true">&#8249;</span></button>
+    <button type="button" class="rail-edge rail-edge-right" data-rail-btn="right" onclick="toggleRail('right')" aria-label="Toggle inspector sidebar" title="Toggle inspector sidebar (])"><span aria-hidden="true">&#8250;</span></button>
     <div class="center-head">
       <div>
         <div class="small muted">Outside Merkle state machine</div>
         <h1>{title_esc}</h1>
-      </div>
-      <div class="head-controls">
-        <button type="button" class="rail-toggle active" data-rail-btn="left" onclick="toggleRail('left')" title="Toggle claims rail">Claims</button>
-        <button type="button" class="rail-toggle active" data-rail-btn="right" onclick="toggleRail('right')" title="Toggle inspector rail">Inspector</button>
       </div>
     </div>
     <div id="sync-banner" class="sync-banner">

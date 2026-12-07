@@ -194,17 +194,64 @@ code, pre, textarea.code-ed {
   flex-wrap: wrap;
 }
 
-.rail-toggle {
-  padding: 4px 8px;
-  font-size: 12.5px;
-  color: var(--muted);
-  background: transparent;
+/* Quiet left/right sidebar edge handles pinned to the center-pane borders */
+.rail-edge {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 20;
+  width: 16px;
+  height: 56px;
+  padding: 0;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  background: var(--surface);
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.14;
+  transition: opacity 150ms ease-out, background-color 150ms ease-out, color 150ms ease-out;
 }
-.rail-toggle.active {
-  color: var(--fg);
-  background: var(--accent-bg);
+.rail-edge:hover,
+.rail-edge:focus-visible {
+  opacity: 1;
+  color: var(--text);
+  background: var(--surface-2, var(--surface));
+}
+.rail-edge-left {
+  left: 0;
+  border-left: 0;
+  border-radius: 0 6px 6px 0;
+}
+.rail-edge-right {
+  right: 0;
+  border-right: 0;
+  border-radius: 6px 0 0 6px;
+}
+.rail-edge span {
+  display: inline-block;
+  transition: transform 150ms ease-out;
+}
+.shell-3col[data-hide-left="1"] .rail-edge-left,
+.shell-3col[data-hide-right="1"] .rail-edge-right {
+  opacity: 0.6;
+}
+.shell-3col[data-hide-left="1"] .rail-edge-left:hover,
+.shell-3col[data-hide-right="1"] .rail-edge-right:hover {
+  opacity: 1;
+}
+.shell-3col[data-hide-left="1"] .rail-edge-left span,
+.shell-3col[data-hide-right="1"] .rail-edge-right span {
+  transform: rotate(180deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .rail-edge,
+  .rail-edge span {
+    transition: none;
+  }
 }
 
 .copy-slug {
@@ -513,6 +560,7 @@ tr[id^="conv-"]:target {
 }
 
 .center-pane {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -997,6 +1045,7 @@ pre.log-out {
   .shell-3col { grid-template-columns: 1fr; overflow: visible; }
   .shell-3col[data-hide-left="1"] > .left-rail,
   .shell-3col[data-hide-right="1"] > .right-rail { display: none; }
+  .rail-edge { display: none; }
   .left-rail { border-right: 0; border-bottom: 1px solid var(--border); max-height: 300px; }
   .right-rail { border-left: 0; border-top: 1px solid var(--border); }
   .split-workspace { grid-template-columns: 1fr; }
