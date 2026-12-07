@@ -206,7 +206,16 @@ pub fn compose_prompt(
     if !thread.conventions.symbols.is_empty() {
         out.push_str("## Thread conventions (do not deviate silently)\n");
         for (k, cv) in &thread.conventions.symbols {
-            out.push_str(&format!("- `{k}` ({}): {}\n", cv.symbol, cv.definition));
+            let src = cv
+                .source_notation
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" [source notation: {}]", s.trim()))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{k}` ({}): {}{src}\n",
+                cv.symbol, cv.definition
+            ));
         }
         out.push('\n');
     }

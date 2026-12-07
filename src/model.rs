@@ -91,6 +91,9 @@ pub struct Convention {
     /// Optional KaTeX macro expansion, e.g. `katex_macro = ["\\cO", "\\mathcal{O}"]`.
     #[serde(default)]
     pub katex_macro: Option<(String, String)>,
+    /// Optional source-paper notation mapping (e.g. `source_notation = "D/E in kott5 §8"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_notation: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -162,6 +165,9 @@ pub struct LibrarySource {
     pub arxiv_id: Option<String>,
     #[serde(default)]
     pub doi: Option<String>,
+    /// Optional canonical download URL for non-arXiv PDFs (enables `autocrank source fetch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(default)]
     pub ref_note: String,
     /// Relative path inside `library/` (e.g. `blobs/2412.04241.pdf`), git-ignored.

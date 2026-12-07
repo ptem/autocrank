@@ -1301,9 +1301,17 @@ pub fn render_claim_workbench(
         for k in &doc.frontmatter.conventions {
             let rm = make_remove_btn("conventions", k);
             if let Some(cv) = td.conventions.symbols.get(k) {
+                let tooltip = match cv
+                    .source_notation
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(sn) => format!("{} [source: {}]", cv.definition, sn.trim()),
+                    None => cv.definition.clone(),
+                };
                 deps_html.push_str(&format!(
                     r#"<span class="conv-chip" title="{def}">{sym}{rm}</span>"#,
-                    def = escape_html(&cv.definition),
+                    def = escape_html(&tooltip),
                     sym = escape_html(&cv.symbol),
                 ));
             } else {
@@ -1814,11 +1822,22 @@ pub fn render_ledger_page(
             .as_ref()
             .map(|(k, v)| format!("<code>{} &rarr; {}</code>", escape_html(k), escape_html(v)))
             .unwrap_or_else(|| r#"<span class="muted">None</span>"#.into());
+        let src_note_html = cv
+            .source_notation
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                format!(
+                    r#"<div class="small muted" style="margin-top:4px">Source notation: {}</div>"#,
+                    render_markdown_with_math(s.trim())
+                )
+            })
+            .unwrap_or_default();
         conv_rows.push_str(&format!(
             r#"<tr>
   <td><code>{k}</code></td>
   <td>{sym}</td>
-  <td>{def}</td>
+  <td>{def}{src_note_html}</td>
   <td>{macro_col}</td>
   <td class="muted">{used}</td>
 </tr>"#,
@@ -2659,13 +2678,24 @@ pub fn render_library_page(
         } else {
             r#"<div style="padding:28px" class="muted">No PDF blob present locally. Run <code>autocrank source fetch</code> for arXiv entries.</div>"#.to_string()
         };
+        let url_link = src
+            .url
+            .as_deref()
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .map(|u| {
+                format!(
+                    r#" &middot; <a href="{u}" target="_blank" rel="noopener">Source URL</a>"#,
+                    u = escape_html(u)
+                )
+            })
+            .unwrap_or_default();
         format!(
             r#"<section class="center-pane">
   <div class="center-head">
     <div>
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:2px">
         <span class="badge {bcls}">{prov}</span>
-        <span class="small muted"><code>{sid_esc}</code>{tex_tag}</span>
+        <span class="small muted"><code>{sid_esc}</code>{tex_tag}{url_link}</span>
       </div>
       <h1>{cit}</h1>
       <div class="small muted" style="margin-top:2px">{note}</div>

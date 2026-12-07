@@ -23,8 +23,8 @@ use crate::drivers::{
     DriverConfig, PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
 };
 use crate::library::{
-    add_arxiv_source, add_local_pdf, create_excerpt_with_body, find_arxiv_theorems, load_library,
-    normalize_arxiv_id, search_library, set_excerpt_status,
+    add_arxiv_source, add_local_pdf, add_url_pdf, create_excerpt_with_body, find_arxiv_theorems,
+    load_library, normalize_arxiv_id, render_pdf_pages, search_library, set_excerpt_status,
 };
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks, verify_manuscript,
@@ -235,9 +235,9 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum SourceAction {
-    /// Add an arXiv ID/URL (fetches metadata + PDF + raw .tex) or a local PDF file
+    /// Add an arXiv ID/URL, direct HTTP(S) PDF URL, or local PDF file
     Add {
-        /// arXiv ID/URL (e.g. 2412.04241) or path to a local PDF file
+        /// arXiv ID/URL (e.g. 2412.04241), direct https://...pdf URL, or path to a local PDF file
         target: String,
         #[arg(long)]
         id: Option<String>,
@@ -246,6 +246,19 @@ enum SourceAction {
         /// Symlink local PDF into library/blobs/ instead of copying
         #[arg(long)]
         symlink: bool,
+    },
+    /// Render PDF page(s) to PNG via `pdftoppm` for visual inspection of dense notation
+    RenderPage {
+        /// Library source slug
+        source: String,
+        /// Page number or range (1-indexed, e.g. `83` or `76-84`)
+        pages: String,
+        /// Output directory (defaults to `library/cache/pages/<source>`)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Render resolution in DPI (72..400)
+        #[arg(long, default_value_t = 180)]
+        dpi: u32,
     },
     /// Create a curated theorem/lemma excerpt under library/excerpts/<source>/<slug>.md
     AddExcerpt {
@@ -366,6 +379,9 @@ enum ConventionAction {
         /// Optional KaTeX macro mapping as `\\macro=\\expansion`
         #[arg(long = "macro")]
         katex_macro: Option<String>,
+        /// Optional original notation in the source paper (e.g. `D/E in kott5 §8`)
+        #[arg(long = "source-notation")]
+        source_notation: Option<String>,
     },
 }
 
@@ -841,7 +857,13 @@ async fn main() -> Result<()> {
                             .as_ref()
                             .map(|(a, b)| format!(" [macro {a} -> {b}]"))
                             .unwrap_or_default();
-                        println!("  {k:<18} {} — {}{m}", cv.symbol, cv.definition);
+                        let s = cv
+                            .source_notation
+                            .as_deref()
+                            .filter(|x| !x.trim().is_empty())
+                            .map(|x| format!(" [source: {}]", x.trim()))
+                            .unwrap_or_default();
+                        println!("  {k:<18} {} — {}{s}{m}", cv.symbol, cv.definition);
                     }
                 }
             }
@@ -851,6 +873,7 @@ async fn main() -> Result<()> {
                 symbol,
                 def,
                 katex_macro,
+                source_notation,
             } => {
                 let root = resolve_root(cli.root)?;
                 let parsed_macro = match katex_macro {
@@ -862,7 +885,15 @@ async fn main() -> Result<()> {
                     }
                     None => None,
                 };
-                add_convention(&root, &thread, &key, &symbol, &def, parsed_macro)?;
+                add_convention(
+                    &root,
+                    &thread,
+                    &key,
+                    &symbol,
+                    &def,
+                    parsed_macro,
+                    source_notation,
+                )?;
                 println!("Saved convention `{key}` in `{thread}/conventions.toml`");
             }
         },
@@ -1059,6 +1090,16 @@ async fn main() -> Result<()> {
                         entry.provenance.label(),
                         entry.citation
                     );
+                } else if target.trim().starts_with("https://")
+                    || target.trim().starts_with("http://")
+                {
+                    let (slug, entry) =
+                        add_url_pdf(&root, &target, citation.as_deref(), id.as_deref()).await?;
+                    println!(
+                        "Added URL PDF `{slug}` [{}] — {}",
+                        entry.provenance.label(),
+                        entry.citation
+                    );
                 } else {
                     let pdf_path = PathBuf::from(&target);
                     let (slug, entry) = add_local_pdf(
@@ -1074,6 +1115,22 @@ async fn main() -> Result<()> {
                         entry.provenance.label(),
                         entry.citation
                     );
+                }
+            }
+            SourceAction::RenderPage {
+                source,
+                pages,
+                out,
+                dpi,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let files = render_pdf_pages(&root, &source, &pages, out.as_deref(), dpi).await?;
+                if files.is_empty() {
+                    println!("No pages rendered for `{source}` ({pages}).");
+                } else {
+                    for f in files {
+                        println!("{}", f.display());
+                    }
                 }
             }
             SourceAction::AddExcerpt {
@@ -1172,19 +1229,25 @@ async fn main() -> Result<()> {
                 let lib = load_library(&root);
                 let mut fetched = 0usize;
                 for (slug, src) in &lib.index.sources {
+                    let missing_pdf = src
+                        .pdf_blob
+                        .as_ref()
+                        .is_none_or(|p| !root.join("library").join(p).is_file());
+                    if !missing_pdf {
+                        continue;
+                    }
                     if let Some(ref aid) = src.arxiv_id {
-                        let missing_pdf = src
-                            .pdf_blob
-                            .as_ref()
-                            .is_none_or(|p| !root.join("library").join(p).is_file());
-                        if missing_pdf {
-                            let (_, updated) = add_arxiv_source(&root, aid, Some(slug)).await?;
-                            println!(
-                                "Fetched `{slug}` (arXiv:{aid}) -> {}",
-                                updated.provenance.label()
-                            );
-                            fetched += 1;
-                        }
+                        let (_, updated) = add_arxiv_source(&root, aid, Some(slug)).await?;
+                        println!(
+                            "Fetched `{slug}` (arXiv:{aid}) -> {}",
+                            updated.provenance.label()
+                        );
+                        fetched += 1;
+                    } else if let Some(ref url) = src.url {
+                        let (_, updated) =
+                            add_url_pdf(&root, url, Some(&src.citation), Some(slug)).await?;
+                        println!("Fetched `{slug}` ({url}) -> {}", updated.provenance.label());
+                        fetched += 1;
                     }
                 }
                 println!("Done ({fetched} source(s) fetched).");

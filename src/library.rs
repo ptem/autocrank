@@ -335,6 +335,7 @@ pub async fn add_arxiv_source(
         provenance,
         arxiv_id: Some(arxiv_id.to_string()),
         doi: None,
+        url: None,
         ref_note: if has_tex {
             "arXiv PDF + raw LaTeX source fetched".into()
         } else if has_pdf {
@@ -465,6 +466,7 @@ pub async fn add_local_pdf(
         provenance,
         arxiv_id: None,
         doi: None,
+        url: None,
         ref_note: if text_cache.is_some() {
             "Local PDF indexed by page; create verified excerpts for load-bearing theorems.".into()
         } else {
@@ -479,6 +481,219 @@ pub async fn add_local_pdf(
     data.index.sources.insert(slug.clone(), entry.clone());
     save_library_index(root, &data.index)?;
     Ok((slug, entry))
+}
+
+/// Download a direct HTTP/HTTPS PDF URL into `library/blobs/`, index pages via `pdftotext`,
+/// and store its canonical URL so `autocrank source fetch` can re-hydrate it after `git clone`.
+pub async fn add_url_pdf(
+    root: &Path,
+    url: &str,
+    citation: Option<&str>,
+    explicit_id: Option<&str>,
+) -> Result<(String, LibrarySource)> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        bail!("expected an http(s):// PDF URL, got `{trimmed}`");
+    }
+    let client = reqwest::Client::builder()
+        .user_agent("autocrank/0.1 (math research workbench)")
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
+    let resp = client
+        .get(trimmed)
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch `{trimmed}`"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("HTTP {status} fetching `{trimmed}`");
+    }
+    let bytes = resp.bytes().await?;
+    if !bytes.starts_with(b"%PDF") {
+        bail!("URL `{trimmed}` did not return a PDF payload (missing `%PDF` header)");
+    }
+
+    let url_stem = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .rsplit('/')
+        .next()
+        .unwrap_or("paper")
+        .trim_end_matches(".pdf")
+        .trim_end_matches(".PDF");
+    let stem = if url_stem.is_empty() {
+        "paper"
+    } else {
+        url_stem
+    };
+
+    let lib_dir = root.join("library");
+    let blobs_dir = lib_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let mut data = load_library(root);
+    let slug = match explicit_id {
+        Some(s) if is_valid_slug(s) => s.to_string(),
+        Some(s) => slugify(s),
+        None => {
+            let base = slugify(stem);
+            if data.index.sources.contains_key(&base) {
+                unique_slug_in(&blobs_dir, &base, ".pdf")
+            } else {
+                base
+            }
+        }
+    };
+
+    let sha = sha256_bytes(&bytes);
+    let pdf_rel = format!("blobs/{slug}.pdf");
+    let dest = lib_dir.join(&pdf_rel);
+    fs::write(&dest, &bytes)?;
+
+    let text_cache = try_extract_pdf_pages(&lib_dir, &slug, &dest).await;
+    let provenance = if text_cache.is_some() {
+        SourceProvenance::LocalPdf
+    } else {
+        SourceProvenance::ScannedPdf
+    };
+
+    let entry = LibrarySource {
+        citation: citation.unwrap_or(stem).to_string(),
+        provenance,
+        arxiv_id: None,
+        doi: None,
+        url: Some(trimmed.to_string()),
+        ref_note: if text_cache.is_some() {
+            "Direct PDF downloaded & indexed by page; visually verify dense math pages via `source render-page`.".into()
+        } else {
+            "Direct PDF downloaded (unindexed/scanned); transcribe excerpts visually via `source render-page`.".into()
+        },
+        pdf_blob: Some(pdf_rel),
+        tex_dir: None,
+        text_cache,
+        sha256: Some(sha),
+    };
+
+    data.index.sources.insert(slug.clone(), entry.clone());
+    save_library_index(root, &data.index)?;
+    Ok((slug, entry))
+}
+
+/// Parse a 1-indexed page selector like `"83"` or `"76-84"` into `(first, last)`.
+pub fn parse_page_range(spec: &str) -> Result<(u32, u32)> {
+    let s = spec.trim();
+    if let Some((a, b)) = s.split_once('-') {
+        let start: u32 = a
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid start page in `{spec}`"))?;
+        let end: u32 = b
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid end page in `{spec}`"))?;
+        if start == 0 || end < start {
+            bail!("invalid page range `{spec}` (pages are 1-indexed and start <= end)");
+        }
+        Ok((start, end))
+    } else {
+        let p: u32 = s
+            .parse()
+            .with_context(|| format!("invalid page number `{spec}`"))?;
+        if p == 0 {
+            bail!("page numbers are 1-indexed (got 0)");
+        }
+        Ok((p, p))
+    }
+}
+
+/// Render selected PDF page(s) of a library source to PNG images using `pdftoppm`
+/// so dense LaTeX/subscripts can be inspected visually without `pdftotext` corruption.
+pub async fn render_pdf_pages(
+    root: &Path,
+    source_id: &str,
+    page_spec: &str,
+    out_dir: Option<&Path>,
+    dpi: u32,
+) -> Result<Vec<PathBuf>> {
+    if !is_valid_slug(source_id) {
+        bail!("invalid source id `{source_id}`");
+    }
+    let (first, last) = parse_page_range(page_spec)?;
+    if last.saturating_sub(first) > 40 {
+        bail!(
+            "refusing to render {} pages at once (max 40 per call); split the range",
+            last - first + 1
+        );
+    }
+    let lib = load_library(root);
+    let src = lib
+        .index
+        .sources
+        .get(source_id)
+        .ok_or_else(|| anyhow!("unknown library source `{source_id}`"))?;
+    let pdf_rel = src.pdf_blob.as_deref().ok_or_else(|| {
+        anyhow!("source `{source_id}` has no cached PDF blob (run `autocrank source fetch`)")
+    })?;
+    let pdf_path = safe_join(&root.join("library"), pdf_rel)?;
+    if !pdf_path.is_file() {
+        bail!(
+            "PDF blob missing at {} (run `autocrank source fetch`)",
+            pdf_path.display()
+        );
+    }
+
+    let target_dir = match out_dir {
+        Some(d) => d.to_path_buf(),
+        None => root
+            .join("library")
+            .join("cache")
+            .join("pages")
+            .join(source_id),
+    };
+    fs::create_dir_all(&target_dir)?;
+
+    let prefix = target_dir.join(format!("{source_id}-p"));
+    let out = Command::new("pdftoppm")
+        .args([
+            "-png",
+            "-r",
+            &dpi.clamp(72, 400).to_string(),
+            "-f",
+            &first.to_string(),
+            "-l",
+            &last.to_string(),
+        ])
+        .arg(&pdf_path)
+        .arg(&prefix)
+        .output()
+        .await
+        .context("failed to run `pdftoppm` (install `poppler-utils` or enter `nix develop`)")?;
+    if !out.status.success() {
+        bail!(
+            "`pdftoppm` failed (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let prefix_name = format!("{source_id}-p-");
+    let mut rendered = Vec::new();
+    for entry in fs::read_dir(&target_dir)?.filter_map(|e| e.ok()) {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(rest) = name.strip_prefix(&prefix_name)
+            && let Some(num_str) = rest.strip_suffix(".png")
+            && let Ok(pg) = num_str.parse::<u32>()
+            && pg >= first
+            && pg <= last
+        {
+            rendered.push((pg, p));
+        }
+    }
+    rendered.sort_by_key(|(pg, _)| *pg);
+    Ok(rendered.into_iter().map(|(_, p)| p).collect())
 }
 
 pub fn create_excerpt(
@@ -528,7 +743,17 @@ pub fn create_excerpt_with_body(
         status: initial_status,
     };
     let text = match body.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(b) => format!("{b}\n"),
+        Some(b) => {
+            if let Some(ctrl) = b
+                .bytes()
+                .find(|&c| c < 0x20 && !matches!(c, b'\n' | b'\r' | b'\t'))
+            {
+                bail!(
+                    "excerpt body contains ASCII control byte 0x{ctrl:02x} (common when double-quoted LaTeX like `\\beta` or `\\tau` is expanded by the shell); pass `--stdin <<'EOF'` instead"
+                );
+            }
+            format!("{b}\n")
+        }
         None => "Transcribe the exact theorem statement and hypotheses here, then verify side-by-side against the PDF page.\n".to_string(),
     };
     let content = format!("+++\n{}+++\n\n{text}", toml::to_string_pretty(&fm)?);
@@ -940,5 +1165,32 @@ mod tests {
         assert_eq!(hits[0].arxiv_id, "1910.07247");
         assert_eq!(hits[0].theorem_id, "Theorem 1");
         assert!(hits[0].theorem.contains("\\lambda_1"));
+    }
+
+    #[test]
+    fn parses_page_ranges_and_rejects_control_bytes_in_excerpts() {
+        assert_eq!(parse_page_range("83").unwrap(), (83, 83));
+        assert_eq!(parse_page_range("76-84").unwrap(), (76, 84));
+        assert!(parse_page_range("0").is_err());
+        assert!(parse_page_range("85-80").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("paper.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nfake").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(add_local_pdf(dir.path(), &pdf, None, Some("paper"), false))
+            .unwrap();
+
+        let err = create_excerpt_with_body(
+            dir.path(),
+            "paper",
+            "Lemma 1",
+            Some("1"),
+            Some(1),
+            ExcerptStatus::Draft,
+            Some("Let $\x08eta$ be a root."),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("0x08"));
     }
 }

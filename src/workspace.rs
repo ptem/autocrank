@@ -997,6 +997,7 @@ pub fn add_convention(
     symbol: &str,
     definition: &str,
     katex_macro: Option<(String, String)>,
+    source_notation: Option<String>,
 ) -> Result<()> {
     if !is_valid_slug(thread) || !is_valid_slug(key) {
         bail!("invalid thread slug `{thread}` or convention key `{key}`");
@@ -1012,12 +1013,16 @@ pub fn add_convention(
     } else {
         ConventionsFile::default()
     };
+    let clean_source = source_notation
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     cf.symbols.insert(
         key.to_string(),
         Convention {
             symbol: symbol.trim().to_string(),
             definition: definition.trim().to_string(),
             katex_macro,
+            source_notation: clean_source,
         },
     );
     let body = toml::to_string_pretty(&cf)?;
@@ -1184,7 +1189,16 @@ pub fn render_thread_context(
             out.push_str("\n### Conventions Used\n");
             for k in &doc.frontmatter.conventions {
                 if let Some(cv) = td.conventions.symbols.get(k) {
-                    out.push_str(&format!("- `{k}` ({}): {}\n", cv.symbol, cv.definition));
+                    let src = cv
+                        .source_notation
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| format!(" [source: {}]", s.trim()))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "- `{k}` ({}): {}{src}\n",
+                        cv.symbol, cv.definition
+                    ));
                 } else {
                     out.push_str(&format!("- `{k}` [UNDEFINED]\n"));
                 }
@@ -1279,7 +1293,16 @@ pub fn render_thread_context(
     if !td.conventions.symbols.is_empty() {
         out.push_str("\n## Conventions\n");
         for (k, cv) in &td.conventions.symbols {
-            out.push_str(&format!("- `{k}` ({}): {}\n", cv.symbol, cv.definition));
+            let src = cv
+                .source_notation
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" [source: {}]", s.trim()))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{k}` ({}): {}{src}\n",
+                cv.symbol, cv.definition
+            ));
         }
     }
 

@@ -138,6 +138,12 @@ fn compute_hash(
             hasher.update(canonicalize_text(&cv.symbol).as_bytes());
             hasher.update(b"|");
             hasher.update(canonicalize_text(&cv.definition).as_bytes());
+            if let Some(ref sn) = cv.source_notation
+                && !sn.trim().is_empty()
+            {
+                hasher.update(b"|SRC:");
+                hasher.update(canonicalize_text(sn).as_bytes());
+            }
         } else {
             hasher.update(b"MISSING_CONV");
         }
