@@ -98,13 +98,17 @@ code, pre, textarea.code-ed {
 }
 
 .brand {
-  font-weight: 700;
-  font-size: 17px;
-  letter-spacing: -0.01em;
+  display: inline-flex;
+  align-items: center;
   color: var(--fg);
   white-space: nowrap;
 }
 .brand:hover { text-decoration: none; }
+.brand-logo {
+  display: block;
+  height: 32px;
+  width: auto;
+}
 
 .vsep {
   width: 1px;

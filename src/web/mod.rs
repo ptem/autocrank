@@ -158,6 +158,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/library/{source}", get(library_source_handler))
         .route("/library/{source}/e/{excerpt}", get(library_excerpt_handler))
         .route("/library/pdf/{source}", get(library_pdf_handler))
+        .route("/favicon.svg", get(serve_favicon_svg))
+        .route("/apple-touch-icon.png", get(serve_apple_touch_icon))
+        .route("/assets/favicon-32.png", get(serve_favicon_png))
+        .route("/assets/wordmark.svg", get(serve_wordmark_svg))
+        .route("/assets/icon.svg", get(serve_icon_svg))
         .route("/assets/app.css", get(serve_app_css))
         .route("/assets/htmx.min.js", get(serve_htmx))
         .route("/assets/katex.min.js", get(serve_katex_js))
@@ -235,6 +240,21 @@ pub async fn serve(
 
 async fn serve_app_css() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], assets::APP_CSS)
+}
+async fn serve_favicon_svg() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/svg+xml")], assets::FAVICON_SVG)
+}
+async fn serve_favicon_png() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/png")], assets::FAVICON_PNG)
+}
+async fn serve_apple_touch_icon() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/png")], assets::APPLE_TOUCH_ICON)
+}
+async fn serve_wordmark_svg() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/svg+xml")], assets::WORDMARK_SVG)
+}
+async fn serve_icon_svg() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/svg+xml")], assets::ICON_SVG)
 }
 async fn serve_htmx() -> impl IntoResponse {
     (
@@ -1653,6 +1673,11 @@ mod tests {
 
         // 4. Vendored offline assets & inline PDF route
         for (uri, expected_ct) in [
+            ("/favicon.svg", "image/svg+xml"),
+            ("/assets/favicon-32.png", "image/png"),
+            ("/apple-touch-icon.png", "image/png"),
+            ("/assets/wordmark.svg", "image/svg+xml"),
+            ("/assets/icon.svg", "image/svg+xml"),
             ("/assets/htmx.min.js", "application/javascript"),
             ("/assets/katex.min.js", "application/javascript"),
             ("/assets/katex.min.css", "text/css"),

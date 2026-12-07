@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="autocrank favicon">
+  <defs>
+    <style>
+      .ink { fill: #18181B; }
+      @media (prefers-color-scheme: dark) {
+        .ink { fill: #F4F4F5; }
+      }
+    </style>
+  </defs>
+
+  <!-- Bolder stroke and solid cells tuned for 16px-32px browser tabs -->
+  <path
+    d="M 67.28 110.89 A 47 47 0 1 1 109.60 75.37"
+    fill="none"
+    stroke="#E85D26"
+    stroke-width="10.5"
+    stroke-linecap="round"
+  />
+  <path
+    d="M 105.6 89.2 L 122.4 74.6 L 99.6 68.4 Z"
+    fill="#E85D26"
+    stroke="#E85D26"
+    stroke-width="2.2"
+    stroke-linejoin="round"
+  />
+
+  <g class="ink" fill="#18181B">
+    <rect x="41.0" y="41.0" width="14" height="14" rx="3.2" />
+    <rect x="58.5" y="41.0" width="14" height="14" rx="3.2" />
+    <rect x="41.0" y="58.5" width="14" height="14" rx="3.2" />
+    <rect x="58.5" y="58.5" width="14" height="14" rx="3.2" />
+    <rect x="41.0" y="76.0" width="14" height="14" rx="3.2" />
+  </g>
+  <rect x="76.0" y="41.0" width="14" height="14" rx="3.2" fill="#E85D26" />
+</svg>

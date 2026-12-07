@@ -130,6 +130,9 @@ pub fn page_shell(
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{title} — autocrank</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <link rel="stylesheet" href="/assets/katex.min.css" />
   <link rel="stylesheet" href="/assets/app.css" />
   <script src="/assets/htmx.min.js" defer></script>
@@ -178,7 +181,7 @@ pub fn page_shell(
   <div class="app-frame">
     <header class="topbar">
       <div class="topbar-left">
-        <a href="/t/{slug_esc}" class="brand">autocrank</a>
+        <a href="/t/{slug_esc}" class="brand" aria-label="autocrank"><img src="/assets/wordmark.svg" alt="autocrank" class="brand-logo" /></a>
         <span class="vsep"></span>
         <select aria-label="Select thread" onchange="window.location='/t/' + encodeURIComponent(this.value)">
           {thread_opts}
