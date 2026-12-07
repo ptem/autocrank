@@ -55,10 +55,15 @@ Build with `cargo install --path .` (or `cargo build --release`) and set runner 
 AGENTS.md                        # repo-native protocol read by Antigravity / Claude Code / Codex / Gemini CLI
 CLAUDE.md                        # pointer to AGENTS.md
 project.toml                     # runners, PDF compiler, default drivers
+library/
+  index.toml                     # repo-wide papers/books catalog (citation, arxiv_id, provenance, sha256)
+  excerpts/<source>/<thm>.md     # curated theorem excerpts verified side-by-side against PDFs
+  blobs/                         # git-ignored PDFs and unpacked arXiv .tex sources
+  cache/                         # git-ignored page-indexed text caches for born-digital PDFs
 threads/<slug>/
   thread.toml                    # question, mode (informal | hybrid | formal), tools
   conventions.toml               # thread-scoped symbols and optional KaTeX macros
-  sources.toml                   # load-bearing papers/preprints with provenance
+  sources.toml                   # optional thread-local source overrides
   claims/<slug>.md               # +++ TOML frontmatter +++ plus ## Statement / ## Proof / ## Notes
   checks/<slug>.py               # falsification or sanity scripts
   formal/<slug>.lean             # optional Lean 4 proof targets
@@ -67,6 +72,8 @@ threads/<slug>/
 ```
 
 Short statements, short proofs, and scratch notes live in `.md` files and render live with KaTeX using any macros declared in `conventions.toml`. Long proofs and publishable writeups stay in standard `.tex` files; link them with `proof_file = "notes/proof.tex"` so `autocrank` hashes the `.tex` file, compiles it on demand with `-no-shell-escape`, and shows the PDF in the browser.
+
+For external papers, `autocrank source add <arxiv-id>` downloads the PDF and unpacks raw `.tex` source into git-ignored `library/blobs/`. For scanned books or local PDFs (`autocrank source add ./book.pdf`), transcribe only the specific theorems you depend on into `library/excerpts/<source>/<thm>.md`, verify them side-by-side against the PDF page in the Library view, and cite them as `sources = ["<source>#<thm>"]`.
 
 ## Drivers (`~/.config/autocrank/drivers.toml`)
 
@@ -115,6 +122,10 @@ model = "qwen2.5:32b"
 
 ```bash
 autocrank init --name demo --thread main --mode hybrid
+autocrank source add 2412.04241                    # fetches arXiv metadata, PDF, and raw .tex
+autocrank source add ./reiner-maximal-orders.pdf   # registers local/scanned PDF (git-ignored blob)
+autocrank source add-excerpt reiner-maximal-orders "Theorem 18.7" --page 176 --ocr
+autocrank source search "hereditary"               # searches excerpts, .tex sources, and PDF caches
 autocrank new-claim main "Upper bound on spectral gap"
 autocrank check
 autocrank status

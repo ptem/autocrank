@@ -1,6 +1,7 @@
 mod cook;
 mod digest;
 mod drivers;
+mod library;
 mod markdown;
 mod merkle;
 mod model;
@@ -17,6 +18,10 @@ use std::path::PathBuf;
 use crate::cook::{CookOptions, run_cook};
 use crate::digest::render_digest;
 use crate::drivers::{PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
+use crate::library::{
+    add_arxiv_source, add_local_pdf, create_excerpt, load_library, normalize_arxiv_id,
+    search_library, set_excerpt_status,
+};
 use crate::merkle::evaluate_thread;
 use crate::model::*;
 use crate::runners::{compile_pdf, run_bound_check};
@@ -157,6 +162,11 @@ enum Commands {
         #[arg(long, default_value = "anthropic-api")]
         referee_driver: String,
     },
+    /// Manage repo-wide reference library, arXiv TeX/PDF fetches, excerpts, and search
+    Source {
+        #[command(subcommand)]
+        action: SourceAction,
+    },
     /// Launch the local HTMX + offline KaTeX web workbench
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
@@ -167,6 +177,50 @@ enum Commands {
         #[arg(long)]
         read_only: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum SourceAction {
+    /// Add an arXiv ID/URL (fetches metadata + PDF + raw .tex) or a local PDF file
+    Add {
+        /// arXiv ID/URL (e.g. 2412.04241) or path to a local PDF file
+        target: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        citation: Option<String>,
+        /// Symlink local PDF into library/blobs/ instead of copying
+        #[arg(long)]
+        symlink: bool,
+    },
+    /// Create a curated theorem/lemma excerpt under library/excerpts/<source>/<slug>.md
+    AddExcerpt {
+        source: String,
+        title: String,
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(long)]
+        page: Option<u32>,
+        #[arg(long)]
+        ocr: bool,
+    },
+    /// Mark an excerpt as human-verified against the source PDF
+    VerifyExcerpt {
+        source: String,
+        excerpt: String,
+    },
+    /// Fast deterministic search across excerpts, arXiv .tex sources, and PDF page caches
+    Search {
+        query: String,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
+    /// Re-fetch missing arXiv PDF/TeX blobs listed in library/index.toml
+    Fetch,
+    /// List registered library sources and excerpts
+    List,
 }
 
 #[derive(Subcommand)]
@@ -253,7 +307,7 @@ async fn main() -> Result<()> {
                         continue;
                     }
                 }
-                let eval = evaluate_thread(td);
+                let eval = evaluate_thread(td, &ws.library);
                 for d in &eval.diagnostics {
                     eprintln!("[ERROR] {d}");
                     total_errors += 1;
@@ -281,7 +335,7 @@ async fn main() -> Result<()> {
                             continue;
                         }
                     }
-                    let eval = evaluate_thread(td);
+                    let eval = evaluate_thread(td, &ws.library);
                     out.insert(slug.clone(), serde_json::to_value(&eval.states)?);
                 }
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -292,7 +346,7 @@ async fn main() -> Result<()> {
                             continue;
                         }
                     }
-                    let eval = evaluate_thread(td);
+                    let eval = evaluate_thread(td, &ws.library);
                     println!("== Thread: {slug} ({}) ==", td.config.mode);
                     for (cid, doc) in &td.claims {
                         let st = &eval.states[cid];
@@ -403,7 +457,7 @@ async fn main() -> Result<()> {
                     }
                     None => parse_referee_output(&raw_notes)?,
                 };
-                let eval = evaluate_thread(td);
+                let eval = evaluate_thread(td, &ws.library);
                 let claim_hash = eval.states[&claim].merkle_hash.clone();
                 let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
                 ev.referee = Some(RefereeRecord {
@@ -438,7 +492,7 @@ async fn main() -> Result<()> {
                 let prompt = compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee)?;
                 let out = invoke_driver(drv, &prompt, &root).await?;
                 let (v, notes) = parse_referee_output(&out).unwrap_or((RefereeVerdict::Gap, out));
-                let eval = evaluate_thread(td);
+                let eval = evaluate_thread(td, &ws.library);
                 let claim_hash = eval.states[&claim].merkle_hash.clone();
                 let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
                 ev.referee = Some(RefereeRecord {
@@ -463,7 +517,7 @@ async fn main() -> Result<()> {
                 .threads
                 .get(&thread)
                 .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-            let eval = evaluate_thread(td);
+            let eval = evaluate_thread(td, &ws.library);
             let st = eval
                 .states
                 .get(&claim)
@@ -533,6 +587,116 @@ async fn main() -> Result<()> {
             .await?;
             println!("Cook finished on branch `{branch}`");
         }
+        Commands::Source { action } => match action {
+            SourceAction::Add {
+                target,
+                id,
+                citation,
+                symlink,
+            } => {
+                let root = resolve_root(cli.root)?;
+                if let Some(arxiv_id) = normalize_arxiv_id(&target) {
+                    let (slug, entry) = add_arxiv_source(&root, &arxiv_id, id.as_deref()).await?;
+                    println!(
+                        "Added arXiv source `{slug}` [{}] — {}",
+                        entry.provenance.label(),
+                        entry.citation
+                    );
+                } else {
+                    let pdf_path = PathBuf::from(&target);
+                    let (slug, entry) = add_local_pdf(
+                        &root,
+                        &pdf_path,
+                        citation.as_deref(),
+                        id.as_deref(),
+                        symlink,
+                    )
+                    .await?;
+                    println!(
+                        "Added local PDF `{slug}` [{}] — {}",
+                        entry.provenance.label(),
+                        entry.citation
+                    );
+                }
+            }
+            SourceAction::AddExcerpt {
+                source,
+                title,
+                pages,
+                page,
+                ocr,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let st = if ocr {
+                    ExcerptStatus::OcrUnverified
+                } else {
+                    ExcerptStatus::Draft
+                };
+                let (slug, path) =
+                    create_excerpt(&root, &source, &title, pages.as_deref(), page, st)?;
+                println!("Created excerpt `{source}#{slug}` at {}", path.display());
+            }
+            SourceAction::VerifyExcerpt { source, excerpt } => {
+                let root = resolve_root(cli.root)?;
+                set_excerpt_status(&root, &source, &excerpt, ExcerptStatus::Verified)?;
+                println!("Verified excerpt `{source}#{excerpt}`");
+            }
+            SourceAction::Search {
+                query,
+                source,
+                limit,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let hits = search_library(&root, &query, source.as_deref(), limit);
+                if hits.is_empty() {
+                    println!("No matches for `{query}`.");
+                } else {
+                    for h in hits {
+                        println!("[{}] {} ({})  {}", h.tier, h.source_id, h.location, h.snippet);
+                    }
+                }
+            }
+            SourceAction::Fetch => {
+                let root = resolve_root(cli.root)?;
+                let lib = load_library(&root);
+                let mut fetched = 0usize;
+                for (slug, src) in &lib.index.sources {
+                    if let Some(ref aid) = src.arxiv_id {
+                        let missing_pdf = src
+                            .pdf_blob
+                            .as_ref()
+                            .is_none_or(|p| !root.join("library").join(p).is_file());
+                        if missing_pdf {
+                            let (_, updated) = add_arxiv_source(&root, aid, Some(slug)).await?;
+                            println!(
+                                "Fetched `{slug}` (arXiv:{aid}) -> {}",
+                                updated.provenance.label()
+                            );
+                            fetched += 1;
+                        }
+                    }
+                }
+                println!("Done ({fetched} source(s) fetched).");
+            }
+            SourceAction::List => {
+                let root = resolve_root(cli.root)?;
+                let lib = load_library(&root);
+                if lib.index.sources.is_empty() {
+                    println!("Library is empty. Run `autocrank source add <arxiv-id|pdf>`.");
+                } else {
+                    for (slug, src) in &lib.index.sources {
+                        let ex_count = lib.excerpts.get(slug).map(|m| m.len()).unwrap_or(0);
+                        println!(
+                            "  {:<26} {:<20} ({} excerpt(s))  {}",
+                            slug,
+                            src.provenance.label(),
+                            ex_count,
+                            src.citation
+                        );
+                    }
+                }
+            }
+        },
         Commands::Serve {
             host,
             port,

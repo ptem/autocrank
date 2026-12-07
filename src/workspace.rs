@@ -1,3 +1,4 @@
+use crate::library::{LibraryData, load_library};
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ pub struct Workspace {
     pub root: PathBuf,
     pub config: ProjectConfig,
     pub threads: BTreeMap<String, ThreadData>,
+    pub library: LibraryData,
 }
 
 /// Strictly confine a relative path inside `base` (blocks `..`, root paths, and symlink escapes).
@@ -271,10 +273,13 @@ impl Workspace {
             }
         }
 
+        let library = load_library(&root);
+
         Ok(Self {
             root,
             config,
             threads,
+            library,
         })
     }
 
@@ -483,9 +488,10 @@ pub fn init_workspace(root: &Path, name: &str, thread_slug: &str, mode: Verifica
     if !gitignore.exists() {
         fs::write(
             &gitignore,
-            ".autocrank-worktrees/\n*.aux\n*.log\n*.out\n*.fls\n*.fdb_latexmk\n__pycache__/\n.lake/\n",
+            ".autocrank-worktrees/\nlibrary/blobs/\nlibrary/cache/\n*.aux\n*.log\n*.out\n*.fls\n*.fdb_latexmk\n__pycache__/\n.lake/\n",
         )?;
     }
+    fs::create_dir_all(root.join("library").join("excerpts"))?;
 
     // Generate repo-native AGENTS.md (plus CLAUDE.md pointer) so agents living in the repo
     // know the exact autocrank protocol without manual prompt copying.
@@ -524,9 +530,11 @@ pub fn default_agents_md(project_name: &str) -> String {
             before writing math. Never silently change a sign or normalization.\n\
          4. **Keep working remarks in `## Notes`:** `## Statement`, `## Proof`, and optional `proof_file`\n\
             are Merkle-hashed; `## Notes` is excluded so commentary edits do not invalidate verdicts.\n\
-         5. **Honest source provenance:** register load-bearing external papers in `sources.toml` with\n\
-            their real provenance (`local_pdf`, `opened_tex`, `abstract_only`, `unrefereed_preprint`,\n\
-            `recalled_unverified`). Never cite an unverified source as established.\n\
+         5. **Honest source provenance & excerpts:** register load-bearing papers in `library/` via\n\
+            `autocrank source add <arxiv-id|pdf>` (fetches lossless `.tex` for arXiv papers; tags scans\n\
+            `scanned_pdf`). Search locally with `autocrank source search <query>`. For load-bearing\n\
+            theorems, transcribe exact statements into `library/excerpts/<source>/<thm>.md` via\n\
+            `autocrank source add-excerpt` and cite them as `sources = [\"<source>#<thm>\"]`.\n\
          6. **Separate check scopes:** tag scripts in claim frontmatter as `falsification` (attacks the\n\
             claim), `sanity` (auxiliary non-proving check), or `formal_proof` (Lean 4 target).\n\n\
          ## Role workflows\n\n\
@@ -584,11 +592,12 @@ pub fn create_thread(
     fs::write(
         tdir.join("conventions.toml"),
         "# Thread-scoped notation and conventions. Duplicate symbol keys fail parsing.\n\
+         # Use single-quoted TOML literal strings ('...') for raw LaTeX backslashes.\n\
          # Example:\n\
          # [symbols.q_param]\n\
-         # symbol = \"$q$\"\n\
-         # definition = \"Fix your exact normalization here.\"\n\
-         # katex_macro = [\"\\\\cO\", \"\\\\mathcal{O}\"]\n\n\
+         # symbol = '$q$'\n\
+         # definition = 'Fix your exact normalization here.'\n\
+         # katex_macro = ['\\cO', '\\mathcal{O}']\n\n\
          [symbols]\n",
     )?;
 
@@ -699,6 +708,53 @@ pub fn create_note(root: &Path, thread: &str, name: &str) -> Result<(String, Pat
     };
     fs::write(&path, content)?;
     Ok((fname, path))
+}
+
+/// Safely add or remove an entry in a claim's frontmatter array (`deps`, `sources`, or `conventions`)
+/// while preserving the claim markdown body verbatim.
+pub fn update_claim_link(
+    root: &Path,
+    thread: &str,
+    claim: &str,
+    field: &str,
+    value: &str,
+    add: bool,
+) -> Result<()> {
+    if !is_valid_slug(thread) || !is_valid_slug(claim) {
+        bail!("invalid thread or claim slug");
+    }
+    let val = value.trim();
+    if val.is_empty() {
+        bail!("link value cannot be empty");
+    }
+    let path = root
+        .join("threads")
+        .join(thread)
+        .join("claims")
+        .join(format!("{claim}.md"));
+    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let (mut fm, body) = split_frontmatter(&raw)?;
+    let list = match field {
+        "deps" => {
+            if add && val == claim {
+                bail!("claim cannot depend on itself");
+            }
+            &mut fm.deps
+        }
+        "sources" => &mut fm.sources,
+        "conventions" => &mut fm.conventions,
+        _ => bail!("unsupported link field `{field}`"),
+    };
+    if add {
+        if !list.iter().any(|x| x == val) {
+            list.push(val.to_string());
+        }
+    } else {
+        list.retain(|x| x != val);
+    }
+    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
+    fs::write(&path, updated)?;
+    Ok(())
 }
 
 #[cfg(test)]

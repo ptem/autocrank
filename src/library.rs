@@ -1,0 +1,760 @@
+use crate::merkle::sha256_bytes;
+use crate::model::*;
+use crate::workspace::{is_valid_slug, safe_join, slugify, unique_slug_in};
+use anyhow::{Context, Result, anyhow, bail};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+#[derive(Debug, Clone, Default)]
+pub struct LibraryData {
+    pub index: LibraryIndex,
+    /// Map of `source_id -> (excerpt_slug -> ExcerptDoc)`.
+    pub excerpts: BTreeMap<String, BTreeMap<String, ExcerptDoc>>,
+    pub parse_errors: Vec<String>,
+}
+
+/// Split `"source-id#excerpt-slug"` into `("source-id", Some("excerpt-slug"))`.
+pub fn parse_source_ref(s: &str) -> (&str, Option<&str>) {
+    match s.split_once('#') {
+        Some((src, ex)) if !ex.trim().is_empty() => (src.trim(), Some(ex.trim())),
+        _ => (s.trim(), None),
+    }
+}
+
+pub fn split_excerpt_frontmatter(raw: &str) -> Result<(ExcerptFrontmatter, String)> {
+    let stripped_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let norm = stripped_bom.replace("\r\n", "\n");
+    let mut lines = norm.split_inclusive('\n');
+    let first = lines
+        .next()
+        .ok_or_else(|| anyhow!("empty excerpt file (missing TOML frontmatter)"))?;
+    let delim = match first.trim() {
+        "+++" => "+++",
+        "---" => "---",
+        _ => bail!("missing TOML frontmatter in excerpt (expected `+++` or `---`)"),
+    };
+    let mut fm_lines = Vec::new();
+    let mut consumed = first.len();
+    let mut closed = false;
+    for line in lines {
+        consumed += line.len();
+        if line.trim() == delim {
+            closed = true;
+            break;
+        }
+        fm_lines.push(line);
+    }
+    if !closed {
+        bail!("unterminated excerpt frontmatter");
+    }
+    let fm: ExcerptFrontmatter =
+        toml::from_str(&fm_lines.concat()).context("invalid excerpt frontmatter TOML")?;
+    Ok((fm, norm[consumed..].to_string()))
+}
+
+pub fn load_library(root: &Path) -> LibraryData {
+    let mut data = LibraryData::default();
+    let lib_dir = root.join("library");
+    let idx_path = lib_dir.join("index.toml");
+    if idx_path.is_file() {
+        match fs::read_to_string(&idx_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|s| Ok(toml::from_str::<LibraryIndex>(&s)?))
+        {
+            Ok(idx) => data.index = idx,
+            Err(e) => data
+                .parse_errors
+                .push(format!("library/index.toml: {e}")),
+        }
+    }
+
+    let ex_root = lib_dir.join("excerpts");
+    if ex_root.is_dir() {
+        if let Ok(src_dirs) = fs::read_dir(&ex_root) {
+            for sd in src_dirs.filter_map(|e| e.ok()) {
+                if !sd.path().is_dir() {
+                    continue;
+                }
+                let src_id = sd.file_name().to_string_lossy().to_string();
+                let mut map = BTreeMap::new();
+                if let Ok(files) = fs::read_dir(sd.path()) {
+                    for f in files.filter_map(|e| e.ok()) {
+                        let p = f.path();
+                        if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("md") {
+                            continue;
+                        }
+                        let slug = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        match fs::read_to_string(&p)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|raw| {
+                                let (fm, body) = split_excerpt_frontmatter(&raw)?;
+                                Ok(ExcerptDoc {
+                                    raw_text: raw,
+                                    frontmatter: fm,
+                                    body,
+                                })
+                            }) {
+                            Ok(doc) => {
+                                map.insert(slug, doc);
+                            }
+                            Err(e) => data
+                                .parse_errors
+                                .push(format!("library/excerpts/{src_id}/{slug}.md: {e}")),
+                        }
+                    }
+                }
+                if !map.is_empty() {
+                    data.excerpts.insert(src_id, map);
+                }
+            }
+        }
+    }
+
+    data
+}
+
+pub fn save_library_index(root: &Path, index: &LibraryIndex) -> Result<()> {
+    let lib_dir = root.join("library");
+    fs::create_dir_all(&lib_dir)?;
+    let p = lib_dir.join("index.toml");
+    let tmp = p.with_extension("toml.tmp");
+    fs::write(&tmp, toml::to_string_pretty(index)?)?;
+    fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+/// Detect whether `input` looks like an arXiv identifier or arXiv URL and return canonical ID.
+pub fn normalize_arxiv_id(input: &str) -> Option<String> {
+    let s = input.trim();
+    let stripped = s
+        .strip_prefix("https://arxiv.org/abs/")
+        .or_else(|| s.strip_prefix("http://arxiv.org/abs/"))
+        .or_else(|| s.strip_prefix("https://arxiv.org/pdf/"))
+        .or_else(|| s.strip_prefix("arxiv:"))
+        .or_else(|| s.strip_prefix("arXiv:"))
+        .unwrap_or(s);
+    let clean = stripped.trim_end_matches(".pdf").trim();
+    // Modern form: YYMM.NNNNN[vN]
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 9
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[4] == b'.'
+        && bytes[5..9].iter().all(|b| b.is_ascii_digit())
+    {
+        return Some(clean.to_string());
+    }
+    // Legacy form: math/0502183 or alg-geom/9604005
+    if let Some((cat, num)) = clean.split_once('/') {
+        let num_digits: String = num.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !cat.is_empty()
+            && cat
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '.')
+            && num_digits.len() == 7
+        {
+            return Some(clean.to_string());
+        }
+    }
+    None
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let start = xml.find(&open)?;
+    let after_gt = xml[start..].find('>')? + start + 1;
+    let close = format!("</{tag}>");
+    let end = xml[after_gt..].find(&close)? + after_gt;
+    Some(
+        xml[after_gt..end]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn extract_arxiv_citation(atom_xml: &str, arxiv_id: &str) -> String {
+    let entry = atom_xml
+        .find("<entry>")
+        .map(|i| &atom_xml[i..])
+        .unwrap_or(atom_xml);
+    let title = extract_xml_tag(entry, "title").unwrap_or_else(|| format!("arXiv:{arxiv_id}"));
+    let year = extract_xml_tag(entry, "published")
+        .map(|d| d.chars().take(4).collect::<String>())
+        .unwrap_or_default();
+    let mut authors = Vec::new();
+    let mut cursor = entry;
+    while let Some(a_idx) = cursor.find("<author>") {
+        let rest = &cursor[a_idx + 8..];
+        if let Some(a_end) = rest.find("</author>") {
+            if let Some(name) = extract_xml_tag(&rest[..a_end], "name") {
+                authors.push(name);
+            }
+            cursor = &rest[a_end + 9..];
+        } else {
+            break;
+        }
+    }
+    let author_str = match authors.len() {
+        0 => String::new(),
+        1 => format!("{}, ", authors[0]),
+        2 => format!("{} & {}, ", authors[0], authors[1]),
+        _ => format!("{} et al., ", authors[0]),
+    };
+    if year.is_empty() {
+        format!("{author_str}{title} (arXiv:{arxiv_id})")
+    } else {
+        format!("{author_str}{title} ({year}, arXiv:{arxiv_id})")
+    }
+}
+
+/// Add an arXiv paper into `library/`: fetches Atom metadata, PDF blob, and raw `.tex` source.
+pub async fn add_arxiv_source(
+    root: &Path,
+    arxiv_id: &str,
+    explicit_id: Option<&str>,
+) -> Result<(String, LibrarySource)> {
+    let lib_dir = root.join("library");
+    let blobs_dir = lib_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    fs::create_dir_all(lib_dir.join("excerpts"))?;
+
+    let mut data = load_library(root);
+    let slug = match explicit_id {
+        Some(s) if is_valid_slug(s) => s.to_string(),
+        Some(s) => slugify(s),
+        None => {
+            let base = slugify(&format!("arxiv-{arxiv_id}"));
+            if data.index.sources.contains_key(&base) {
+                base
+            } else {
+                base
+            }
+        }
+    };
+
+    let client = reqwest::Client::builder()
+        .user_agent("autocrank/0.1 (math research workbench)")
+        .build()?;
+
+    // 1. Metadata
+    let api_url = format!("https://export.arxiv.org/api/query?id_list={arxiv_id}");
+    let citation = match client.get(&api_url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let xml = resp.text().await.unwrap_or_default();
+            extract_arxiv_citation(&xml, arxiv_id)
+        }
+        _ => format!("arXiv:{arxiv_id}"),
+    };
+
+    // 2. PDF download
+    let pdf_rel = format!("blobs/{slug}.pdf");
+    let pdf_path = lib_dir.join(&pdf_rel);
+    let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
+    let mut sha256 = None;
+    let mut has_pdf = false;
+    if let Ok(resp) = client.get(&pdf_url).send().await {
+        if resp.status().is_success() {
+            let bytes = resp.bytes().await?;
+            if bytes.starts_with(b"%PDF") {
+                sha256 = Some(sha256_bytes(&bytes));
+                fs::write(&pdf_path, &bytes)?;
+                has_pdf = true;
+            }
+        }
+    }
+
+    // 3. Raw TeX e-print download & unpack
+    let tex_rel = format!("blobs/{slug}-src");
+    let tex_dir = lib_dir.join(&tex_rel);
+    let eprint_url = format!("https://arxiv.org/e-print/{arxiv_id}");
+    let mut has_tex = false;
+    if let Ok(resp) = client.get(&eprint_url).send().await {
+        if resp.status().is_success() {
+            let bytes = resp.bytes().await?;
+            if !bytes.starts_with(b"%PDF") && !bytes.is_empty() {
+                let _ = fs::remove_dir_all(&tex_dir);
+                fs::create_dir_all(&tex_dir)?;
+                let archive = blobs_dir.join(format!("{slug}.eprint"));
+                fs::write(&archive, &bytes)?;
+                // Try tar -xzf first (multi-file arXiv tarball), then gunzip (single .tex.gz), else plain .tex
+                let tar_ok = Command::new("tar")
+                    .args(["-xzf", archive.to_str().unwrap(), "-C", tex_dir.to_str().unwrap()])
+                    .output()
+                    .await
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if !tar_ok {
+                    // Try single gzipped .tex
+                    let gz_out = Command::new("gunzip")
+                        .args(["-c", archive.to_str().unwrap()])
+                        .output()
+                        .await;
+                    match gz_out {
+                        Ok(o) if o.status.success() && !o.stdout.is_empty() => {
+                            fs::write(tex_dir.join("main.tex"), &o.stdout)?;
+                        }
+                        _ => {
+                            if bytes.windows(14).any(|w| w == b"\\documentclass")
+                                || bytes.windows(6).any(|w| w == b"\\begin")
+                            {
+                                fs::write(tex_dir.join("main.tex"), &bytes)?;
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&archive);
+                has_tex = dir_has_tex_files(&tex_dir);
+                if !has_tex {
+                    let _ = fs::remove_dir_all(&tex_dir);
+                }
+            }
+        }
+    }
+
+    // Extract page text cache if born-digital PDF and no TeX
+    let mut text_cache = None;
+    if has_pdf && !has_tex {
+        text_cache = try_extract_pdf_pages(&lib_dir, &slug, &pdf_path).await;
+    }
+
+    let provenance = if has_tex {
+        SourceProvenance::OpenedTex
+    } else if has_pdf {
+        SourceProvenance::LocalPdf
+    } else {
+        SourceProvenance::AbstractOnly
+    };
+
+    let entry = LibrarySource {
+        citation,
+        provenance,
+        arxiv_id: Some(arxiv_id.to_string()),
+        doi: None,
+        ref_note: if has_tex {
+            "arXiv PDF + raw LaTeX source fetched".into()
+        } else if has_pdf {
+            "arXiv PDF fetched (no TeX source available)".into()
+        } else {
+            "arXiv metadata only (offline or PDF unavailable)".into()
+        },
+        pdf_blob: has_pdf.then_some(pdf_rel),
+        tex_dir: has_tex.then_some(tex_rel),
+        text_cache,
+        sha256,
+    };
+
+    data.index.sources.insert(slug.clone(), entry.clone());
+    save_library_index(root, &data.index)?;
+    Ok((slug, entry))
+}
+
+fn dir_has_tex_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for e in entries.filter_map(|x| x.ok()) {
+        let p = e.path();
+        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("tex") {
+            return true;
+        }
+        if p.is_dir() && dir_has_tex_files(&p) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract page-indexed text using `pdftotext` if installed. Returns relative cache path only if
+/// the PDF actually has a usable text layer (not an image-only scan).
+async fn try_extract_pdf_pages(lib_dir: &Path, slug: &str, pdf_path: &Path) -> Option<String> {
+    let out = Command::new("pdftotext")
+        .args([pdf_path.to_str()?, "-"])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws < 120 {
+        // Likely scanned / image-only PDF
+        return None;
+    }
+    let cache_dir = lib_dir.join("cache");
+    fs::create_dir_all(&cache_dir).ok()?;
+    let rel = format!("cache/{slug}.pages.txt");
+    let mut formatted = String::new();
+    for (idx, page) in text.split('\x0c').enumerate() {
+        if page.trim().is_empty() {
+            continue;
+        }
+        formatted.push_str(&format!("=== PAGE {} ===\n{}\n", idx + 1, page.trim()));
+    }
+    fs::write(lib_dir.join(&rel), formatted).ok()?;
+    Some(rel)
+}
+
+/// Register a local PDF file (copying or symlinking into `library/blobs/`).
+/// Detects automatically via `pdftotext` whether it's born-digital (`local_pdf`) or a scan (`scanned_pdf`).
+pub async fn add_local_pdf(
+    root: &Path,
+    pdf_src: &Path,
+    citation: Option<&str>,
+    explicit_id: Option<&str>,
+    use_symlink: bool,
+) -> Result<(String, LibrarySource)> {
+    if !pdf_src.is_file() {
+        bail!("PDF file not found: {}", pdf_src.display());
+    }
+    let lib_dir = root.join("library");
+    let blobs_dir = lib_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    fs::create_dir_all(lib_dir.join("excerpts"))?;
+
+    let stem = pdf_src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("source");
+    let mut data = load_library(root);
+    let slug = match explicit_id {
+        Some(s) if is_valid_slug(s) => s.to_string(),
+        Some(s) => slugify(s),
+        None => {
+            let base = slugify(stem);
+            if data.index.sources.contains_key(&base) {
+                unique_slug_in(&blobs_dir, &base, ".pdf")
+            } else {
+                base
+            }
+        }
+    };
+
+    let bytes = fs::read(pdf_src)?;
+    let sha = sha256_bytes(&bytes);
+    let pdf_rel = format!("blobs/{slug}.pdf");
+    let dest = lib_dir.join(&pdf_rel);
+    if dest.exists() || dest.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&dest);
+    }
+    if use_symlink {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(pdf_src.canonicalize()?, &dest)?;
+        #[cfg(not(unix))]
+        fs::write(&dest, &bytes)?;
+    } else {
+        fs::write(&dest, &bytes)?;
+    }
+
+    let text_cache = try_extract_pdf_pages(&lib_dir, &slug, &dest).await;
+    let provenance = if text_cache.is_some() {
+        SourceProvenance::LocalPdf
+    } else {
+        // Either image-only scan OR pdftotext not installed; mark ScannedPdf so users transcribe
+        // exact theorem excerpts and verify side-by-side against the PDF page.
+        SourceProvenance::ScannedPdf
+    };
+
+    let entry = LibrarySource {
+        citation: citation.unwrap_or(stem).to_string(),
+        provenance,
+        arxiv_id: None,
+        doi: None,
+        ref_note: if text_cache.is_some() {
+            "Local PDF indexed by page; create verified excerpts for load-bearing theorems.".into()
+        } else {
+            "Scanned/unindexed PDF; transcribe specific theorems into excerpts and verify side-by-side.".into()
+        },
+        pdf_blob: Some(pdf_rel),
+        tex_dir: None,
+        text_cache,
+        sha256: Some(sha),
+    };
+
+    data.index.sources.insert(slug.clone(), entry.clone());
+    save_library_index(root, &data.index)?;
+    Ok((slug, entry))
+}
+
+pub fn create_excerpt(
+    root: &Path,
+    source_id: &str,
+    title: &str,
+    pages: Option<&str>,
+    page_start: Option<u32>,
+    initial_status: ExcerptStatus,
+) -> Result<(String, PathBuf)> {
+    if !is_valid_slug(source_id) {
+        bail!("invalid source id `{source_id}`");
+    }
+    let lib = load_library(root);
+    if !lib.index.sources.contains_key(source_id) {
+        bail!("unknown library source `{source_id}` (add it first via `autocrank source add`)");
+    }
+    let dir = root.join("library").join("excerpts").join(source_id);
+    fs::create_dir_all(&dir)?;
+    let slug = unique_slug_in(&dir, &slugify(title), ".md");
+    let path = dir.join(format!("{slug}.md"));
+
+    let fm = ExcerptFrontmatter {
+        title: title.to_string(),
+        pages: pages.map(|s| s.to_string()),
+        page_start,
+        status: initial_status,
+    };
+    let content = format!(
+        "+++\n{}+++\n\n\
+         Transcribe the exact theorem statement and hypotheses here, then verify side-by-side against the PDF page.\n",
+        toml::to_string_pretty(&fm)?
+    );
+    fs::write(&path, content)?;
+    Ok((slug, path))
+}
+
+pub fn set_excerpt_status(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: &str,
+    status: ExcerptStatus,
+) -> Result<()> {
+    if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
+        bail!("invalid source or excerpt slug");
+    }
+    let p = safe_join(
+        &root.join("library").join("excerpts"),
+        &format!("{source_id}/{excerpt_slug}.md"),
+    )?;
+    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+    let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
+    fm.status = status;
+    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
+    fs::write(&p, updated)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub tier: &'static str,
+    pub source_id: String,
+    pub location: String,
+    pub snippet: String,
+    pub excerpt_slug: Option<String>,
+}
+
+/// Fast deterministic search across (1) curated excerpts, (2) unpacked arXiv `.tex`,
+/// and (3) page-indexed PDF text caches. Zero embeddings, exact matches first.
+pub fn search_library(
+    root: &Path,
+    query: &str,
+    source_filter: Option<&str>,
+    max_hits: usize,
+) -> Vec<SearchHit> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return vec![];
+    }
+    let lib = load_library(root);
+    let lib_dir = root.join("library");
+    let mut hits = Vec::new();
+
+    // Tier 1: Curated excerpts (highest fidelity)
+    for (src_id, ex_map) in &lib.excerpts {
+        if source_filter.is_some_and(|sf| sf != src_id) {
+            continue;
+        }
+        for (ex_slug, doc) in ex_map {
+            for (ln, line) in doc.body.lines().enumerate() {
+                if line.to_ascii_lowercase().contains(&q)
+                    || doc.frontmatter.title.to_ascii_lowercase().contains(&q)
+                {
+                    hits.push(SearchHit {
+                        tier: "excerpt",
+                        source_id: src_id.clone(),
+                        location: format!(
+                            "{} (L{}, {})",
+                            doc.frontmatter.title,
+                            ln + 1,
+                            doc.frontmatter.status.label()
+                        ),
+                        snippet: line.trim().chars().take(180).collect(),
+                        excerpt_slug: Some(ex_slug.clone()),
+                    });
+                    if hits.len() >= max_hits {
+                        return hits;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Tier 2: Unpacked arXiv `.tex` sources
+    for (src_id, src) in &lib.index.sources {
+        if source_filter.is_some_and(|sf| sf != src_id) {
+            continue;
+        }
+        if let Some(ref td) = src.tex_dir {
+            if let Ok(dir_path) = safe_join(&lib_dir, td) {
+                search_tex_dir(&dir_path, src_id, &q, max_hits, &mut hits);
+                if hits.len() >= max_hits {
+                    return hits;
+                }
+            }
+        }
+    }
+
+    // Tier 3: Born-digital PDF page caches
+    for (src_id, src) in &lib.index.sources {
+        if source_filter.is_some_and(|sf| sf != src_id) {
+            continue;
+        }
+        if let Some(ref tc) = src.text_cache {
+            if let Ok(p) = safe_join(&lib_dir, tc) {
+                if let Ok(content) = fs::read_to_string(&p) {
+                    let mut cur_page = "1".to_string();
+                    for line in content.lines() {
+                        if let Some(rest) = line.strip_prefix("=== PAGE ") {
+                            cur_page = rest.trim_end_matches(" ===").trim().to_string();
+                            continue;
+                        }
+                        if line.to_ascii_lowercase().contains(&q) {
+                            hits.push(SearchHit {
+                                tier: "pdf-cache",
+                                source_id: src_id.clone(),
+                                location: format!("page {cur_page}"),
+                                snippet: line.trim().chars().take(180).collect(),
+                                excerpt_slug: None,
+                            });
+                            if hits.len() >= max_hits {
+                                return hits;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    hits
+}
+
+fn search_tex_dir(
+    dir: &Path,
+    src_id: &str,
+    q_lower: &str,
+    max_hits: usize,
+    hits: &mut Vec<SearchHit>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.filter_map(|x| x.ok()) {
+        if hits.len() >= max_hits {
+            return;
+        }
+        let p = e.path();
+        if p.is_dir() {
+            search_tex_dir(&p, src_id, q_lower, max_hits, hits);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("tex") {
+            let fname = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            if let Ok(txt) = fs::read_to_string(&p) {
+                for (idx, line) in txt.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(q_lower) {
+                        hits.push(SearchHit {
+                            tier: "tex",
+                            source_id: src_id.to_string(),
+                            location: format!("{fname}:L{}", idx + 1),
+                            snippet: line.trim().chars().take(180).collect(),
+                            excerpt_slug: None,
+                        });
+                        if hits.len() >= max_hits {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_modern_and_legacy_arxiv_ids() {
+        assert_eq!(
+            normalize_arxiv_id("https://arxiv.org/abs/2412.04241v2"),
+            Some("2412.04241v2".into())
+        );
+        assert_eq!(
+            normalize_arxiv_id("arXiv:math/0502183"),
+            Some("math/0502183".into())
+        );
+        assert_eq!(normalize_arxiv_id("./local_book.pdf"), None);
+    }
+
+    #[test]
+    fn parses_source_ref_and_searches_excerpts_first() {
+        assert_eq!(parse_source_ref("wagner#thm-11"), ("wagner", Some("thm-11")));
+        assert_eq!(parse_source_ref("wagner"), ("wagner", None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("reiner.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nfake scanned image").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (sid, entry) = rt
+            .block_on(add_local_pdf(
+                dir.path(),
+                &pdf,
+                Some("Reiner, Maximal Orders (1975)"),
+                Some("reiner"),
+                false,
+            ))
+            .unwrap();
+        assert_eq!(sid, "reiner");
+        assert_eq!(entry.provenance, SourceProvenance::ScannedPdf);
+
+        let (ex_slug, ex_path) = create_excerpt(
+            dir.path(),
+            "reiner",
+            "Theorem 18.7",
+            Some("176-177"),
+            Some(176),
+            ExcerptStatus::OcrUnverified,
+        )
+        .unwrap();
+        assert_eq!(ex_slug, "theorem-18-7");
+        fs::write(
+            &ex_path,
+            "+++\ntitle = \"Theorem 18.7\"\npages = \"176-177\"\npage_start = 176\nstatus = \"ocr_unverified\"\n+++\n\nEvery maximal order is hereditary.\n",
+        )
+        .unwrap();
+
+        let hits = search_library(dir.path(), "hereditary", None, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tier, "excerpt");
+        assert_eq!(hits[0].excerpt_slug.as_deref(), Some("theorem-18-7"));
+
+        set_excerpt_status(dir.path(), "reiner", "theorem-18-7", ExcerptStatus::Verified).unwrap();
+        let lib = load_library(dir.path());
+        assert_eq!(
+            lib.excerpts["reiner"]["theorem-18-7"].frontmatter.status,
+            ExcerptStatus::Verified
+        );
+    }
+}

@@ -17,7 +17,7 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
                 continue;
             }
         }
-        let eval = evaluate_thread(td);
+        let eval = evaluate_thread(td, &ws.library);
         out.push_str(&format!(
             "## Thread `{}` — {}\n\n",
             slug, td.config.title

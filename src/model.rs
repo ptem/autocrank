@@ -102,6 +102,7 @@ pub struct ConventionsFile {
 pub enum SourceProvenance {
     LocalPdf,
     OpenedTex,
+    ScannedPdf,
     AbstractOnly,
     UnrefereedPreprint,
     RecalledUnverified,
@@ -111,7 +112,8 @@ impl SourceProvenance {
     pub fn is_tainted(self) -> bool {
         matches!(
             self,
-            SourceProvenance::AbstractOnly
+            SourceProvenance::ScannedPdf
+                | SourceProvenance::AbstractOnly
                 | SourceProvenance::UnrefereedPreprint
                 | SourceProvenance::RecalledUnverified
         )
@@ -121,11 +123,79 @@ impl SourceProvenance {
         match self {
             SourceProvenance::LocalPdf => "local_pdf",
             SourceProvenance::OpenedTex => "opened_tex",
+            SourceProvenance::ScannedPdf => "scanned_pdf",
             SourceProvenance::AbstractOnly => "abstract_only",
             SourceProvenance::UnrefereedPreprint => "unrefereed_preprint",
             SourceProvenance::RecalledUnverified => "recalled_unverified",
         }
     }
+}
+
+/// Verification status of a curated theorem/lemma excerpt under `library/excerpts/<source>/<slug>.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExcerptStatus {
+    #[default]
+    Draft,
+    OcrUnverified,
+    Verified,
+}
+
+impl ExcerptStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExcerptStatus::Draft => "draft",
+            ExcerptStatus::OcrUnverified => "ocr_unverified",
+            ExcerptStatus::Verified => "verified",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibrarySource {
+    pub citation: String,
+    pub provenance: SourceProvenance,
+    #[serde(default)]
+    pub arxiv_id: Option<String>,
+    #[serde(default)]
+    pub doi: Option<String>,
+    #[serde(default)]
+    pub ref_note: String,
+    /// Relative path inside `library/` (e.g. `blobs/2412.04241.pdf`), git-ignored.
+    #[serde(default)]
+    pub pdf_blob: Option<String>,
+    /// Relative path inside `library/` (e.g. `blobs/2412.04241-src`), git-ignored.
+    #[serde(default)]
+    pub tex_dir: Option<String>,
+    /// Relative path inside `library/` (e.g. `cache/2412.04241.pages.txt`), git-ignored.
+    #[serde(default)]
+    pub text_cache: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LibraryIndex {
+    #[serde(default)]
+    pub sources: BTreeMap<String, LibrarySource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExcerptFrontmatter {
+    pub title: String,
+    #[serde(default)]
+    pub pages: Option<String>,
+    #[serde(default)]
+    pub page_start: Option<u32>,
+    #[serde(default)]
+    pub status: ExcerptStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExcerptDoc {
+    pub raw_text: String,
+    pub frontmatter: ExcerptFrontmatter,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

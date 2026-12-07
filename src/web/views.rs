@@ -1,4 +1,5 @@
 use crate::drivers::{DriverConfig, DriversFile};
+use crate::library::{SearchHit, parse_source_ref};
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::merkle::{ThreadEvaluation, is_check_receipt_current, sha256_bytes};
 use crate::model::*;
@@ -66,6 +67,35 @@ pub fn page_shell(
         .collect();
 
     let slug_esc = escape_html(&active_thread.slug);
+    let new_thread_pop = if mode.is_read_only() {
+        String::new()
+    } else {
+        format!(
+            r#"<details class="pop-wrap">
+  <summary class="btn" title="Create new thread">+</summary>
+  <div class="pop-menu">
+    <form method="post" action="/threads/new" class="form-stack">
+      <input type="hidden" name="csrf" value="{csrf}" />
+      <label>Thread title
+        <input type="text" name="title" placeholder="e.g. Sphere packing bounds" required />
+      </label>
+      <label>Verification mode
+        <select name="mode">
+          <option value="hybrid">hybrid (Python/Sage + optional Lean 4)</option>
+          <option value="informal">informal (computational + referee)</option>
+          <option value="formal">formal (Lean 4 required)</option>
+        </select>
+      </label>
+      <label>Research question (optional)
+        <input type="text" name="question" placeholder="Main question for this thread" />
+      </label>
+      <button type="submit" class="primary">Create thread</button>
+    </form>
+  </div>
+</details>"#,
+            csrf = escape_html(csrf_token)
+        )
+    };
     let cook_nav = if mode.is_read_only() {
         String::new()
     } else {
@@ -152,9 +182,11 @@ pub fn page_shell(
         <select aria-label="Select thread" onchange="window.location='/t/' + encodeURIComponent(this.value)">
           {thread_opts}
         </select>
+        {new_thread_pop}
         <nav class="nav" aria-label="Main navigation">
           <a href="/t/{slug_esc}" class="{wb_cls}">Workbench</a>
           <a href="/t/{slug_esc}/ledger" class="{led_cls}">Conventions &amp; sources</a>
+          <a href="/library" class="{lib_cls}">Library</a>
           {cook_nav}
         </nav>
       </div>
@@ -176,7 +208,9 @@ pub fn page_shell(
         thread_opts = thread_opts,
         wb_cls = if active_tab == "workbench" { "active" } else { "" },
         led_cls = if active_tab == "ledger" { "active" } else { "" },
+        lib_cls = if active_tab == "library" { "active" } else { "" },
         cook_nav = cook_nav,
+        new_thread_pop = new_thread_pop,
         tmode = active_thread.config.mode,
         mode_label = if mode.is_read_only() {
             "read-only"
@@ -788,61 +822,189 @@ pub fn render_claim_workbench(
         ));
     }
 
-    // 1-hop Dependencies block
+    // 1-hop Dependencies block with inline + Add / × Remove pickers (zero TOML hand-editing)
     let mut deps_html = String::new();
-    if !doc.frontmatter.deps.is_empty() {
-        deps_html.push_str(r#"<div class="small muted" style="margin-bottom:3px">Upstream claims</div>"#);
+    let csrf_esc = escape_html(csrf_token);
+    let make_remove_btn = |field: &str, val: &str| -> String {
+        if mode.is_read_only() {
+            return String::new();
+        }
+        format!(
+            r#"<form method="post" action="/t/{slug}/c/{cid}/links" style="display:inline">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="field" value="{field}" />
+  <input type="hidden" name="value" value="{v}" />
+  <input type="hidden" name="op" value="remove" />
+  <button type="submit" class="btn-x" title="Unlink">&times;</button>
+</form>"#,
+            v = escape_html(val)
+        )
+    };
+
+    // Upstream claims
+    deps_html.push_str(r#"<div class="small muted" style="margin-bottom:3px">Upstream claims</div>"#);
+    if doc.frontmatter.deps.is_empty() {
+        deps_html.push_str(r#"<div class="small muted">None</div>"#);
+    } else {
         for d in &doc.frontmatter.deps {
+            let rm = make_remove_btn("deps", d);
             if let Some(dst) = eval.states.get(d) {
                 deps_html.push_str(&format!(
-                    r#"<div class="small" style="margin-bottom:3px"><a href="/t/{slug}/c/{dep}"><code>{dep}</code></a> <span class="muted">({})</span></div>"#,
+                    r#"<div class="link-row small"><span><a href="/t/{slug}/c/{dep}"><code>{dep}</code></a> <span class="muted">({})</span></span>{rm}</div>"#,
                     escape_html(&dst.label),
                     dep = escape_html(d)
                 ));
             } else {
                 deps_html.push_str(&format!(
-                    r#"<div class="small" style="color:var(--error)"><code>{}</code> (missing)</div>"#,
+                    r#"<div class="link-row small"><span style="color:var(--error)"><code>{}</code> (missing)</span>{rm}</div>"#,
                     escape_html(d)
                 ));
             }
         }
     }
-    if !doc.frontmatter.sources.is_empty() {
-        deps_html.push_str(r#"<div class="small muted" style="margin:8px 0 3px">Cited sources</div>"#);
-        for sid in &doc.frontmatter.sources {
-            if let Some(src) = td.sources.sources.get(sid) {
-                let pcls = if src.provenance.is_tainted() { "warning" } else { "muted" };
-                let pdf_link = src
-                    .path
-                    .as_ref()
-                    .filter(|p| p.ends_with(".pdf"))
-                    .map(|p| {
-                        format!(
-                            r#" <a href="/t/{slug}/pdf/{}" target="_blank">PDF</a>"#,
-                            escape_html(p)
-                        )
-                    })
-                    .unwrap_or_default();
-                deps_html.push_str(&format!(
-                    r#"<div class="small" style="display:flex;justify-content:space-between;gap:6px;margin:3px 0"><span><code>{}</code>{pdf_link}</span><span class="badge {pcls}">{}</span></div>"#,
-                    escape_html(sid),
-                    src.provenance.label()
-                ));
+    if !mode.is_read_only() {
+        let dep_cands: Vec<&String> = td
+            .claims
+            .keys()
+            .filter(|k| k.as_str() != cid_raw && !doc.frontmatter.deps.contains(*k))
+            .collect();
+        if !dep_cands.is_empty() {
+            let opts: String = dep_cands
+                .iter()
+                .map(|k| format!(r#"<option value="{v}">{v}</option>"#, v = escape_html(k)))
+                .collect();
+            deps_html.push_str(&format!(
+                r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="field" value="deps" />
+  <input type="hidden" name="op" value="add" />
+  <select name="value" aria-label="Add upstream claim">{opts}</select>
+  <button type="submit">+</button>
+</form>"#
+            ));
+        }
+    }
+
+    // Cited sources (resolving thread sources + repo library + source#excerpt)
+    deps_html.push_str(r#"<div class="small muted" style="margin:12px 0 3px">Cited sources &amp; excerpts</div>"#);
+    if doc.frontmatter.sources.is_empty() {
+        deps_html.push_str(r#"<div class="small muted">None</div>"#);
+    } else {
+        for raw_ref in &doc.frontmatter.sources {
+            let rm = make_remove_btn("sources", raw_ref);
+            let (sid, ex_opt) = parse_source_ref(raw_ref);
+            let href = match ex_opt {
+                Some(ex) if ws.library.excerpts.get(sid).and_then(|m| m.get(ex)).is_some() => {
+                    Some(format!("/library/{}/e/{}", escape_html(sid), escape_html(ex)))
+                }
+                _ if ws.library.index.sources.contains_key(sid) => {
+                    Some(format!("/library/{}", escape_html(sid)))
+                }
+                _ => None,
+            };
+            let label_html = match href {
+                Some(u) => format!(r#"<a href="{u}"><code>{}</code></a>"#, escape_html(raw_ref)),
+                None => format!(r#"<code>{}</code>"#, escape_html(raw_ref)),
+            };
+            let badge = if let Some(ex) = ex_opt {
+                match ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                    Some(d) if d.frontmatter.status == ExcerptStatus::Verified => {
+                        r#"<span class="badge success">verified</span>"#.to_string()
+                    }
+                    Some(d) => format!(
+                        r#"<span class="badge warning">{}</span>"#,
+                        d.frontmatter.status.label()
+                    ),
+                    None => r#"<span class="badge error">missing</span>"#.to_string(),
+                }
+            } else if let Some(s) = td.sources.sources.get(sid) {
+                let c = if s.provenance.is_tainted() { "warning" } else { "muted" };
+                format!(r#"<span class="badge {c}">{}</span>"#, s.provenance.label())
+            } else if let Some(ls) = ws.library.index.sources.get(sid) {
+                let c = if ls.provenance.is_tainted() { "warning" } else { "muted" };
+                format!(r#"<span class="badge {c}">{}</span>"#, ls.provenance.label())
             } else {
-                deps_html.push_str(&format!(
-                    r#"<div class="small" style="color:var(--error)"><code>{}</code> (undefined)</div>"#,
-                    escape_html(sid)
-                ));
+                r#"<span class="badge error">undefined</span>"#.to_string()
+            };
+            deps_html.push_str(&format!(
+                r#"<div class="link-row small"><span>{label_html}</span><span style="display:flex;align-items:center;gap:4px">{badge}{rm}</span></div>"#
+            ));
+        }
+    }
+    if !mode.is_read_only() {
+        let mut src_cands: Vec<String> = Vec::new();
+        for sid in td.sources.sources.keys() {
+            if !doc.frontmatter.sources.contains(sid) {
+                src_cands.push(sid.clone());
             }
         }
-    }
-    if !doc.frontmatter.conventions.is_empty() {
-        deps_html.push_str(r#"<div class="small muted" style="margin:8px 0 3px">Conventions</div><div class="small">"#);
-        for k in &doc.frontmatter.conventions {
-            deps_html.push_str(&format!(r#"<code style="margin-right:6px">{}</code>"#, escape_html(k)));
+        for sid in ws.library.index.sources.keys() {
+            if !doc.frontmatter.sources.contains(sid) && !src_cands.contains(sid) {
+                src_cands.push(sid.clone());
+            }
+            if let Some(ex_map) = ws.library.excerpts.get(sid) {
+                for ex in ex_map.keys() {
+                    let full = format!("{sid}#{ex}");
+                    if !doc.frontmatter.sources.contains(&full) {
+                        src_cands.push(full);
+                    }
+                }
+            }
         }
-        deps_html.push_str("</div>");
+        if !src_cands.is_empty() {
+            let opts: String = src_cands
+                .iter()
+                .map(|s| format!(r#"<option value="{v}">{v}</option>"#, v = escape_html(s)))
+                .collect();
+            deps_html.push_str(&format!(
+                r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="field" value="sources" />
+  <input type="hidden" name="op" value="add" />
+  <select name="value" aria-label="Add source or excerpt">{opts}</select>
+  <button type="submit">+</button>
+</form>"#
+            ));
+        }
     }
+
+    // Conventions
+    deps_html.push_str(r#"<div class="small muted" style="margin:12px 0 3px">Conventions</div>"#);
+    if doc.frontmatter.conventions.is_empty() {
+        deps_html.push_str(r#"<div class="small muted">None</div>"#);
+    } else {
+        for k in &doc.frontmatter.conventions {
+            let rm = make_remove_btn("conventions", k);
+            deps_html.push_str(&format!(
+                r#"<div class="link-row small"><code>{}</code>{rm}</div>"#,
+                escape_html(k)
+            ));
+        }
+    }
+    if !mode.is_read_only() {
+        let conv_cands: Vec<&String> = td
+            .conventions
+            .symbols
+            .keys()
+            .filter(|k| !doc.frontmatter.conventions.contains(*k))
+            .collect();
+        if !conv_cands.is_empty() {
+            let opts: String = conv_cands
+                .iter()
+                .map(|k| format!(r#"<option value="{v}">{v}</option>"#, v = escape_html(k)))
+                .collect();
+            deps_html.push_str(&format!(
+                r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="field" value="conventions" />
+  <input type="hidden" name="op" value="add" />
+  <select name="value" aria-label="Add convention">{opts}</select>
+  <button type="submit">+</button>
+</form>"#
+            ));
+        }
+    }
+
     let downstream: Vec<&String> = td
         .claims
         .iter()
@@ -850,16 +1012,13 @@ pub fn render_claim_workbench(
         .map(|(oid, _)| oid)
         .collect();
     if !downstream.is_empty() {
-        deps_html.push_str(r#"<div class="small muted" style="margin:8px 0 3px">Downstream (staled on edit)</div>"#);
+        deps_html.push_str(r#"<div class="small muted" style="margin:12px 0 3px">Downstream (staled on edit)</div>"#);
         for oid in downstream {
             deps_html.push_str(&format!(
                 r#"<div class="small"><a href="/t/{slug}/c/{o}"><code>{o}</code></a></div>"#,
                 o = escape_html(oid)
             ));
         }
-    }
-    if deps_html.is_empty() {
-        deps_html.push_str(r#"<div class="small muted">No upstream or downstream links.</div>"#);
     }
 
     let right_rail = format!(
@@ -1288,6 +1447,341 @@ pub fn render_runs_page(
         td,
         "runs",
         &format!("{} — Cook", td.slug),
+        mode,
+        csrf_token,
+        &body_inner,
+    )
+}
+
+/// Full-bleed 16:9 Library & Side-by-Side Excerpt Verifier.
+#[allow(clippy::too_many_arguments)]
+pub fn render_library_page(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    selected_source: Option<&str>,
+    selected_excerpt: Option<&str>,
+    search_query: Option<&str>,
+    search_hits: &[SearchHit],
+    flash: Option<&str>,
+    mode: AccessMode,
+    csrf_token: &str,
+) -> String {
+    let lib = &ws.library;
+    let csrf_esc = escape_html(csrf_token);
+    let q_val = search_query.unwrap_or("");
+
+    let mut src_items = String::new();
+    for (sid, src) in &lib.index.sources {
+        let is_act = selected_source == Some(sid.as_str());
+        let act_cls = if is_act { " active" } else { "" };
+        let bcls = if src.provenance.is_tainted() {
+            "warning"
+        } else {
+            "muted"
+        };
+        let ex_count = lib.excerpts.get(sid).map(|m| m.len()).unwrap_or(0);
+        src_items.push_str(&format!(
+            r#"<a href="/library/{s}" class="rail-item{act_cls}">
+  <div class="rail-item-title">{cit}</div>
+  <div class="rail-item-meta">
+    <span class="badge {bcls}">{prov}</span>
+    <span class="muted tabular">{ex_count} ex</span>
+  </div>
+</a>"#,
+            s = escape_html(sid),
+            cit = escape_html(&src.citation),
+            prov = src.provenance.label(),
+        ));
+    }
+    if src_items.is_empty() {
+        src_items.push_str(
+            r#"<div class="small muted" style="padding:4px">No sources registered yet. Add an arXiv ID below or run <code>autocrank source add ./book.pdf</code>.</div>"#,
+        );
+    }
+
+    let add_arxiv_form = if mode.is_read_only() {
+        String::new()
+    } else {
+        format!(
+            r#"<form method="post" action="/library/add-arxiv" class="quick-add">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="text" name="arxiv_id" placeholder="Add arXiv ID (e.g. 2412.04241)" required />
+  <button type="submit">+</button>
+</form>"#
+        )
+    };
+
+    let mut ex_section = String::new();
+    if let Some(sid) = selected_source.filter(|s| lib.index.sources.contains_key(*s)) {
+        let sid_esc = escape_html(sid);
+        let mut ex_items = String::new();
+        if let Some(ex_map) = lib.excerpts.get(sid) {
+            for (ex_slug, doc) in ex_map {
+                let is_act = selected_excerpt == Some(ex_slug.as_str());
+                let act_cls = if is_act { " active" } else { "" };
+                let bcls = if doc.frontmatter.status == ExcerptStatus::Verified {
+                    "success"
+                } else {
+                    "warning"
+                };
+                ex_items.push_str(&format!(
+                    r#"<a href="/library/{sid_esc}/e/{es}" class="rail-item{act_cls}">
+  <div class="rail-item-title">{t}</div>
+  <div class="rail-item-meta">
+    <span class="badge {bcls}">{st}</span>
+    <span class="muted">{pg}</span>
+  </div>
+</a>"#,
+                    es = escape_html(ex_slug),
+                    t = escape_html(&doc.frontmatter.title),
+                    st = doc.frontmatter.status.label(),
+                    pg = doc
+                        .frontmatter
+                        .pages
+                        .as_deref()
+                        .map(|p| format!("p. {}", escape_html(p)))
+                        .unwrap_or_default(),
+                ));
+            }
+        }
+        if ex_items.is_empty() {
+            ex_items.push_str(r#"<div class="small muted" style="padding:4px">No excerpts yet.</div>"#);
+        }
+        let add_ex_form = if mode.is_read_only() {
+            String::new()
+        } else {
+            format!(
+                r#"<form method="post" action="/library/{sid_esc}/excerpts/new" class="form-stack" style="margin-top:8px">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="text" name="title" placeholder="New excerpt (e.g. Theorem 18.7)" required />
+  <div style="display:flex;gap:6px">
+    <input type="number" name="page_start" min="1" placeholder="PDF page #" style="flex:1" />
+    <button type="submit" class="primary">Add</button>
+  </div>
+</form>"#
+            )
+        };
+        ex_section = format!(
+            r#"<div class="rail-section" style="border-bottom:0">
+  <div class="rail-head"><span>Excerpts ({sid_esc})</span></div>
+  <div class="rail-list">{ex_items}</div>
+  {add_ex_form}
+</div>"#
+        );
+    }
+
+    let left_rail = format!(
+        r#"<aside class="left-rail">
+  <div class="rail-section">
+    <div class="rail-head"><span>Deterministic search</span></div>
+    <form method="get" action="/library" class="quick-add" style="margin-top:0">
+      <input type="text" name="q" value="{qv}" placeholder="Search excerpts, .tex, PDFs..." />
+      <button type="submit">Go</button>
+    </form>
+  </div>
+  <div class="rail-section">
+    <div class="rail-head"><span>Library sources ({cnt})</span></div>
+    <div class="rail-list">{src_items}</div>
+    {add_arxiv_form}
+  </div>
+  {ex_section}
+</aside>"#,
+        qv = escape_html(q_val),
+        cnt = lib.index.sources.len(),
+    );
+
+    let flash_html = flash
+        .map(|m| format!(r#"<div class="alert success">{}</div>"#, escape_html(m)))
+        .unwrap_or_default();
+
+    // Main area: Search results OR Side-by-side Excerpt + PDF Verifier OR Source PDF Overview
+    let main_html = if !q_val.trim().is_empty() {
+        let mut rows = String::new();
+        for h in search_hits {
+            let link = match &h.excerpt_slug {
+                Some(ex) => format!("/library/{}/e/{}", escape_html(&h.source_id), escape_html(ex)),
+                None => format!("/library/{}", escape_html(&h.source_id)),
+            };
+            rows.push_str(&format!(
+                r#"<tr>
+  <td><span class="badge muted">{tier}</span></td>
+  <td><a href="{link}"><code>{sid}</code></a></td>
+  <td class="muted">{loc}</td>
+  <td><code>{snip}</code></td>
+</tr>"#,
+                tier = h.tier,
+                sid = escape_html(&h.source_id),
+                loc = escape_html(&h.location),
+                snip = escape_html(&h.snippet),
+            ));
+        }
+        if rows.is_empty() {
+            rows.push_str(r#"<tr><td colspan="4" class="muted" style="text-align:center;padding:24px">No matches across excerpts, arXiv .tex sources, or PDF caches.</td></tr>"#);
+        }
+        format!(
+            r#"<section class="center-pane" style="padding:20px 24px">
+  <h1 style="font-size:18px;margin:0 0 12px">Search results for <code>{qv}</code></h1>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Tier</th><th>Source</th><th>Location</th><th>Match</th></tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+  </div>
+</section>"#,
+            qv = escape_html(q_val)
+        )
+    } else if let (Some(sid), Some(ex_slug)) = (selected_source, selected_excerpt) {
+        if let Some(ex_doc) = lib.excerpts.get(sid).and_then(|m| m.get(ex_slug)) {
+            let sid_esc = escape_html(sid);
+            let ex_esc = escape_html(ex_slug);
+            let src = lib.index.sources.get(sid);
+            let page_frag = ex_doc
+                .frontmatter
+                .page_start
+                .map(|p| format!("#page={p}"))
+                .unwrap_or_default();
+            let pdf_pane = if src.and_then(|s| s.pdf_blob.as_ref()).is_some() {
+                format!(
+                    r#"<div style="display:flex;flex-direction:column;min-width:0;height:100%">
+  <div class="col-bar">
+    <span>Original PDF {pg}</span>
+    <a href="/library/pdf/{sid_esc}{page_frag}" target="_blank">Open PDF in tab</a>
+  </div>
+  <iframe class="pdf-frame" style="flex:1;height:100%" src="/library/pdf/{sid_esc}{page_frag}" title="Source PDF"></iframe>
+</div>"#,
+                    pg = ex_doc
+                        .frontmatter
+                        .page_start
+                        .map(|p| format!("(page {p})"))
+                        .unwrap_or_default()
+                )
+            } else {
+                r#"<div style="padding:24px" class="muted">No local PDF blob cached for this source. Run <code>autocrank source fetch</code> or add a local PDF.</div>"#.to_string()
+            };
+
+            let verify_btn = if mode.is_read_only()
+                || ex_doc.frontmatter.status == ExcerptStatus::Verified
+            {
+                String::new()
+            } else {
+                format!(
+                    r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <button type="submit" class="primary">Verify excerpt against PDF</button>
+</form>"#
+                )
+            };
+
+            let rendered = render_markdown_with_math(&ex_doc.body);
+            let left_col = if mode.is_read_only() {
+                format!(r#"<div class="ws-preview-col"><div class="prose">{rendered}</div></div>"#)
+            } else {
+                format!(
+                    r##"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/save" class="ws-editor-col" style="min-height:0">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <div class="col-bar">
+    <span>Cite as <code>{sid_esc}#{ex_esc}</code></span>
+    <button type="submit" class="primary">Save</button>
+  </div>
+  <textarea name="raw_text" class="code-ed" style="min-height:240px" spellcheck="false"
+    hx-post="/t/{tslug}/api/preview-md"
+    hx-trigger="keyup changed delay:250ms"
+    hx-target="#ex-preview"
+    hx-swap="innerHTML">{raw}</textarea>
+  <div class="col-bar" style="border-top:1px solid var(--border)"><span>Live KaTeX preview</span></div>
+  <div id="ex-preview" class="ws-preview-col prose" style="flex:1;overflow-y:auto">{rendered}</div>
+</form>"##,
+                    tslug = escape_html(&active_thread.slug),
+                    raw = escape_html(&ex_doc.raw_text),
+                )
+            };
+
+            let st_cls = if ex_doc.frontmatter.status == ExcerptStatus::Verified {
+                "success"
+            } else {
+                "warning"
+            };
+
+            format!(
+                r#"<section class="center-pane">
+  <div class="center-head">
+    <div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:2px">
+        <span class="badge {st_cls}">{st_lbl}</span>
+        <span class="small muted"><code>{sid_esc}#{ex_esc}</code></span>
+      </div>
+      <h1>{title}</h1>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center">{verify_btn}</div>
+  </div>
+  {flash_html}
+  <div class="center-body">
+    <div class="split-workspace">{left_col}{pdf_pane}</div>
+  </div>
+</section>"#,
+                st_lbl = ex_doc.frontmatter.status.label(),
+                title = escape_html(&ex_doc.frontmatter.title),
+            )
+        } else {
+            r#"<section class="center-pane" style="padding:28px"><div class="muted">Excerpt not found.</div></section>"#.to_string()
+        }
+    } else if let Some(sid) = selected_source.filter(|s| lib.index.sources.contains_key(*s)) {
+        let src = &lib.index.sources[sid];
+        let sid_esc = escape_html(sid);
+        let bcls = if src.provenance.is_tainted() {
+            "warning"
+        } else {
+            "muted"
+        };
+        let pdf_view = if src.pdf_blob.is_some() {
+            format!(
+                r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/library/pdf/{sid_esc}" title="Source PDF"></iframe>"#
+            )
+        } else {
+            r#"<div style="padding:28px" class="muted">No PDF blob present locally. Run <code>autocrank source fetch</code> for arXiv entries.</div>"#.to_string()
+        };
+        format!(
+            r#"<section class="center-pane">
+  <div class="center-head">
+    <div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:2px">
+        <span class="badge {bcls}">{prov}</span>
+        <span class="small muted"><code>{sid_esc}</code>{tex_tag}</span>
+      </div>
+      <h1>{cit}</h1>
+      <div class="small muted" style="margin-top:2px">{note}</div>
+    </div>
+  </div>
+  {flash_html}
+  <div class="center-body">{pdf_view}</div>
+</section>"#,
+            prov = src.provenance.label(),
+            tex_tag = if src.tex_dir.is_some() {
+                " &middot; raw .tex indexed"
+            } else if src.text_cache.is_some() {
+                " &middot; PDF text indexed"
+            } else {
+                ""
+            },
+            cit = escape_html(&src.citation),
+            note = escape_html(&src.ref_note),
+        )
+    } else {
+        r#"<section class="center-pane" style="padding:36px 28px">
+  <div class="prose" style="margin:0 auto">
+    <h1>Reference library</h1>
+    <p>Add arXiv papers (fetches metadata, PDF, and lossless raw <code>.tex</code> source) from the left rail, or register local/scanned PDFs with <code>autocrank source add ./book.pdf</code>.</p>
+    <p>For scanned books or load-bearing theorems, add an excerpt under a source, transcribe the exact theorem statement on the left while viewing the PDF page on the right, click <strong>Verify excerpt</strong>, and cite it as <code>source#excerpt</code> in any claim.</p>
+  </div>
+</section>"#.to_string()
+    };
+
+    let body_inner = format!(r#"<div class="shell-lib">{left_rail}{main_html}</div>"#);
+    page_shell(
+        ws,
+        active_thread,
+        "library",
+        "Library",
         mode,
         csrf_token,
         &body_inner,

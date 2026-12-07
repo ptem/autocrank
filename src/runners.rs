@@ -104,7 +104,7 @@ pub async fn run_bound_check(
         .find(|c| c.id == check_id)
         .ok_or_else(|| anyhow!("unknown check `{check_id}` on `{thread_slug}/{claim_id}`"))?;
 
-    let eval = evaluate_thread(thread);
+    let eval = evaluate_thread(thread, &ws.library);
     let claim_hash = eval.states[claim_id].merkle_hash.clone();
     let check_path = safe_join(&thread.dir, &spec.path)?;
     if !check_path.is_file() {

@@ -141,7 +141,7 @@ pub async fn run_cook(
             .threads
             .get(&opts.thread)
             .ok_or_else(|| anyhow!("thread `{}` not found", opts.thread))?;
-        let eval = evaluate_thread(thread);
+        let eval = evaluate_thread(thread, &ws.library);
 
         let target_claim = match &opts.claim {
             Some(c) => {
@@ -294,7 +294,7 @@ pub async fn run_cook(
 
         // 4. Mandatory fresh-context adversarial referee pass
         let ws_ref = Workspace::load(&wt_dir)?;
-        let ref_eval = evaluate_thread(&ws_ref.threads[&opts.thread]);
+        let ref_eval = evaluate_thread(&ws_ref.threads[&opts.thread], &ws_ref.library);
         let claim_hash = ref_eval.states[&target_claim].merkle_hash.clone();
         emit(
             &log_tx,

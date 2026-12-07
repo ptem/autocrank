@@ -1,3 +1,4 @@
+use crate::library::{LibraryData, parse_source_ref};
 use crate::model::*;
 use crate::workspace::{ThreadData, safe_join};
 use sha2::{Digest, Sha256};
@@ -31,16 +32,17 @@ pub struct ThreadEvaluation {
 }
 
 /// Evaluate the complete Merkle DAG and derived epistemic states for a thread.
-/// Pure read-only computation from authored files + `.evidence/` receipts.
-pub fn evaluate_thread(thread: &ThreadData) -> ThreadEvaluation {
+/// Pure read-only computation from authored files + repo `library/` + `.evidence/` receipts.
+pub fn evaluate_thread(thread: &ThreadData, library: &LibraryData) -> ThreadEvaluation {
     let mut hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut cycles: BTreeSet<String> = BTreeSet::new();
     let mut global_diags = thread.parse_errors.clone();
+    global_diags.extend(library.parse_errors.iter().cloned());
 
     // 1. Compute Merkle hashes for every claim.
     for id in thread.claims.keys() {
         let mut visiting = BTreeSet::new();
-        compute_hash(thread, id, &mut visiting, &mut hashes, &mut cycles);
+        compute_hash(thread, library, id, &mut visiting, &mut hashes, &mut cycles);
     }
 
     // 2. Compute derived epistemic state and transitive taint propagation.
@@ -49,6 +51,7 @@ pub fn evaluate_thread(thread: &ThreadData) -> ThreadEvaluation {
         let mut visiting = BTreeSet::new();
         derive_claim(
             thread,
+            library,
             id,
             &mut visiting,
             &hashes,
@@ -71,6 +74,7 @@ pub fn evaluate_thread(thread: &ThreadData) -> ThreadEvaluation {
 
 fn compute_hash(
     thread: &ThreadData,
+    library: &LibraryData,
     id: &str,
     visiting: &mut BTreeSet<String>,
     hashes: &mut BTreeMap<String, String>,
@@ -115,7 +119,7 @@ fn compute_hash(
     dep_ids.sort();
     dep_ids.dedup();
     for dep in &dep_ids {
-        let dh = compute_hash(thread, dep, visiting, hashes, cycles);
+        let dh = compute_hash(thread, library, dep, visiting, hashes, cycles);
         hasher.update(b"\nDEP:");
         hasher.update(dep.as_bytes());
         hasher.update(b"=");
@@ -139,20 +143,35 @@ fn compute_hash(
         }
     }
 
-    // Cited sources (citation + provenance)
+    // Cited sources (thread-local `sources.toml` OR repo-wide `library/`, plus pinned `#excerpt` text)
     let mut src_ids = claim.frontmatter.sources.clone();
     src_ids.sort();
     src_ids.dedup();
-    for sid in &src_ids {
+    for raw_ref in &src_ids {
+        let (sid, ex_opt) = parse_source_ref(raw_ref);
         hasher.update(b"\nSRC:");
-        hasher.update(sid.as_bytes());
+        hasher.update(raw_ref.as_bytes());
         hasher.update(b"=");
         if let Some(src) = thread.sources.sources.get(sid) {
             hasher.update(src.provenance.label().as_bytes());
             hasher.update(b"|");
             hasher.update(canonicalize_text(&src.citation).as_bytes());
+        } else if let Some(lsrc) = library.index.sources.get(sid) {
+            hasher.update(lsrc.provenance.label().as_bytes());
+            hasher.update(b"|");
+            hasher.update(canonicalize_text(&lsrc.citation).as_bytes());
         } else {
             hasher.update(b"MISSING_SRC");
+        }
+        if let Some(ex_slug) = ex_opt {
+            hasher.update(b"|EX:");
+            if let Some(ex_doc) = library.excerpts.get(sid).and_then(|m| m.get(ex_slug)) {
+                hasher.update(ex_doc.frontmatter.status.label().as_bytes());
+                hasher.update(b":");
+                hasher.update(canonicalize_text(&ex_doc.body).as_bytes());
+            } else {
+                hasher.update(b"MISSING_EXCERPT");
+            }
         }
     }
 
@@ -186,6 +205,7 @@ pub fn is_check_receipt_current(
 
 fn derive_claim(
     thread: &ThreadData,
+    library: &LibraryData,
     id: &str,
     visiting: &mut BTreeSet<String>,
     hashes: &BTreeMap<String, String>,
@@ -240,24 +260,52 @@ fn derive_claim(
             taints.push(format!("undefined convention: {cid}"));
         }
     }
-    for sid in &claim.frontmatter.sources {
-        match thread.sources.sources.get(sid) {
-            None => {
-                diagnostics.push(format!("undefined source `{sid}`"));
-                taints.push(format!("missing source: {sid}"));
-            }
-            Some(src) => {
-                if src.provenance.is_tainted() {
-                    taints.push(format!("{} source: {sid}", src.provenance.label()));
+    for raw_ref in &claim.frontmatter.sources {
+        let (sid, ex_opt) = parse_source_ref(raw_ref);
+        let excerpt_doc = ex_opt.and_then(|ex| library.excerpts.get(sid).and_then(|m| m.get(ex)));
+        let excerpt_verified = excerpt_doc
+            .is_some_and(|d| d.frontmatter.status == ExcerptStatus::Verified);
+
+        if let Some(ex_slug) = ex_opt {
+            match excerpt_doc {
+                None => {
+                    diagnostics.push(format!("missing library excerpt `{sid}#{ex_slug}`"));
+                    taints.push(format!("missing excerpt: {sid}#{ex_slug}"));
                 }
-                if let Some(ref sp) = src.path {
-                    match safe_join(&thread.dir, sp) {
-                        Ok(p) if p.is_file() => {}
-                        Ok(_) => diagnostics.push(format!("source `{sid}` missing file `{sp}`")),
-                        Err(e) => diagnostics.push(format!("source `{sid}` invalid path: {e}")),
-                    }
+                Some(d) if d.frontmatter.status != ExcerptStatus::Verified => {
+                    taints.push(format!(
+                        "{} excerpt: {sid}#{ex_slug}",
+                        d.frontmatter.status.label()
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+
+        if let Some(src) = thread.sources.sources.get(sid) {
+            if src.provenance.is_tainted()
+                && !(src.provenance == SourceProvenance::ScannedPdf && excerpt_verified)
+            {
+                taints.push(format!("{} source: {sid}", src.provenance.label()));
+            }
+            if let Some(ref sp) = src.path {
+                match safe_join(&thread.dir, sp) {
+                    Ok(p) if p.is_file() => {}
+                    Ok(_) => diagnostics.push(format!("source `{sid}` missing file `{sp}`")),
+                    Err(e) => diagnostics.push(format!("source `{sid}` invalid path: {e}")),
                 }
             }
+        } else if let Some(lsrc) = library.index.sources.get(sid) {
+            // A verified side-by-side excerpt clears raw ScannedPdf taint,
+            // while UnrefereedPreprint / RecalledUnverified / AbstractOnly remain tainted.
+            if lsrc.provenance.is_tainted()
+                && !(lsrc.provenance == SourceProvenance::ScannedPdf && excerpt_verified)
+            {
+                taints.push(format!("{} source: {sid}", lsrc.provenance.label()));
+            }
+        } else {
+            diagnostics.push(format!("undefined source `{sid}`"));
+            taints.push(format!("missing source: {sid}"));
         }
     }
     for ch in &claim.frontmatter.checks {
@@ -281,7 +329,7 @@ fn derive_claim(
             taints.push(format!("missing upstream: {dep}"));
             continue;
         }
-        let up = derive_claim(thread, dep, visiting, hashes, cycles, states);
+        let up = derive_claim(thread, library, dep, visiting, hashes, cycles, states);
         if !matches!(
             up.state,
             EpistemicState::RefereedPass
@@ -441,7 +489,7 @@ mod tests {
         fs::write(&b_path, b_raw).unwrap();
 
         let ws = Workspace::load(dir.path()).unwrap();
-        let ev1 = evaluate_thread(&ws.threads["ko"]);
+        let ev1 = evaluate_thread(&ws.threads["ko"], &ws.library);
         let ha1 = ev1.states["lemma-a"].merkle_hash.clone();
         let hb1 = ev1.states["lemma-b"].merkle_hash.clone();
 
@@ -465,7 +513,7 @@ mod tests {
 
         // Verify both are clean green
         let ws = Workspace::load(dir.path()).unwrap();
-        let ev2 = evaluate_thread(&ws.threads["ko"]);
+        let ev2 = evaluate_thread(&ws.threads["ko"], &ws.library);
         assert!(ev2.states["lemma-a"].is_clean_green);
         assert!(ev2.states["lemma-b"].is_clean_green);
 
@@ -474,7 +522,7 @@ mod tests {
         let a_notes_edit = fs::read_to_string(&a_path).unwrap() + "\nExtra note about a typo.\n";
         fs::write(&a_path, a_notes_edit).unwrap();
         let ws = Workspace::load(dir.path()).unwrap();
-        let ev3 = evaluate_thread(&ws.threads["ko"]);
+        let ev3 = evaluate_thread(&ws.threads["ko"], &ws.library);
         assert_eq!(ev3.states["lemma-a"].merkle_hash, ha1);
         assert_eq!(ev3.states["lemma-b"].merkle_hash, hb1);
         assert!(ev3.states["lemma-b"].is_clean_green);
@@ -485,7 +533,7 @@ mod tests {
             .replace("State the precise claim", "Changed mathematical statement");
         fs::write(&a_path, a_stmt_edit).unwrap();
         let ws = Workspace::load(dir.path()).unwrap();
-        let ev4 = evaluate_thread(&ws.threads["ko"]);
+        let ev4 = evaluate_thread(&ws.threads["ko"], &ws.library);
         assert_ne!(ev4.states["lemma-a"].merkle_hash, ha1);
         assert_ne!(ev4.states["lemma-b"].merkle_hash, hb1);
         assert_eq!(ev4.states["lemma-a"].state, EpistemicState::Stale);
@@ -514,7 +562,7 @@ mod tests {
         .unwrap();
 
         let ws = Workspace::load(dir.path()).unwrap();
-        let h = evaluate_thread(&ws.threads["t1"]).states["base"]
+        let h = evaluate_thread(&ws.threads["t1"], &ws.library).states["base"]
             .merkle_hash
             .clone();
         ws.save_evidence(
@@ -533,7 +581,7 @@ mod tests {
         .unwrap();
 
         let ws = Workspace::load(dir.path()).unwrap();
-        let st = &evaluate_thread(&ws.threads["t1"]).states["base"];
+        let st = &evaluate_thread(&ws.threads["t1"], &ws.library).states["base"];
         assert_eq!(st.state, EpistemicState::HumanVerified);
         assert!(!st.is_clean_green);
         assert_eq!(st.tone, BadgeTone::Warning);
@@ -555,7 +603,7 @@ mod tests {
         .unwrap();
 
         let ws = Workspace::load(dir.path()).unwrap();
-        let h1 = evaluate_thread(&ws.threads["t1"]).states["base"]
+        let h1 = evaluate_thread(&ws.threads["t1"], &ws.library).states["base"]
             .merkle_hash
             .clone();
         ws.save_evidence(
@@ -594,10 +642,58 @@ mod tests {
         // while the check receipt itself becomes stale.
         fs::write(&script_path, "#!/bin/sh\necho edited\n").unwrap();
         let ws2 = Workspace::load(dir.path()).unwrap();
-        let ev2 = evaluate_thread(&ws2.threads["t1"]);
+        let ev2 = evaluate_thread(&ws2.threads["t1"], &ws2.library);
         let st2 = &ev2.states["base"];
         assert_eq!(st2.merkle_hash, h1);
         assert!(st2.is_clean_green);
         assert!(!st2.has_passed_falsification);
+    }
+
+    #[test]
+    fn verified_excerpt_clears_scanned_pdf_taint_and_hashes_body() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "test", "t1", VerificationMode::Informal).unwrap();
+        let pdf = dir.path().join("scan.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nscanned").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(crate::library::add_local_pdf(
+            dir.path(),
+            &pdf,
+            Some("Old Book (1975)"),
+            Some("old-book"),
+            false,
+        ))
+        .unwrap();
+        let (ex_slug, _) = crate::library::create_excerpt(
+            dir.path(),
+            "old-book",
+            "Theorem 4",
+            Some("42"),
+            Some(42),
+            ExcerptStatus::OcrUnverified,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.path().join("threads/t1/claims/c1.md"),
+            format!(
+                "+++\ntitle = \"Uses old book\"\nsources = [\"old-book#{ex_slug}\"]\n+++\n\n## Statement\n\nFollows from Thm 4.\n"
+            ),
+        )
+        .unwrap();
+
+        // Unverified OCR excerpt + ScannedPdf -> tainted!
+        let ws1 = Workspace::load(dir.path()).unwrap();
+        let st1 = &evaluate_thread(&ws1.threads["t1"], &ws1.library).states["c1"];
+        assert!(!st1.taints.is_empty());
+
+        // Verify excerpt side-by-side -> taint clears AND Merkle hash updates!
+        crate::library::set_excerpt_status(dir.path(), "old-book", &ex_slug, ExcerptStatus::Verified)
+            .unwrap();
+        let ws2 = Workspace::load(dir.path()).unwrap();
+        let st2 = &evaluate_thread(&ws2.threads["t1"], &ws2.library).states["c1"];
+        assert!(st2.taints.is_empty(), "expected clean after verified excerpt, got {:?}", st2.taints);
+        assert_ne!(st1.merkle_hash, st2.merkle_hash);
     }
 }

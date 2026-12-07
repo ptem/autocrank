@@ -1,3 +1,4 @@
+use crate::library::parse_source_ref;
 use crate::merkle::evaluate_thread;
 use crate::model::*;
 use crate::workspace::{Workspace, safe_join};
@@ -178,7 +179,7 @@ pub fn compose_prompt(
         .threads
         .get(thread_slug)
         .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
-    let eval = evaluate_thread(thread);
+    let eval = evaluate_thread(thread, &ws.library);
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -236,15 +237,33 @@ pub fn compose_prompt(
         }
 
         if !claim.frontmatter.sources.is_empty() {
-            out.push_str("### Cited sources\n");
-            for sid in &claim.frontmatter.sources {
+            out.push_str("### Cited sources & verified excerpts\n");
+            for raw_ref in &claim.frontmatter.sources {
+                let (sid, ex_opt) = parse_source_ref(raw_ref);
                 if let Some(s) = thread.sources.sources.get(sid) {
                     out.push_str(&format!(
-                        "- `{sid}` [{}]: {} ({})\n",
+                        "- `{raw_ref}` [{}]: {} ({})\n",
                         s.provenance.label(),
                         s.citation,
                         s.ref_note
                     ));
+                } else if let Some(ls) = ws.library.index.sources.get(sid) {
+                    out.push_str(&format!(
+                        "- `{raw_ref}` [{}]: {} ({})\n",
+                        ls.provenance.label(),
+                        ls.citation,
+                        ls.ref_note
+                    ));
+                }
+                if let Some(ex_slug) = ex_opt {
+                    if let Some(ex) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug)) {
+                        out.push_str(&format!(
+                            "  > Excerpt `{sid}#{ex_slug}` ({}, status={}):\n  > {}\n",
+                            ex.frontmatter.title,
+                            ex.frontmatter.status.label(),
+                            ex.body.trim().replace('\n', "\n  > ")
+                        ));
+                    }
                 }
             }
             out.push('\n');

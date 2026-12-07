@@ -3,12 +3,17 @@ pub mod views;
 
 use crate::cook::{CookOptions, run_cook};
 use crate::drivers::{PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
+use crate::library::{
+    add_arxiv_source, create_excerpt, normalize_arxiv_id, search_library, set_excerpt_status,
+    split_excerpt_frontmatter,
+};
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::merkle::{evaluate_thread, sha256_bytes};
 use crate::model::*;
 use crate::runners::{compile_pdf, run_bound_check};
 use crate::workspace::{
-    Workspace, create_claim_from_title, create_note, is_valid_slug, safe_join, split_frontmatter,
+    Workspace, create_claim_from_title, create_note, create_thread, is_valid_slug, safe_join,
+    slugify, split_frontmatter, unique_slug_in, update_claim_link,
 };
 use anyhow::Result;
 use axum::{
@@ -147,6 +152,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/t/{thread}/notes", get(notes_handler))
         .route("/t/{thread}/ledger", get(ledger_handler))
         .route("/t/{thread}/pdf/{*path}", get(pdf_handler))
+        .route("/library", get(library_index_handler))
+        .route("/library/{source}", get(library_source_handler))
+        .route("/library/{source}/e/{excerpt}", get(library_excerpt_handler))
+        .route("/library/pdf/{source}", get(library_pdf_handler))
         .route("/assets/app.css", get(serve_app_css))
         .route("/assets/htmx.min.js", get(serve_htmx))
         .route("/assets/katex.min.js", get(serve_katex_js))
@@ -158,10 +167,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         read_routes.with_state(state)
     } else {
         read_routes
+            .route("/threads/new", post(new_thread_handler))
+            .route("/library/add-arxiv", post(library_add_arxiv_handler))
+            .route("/library/{source}/excerpts/new", post(library_new_excerpt_handler))
+            .route("/library/{source}/e/{excerpt}/save", post(library_save_excerpt_handler))
+            .route("/library/{source}/e/{excerpt}/verify", post(library_verify_excerpt_handler))
             .route("/t/{thread}/runs", get(runs_handler))
             .route("/t/{thread}/claims/new", post(new_claim_handler))
             .route("/t/{thread}/notes/new", post(new_note_handler))
             .route("/t/{thread}/c/{claim}/save", post(save_claim_handler))
+            .route("/t/{thread}/c/{claim}/links", post(update_claim_links_handler))
             .route("/t/{thread}/c/{claim}/run-check", post(run_check_handler))
             .route("/t/{thread}/c/{claim}/run-referee", post(run_referee_handler))
             .route("/t/{thread}/c/{claim}/referee", post(record_referee_handler))
@@ -280,7 +295,7 @@ async fn thread_workbench_handler(
     let Some(td) = ws.threads.get(&thread) else {
         return (StatusCode::NOT_FOUND, format!("Thread `{thread}` not found")).into_response();
     };
-    let eval = evaluate_thread(td);
+    let eval = evaluate_thread(td, &ws.library);
     let drivers = load_drivers(&state.root).unwrap_or_default();
     let first_claim = td
         .claims
@@ -328,7 +343,7 @@ async fn workbench_handler(
     if !td.claims.contains_key(&claim) {
         return (StatusCode::NOT_FOUND, "Claim not found").into_response();
     }
-    let eval = evaluate_thread(td);
+    let eval = evaluate_thread(td, &ws.library);
     let drivers = load_drivers(&state.root).unwrap_or_default();
     let html = views::render_claim_workbench(
         &ws,
@@ -364,7 +379,7 @@ async fn notes_handler(
     let Some(td) = ws.threads.get(&thread) else {
         return (StatusCode::NOT_FOUND, "Thread not found").into_response();
     };
-    let eval = evaluate_thread(td);
+    let eval = evaluate_thread(td, &ws.library);
     let html = views::render_notes_workbench(
         &ws,
         td,
@@ -562,7 +577,7 @@ async fn run_referee_handler(
                     }
                 };
                 if let Some(td) = ws_now.threads.get(&thread_bg) {
-                    let eval = evaluate_thread(td);
+                    let eval = evaluate_thread(td, &ws_now.library);
                     if let Some(st) = eval.states.get(&claim_bg) {
                         let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
                         ev.referee = Some(RefereeRecord {
@@ -811,7 +826,7 @@ async fn record_referee_handler(
         (v, form.notes.trim().to_string())
     };
 
-    let eval = evaluate_thread(td);
+    let eval = evaluate_thread(td, &ws.library);
     let claim_hash = eval.states[&claim].merkle_hash.clone();
     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
     ev.referee = Some(RefereeRecord {
@@ -854,7 +869,7 @@ async fn verify_claim_handler(
     let Some(td) = ws.threads.get(&thread) else {
         return (StatusCode::NOT_FOUND, "Thread not found").into_response();
     };
-    let eval = evaluate_thread(td);
+    let eval = evaluate_thread(td, &ws.library);
     let Some(st) = eval.states.get(&claim) else {
         return (StatusCode::NOT_FOUND, "Claim not found").into_response();
     };
@@ -1068,6 +1083,322 @@ async fn stream_job_handler(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+// ---------- Library & New-Thread & Claim-Link handlers ----------
+
+#[derive(Deserialize, Default)]
+struct LibraryQuery {
+    q: Option<String>,
+    msg: Option<String>,
+}
+
+fn default_thread_ref(ws: &Workspace) -> Option<&crate::workspace::ThreadData> {
+    ws.threads.values().next()
+}
+
+async fn library_index_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LibraryQuery>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = default_thread_ref(&ws) else {
+        return (StatusCode::NOT_FOUND, "No threads initialized").into_response();
+    };
+    let hits = q
+        .q
+        .as_deref()
+        .map(|s| search_library(&state.root, s, None, 50))
+        .unwrap_or_default();
+    let first_src = if q.q.as_deref().unwrap_or("").trim().is_empty() {
+        ws.library.index.sources.keys().next().map(|s| s.as_str())
+    } else {
+        None
+    };
+    Html(views::render_library_page(
+        &ws,
+        td,
+        first_src,
+        None,
+        q.q.as_deref(),
+        &hits,
+        q.msg.as_deref(),
+        state.mode,
+        &state.csrf_token,
+    ))
+    .into_response()
+}
+
+async fn library_source_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(source): AxPath<String>,
+    Query(q): Query<LibraryQuery>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = default_thread_ref(&ws) else {
+        return (StatusCode::NOT_FOUND, "No threads initialized").into_response();
+    };
+    Html(views::render_library_page(
+        &ws,
+        td,
+        Some(&source),
+        None,
+        None,
+        &[],
+        q.msg.as_deref(),
+        state.mode,
+        &state.csrf_token,
+    ))
+    .into_response()
+}
+
+async fn library_excerpt_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((source, excerpt)): AxPath<(String, String)>,
+    Query(q): Query<LibraryQuery>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = default_thread_ref(&ws) else {
+        return (StatusCode::NOT_FOUND, "No threads initialized").into_response();
+    };
+    Html(views::render_library_page(
+        &ws,
+        td,
+        Some(&source),
+        Some(&excerpt),
+        None,
+        &[],
+        q.msg.as_deref(),
+        state.mode,
+        &state.csrf_token,
+    ))
+    .into_response()
+}
+
+async fn library_pdf_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(source): AxPath<String>,
+) -> Response {
+    if !is_valid_slug(&source) {
+        return (StatusCode::BAD_REQUEST, "Invalid source id").into_response();
+    }
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(rel) = ws
+        .library
+        .index
+        .sources
+        .get(&source)
+        .and_then(|s| s.pdf_blob.as_deref())
+    else {
+        return (StatusCode::NOT_FOUND, "No local PDF for this source").into_response();
+    };
+    let lib_dir = state.root.join("library");
+    let path = match safe_join(&lib_dir, rel) {
+        Ok(p) if p.is_file() => p,
+        _ => return (StatusCode::NOT_FOUND, "PDF blob missing on disk").into_response(),
+    };
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
+            hdrs.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("inline"),
+            );
+            (hdrs, bytes).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewThreadForm {
+    csrf: String,
+    title: String,
+    mode: String,
+    #[serde(default)]
+    question: String,
+}
+
+async fn new_thread_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<NewThreadForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let mode = match form.mode.as_str() {
+        "informal" => VerificationMode::Informal,
+        "formal" => VerificationMode::Formal,
+        _ => VerificationMode::Hybrid,
+    };
+    let threads_dir = state.root.join("threads");
+    let _ = fs::create_dir_all(&threads_dir);
+    let slug = unique_slug_in(&threads_dir, &slugify(form.title.trim()), "");
+    let q = if form.question.trim().is_empty() {
+        "State the main research question for this thread."
+    } else {
+        form.question.trim()
+    };
+    match create_thread(&state.root, &slug, form.title.trim(), q, mode) {
+        Ok(_) => Redirect::to(&format!("/t/{slug}")).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateLinkForm {
+    csrf: String,
+    field: String,
+    value: String,
+    op: String,
+}
+
+async fn update_claim_links_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<UpdateLinkForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let add = form.op != "remove";
+    match update_claim_link(&state.root, &thread, &claim, &form.field, &form.value, add) {
+        Ok(_) => Redirect::to(&format!("/t/{thread}/c/{claim}")).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddArxivForm {
+    csrf: String,
+    arxiv_id: String,
+}
+
+async fn library_add_arxiv_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<AddArxivForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let Some(aid) = normalize_arxiv_id(&form.arxiv_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid arXiv ID (expected e.g. 2412.04241 or math/0502183)",
+        )
+            .into_response();
+    };
+    match add_arxiv_source(&state.root, &aid, None).await {
+        Ok((slug, _)) => {
+            Redirect::to(&format!("/library/{slug}?msg=Added%20arXiv%20source")).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewExcerptForm {
+    csrf: String,
+    title: String,
+    #[serde(default)]
+    page_start: String,
+}
+
+async fn library_new_excerpt_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(source): AxPath<String>,
+    Form(form): Form<NewExcerptForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let page_num = form.page_start.trim().parse::<u32>().ok();
+    let pages_str = page_num.map(|p| p.to_string());
+    match create_excerpt(
+        &state.root,
+        &source,
+        form.title.trim(),
+        pages_str.as_deref(),
+        page_num,
+        ExcerptStatus::Draft,
+    ) {
+        Ok((ex_slug, _)) => Redirect::to(&format!("/library/{source}/e/{ex_slug}")).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveExcerptForm {
+    csrf: String,
+    raw_text: String,
+}
+
+async fn library_save_excerpt_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((source, excerpt)): AxPath<(String, String)>,
+    Form(form): Form<SaveExcerptForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
+        return (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response();
+    }
+    if let Err(e) = split_excerpt_frontmatter(&form.raw_text) {
+        return (StatusCode::BAD_REQUEST, format!("Invalid excerpt frontmatter: {e}"))
+            .into_response();
+    }
+    let path = state
+        .root
+        .join("library")
+        .join("excerpts")
+        .join(&source)
+        .join(format!("{excerpt}.md"));
+    if let Err(e) = fs::write(&path, form.raw_text.replace("\r\n", "\n")) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Redirect::to(&format!("/library/{source}/e/{excerpt}?msg=Saved")).into_response()
+}
+
+#[derive(Deserialize)]
+struct SimpleCsrfForm {
+    csrf: String,
+}
+
+async fn library_verify_excerpt_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((source, excerpt)): AxPath<(String, String)>,
+    Form(form): Form<SimpleCsrfForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    match set_excerpt_status(&state.root, &source, &excerpt, ExcerptStatus::Verified) {
+        Ok(_) => Redirect::to(&format!(
+            "/library/{source}/e/{excerpt}?msg=Excerpt%20verified"
+        ))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
 }
 
 #[cfg(test)]

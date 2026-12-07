@@ -155,6 +155,73 @@ code, pre, textarea.code-ed {
   overflow: hidden;
 }
 
+.shell-lib {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.pop-wrap {
+  position: relative;
+}
+
+.pop-wrap summary {
+  list-style: none;
+  cursor: pointer;
+}
+.pop-wrap summary::-webkit-details-marker { display: none; }
+
+.pop-menu {
+  position: absolute;
+  top: 38px;
+  left: 0;
+  z-index: 40;
+  width: 300px;
+  padding: 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+}
+
+.link-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 4px 0;
+}
+
+.btn-x {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 0 5px;
+  font-size: 13px;
+  line-height: 1;
+}
+.btn-x:hover { color: var(--error); background: transparent; }
+
+.inline-picker {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.inline-picker select {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  padding: 4px 7px;
+}
+
+.inline-picker button {
+  padding: 4px 9px;
+  font-size: 12.5px;
+}
+
 .left-rail {
   background: var(--surface);
   border-right: 1px solid var(--border);
