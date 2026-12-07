@@ -183,7 +183,7 @@ pub fn skill_decompile_md() -> &'static str {
      2. **Build the notation Rosetta stone (`conventions.toml`):**\n\
         - If the paper's notation is overloaded or hard to read, introduce clean canonical symbols in `conventions.toml`\n\
           and record the paper's original symbol via `--source-notation`:\n\
-          `autocrank convention add <thread> <key> --symbol '$...$' --definition '...' --source-notation '<paper symbol and section>'`\n\
+          `autocrank convention add <thread> <key> --symbol '$...$' --def '...' --source-notation '<paper symbol and section>'`\n\
         - Keep definitions crisp and verify KaTeX syntax (avoid invalid brace-less superscripts like `\\,^{(x)}`; use `\\,{}^{(x)}`).\n\
      3. **Capture verbatim load-bearing excerpts:**\n\
         - Always use `--stdin` with a single-quoted heredoc so TeX escapes (`\\beta`, `\\tau`, `\\rho`) are never mangled:\n\

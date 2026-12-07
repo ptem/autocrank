@@ -418,7 +418,7 @@ enum ConventionAction {
         key: String,
         #[arg(long)]
         symbol: String,
-        #[arg(long)]
+        #[arg(long, alias = "definition")]
         def: String,
         /// Optional KaTeX macro mapping as `\\macro=\\expansion`
         #[arg(long = "macro")]
