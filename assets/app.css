@@ -222,6 +222,67 @@ code, pre, textarea.code-ed {
   font-size: 12.5px;
 }
 
+.blocker-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.blocker-item {
+  padding: 7px 9px;
+  border-radius: 5px;
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+.blocker-item.err {
+  background: var(--error-bg);
+  color: var(--error);
+}
+
+.blocker-item a {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.premise-item {
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.premise-item:first-of-type { border-top: 0; padding-top: 0; }
+
+.excerpt-inline {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 5px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.excerpt-inline p:first-child { margin-top: 0; }
+.excerpt-inline p:last-child { margin-bottom: 0; }
+
+.conv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  margin: 0 5px 5px 0;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 13px;
+}
+
 .left-rail {
   background: var(--surface);
   border-right: 1px solid var(--border);

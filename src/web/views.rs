@@ -598,7 +598,105 @@ pub fn render_claim_workbench(
         title = escape_html(&doc.frontmatter.title),
     );
 
-    // ---------- Right Rail: Direct Actions, Checks, Referee/Sign-off, 1-hop Deps ----------
+    // ---------- Right Rail: Blockers (if any), Actions, Checks, Referee/Sign-off, Premises & Impact ----------
+    let mut blocker_items: Vec<(bool, String)> = Vec::new();
+    if st.state == EpistemicState::Falsified {
+        blocker_items.push((true, "Claim is falsified (failed falsification check or FAIL referee verdict).".into()));
+    } else if st.has_failed_check {
+        blocker_items.push((true, "A bound check failed on the current revision.".into()));
+    }
+    if st.state == EpistemicState::Stale {
+        blocker_items.push((false, "Edited since last verdict; rerun checks and referee.".into()));
+    } else if st.state == EpistemicState::RefereeGap {
+        blocker_items.push((false, "Referee flagged a gap on the current revision.".into()));
+    } else if !st.referee_current && !st.human_current && st.state != EpistemicState::Falsified {
+        blocker_items.push((false, "No referee pass on the current revision yet.".into()));
+    }
+    for t in &st.taints {
+        if let Some(rest) = t.strip_prefix("upstream ") {
+            let dep_id = rest.split_whitespace().next().unwrap_or("");
+            let dep_title = td
+                .claims
+                .get(dep_id)
+                .map(|c| c.frontmatter.title.as_str())
+                .unwrap_or(dep_id);
+            blocker_items.push((
+                false,
+                format!(
+                    r#"Upstream: <a href="/t/{slug}/c/{did}">{dt}</a> ({reason})"#,
+                    did = escape_html(dep_id),
+                    dt = escape_html(dep_title),
+                    reason = escape_html(rest.trim_start_matches(dep_id).trim().trim_matches(|c| c == '(' || c == ')'))
+                ),
+            ));
+        } else if let Some((prefix, ex_ref)) = t.split_once(" excerpt: ") {
+            let (sid, ex_opt) = parse_source_ref(ex_ref);
+            if prefix == "missing" {
+                let href = if ws.library.index.sources.contains_key(sid) {
+                    format!("/library/{}", escape_html(sid))
+                } else {
+                    "/library".to_string()
+                };
+                blocker_items.push((
+                    true,
+                    format!(
+                        r#"Missing excerpt: <a href="{href}">{r}</a>"#,
+                        r = escape_html(ex_ref)
+                    ),
+                ));
+            } else if let Some(ex) = ex_opt {
+                blocker_items.push((
+                    false,
+                    format!(
+                        r#"{p} excerpt: <a href="/library/{s}/e/{e}">{r}</a> (verify against PDF)"#,
+                        p = escape_html(prefix),
+                        s = escape_html(sid),
+                        e = escape_html(ex),
+                        r = escape_html(ex_ref)
+                    ),
+                ));
+            } else {
+                blocker_items.push((false, escape_html(t)));
+            }
+        } else if let Some((prefix, sid)) = t.split_once(" source: ") {
+            let href = if ws.library.index.sources.contains_key(sid) {
+                format!("/library/{}", escape_html(sid))
+            } else {
+                format!("/t/{slug}/ledger")
+            };
+            blocker_items.push((
+                false,
+                format!(
+                    r#"{p} source: <a href="{href}">{s}</a>"#,
+                    p = escape_html(prefix),
+                    s = escape_html(sid)
+                ),
+            ));
+        } else {
+            blocker_items.push((false, escape_html(t)));
+        }
+    }
+
+    let blockers_block = if blocker_items.is_empty() {
+        String::new()
+    } else {
+        let lis: String = blocker_items
+            .iter()
+            .map(|(is_err, html)| {
+                format!(
+                    r#"<li class="blocker-item{cls}">{html}</li>"#,
+                    cls = if *is_err { " err" } else { "" }
+                )
+            })
+            .collect();
+        format!(
+            r#"<div class="rail-block">
+  <h2>Blockers</h2>
+  <ul class="blocker-list">{lis}</ul>
+</div>"#
+        )
+    };
+
     let mut actions_block = String::new();
     if !mode.is_read_only() {
         let mut ref_opts = String::new();
@@ -822,7 +920,7 @@ pub fn render_claim_workbench(
         ));
     }
 
-    // 1-hop Dependencies block with inline + Add / × Remove pickers (zero TOML hand-editing)
+    // Premises & Impact block: readable titles, inline KaTeX excerpts, single quiet `+ Link premise` toggle
     let mut deps_html = String::new();
     let csrf_esc = escape_html(csrf_token);
     let make_remove_btn = |field: &str, val: &str| -> String {
@@ -841,188 +939,248 @@ pub fn render_claim_workbench(
         )
     };
 
-    // Upstream claims
-    deps_html.push_str(r#"<div class="small muted" style="margin-bottom:3px">Upstream claims</div>"#);
-    if doc.frontmatter.deps.is_empty() {
-        deps_html.push_str(r#"<div class="small muted">None</div>"#);
-    } else {
+    // 1. Upstream claims (by human title + derived badge)
+    if !doc.frontmatter.deps.is_empty() {
+        deps_html.push_str(r#"<div class="small muted" style="margin-bottom:4px">Upstream claims</div>"#);
         for d in &doc.frontmatter.deps {
             let rm = make_remove_btn("deps", d);
-            if let Some(dst) = eval.states.get(d) {
+            if let (Some(dc), Some(dst)) = (td.claims.get(d), eval.states.get(d)) {
                 deps_html.push_str(&format!(
-                    r#"<div class="link-row small"><span><a href="/t/{slug}/c/{dep}"><code>{dep}</code></a> <span class="muted">({})</span></span>{rm}</div>"#,
-                    escape_html(&dst.label),
-                    dep = escape_html(d)
+                    r#"<div class="premise-item">
+  <div class="link-row">
+    <a href="/t/{slug}/c/{dep}" style="font-weight:500">{title}</a>
+    <span style="display:flex;align-items:center;gap:4px">
+      <span class="badge {bcls}">{lbl}</span>{rm}
+    </span>
+  </div>
+</div>"#,
+                    dep = escape_html(d),
+                    title = escape_html(&dc.frontmatter.title),
+                    bcls = badge_class(dst.tone),
+                    lbl = escape_html(&dst.label),
                 ));
             } else {
                 deps_html.push_str(&format!(
-                    r#"<div class="link-row small"><span style="color:var(--error)"><code>{}</code> (missing)</span>{rm}</div>"#,
+                    r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (missing)</span>{rm}</div></div>"#,
                     escape_html(d)
                 ));
             }
         }
     }
-    if !mode.is_read_only() {
-        let dep_cands: Vec<&String> = td
-            .claims
-            .keys()
-            .filter(|k| k.as_str() != cid_raw && !doc.frontmatter.deps.contains(*k))
-            .collect();
-        if !dep_cands.is_empty() {
-            let opts: String = dep_cands
-                .iter()
-                .map(|k| format!(r#"<option value="{v}">{v}</option>"#, v = escape_html(k)))
-                .collect();
-            deps_html.push_str(&format!(
-                r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="hidden" name="field" value="deps" />
-  <input type="hidden" name="op" value="add" />
-  <select name="value" aria-label="Add upstream claim">{opts}</select>
-  <button type="submit">+</button>
-</form>"#
-            ));
-        }
-    }
 
-    // Cited sources (resolving thread sources + repo library + source#excerpt)
-    deps_html.push_str(r#"<div class="small muted" style="margin:12px 0 3px">Cited sources &amp; excerpts</div>"#);
-    if doc.frontmatter.sources.is_empty() {
-        deps_html.push_str(r#"<div class="small muted">None</div>"#);
-    } else {
+    // 2. Cited sources & inline expandable excerpts
+    if !doc.frontmatter.sources.is_empty() {
+        deps_html.push_str(r#"<div class="small muted" style="margin:10px 0 4px">Cited sources &amp; excerpts</div>"#);
         for raw_ref in &doc.frontmatter.sources {
             let rm = make_remove_btn("sources", raw_ref);
             let (sid, ex_opt) = parse_source_ref(raw_ref);
-            let href = match ex_opt {
-                Some(ex) if ws.library.excerpts.get(sid).and_then(|m| m.get(ex)).is_some() => {
-                    Some(format!("/library/{}/e/{}", escape_html(sid), escape_html(ex)))
+
+            if let Some(ex) = ex_opt {
+                if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                    let bcls = if ex_doc.frontmatter.status == ExcerptStatus::Verified {
+                        "success"
+                    } else {
+                        "warning"
+                    };
+                    let ex_rendered = render_markdown_with_math(&ex_doc.body);
+                    let src_cit = ws
+                        .library
+                        .index
+                        .sources
+                        .get(sid)
+                        .map(|s| s.citation.as_str())
+                        .unwrap_or(sid);
+                    deps_html.push_str(&format!(
+                        r#"<div class="premise-item">
+  <div class="link-row">
+    <a href="/library/{s}/e/{e}" style="font-weight:500">{t}</a>
+    <span style="display:flex;align-items:center;gap:4px">
+      <span class="badge {bcls}">{st}</span>{rm}
+    </span>
+  </div>
+  <div class="small muted">{cit}</div>
+  <details style="margin-top:4px">
+    <summary class="small" style="cursor:pointer;color:var(--link)">Read excerpt inline</summary>
+    <div class="excerpt-inline">{ex_rendered}
+      <div class="small" style="margin-top:6px"><a href="/library/{s}/e/{e}">Open side-by-side PDF verifier &rarr;</a></div>
+    </div>
+  </details>
+</div>"#,
+                        s = escape_html(sid),
+                        e = escape_html(ex),
+                        t = escape_html(&ex_doc.frontmatter.title),
+                        st = ex_doc.frontmatter.status.label(),
+                        cit = escape_html(src_cit),
+                    ));
+                } else {
+                    deps_html.push_str(&format!(
+                        r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (missing excerpt)</span>{rm}</div></div>"#,
+                        escape_html(raw_ref)
+                    ));
                 }
-                _ if ws.library.index.sources.contains_key(sid) => {
-                    Some(format!("/library/{}", escape_html(sid)))
-                }
-                _ => None,
-            };
-            let label_html = match href {
-                Some(u) => format!(r#"<a href="{u}"><code>{}</code></a>"#, escape_html(raw_ref)),
-                None => format!(r#"<code>{}</code>"#, escape_html(raw_ref)),
-            };
-            let badge = if let Some(ex) = ex_opt {
-                match ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                    Some(d) if d.frontmatter.status == ExcerptStatus::Verified => {
-                        r#"<span class="badge success">verified</span>"#.to_string()
-                    }
-                    Some(d) => format!(
-                        r#"<span class="badge warning">{}</span>"#,
-                        d.frontmatter.status.label()
-                    ),
-                    None => r#"<span class="badge error">missing</span>"#.to_string(),
-                }
-            } else if let Some(s) = td.sources.sources.get(sid) {
-                let c = if s.provenance.is_tainted() { "warning" } else { "muted" };
-                format!(r#"<span class="badge {c}">{}</span>"#, s.provenance.label())
             } else if let Some(ls) = ws.library.index.sources.get(sid) {
-                let c = if ls.provenance.is_tainted() { "warning" } else { "muted" };
-                format!(r#"<span class="badge {c}">{}</span>"#, ls.provenance.label())
+                let bcls = if ls.provenance.is_tainted() { "warning" } else { "muted" };
+                deps_html.push_str(&format!(
+                    r#"<div class="premise-item">
+  <div class="link-row">
+    <a href="/library/{s}" style="font-weight:500">{cit}</a>
+    <span style="display:flex;align-items:center;gap:4px">
+      <span class="badge {bcls}">{prov}</span>{rm}
+    </span>
+  </div>
+</div>"#,
+                    s = escape_html(sid),
+                    cit = escape_html(&ls.citation),
+                    prov = ls.provenance.label(),
+                ));
+            } else if let Some(ts) = td.sources.sources.get(sid) {
+                let bcls = if ts.provenance.is_tainted() { "warning" } else { "muted" };
+                deps_html.push_str(&format!(
+                    r#"<div class="premise-item">
+  <div class="link-row">
+    <a href="/t/{slug}/ledger" style="font-weight:500">{cit}</a>
+    <span style="display:flex;align-items:center;gap:4px">
+      <span class="badge {bcls}">{prov}</span>{rm}
+    </span>
+  </div>
+</div>"#,
+                    cit = escape_html(&ts.citation),
+                    prov = ts.provenance.label(),
+                ));
             } else {
-                r#"<span class="badge error">undefined</span>"#.to_string()
-            };
-            deps_html.push_str(&format!(
-                r#"<div class="link-row small"><span>{label_html}</span><span style="display:flex;align-items:center;gap:4px">{badge}{rm}</span></div>"#
-            ));
+                deps_html.push_str(&format!(
+                    r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (undefined)</span>{rm}</div></div>"#,
+                    escape_html(raw_ref)
+                ));
+            }
         }
     }
-    if !mode.is_read_only() {
-        let mut src_cands: Vec<String> = Vec::new();
-        for sid in td.sources.sources.keys() {
-            if !doc.frontmatter.sources.contains(sid) {
-                src_cands.push(sid.clone());
+
+    // 3. Conventions (rendered math symbols with definition tooltip)
+    if !doc.frontmatter.conventions.is_empty() {
+        deps_html.push_str(r#"<div class="small muted" style="margin:10px 0 4px">Conventions</div><div>"#);
+        for k in &doc.frontmatter.conventions {
+            let rm = make_remove_btn("conventions", k);
+            if let Some(cv) = td.conventions.symbols.get(k) {
+                deps_html.push_str(&format!(
+                    r#"<span class="conv-chip" title="{def}">{sym}{rm}</span>"#,
+                    def = escape_html(&cv.definition),
+                    sym = escape_html(&cv.symbol),
+                ));
+            } else {
+                deps_html.push_str(&format!(
+                    r#"<span class="conv-chip" style="color:var(--error)"><code>{}</code>{rm}</span>"#,
+                    escape_html(k)
+                ));
             }
         }
-        for sid in ws.library.index.sources.keys() {
-            if !doc.frontmatter.sources.contains(sid) && !src_cands.contains(sid) {
-                src_cands.push(sid.clone());
-            }
-            if let Some(ex_map) = ws.library.excerpts.get(sid) {
-                for ex in ex_map.keys() {
-                    let full = format!("{sid}#{ex}");
-                    if !doc.frontmatter.sources.contains(&full) {
-                        src_cands.push(full);
-                    }
-                }
-            }
-        }
-        if !src_cands.is_empty() {
-            let opts: String = src_cands
-                .iter()
-                .map(|s| format!(r#"<option value="{v}">{v}</option>"#, v = escape_html(s)))
-                .collect();
+        deps_html.push_str("</div>");
+    }
+
+    // 4. Downstream impact (only shown when other claims depend on this one)
+    let downstream: Vec<(&String, &ClaimDoc)> = td
+        .claims
+        .iter()
+        .filter(|(_, other)| other.frontmatter.deps.iter().any(|x| x == cid_raw))
+        .collect();
+    if !downstream.is_empty() {
+        deps_html.push_str(r#"<div class="small muted" style="margin:10px 0 4px">Used by (staled on edit)</div>"#);
+        for (oid, odoc) in downstream {
             deps_html.push_str(&format!(
-                r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="hidden" name="field" value="sources" />
-  <input type="hidden" name="op" value="add" />
-  <select name="value" aria-label="Add source or excerpt">{opts}</select>
-  <button type="submit">+</button>
-</form>"#
+                r#"<div class="small" style="margin:3px 0"><a href="/t/{slug}/c/{o}">{t}</a></div>"#,
+                o = escape_html(oid),
+                t = escape_html(&odoc.frontmatter.title),
             ));
         }
     }
 
-    // Conventions
-    deps_html.push_str(r#"<div class="small muted" style="margin:12px 0 3px">Conventions</div>"#);
-    if doc.frontmatter.conventions.is_empty() {
-        deps_html.push_str(r#"<div class="small muted">None</div>"#);
-    } else {
-        for k in &doc.frontmatter.conventions {
-            let rm = make_remove_btn("conventions", k);
-            deps_html.push_str(&format!(
-                r#"<div class="link-row small"><code>{}</code>{rm}</div>"#,
-                escape_html(k)
-            ));
-        }
+    if deps_html.is_empty() {
+        deps_html.push_str(r#"<div class="small muted">No linked premises yet.</div>"#);
     }
+
+    // Single quiet `+ Link premise` picker (replaces 3 noisy dropdown bars)
     if !mode.is_read_only() {
-        let conv_cands: Vec<&String> = td
+        let mut optgroups = String::new();
+        let dep_opts: String = td
+            .claims
+            .iter()
+            .filter(|(k, _)| k.as_str() != cid_raw && !doc.frontmatter.deps.contains(*k))
+            .map(|(k, c)| {
+                format!(
+                    r#"<option value="deps:{k}">{t}</option>"#,
+                    k = escape_html(k),
+                    t = escape_html(&c.frontmatter.title)
+                )
+            })
+            .collect();
+        if !dep_opts.is_empty() {
+            optgroups.push_str(&format!(r#"<optgroup label="Upstream claims">{dep_opts}</optgroup>"#));
+        }
+
+        let mut src_opts = String::new();
+        for (sid, s) in &td.sources.sources {
+            if !doc.frontmatter.sources.contains(sid) {
+                src_opts.push_str(&format!(
+                    r#"<option value="sources:{sid}">{sid} — {cit}</option>"#,
+                    sid = escape_html(sid),
+                    cit = escape_html(&s.citation)
+                ));
+            }
+        }
+        for (sid, ls) in &ws.library.index.sources {
+            if let Some(ex_map) = ws.library.excerpts.get(sid) {
+                for (ex, ex_doc) in ex_map {
+                    let full = format!("{sid}#{ex}");
+                    if !doc.frontmatter.sources.contains(&full) {
+                        src_opts.push_str(&format!(
+                            r#"<option value="sources:{full}">{full} — {t}</option>"#,
+                            full = escape_html(&full),
+                            t = escape_html(&ex_doc.frontmatter.title)
+                        ));
+                    }
+                }
+            }
+            if !doc.frontmatter.sources.contains(sid) && !td.sources.sources.contains_key(sid) {
+                src_opts.push_str(&format!(
+                    r#"<option value="sources:{sid}">{sid} — {cit}</option>"#,
+                    sid = escape_html(sid),
+                    cit = escape_html(&ls.citation)
+                ));
+            }
+        }
+        if !src_opts.is_empty() {
+            optgroups.push_str(&format!(r#"<optgroup label="Excerpts &amp; sources">{src_opts}</optgroup>"#));
+        }
+
+        let conv_opts: String = td
             .conventions
             .symbols
             .keys()
             .filter(|k| !doc.frontmatter.conventions.contains(*k))
+            .map(|k| format!(r#"<option value="conventions:{k}">{k}</option>"#, k = escape_html(k)))
             .collect();
-        if !conv_cands.is_empty() {
-            let opts: String = conv_cands
-                .iter()
-                .map(|k| format!(r#"<option value="{v}">{v}</option>"#, v = escape_html(k)))
-                .collect();
-            deps_html.push_str(&format!(
-                r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="hidden" name="field" value="conventions" />
-  <input type="hidden" name="op" value="add" />
-  <select name="value" aria-label="Add convention">{opts}</select>
-  <button type="submit">+</button>
-</form>"#
-            ));
+        if !conv_opts.is_empty() {
+            optgroups.push_str(&format!(r#"<optgroup label="Conventions">{conv_opts}</optgroup>"#));
         }
-    }
 
-    let downstream: Vec<&String> = td
-        .claims
-        .iter()
-        .filter(|(_, other)| other.frontmatter.deps.iter().any(|x| x == cid_raw))
-        .map(|(oid, _)| oid)
-        .collect();
-    if !downstream.is_empty() {
-        deps_html.push_str(r#"<div class="small muted" style="margin:12px 0 3px">Downstream (staled on edit)</div>"#);
-        for oid in downstream {
+        if !optgroups.is_empty() {
             deps_html.push_str(&format!(
-                r#"<div class="small"><a href="/t/{slug}/c/{o}"><code>{o}</code></a></div>"#,
-                o = escape_html(oid)
+                r#"<details style="margin-top:10px">
+  <summary class="small" style="cursor:pointer;color:var(--link)">+ Link premise</summary>
+  <form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
+    <input type="hidden" name="csrf" value="{csrf_esc}" />
+    <input type="hidden" name="op" value="add" />
+    <select name="packed" aria-label="Link premise">{optgroups}</select>
+    <button type="submit">Add</button>
+  </form>
+</details>"#
             ));
         }
     }
 
     let right_rail = format!(
         r#"<aside class="right-rail">
+  {blockers_block}
   {actions_block}
   <div class="rail-block">
     <h2>Bound checks</h2>
@@ -1033,7 +1191,7 @@ pub fn render_claim_workbench(
     {ref_html}
   </div>
   <div class="rail-block">
-    <h2>Dependencies (1-hop)</h2>
+    <h2>Premises &amp; impact</h2>
     {deps_html}
   </div>
 </aside>"#

@@ -1262,8 +1262,13 @@ async fn new_thread_handler(
 #[derive(Deserialize)]
 struct UpdateLinkForm {
     csrf: String,
+    #[serde(default)]
     field: String,
+    #[serde(default)]
     value: String,
+    /// Optional unified `"<field>:<value>"` selector from the single `+ Link premise` picker.
+    #[serde(default)]
+    packed: Option<String>,
     op: String,
 }
 
@@ -1276,8 +1281,12 @@ async fn update_claim_links_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    let (field, value) = match form.packed.as_deref().and_then(|p| p.split_once(':')) {
+        Some((f, v)) => (f, v),
+        None => (form.field.as_str(), form.value.as_str()),
+    };
     let add = form.op != "remove";
-    match update_claim_link(&state.root, &thread, &claim, &form.field, &form.value, add) {
+    match update_claim_link(&state.root, &thread, &claim, field, value, add) {
         Ok(_) => Redirect::to(&format!("/t/{thread}/c/{claim}")).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
@@ -1544,5 +1553,79 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         assert!(dir.path().join(".evidence/t1/c1.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn packed_premise_link_and_right_rail_blockers_render() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(dir.path(), "t1", "base-lemma", "Base Lemma").unwrap();
+        create_claim(dir.path(), "t1", "main-thm", "Main Theorem").unwrap();
+
+        let pdf_src = dir.path().join("book.pdf");
+        fs::write(&pdf_src, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
+        crate::library::add_local_pdf(
+            dir.path(),
+            &pdf_src,
+            Some("Author (1990)"),
+            Some("book-1990"),
+            false,
+        )
+        .await
+        .unwrap();
+        let (ex_slug, _) = crate::library::create_excerpt(
+            dir.path(),
+            "book-1990",
+            "Proposition 2",
+            Some("p. 12"),
+            Some(12),
+            ExcerptStatus::OcrUnverified,
+        )
+        .unwrap();
+        assert_eq!(ex_slug, "proposition-2");
+
+        let st = Arc::new(AppState {
+            root: dir.path().canonicalize().unwrap(),
+            mode: AccessMode::LocalEdit,
+            csrf_token: "tok".into(),
+            allowed_hosts: vec!["127.0.0.1:8765".into()],
+            evidence_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        });
+        let app = build_router(st);
+
+        // Link upstream claim and library excerpt using unified `packed` selector
+        for packed in ["deps:base-lemma", "sources:book-1990%23proposition-2"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/main-thm/links")
+                .header("host", "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf=tok&op=add&packed={packed}")))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        }
+
+        // Render main-thm workbench and verify blockers + human titles + inline excerpt appear
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/c/main-thm")
+                    .header("host", "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+        assert!(html.contains("<h2>Blockers</h2>"));
+        assert!(html.contains(r#"href="/t/t1/c/base-lemma""#));
+        assert!(html.contains("Base Lemma"));
+        assert!(html.contains(r#"href="/library/book-1990/e/proposition-2""#));
+        assert!(html.contains("Read excerpt inline"));
+        assert!(html.contains("Open side-by-side PDF verifier"));
     }
 }
