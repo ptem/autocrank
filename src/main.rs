@@ -21,7 +21,9 @@ use crate::merkle::evaluate_thread;
 use crate::model::*;
 use crate::runners::{compile_pdf, run_bound_check};
 use crate::web::views::AccessMode;
-use crate::workspace::{Workspace, create_claim, create_thread, init_workspace};
+use crate::workspace::{
+    Workspace, create_claim_from_title, create_thread, init_workspace, slugify, unique_slug_in,
+};
 
 #[derive(Parser)]
 #[command(
@@ -72,22 +74,22 @@ enum Commands {
         #[arg(default_value = ".")]
         dir: PathBuf,
     },
-    /// Create a new scoped research thread
+    /// Create a new scoped research thread (slug auto-derived from title unless --slug is set)
     NewThread {
-        slug: String,
+        title: String,
         #[arg(long)]
-        title: Option<String>,
+        slug: Option<String>,
         #[arg(long, default_value = "State the thread research question.")]
         question: String,
         #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
         mode: ModeArg,
     },
-    /// Create a new claim card inside a thread
+    /// Create a new claim card inside a thread (slug auto-derived from title unless --slug is set)
     NewClaim {
         thread: String,
-        slug: String,
-        #[arg(long)]
         title: String,
+        #[arg(long)]
+        slug: Option<String>,
     },
     /// Validate schemas, references, cycles, and Merkle receipts (exits non-zero on errors)
     Check {
@@ -216,24 +218,30 @@ async fn main() -> Result<()> {
             );
         }
         Commands::NewThread {
-            slug,
             title,
+            slug,
             question,
             mode,
         } => {
             let root = resolve_root(cli.root)?;
-            let t = title.unwrap_or_else(|| slug.clone());
-            create_thread(&root, &slug, &t, &question, mode.into())?;
-            println!("Created thread `threads/{slug}`");
+            let threads_dir = root.join("threads");
+            std::fs::create_dir_all(&threads_dir)?;
+            let resolved_slug = match slug {
+                Some(s) => s,
+                None => unique_slug_in(&threads_dir, &slugify(&title), ""),
+            };
+            create_thread(&root, &resolved_slug, &title, &question, mode.into())?;
+            println!("Created thread `threads/{resolved_slug}`");
         }
         Commands::NewClaim {
             thread,
-            slug,
             title,
+            slug,
         } => {
             let root = resolve_root(cli.root)?;
-            let p = create_claim(&root, &thread, &slug, &title)?;
-            println!("Created claim {}", p.display());
+            let (resolved_slug, p) =
+                create_claim_from_title(&root, &thread, &title, slug.as_deref())?;
+            println!("Created claim `{thread}/{resolved_slug}` at {}", p.display());
         }
         Commands::Check { thread } => {
             let root = resolve_root(cli.root)?;

@@ -7,8 +7,8 @@
 - **Derives claim status from hashes and receipts.** `autocrank` computes each claim's status from SHA-256 Merkle hashes and CLI-owned JSON receipts under `.evidence/`. Editing `## Notes` leaves verdicts intact. Editing `## Statement`, `## Proof`, `proof_file`, referenced conventions, or upstream claims marks downstream claims stale.
 - **Propagates taint across dependencies.** If an upstream claim has an open gap, or cites an unverified or unrefereed source, downstream badges stay amber (`tainted`) instead of green.
 - **Selects verification mode per thread.** Set `mode` in `thread.toml` to `informal`, `hybrid`, or `formal`. Lean 4 checks run `#check` and `#print axioms`, rejecting `sorryAx` and any axiom outside `{propext, Classical.choice, Quot.sound}`.
-- **Supports interactive and unattended loops.** Export self-contained prompts (`scout`, `falsify`, `develop`, `referee`) for any chat or editor and record verdicts back to `.evidence/`. For unattended runs, `autocrank cook` works in an isolated git worktree and runs bound checks plus a fresh-context referee after every `develop` step.
-- **Serves an offline web UI.** The binary embeds vendored HTMX and KaTeX assets. It provides a full-file editor with live KaTeX preview, opt-in in-browser PDF viewing, per-launch CSRF and `Origin`/`Host` checks, and a `--read-only` flag that disables all mutating routes.
+- **Supports interactive and unattended loops.** `autocrank init` writes an `AGENTS.md` (and `CLAUDE.md` pointer) at the repo root so any agent living in the repo knows the `scout`, `falsify`, `develop`, and `referee` protocol and CLI commands directly, with no prompt copying. For unattended runs, `autocrank cook` works in an isolated git worktree and runs bound checks plus a fresh-context referee after every `develop` step.
+- **Serves an offline 16:9 web workbench.** The binary embeds vendored HTMX and KaTeX assets. It uses a full-width three-column layout (claims and notes rail, split full-file editor and live KaTeX preview, and right-hand checks/referee/dependencies rail), supports opt-in in-browser PDF viewing, enforces per-launch CSRF and `Origin`/`Host` checks, and provides a `--read-only` flag that disables all mutating routes.
 
 ## Quick start
 
@@ -52,6 +52,8 @@ Build with `cargo install --path .` (or `cargo build --release`) and set runner 
 ## Workspace layout
 
 ```text
+AGENTS.md                        # repo-native protocol read by Antigravity / Claude Code / Codex / Gemini CLI
+CLAUDE.md                        # pointer to AGENTS.md
 project.toml                     # runners, PDF compiler, default drivers
 threads/<slug>/
   thread.toml                    # question, mode (informal | hybrid | formal), tools
@@ -113,15 +115,14 @@ model = "qwen2.5:32b"
 
 ```bash
 autocrank init --name demo --thread main --mode hybrid
-autocrank new-claim main bound-lemma --title "Upper bound on spectral gap"
+autocrank new-claim main "Upper bound on spectral gap"
 autocrank check
 autocrank status
-autocrank run-check main bound-lemma
-autocrank prompt referee main bound-lemma | pbcopy   # paste into any chat or IDE
-autocrank referee record main bound-lemma --reviewer manual < verdict.txt
-autocrank verify main bound-lemma --note "Checked every step"
+autocrank run-check main upper-bound-on-spectral-gap
+autocrank referee run main upper-bound-on-spectral-gap --driver anthropic-api
+autocrank verify main upper-bound-on-spectral-gap --note "Checked every step"
 autocrank digest
-autocrank serve                    # local UI on 127.0.0.1:8765
-autocrank serve --read-only        # read-only UI (mutating and cook routes disabled)
+autocrank serve                    # local 16:9 workbench on 127.0.0.1:8765
+autocrank serve --read-only        # read-only mode (mutating and cook routes disabled)
 autocrank cook --thread main --max-steps 4 --dev-driver gemini-cli --referee-driver anthropic-api
 ```

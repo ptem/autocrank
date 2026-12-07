@@ -2,12 +2,14 @@ pub mod assets;
 pub mod views;
 
 use crate::cook::{CookOptions, run_cook};
-use crate::drivers::{PromptRole, compose_prompt, load_drivers, parse_referee_output};
+use crate::drivers::{PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output};
 use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::merkle::{evaluate_thread, sha256_bytes};
 use crate::model::*;
 use crate::runners::{compile_pdf, run_bound_check};
-use crate::workspace::{Workspace, create_claim, is_valid_slug, safe_join, split_frontmatter};
+use crate::workspace::{
+    Workspace, create_claim_from_title, create_note, is_valid_slug, safe_join, split_frontmatter,
+};
 use anyhow::Result;
 use axum::{
     Form, Router,
@@ -140,12 +142,11 @@ fn verify_mutation(
 pub fn build_router(state: Arc<AppState>) -> Router {
     let read_routes = Router::new()
         .route("/", get(index_redirect))
-        .route("/t/{thread}", get(queue_handler))
+        .route("/t/{thread}", get(thread_workbench_handler))
         .route("/t/{thread}/c/{claim}", get(workbench_handler))
         .route("/t/{thread}/notes", get(notes_handler))
         .route("/t/{thread}/ledger", get(ledger_handler))
         .route("/t/{thread}/pdf/{*path}", get(pdf_handler))
-        .route("/t/{thread}/api/prompt", get(prompt_handler))
         .route("/assets/app.css", get(serve_app_css))
         .route("/assets/htmx.min.js", get(serve_htmx))
         .route("/assets/katex.min.js", get(serve_katex_js))
@@ -159,8 +160,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         read_routes
             .route("/t/{thread}/runs", get(runs_handler))
             .route("/t/{thread}/claims/new", post(new_claim_handler))
+            .route("/t/{thread}/notes/new", post(new_note_handler))
             .route("/t/{thread}/c/{claim}/save", post(save_claim_handler))
             .route("/t/{thread}/c/{claim}/run-check", post(run_check_handler))
+            .route("/t/{thread}/c/{claim}/run-referee", post(run_referee_handler))
             .route("/t/{thread}/c/{claim}/referee", post(record_referee_handler))
             .route("/t/{thread}/c/{claim}/verify", post(verify_claim_handler))
             .route("/t/{thread}/notes/save", post(save_note_handler))
@@ -265,7 +268,7 @@ struct QueueQuery {
     inactive: Option<String>,
 }
 
-async fn queue_handler(
+async fn thread_workbench_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
     Query(q): Query<QueueQuery>,
@@ -278,12 +281,24 @@ async fn queue_handler(
         return (StatusCode::NOT_FOUND, format!("Thread `{thread}` not found")).into_response();
     };
     let eval = evaluate_thread(td);
-    let html = views::render_queue_page(
+    let drivers = load_drivers(&state.root).unwrap_or_default();
+    let first_claim = td
+        .claims
+        .iter()
+        .find(|(_, d)| d.frontmatter.lifecycle == Lifecycle::Active)
+        .or_else(|| td.claims.iter().next())
+        .map(|(id, _)| id.as_str());
+
+    let html = views::render_claim_workbench(
         &ws,
         td,
         &eval,
+        &drivers,
+        first_claim,
         q.filter.as_deref().unwrap_or("all"),
         q.inactive.is_some(),
+        None,
+        None,
         state.mode,
         &state.csrf_token,
     );
@@ -294,6 +309,8 @@ async fn queue_handler(
 struct FlashQuery {
     msg: Option<String>,
     job: Option<String>,
+    filter: Option<String>,
+    inactive: Option<String>,
 }
 
 async fn workbench_handler(
@@ -312,11 +329,15 @@ async fn workbench_handler(
         return (StatusCode::NOT_FOUND, "Claim not found").into_response();
     }
     let eval = evaluate_thread(td);
-    let html = views::render_workbench_page(
+    let drivers = load_drivers(&state.root).unwrap_or_default();
+    let html = views::render_claim_workbench(
         &ws,
         td,
         &eval,
-        &claim,
+        &drivers,
+        Some(&claim),
+        q.filter.as_deref().unwrap_or("all"),
+        q.inactive.is_some(),
         q.msg.as_deref(),
         q.job.as_deref(),
         state.mode,
@@ -343,9 +364,11 @@ async fn notes_handler(
     let Some(td) = ws.threads.get(&thread) else {
         return (StatusCode::NOT_FOUND, "Thread not found").into_response();
     };
-    let html = views::render_notes_page(
+    let eval = evaluate_thread(td);
+    let html = views::render_notes_workbench(
         &ws,
         td,
+        &eval,
         q.file.as_deref(),
         q.msg.as_deref(),
         state.mode,
@@ -410,37 +433,13 @@ async fn pdf_handler(
     }
 }
 
-#[derive(Deserialize)]
-struct PromptQuery {
-    claim: Option<String>,
-    role: String,
-}
-
-async fn prompt_handler(
-    State(state): State<Arc<AppState>>,
-    AxPath(thread): AxPath<String>,
-    Query(q): Query<PromptQuery>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let role = match PromptRole::from_str(&q.role) {
-        Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    };
-    match compose_prompt(&ws, &thread, q.claim.as_deref(), role) {
-        Ok(txt) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], txt).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
 // ---------- Mutating routes (CSRF + Origin/Host protected; omitted in --read-only) ----------
 
 #[derive(Deserialize)]
 struct NewClaimForm {
     csrf: String,
-    slug: String,
+    #[serde(default)]
+    slug: Option<String>,
     title: String,
 }
 
@@ -456,10 +455,148 @@ async fn new_claim_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
-    match create_claim(&state.root, &thread, form.slug.trim(), form.title.trim()) {
-        Ok(_) => Redirect::to(&format!("/t/{thread}/c/{}", form.slug.trim())).into_response(),
+    match create_claim_from_title(&state.root, &thread, form.title.trim(), form.slug.as_deref()) {
+        Ok((slug, _)) => Redirect::to(&format!("/t/{thread}/c/{slug}")).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct NewNoteForm {
+    csrf: String,
+    name: String,
+}
+
+async fn new_note_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<NewNoteForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
+    match create_note(&state.root, &thread, form.name.trim()) {
+        Ok((fname, _)) => Redirect::to(&format!(
+            "/t/{thread}/notes?file={}",
+            percent_encode_query(&fname)
+        ))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RunRefereeForm {
+    csrf: String,
+    driver: String,
+}
+
+async fn run_referee_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<RunRefereeForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+    }
+    let job_id = format!("ref-{}", Utc::now().timestamp_millis());
+    let _tx = register_job(&state, job_id.clone());
+    append_job_line(
+        &state,
+        &job_id,
+        format!(
+            "[referee] starting fresh-context pass via `{}` on `{thread}/{claim}` ...",
+            form.driver
+        ),
+    );
+
+    let state_bg = state.clone();
+    let jid_bg = job_id.clone();
+    let thread_bg = thread.clone();
+    let claim_bg = claim.clone();
+    let driver_bg = form.driver.clone();
+    tokio::spawn(async move {
+        let ws = match Workspace::load(&state_bg.root) {
+            Ok(w) => w,
+            Err(e) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] workspace load: {e:#}"));
+                return;
+            }
+        };
+        let drivers = match load_drivers(&state_bg.root) {
+            Ok(d) => d,
+            Err(e) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] drivers load: {e:#}"));
+                return;
+            }
+        };
+        let Some(drv) = drivers.drivers.get(&driver_bg).cloned() else {
+            append_job_line(&state_bg, &jid_bg, format!("[error] unknown driver `{driver_bg}`"));
+            return;
+        };
+        let prompt = match compose_prompt(&ws, &thread_bg, Some(&claim_bg), PromptRole::Referee) {
+            Ok(p) => p,
+            Err(e) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] prompt build: {e:#}"));
+                return;
+            }
+        };
+        match invoke_driver(&drv, &prompt, &state_bg.root).await {
+            Ok(out) => {
+                let (verdict, notes) =
+                    parse_referee_output(&out).unwrap_or((RefereeVerdict::Gap, out.clone()));
+                let _guard = state_bg.evidence_lock.lock().await;
+                let ws_now = match Workspace::load(&state_bg.root) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        append_job_line(&state_bg, &jid_bg, format!("[error] reload: {e:#}"));
+                        return;
+                    }
+                };
+                if let Some(td) = ws_now.threads.get(&thread_bg) {
+                    let eval = evaluate_thread(td);
+                    if let Some(st) = eval.states.get(&claim_bg) {
+                        let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
+                        ev.referee = Some(RefereeRecord {
+                            verdict,
+                            claim_hash: st.merkle_hash.clone(),
+                            reviewer: format!("driver:{driver_bg}"),
+                            notes: notes.clone(),
+                            recorded_at: Utc::now(),
+                        });
+                        if let Err(e) = ws_now.save_evidence(&thread_bg, &claim_bg, &ev) {
+                            append_job_line(&state_bg, &jid_bg, format!("[error] save evidence: {e:#}"));
+                            return;
+                        }
+                        append_job_line(
+                            &state_bg,
+                            &jid_bg,
+                            format!("[referee] verdict={verdict} bound to {}", st.short_hash),
+                        );
+                        for line in notes.lines().take(25) {
+                            append_job_line(&state_bg, &jid_bg, format!("  {line}"));
+                        }
+                        append_job_line(&state_bg, &jid_bg, format!("[done] verdict={verdict}"));
+                        return;
+                    }
+                }
+                append_job_line(&state_bg, &jid_bg, "[error] claim disappeared before save".into());
+            }
+            Err(e) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] driver failed: {e:#}"));
+            }
+        }
+    });
+
+    Redirect::to(&format!("/t/{thread}/c/{claim}?job={job_id}")).into_response()
 }
 
 #[derive(Deserialize)]

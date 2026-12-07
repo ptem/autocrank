@@ -175,6 +175,52 @@ pub fn is_valid_slug(s: &str) -> bool {
         && !s.starts_with('-')
 }
 
+/// Derive a clean URL/file-safe slug from a human title (max 48 chars, hyphen-separated).
+pub fn slugify(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_end_matches('-');
+    if trimmed.is_empty() {
+        return "untitled".to_string();
+    }
+    if trimmed.len() <= 48 {
+        return trimmed.to_string();
+    }
+    let cut = &trimmed[..48];
+    match cut.rfind('-') {
+        Some(idx) if idx >= 12 => cut[..idx].to_string(),
+        _ => cut.trim_end_matches('-').to_string(),
+    }
+}
+
+/// Pick a unique slug inside `dir` (checking `<slug><suffix>`), appending `-2`, `-3`, ... on collision.
+pub fn unique_slug_in(dir: &Path, base: &str, suffix: &str) -> String {
+    let clean = if is_valid_slug(base) {
+        base.to_string()
+    } else {
+        slugify(base)
+    };
+    if !dir.join(format!("{clean}{suffix}")).exists() {
+        return clean;
+    }
+    for n in 2..1000 {
+        let cand = format!("{clean}-{n}");
+        if !dir.join(format!("{cand}{suffix}")).exists() {
+            return cand;
+        }
+    }
+    format!("{clean}-new")
+}
+
 impl Workspace {
     pub fn find_root(start: &Path) -> Result<PathBuf> {
         let mut cur = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
@@ -441,6 +487,20 @@ pub fn init_workspace(root: &Path, name: &str, thread_slug: &str, mode: Verifica
         )?;
     }
 
+    // Generate repo-native AGENTS.md (plus CLAUDE.md pointer) so agents living in the repo
+    // know the exact autocrank protocol without manual prompt copying.
+    let agents_md = root.join("AGENTS.md");
+    if !agents_md.exists() {
+        fs::write(&agents_md, default_agents_md(name))?;
+    }
+    let claude_md = root.join("CLAUDE.md");
+    if !claude_md.exists() {
+        fs::write(
+            &claude_md,
+            "Read and follow `AGENTS.md` for all workspace conventions and `autocrank` commands.\n",
+        )?;
+    }
+
     create_thread(
         root,
         thread_slug,
@@ -449,6 +509,40 @@ pub fn init_workspace(root: &Path, name: &str, thread_slug: &str, mode: Verifica
         mode,
     )?;
     Ok(())
+}
+
+pub fn default_agents_md(project_name: &str) -> String {
+    format!(
+        "# {project_name} — Agent Instructions (`autocrank`)\n\n\
+         This repository is managed by `autocrank`. All epistemic claim states are derived from\n\
+         SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.\n\n\
+         ## Hard rules\n\n\
+         1. **Never edit `.evidence/` directly.** Only `autocrank run-check`, `autocrank referee record`,\n\
+            and `autocrank verify` write receipts.\n\
+         2. **Start every session by checking live state:** run `autocrank status` and `autocrank check`.\n\
+         3. **Follow thread conventions:** read `threads/<thread>/conventions.toml` and `sources.toml`\n\
+            before writing math. Never silently change a sign or normalization.\n\
+         4. **Keep working remarks in `## Notes`:** `## Statement`, `## Proof`, and optional `proof_file`\n\
+            are Merkle-hashed; `## Notes` is excluded so commentary edits do not invalidate verdicts.\n\
+         5. **Honest source provenance:** register load-bearing external papers in `sources.toml` with\n\
+            their real provenance (`local_pdf`, `opened_tex`, `abstract_only`, `unrefereed_preprint`,\n\
+            `recalled_unverified`). Never cite an unverified source as established.\n\
+         6. **Separate check scopes:** tag scripts in claim frontmatter as `falsification` (attacks the\n\
+            claim), `sanity` (auxiliary non-proving check), or `formal_proof` (Lean 4 target).\n\n\
+         ## Role workflows\n\n\
+         - **Scout (`scout <thread>`):** Map 3 to 5 candidate approaches in `threads/<thread>/notes/scratch.md`\n\
+           with dependencies and cheapest falsification tests. Do not write proofs yet.\n\
+         - **Falsify (`falsify <thread>/<claim>`):** Try to break the claim on small, boundary, or\n\
+           degenerate cases. Write a runnable script under `threads/<thread>/checks/`, register it with\n\
+           `kind = \"falsification\"`, and run `autocrank run-check <thread> <claim>`.\n\
+         - **Develop (`develop <thread>/<claim>`):** Develop the proof in `## Proof` (or `proof_file` `.tex`\n\
+           for multi-page LaTeX proofs, or `formal/*.lean` for `hybrid`/`formal` threads), then run\n\
+           `autocrank check` and `autocrank run-check <thread> <claim>`.\n\
+         - **Referee (`referee <thread>/<claim>`):** Act adversarially to find errors, unjustified steps,\n\
+           convention collisions, missing hypotheses, or vacuous Lean signatures. Run checks, then record\n\
+           your verdict via:\n\
+           `autocrank referee record <thread> <claim> --verdict PASS|GAP|FAIL --reviewer <model> --notes \"...\"`\n"
+    )
 }
 
 pub fn create_thread(
@@ -517,6 +611,9 @@ pub fn create_thread(
 }
 
 pub fn create_claim(root: &Path, thread: &str, slug: &str, title: &str) -> Result<PathBuf> {
+    if !is_valid_slug(thread) {
+        bail!("invalid thread slug `{thread}`");
+    }
     if !is_valid_slug(slug) {
         bail!("invalid claim slug `{slug}`");
     }
@@ -550,6 +647,60 @@ pub fn create_claim(root: &Path, thread: &str, slug: &str, title: &str) -> Resul
     Ok(path)
 }
 
+/// Create a claim from just a title, auto-deriving a unique slug. Returns `(slug, path)`.
+pub fn create_claim_from_title(
+    root: &Path,
+    thread: &str,
+    title: &str,
+    explicit_slug: Option<&str>,
+) -> Result<(String, PathBuf)> {
+    if !is_valid_slug(thread) {
+        bail!("invalid thread slug `{thread}`");
+    }
+    let claims_dir = root.join("threads").join(thread).join("claims");
+    fs::create_dir_all(&claims_dir)?;
+    let slug = match explicit_slug {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => unique_slug_in(&claims_dir, &slugify(title), ".md"),
+    };
+    let path = create_claim(root, thread, &slug, title)?;
+    Ok((slug, path))
+}
+
+/// Create a new markdown or LaTeX note in `threads/<thread>/notes/` from a name.
+pub fn create_note(root: &Path, thread: &str, name: &str) -> Result<(String, PathBuf)> {
+    if !is_valid_slug(thread) {
+        bail!("invalid thread slug `{thread}`");
+    }
+    let notes_dir = root.join("threads").join(thread).join("notes");
+    fs::create_dir_all(&notes_dir)?;
+    let trimmed = name.trim();
+    let (base, ext) = if let Some(b) = trimmed.strip_suffix(".tex") {
+        (b, ".tex")
+    } else if let Some(b) = trimmed.strip_suffix(".md") {
+        (b, ".md")
+    } else {
+        (trimmed, ".md")
+    };
+    let slug = unique_slug_in(&notes_dir, &slugify(base), ext);
+    let fname = format!("{slug}{ext}");
+    let path = notes_dir.join(&fname);
+    let content = if ext == ".tex" {
+        format!(
+            "\\documentclass[11pt]{{article}}\n\
+             \\usepackage{{amsmath,amssymb,amsthm}}\n\
+             \\title{{{trimmed}}}\n\
+             \\begin{{document}}\n\
+             \\maketitle\n\n\
+             \\end{{document}}\n"
+        )
+    } else {
+        format!("# {trimmed}\n\n")
+    };
+    fs::write(&path, content)?;
+    Ok((fname, path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +720,19 @@ mod tests {
         let (fm, body) = split_frontmatter(raw).unwrap();
         assert_eq!(fm.title, "BOM test");
         assert!(body.contains("## Statement"));
+    }
+
+    #[test]
+    fn slugify_generates_clean_unique_slugs() {
+        assert_eq!(slugify("Upper bound on spectral gap!"), "upper-bound-on-spectral-gap");
+        assert_eq!(slugify("  $K_3(D)$ = 24?  "), "k-3-d-24");
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace(dir.path(), "demo", "main", VerificationMode::Hybrid).unwrap();
+        assert!(dir.path().join("AGENTS.md").is_file());
+        assert!(dir.path().join("CLAUDE.md").is_file());
+        let (s1, _) = create_claim_from_title(dir.path(), "main", "Spectral Gap", None).unwrap();
+        let (s2, _) = create_claim_from_title(dir.path(), "main", "Spectral Gap", None).unwrap();
+        assert_eq!(s1, "spectral-gap");
+        assert_eq!(s2, "spectral-gap-2");
     }
 }
