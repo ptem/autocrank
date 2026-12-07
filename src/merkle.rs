@@ -156,30 +156,32 @@ fn compute_hash(
         }
     }
 
-    // Bound check file contents (sorted by check id)
-    let mut checks = claim.frontmatter.checks.clone();
-    checks.sort_by(|a, b| a.id.cmp(&b.id));
-    for ch in &checks {
-        hasher.update(b"\nCHK:");
-        hasher.update(ch.id.as_bytes());
-        hasher.update(b":");
-        hasher.update(ch.kind.label().as_bytes());
-        hasher.update(b":");
-        if let Some(ref t) = ch.target {
-            hasher.update(t.as_bytes());
-            hasher.update(b":");
-        }
-        let fh = safe_join(&thread.dir, &ch.path)
-            .ok()
-            .and_then(|p| sha256_file(&p))
-            .unwrap_or_else(|| "MISSING_CHECK_FILE".to_string());
-        hasher.update(fh.as_bytes());
-    }
+    // Note: check script contents are NOT folded into the claim's mathematical Merkle hash.
+    // Instead, each CheckReceipt validates both `claim_hash == merkle_hash` and
+    // `file_hash == current_check_file_hash` so tweaking a script only stales that check
+    // without falsely invalidating referee verdicts or downstream proofs.
 
     let digest = hex::encode(hasher.finalize());
     visiting.remove(id);
     hashes.insert(id.to_string(), digest.clone());
     digest
+}
+
+/// True iff a check receipt matches BOTH the claim's current mathematical Merkle hash
+/// and the current on-disk contents of the check script / Lean file.
+pub fn is_check_receipt_current(
+    thread: &ThreadData,
+    spec: &CheckSpec,
+    rec: &CheckReceipt,
+    merkle_hash: &str,
+) -> bool {
+    if rec.claim_hash != merkle_hash {
+        return false;
+    }
+    let cur_file = safe_join(&thread.dir, &spec.path)
+        .ok()
+        .and_then(|p| sha256_file(&p));
+    cur_file.as_deref() == Some(rec.file_hash.as_str())
 }
 
 fn derive_claim(
@@ -304,7 +306,7 @@ fn derive_claim(
     if let Some(ev) = ev {
         for ch in &claim.frontmatter.checks {
             if let Some(rec) = ev.checks.get(&ch.id) {
-                if rec.claim_hash == merkle_hash {
+                if is_check_receipt_current(thread, ch, rec, &merkle_hash) {
                     if !rec.passed {
                         has_failed_check = true;
                         if ch.kind == CheckKind::Falsification {
@@ -536,5 +538,66 @@ mod tests {
         assert!(!st.is_clean_green);
         assert_eq!(st.tone, BadgeTone::Warning);
         assert_eq!(st.label, "Verified (tainted)");
+    }
+
+    #[test]
+    fn editing_check_script_stales_only_check_not_downstream_proofs() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+        let script_path = dir.path().join("threads/t1/checks/c1.sh");
+        fs::write(&script_path, "#!/bin/sh\necho ok\n").unwrap();
+        let fhash1 = sha256_file(&script_path).unwrap();
+
+        fs::write(
+            dir.path().join("threads/t1/claims/base.md"),
+            "+++\ntitle = \"Base\"\n[[checks]]\nid = \"c1\"\nkind = \"falsification\"\npath = \"checks/c1.sh\"\n+++\n\n## Statement\n\n$1 + 1 = 2$.\n\n## Proof\n\nObvious.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        let h1 = evaluate_thread(&ws.threads["t1"]).states["base"]
+            .merkle_hash
+            .clone();
+        ws.save_evidence(
+            "t1",
+            "base",
+            &EvidenceFile {
+                checks: BTreeMap::from([(
+                    "c1".into(),
+                    CheckReceipt {
+                        check_id: "c1".into(),
+                        kind: CheckKind::Falsification,
+                        claim_hash: h1.clone(),
+                        file_hash: fhash1,
+                        passed: true,
+                        exit_code: 0,
+                        duration_ms: 1,
+                        ran_at: Utc::now(),
+                        stdout_tail: "ok".into(),
+                        stderr_tail: String::new(),
+                        lean_axioms: None,
+                        lean_signature: None,
+                    },
+                )]),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: h1.clone(),
+                    note: "verified".into(),
+                    signed_at: Utc::now(),
+                    had_override_warnings: vec![],
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Edit the check script: Merkle hash & human sign-off stay intact,
+        // while the check receipt itself becomes stale.
+        fs::write(&script_path, "#!/bin/sh\necho edited\n").unwrap();
+        let ws2 = Workspace::load(dir.path()).unwrap();
+        let ev2 = evaluate_thread(&ws2.threads["t1"]);
+        let st2 = &ev2.states["base"];
+        assert_eq!(st2.merkle_hash, h1);
+        assert!(st2.is_clean_green);
+        assert!(!st2.has_passed_falsification);
     }
 }

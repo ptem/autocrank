@@ -44,14 +44,18 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Ensure an unattended agent subprocess never modified `.evidence/`.
-async fn verify_no_evidence_tampering(worktree: &Path) -> Result<()> {
-    let status = run_git(worktree, &["status", "--porcelain", "--", ".evidence"]).await?;
-    if !status.is_empty() {
-        // Revert tampered `.evidence/` immediately and fail closed!
-        let _ = run_git(worktree, &["checkout", "--", ".evidence"]).await;
+/// Ensure an unattended agent subprocess never modified `.evidence/` (either uncommitted OR via git commit).
+async fn verify_no_evidence_tampering(worktree: &Path, before_sha: &str) -> Result<()> {
+    let uncommitted = run_git(worktree, &["status", "--porcelain", "--", ".evidence"]).await?;
+    let committed = run_git(
+        worktree,
+        &["diff", "--name-only", before_sha, "--", ".evidence"],
+    )
+    .await?;
+    if !uncommitted.is_empty() || !committed.is_empty() {
+        let _ = run_git(worktree, &["checkout", before_sha, "--", ".evidence"]).await;
         bail!(
-            "agent attempted to modify CLI-owned `.evidence/` directory (reverted and halted):\n{status}"
+            "agent attempted to modify CLI-owned `.evidence/` directory (reverted and halted):\nuncommitted:\n{uncommitted}\ncommitted:\n{committed}"
         );
     }
     Ok(())
@@ -191,11 +195,12 @@ pub async fn run_cook(
         // 1. If untested, run falsification-first step!
         if cur_state == EpistemicState::Untested {
             emit(&log_tx, format!("[cook] invoking falsify ({}) ...", opts.dev_driver));
+            let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
             let prompt = compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Falsify)?;
             let _ = timeout(step_dur, invoke_driver(&dev_drv, &prompt, &wt_dir))
                 .await
                 .context("falsify step timed out")??;
-            verify_no_evidence_tampering(&wt_dir).await?;
+            verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             let _ = run_git(&wt_dir, &["add", "-A"]).await;
             let _ = run_git(
                 &wt_dir,
@@ -245,11 +250,12 @@ pub async fn run_cook(
         // 2. Develop step (if RefereeGap or Stale)
         if matches!(cur_state, EpistemicState::RefereeGap | EpistemicState::Stale) {
             emit(&log_tx, format!("[cook] invoking develop ({}) ...", opts.dev_driver));
+            let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
             let prompt = compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Develop)?;
             let _ = timeout(step_dur, invoke_driver(&dev_drv, &prompt, &wt_dir))
                 .await
                 .context("develop step timed out")??;
-            verify_no_evidence_tampering(&wt_dir).await?;
+            verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             let _ = run_git(&wt_dir, &["add", "-A"]).await;
             let _ = run_git(
                 &wt_dir,

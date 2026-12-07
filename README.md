@@ -87,13 +87,13 @@ cmd = ["codex", "exec", "-"]
 stdin_prompt = true
 
 [drivers.gemini-api]
-kind = "open_ai_compat"
+kind = "openai_compat"
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 model = "gemini-2.5-pro"
 api_key_env = "GEMINI_API_KEY"
 
 [drivers.openai-api]
-kind = "open_ai_compat"
+kind = "openai_compat"
 base_url = "https://api.openai.com/v1"
 model = "gpt-4.1"
 api_key_env = "OPENAI_API_KEY"
@@ -104,7 +104,7 @@ model = "claude-sonnet-4-20250514"
 api_key_env = "ANTHROPIC_API_KEY"
 
 [drivers.ollama-local]
-kind = "open_ai_compat"
+kind = "openai_compat"
 base_url = "http://127.0.0.1:11434/v1"
 model = "qwen2.5:32b"
 ```

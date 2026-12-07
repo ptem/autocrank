@@ -23,6 +23,7 @@ pub enum DriverConfig {
     },
     /// OpenAI-compatible HTTP endpoint (`/v1/chat/completions`).
     /// Covers OpenAI API, Gemini OpenAI-compat API, OpenRouter, and local models (Ollama, llama-server, vLLM).
+    #[serde(rename = "openai_compat", alias = "open_ai_compat")]
     OpenAiCompat {
         base_url: String,
         model: String,
@@ -476,16 +477,24 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
 
     for line in block.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("VERDICT:") {
-            let v = rest.trim().to_ascii_uppercase();
-            verdict = match v.split_whitespace().next().unwrap_or("") {
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("VERDICT:") {
+            let rest = &trimmed["VERDICT:".len()..];
+            let token = rest
+                .trim()
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| matches!(c, '*' | '`' | '_' | '[' | ']' | ':' | '.' | ','));
+            verdict = match token.to_ascii_uppercase().as_str() {
                 "PASS" => Some(RefereeVerdict::Pass),
                 "GAP" => Some(RefereeVerdict::Gap),
                 "FAIL" => Some(RefereeVerdict::Fail),
                 _ => None,
             };
             in_summary = false;
-        } else if let Some(rest) = trimmed.strip_prefix("SUMMARY:") {
+        } else if upper.starts_with("SUMMARY:") {
+            let rest = &trimmed["SUMMARY:".len()..];
             in_summary = true;
             if !rest.trim().is_empty() {
                 summary_lines.push(rest.trim().to_string());
@@ -517,5 +526,22 @@ mod tests {
         assert_eq!(v, RefereeVerdict::Gap);
         assert!(notes.contains("Missing continuity step"));
         assert!(notes.contains("Lemma 11.10"));
+
+        // Case-insensitive & markdown-bold verdict parsing
+        let formatted = "Verdict: **PASS**\nSummary: Clean proof.";
+        let (v2, n2) = parse_referee_output(formatted).unwrap();
+        assert_eq!(v2, RefereeVerdict::Pass);
+        assert_eq!(n2, "Clean proof.");
+    }
+
+    #[test]
+    fn parses_openai_compat_and_legacy_alias() {
+        let toml_new = "[drivers.local]\nkind = \"openai_compat\"\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"qwen2.5:32b\"\n";
+        let df: DriversFile = toml::from_str(toml_new).unwrap();
+        assert!(matches!(df.drivers["local"], DriverConfig::OpenAiCompat { .. }));
+
+        let toml_old = "[drivers.local]\nkind = \"open_ai_compat\"\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"qwen2.5:32b\"\n";
+        let df2: DriversFile = toml::from_str(toml_old).unwrap();
+        assert!(matches!(df2.drivers["local"], DriverConfig::OpenAiCompat { .. }));
     }
 }

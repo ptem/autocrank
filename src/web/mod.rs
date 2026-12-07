@@ -22,22 +22,61 @@ use axum::{
 use chrono::Utc;
 use futures_core::Stream;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_stream::wrappers::ReceiverStream;
 use url::Url;
 use views::AccessMode;
+
+const MAX_JOBS_RETAINED: usize = 50;
 
 pub struct AppState {
     pub root: PathBuf,
     pub mode: AccessMode,
     pub csrf_token: String,
     pub allowed_hosts: Vec<String>,
-    pub jobs: Mutex<HashMap<String, (Vec<String>, broadcast::Sender<String>)>>,
+    /// Serializes writes to `.evidence/` across concurrent async checks and web actions.
+    pub evidence_lock: AsyncMutex<()>,
+    pub jobs: Mutex<(VecDeque<String>, HashMap<String, (Vec<String>, broadcast::Sender<String>)>)>,
+}
+
+fn register_job(state: &AppState, job_id: String) -> broadcast::Sender<String> {
+    let (tx, _) = broadcast::channel::<String>(256);
+    let mut guard = state.jobs.lock().unwrap();
+    let (ref mut order, ref mut map) = *guard;
+    while order.len() >= MAX_JOBS_RETAINED {
+        if let Some(old) = order.pop_front() {
+            map.remove(&old);
+        }
+    }
+    order.push_back(job_id.clone());
+    map.insert(job_id, (Vec::new(), tx.clone()));
+    tx
+}
+
+fn append_job_line(state: &AppState, job_id: &str, line: String) {
+    if let Ok(mut guard) = state.jobs.lock() {
+        if let Some((buf, tx)) = guard.1.get_mut(job_id) {
+            buf.push(line.clone());
+            let _ = tx.send(line);
+        }
+    }
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
 }
 
 pub fn generate_csrf_token() -> String {
@@ -151,7 +190,8 @@ pub async fn serve(
         mode,
         csrf_token,
         allowed_hosts,
-        jobs: Mutex::new(HashMap::new()),
+        evidence_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
     });
 
     let app = build_router(state);
@@ -253,6 +293,7 @@ async fn queue_handler(
 #[derive(Deserialize, Default)]
 struct FlashQuery {
     msg: Option<String>,
+    job: Option<String>,
 }
 
 async fn workbench_handler(
@@ -277,6 +318,7 @@ async fn workbench_handler(
         &eval,
         &claim,
         q.msg.as_deref(),
+        q.job.as_deref(),
         state.mode,
         &state.csrf_token,
     );
@@ -411,6 +453,9 @@ async fn new_claim_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
     match create_claim(&state.root, &thread, form.slug.trim(), form.title.trim()) {
         Ok(_) => Redirect::to(&format!("/t/{thread}/c/{}", form.slug.trim())).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -518,21 +563,69 @@ async fn run_check_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    match run_bound_check(&ws, &thread, &claim, &form.check_id).await {
-        Ok(rec) => {
-            let msg = if rec.passed {
-                format!("Check%20{}%20PASSED", form.check_id)
-            } else {
-                format!("Check%20{}%20FAILED", form.check_id)
-            };
-            Redirect::to(&format!("/t/{thread}/c/{claim}?msg={msg}")).into_response()
-        }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
+    let job_id = format!("check-{}", Utc::now().timestamp_millis());
+    let _tx = register_job(&state, job_id.clone());
+    append_job_line(
+        &state,
+        &job_id,
+        format!("[check] starting `{}` on `{thread}/{claim}` ...", form.check_id),
+    );
+
+    let state_bg = state.clone();
+    let jid_bg = job_id.clone();
+    let thread_bg = thread.clone();
+    let claim_bg = claim.clone();
+    let check_bg = form.check_id.clone();
+    tokio::spawn(async move {
+        let _guard = state_bg.evidence_lock.lock().await;
+        let ws = match Workspace::load(&state_bg.root) {
+            Ok(w) => w,
+            Err(e) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] workspace load failed: {e:#}"));
+                return;
+            }
+        };
+        match run_bound_check(&ws, &thread_bg, &claim_bg, &check_bg).await {
+            Ok(rec) => {
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!(
+                        "[check] {} ({}) exit={} {}ms",
+                        if rec.passed { "PASS" } else { "FAIL" },
+                        rec.kind.label(),
+                        rec.exit_code,
+                        rec.duration_ms
+                    ),
+                );
+                if let Some(ref ax) = rec.lean_axioms {
+                    append_job_line(&state_bg, &jid_bg, format!("[lean] axioms: {:?}", ax));
+                }
+                if let Some(ref sig) = rec.lean_signature {
+                    append_job_line(&state_bg, &jid_bg, format!("[lean] signature: {sig}"));
+                }
+                if !rec.stdout_tail.trim().is_empty() {
+                    for line in rec.stdout_tail.trim().lines().take(25) {
+                        append_job_line(&state_bg, &jid_bg, format!("  {line}"));
+                    }
+                }
+                if !rec.stderr_tail.trim().is_empty() {
+                    for line in rec.stderr_tail.trim().lines().take(20) {
+                        append_job_line(&state_bg, &jid_bg, format!("  [stderr] {line}"));
+                    }
+                }
+                append_job_line(&state_bg, &jid_bg, format!("[done] passed={}", rec.passed));
+            }
+            Err(e) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] {e:#}"));
+            }
+        }
+    });
+
+    Redirect::to(&format!("/t/{thread}/c/{claim}?job={job_id}")).into_response()
 }
 
 #[derive(Deserialize)]
@@ -552,6 +645,10 @@ async fn record_referee_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+    }
+    let _guard = state.evidence_lock.lock().await;
     let ws = match Workspace::load(&state.root) {
         Ok(w) => w,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -609,6 +706,10 @@ async fn verify_claim_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+    }
+    let _guard = state.evidence_lock.lock().await;
     let ws = match Workspace::load(&state.root) {
         Ok(w) => w,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -656,6 +757,9 @@ async fn save_note_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
     let notes_dir = state.root.join("threads").join(&thread).join("notes");
     let path = match safe_join(&notes_dir, &form.file) {
         Ok(p) => p,
@@ -664,7 +768,11 @@ async fn save_note_handler(
     if let Err(e) = fs::write(&path, form.raw_text.replace("\r\n", "\n")) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
-    Redirect::to(&format!("/t/{thread}/notes?file={}&msg=Saved", form.file)).into_response()
+    Redirect::to(&format!(
+        "/t/{thread}/notes?file={}&msg=Saved",
+        percent_encode_query(&form.file)
+    ))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -747,12 +855,11 @@ async fn start_cook_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let job_id = format!("cook-{}", Utc::now().timestamp_millis());
-    let (tx, _) = broadcast::channel::<String>(256);
-    {
-        let mut guard = state.jobs.lock().unwrap();
-        guard.insert(job_id.clone(), (Vec::new(), tx.clone()));
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
+    let job_id = format!("cook-{}", Utc::now().timestamp_millis());
+    let tx = register_job(&state, job_id.clone());
 
     let opts = CookOptions {
         thread: thread.clone(),
@@ -772,7 +879,7 @@ async fn start_cook_handler(
         tokio::spawn(async move {
             while let Ok(line) = rx_store.recv().await {
                 if let Ok(mut guard) = state_log.jobs.lock() {
-                    if let Some((buf, _)) = guard.get_mut(&jid_log) {
+                    if let Some((buf, _)) = guard.1.get_mut(&jid_log) {
                         buf.push(line);
                     }
                 }
@@ -798,7 +905,7 @@ async fn stream_job_handler(
 ) -> Response {
     let (history, mut rx) = {
         let guard = state.jobs.lock().unwrap();
-        match guard.get(&job_id) {
+        match guard.1.get(&job_id) {
             Some((buf, tx)) => (buf.clone(), tx.subscribe()),
             None => return (StatusCode::NOT_FOUND, "Job not found").into_response(),
         }
@@ -848,7 +955,8 @@ mod tests {
             mode: AccessMode::LocalEdit,
             csrf_token: "secret-token-123".into(),
             allowed_hosts: vec!["127.0.0.1:8765".into()],
-            jobs: Mutex::new(HashMap::new()),
+            evidence_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         });
         let app = build_router(st.clone());
 
@@ -880,7 +988,8 @@ mod tests {
             mode: AccessMode::ReadOnly,
             csrf_token: String::new(),
             allowed_hosts: vec![],
-            jobs: Mutex::new(HashMap::new()),
+            evidence_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         });
         let ro_app = build_router(ro_st);
         let req3 = Request::builder()
@@ -940,5 +1049,32 @@ mod tests {
             pdf_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
             "inline"
         );
+
+        // 5. Async check execution redirects immediately with a job id and persists receipt
+        fs::write(dir.path().join("threads/t1/checks/ok.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(
+            dir.path().join("threads/t1/claims/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nTrue.\n",
+        )
+        .unwrap();
+        let req5 = Request::builder()
+            .method("POST")
+            .uri("/t/t1/c/c1/run-check")
+            .header("host", "127.0.0.1:8765")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("csrf=secret-token-123&check_id=ok"))
+            .unwrap();
+        let resp5 = app.oneshot(req5).await.unwrap();
+        assert_eq!(resp5.status(), StatusCode::SEE_OTHER);
+        let loc = resp5.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+        assert!(loc.starts_with("/t/t1/c/c1?job=check-"), "unexpected redirect: {loc}");
+        // Wait briefly for the spawned check task to persist `.evidence/t1/c1.json`
+        for _ in 0..40 {
+            if dir.path().join(".evidence/t1/c1.json").is_file() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(dir.path().join(".evidence/t1/c1.json").is_file());
     }
 }

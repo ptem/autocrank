@@ -1,6 +1,6 @@
 use crate::drivers::DriversFile;
 use crate::markdown::{escape_html, render_markdown_with_math};
-use crate::merkle::{ThreadEvaluation, sha256_bytes};
+use crate::merkle::{ThreadEvaluation, is_check_receipt_current, sha256_bytes};
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::BTreeMap;
@@ -34,7 +34,10 @@ fn katex_macros_json(td: &ThreadData) -> String {
             map.insert(k.clone(), v.clone());
         }
     }
-    serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
+    // Escape `</` so raw JSON inside `<script>` can never break out of the script tag.
+    serde_json::to_string(&map)
+        .unwrap_or_else(|_| "{}".into())
+        .replace("</", "<\\/")
 }
 
 pub fn page_shell(
@@ -247,8 +250,8 @@ pub fn render_queue_page(
                 CheckKind::FormalProof => "Lean",
             };
             let mark = match ev.and_then(|e| e.checks.get(&ch.id)) {
-                Some(r) if r.claim_hash == st.merkle_hash && r.passed => "✓",
-                Some(r) if r.claim_hash == st.merkle_hash && !r.passed => "✗",
+                Some(r) if is_check_receipt_current(td, ch, r, &st.merkle_hash) && r.passed => "✓",
+                Some(r) if is_check_receipt_current(td, ch, r, &st.merkle_hash) && !r.passed => "✗",
                 Some(_) => "stale",
                 None => "unrun",
             };
@@ -401,6 +404,7 @@ pub fn render_workbench_page(
     eval: &ThreadEvaluation,
     claim_id: &str,
     flash: Option<&str>,
+    active_job_id: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
 ) -> String {
@@ -415,6 +419,41 @@ pub fn render_workbench_page(
     let flash_html = flash
         .map(|m| format!(r#"<div class="alert success">{}</div>"#, escape_html(m)))
         .unwrap_or_default();
+
+    let job_stream_html = if let Some(jid) = active_job_id {
+        let jid_esc = escape_html(jid);
+        format!(
+            r#"<div class="pane" style="margin-bottom:14px">
+  <div class="pane-head">
+    <span>Running check (live stream)</span>
+    <span id="check-job-status" class="muted">Running...</span>
+  </div>
+  <pre id="check-job-log" class="log-out" style="min-height:90px;max-height:240px"></pre>
+</div>
+<script>
+  (function () {{
+    var pre = document.getElementById("check-job-log");
+    var st = document.getElementById("check-job-status");
+    var es = new EventSource("/api/jobs/{jid_esc}/stream");
+    es.onmessage = function (e) {{
+      pre.textContent += e.data + "\n";
+      pre.scrollTop = pre.scrollHeight;
+      if (e.data.indexOf("[done]") === 0) {{
+        st.textContent = "Finished — refreshing...";
+        es.close();
+        setTimeout(function () {{ window.location = "/t/{slug}/c/{cid}"; }}, 600);
+      }} else if (e.data.indexOf("[error]") === 0) {{
+        st.textContent = "Failed";
+        es.close();
+      }}
+    }};
+    es.onerror = function () {{ es.close(); }};
+  }})();
+</script>"#
+        )
+    } else {
+        String::new()
+    };
 
     let taint_badge = if st.taints.is_empty() {
         String::new()
@@ -538,7 +577,7 @@ pub fn render_workbench_page(
         };
         let status_html = match rec {
             None => r#"<span class="badge muted">Unrun</span>"#.to_string(),
-            Some(r) if r.claim_hash != st.merkle_hash => {
+            Some(r) if !is_check_receipt_current(td, ch, r, &st.merkle_hash) => {
                 format!(r#"<span class="badge warning">Stale ({})</span>"#, if r.passed { "pass" } else { "fail" })
             }
             Some(r) if r.passed => r#"<span class="badge success">PASS</span>"#.to_string(),
@@ -811,6 +850,7 @@ pub fn render_workbench_page(
   {prompt_box}
 </div>
 {flash_html}
+{job_stream_html}
 {pdf_controls}
 <div class="wb-grid">
   <div>{main_panes}</div>
@@ -845,6 +885,7 @@ pub fn render_workbench_page(
             .unwrap_or_default(),
         prompt_box = prompt_box,
         flash_html = flash_html,
+        job_stream_html = job_stream_html,
         pdf_controls = pdf_controls,
         main_panes = main_panes,
         checks_html = checks_html,

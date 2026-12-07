@@ -11,14 +11,16 @@ use tokio::process::Command;
 
 const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
 
-/// Parse Lean 4 `#print axioms <Target>` output and verify every axiom is standard.
+/// Parse Lean 4 `#print axioms <Target>` output for the specific `target` declaration
+/// and verify every axiom is standard. Scans from the bottom and requires the target name
+/// so earlier `#print axioms helper` lines cannot shadow a `sorryAx` on `target`.
 pub fn parse_and_validate_lean_axioms(stdout: &str, target: &str) -> Result<(Vec<String>, bool)> {
-    // Lean 4 prints either:
-    //   `'Foo.bar' depends on axioms: [propext, Classical.choice, Quot.sound]`
-    // or:
-    //   `'Foo.bar' does not depend on any axioms`
-    for line in stdout.lines() {
+    let quoted_target = format!("'{target}'");
+    for line in stdout.lines().rev() {
         let trimmed = line.trim();
+        if !trimmed.contains(&quoted_target) {
+            continue;
+        }
         if trimmed.contains("does not depend on any axioms") {
             return Ok((vec![], true));
         }
@@ -190,15 +192,6 @@ async fn run_lean_formal_check(
         .split_first()
         .ok_or_else(|| anyhow!("empty Lean runner command"))?;
 
-    // Build verification snippet: if `module` is set, import it via Lake;
-    // otherwise append `#check` + `#print axioms` directly after the standalone Lean file source.
-    let snippet = if let Some(ref module) = spec.module {
-        format!("import {module}\n#check @{target}\n#print axioms {target}\n")
-    } else {
-        let src = tokio::fs::read_to_string(check_path).await?;
-        format!("{src}\n#check @{target}\n#print axioms {target}\n")
-    };
-
     let workdir = if thread.dir.join("lakefile.lean").is_file()
         || thread.dir.join("lakefile.toml").is_file()
     {
@@ -207,6 +200,36 @@ async fn run_lean_formal_check(
         ws.root.clone()
     } else {
         check_path.parent().unwrap_or(&thread.dir).to_path_buf()
+    };
+
+    // Build verification snippet. When `module` is set in a Lake project, run `lake build <module>`
+    // first so `lake env lean --stdin` never imports a stale `.olean` from disk.
+    let snippet = if let Some(ref module) = spec.module {
+        if bin == "lake" {
+            let build_out = Command::new("lake")
+                .args(["build", module])
+                .current_dir(&workdir)
+                .output()
+                .await
+                .with_context(|| format!("failed to run `lake build {module}`"))?;
+            if !build_out.status.success() {
+                return Ok((
+                    false,
+                    build_out.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&build_out.stdout).to_string(),
+                    format!(
+                        "[autocrank] `lake build {module}` failed:\n{}",
+                        String::from_utf8_lossy(&build_out.stderr)
+                    ),
+                    None,
+                    None,
+                ));
+            }
+        }
+        format!("import {module}\n#check @{target}\n#print axioms {target}\n")
+    } else {
+        let src = tokio::fs::read_to_string(check_path).await?;
+        format!("{src}\n#check @{target}\n#print axioms {target}\n")
     };
 
     let mut child = Command::new(bin)
@@ -259,18 +282,21 @@ pub async fn compile_pdf(ws: &Workspace, thread_slug: &str, rel_source: &str) ->
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
-    let cmd_parts = ws.resolve_pdf_compiler(thread).unwrap_or_else(|| {
-        if ext == "typ" {
-            vec!["typst".into(), "compile".into()]
-        } else {
+    let cmd_parts = if ext == "typ" {
+        match ws.resolve_pdf_compiler(thread) {
+            Some(c) if c.first().is_some_and(|b| b.contains("typst")) => c,
+            _ => vec!["typst".into(), "compile".into()],
+        }
+    } else {
+        ws.resolve_pdf_compiler(thread).unwrap_or_else(|| {
             vec![
                 "pdflatex".into(),
                 "-no-shell-escape".into(),
                 "-interaction=nonstopmode".into(),
                 "-halt-on-error".into(),
             ]
-        }
-    });
+        })
+    };
     let (bin, args) = cmd_parts
         .split_first()
         .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
@@ -279,13 +305,29 @@ pub async fn compile_pdf(ws: &Workspace, thread_slug: &str, rel_source: &str) ->
         .file_name()
         .ok_or_else(|| anyhow!("invalid source filename"))?;
 
-    let output = Command::new(bin)
+    let mut output = Command::new(bin)
         .args(args)
         .arg(fname)
         .current_dir(parent)
         .output()
         .await
         .with_context(|| format!("failed to spawn PDF compiler `{bin}`"))?;
+
+    // Standard second pass for LaTeX cross-references / TOC when requested by pdflatex
+    if output.status.success() && ext == "tex" {
+        let out_first = String::from_utf8_lossy(&output.stdout);
+        if out_first.contains("Rerun to get cross-references right")
+            || out_first.contains("Label(s) may have changed")
+        {
+            output = Command::new(bin)
+                .args(args)
+                .arg(fname)
+                .current_dir(parent)
+                .output()
+                .await
+                .with_context(|| format!("failed second pass of `{bin}`"))?;
+        }
+    }
 
     let combined = format!(
         "{}{}",
@@ -334,5 +376,11 @@ mod tests {
         let (ax4, ok4) = parse_and_validate_lean_axioms(none, "Rees.iso").unwrap();
         assert!(ok4);
         assert!(ax4.is_empty());
+
+        // Earlier clean helper output must NOT shadow a sorryAx on the target declaration
+        let shadowed = "'Helper.ok' depends on axioms: [propext]\n'Rees.iso' depends on axioms: [propext, sorryAx]\n";
+        let (ax5, ok5) = parse_and_validate_lean_axioms(shadowed, "Rees.iso").unwrap();
+        assert!(!ok5);
+        assert!(ax5.contains(&"sorryAx".to_string()));
     }
 }

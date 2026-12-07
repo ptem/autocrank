@@ -72,30 +72,43 @@ pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
 
 /// Split TOML frontmatter delimited by `+++` (canonical) or `---` from markdown body.
 pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
-    let norm = raw.replace("\r\n", "\n");
-    let (delim, rest) = if let Some(r) = norm.strip_prefix("+++\n") {
-        ("\n+++", r)
-    } else if let Some(r) = norm.strip_prefix("---\n") {
-        ("\n---", r)
-    } else {
-        bail!("missing TOML frontmatter (expected opening `+++` or `---`)");
+    let stripped_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let norm = stripped_bom.replace("\r\n", "\n");
+    let mut lines = norm.split_inclusive('\n');
+    let first = lines
+        .next()
+        .ok_or_else(|| anyhow!("empty claim file (missing TOML frontmatter)"))?;
+    let delim = match first.trim() {
+        "+++" => "+++",
+        "---" => "---",
+        _ => bail!("missing TOML frontmatter (expected opening `+++` or `---`)"),
     };
 
-    let end = rest
-        .find(delim)
-        .ok_or_else(|| anyhow!("unterminated frontmatter block"))?;
-    let fm_str = &rest[..end];
-    let after = &rest[end + delim.len()..];
-    let body = after.strip_prefix('\n').unwrap_or(after).to_string();
+    let mut fm_lines = Vec::new();
+    let mut consumed = first.len();
+    let mut closed = false;
+    for line in lines {
+        consumed += line.len();
+        if line.trim() == delim {
+            closed = true;
+            break;
+        }
+        fm_lines.push(line);
+    }
+    if !closed {
+        bail!("unterminated frontmatter block (missing closing `{delim}`)");
+    }
+    let fm_str = fm_lines.concat();
+    let body = norm[consumed..].to_string();
 
     let fm: ClaimFrontmatter =
-        toml::from_str(fm_str).with_context(|| "invalid TOML frontmatter")?;
+        toml::from_str(&fm_str).with_context(|| "invalid TOML frontmatter")?;
     Ok((fm, body))
 }
 
 /// Partition markdown body into `## Statement`, `## Proof`, and `## Notes` (case-insensitive heading match).
-/// Anything before `## Notes` (including `## Statement`, `## Proof`, or other math sections)
-/// is included in the mathematical payload; `## Notes` is excluded from the Merkle hash.
+/// ONLY `## Notes` is excluded from the Merkle hash; any subsequent non-Notes `## ` heading
+/// (such as `## Appendix` or `## Proof (continued)`) switches back into `Proof` so it is hashed.
 pub fn split_body_sections(body: &str) -> (String, String, String) {
     let mut statement = Vec::new();
     let mut proof = Vec::new();
@@ -123,6 +136,9 @@ pub fn split_body_sections(body: &str) -> (String, String, String) {
             } else if low.starts_with("notes") {
                 cur = Sec::Notes;
                 continue;
+            } else if cur == Sec::Notes {
+                // Any non-Notes heading after `## Notes` is treated as mathematical content.
+                cur = Sec::Proof;
             }
         }
         match cur {
@@ -532,4 +548,26 @@ pub fn create_claim(root: &Path, thread: &str, slug: &str, title: &str) -> Resul
     );
     fs::write(&path, content)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heading_after_notes_returns_to_hashed_proof_section() {
+        let body = "## Statement\n\nS1\n\n## Notes\n\nScratch remark.\n\n## Appendix\n\nImportant lemma.\n";
+        let (st, pr, nt) = split_body_sections(body);
+        assert_eq!(st, "S1");
+        assert_eq!(nt, "Scratch remark.");
+        assert!(pr.contains("Important lemma."));
+    }
+
+    #[test]
+    fn frontmatter_handles_bom_and_trailing_spaces() {
+        let raw = "\u{feff}+++  \ntitle = \"BOM test\"\n+++  \n\n## Statement\n\nHi\n";
+        let (fm, body) = split_frontmatter(raw).unwrap();
+        assert_eq!(fm.title, "BOM test");
+        assert!(body.contains("## Statement"));
+    }
 }
