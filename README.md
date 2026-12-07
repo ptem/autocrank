@@ -1,31 +1,31 @@
 # autocrank
 
-Local-first, Merkle-verified iterative mathematics workbench packaged as a single Rust binary and Nix flake.
+`autocrank` is a local CLI and web UI for iterative math research. It builds as a single Rust binary and Nix flake with no Node or external CDN dependencies.
 
-- **Derived epistemic state, never self-reported:** Claim status is computed purely from deterministic SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`. Editing `## Notes` preserves verdicts; editing `## Statement`, `## Proof`, `proof_file`, referenced conventions, or upstream lemmas automatically invalidates downstream claims.
-- **Taint propagation:** Any upstream gap, unverified source, or unrefereed preprint demotes downstream badges to `tainted` (never green).
-- **Per-thread verification modes:** Choose `informal`, `hybrid`, or `formal` (Lean 4) per thread. Lean checks run `#print axioms` + `#check` and reject `sorryAx` or custom axioms beyond `{propext, Classical.choice, Quot.sound}`.
-- **HITL-first + bounded `cook`:** Export self-contained prompt packets (`scout`, `falsify`, `develop`, `referee`) and record verdicts from any chat/IDE, or run bounded unattended steps on an isolated git worktree (`autocrank cook`) where every `develop` step forces deterministic checks and a fresh-context referee pass.
-- **Zero-bloat local UI:** Server-rendered HTML + vendored HTMX + vendored offline KaTeX embedded in the binary (zero Node/npm, zero CDN), full-file editor with live KaTeX preview, opt-in in-browser PDF preview, per-launch CSRF + Origin/Host checks, and `--read-only` mode for future private sharing.
+## What it does
 
----
+- **Derives claim status from hashes and receipts.** `autocrank` computes each claim's status from SHA-256 Merkle hashes and CLI-owned JSON receipts under `.evidence/`. Editing `## Notes` leaves verdicts intact. Editing `## Statement`, `## Proof`, `proof_file`, referenced conventions, or upstream claims marks downstream claims stale.
+- **Propagates taint across dependencies.** If an upstream claim has an open gap, or cites an unverified or unrefereed source, downstream badges stay amber (`tainted`) instead of green.
+- **Selects verification mode per thread.** Set `mode` in `thread.toml` to `informal`, `hybrid`, or `formal`. Lean 4 checks run `#check` and `#print axioms`, rejecting `sorryAx` and any axiom outside `{propext, Classical.choice, Quot.sound}`.
+- **Supports interactive and unattended loops.** Export self-contained prompts (`scout`, `falsify`, `develop`, `referee`) for any chat or editor and record verdicts back to `.evidence/`. For unattended runs, `autocrank cook` works in an isolated git worktree and runs bound checks plus a fresh-context referee after every `develop` step.
+- **Serves an offline web UI.** The binary embeds vendored HTMX and KaTeX assets. It provides a full-file editor with live KaTeX preview, opt-in in-browser PDF viewing, per-launch CSRF and `Origin`/`Host` checks, and a `--read-only` flag that disables all mutating routes.
 
 ## Quick start
 
-### Nix (NixOS / Linux / macOS)
+### Nix (NixOS, Linux, macOS)
 
 ```bash
-# Run directly from GitHub
+# Initialize a workspace directly
 nix run github:ptem/autocrank -- init --name my-research --thread main --mode hybrid
 
-# Or scaffold a math workspace with composable tools (python, hybrid, formal)
+# Or start from a workspace template (python, hybrid, formal)
 nix flake init -t github:ptem/autocrank#hybrid
 nix develop
 ```
 
-### Adding tools (Python, SymPy, Sage, PARI/GP, Lean 4, TeX, Typst)
+### Adding math tools via Nix
 
-Keep `autocrank` itself tiny and declare math tools per project in your repo's `flake.nix`:
+Keep the `autocrank` package small and list your project's computation or proof tools in the research repo's `flake.nix`:
 
 ```nix
 {
@@ -37,7 +37,7 @@ Keep `autocrank` itself tiny and declare math tools per project in your repo's `
   outputs = { nixpkgs, autocrank, ... }: {
     devShells.x86_64-linux.default = autocrank.lib.mkResearchShell {
       system = "x86_64-linux";
-      # Pick any subset of: "python" "sympy" "numpy" "scipy" "mpmath" "pari" "sage" "lean4" "elan" "typst" "tex"
+      # Available keys: "python" "sympy" "numpy" "scipy" "mpmath" "pari" "sage" "lean4" "elan" "typst" "tex"
       tools = [ "python" "sympy" "mpmath" "pari" "lean4" ];
       extraPackages = pkgs: [ ];
     };
@@ -45,11 +45,9 @@ Keep `autocrank` itself tiny and declare math tools per project in your repo's `
 }
 ```
 
-### Non-Nix / macOS
+### Without Nix (macOS / Linux)
 
-Build with `cargo install --path .` (or `cargo build --release`) and configure runner commands directly in `project.toml` (`python3`, `sage`, `gp`, `lake`, `pdflatex`, `typst`).
-
----
+Build with `cargo install --path .` (or `cargo build --release`) and set runner commands in `project.toml` (`python3`, `sage`, `gp`, `lake`, `pdflatex`, `typst`).
 
 ## Workspace layout
 
@@ -57,22 +55,20 @@ Build with `cargo install --path .` (or `cargo build --release`) and configure r
 project.toml                     # runners, PDF compiler, default drivers
 threads/<slug>/
   thread.toml                    # question, mode (informal | hybrid | formal), tools
-  conventions.toml               # thread-scoped symbols + optional KaTeX macros
-  sources.toml                   # load-bearing papers/preprints + typed provenance
-  claims/<slug>.md               # +++ TOML frontmatter +++ + ## Statement / ## Proof / ## Notes
+  conventions.toml               # thread-scoped symbols and optional KaTeX macros
+  sources.toml                   # load-bearing papers/preprints with provenance
+  claims/<slug>.md               # +++ TOML frontmatter +++ plus ## Statement / ## Proof / ## Notes
   checks/<slug>.py               # falsification or sanity scripts
   formal/<slug>.lean             # optional Lean 4 proof targets
-  notes/                         # free-form scratch.md or full .tex papers (outside state machine)
-.evidence/<thread>/<claim>.json  # CLI-owned receipts (checks, referee verdicts, human sign-offs)
+  notes/                         # scratch.md or full .tex files (outside the state machine)
+.evidence/<thread>/<claim>.json  # CLI-owned check, referee, and sign-off receipts
 ```
 
-- **Markdown + KaTeX vs. full LaTeX:** Put concise statements, short proofs, and scratch notes in `.md` (rendered instantly with offline KaTeX using macros from `conventions.toml`). Put heavy multi-page proofs or publishable papers in real `.tex` files, reference them via `proof_file = "notes/proof.tex"` in claim frontmatter (folded into the Merkle hash), and compile/view their PDF in-browser on demand.
+Short statements, short proofs, and scratch notes live in `.md` files and render live with KaTeX using any macros declared in `conventions.toml`. Long proofs and publishable writeups stay in standard `.tex` files; link them with `proof_file = "notes/proof.tex"` so `autocrank` hashes the `.tex` file, compiles it on demand with `-no-shell-escape`, and shows the PDF in the browser.
 
----
+## Drivers (`~/.config/autocrank/drivers.toml`)
 
-## ToS-compliant drivers (`~/.config/autocrank/drivers.toml`)
-
-`autocrank` never scrapes or proxies consumer web sessions. Configure official vendor CLIs (for editing roles `falsify`/`develop` or `referee`) and official APIs or local OpenAI-compatible servers (for read-only `scout`/`referee`):
+Configure official vendor CLIs for file-editing steps (`falsify`, `develop`) or `referee`, and HTTP APIs or local OpenAI-compatible servers for read-only steps (`scout`, `referee`):
 
 ```toml
 [drivers.claude-code]
@@ -113,21 +109,19 @@ base_url = "http://127.0.0.1:11434/v1"
 model = "qwen2.5:32b"
 ```
 
----
-
-## Common commands
+## Example workflow
 
 ```bash
 autocrank init --name demo --thread main --mode hybrid
-autocrank new-claim main rees-lemma --title "Rees lemma for connective refined TC-"
+autocrank new-claim main bound-lemma --title "Upper bound on spectral gap"
 autocrank check
 autocrank status
-autocrank run-check main rees-lemma
-autocrank prompt referee main rees-lemma | pbcopy   # paste into Antigravity/Claude/ChatGPT
-autocrank referee record main rees-lemma --reviewer antigravity < verdict.txt
-autocrank verify main rees-lemma --note "Checked every step"
+autocrank run-check main bound-lemma
+autocrank prompt referee main bound-lemma | pbcopy   # paste into any chat or IDE
+autocrank referee record main bound-lemma --reviewer manual < verdict.txt
+autocrank verify main bound-lemma --note "Checked every step"
 autocrank digest
-autocrank serve                    # local workbench on 127.0.0.1:8765
-autocrank serve --read-only        # read-only mode (all POST/cook routes disabled)
+autocrank serve                    # local UI on 127.0.0.1:8765
+autocrank serve --read-only        # read-only UI (mutating and cook routes disabled)
 autocrank cook --thread main --max-steps 4 --dev-driver gemini-cli --referee-driver anthropic-api
 ```
