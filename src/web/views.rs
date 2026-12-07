@@ -1,4 +1,4 @@
-use crate::drivers::{DriverConfig, DriversFile};
+use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::library::{SearchHit, TheoremSearchHit, parse_source_ref};
 use crate::manuscript::{ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks};
 use crate::markdown::{escape_html, render_markdown_with_math};
@@ -219,6 +219,34 @@ pub fn page_shell(
         el.textContent = "copied";
         setTimeout(function () {{ el.textContent = orig; }}, 1100);
       }}).catch(function () {{}});
+    }}
+    function copyRefereePrompt(btn, url) {{
+      if (!btn || typeof fetch !== "function") return;
+      var orig = btn.textContent;
+      btn.textContent = "Loading...";
+      fetch(url, {{ cache: "no-store" }})
+        .then(function (r) {{ if (!r.ok) throw new Error("fetch failed"); return r.text(); }})
+        .then(function (txt) {{
+          if (navigator.clipboard && navigator.clipboard.writeText) {{
+            return navigator.clipboard.writeText(txt);
+          }}
+          var ta = document.createElement("textarea");
+          ta.value = txt;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }})
+        .then(function () {{
+          btn.textContent = "Copied blind prompt";
+          setTimeout(function () {{ btn.textContent = orig; }}, 1600);
+        }})
+        .catch(function () {{
+          btn.textContent = "Copy failed";
+          setTimeout(function () {{ btn.textContent = orig; }}, 1600);
+        }});
     }}
     function reloadPreservingScroll() {{
       try {{
@@ -996,33 +1024,50 @@ pub fn render_claim_workbench(
 
     let mut actions_block = String::new();
     if !mode.is_read_only() {
-        let mut ref_opts = String::new();
-        let default_ref = ws.config.default_referee_driver.as_deref().unwrap_or("");
-        for (name, cfg) in &drivers.drivers {
-            let sel = if name == default_ref { " selected" } else { "" };
-            let kind_lbl = match cfg {
-                DriverConfig::Cli { .. } => "CLI",
-                DriverConfig::OpenAiCompat { .. } => "API/local",
-                DriverConfig::Anthropic { .. } => "API",
-            };
-            ref_opts.push_str(&format!(
-                r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
-                n = escape_html(name)
-            ));
-        }
-
-        actions_block.push_str(&format!(
-            r#"<div class="rail-block">
+        let runnable = runnable_drivers(drivers);
+        if !runnable.is_empty() {
+            let mut ref_opts = String::new();
+            let default_ref = ws.config.default_referee_driver.as_deref().unwrap_or("");
+            for (name, cfg) in &runnable {
+                let sel = if *name == default_ref {
+                    " selected"
+                } else {
+                    ""
+                };
+                let kind_lbl = match cfg {
+                    DriverConfig::Cli { .. } => "CLI",
+                    DriverConfig::OpenAiCompat { .. } => "API/local",
+                    DriverConfig::Anthropic { .. } => "API",
+                };
+                ref_opts.push_str(&format!(
+                    r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
+                    n = escape_html(name)
+                ));
+            }
+            actions_block.push_str(&format!(
+                r#"<div class="rail-block">
   <h2>Actions</h2>
   <form method="post" action="/t/{slug}/c/{cid}/run-referee" style="display:flex;gap:6px;margin-bottom:8px">
     <input type="hidden" name="csrf" value="{csrf}" />
     <select name="driver" aria-label="Referee driver" style="flex:1;min-width:0">{ref_opts}</select>
     <button type="submit" class="primary">Run referee</button>
   </form>
-  <div class="small muted">Or ask your agent directly in this repo (it reads <code>AGENTS.md</code>).</div>
+  <div class="actions-sub">
+    <button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
+  </div>
+  <div class="small muted" style="margin-top:4px">Or run <code>/autocrank-referee</code> in Claude Code or Antigravity.</div>
 </div>"#,
-            csrf = escape_html(csrf_token)
-        ));
+                csrf = escape_html(csrf_token)
+            ));
+        } else {
+            actions_block.push_str(&format!(
+                r#"<div class="rail-block">
+  <h2>Actions</h2>
+  <button type="button" class="primary" style="width:100%" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
+  <div class="small muted" style="margin-top:6px">Or run <code>/autocrank-referee</code> in Claude Code or Antigravity.</div>
+</div>"#
+            ));
+        }
     }
 
     // Bound Checks block

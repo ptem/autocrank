@@ -170,6 +170,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/t/{thread}", get(thread_workbench_handler))
         .route("/t/{thread}/c/{claim}", get(workbench_handler))
         .route("/t/{thread}/c/{claim}/diff", get(claim_diff_handler))
+        .route(
+            "/t/{thread}/c/{claim}/referee-prompt",
+            get(referee_prompt_handler),
+        )
         .route("/t/{thread}/notes", get(notes_handler))
         .route("/t/{thread}/routes", get(routes_handler))
         .route("/t/{thread}/ledger", get(ledger_handler))
@@ -459,6 +463,33 @@ struct NotesQuery {
     file: Option<String>,
     msg: Option<String>,
     job: Option<String>,
+}
+
+async fn referee_prompt_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+) -> Response {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+    }
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
+    };
+    if !td.claims.contains_key(&claim) {
+        return (StatusCode::NOT_FOUND, "Claim not found").into_response();
+    }
+    match compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee) {
+        Ok(prompt) => (
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            prompt,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 async fn claim_diff_handler(
@@ -2745,5 +2776,104 @@ mod tests {
         assert!(b1.contains("Uncommitted changes vs HEAD"));
         assert!(b1.contains("diff-add"));
         assert!(b1.contains("Added proof clarification."));
+    }
+
+    #[tokio::test]
+    async fn referee_prompt_endpoint_and_driver_aware_actions() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
+        create_claim(root, "t1", "c1", "Claim 1").unwrap();
+        let claim_path = root.join("threads/t1/claims/c1.md");
+        let orig = fs::read_to_string(&claim_path).unwrap();
+        fs::write(
+            &claim_path,
+            format!("{orig}\nPRIVATE_NOTE_NOT_FOR_REFEREE\n"),
+        )
+        .unwrap();
+
+        let st = Arc::new(AppState {
+            root: root.canonicalize().unwrap(),
+            mode: AccessMode::LocalEdit,
+            csrf_token: "tok".into(),
+            allowed_hosts: vec![],
+            evidence_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        });
+        let app = build_router(st);
+
+        // Blind referee prompt endpoint returns text/plain without unhashed Notes
+        let rp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/c/c1/referee-prompt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rp.status(), StatusCode::OK);
+        let body =
+            String::from_utf8(rp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(body.contains("## Statement"));
+        assert!(body.contains("CRITICAL_ERRORS:"));
+        assert!(!body.contains("PRIVATE_NOTE_NOT_FOR_REFEREE"));
+
+        // Actions box with zero runnable drivers omits dead select dropdown and shows copy button
+        let ws = Workspace::load(root).unwrap();
+        let td = &ws.threads["t1"];
+        let eval = evaluate_thread(td, &ws.library);
+        let mut empty_drivers = crate::drivers::DriversFile {
+            drivers: std::collections::BTreeMap::new(),
+        };
+        empty_drivers.drivers.insert(
+            "missing-cli".into(),
+            crate::drivers::DriverConfig::Cli {
+                cmd: vec!["autocrank-no-such-bin-xyz".into()],
+                stdin_prompt: true,
+            },
+        );
+        let html_none = views::render_claim_workbench(
+            &ws,
+            td,
+            &eval,
+            &empty_drivers,
+            Some("c1"),
+            "all",
+            false,
+            None,
+            None,
+            AccessMode::LocalEdit,
+            "tok",
+        );
+        assert!(html_none.contains("Copy blind referee prompt"));
+        assert!(!html_none.contains("name=\"driver\""));
+        assert!(!html_none.contains("missing-cli"));
+
+        // Actions box with a runnable driver renders the select dropdown with ONLY runnable drivers
+        empty_drivers.drivers.insert(
+            "local-sh".into(),
+            crate::drivers::DriverConfig::Cli {
+                cmd: vec!["sh".into()],
+                stdin_prompt: true,
+            },
+        );
+        let html_some = views::render_claim_workbench(
+            &ws,
+            td,
+            &eval,
+            &empty_drivers,
+            Some("c1"),
+            "all",
+            false,
+            None,
+            None,
+            AccessMode::LocalEdit,
+            "tok",
+        );
+        assert!(html_some.contains("name=\"driver\""));
+        assert!(html_some.contains("local-sh (CLI)"));
+        assert!(!html_some.contains("missing-cli"));
+        assert!(html_some.contains("Copy blind referee prompt"));
     }
 }

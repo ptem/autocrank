@@ -2,13 +2,15 @@ use crate::library::parse_source_ref;
 use crate::merkle::evaluate_thread;
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
-use crate::workspace::{Workspace, safe_join};
+use crate::workspace::{Workspace, find_executable, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -154,6 +156,60 @@ pub fn load_drivers(ws_root: &Path) -> Result<DriversFile> {
         cfg.drivers.extend(local_cfg.drivers);
     }
     Ok(cfg)
+}
+
+/// Returns `true` when the configured driver can actually be invoked from this environment
+/// (installed CLI binary, non-empty API key env var, or reachable local keyless server).
+pub fn is_driver_runnable(cfg: &DriverConfig) -> bool {
+    match cfg {
+        DriverConfig::Cli { cmd, .. } => {
+            let Some(bin) = cmd.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            Path::new(bin).is_file() || find_executable(bin).is_some()
+        }
+        DriverConfig::Anthropic { api_key_env, .. } => std::env::var(api_key_env)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false),
+        DriverConfig::OpenAiCompat {
+            base_url,
+            api_key_env,
+            ..
+        } => {
+            if let Some(env_name) = api_key_env.as_deref().filter(|s| !s.trim().is_empty()) {
+                return std::env::var(env_name)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+            }
+            let Ok(parsed) = url::Url::parse(base_url) else {
+                return false;
+            };
+            let host = parsed.host_str().unwrap_or("");
+            if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+                let port = parsed.port_or_known_default().unwrap_or(80);
+                let Ok(addrs) = (host, port).to_socket_addrs() else {
+                    return false;
+                };
+                for addr in addrs {
+                    if TcpStream::connect_timeout(&addr, Duration::from_millis(25)).is_ok() {
+                        return true;
+                    }
+                }
+                false
+            } else {
+                !host.is_empty()
+            }
+        }
+    }
+}
+
+pub fn runnable_drivers(drivers: &DriversFile) -> Vec<(&str, &DriverConfig)> {
+    drivers
+        .drivers
+        .iter()
+        .filter(|(_, cfg)| is_driver_runnable(cfg))
+        .map(|(k, v)| (k.as_str(), v))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -861,5 +917,35 @@ mod tests {
             df2.drivers["local"],
             DriverConfig::OpenAiCompat { .. }
         ));
+    }
+
+    #[test]
+    fn detects_runnable_vs_unconfigured_drivers() {
+        let missing_cli = DriverConfig::Cli {
+            cmd: vec!["autocrank-definitely-nonexistent-binary-xyz".into()],
+            stdin_prompt: true,
+        };
+        assert!(!is_driver_runnable(&missing_cli));
+
+        let present_cli = DriverConfig::Cli {
+            cmd: vec!["sh".into()],
+            stdin_prompt: true,
+        };
+        assert!(is_driver_runnable(&present_cli));
+
+        let missing_key = DriverConfig::Anthropic {
+            model: "claude-sonnet-4-20250514".into(),
+            api_key_env: "AUTOCRANK_DEFINITELY_UNSET_KEY_XYZ".into(),
+            max_tokens: 4096,
+        };
+        assert!(!is_driver_runnable(&missing_key));
+
+        let dead_local = DriverConfig::OpenAiCompat {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "local".into(),
+            api_key_env: None,
+            max_tokens: Some(1024),
+        };
+        assert!(!is_driver_runnable(&dead_local));
     }
 }
