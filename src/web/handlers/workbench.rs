@@ -3,14 +3,16 @@ use crate::drivers::{
     PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
 };
 use crate::markdown::{escape_html, render_markdown_with_math};
-use crate::merkle::{current_check_file_hashes, evaluate_workspace, sha256_bytes};
+use crate::merkle::{
+    compute_next_frontier, current_check_file_hashes, evaluate_workspace, sha256_bytes,
+};
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::runners::run_bound_check;
 use crate::web::views;
 use crate::web::{
     AppState, append_job_line, load_ws, register_job, require_default_thread, require_thread,
-    verify_mutation,
+    snapshot_active_referees, verify_mutation,
 };
 use crate::workspace::{
     Workspace, create_card_from_title, create_thread, is_valid_slug, lock_card_statement,
@@ -26,6 +28,28 @@ use chrono::Utc;
 use serde::Deserialize;
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static REF_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ActiveRefGuard {
+    state: Arc<AppState>,
+    key: String,
+    job_id: String,
+}
+
+impl Drop for ActiveRefGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .active_referees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.get(&self.key).map(String::as_str) == Some(self.job_id.as_str()) {
+            guard.remove(&self.key);
+        }
+    }
+}
 
 pub async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
@@ -51,7 +75,16 @@ pub async fn thread_workbench_handler(
     let td = require_thread(&ws, &thread)?;
     let ws_eval = evaluate_workspace(&ws);
     let drivers = load_drivers(&state.root).unwrap_or_default();
-    let first_claim = td.default_card_id();
+    let filter = q.filter.as_deref().unwrap_or("all");
+    let frontier_first = if filter == "frontier" {
+        compute_next_frontier(&ws, &ws_eval, Some(&thread))
+            .into_iter()
+            .next()
+            .map(|item| item.card)
+    } else {
+        None
+    };
+    let first_claim = frontier_first.as_deref().or_else(|| td.default_card_id());
 
     let html = views::render_claim_workbench(
         &ws,
@@ -59,7 +92,7 @@ pub async fn thread_workbench_handler(
         &ws_eval,
         &drivers,
         first_claim,
-        q.filter.as_deref().unwrap_or("all"),
+        filter,
         q.inactive.is_some(),
         None,
         None,
@@ -76,11 +109,29 @@ pub async fn thread_graph_handler(
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
     let ws_eval = evaluate_workspace(&ws);
+    let drivers = if state.mode.is_read_only() {
+        None
+    } else {
+        Some(load_drivers(&state.root).unwrap_or_default())
+    };
+    let active_refs = if state.mode.is_read_only() {
+        None
+    } else {
+        Some(snapshot_active_referees(&state))
+    };
+    let live = match (drivers.as_ref(), active_refs.as_ref()) {
+        (Some(d), Some(r)) => Some(views::GraphLiveControls {
+            drivers: d,
+            active_referees: r,
+        }),
+        _ => None,
+    };
     let html = views::render_graph_page(
         &ws,
         td,
         &ws_eval,
         crate::graph::GraphScope::Thread(&thread),
+        live,
         state.mode,
         &state.csrf_token,
     );
@@ -93,15 +144,46 @@ pub async fn workspace_graph_handler(
     let ws = load_ws(&state)?;
     let td = require_default_thread(&ws)?;
     let ws_eval = evaluate_workspace(&ws);
+    let drivers = if state.mode.is_read_only() {
+        None
+    } else {
+        Some(load_drivers(&state.root).unwrap_or_default())
+    };
+    let active_refs = if state.mode.is_read_only() {
+        None
+    } else {
+        Some(snapshot_active_referees(&state))
+    };
+    let live = match (drivers.as_ref(), active_refs.as_ref()) {
+        (Some(d), Some(r)) => Some(views::GraphLiveControls {
+            drivers: d,
+            active_referees: r,
+        }),
+        _ => None,
+    };
     let html = views::render_graph_page(
         &ws,
         td,
         &ws_eval,
         crate::graph::GraphScope::Workspace,
+        live,
         state.mode,
         &state.csrf_token,
     );
     Ok(Html(html).into_response())
+}
+
+pub async fn referee_status_handler(State(state): State<Arc<AppState>>) -> Response {
+    let running = snapshot_active_referees(&state);
+    let body = serde_json::json!({ "running": running }).to_string();
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 pub async fn workbench_handler(
@@ -378,14 +460,55 @@ pub async fn run_referee_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
-    let job_id = format!("ref-{}", Utc::now().timestamp_millis());
+    let wants_async = headers
+        .get("x-autocrank-async")
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+    let driver_name = form.driver.trim().to_string();
+    if wants_async && driver_name.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Missing referee driver").into_response();
+    }
+    let card_key = format!("{thread}/{claim}");
+    let seq = REF_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let new_job_id = format!("ref-{}-{seq}", Utc::now().timestamp_millis());
+    let existing_job = {
+        let mut active = state
+            .active_referees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = active.get(&card_key) {
+            Some(existing.clone())
+        } else {
+            active.insert(card_key.clone(), new_job_id.clone());
+            None
+        }
+    };
+    if let Some(existing_job_id) = existing_job {
+        if wants_async {
+            let body = serde_json::json!({
+                "job_id": existing_job_id,
+                "key": card_key,
+                "already_running": true,
+            })
+            .to_string();
+            return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
+        }
+        return Redirect::to(&format!("/t/{thread}/c/{claim}?job={existing_job_id}"))
+            .into_response();
+    }
+
+    let job_id = new_job_id;
+    let active_guard = ActiveRefGuard {
+        state: Arc::clone(&state),
+        key: card_key.clone(),
+        job_id: job_id.clone(),
+    };
     let _tx = register_job(&state, job_id.clone());
     append_job_line(
         &state,
         &job_id,
         format!(
-            "[referee] starting fresh-context pass via `{}` on `{thread}/{claim}` ...",
-            form.driver
+            "[referee] starting fresh-context pass via `{driver_name}` on `{thread}/{claim}` ..."
         ),
     );
 
@@ -393,8 +516,9 @@ pub async fn run_referee_handler(
     let jid_bg = job_id.clone();
     let thread_bg = thread.clone();
     let claim_bg = claim.clone();
-    let driver_bg = form.driver;
+    let driver_bg = driver_name;
     tokio::spawn(async move {
+        let _active_guard = active_guard;
         let ws = match Workspace::load(&state_bg.root) {
             Ok(w) => w,
             Err(e) => {
@@ -564,6 +688,15 @@ pub async fn run_referee_handler(
         }
     });
 
+    if wants_async {
+        let body = serde_json::json!({
+            "job_id": job_id,
+            "key": card_key,
+            "already_running": false,
+        })
+        .to_string();
+        return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
+    }
     Redirect::to(&format!("/t/{thread}/c/{claim}?job={job_id}")).into_response()
 }
 

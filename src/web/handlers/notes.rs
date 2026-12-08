@@ -35,12 +35,11 @@ pub async fn notes_handler(
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
     let ws_eval = evaluate_workspace(&ws);
-    let eval = &ws_eval.threads[&thread];
     let drivers = load_drivers(&state.root).unwrap_or_default();
     let html = views::render_notes_workbench(
         &ws,
         td,
-        eval,
+        &ws_eval,
         &drivers,
         q.file.as_deref(),
         q.msg.as_deref(),

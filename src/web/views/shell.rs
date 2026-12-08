@@ -1,5 +1,5 @@
 use crate::markdown::escape_html;
-use crate::merkle::ThreadEvaluation;
+use crate::merkle::{WorkspaceEvaluation, compute_next_frontier};
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::BTreeMap;
@@ -568,8 +568,9 @@ pub fn page_shell(
 /// Shared left rail: filterable claims list + notes/scratch list, always visible in 16:9 Workbench.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_left_rail(
+    ws: &Workspace,
     td: &ThreadData,
-    eval: &ThreadEvaluation,
+    ws_eval: &WorkspaceEvaluation,
     active_claim: Option<&str>,
     active_note: Option<&str>,
     filter: &str,
@@ -577,31 +578,55 @@ pub(super) fn render_left_rail(
     mode: AccessMode,
     csrf_token: &str,
 ) -> String {
+    let eval = &ws_eval.threads[&td.slug];
     let slug = escape_html(&td.slug);
     let inact_q = if show_inactive { "&inactive=1" } else { "" };
+    let frontier_items = compute_next_frontier(ws, ws_eval, Some(&td.slug));
+
+    let ordered_ids: Vec<(String, Option<usize>)> = if filter == "frontier" {
+        frontier_items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let doc = td.claims.get(&item.card)?;
+                if !show_inactive && doc.frontmatter.lifecycle != Lifecycle::Active {
+                    return None;
+                }
+                Some((item.card.clone(), Some(idx + 1)))
+            })
+            .collect()
+    } else {
+        td.claims
+            .iter()
+            .filter_map(|(id, doc)| {
+                if !show_inactive && doc.frontmatter.lifecycle != Lifecycle::Active {
+                    return None;
+                }
+                let st = &eval.states[id];
+                let keep = match filter {
+                    "attention" => matches!(
+                        st.state,
+                        EpistemicState::Untested
+                            | EpistemicState::NeedsReferee
+                            | EpistemicState::RefereeGap
+                            | EpistemicState::Stale
+                            | EpistemicState::Falsified
+                    ),
+                    "verified" => st.is_clean_green,
+                    "stale" => st.state == EpistemicState::Stale || !st.taints.is_empty(),
+                    _ => true,
+                };
+                keep.then(|| (id.clone(), None))
+            })
+            .collect()
+    };
 
     let mut claim_items = String::new();
-    for (id, doc) in &td.claims {
-        if !show_inactive && doc.frontmatter.lifecycle != Lifecycle::Active {
+    for (id, frontier_rank) in &ordered_ids {
+        let Some(doc) = td.claims.get(id) else {
             continue;
-        }
-        let st = &eval.states[id];
-        let keep = match filter {
-            "attention" => matches!(
-                st.state,
-                EpistemicState::Untested
-                    | EpistemicState::NeedsReferee
-                    | EpistemicState::RefereeGap
-                    | EpistemicState::Stale
-                    | EpistemicState::Falsified
-            ),
-            "verified" => st.is_clean_green,
-            "stale" => st.state == EpistemicState::Stale || !st.taints.is_empty(),
-            _ => true,
         };
-        if !keep {
-            continue;
-        }
+        let st = &eval.states[id];
         let is_act = active_claim == Some(id.as_str());
         let act_cls = if is_act { " active" } else { "" };
         let claim_href = if mode.is_static_export() {
@@ -613,6 +638,9 @@ pub(super) fn render_left_rail(
                 f = escape_html(filter)
             )
         };
+        let rank_tag = frontier_rank
+            .map(|r| format!(r#"<span class="rail-frontier-rank">#{r}</span>"#))
+            .unwrap_or_default();
         let kind_tag = doc
             .frontmatter
             .kind
@@ -628,7 +656,7 @@ pub(super) fn render_left_rail(
         };
         claim_items.push_str(&format!(
             r#"<a href="{claim_href}" class="rail-item{act_cls}">
-  <div class="rail-item-title">{kind_tag}{title}</div>
+  <div class="rail-item-title">{rank_tag}{kind_tag}{title}</div>
   <div class="rail-item-meta">
     <span class="badge {bcls}">{label}</span>
     <span class="muted tabular">{lock_tag}<code>{hash}</code></span>
@@ -713,11 +741,14 @@ pub(super) fn render_left_rail(
         format!(
             r#"<div class="rail-filters">
       <a href="/t/{slug}?filter=all{inact_q}" class="{f_all}">All</a>
+      <a href="/t/{slug}?filter=frontier{inact_q}" class="{f_fr}" title="Unblocked next-step frontier ({fr_n})">Frontier</a>
       <a href="/t/{slug}?filter=attention{inact_q}" class="{f_att}">Todo</a>
       <a href="/t/{slug}?filter=verified{inact_q}" class="{f_ver}">Clean</a>
       <a href="/t/{slug}?filter=stale{inact_q}" class="{f_st}">Taint</a>
     </div>"#,
             f_all = if filter == "all" { "active" } else { "" },
+            f_fr = if filter == "frontier" { "active" } else { "" },
+            fr_n = frontier_items.len(),
             f_att = if filter == "attention" { "active" } else { "" },
             f_ver = if filter == "verified" { "active" } else { "" },
             f_st = if filter == "stale" { "active" } else { "" },

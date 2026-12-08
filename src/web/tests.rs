@@ -23,6 +23,7 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -59,6 +60,7 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -226,6 +228,7 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -287,6 +290,7 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -477,6 +481,7 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -606,6 +611,7 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -734,6 +740,7 @@ async fn claim_diff_and_workspace_fingerprint_detect_edits() {
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -815,6 +822,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -910,6 +918,7 @@ async fn browser_conventions_editor_and_claim_lifecycle_handlers() {
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -1033,6 +1042,7 @@ async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_header
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -1258,6 +1268,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
         evidence_lock: AsyncMutex::new(()),
         sync_lock: AsyncMutex::new(()),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -1432,4 +1443,203 @@ async fn settings_routes_and_right_rail_tabs_work() {
     .unwrap();
     assert!(def_html.contains(r#"data-default-tab="premises""#));
     assert!(def_html.contains("Definition &middot; no proof required"));
+}
+
+#[tokio::test]
+async fn board_live_referee_links_and_workbench_frontier_filter() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "test", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "leaf", "Leaf lemma", CardKind::Claim).unwrap();
+    create_card(
+        root,
+        "t1",
+        "downstream",
+        "Downstream corollary",
+        CardKind::Claim,
+    )
+    .unwrap();
+    crate::workspace::update_claim_link(root, "t1", "downstream", "deps", "leaf", true).unwrap();
+
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
+    let app = build_router(Arc::clone(&st));
+
+    // 1. Workbench left-rail Frontier filter shows only unblocked frontier leaf with rank #1
+    let r_fr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1?filter=frontier")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_fr.status(), StatusCode::OK);
+    let fr_html = String::from_utf8(
+        r_fr.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(fr_html.contains(r#"filter=frontier" class="active""#));
+    assert!(fr_html.contains(r#"<span class="rail-frontier-rank">#1</span>"#));
+    assert!(fr_html.contains("/t/t1/c/leaf?filter=frontier"));
+    assert!(!fr_html.contains("/t/t1/c/downstream?filter=frontier"));
+
+    // 2. Active referee status API + Board indicator light + async trigger deduplication
+    {
+        let mut active = st.active_referees.lock().unwrap();
+        active.insert("t1/leaf".into(), "ref-active-1".into());
+    }
+    let r_stat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/referee-status")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_stat.status(), StatusCode::OK);
+    let stat_json: serde_json::Value =
+        serde_json::from_slice(&r_stat.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(stat_json["running"]["t1/leaf"], "ref-active-1");
+
+    let r_board = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_board.status(), StatusCode::OK);
+    let board_html = String::from_utf8(
+        r_board
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(board_html.contains("is-ref-running"));
+    assert!(board_html.contains("cb-ref-light"));
+    assert!(board_html.contains(r#"id="cb-insp-ref-wrap""#));
+    assert!(board_html.contains(r#"<a id="cb-insp-title" class="cb-insp-title""#));
+    assert!(board_html.contains(r#""liveRef":true"#));
+    assert!(board_html.contains("Click title to open"));
+
+    // Duplicate async POST while active returns existing job id without spawning a second run
+    let r_dup = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/leaf/run-referee")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("x-autocrank-csrf", "tok")
+                .header("x-autocrank-async", "1")
+                .body(Body::from("csrf=tok&driver=stub"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_dup.status(), StatusCode::OK);
+    let dup_json: serde_json::Value =
+        serde_json::from_slice(&r_dup.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dup_json["job_id"], "ref-active-1");
+    assert_eq!(dup_json["already_running"], true);
+
+    // Clearing active map lets async trigger spawn a fresh job and return JSON
+    st.active_referees.lock().unwrap().clear();
+    let r_fresh = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/leaf/run-referee")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("x-autocrank-csrf", "tok")
+                .header("x-autocrank-async", "1")
+                .body(Body::from("csrf=tok&driver=stub"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_fresh.status(), StatusCode::OK);
+    let fresh_json: serde_json::Value =
+        serde_json::from_slice(&r_fresh.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(fresh_json["key"], "t1/leaf");
+    assert_eq!(fresh_json["already_running"], false);
+    assert!(
+        fresh_json["job_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("ref-"))
+    );
+
+    // 3. Read-only mode omits /api/referee-status and Board referee controls
+    let ro_st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::ReadOnly,
+        String::new(),
+        vec![],
+    ));
+    let ro_app = build_router(ro_st);
+    let r_ro_stat = ro_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/referee-status")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ro_stat.status(), StatusCode::NOT_FOUND);
+
+    let r_ro_board = ro_app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ro_board.status(), StatusCode::OK);
+    let ro_html = String::from_utf8(
+        r_ro_board
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!ro_html.contains(r#"id="cb-insp-ref-wrap""#));
+    assert!(ro_html.contains(r#""liveRef":false"#));
 }

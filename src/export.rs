@@ -42,7 +42,6 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     // 2. Render every thread (workbench index, every card, routes, ledger, notes)
     let ws_eval = evaluate_workspace(&ws);
     for (slug, td) in &ws.threads {
-        let eval = &ws_eval.threads[slug];
         let first_claim = td.default_card_id();
 
         let index_html = render_claim_workbench(
@@ -77,7 +76,8 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             write_page(out_dir, &format!("t/{slug}/c/{cid}"), &html, &mut stats)?;
         }
 
-        let graph_html = render_graph_page(&ws, td, &ws_eval, GraphScope::Thread(slug), mode, "");
+        let graph_html =
+            render_graph_page(&ws, td, &ws_eval, GraphScope::Thread(slug), None, mode, "");
         write_page(out_dir, &format!("t/{slug}/graph"), &graph_html, &mut stats)?;
 
         let routes_html = render_routes_page(&ws, td, None, mode, "");
@@ -97,7 +97,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         )?;
 
         let notes_default_html =
-            render_notes_workbench(&ws, td, eval, &drivers, None, None, None, mode, "");
+            render_notes_workbench(&ws, td, &ws_eval, &drivers, None, None, None, mode, "");
         write_page(
             out_dir,
             &format!("t/{slug}/notes"),
@@ -109,7 +109,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             let nh = render_notes_workbench(
                 &ws,
                 td,
-                eval,
+                &ws_eval,
                 &drivers,
                 Some(&n.slug),
                 None,
@@ -131,6 +131,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         active_thread,
         &ws_eval,
         GraphScope::Workspace,
+        None,
         mode,
         "",
     );

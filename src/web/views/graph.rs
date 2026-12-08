@@ -1,9 +1,17 @@
 use super::shell::{AccessMode, badge_class, page_shell};
+use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::graph::{GraphScope, build_dag_layout};
 use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
+use crate::model::CardKind;
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::BTreeMap;
+
+/// Optional live controls passed to the Crank Board in local-edit mode.
+pub struct GraphLiveControls<'a> {
+    pub drivers: &'a DriversFile,
+    pub active_referees: &'a BTreeMap<String, String>,
+}
 
 /// Deterministic "Crank Board" layered topological DAG audit view (`/t/{thread}/graph` and `/graph`).
 pub fn render_graph_page(
@@ -11,12 +19,24 @@ pub fn render_graph_page(
     active_thread: &ThreadData,
     ws_eval: &WorkspaceEvaluation,
     scope: GraphScope<'_>,
+    live: Option<GraphLiveControls<'_>>,
     mode: AccessMode,
     csrf_token: &str,
 ) -> String {
     let layout = build_dag_layout(ws, ws_eval, scope);
     let slug_esc = escape_html(&active_thread.slug);
     let is_workspace = matches!(scope, GraphScope::Workspace);
+    let live_ctx = if mode.is_read_only() { None } else { live };
+    let runnable = live_ctx
+        .as_ref()
+        .map(|ctx| runnable_drivers(ctx.drivers))
+        .unwrap_or_default();
+    let default_ref_driver = if live_ctx.is_some() {
+        crate::settings::load_effective_settings(ws).default_referee_driver
+    } else {
+        None
+    };
+    let active_refs = live_ctx.as_ref().map(|ctx| ctx.active_referees);
 
     // Compute positive stage coordinate shift so Layer -1 sources & top cycle arcs never clip.
     let mut all_min_x = layout.min_x;
@@ -97,11 +117,15 @@ pub fn render_graph_page(
         let up = layout.upstream.get(&n.id).cloned().unwrap_or_default();
         let down = layout.downstream.get(&n.id).cloned().unwrap_or_default();
         let down_cards = down.iter().filter(|id| id.starts_with("card:")).count();
+        let card_key = format!("{}/{}", n.thread, n.slug);
+        let can_referee = n.node_kind == "card" && n.card_kind != Some(CardKind::Definition);
         meta_map.insert(
             n.id.clone(),
             serde_json::json!({
                 "kind": n.node_kind,
                 "cardKind": n.card_kind.map(|k| k.label()),
+                "cardKey": if n.node_kind == "card" { Some(&card_key) } else { None },
+                "canReferee": can_referee,
                 "thread": n.thread,
                 "slug": n.slug,
                 "title": n.title,
@@ -151,6 +175,11 @@ pub fn render_graph_page(
             if n.statement_lock_broken {
                 ncls.push_str(" is-lock-broken");
             }
+            let is_ref_running = active_refs.is_some_and(|m| m.contains_key(&card_key));
+            if is_ref_running {
+                ncls.push_str(" is-ref-running");
+            }
+            let card_key_esc = escape_html(&card_key);
             let kind_pill = n
                 .card_kind
                 .and_then(|k| k.short_badge())
@@ -190,10 +219,10 @@ pub fn render_graph_page(
             };
 
             nodes_html.push_str(&format!(
-                r#"<div class="{ncls}" data-id="{id_esc}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
+                r#"<div class="{ncls}" data-id="{id_esc}" data-card-key="{card_key_esc}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
   <div class="cb-node-top">
     <div class="cb-node-tags">{thread_pill}{kind_pill}{frontier_pill}</div>
-    <span class="cb-node-hash tabular">{lock_pill}{hash}</span>
+    <span class="cb-node-hash tabular"><span class="cb-ref-light" title="Referee running" aria-label="Referee running"></span>{lock_pill}{hash}</span>
   </div>
   <a class="cb-card-link cb-card-title" href="{href_esc}">{title_esc}</a>
   <div class="cb-node-foot">
@@ -209,8 +238,13 @@ pub fn render_graph_page(
         }
     }
 
+    let empty_refs: BTreeMap<String, String> = BTreeMap::new();
     let payload = serde_json::json!({
         "nodes": meta_map,
+        "liveRef": live_ctx.is_some(),
+        "hasRunnableDriver": !runnable.is_empty(),
+        "activeReferees": active_refs.unwrap_or(&empty_refs),
+        "csrf": if live_ctx.is_some() { csrf_token } else { "" },
         "cardBounds": {
             "minX": card_min_x,
             "minY": card_min_y,
@@ -227,6 +261,46 @@ pub fn render_graph_page(
     let payload_json = serde_json::to_string(&payload)
         .unwrap_or_else(|_| "{}".into())
         .replace("</", "<\\/");
+
+    let ref_action_html = if live_ctx.is_some() {
+        if !runnable.is_empty() {
+            let mut ref_opts = String::new();
+            let def_name = default_ref_driver.as_deref().unwrap_or("");
+            for (name, cfg) in &runnable {
+                let sel = if *name == def_name { " selected" } else { "" };
+                let kind_lbl = match cfg {
+                    DriverConfig::Cli { .. } => "CLI",
+                    DriverConfig::OpenAiCompat { .. } => "API/local",
+                    DriverConfig::Anthropic { .. } => "API",
+                };
+                ref_opts.push_str(&format!(
+                    r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
+                    n = escape_html(name)
+                ));
+            }
+            format!(
+                r##"<div id="cb-insp-ref-wrap" class="cb-insp-ref-wrap" hidden>
+          <select id="cb-insp-driver" class="cb-insp-driver" aria-label="Referee driver">{ref_opts}</select>
+          <button type="button" id="cb-insp-ref-btn">Run referee</button>
+          <a id="cb-insp-ref-live" class="cb-insp-live-link" href="#" hidden><span class="cb-ref-light is-on" aria-hidden="true"></span><span>Referee running &middot; Log</span></a>
+        </div>"##
+            )
+        } else {
+            r##"<div id="cb-insp-ref-wrap" class="cb-insp-ref-wrap" hidden>
+          <button type="button" id="cb-insp-copy-prompt" title="No runnable CLI or API driver configured; copy blind referee prompt">Copy referee prompt</button>
+          <a id="cb-insp-ref-live" class="cb-insp-live-link" href="#" hidden><span class="cb-ref-light is-on" aria-hidden="true"></span><span>Referee running &middot; Log</span></a>
+        </div>"##
+                .to_string()
+        }
+    } else {
+        String::new()
+    };
+
+    let live_ref_legend = if live_ctx.is_some() {
+        r#"<span><i class="cb-ref-light is-on cb-legend-light" aria-hidden="true"></i>Referee running</span>"#
+    } else {
+        ""
+    };
 
     let scope_thread_cls = if !is_workspace { " active" } else { "" };
     let scope_all_cls = if is_workspace { " active" } else { "" };
@@ -309,22 +383,30 @@ pub fn render_graph_page(
   </div>
   <div id="cb-inspector" class="cb-inspector">
     <div id="cb-insp-legend" class="cb-legend small muted">
-      <span><i class="cb-dot dot-blocker"></i>Blocker / Gap / Broken</span>
-      <span><i class="cb-dot dot-clean"></i>Clean / Verified</span>
-      <span><i class="cb-dot dot-warn"></i>Stale / Tainted</span>
-      <span><i class="cb-dot dot-muted"></i>Untested</span>
-      <span>Dashed = cross-thread</span>
-      <span>Click card for upstream cone &amp; blast radius (dbl-click to open)</span>
+      <div class="cb-legend-items">
+        <span><i class="cb-dot dot-blocker"></i>Blocker / Gap / Broken</span>
+        <span><i class="cb-dot dot-clean"></i>Clean / Verified</span>
+        <span><i class="cb-dot dot-warn"></i>Stale / Tainted</span>
+        <span><i class="cb-dot dot-muted"></i>Untested</span>
+        {live_ref_legend}
+        <span>Dashed = cross-thread</span>
+      </div>
+      <span class="cb-legend-hint">Click title to open &middot; click card body for cone &amp; blast radius</span>
     </div>
     <div id="cb-insp-detail" class="cb-insp-detail" hidden>
       <div class="cb-insp-main">
-        <span id="cb-insp-badge" class="badge"></span>
-        <strong id="cb-insp-title"></strong>
-        <code id="cb-insp-ref" class="small muted"></code>
-        <span id="cb-insp-counts" class="small muted tabular"></span>
-        <span id="cb-insp-blockers" class="small"></span>
+        <div class="cb-insp-row-top">
+          <span id="cb-insp-badge" class="badge"></span>
+          <a id="cb-insp-title" class="cb-insp-title" href="#"></a>
+        </div>
+        <div class="cb-insp-row-sub">
+          <code id="cb-insp-ref" class="cb-insp-ref muted"></code>
+          <span id="cb-insp-counts" class="cb-insp-counts muted tabular"></span>
+          <span id="cb-insp-blockers" class="cb-insp-blockers"></span>
+        </div>
       </div>
       <div class="cb-insp-actions">
+        {ref_action_html}
         <button type="button" id="cb-insp-clear">Clear</button>
         <a id="cb-insp-open" class="btn primary" href="#">Open card &rarr;</a>
       </div>
@@ -348,6 +430,11 @@ pub fn render_graph_page(
   var inspBlockers = document.getElementById("cb-insp-blockers");
   var inspOpen = document.getElementById("cb-insp-open");
   var inspClear = document.getElementById("cb-insp-clear");
+  var inspRefWrap = document.getElementById("cb-insp-ref-wrap");
+  var inspDriver = document.getElementById("cb-insp-driver");
+  var inspRefBtn = document.getElementById("cb-insp-ref-btn");
+  var inspCopyPrompt = document.getElementById("cb-insp-copy-prompt");
+  var inspRefLive = document.getElementById("cb-insp-ref-live");
   if (!vp || !stage) return;
 
   var scale = 1, tx = 0, ty = 0;
@@ -355,11 +442,94 @@ pub fn render_graph_page(
   var frontierOnly = false;
   var pinnedId = null;
   var hoveredId = null;
+  var runningRefs = Object.assign(Object.create(null), DATA.activeReferees || {{}});
+  var startingKey = null;
+  var pollTimer = null;
+  var RESTORE_KEY = "autocrank-board-restore:" + window.location.pathname;
 
   var nodeEls = Array.from(stage.querySelectorAll(".cb-node"));
   var edgeEls = Array.from(stage.querySelectorAll(".cb-edge"));
   var nodeById = Object.create(null);
-  nodeEls.forEach(function (el) {{ nodeById[el.getAttribute("data-id")] = el; }});
+  var cardElByKey = Object.create(null);
+  nodeEls.forEach(function (el) {{
+    nodeById[el.getAttribute("data-id")] = el;
+    var ck = el.getAttribute("data-card-key");
+    if (ck) cardElByKey[ck] = el;
+  }});
+
+  function syncInspRef(info) {{
+    if (!inspRefWrap || !DATA.liveRef) return;
+    if (!info || !info.canReferee || !info.cardKey) {{
+      inspRefWrap.hidden = true;
+      return;
+    }}
+    inspRefWrap.hidden = false;
+    var jid = runningRefs[info.cardKey];
+    if (jid) {{
+      if (inspDriver) inspDriver.hidden = true;
+      if (inspRefBtn) inspRefBtn.hidden = true;
+      if (inspCopyPrompt) inspCopyPrompt.hidden = true;
+      if (inspRefLive) {{
+        inspRefLive.hidden = false;
+        inspRefLive.setAttribute("href", "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "?job=" + encodeURIComponent(jid));
+      }}
+    }} else {{
+      if (inspDriver) inspDriver.hidden = false;
+      if (inspRefBtn) {{
+        inspRefBtn.hidden = false;
+        var busy = startingKey === info.cardKey;
+        inspRefBtn.disabled = busy;
+        inspRefBtn.textContent = busy ? "Starting…" : "Run referee";
+      }}
+      if (inspCopyPrompt) inspCopyPrompt.hidden = false;
+      if (inspRefLive) inspRefLive.hidden = true;
+    }}
+  }}
+
+  function syncRefLights() {{
+    Object.keys(cardElByKey).forEach(function (ck) {{
+      cardElByKey[ck].classList.toggle("is-ref-running", !!runningRefs[ck]);
+    }});
+    var activeId = pinnedId || hoveredId;
+    syncInspRef(activeId ? DATA.nodes[activeId] : null);
+  }}
+
+  function scheduleRefPoll() {{
+    if (!DATA.liveRef) return;
+    if (pollTimer) {{ clearTimeout(pollTimer); pollTimer = null; }}
+    var anyActive = Object.keys(runningRefs).length > 0;
+    pollTimer = setTimeout(pollRefStatus, anyActive ? 2500 : 5000);
+  }}
+
+  function pollRefStatus() {{
+    if (!DATA.liveRef) return;
+    if (document.hidden) {{ scheduleRefPoll(); return; }}
+    fetch("/api/referee-status", {{ headers: {{ "Accept": "application/json" }}, cache: "no-store" }})
+      .then(function (r) {{ return r.ok ? r.json() : null; }})
+      .then(function (data) {{
+        if (!data || !data.running) return;
+        var next = data.running;
+        var finishedAny = false;
+        Object.keys(runningRefs).forEach(function (ck) {{
+          if (!next[ck]) finishedAny = true;
+        }});
+        runningRefs = Object.assign(Object.create(null), next);
+        if (finishedAny) {{
+          try {{
+            sessionStorage.setItem(RESTORE_KEY, JSON.stringify({{
+              pinnedId: pinnedId,
+              frontierOnly: frontierOnly,
+              showSources: showSources
+            }}));
+          }} catch (e) {{}}
+          window.location.reload();
+          return;
+        }}
+        syncRefLights();
+      }})
+      .catch(function () {{}})
+      .finally(scheduleRefPoll);
+  }}
 
   function applyTransform() {{
     stage.style.transform = "translate(" + tx.toFixed(1) + "px," + ty.toFixed(1) + "px) scale(" + scale.toFixed(4) + ")";
@@ -457,23 +627,28 @@ pub fn render_graph_page(
       inspBadge.className = "badge " + info.tone;
       inspBadge.textContent = info.state;
       inspTitle.textContent = info.title;
+      inspTitle.setAttribute("title", info.title);
       inspRef.textContent = info.kind === "card" ? (info.thread + "/" + info.slug + " · " + info.hash) : info.slug;
       inspCounts.textContent = "Upstream: " + info.upstream.length + " · Blast radius: " + info.blastCards + (info.blastCards === 1 ? " card" : " cards");
       if (info.blockers && info.blockers.length > 0) {{
-        inspBlockers.className = "small cb-insp-err";
+        inspBlockers.className = "cb-insp-blockers cb-insp-err";
         inspBlockers.textContent = "Blockers: " + info.blockers.slice(0, 3).join("; ");
       }} else if (info.frontierRank) {{
-        inspBlockers.className = "small cb-insp-frontier";
+        inspBlockers.className = "cb-insp-blockers cb-insp-frontier";
         inspBlockers.textContent = "Frontier #" + info.frontierRank + ": " + (info.frontierAction || "");
       }} else {{
-        inspBlockers.className = "small muted";
+        inspBlockers.className = "cb-insp-blockers muted";
         inspBlockers.textContent = "No active blockers.";
       }}
+      inspBlockers.setAttribute("title", inspBlockers.textContent);
       var linkEl = nodeById[activeId] && nodeById[activeId].querySelector("a.cb-card-link");
       if (linkEl) {{
-        inspOpen.setAttribute("href", linkEl.getAttribute("href"));
+        var href = linkEl.getAttribute("href");
+        inspTitle.setAttribute("href", href);
+        inspOpen.setAttribute("href", href);
         inspOpen.textContent = info.kind === "source" ? "Open source →" : "Open card →";
       }}
+      syncInspRef(info);
     }} else if (frontierOnly) {{
       nodeEls.forEach(function (el) {{
         var isF = el.classList.contains("is-frontier");
@@ -486,6 +661,7 @@ pub fn render_graph_page(
       }});
       inspLegend.hidden = false;
       inspDetail.hidden = true;
+      syncInspRef(null);
     }} else {{
       nodeEls.forEach(function (el) {{
         el.classList.remove("is-selected", "cone-up", "cone-down", "is-dim");
@@ -495,6 +671,7 @@ pub fn render_graph_page(
       }});
       inspLegend.hidden = false;
       inspDetail.hidden = true;
+      syncInspRef(null);
     }}
   }}
 
@@ -508,7 +685,10 @@ pub fn render_graph_page(
     }});
     el.addEventListener("click", function (ev) {{
       ev.stopPropagation();
-      if (ev.metaKey || ev.ctrlKey) return;
+      if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      if (ev.target && ev.target.closest && ev.target.closest("a.cb-card-link")) {{
+        return;
+      }}
       ev.preventDefault();
       pinnedId = (pinnedId === id) ? null : id;
       renderHighlight();
@@ -563,6 +743,62 @@ pub fn render_graph_page(
   if (zOut) zOut.addEventListener("click", function () {{ var r = vp.getBoundingClientRect(); zoomAt(0.82, r.width * 0.5, r.height * 0.5); }});
   if (zFit) zFit.addEventListener("click", fitBoard);
   if (inspClear) inspClear.addEventListener("click", function () {{ pinnedId = null; hoveredId = null; renderHighlight(); }});
+  if (inspRefBtn && inspDriver) {{
+    inspRefBtn.addEventListener("click", function () {{
+      var activeId = pinnedId || hoveredId;
+      var info = activeId ? DATA.nodes[activeId] : null;
+      if (!info || !info.canReferee || !info.cardKey || !DATA.liveRef) return;
+      pinnedId = activeId;
+      startingKey = info.cardKey;
+      syncInspRef(info);
+      var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/run-referee";
+      var body = new URLSearchParams({{ csrf: DATA.csrf, driver: inspDriver.value }}).toString();
+      fetch(url, {{
+        method: "POST",
+        headers: {{
+          "Content-Type": "application/x-www-form-urlencoded",
+          "X-Autocrank-Csrf": DATA.csrf,
+          "X-Autocrank-Async": "1"
+        }},
+        body: body
+      }})
+        .then(function (r) {{
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        }})
+        .then(function (res) {{
+          startingKey = null;
+          if (res && res.key && res.job_id) {{
+            runningRefs[res.key] = res.job_id;
+          }}
+          syncRefLights();
+          scheduleRefPoll();
+        }})
+        .catch(function () {{
+          startingKey = null;
+          inspRefBtn.disabled = false;
+          inspRefBtn.textContent = "Failed";
+          setTimeout(function () {{ syncRefLights(); }}, 1800);
+        }});
+    }});
+  }}
+  if (inspCopyPrompt) {{
+    inspCopyPrompt.addEventListener("click", function () {{
+      var activeId = pinnedId || hoveredId;
+      var info = activeId ? DATA.nodes[activeId] : null;
+      if (!info || !info.canReferee) return;
+      var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/referee-prompt";
+      if (typeof copyRefereePrompt === "function") {{
+        copyRefereePrompt(inspCopyPrompt, url);
+      }} else {{
+        fetch(url).then(function (r) {{ return r.text(); }}).then(function (txt) {{
+          if (navigator.clipboard) navigator.clipboard.writeText(txt);
+          inspCopyPrompt.textContent = "Copied!";
+          setTimeout(function () {{ inspCopyPrompt.textContent = "Copy referee prompt"; }}, 1800);
+        }}).catch(function () {{}});
+      }}
+    }});
+  }}
   if (frontierBtn) frontierBtn.addEventListener("click", function () {{
     frontierOnly = !frontierOnly;
     pinnedId = null;
@@ -625,6 +861,31 @@ pub fn render_graph_page(
   }});
 
   fitBoard();
+  try {{
+    var rawRestore = sessionStorage.getItem(RESTORE_KEY);
+    if (rawRestore) {{
+      sessionStorage.removeItem(RESTORE_KEY);
+      var st = JSON.parse(rawRestore);
+      if (st && st.showSources && sourcesBtn) {{
+        showSources = true;
+        vp.setAttribute("data-show-sources", "1");
+        sourcesBtn.setAttribute("aria-pressed", "true");
+        sourcesBtn.classList.add("primary");
+        fitBoard();
+      }}
+      if (st && st.pinnedId && DATA.nodes[st.pinnedId]) {{
+        pinnedId = st.pinnedId;
+        renderHighlight();
+      }} else if (st && st.frontierOnly && frontierBtn) {{
+        frontierOnly = true;
+        frontierBtn.setAttribute("aria-pressed", "true");
+        frontierBtn.classList.add("primary");
+        renderHighlight();
+      }}
+    }}
+  }} catch (e) {{}}
+  syncRefLights();
+  scheduleRefPoll();
   window.addEventListener("resize", fitBoard);
 }})();
 </script>"##,

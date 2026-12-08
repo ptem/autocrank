@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,8 @@ pub struct AppState {
     /// Serializes Git sync operations independently from `.evidence/` check runs.
     pub sync_lock: AsyncMutex<()>,
     pub jobs: Mutex<JobStore>,
+    /// Active background referee passes (`"thread/card" -> job_id`) for live Board indicators.
+    pub active_referees: Mutex<HashMap<String, String>>,
     pub last_sync: Mutex<Option<views::SyncWebReport>>,
     pub last_probe: Mutex<Option<crate::sync::UpstreamProbe>>,
 }
@@ -57,10 +59,19 @@ impl AppState {
             evidence_lock: AsyncMutex::new(()),
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            active_referees: Mutex::new(HashMap::new()),
             last_sync: Mutex::new(None),
             last_probe: Mutex::new(None),
         }
     }
+}
+
+pub(crate) fn snapshot_active_referees(state: &AppState) -> BTreeMap<String, String> {
+    let guard = state
+        .active_referees
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 fn lock_jobs(state: &AppState) -> std::sync::MutexGuard<'_, JobStore> {
@@ -352,6 +363,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             )
             .route("/t/{thread}/cook", post(cook::start_cook_handler))
             .route("/api/jobs/{job_id}/stream", get(cook::stream_job_handler))
+            .route(
+                "/api/referee-status",
+                get(workbench::referee_status_handler),
+            )
             .route("/sync", get(sync::sync_page_handler))
             .route("/sync/check", post(sync::sync_check_handler))
             .route("/sync/run", post(sync::sync_run_handler))

@@ -2,7 +2,7 @@ use super::shell::{AccessMode, page_shell, render_left_rail};
 use crate::drivers::{DriversFile, runnable_drivers};
 use crate::manuscript::{ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks};
 use crate::markdown::{escape_html, render_markdown_with_math};
-use crate::merkle::{ThreadEvaluation, sha256_file};
+use crate::merkle::{WorkspaceEvaluation, sha256_file};
 use crate::workspace::{ThreadData, Workspace};
 
 /// Note / Scratch editor inside the exact same 16:9 left-rail shell.
@@ -10,7 +10,7 @@ use crate::workspace::{ThreadData, Workspace};
 pub fn render_notes_workbench(
     ws: &Workspace,
     td: &ThreadData,
-    eval: &ThreadEvaluation,
+    ws_eval: &WorkspaceEvaluation,
     drivers: &DriversFile,
     selected_file: Option<&str>,
     flash: Option<&str>,
@@ -22,7 +22,17 @@ pub fn render_notes_workbench(
         .and_then(|f| td.notes.iter().find(|n| n.slug == f))
         .or_else(|| td.notes.first());
     let active_slug = active_note.map(|n| n.slug.as_str());
-    let left_rail = render_left_rail(td, eval, None, active_slug, "all", false, mode, csrf_token);
+    let left_rail = render_left_rail(
+        ws,
+        td,
+        ws_eval,
+        None,
+        active_slug,
+        "all",
+        false,
+        mode,
+        csrf_token,
+    );
     let slug = escape_html(&td.slug);
 
     let flash_html = flash

@@ -26,8 +26,9 @@ pub fn render_claim_workbench(
 ) -> String {
     let eval = &ws_eval.threads[&td.slug];
     let left_rail = render_left_rail(
+        ws,
         td,
-        eval,
+        ws_eval,
         claim_id,
         None,
         filter,

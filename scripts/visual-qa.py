@@ -177,7 +177,7 @@ GEOMETRY_JS = r"""
   for (const c of containers) {
     const cr = c.getBoundingClientRect();
     if (cr.width <= 0 || cr.height <= 0) continue;
-    for (const el of c.querySelectorAll('select, input, button')) {
+    for (const el of c.querySelectorAll('select, input, button, .rail-filters a')) {
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) continue;
       if (r.right > cr.right + 1.5 || r.left < cr.left - 1.5) {
@@ -196,6 +196,17 @@ GEOMETRY_JS = r"""
   const navOverflow = nav ? (nav.scrollWidth > nav.clientWidth + 1) : false;
   const center = document.querySelector('.center-pane');
   const centerWidth = center ? Math.round(center.getBoundingClientRect().width) : null;
+  let inspWrapped = false;
+  const inspDetail = document.querySelector('#cb-insp-detail:not([hidden])');
+  if (inspDetail && vw > 820) {
+    const main = inspDetail.querySelector('.cb-insp-main');
+    const acts = inspDetail.querySelector('.cb-insp-actions');
+    if (main && acts) {
+      const mr = main.getBoundingClientRect();
+      const ar = acts.getBoundingClientRect();
+      if (ar.top >= mr.bottom - 1 || ar.right > vw + 1.5) inspWrapped = true;
+    }
+  }
   return {
     vw,
     vh,
@@ -204,6 +215,7 @@ GEOMETRY_JS = r"""
     pageOverflow: sw > vw + 1,
     verticalOverflow: vw > 820 && sh > vh + 1,
     navOverflow,
+    inspWrapped,
     centerWidth,
     containerOverflows: overflows,
     katexErrors
@@ -271,11 +283,14 @@ def main() -> int:
                 stdout=subprocess.DEVNULL,
             )
             ac_bin = os.environ.get("AUTOCRANK_BIN", str(repo_root / "target" / "debug" / "autocrank"))
+            srv_env = os.environ.copy()
+            srv_env["XDG_CONFIG_HOME"] = str(tmp_dir / "xdg-config")
             server_proc = subprocess.Popen(
                 [ac_bin, "--root", str(ws_dir), "serve", "--host", "127.0.0.1", "--port", "0"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                env=srv_env,
             )
             assert server_proc.stdout is not None
             line = server_proc.stdout.readline()
@@ -308,7 +323,9 @@ def main() -> int:
 
         checks = [
             ("workbench", "/t/spectral-gap/c/mixing-time-corollary", None),
+            ("workbench-frontier", "/t/spectral-gap?filter=frontier", None),
             ("graph", "/t/spectral-gap/graph", None),
+            ("graph-pinned", "/t/spectral-gap/graph", "document.querySelector('.cb-node[data-role=\"card\"] .cb-node-foot')?.click()"),
             ("graph-all", "/graph", None),
             ("routes-popover", "/t/spectral-gap/routes", "document.querySelector('.wide-page details.pop-wrap')?.setAttribute('open', '')"),
             ("notes-tex", "/t/spectral-gap/notes?file=spectral-gap-draft.tex", None),
@@ -318,6 +335,7 @@ def main() -> int:
         ]
         viewports = [
             ("1440x900", 1440, 900),
+            ("1120x900", 1120, 900),
             ("960x900", 960, 900),
         ]
         themes = ["dark", "light"]
@@ -374,6 +392,8 @@ def main() -> int:
                         page_fail.append(f"vertical viewport leak scrollHeight={geom.get('sh')} > vh={geom.get('vh')}")
                     if geom.get("navOverflow"):
                         page_fail.append("topbar nav has horizontal overflow/scrollbar")
+                    if geom.get("inspWrapped"):
+                        page_fail.append("Crank Board inspector actions wrapped or clipped")
                     if geom.get("centerWidth") is not None and geom["centerWidth"] < 300:
                         page_fail.append(f".center-pane collapsed to {geom['centerWidth']}px")
                     if geom.get("containerOverflows"):
@@ -394,13 +414,32 @@ def main() -> int:
 
                     # Capture PNG screenshots for primary pages (all dark + light 1440 workbench/routes)
                     should_snap = (
-                        theme == "dark" and name in ("workbench", "graph", "routes-popover", "notes-tex", "library-excerpt", "settings")
-                    ) or (theme == "light" and vp_name == "1440x900" and name in ("workbench", "graph", "settings"))
+                        theme == "dark" and name in ("workbench", "workbench-frontier", "graph", "graph-pinned", "routes-popover", "notes-tex", "library-excerpt", "settings") and vp_name in ("1440x900", "960x900")
+                    ) or (theme == "dark" and vp_name == "1120x900" and name in ("workbench-frontier", "graph-pinned")) or (theme == "light" and vp_name == "1440x900" and name in ("workbench-frontier", "graph-pinned", "settings"))
                     if should_snap:
                         shot = cdp.call("Page.captureScreenshot", {"format": "png"})
                         png_path = out_dir / f"{tag}.png"
                         png_path.write_bytes(base64.b64decode(shot["data"]))
                         captured.append(str(png_path))
+
+        # Verify 1-click card title navigation on Crank Board navigates directly to Workbench
+        cdp.call("Page.navigate", {"url": f"{base_url}/t/spectral-gap/graph"})
+        time.sleep(0.45)
+        cdp.call(
+            "Runtime.evaluate",
+            {"expression": "document.querySelector('.cb-node[data-role=\"card\"] a.cb-card-link')?.click()"},
+        )
+        time.sleep(0.45)
+        nav_res = cdp.call(
+            "Runtime.evaluate",
+            {"expression": "window.location.pathname", "returnByValue": True},
+        )
+        nav_path = nav_res.get("result", {}).get("value", "")
+        if not nav_path.startswith("/t/spectral-gap/c/"):
+            failures.append(f"board-title-1click: expected /t/spectral-gap/c/*, stayed on {nav_path!r}")
+            print(f"[FAIL] board-title-1click -> stayed on {nav_path!r}")
+        else:
+            print(f"[PASS] board-title-1click                 -> {nav_path}")
 
         cdp.close()
         print(f"\nCaptured {len(captured)} screenshot(s) in {out_dir}")
