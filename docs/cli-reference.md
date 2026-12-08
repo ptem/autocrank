@@ -76,6 +76,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | Command | What it does |
 | --- | --- |
 | `autocrank serve [--host 127.0.0.1] [--port 8765] [--read-only] [--allow-host <host>]` | Run the local offline HTMX + KaTeX web workbench (repeat `--allow-host` for reverse-proxy domains). |
+| `autocrank sync [--status] [--pull-only] [--no-pull-main] [--allow-broken-lock] [--resolve <path> --keep mine\|theirs] [--abort]` | Sync local workspace edits with `origin`, auto-merging `.evidence/` and TOML registries, hydrating remote papers read-only, and printing a math changelog. |
 | `autocrank export --out <dir> [--include-pdfs]` | Export a self-contained static offline HTML bundle. |
 | `autocrank cook --thread <slug> [--claim <c>] [--max-steps 4] [--step-timeout-secs 1200] [--dev-driver <d>] [--referee-driver <d>]` | Run a bounded unattended loop in an isolated git worktree with automatic check + blind referee gates. |
 | `autocrank hook claude-pre-edit\|claude-post-edit\|agy-post-edit` | Deterministic JSON hook handler invoked by `.claude/settings.json` and `.agents/hooks.json`. |

@@ -104,21 +104,43 @@ autocrank serve
 
 ---
 
-## 3. Daily team workflow & Git hygiene
+## 3. Daily team workflow with `autocrank sync`
 
-### Divide by thread; match Git ceremony to team size
-- Put distinct sub-problems or tracks in separate `threads/<topic>/` directories and wire them together via cross-thread `deps = ["other-thread/card"]`.
-- **Small trusted group (2–4 people on separate threads):** you do not need PR ceremony for every lemma. Pull before starting (`git pull --rebase`), run `autocrank check`, and push directly to `main` when editing your own thread. Open a short branch/PR only when changing shared root `conventions.toml`, `library/`, or someone else's thread.
-- **Larger group or stricter review:** work on short-lived branches (`sasha/lemma-8-2`, `alex/d4-example`) and gate merges with the GitHub Actions check below.
-- Let your agent handle the Git mechanics (*"pull latest from `main`, run `autocrank next`, and show me what changed since yesterday"*).
-- Before handing a settled theorem statement to an agent or collaborator to prove, lock it so nobody silently weakens a hypothesis:
+Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, or `git push`. After one-time GitHub login (`gh auth login` or SSH key), the daily loop is:
+
+1. **Sync before starting** (and after finishing a card or check):
+   ```bash
+   autocrank sync
+   ```
+   Or open the **Sync** tab (`/sync`) in the browser workbench and click **Sync now**.
+2. **What `autocrank sync` does automatically:**
+   - **Fetches first** (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline or auth errors never leave stray local commits.
+   - **Auto-commits allowlisted workspace changes** with a readable math summary (`sync: update cocycles/lemma-8-2, 1 receipt(s), conventions`), skipping `.env`, `drivers.toml`, `*.key`, `site/`, raw PDFs outside `threads/*/notes/`, and files over 5 MB.
+   - **Auto-merges bookkeeping files cleanly:** runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, `routes.toml`, and `sources.toml` (disjoint keys never conflict, even adjacent alphabetically), plus post-merge hash-aware, epistemically conservative merges on `.evidence/<t>/<card>.json` (`Falsified` and `Fail > Gap > Pass` verdicts are never overwritten by stale or weaker runs) and `.evidence/<t>/manuscript-*.json`.
+   - **Respects your branch:** on `main` (small trusted groups), syncs directly with `origin/main`; on a feature branch `foo`, stays on `foo`, pulls updates from `origin/foo` and `origin/main` (disable pulling `main` with `--no-pull-main`), and pushes `origin/foo`.
+   - **Enforces structural checks and statement locks:** blocks pushing parse errors, leftover conflict markers, cycles, dangling refs, or locally broken statement locks (pass `--allow-broken-lock` to override explicitly — noted in the commit message; pre-existing remote broken locks warn without deadlocking unrelated threads).
+   - **Hydrates new remote papers read-only** (downloads new arXiv/URL blobs without touching `library/index.toml`) and prints a **math changelog** of new cards, state upgrades, newly stale cards, and any missing local-only PDFs.
+
+### Handling a real proof conflict (two people edited the same lines)
+If two people rewrite the same paragraph of the same card (or redefine the same convention key differently), `autocrank sync` pauses cleanly without pushing. You have three conflict-safe exit paths:
+
+- **In the browser (`/sync`):** opens even if `project.toml`, `thread.toml`, or card frontmatter has conflict markers (other workbench routes redirect straight to `/sync`). Shows **Yours** vs. **Theirs** side by side with **Keep mine**, **Keep theirs**, **Finish Sync & Push**, and **Cancel sync**.
+- **With Claude / Codex:** ask your agent *"reconcile the conflict in `cocycles/lemma-8-2` between my proof and Sasha's"*, then click **Finish Sync & Push** (or run `autocrank sync`).
+- **From the CLI:**
+  ```bash
+  autocrank sync --resolve threads/cocycles/cards/lemma-8-2.md --keep mine   # or --keep theirs
+  autocrank sync                                                              # finishes merge & pushes
+  autocrank sync --abort                                                      # cancels cleanly & restores local edits
+  ```
+
+### Small habits that keep conflicts rare
+- Put distinct tracks in separate `threads/<topic>/` directories and link them via cross-thread `deps = ["other-thread/card"]`.
+- Use per-person or per-topic scratch files (`notes/sasha.md`, `notes/alex.md`, `notes/p83-notes.md`) instead of appending to one shared `notes/scratch.md` — `autocrank` loads every `.md` and `.tex` file in `threads/<t>/notes/`.
+- Before handing a settled theorem statement to an agent or collaborator to prove, lock it:
   ```bash
   autocrank lock-statement <thread> <card>
   ```
-
-### How `.evidence/` behaves across collaborators
-- Receipts are stored **one JSON file per card** (`.evidence/<thread>/<card>.json`), not in one giant file. Two people editing different cards will not hit `.evidence/` merge conflicts.
-- Never hand-edit `.evidence/`. If a pull updates an upstream premise and marks your card `Stale`, simply re-run `autocrank run-check <thread> <card>` and a fresh blind referee pass; `autocrank` overwrites the receipt cleanly.
+- Never hand-edit `.evidence/`. If a sync updates an upstream premise and marks your card `Stale`, simply re-run `autocrank run-check <thread> <card>` and a fresh blind referee pass.
 
 ### Private or unpublished local PDFs (automated for humans and bots)
 - `autocrank source fetch` automatically re-downloads **arXiv papers** and **public `https://...pdf` URLs** listed in `library/index.toml`, and prints any missing **local-only PDFs** with their source slug, citation, and recorded SHA-256 hash.
