@@ -12,11 +12,383 @@ use std::fs;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 const MAX_INLINED_CHECK_BYTES: usize = 20_480;
+
+pub const REFEREE_SYSTEM_PROMPT: &str = "You are a blind, adversarial mathematical referee auditing a single self-contained claim packet. Do NOT attempt to invoke tools, read files, or inspect external context—everything you need is inlined in the user prompt. Report only concrete mathematical errors, logical gaps, unverified or mismatched excerpts, and deficient check scripts, and end with the exact fenced `autocrank-verdict` block.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DriverRole {
+    Referee,
+    Dev,
+    #[default]
+    Other,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InvokeOptions {
+    pub role: DriverRole,
+    pub model: Option<String>,
+    pub effort: Option<EffortLevel>,
+    pub no_session_persistence: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.cache_write_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.output_tokens == 0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DriverInvocation {
+    pub text: String,
+    pub requests: Vec<TokenUsage>,
+    pub model: Option<String>,
+    pub harness: String,
+    pub wall_ms: u64,
+    pub warnings: Vec<String>,
+    pub policy_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedCli {
+    pub bin: String,
+    pub args: Vec<String>,
+    pub env_overrides: Vec<(String, String)>,
+    pub harness: String,
+    pub warnings: Vec<String>,
+    pub policy_flags: Vec<String>,
+    pub stdin_prompt: bool,
+}
+
+pub fn detect_cli_family(bin: &str) -> &'static str {
+    let base = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    match stem {
+        "claude" => "claude",
+        "codex" => "codex",
+        "gemini" => "gemini",
+        "agy" => "agy",
+        _ => "custom",
+    }
+}
+
+fn has_cli_flag(args: &[String], flag: &str) -> bool {
+    let eq_prefix = format!("{flag}=");
+    args.iter().any(|a| a == flag || a.starts_with(&eq_prefix))
+}
+
+fn insert_before_trailing_dash(args: &mut Vec<String>, extra: &[String]) {
+    if args.last().is_some_and(|a| a == "-") {
+        let pos = args.len() - 1;
+        for (i, item) in extra.iter().enumerate() {
+            args.insert(pos + i, item.clone());
+        }
+    } else {
+        args.extend(extra.iter().cloned());
+    }
+}
+
+/// Build the exact CLI argv, environment overrides, warnings, and policy flags for a driver call.
+/// Keeps Claude Code referees locked down (zero tools, strict MCP, no setting sources, short
+/// system prompt, JSON output, `DISABLE_PROMPT_CACHING=1`) while keeping dev/fixer sessions
+/// tool-enabled and prompt-cached. Never passes `--bare` (which breaks Pro/Max OAuth subscriptions).
+pub fn prepare_cli_invocation(
+    cmd: &[String],
+    stdin_prompt: bool,
+    opts: &InvokeOptions,
+    anthropic_api_key_set: bool,
+) -> Result<PreparedCli> {
+    let (bin, base_args) = cmd
+        .split_first()
+        .ok_or_else(|| anyhow!("driver CLI command is empty"))?;
+    let family = detect_cli_family(bin);
+    let mut args: Vec<String> = base_args.to_vec();
+    let mut env_overrides: Vec<(String, String)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut policy_flags: Vec<String> = Vec::new();
+
+    match family {
+        "claude" => {
+            if anthropic_api_key_set {
+                warnings.push(
+                    "ANTHROPIC_API_KEY is exported in this shell — `claude` will bill your Anthropic API key instead of your Claude Pro/Max subscription. Unset ANTHROPIC_API_KEY to use subscription OAuth.".into(),
+                );
+                policy_flags.push("anthropic_api_key_env_set".into());
+            }
+            match opts.role {
+                DriverRole::Referee => {
+                    if !has_cli_flag(&args, "-p") && !has_cli_flag(&args, "--print") {
+                        args.push("-p".into());
+                    }
+                    if !has_cli_flag(&args, "--tools") {
+                        args.push("--tools".into());
+                        args.push(String::new());
+                        policy_flags.push("tools_disabled".into());
+                    }
+                    if !has_cli_flag(&args, "--strict-mcp-config") {
+                        args.push("--strict-mcp-config".into());
+                        policy_flags.push("strict_mcp".into());
+                    }
+                    if !has_cli_flag(&args, "--disable-slash-commands") {
+                        args.push("--disable-slash-commands".into());
+                        policy_flags.push("slash_commands_disabled".into());
+                    }
+                    if !has_cli_flag(&args, "--setting-sources") {
+                        args.push("--setting-sources".into());
+                        args.push(String::new());
+                        policy_flags.push("setting_sources_empty".into());
+                    }
+                    if !has_cli_flag(&args, "--system-prompt") {
+                        args.push("--system-prompt".into());
+                        args.push(REFEREE_SYSTEM_PROMPT.into());
+                    }
+                    if !has_cli_flag(&args, "--output-format") {
+                        args.push("--output-format".into());
+                        args.push("json".into());
+                    }
+                    if opts.no_session_persistence
+                        && !has_cli_flag(&args, "--no-session-persistence")
+                    {
+                        args.push("--no-session-persistence".into());
+                        policy_flags.push("no_session_persistence".into());
+                    }
+                    env_overrides.push(("DISABLE_PROMPT_CACHING".into(), "1".into()));
+                    policy_flags.push("disable_prompt_caching".into());
+                    policy_flags.push("locked_down_referee".into());
+                }
+                DriverRole::Dev => {
+                    if !has_cli_flag(&args, "--strict-mcp-config") {
+                        args.push("--strict-mcp-config".into());
+                        policy_flags.push("strict_mcp".into());
+                    }
+                    if !has_cli_flag(&args, "--output-format") {
+                        args.push("--output-format".into());
+                        args.push("json".into());
+                    }
+                }
+                DriverRole::Other => {}
+            }
+            if let Some(ref m) = opts.model
+                && !m.trim().is_empty()
+                && !has_cli_flag(&args, "--model")
+            {
+                args.push("--model".into());
+                args.push(m.trim().to_string());
+            }
+            if let Some(e) = opts.effort
+                && !has_cli_flag(&args, "--effort")
+            {
+                args.push("--effort".into());
+                args.push(e.as_str().into());
+            }
+        }
+        "codex" => {
+            if opts.role == DriverRole::Referee
+                && !has_cli_flag(&args, "--sandbox")
+                && !has_cli_flag(&args, "-s")
+            {
+                insert_before_trailing_dash(&mut args, &["--sandbox".into(), "read-only".into()]);
+                policy_flags.push("sandbox_read_only".into());
+            }
+            if let Some(ref m) = opts.model
+                && !m.trim().is_empty()
+                && !has_cli_flag(&args, "-m")
+                && !has_cli_flag(&args, "--model")
+            {
+                insert_before_trailing_dash(&mut args, &["-m".into(), m.trim().to_string()]);
+            }
+            if let Some(e) = opts.effort
+                && !args.iter().any(|a| a.contains("model_reasoning_effort"))
+            {
+                let val = match e {
+                    EffortLevel::Low => "low",
+                    EffortLevel::Medium => "medium",
+                    EffortLevel::High | EffortLevel::Max => "high",
+                };
+                insert_before_trailing_dash(
+                    &mut args,
+                    &["-c".into(), format!("model_reasoning_effort=\"{val}\"")],
+                );
+            }
+        }
+        "gemini" => {
+            if let Some(ref m) = opts.model
+                && !m.trim().is_empty()
+                && !has_cli_flag(&args, "-m")
+                && !has_cli_flag(&args, "--model")
+            {
+                args.push("-m".into());
+                args.push(m.trim().to_string());
+            }
+            if opts.role == DriverRole::Referee && !has_cli_flag(&args, "--output-format") {
+                args.push("--output-format".into());
+                args.push("json".into());
+                policy_flags.push("json_output".into());
+            }
+        }
+        _ => {}
+    }
+
+    Ok(PreparedCli {
+        bin: bin.clone(),
+        args,
+        env_overrides,
+        harness: format!("cli:{family}"),
+        warnings,
+        policy_flags,
+        stdin_prompt,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCliOutput {
+    pub text: String,
+    pub usage: Option<TokenUsage>,
+    pub model: Option<String>,
+}
+
+fn extract_claude_usage(v: &serde_json::Value) -> Option<TokenUsage> {
+    if let Some(u) = v.get("usage").and_then(|x| x.as_object()) {
+        let usage = TokenUsage {
+            input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+            cache_write_tokens: u
+                .get("cache_creation_input_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            cache_read_tokens: u
+                .get("cache_read_input_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            output_tokens: u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        };
+        if !usage.is_zero() {
+            return Some(usage);
+        }
+    }
+    if let Some(mu) = v.get("modelUsage").and_then(|x| x.as_object()) {
+        let mut total = TokenUsage::default();
+        for entry in mu.values() {
+            total.input_tokens += entry
+                .get("inputTokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            total.cache_write_tokens += entry
+                .get("cacheCreationInputTokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            total.cache_read_tokens += entry
+                .get("cacheReadInputTokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            total.output_tokens += entry
+                .get("outputTokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+        }
+        if !total.is_zero() {
+            return Some(total);
+        }
+    }
+    None
+}
+
+fn extract_gemini_usage(v: &serde_json::Value) -> (Option<TokenUsage>, Option<String>) {
+    let Some(models) = v
+        .get("stats")
+        .and_then(|s| s.get("models"))
+        .and_then(|m| m.as_object())
+    else {
+        return (None, None);
+    };
+    let mut total = TokenUsage::default();
+    let mut first_model = None;
+    for (name, entry) in models {
+        if first_model.is_none() {
+            first_model = Some(name.clone());
+        }
+        if let Some(toks) = entry.get("tokens") {
+            let prompt = toks.get("prompt").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cached = toks.get("cached").and_then(|x| x.as_u64()).unwrap_or(0);
+            let out = toks.get("candidates").and_then(|x| x.as_u64()).unwrap_or(0)
+                + toks.get("thoughts").and_then(|x| x.as_u64()).unwrap_or(0);
+            total.input_tokens += prompt.saturating_sub(cached);
+            total.cache_read_tokens += cached;
+            total.output_tokens += out;
+        }
+    }
+    let usage = if total.is_zero() { None } else { Some(total) };
+    (usage, first_model)
+}
+
+/// Parse structured JSON stdout from `claude -p --output-format json` or `gemini --output-format json`,
+/// falling back seamlessly to plain raw stdout for other CLIs or custom mock scripts.
+pub fn parse_cli_json_output(raw: &str) -> Result<ParsedCliOutput> {
+    let trimmed = raw.trim();
+    let candidate = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .or_else(|| {
+            trimmed
+                .lines()
+                .rev()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+                .find(|v| v.get("result").is_some() || v.get("response").is_some())
+        });
+
+    if let Some(v) = candidate {
+        if v.get("is_error").and_then(|x| x.as_bool()) == Some(true) {
+            let msg = v
+                .get("result")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown CLI JSON error");
+            bail!("CLI driver returned error: {msg}");
+        }
+        if let Some(res_text) = v.get("result").and_then(|x| x.as_str()) {
+            let model = v
+                .get("modelUsage")
+                .and_then(|x| x.as_object())
+                .and_then(|m| m.keys().next().cloned());
+            let usage = extract_claude_usage(&v);
+            return Ok(ParsedCliOutput {
+                text: res_text.to_string(),
+                usage,
+                model,
+            });
+        }
+        if let Some(resp_text) = v.get("response").and_then(|x| x.as_str()) {
+            let (usage, model) = extract_gemini_usage(&v);
+            return Ok(ParsedCliOutput {
+                text: resp_text.to_string(),
+                usage,
+                model,
+            });
+        }
+    }
+
+    Ok(ParsedCliOutput {
+        text: raw.to_string(),
+        usage: None,
+        model: None,
+    })
+}
 
 fn fence_lang_for_path(path: &str) -> &'static str {
     match Path::new(path)
@@ -672,50 +1044,65 @@ pub fn compose_prompt(
     Ok(out)
 }
 
-/// Invoke a configured driver (official CLI, OpenAI-compat HTTP, or Anthropic Messages API).
-pub async fn invoke_driver(driver: &DriverConfig, prompt: &str, cwd: &Path) -> Result<String> {
+/// Invoke a configured driver with role-aware options (effort, model override, locked-down referee flags,
+/// usage capture, and subscription billing warnings).
+pub async fn invoke_driver_with_options(
+    driver: &DriverConfig,
+    prompt: &str,
+    cwd: &Path,
+    opts: &InvokeOptions,
+) -> Result<DriverInvocation> {
+    let started = Instant::now();
     match driver {
         DriverConfig::Cli { cmd, stdin_prompt } => {
-            let (bin, args) = cmd
-                .split_first()
-                .ok_or_else(|| anyhow!("driver CLI command is empty"))?;
-            let mut command = Command::new(bin);
-            command.args(args).current_dir(cwd);
-            if *stdin_prompt {
+            let anthropic_key_set =
+                std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+            let prep = prepare_cli_invocation(cmd, *stdin_prompt, opts, anthropic_key_set)?;
+            let mut command = Command::new(&prep.bin);
+            command.args(&prep.args).current_dir(cwd);
+            for (k, v) in &prep.env_overrides {
+                command.env(k, v);
+            }
+            let output = if prep.stdin_prompt {
                 command
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 let mut child = command
                     .spawn()
-                    .with_context(|| format!("failed to spawn CLI driver `{bin}`"))?;
+                    .with_context(|| format!("failed to spawn CLI driver `{}`", prep.bin))?;
                 if let Some(mut stdin) = child.stdin.take() {
                     stdin.write_all(prompt.as_bytes()).await?;
                 }
-                let output = child.wait_with_output().await?;
-                if !output.status.success() {
-                    bail!(
-                        "CLI driver `{bin}` exited {:?}:\n{}",
-                        output.status.code(),
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-                Ok(String::from_utf8_lossy(&output.stdout).to_string())
+                child.wait_with_output().await?
             } else {
                 command.arg(prompt);
-                let output = command
+                command
                     .output()
                     .await
-                    .with_context(|| format!("failed to run CLI driver `{bin}`"))?;
-                if !output.status.success() {
-                    bail!(
-                        "CLI driver `{bin}` exited {:?}:\n{}",
-                        output.status.code(),
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-                Ok(String::from_utf8_lossy(&output.stdout).to_string())
+                    .with_context(|| format!("failed to run CLI driver `{}`", prep.bin))?
+            };
+            if !output.status.success() {
+                bail!(
+                    "CLI driver `{}` exited {:?}:\n{}",
+                    prep.bin,
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
             }
+            let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let parsed = parse_cli_json_output(&raw_stdout)?;
+            let requests = parsed.usage.into_iter().collect();
+            let model = parsed.model.or_else(|| opts.model.clone());
+            Ok(DriverInvocation {
+                text: parsed.text,
+                requests,
+                model,
+                harness: prep.harness,
+                wall_ms: started.elapsed().as_millis() as u64,
+                warnings: prep.warnings,
+                policy_flags: prep.policy_flags,
+            })
         }
         DriverConfig::OpenAiCompat {
             base_url,
@@ -732,14 +1119,31 @@ pub async fn invoke_driver(driver: &DriverConfig, prompt: &str, cwd: &Path) -> R
                 })?;
                 req = req.bearer_auth(key);
             }
+            let eff_model = opts.model.as_deref().unwrap_or(model).to_string();
+            let mut messages = Vec::new();
+            if opts.role == DriverRole::Referee {
+                messages.push(serde_json::json!({
+                    "role": "system",
+                    "content": REFEREE_SYSTEM_PROMPT
+                }));
+            }
+            messages.push(serde_json::json!({ "role": "user", "content": prompt }));
             let mut body = serde_json::json!({
-                "model": model,
-                "messages": [
-                    { "role": "user", "content": prompt }
-                ]
+                "model": eff_model,
+                "messages": messages,
             });
             if let Some(mt) = max_tokens {
                 body["max_tokens"] = serde_json::json!(mt);
+            }
+            if let Some(e) = opts.effort
+                && base_url.contains("api.openai.com")
+            {
+                let re = match e {
+                    EffortLevel::Low => "low",
+                    EffortLevel::Medium => "medium",
+                    EffortLevel::High | EffortLevel::Max => "high",
+                };
+                body["reasoning_effort"] = serde_json::json!(re);
             }
             let resp = req
                 .json(&body)
@@ -752,10 +1156,49 @@ pub async fn invoke_driver(driver: &DriverConfig, prompt: &str, cwd: &Path) -> R
                 bail!("HTTP {status} from {url}: {text}");
             }
             let v: serde_json::Value = serde_json::from_str(&text)?;
-            v["choices"][0]["message"]["content"]
+            let content = v["choices"][0]["message"]["content"]
                 .as_str()
                 .map(|s| s.to_string())
-                .ok_or_else(|| anyhow!("unexpected OpenAI-compat response shape: {text}"))
+                .ok_or_else(|| anyhow!("unexpected OpenAI-compat response shape: {text}"))?;
+            let mut requests = Vec::new();
+            if let Some(u) = v.get("usage") {
+                let prompt_toks = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let cached = u
+                    .get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let out = u
+                    .get("completion_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let usage = TokenUsage {
+                    input_tokens: prompt_toks.saturating_sub(cached),
+                    cache_write_tokens: 0,
+                    cache_read_tokens: cached,
+                    output_tokens: out,
+                };
+                if !usage.is_zero() {
+                    requests.push(usage);
+                }
+            }
+            Ok(DriverInvocation {
+                text: content,
+                requests,
+                model: v
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.to_string())
+                    .or(Some(eff_model)),
+                harness: "api:openai_compat".into(),
+                wall_ms: started.elapsed().as_millis() as u64,
+                warnings: Vec::new(),
+                policy_flags: if opts.role == DriverRole::Referee {
+                    vec!["referee_system_prompt".into()]
+                } else {
+                    Vec::new()
+                },
+            })
         }
         DriverConfig::Anthropic {
             model,
@@ -765,14 +1208,34 @@ pub async fn invoke_driver(driver: &DriverConfig, prompt: &str, cwd: &Path) -> R
             let key = std::env::var(api_key_env).with_context(|| {
                 format!("environment variable `{api_key_env}` not set for Anthropic driver")
             })?;
-            let client = reqwest::Client::new();
-            let body = serde_json::json!({
-                "model": model,
-                "max_tokens": max_tokens,
+            let eff_model = opts.model.as_deref().unwrap_or(model).to_string();
+            let thinking_budget: Option<u32> = match opts.effort {
+                Some(EffortLevel::Medium) => Some(4096),
+                Some(EffortLevel::High) => Some(10_000),
+                Some(EffortLevel::Max) => Some(24_000),
+                Some(EffortLevel::Low) | None => None,
+            };
+            let eff_max_tokens = match thinking_budget {
+                Some(b) => (*max_tokens).max(b + 4096),
+                None => *max_tokens,
+            };
+            let mut body = serde_json::json!({
+                "model": eff_model,
+                "max_tokens": eff_max_tokens,
                 "messages": [
                     { "role": "user", "content": prompt }
                 ]
             });
+            if opts.role == DriverRole::Referee {
+                body["system"] = serde_json::json!(REFEREE_SYSTEM_PROMPT);
+            }
+            if let Some(budget) = thinking_budget {
+                body["thinking"] = serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                });
+            }
+            let client = reqwest::Client::new();
             let resp = client
                 .post("https://api.anthropic.com/v1/messages")
                 .header("x-api-key", key)
@@ -798,9 +1261,71 @@ pub async fn invoke_driver(driver: &DriverConfig, prompt: &str, cwd: &Path) -> R
             if parts.is_empty() {
                 bail!("unexpected Anthropic response shape: {text}");
             }
-            Ok(parts.join("\n"))
+            let requests = extract_claude_usage(&v).into_iter().collect();
+            Ok(DriverInvocation {
+                text: parts.join("\n"),
+                requests,
+                model: v
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.to_string())
+                    .or(Some(eff_model)),
+                harness: "api:anthropic".into(),
+                wall_ms: started.elapsed().as_millis() as u64,
+                warnings: Vec::new(),
+                policy_flags: if opts.role == DriverRole::Referee {
+                    vec!["referee_system_prompt".into()]
+                } else {
+                    Vec::new()
+                },
+            })
         }
     }
+}
+
+/// Run a blind referee driver call and parse the fenced verdict block, performing at most one
+/// lightweight formatting-repair retry if the initial response omits a parseable `VERDICT:` line.
+pub async fn invoke_referee_with_retry(
+    driver: &DriverConfig,
+    prompt: &str,
+    cwd: &Path,
+    opts: &InvokeOptions,
+) -> Result<(RefereeVerdict, String, DriverInvocation)> {
+    let mut inv = invoke_driver_with_options(driver, prompt, cwd, opts).await?;
+    if let Ok((v, notes)) = parse_referee_output(&inv.text) {
+        return Ok((v, notes, inv));
+    }
+
+    let prior: String = inv.text.chars().take(6000).collect();
+    let repair_prompt = format!(
+        "Your previous referee audit omitted the required `autocrank-verdict` block. \
+         Re-express ONLY the exact findings from your audit below in this exact fenced block (do not change your findings):\n\
+         ```autocrank-verdict\n\
+         VERDICT: PASS | GAP | FAIL\n\
+         PROOF_AUDIT: PASS | FAIL\n\
+         CHECK_AUDIT: PASS | FAIL | N/A\n\
+         EXCERPT_COVERAGE: PASS | FAIL | N/A\n\
+         CRITICAL_ERRORS: none | <items>\n\
+         GAPS: none | <items>\n\
+         UNUSED_HYPOTHESES: none | <items>\n\
+         SUMMARY: <concise summary>\n\
+         ```\n\n\
+         Previous audit text:\n{prior}\n"
+    );
+    inv.policy_flags.push("parse_retry".into());
+    if let Ok(retry_inv) = invoke_driver_with_options(driver, &repair_prompt, cwd, opts).await {
+        inv.requests.extend(retry_inv.requests);
+        inv.wall_ms += retry_inv.wall_ms;
+        if inv.model.is_none() {
+            inv.model = retry_inv.model;
+        }
+        if let Ok((v, notes)) = parse_referee_output(&retry_inv.text) {
+            return Ok((v, notes, inv));
+        }
+    }
+    inv.policy_flags.push("parse_retry_failed".into());
+    let fallback = inv.text.clone();
+    Ok((RefereeVerdict::Gap, fallback, inv))
 }
 
 fn is_empty_finding_field(lines: &[String]) -> bool {
@@ -1253,5 +1778,167 @@ mod tests {
             max_tokens: Some(1024),
         };
         assert!(!is_driver_runnable(&dead_local));
+    }
+
+    #[test]
+    fn claude_referee_is_locked_down_and_uncached_while_dev_keeps_tools_and_cache() {
+        let cmd = vec!["claude".into(), "-p".into()];
+
+        // Referee mode: zero tools, strict MCP, no slash commands, empty setting sources,
+        // short system prompt, json output, DISABLE_PROMPT_CACHING=1, NEVER --bare
+        let ref_opts = InvokeOptions {
+            role: DriverRole::Referee,
+            model: Some("sonnet".into()),
+            effort: Some(EffortLevel::High),
+            no_session_persistence: true,
+        };
+        let prep_ref = prepare_cli_invocation(&cmd, true, &ref_opts, true).unwrap();
+        assert_eq!(prep_ref.bin, "claude");
+        assert!(prep_ref.args.windows(2).any(|w| w == ["--tools", ""]));
+        assert!(prep_ref.args.contains(&"--strict-mcp-config".to_string()));
+        assert!(
+            prep_ref
+                .args
+                .contains(&"--disable-slash-commands".to_string())
+        );
+        assert!(
+            prep_ref
+                .args
+                .windows(2)
+                .any(|w| w == ["--setting-sources", ""])
+        );
+        assert!(
+            prep_ref
+                .args
+                .windows(2)
+                .any(|w| w == ["--output-format", "json"])
+        );
+        assert!(prep_ref.args.windows(2).any(|w| w == ["--model", "sonnet"]));
+        assert!(prep_ref.args.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(
+            prep_ref
+                .args
+                .contains(&"--no-session-persistence".to_string())
+        );
+        assert!(!prep_ref.args.contains(&"--bare".to_string()));
+        assert_eq!(
+            prep_ref.env_overrides,
+            vec![("DISABLE_PROMPT_CACHING".to_string(), "1".to_string())]
+        );
+        assert!(
+            prep_ref
+                .warnings
+                .iter()
+                .any(|w| w.contains("ANTHROPIC_API_KEY")),
+            "must warn when ANTHROPIC_API_KEY overrides Pro/Max subscription"
+        );
+
+        // Dev mode: keeps tools + prompt caching ON, strips stray user MCPs
+        let dev_opts = InvokeOptions {
+            role: DriverRole::Dev,
+            model: None,
+            effort: Some(EffortLevel::Medium),
+            no_session_persistence: false,
+        };
+        let prep_dev = prepare_cli_invocation(&cmd, true, &dev_opts, false).unwrap();
+        assert!(prep_dev.args.contains(&"--strict-mcp-config".to_string()));
+        assert!(!prep_dev.args.contains(&"--tools".to_string()));
+        assert!(prep_dev.env_overrides.is_empty());
+        assert!(prep_dev.warnings.is_empty());
+        assert!(
+            prep_dev
+                .args
+                .windows(2)
+                .any(|w| w == ["--effort", "medium"])
+        );
+
+        // Codex CLI inserts flags before trailing stdin `-`
+        let codex_cmd = vec!["codex".into(), "exec".into(), "-".into()];
+        let prep_codex = prepare_cli_invocation(&codex_cmd, true, &ref_opts, false).unwrap();
+        assert_eq!(prep_codex.args.last().map(String::as_str), Some("-"));
+        assert!(
+            prep_codex
+                .args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "read-only"])
+        );
+        assert!(prep_codex.args.windows(2).any(|w| w == ["-m", "sonnet"]));
+        assert!(
+            prep_codex
+                .args
+                .iter()
+                .any(|a| a == "model_reasoning_effort=\"high\"")
+        );
+    }
+
+    #[test]
+    fn parses_claude_and_gemini_json_output_with_plain_fallback() {
+        let claude_json = r#"{"type":"result","subtype":"success","is_error":false,"result":"```autocrank-verdict\nVERDICT: PASS\nSUMMARY: Solid.\n```","usage":{"input_tokens":1500,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":320},"modelUsage":{"claude-opus-4-6":{"inputTokens":1500,"outputTokens":320}}}"#;
+        let p = parse_cli_json_output(claude_json).unwrap();
+        assert!(p.text.contains("VERDICT: PASS"));
+        assert_eq!(p.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(
+            p.usage,
+            Some(TokenUsage {
+                input_tokens: 1500,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+                output_tokens: 320,
+            })
+        );
+
+        let err_json = r#"{"type":"result","is_error":true,"result":"quota exceeded"}"#;
+        assert!(parse_cli_json_output(err_json).is_err());
+
+        let plain = "```autocrank-verdict\nVERDICT: GAP\nGAPS: Missing edge case.\n```";
+        let p_plain = parse_cli_json_output(plain).unwrap();
+        assert_eq!(p_plain.text, plain);
+        assert!(p_plain.usage.is_none());
+    }
+
+    #[test]
+    fn referee_retry_recovers_malformed_first_output_and_aggregates_usage() {
+        let dir = tempdir().unwrap();
+        let state_file = dir.path().join("attempt.txt");
+        let script = dir.path().join("mock_retry_cli.sh");
+        let body = format!(
+            "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{sf}\" ]; then\n  echo 1 > \"{sf}\"\n  cat <<'EOF'\n{{\"type\":\"result\",\"is_error\":false,\"result\":\"Looks mostly okay but forgot the block.\",\"usage\":{{\"input_tokens\":400,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":80}},\"modelUsage\":{{\"mock-opus\":{{\"inputTokens\":400,\"outputTokens\":80}}}}}}\nEOF\nelse\n  cat <<'EOF'\n{{\"type\":\"result\",\"is_error\":false,\"result\":\"```autocrank-verdict\\nVERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: N/A\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Recovered on retry.\\n```\",\"usage\":{{\"input_tokens\":120,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":40}},\"modelUsage\":{{\"mock-opus\":{{\"inputTokens\":120,\"outputTokens\":40}}}}}}\nEOF\nfi\n",
+            sf = state_file.display()
+        );
+        fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        }
+        let drv = DriverConfig::Cli {
+            cmd: vec![script.to_string_lossy().to_string()],
+            stdin_prompt: true,
+        };
+        let opts = InvokeOptions {
+            role: DriverRole::Referee,
+            model: None,
+            effort: Some(EffortLevel::High),
+            no_session_persistence: false,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (v, notes, inv) = rt
+            .block_on(invoke_referee_with_retry(
+                &drv,
+                "audit this",
+                dir.path(),
+                &opts,
+            ))
+            .unwrap();
+        assert_eq!(v, RefereeVerdict::Pass);
+        assert!(notes.contains("Recovered on retry."));
+        assert_eq!(inv.requests.len(), 2);
+        assert_eq!(inv.requests[0].input_tokens, 400);
+        assert_eq!(inv.requests[1].input_tokens, 120);
+        assert_eq!(inv.model.as_deref(), Some("mock-opus"));
+        assert!(inv.policy_flags.contains(&"parse_retry".to_string()));
+        assert_eq!(inv.harness, "cli:custom");
     }
 }

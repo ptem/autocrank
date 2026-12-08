@@ -68,6 +68,17 @@ pub async fn start_cook_handler(
     let job_id = format!("cook-{}", Utc::now().timestamp_millis());
     let tx = register_job(&state, job_id.clone());
 
+    let (dev_effort, referee_effort) = match crate::workspace::Workspace::load(&state.root) {
+        Ok(ws) => {
+            let eff = crate::settings::load_effective_settings(&ws);
+            (eff.default_dev_effort, eff.default_referee_effort)
+        }
+        Err(_) => (
+            crate::model::EffortLevel::High,
+            crate::model::EffortLevel::High,
+        ),
+    };
+
     let opts = CookOptions {
         thread: thread.clone(),
         claim: form.claim.filter(|s| !s.trim().is_empty()),
@@ -75,6 +86,10 @@ pub async fn start_cook_handler(
         step_timeout_secs: form.timeout_mins.clamp(1, 60) * 60,
         dev_driver: form.dev_driver,
         referee_driver: form.referee_driver,
+        dev_model: None,
+        referee_model: None,
+        dev_effort,
+        referee_effort,
     };
 
     let state_bg = state;

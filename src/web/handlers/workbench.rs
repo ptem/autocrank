@@ -1,6 +1,7 @@
 use super::FlashQuery;
 use crate::drivers::{
-    PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
+    DriverRole, InvokeOptions, PromptRole, compose_prompt, invoke_referee_with_retry, load_drivers,
+    parse_referee_output,
 };
 use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
 use crate::merkle::{
@@ -446,6 +447,10 @@ pub async fn new_claim_handler(
 pub struct RunRefereeForm {
     csrf: String,
     driver: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    effort: String,
 }
 
 pub async fn run_referee_handler(
@@ -517,6 +522,15 @@ pub async fn run_referee_handler(
     let thread_bg = thread.clone();
     let claim_bg = claim.clone();
     let driver_bg = driver_name;
+    let model_bg = {
+        let m = form.model.trim();
+        if m.is_empty() {
+            None
+        } else {
+            Some(m.to_string())
+        }
+    };
+    let effort_bg = EffortLevel::parse(&form.effort);
     tokio::spawn(async move {
         let _active_guard = active_guard;
         let ws = match Workspace::load(&state_bg.root) {
@@ -619,10 +633,19 @@ pub async fn run_referee_handler(
                 return;
             }
         };
-        match invoke_driver(&drv, &prompt, &state_bg.root).await {
-            Ok(out) => {
-                let (verdict, notes) =
-                    parse_referee_output(&out).unwrap_or((RefereeVerdict::Gap, out.clone()));
+        let eff_settings = crate::settings::load_effective_settings(&ws);
+        let eff_level = effort_bg.unwrap_or(eff_settings.default_referee_effort);
+        let invoke_opts = InvokeOptions {
+            role: DriverRole::Referee,
+            model: model_bg.clone(),
+            effort: Some(eff_level),
+            no_session_persistence: false,
+        };
+        match invoke_referee_with_retry(&drv, &prompt, &state_bg.root, &invoke_opts).await {
+            Ok((verdict, notes, inv)) => {
+                for w in &inv.warnings {
+                    append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
+                }
                 let _guard = state_bg.evidence_lock.lock().await;
                 let ws_now = match Workspace::load(&state_bg.root) {
                     Ok(w) => w,

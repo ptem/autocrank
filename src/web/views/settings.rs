@@ -1,6 +1,6 @@
 use super::shell::{AccessMode, page_shell};
 use crate::markdown::escape_html;
-use crate::model::VerificationMode;
+use crate::model::{EffortLevel, VerificationMode};
 use crate::settings::{
     ColorScheme, DEFAULT_SYNC_AUTO_CHECK_SECS, EditorDefault, LocalSettingsFile, PreviewWidth,
     SettingsScope, format_command_vec, inspect_drivers, inspect_env_tools, inspect_flake_nix,
@@ -49,6 +49,15 @@ fn fmt_preview_width(pw: PreviewWidth) -> &'static str {
         PreviewWidth::Standard => "Standard (76ch)",
         PreviewWidth::Wide => "Wide (104ch)",
         PreviewWidth::Full => "Full width",
+    }
+}
+
+fn fmt_effort(ef: EffortLevel) -> &'static str {
+    match ef {
+        EffortLevel::Low => "Low",
+        EffortLevel::Medium => "Medium",
+        EffortLevel::High => "High",
+        EffortLevel::Max => "Max",
     }
 }
 
@@ -214,6 +223,59 @@ pub fn render_settings_page(
                 build_driver_opts(active_cfg.default_dev_driver.as_deref(), dev_inherited);
             let ref_opts =
                 build_driver_opts(active_cfg.default_referee_driver.as_deref(), ref_inherited);
+
+            // Effort radio groups (dev & referee)
+            let build_effort_radios =
+                |field: &str, active_val: Option<EffortLevel>, inherited_val: EffortLevel| {
+                    let mut radios = String::new();
+                    let inherit_lbl = match scope {
+                        SettingsScope::Repo => format!("Inherit ({})", fmt_effort(inherited_val)),
+                        SettingsScope::Global => {
+                            format!("Workspace default ({})", fmt_effort(inherited_val))
+                        }
+                    };
+                    radios.push_str(&radio_opt(
+                        field,
+                        "inherit",
+                        &inherit_lbl,
+                        active_val.is_none(),
+                    ));
+                    for ef in [
+                        EffortLevel::Low,
+                        EffortLevel::Medium,
+                        EffortLevel::High,
+                        EffortLevel::Max,
+                    ] {
+                        radios.push_str(&radio_opt(
+                            field,
+                            ef.as_str(),
+                            fmt_effort(ef),
+                            active_val == Some(ef),
+                        ));
+                    }
+                    radios
+                };
+            let dev_effort_inherited = match scope {
+                SettingsScope::Repo => inherited_for_repo.default_dev_effort,
+                SettingsScope::Global => ws.config.default_dev_effort.unwrap_or(EffortLevel::High),
+            };
+            let ref_effort_inherited = match scope {
+                SettingsScope::Repo => inherited_for_repo.default_referee_effort,
+                SettingsScope::Global => ws
+                    .config
+                    .default_referee_effort
+                    .unwrap_or(EffortLevel::High),
+            };
+            let dev_effort_radios = build_effort_radios(
+                "default_dev_effort",
+                active_cfg.default_dev_effort,
+                dev_effort_inherited,
+            );
+            let ref_effort_radios = build_effort_radios(
+                "default_referee_effort",
+                active_cfg.default_referee_effort,
+                ref_effort_inherited,
+            );
 
             // Theme radio group
             let cur_theme = normalize_theme(active_cfg.theme.as_deref());
@@ -435,6 +497,14 @@ pub fn render_settings_page(
           <select name="default_referee_driver">{ref_opts}</select>
         </label>
       </div>
+      <div class="settings-field">
+        <span>Default dev / cook effort</span>
+        <div class="settings-radio-group">{dev_effort_radios}</div>
+      </div>
+      <div class="settings-field">
+        <span>Default blind referee effort</span>
+        <div class="settings-radio-group">{ref_effort_radios}</div>
+      </div>
     </div>
   </div>
 
@@ -565,6 +635,22 @@ pub fn render_settings_page(
             };
             let ws_dev_opts = build_ws_drv_opts(ws.config.default_dev_driver.as_deref());
             let ws_ref_opts = build_ws_drv_opts(ws.config.default_referee_driver.as_deref());
+            let build_ws_effort_radios = |field: &str, cur: Option<EffortLevel>| -> String {
+                let eff_cur = cur.unwrap_or(EffortLevel::High);
+                [
+                    EffortLevel::Low,
+                    EffortLevel::Medium,
+                    EffortLevel::High,
+                    EffortLevel::Max,
+                ]
+                .into_iter()
+                .map(|ef| radio_opt(field, ef.as_str(), fmt_effort(ef), eff_cur == ef))
+                .collect()
+            };
+            let ws_dev_effort_radios =
+                build_ws_effort_radios("default_dev_effort", ws.config.default_dev_effort);
+            let ws_ref_effort_radios =
+                build_ws_effort_radios("default_referee_effort", ws.config.default_referee_effort);
             let pdf_cmd = ws
                 .config
                 .pdf_compiler
@@ -643,6 +729,14 @@ pub fn render_settings_page(
           <span>Fallback referee driver</span>
           <select name="default_referee_driver">{ws_ref_opts}</select>
         </label>
+      </div>
+      <div class="settings-field">
+        <span>Fallback dev effort</span>
+        <div class="settings-radio-group">{ws_dev_effort_radios}</div>
+      </div>
+      <div class="settings-field">
+        <span>Fallback referee effort</span>
+        <div class="settings-radio-group">{ws_ref_effort_radios}</div>
       </div>
     </div>
   </div>

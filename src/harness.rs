@@ -295,10 +295,12 @@ The referee MUST run in a fresh zero-history process or subagent and see ONLY th
      a. Generate the blind prompt packet (automatically strips unhashed `## Notes` and route history,
         and inlines bound check script sources with line numbers plus cross-thread upstream conventions):
         `autocrank prompt referee <thread> <card>`
-     b. Spawn a **fresh, zero-history, read-only subagent** and pass ONLY that prompt packet.
-        Instruct the subagent to audit BOTH the proof AND the inlined check scripts (non-trivial actions,
-        non-degenerate inputs, Lean satisfiability), returning a bug-report-only audit ending with the
-        fenced `autocrank-verdict` block (`VERDICT: PASS`, `GAP`, or `FAIL`). Do not give it our scratch
+     b. Spawn a **fresh, zero-history, read-only subagent** and paste the ENTIRE prompt packet inline
+        into the subagent's initial prompt. Explicitly forbid tool calls: tell the subagent that all
+        relevant statements, proofs, conventions, excerpts, and numbered check scripts are already
+        inlined, so it MUST complete the audit in a single turn with zero tool calls and end with the
+        fenced `autocrank-verdict` block (including `PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE`,
+        `CRITICAL_ERRORS`, `GAPS`, `UNUSED_HYPOTHESES`, and `SUMMARY`). Do not give it our scratch
         notes or chat history.
      c. Pipe the subagent's verdict output directly into:
         `autocrank referee record <thread> <card> --reviewer "<model-or-harness>"`

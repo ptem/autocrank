@@ -3,6 +3,44 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// Reasoning effort level for dev/cook and blind-referee invocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EffortLevel {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Max,
+}
+
+impl EffortLevel {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::fmt::Display for EffortLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Top-level `project.toml` configuration for a math research repository.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectConfig {
@@ -17,6 +55,10 @@ pub struct ProjectConfig {
     pub default_dev_driver: Option<String>,
     #[serde(default)]
     pub default_referee_driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_dev_effort: Option<EffortLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_referee_effort: Option<EffortLevel>,
     /// Optional UI theme: "default" | "balmer" (Hydrogen Balmer spectrography)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
@@ -35,7 +77,9 @@ impl Default for ProjectConfig {
                 "-halt-on-error".into(),
             ]),
             default_dev_driver: Some("claude-code".into()),
-            default_referee_driver: Some("anthropic-api".into()),
+            default_referee_driver: Some("claude-code".into()),
+            default_dev_effort: None,
+            default_referee_effort: None,
             theme: None,
         }
     }

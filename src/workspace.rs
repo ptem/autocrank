@@ -596,8 +596,37 @@ pub fn find_executable(bin: &str) -> Option<PathBuf> {
     None
 }
 
+/// Pure helper for choosing default `(dev_driver, referee_driver)` from detected CLIs and API keys.
+/// Always prefers subscription CLIs over metered API keys (falling back to API keys only if no CLI
+/// is installed), and prefers a cross-family CLI for the referee when multiple CLIs exist.
+pub fn detect_default_drivers_from(
+    installed_clis: &[(&str, &str)],
+    configured_apis: &[(&str, &str)],
+) -> (String, String) {
+    let (dev, dev_family) = installed_clis
+        .first()
+        .copied()
+        .unwrap_or(("claude-code", "anthropic"));
+
+    let referee = installed_clis
+        .iter()
+        .find(|(_, fam)| *fam != dev_family)
+        .or_else(|| installed_clis.first())
+        .map(|(drv, _)| (*drv).to_string())
+        .or_else(|| {
+            configured_apis
+                .iter()
+                .find(|(_, fam)| *fam != dev_family)
+                .or_else(|| configured_apis.first())
+                .map(|(drv, _)| (*drv).to_string())
+        })
+        .unwrap_or_else(|| "claude-code".to_string());
+
+    (dev.to_string(), referee)
+}
+
 /// Choose sensible default `(dev_driver, referee_driver)` based on installed subscription CLIs
-/// and API keys, preferring cross-family subscription CLIs when multiple are installed.
+/// and API keys, preferring subscription CLIs over metered APIs and cross-family CLIs when available.
 pub fn detect_default_drivers() -> (String, String) {
     let cli_candidates = [
         ("claude", "claude-code", "anthropic"),
@@ -622,26 +651,7 @@ pub fn detect_default_drivers() -> (String, String) {
         .map(|(_, drv, fam)| (*drv, *fam))
         .collect();
 
-    let (dev, dev_family) = installed_clis
-        .first()
-        .copied()
-        .unwrap_or(("claude-code", "anthropic"));
-
-    let referee = installed_clis
-        .iter()
-        .find(|(_, fam)| *fam != dev_family)
-        .map(|(drv, _)| (*drv).to_string())
-        .or_else(|| {
-            configured_apis
-                .iter()
-                .find(|(_, fam)| *fam != dev_family)
-                .or_else(|| configured_apis.first())
-                .map(|(drv, _)| (*drv).to_string())
-        })
-        .or_else(|| installed_clis.first().map(|(drv, _)| (*drv).to_string()))
-        .unwrap_or_else(|| "anthropic-api".to_string());
-
-    (dev.to_string(), referee)
+    detect_default_drivers_from(&installed_clis, &configured_apis)
 }
 
 pub const VALID_NIX_TOOLS: &[&str] = &[
@@ -1977,5 +1987,34 @@ mod tests {
                 .evidence
                 .contains_key("manuscript-notes-paper-tex")
         );
+    }
+
+    #[test]
+    fn default_driver_detection_prefers_subscription_clis_over_metered_apis() {
+        // Single CLI + API key: keep CLI for both dev and referee instead of silently picking metered API
+        let (dev, ref_d) = detect_default_drivers_from(
+            &[("claude-code", "anthropic")],
+            &[("openai-api", "openai"), ("anthropic-api", "anthropic")],
+        );
+        assert_eq!(dev, "claude-code");
+        assert_eq!(ref_d, "claude-code");
+
+        // Multiple cross-family CLIs: prefer cross-family CLI for referee
+        let (dev2, ref_d2) = detect_default_drivers_from(
+            &[("claude-code", "anthropic"), ("codex-cli", "openai")],
+            &[("gemini-api", "google")],
+        );
+        assert_eq!(dev2, "claude-code");
+        assert_eq!(ref_d2, "codex-cli");
+
+        // Zero CLIs + configured API: fall back to API
+        let (dev3, ref_d3) = detect_default_drivers_from(&[], &[("openai-api", "openai")]);
+        assert_eq!(dev3, "claude-code");
+        assert_eq!(ref_d3, "openai-api");
+
+        // Nothing installed or configured: subscription-friendly default claude-code
+        let (dev4, ref_d4) = detect_default_drivers_from(&[], &[]);
+        assert_eq!(dev4, "claude-code");
+        assert_eq!(ref_d4, "claude-code");
     }
 }

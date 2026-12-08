@@ -212,36 +212,54 @@ pub async fn verify_manuscript_handler(
             ),
         );
         match Workspace::load(&state_bg.root) {
-            Ok(ws) => match verify_manuscript(&ws, &thread_bg, &rel_bg, &driver_bg, false).await {
-                Ok((pre, rec)) => {
-                    for w in &pre.warnings {
+            Ok(ws) => {
+                let eff = crate::settings::load_effective_settings(&ws);
+                match verify_manuscript(
+                    &ws,
+                    &thread_bg,
+                    &rel_bg,
+                    &driver_bg,
+                    None,
+                    eff.default_referee_effort,
+                    false,
+                )
+                .await
+                {
+                    Ok((pre, rec, inv)) => {
+                        if let Some(ref inv) = inv {
+                            for w in &inv.warnings {
+                                append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
+                            }
+                        }
+                        for w in &pre.warnings {
+                            append_job_line(
+                                &state_bg,
+                                &jid_bg,
+                                format!("[precheck:warn:{}] {}", w.code, w.message),
+                            );
+                        }
                         append_job_line(
                             &state_bg,
                             &jid_bg,
-                            format!("[precheck:warn:{}] {}", w.code, w.message),
+                            format!("Verdict: {} ({})", rec.verdict, rec.reviewer),
                         );
+                        for m in &rec.must_fix {
+                            append_job_line(&state_bg, &jid_bg, format!("[MUST_FIX] {m}"));
+                        }
+                        for ig in &rec.ignorable {
+                            append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
+                        }
+                        if !rec.summary.trim().is_empty() {
+                            append_job_line(
+                                &state_bg,
+                                &jid_bg,
+                                format!("Summary: {}", rec.summary.trim()),
+                            );
+                        }
                     }
-                    append_job_line(
-                        &state_bg,
-                        &jid_bg,
-                        format!("Verdict: {} ({})", rec.verdict, rec.reviewer),
-                    );
-                    for m in &rec.must_fix {
-                        append_job_line(&state_bg, &jid_bg, format!("[MUST_FIX] {m}"));
-                    }
-                    for ig in &rec.ignorable {
-                        append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
-                    }
-                    if !rec.summary.trim().is_empty() {
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!("Summary: {}", rec.summary.trim()),
-                        );
-                    }
+                    Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
                 }
-                Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
-            },
+            }
             Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
         }
         append_job_line(

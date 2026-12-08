@@ -26,7 +26,8 @@ use std::path::PathBuf;
 use crate::cook::{CookOptions, run_cook};
 use crate::digest::render_digest;
 use crate::drivers::{
-    DriverConfig, PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
+    DriverConfig, DriverRole, InvokeOptions, PromptRole, compose_prompt, detect_cli_family,
+    invoke_referee_with_retry, load_drivers, parse_referee_output,
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
@@ -257,6 +258,18 @@ enum Commands {
         /// Driver for fresh-context referee steps (defaults to project.toml default_referee_driver)
         #[arg(long)]
         referee_driver: Option<String>,
+        /// Optional model override for dev/fixer steps
+        #[arg(long)]
+        dev_model: Option<String>,
+        /// Optional model override for referee steps
+        #[arg(long)]
+        referee_model: Option<String>,
+        /// Reasoning effort for dev/fixer steps: low | medium | high | max
+        #[arg(long)]
+        dev_effort: Option<String>,
+        /// Reasoning effort for referee steps: low | medium | high | max
+        #[arg(long)]
+        referee_effort: Option<String>,
     },
     /// Manage repo-wide reference library, arXiv TeX/PDF fetches, excerpts, and search
     Source {
@@ -503,6 +516,12 @@ enum ManuscriptAction {
         /// Driver name from drivers.toml (defaults to project.toml default_referee_driver)
         #[arg(long)]
         driver: Option<String>,
+        /// Optional model override for the referee driver
+        #[arg(long)]
+        model: Option<String>,
+        /// Reasoning effort override: low | medium | high | max (defaults to configured referee effort)
+        #[arg(long)]
+        effort: Option<String>,
         /// Bypass deterministic pre-check blockers and invoke the LLM referee anyway
         #[arg(long)]
         skip_prechecks: bool,
@@ -577,6 +596,12 @@ enum RefereeAction {
         /// Driver name from drivers.toml (defaults to project.toml default_referee_driver)
         #[arg(long)]
         driver: Option<String>,
+        /// Optional model override passed to the referee driver (e.g. opus, sonnet, o3)
+        #[arg(long)]
+        model: Option<String>,
+        /// Reasoning effort override: low | medium | high | max (defaults to configured referee effort)
+        #[arg(long)]
+        effort: Option<String>,
         /// Bypass deterministic pre-check blockers and invoke the LLM referee anyway
         #[arg(long)]
         skip_prechecks: bool,
@@ -921,160 +946,186 @@ async fn main() -> Result<()> {
             let (pdf, _) = compile_pdf(&ws, &thread, &source).await?;
             println!("Compiled PDF: {}", pdf.display());
         }
-        Commands::Referee { action } => match action {
-            RefereeAction::Precheck { thread, claim } => {
-                let root = resolve_root(cli.root)?;
-                let ws = Workspace::load(&root)?;
-                let td = ws
-                    .threads
-                    .get(&thread)
-                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                let ws_eval = evaluate_workspace(&ws);
-                let eval = &ws_eval.threads[&thread];
-                let rep = run_referee_prechecks(&ws, td, eval, &claim);
-                for b in &rep.blockers {
-                    eprintln!("[BLOCKER:{}] {}", b.code, b.message);
-                }
-                for w in &rep.warnings {
-                    println!("[WARN:{}] {}", w.code, w.message);
-                }
-                if rep.has_blockers() {
-                    bail!(
-                        "referee pre-check failed with {} blocker(s)",
-                        rep.blockers.len()
+        Commands::Referee { action } => {
+            match action {
+                RefereeAction::Precheck { thread, claim } => {
+                    let root = resolve_root(cli.root)?;
+                    let ws = Workspace::load(&root)?;
+                    let td = ws
+                        .threads
+                        .get(&thread)
+                        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                    let ws_eval = evaluate_workspace(&ws);
+                    let eval = &ws_eval.threads[&thread];
+                    let rep = run_referee_prechecks(&ws, td, eval, &claim);
+                    for b in &rep.blockers {
+                        eprintln!("[BLOCKER:{}] {}", b.code, b.message);
+                    }
+                    for w in &rep.warnings {
+                        println!("[WARN:{}] {}", w.code, w.message);
+                    }
+                    if rep.has_blockers() {
+                        bail!(
+                            "referee pre-check failed with {} blocker(s)",
+                            rep.blockers.len()
+                        );
+                    }
+                    println!(
+                        "OK: referee pre-check passed for `{thread}/{claim}` ({} warning(s)).",
+                        rep.warnings.len()
                     );
                 }
-                println!(
-                    "OK: referee pre-check passed for `{thread}/{claim}` ({} warning(s)).",
-                    rep.warnings.len()
-                );
-            }
-            RefereeAction::Record {
-                thread,
-                claim,
-                verdict,
-                reviewer,
-                notes,
-            } => {
-                let root = resolve_root(cli.root)?;
-                let ws = Workspace::load(&root)?;
-                let td = ws
-                    .threads
-                    .get(&thread)
-                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                let Some(doc) = td.claims.get(&claim) else {
-                    bail!("unknown card `{thread}/{claim}`");
-                };
-                let raw_notes = match notes {
-                    Some(n) => n,
-                    None => {
-                        let mut buf = String::new();
-                        std::io::stdin().read_to_string(&mut buf)?;
-                        buf
-                    }
-                };
-                let (v, parsed_notes) = match verdict {
-                    Some(vs) => {
-                        let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
-                            anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL)")
-                        })?;
-                        (parsed_v, raw_notes.trim().to_string())
-                    }
-                    None => parse_referee_output(&raw_notes)?,
-                };
-                let ws_eval = evaluate_workspace(&ws);
-                let claim_hash = ws_eval
-                    .card(&thread, &claim)
-                    .ok_or_else(|| anyhow!("missing evaluation for `{thread}/{claim}`"))?
-                    .merkle_hash
-                    .clone();
-                let check_file_hashes = current_check_file_hashes(td, doc);
-                let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                ev.referee = Some(RefereeRecord {
-                    verdict: v,
-                    claim_hash: claim_hash.clone(),
+                RefereeAction::Record {
+                    thread,
+                    claim,
+                    verdict,
                     reviewer,
-                    notes: parsed_notes,
-                    recorded_at: Utc::now(),
-                    check_file_hashes,
-                });
-                ws.save_evidence(&thread, &claim, &ev)?;
-                println!(
-                    "Recorded referee verdict `{v}` for `{thread}/{claim}` on hash {}",
-                    &claim_hash[..7.min(claim_hash.len())]
-                );
-            }
-            RefereeAction::Run {
-                thread,
-                claim,
-                driver,
-                skip_prechecks,
-            } => {
-                let root = resolve_root(cli.root)?;
-                let ws = Workspace::load(&root)?;
-                let td = ws
-                    .threads
-                    .get(&thread)
-                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                let Some(doc) = td.claims.get(&claim) else {
-                    bail!("unknown card `{thread}/{claim}`");
-                };
-                let ws_eval = evaluate_workspace(&ws);
-                let eval = &ws_eval.threads[&thread];
-                let claim_hash = eval.states[&claim].merkle_hash.clone();
-                let check_file_hashes = current_check_file_hashes(td, doc);
-
-                let pre = run_referee_prechecks(&ws, td, eval, &claim);
-                for w in &pre.warnings {
-                    eprintln!("[precheck:warn:{}] {}", w.code, w.message);
-                }
-                if !skip_prechecks && pre.has_blockers() {
-                    let notes = pre.format_blocker_notes();
+                    notes,
+                } => {
+                    let root = resolve_root(cli.root)?;
+                    let ws = Workspace::load(&root)?;
+                    let td = ws
+                        .threads
+                        .get(&thread)
+                        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                    let Some(doc) = td.claims.get(&claim) else {
+                        bail!("unknown card `{thread}/{claim}`");
+                    };
+                    let raw_notes = match notes {
+                        Some(n) => n,
+                        None => {
+                            let mut buf = String::new();
+                            std::io::stdin().read_to_string(&mut buf)?;
+                            buf
+                        }
+                    };
+                    let (v, parsed_notes) = match verdict {
+                        Some(vs) => {
+                            let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
+                                anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL)")
+                            })?;
+                            (parsed_v, raw_notes.trim().to_string())
+                        }
+                        None => parse_referee_output(&raw_notes)?,
+                    };
+                    let ws_eval = evaluate_workspace(&ws);
+                    let claim_hash = ws_eval
+                        .card(&thread, &claim)
+                        .ok_or_else(|| anyhow!("missing evaluation for `{thread}/{claim}`"))?
+                        .merkle_hash
+                        .clone();
+                    let check_file_hashes = current_check_file_hashes(td, doc);
                     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
                     ev.referee = Some(RefereeRecord {
-                        verdict: RefereeVerdict::Gap,
+                        verdict: v,
                         claim_hash: claim_hash.clone(),
-                        reviewer: "precheck:deterministic".into(),
-                        notes: notes.clone(),
+                        reviewer,
+                        notes: parsed_notes,
                         recorded_at: Utc::now(),
                         check_file_hashes,
                     });
                     ws.save_evidence(&thread, &claim, &ev)?;
                     println!(
-                        "Pre-check blocked LLM referee on `{thread}/{claim}` (hash {}); recorded GAP:\n{notes}",
+                        "Recorded referee verdict `{v}` for `{thread}/{claim}` on hash {}",
                         &claim_hash[..7.min(claim_hash.len())]
                     );
-                    return Ok(());
                 }
+                RefereeAction::Run {
+                    thread,
+                    claim,
+                    driver,
+                    model,
+                    effort,
+                    skip_prechecks,
+                } => {
+                    let root = resolve_root(cli.root)?;
+                    let ws = Workspace::load(&root)?;
+                    let td = ws
+                        .threads
+                        .get(&thread)
+                        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                    let Some(doc) = td.claims.get(&claim) else {
+                        bail!("unknown card `{thread}/{claim}`");
+                    };
+                    let ws_eval = evaluate_workspace(&ws);
+                    let eval = &ws_eval.threads[&thread];
+                    let claim_hash = eval.states[&claim].merkle_hash.clone();
+                    let check_file_hashes = current_check_file_hashes(td, doc);
 
-                let eff = crate::settings::load_effective_settings(&ws);
-                let driver_name = driver
-                    .or(eff.default_referee_driver)
-                    .unwrap_or_else(|| "anthropic-api".into());
-                let drivers = load_drivers(&root)?;
-                let drv = drivers
-                    .drivers
-                    .get(&driver_name)
-                    .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
-                let prompt = compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee)?;
-                let out = invoke_driver(drv, &prompt, &root).await?;
-                let (v, notes) = parse_referee_output(&out).unwrap_or((RefereeVerdict::Gap, out));
-                let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                ev.referee = Some(RefereeRecord {
-                    verdict: v,
-                    claim_hash: claim_hash.clone(),
-                    reviewer: format!("driver:{driver_name}"),
-                    notes: notes.clone(),
-                    recorded_at: Utc::now(),
-                    check_file_hashes,
-                });
-                ws.save_evidence(&thread, &claim, &ev)?;
-                println!(
-                    "Referee ({driver_name}) verdict: {v} on {}\n{notes}",
-                    &claim_hash[..7]
-                );
+                    let pre = run_referee_prechecks(&ws, td, eval, &claim);
+                    for w in &pre.warnings {
+                        eprintln!("[precheck:warn:{}] {}", w.code, w.message);
+                    }
+                    if !skip_prechecks && pre.has_blockers() {
+                        let notes = pre.format_blocker_notes();
+                        let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+                        ev.referee = Some(RefereeRecord {
+                            verdict: RefereeVerdict::Gap,
+                            claim_hash: claim_hash.clone(),
+                            reviewer: "precheck:deterministic".into(),
+                            notes: notes.clone(),
+                            recorded_at: Utc::now(),
+                            check_file_hashes,
+                        });
+                        ws.save_evidence(&thread, &claim, &ev)?;
+                        println!(
+                            "Pre-check blocked LLM referee on `{thread}/{claim}` (hash {}); recorded GAP:\n{notes}",
+                            &claim_hash[..7.min(claim_hash.len())]
+                        );
+                        return Ok(());
+                    }
+
+                    let eff = crate::settings::load_effective_settings(&ws);
+                    let driver_name = driver
+                        .or(eff.default_referee_driver)
+                        .unwrap_or_else(|| "claude-code".into());
+                    let eff_level = match effort.as_deref() {
+                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
+                        anyhow!("invalid `--effort` value `{raw}` (expected low | medium | high | max)")
+                    })?,
+                    None => eff.default_referee_effort,
+                };
+                    let drivers = load_drivers(&root)?;
+                    let drv = drivers
+                        .drivers
+                        .get(&driver_name)
+                        .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
+                    let prompt = compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee)?;
+                    let invoke_opts = InvokeOptions {
+                        role: DriverRole::Referee,
+                        model,
+                        effort: Some(eff_level),
+                        no_session_persistence: false,
+                    };
+                    let (v, notes, inv) =
+                        invoke_referee_with_retry(drv, &prompt, &root, &invoke_opts).await?;
+                    for w in &inv.warnings {
+                        eprintln!("[warn] {w}");
+                    }
+                    let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+                    ev.referee = Some(RefereeRecord {
+                        verdict: v,
+                        claim_hash: claim_hash.clone(),
+                        reviewer: format!("driver:{driver_name}"),
+                        notes: notes.clone(),
+                        recorded_at: Utc::now(),
+                        check_file_hashes,
+                    });
+                    ws.save_evidence(&thread, &claim, &ev)?;
+                    let model_tag = inv
+                        .model
+                        .as_deref()
+                        .map(|m| format!(", model={m}"))
+                        .unwrap_or_default();
+                    println!(
+                        "Referee ({driver_name}, {}, effort={eff_level}{model_tag}, {}ms) verdict: {v} on {}\n{notes}",
+                        inv.harness,
+                        inv.wall_ms,
+                        &claim_hash[..7]
+                    );
+                }
             }
-        },
+        }
         Commands::Verify {
             thread,
             claim,
@@ -1400,6 +1451,14 @@ async fn main() -> Result<()> {
                             if find_executable(bin).is_some() || std::path::Path::new(bin).is_file()
                             {
                                 println!("  [ok]      {role} = `{name}` (CLI `{bin}` found)");
+                                if detect_cli_family(bin) == "claude"
+                                    && std::env::var("ANTHROPIC_API_KEY")
+                                        .is_ok_and(|v| !v.trim().is_empty())
+                                {
+                                    println!(
+                                        "  [warn]    ANTHROPIC_API_KEY is set in this shell — `{bin}` will bill API credits instead of Claude Pro/Max subscription OAuth"
+                                    );
+                                }
                             } else {
                                 println!(
                                     "  [warn]    {role} = `{name}` requires CLI `{bin}`, which is not in PATH"
@@ -1483,6 +1542,10 @@ async fn main() -> Result<()> {
             step_timeout_secs,
             dev_driver,
             referee_driver,
+            dev_model,
+            referee_model,
+            dev_effort,
+            referee_effort,
         } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
@@ -1492,7 +1555,21 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| "claude-code".into());
             let ref_d = referee_driver
                 .or(eff.default_referee_driver)
-                .unwrap_or_else(|| "anthropic-api".into());
+                .unwrap_or_else(|| "claude-code".into());
+            let dev_eff = match dev_effort.as_deref() {
+                Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
+                    anyhow!(
+                        "invalid `--dev-effort` value `{raw}` (expected low | medium | high | max)"
+                    )
+                })?,
+                None => eff.default_dev_effort,
+            };
+            let ref_eff = match referee_effort.as_deref() {
+                Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
+                    anyhow!("invalid `--referee-effort` value `{raw}` (expected low | medium | high | max)")
+                })?,
+                None => eff.default_referee_effort,
+            };
             let branch = run_cook(
                 &root,
                 CookOptions {
@@ -1502,6 +1579,10 @@ async fn main() -> Result<()> {
                     step_timeout_secs,
                     dev_driver: dev,
                     referee_driver: ref_d,
+                    dev_model,
+                    referee_model,
+                    dev_effort: dev_eff,
+                    referee_effort: ref_eff,
                 },
                 None,
             )
@@ -1927,120 +2008,143 @@ async fn main() -> Result<()> {
                 println!("Updated route `{thread}/{route_id}` -> [{}]", st.label());
             }
         },
-        Commands::Manuscript { action } => match action {
-            ManuscriptAction::Precheck { thread, path } => {
-                let root = resolve_root(cli.root)?;
-                let ws = Workspace::load(&root)?;
-                let td = ws
-                    .threads
-                    .get(&thread)
-                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                let abs = crate::workspace::safe_join(&td.dir, &path)?;
-                let raw = std::fs::read_to_string(&abs)?;
-                let pre = run_manuscript_prechecks(&raw);
-                for b in &pre.blockers {
-                    println!("[BLOCKER:{}] {}", b.code, b.message);
-                }
-                for w in &pre.warnings {
-                    println!("[WARN:{}] {}", w.code, w.message);
-                }
-                if pre.has_blockers() {
-                    bail!(
-                        "manuscript pre-check failed with {} blocker(s)",
-                        pre.blockers.len()
+        Commands::Manuscript { action } => {
+            match action {
+                ManuscriptAction::Precheck { thread, path } => {
+                    let root = resolve_root(cli.root)?;
+                    let ws = Workspace::load(&root)?;
+                    let td = ws
+                        .threads
+                        .get(&thread)
+                        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                    let abs = crate::workspace::safe_join(&td.dir, &path)?;
+                    let raw = std::fs::read_to_string(&abs)?;
+                    let pre = run_manuscript_prechecks(&raw);
+                    for b in &pre.blockers {
+                        println!("[BLOCKER:{}] {}", b.code, b.message);
+                    }
+                    for w in &pre.warnings {
+                        println!("[WARN:{}] {}", w.code, w.message);
+                    }
+                    if pre.has_blockers() {
+                        bail!(
+                            "manuscript pre-check failed with {} blocker(s)",
+                            pre.blockers.len()
+                        );
+                    }
+                    println!(
+                        "OK: manuscript pre-checks passed ({} chars / {} budget, {} warning(s)).",
+                        pre.body_chars,
+                        pre.char_budget,
+                        pre.warnings.len()
                     );
                 }
-                println!(
-                    "OK: manuscript pre-checks passed ({} chars / {} budget, {} warning(s)).",
-                    pre.body_chars,
-                    pre.char_budget,
-                    pre.warnings.len()
-                );
-            }
-            ManuscriptAction::Verify {
-                thread,
-                path,
-                driver,
-                skip_prechecks,
-            } => {
-                let root = resolve_root(cli.root)?;
-                let ws = Workspace::load(&root)?;
-                let eff = crate::settings::load_effective_settings(&ws);
-                let drv = driver
-                    .or(eff.default_referee_driver)
-                    .unwrap_or_else(|| "anthropic-api".into());
-                let (pre, receipt) =
-                    verify_manuscript(&ws, &thread, &path, &drv, skip_prechecks).await?;
-                println!(
-                    "Manuscript `{thread}/{path}` (sha {}) -> {} [{}]",
-                    &receipt.file_hash[..7.min(receipt.file_hash.len())],
-                    receipt.verdict,
-                    receipt.reviewer
-                );
-                if !pre.warnings.is_empty() {
-                    println!("Pre-check warnings: {}", pre.warnings.len());
-                }
-                if !receipt.must_fix.is_empty() {
-                    println!("MUST_FIX:");
-                    for m in &receipt.must_fix {
-                        println!("  - {m}");
-                    }
-                }
-                if !receipt.ignorable.is_empty() {
-                    println!("IGNORABLE (non-blocking):");
-                    for ig in &receipt.ignorable {
-                        println!("  - {ig}");
-                    }
-                }
-                if !receipt.summary.trim().is_empty() {
-                    println!("Summary:\n{}", receipt.summary.trim());
-                }
-                if receipt.verdict != ManuscriptVerdict::Pass {
-                    bail!("manuscript verification did not pass ({})", receipt.verdict);
-                }
-            }
-            ManuscriptAction::Status { thread, path } => {
-                let root = resolve_root(cli.root)?;
-                let ws = Workspace::load(&root)?;
-                let td = ws
-                    .threads
-                    .get(&thread)
-                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                let abs = crate::workspace::safe_join(&td.dir, &path)?;
-                let cur_hash = sha256_file(&abs).unwrap_or_default();
-                match load_manuscript_receipt(&root, &thread, &path) {
-                    None => println!(
-                        "No manuscript verification receipt recorded for `{thread}/{path}`."
-                    ),
-                    Some(rec) => {
-                        let fresh = rec.file_hash == cur_hash;
-                        println!(
-                            "Manuscript `{thread}/{path}`: {} ({}) by {} at {}",
-                            rec.verdict,
-                            if fresh {
-                                "current"
-                            } else {
-                                "STALE - edited since verify"
-                            },
-                            rec.reviewer,
-                            rec.verified_at.format("%Y-%m-%d %H:%M UTC")
-                        );
-                        if !rec.must_fix.is_empty() {
-                            println!("MUST_FIX ({}):", rec.must_fix.len());
-                            for m in &rec.must_fix {
-                                println!("  - {m}");
-                            }
-                        }
-                        if !rec.ignorable.is_empty() {
-                            println!("IGNORABLE ({}):", rec.ignorable.len());
-                            for ig in &rec.ignorable {
-                                println!("  - {ig}");
-                            }
+                ManuscriptAction::Verify {
+                    thread,
+                    path,
+                    driver,
+                    model,
+                    effort,
+                    skip_prechecks,
+                } => {
+                    let root = resolve_root(cli.root)?;
+                    let ws = Workspace::load(&root)?;
+                    let eff = crate::settings::load_effective_settings(&ws);
+                    let drv = driver
+                        .or(eff.default_referee_driver)
+                        .unwrap_or_else(|| "claude-code".into());
+                    let eff_level = match effort.as_deref() {
+                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
+                        anyhow!("invalid `--effort` value `{raw}` (expected low | medium | high | max)")
+                    })?,
+                    None => eff.default_referee_effort,
+                };
+                    let (pre, receipt, inv) = verify_manuscript(
+                        &ws,
+                        &thread,
+                        &path,
+                        &drv,
+                        model.as_deref(),
+                        eff_level,
+                        skip_prechecks,
+                    )
+                    .await?;
+                    if let Some(ref inv) = inv {
+                        for w in &inv.warnings {
+                            eprintln!("[warn] {w}");
                         }
                     }
+                    println!(
+                        "Manuscript `{thread}/{path}` (sha {}) -> {} [{}]",
+                        &receipt.file_hash[..7.min(receipt.file_hash.len())],
+                        receipt.verdict,
+                        receipt.reviewer
+                    );
+                    if !pre.warnings.is_empty() {
+                        println!("Pre-check warnings: {}", pre.warnings.len());
+                    }
+                    if !receipt.must_fix.is_empty() {
+                        println!("MUST_FIX:");
+                        for m in &receipt.must_fix {
+                            println!("  - {m}");
+                        }
+                    }
+                    if !receipt.ignorable.is_empty() {
+                        println!("IGNORABLE (non-blocking):");
+                        for ig in &receipt.ignorable {
+                            println!("  - {ig}");
+                        }
+                    }
+                    if !receipt.summary.trim().is_empty() {
+                        println!("Summary:\n{}", receipt.summary.trim());
+                    }
+                    if receipt.verdict != ManuscriptVerdict::Pass {
+                        bail!("manuscript verification did not pass ({})", receipt.verdict);
+                    }
+                }
+                ManuscriptAction::Status { thread, path } => {
+                    let root = resolve_root(cli.root)?;
+                    let ws = Workspace::load(&root)?;
+                    let td = ws
+                        .threads
+                        .get(&thread)
+                        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                    let abs = crate::workspace::safe_join(&td.dir, &path)?;
+                    let cur_hash = sha256_file(&abs).unwrap_or_default();
+                    match load_manuscript_receipt(&root, &thread, &path) {
+                        None => println!(
+                            "No manuscript verification receipt recorded for `{thread}/{path}`."
+                        ),
+                        Some(rec) => {
+                            let fresh = rec.file_hash == cur_hash;
+                            println!(
+                                "Manuscript `{thread}/{path}`: {} ({}) by {} at {}",
+                                rec.verdict,
+                                if fresh {
+                                    "current"
+                                } else {
+                                    "STALE - edited since verify"
+                                },
+                                rec.reviewer,
+                                rec.verified_at.format("%Y-%m-%d %H:%M UTC")
+                            );
+                            if !rec.must_fix.is_empty() {
+                                println!("MUST_FIX ({}):", rec.must_fix.len());
+                                for m in &rec.must_fix {
+                                    println!("  - {m}");
+                                }
+                            }
+                            if !rec.ignorable.is_empty() {
+                                println!("IGNORABLE ({}):", rec.ignorable.len());
+                                for ig in &rec.ignorable {
+                                    println!("  - {ig}");
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        },
+        }
         Commands::Serve {
             host,
             port,

@@ -1,5 +1,6 @@
 use crate::drivers::{
-    DriverConfig, PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
+    DriverConfig, DriverRole, InvokeOptions, PromptRole, compose_prompt,
+    invoke_driver_with_options, invoke_referee_with_retry, load_drivers,
 };
 use crate::merkle::{compute_next_frontier, current_check_file_hashes, evaluate_workspace};
 use crate::model::*;
@@ -21,6 +22,10 @@ pub struct CookOptions {
     pub step_timeout_secs: u64,
     pub dev_driver: String,
     pub referee_driver: String,
+    pub dev_model: Option<String>,
+    pub referee_model: Option<String>,
+    pub dev_effort: EffortLevel,
+    pub referee_effort: EffortLevel,
 }
 
 fn emit(tx: &Option<broadcast::Sender<String>>, msg: String) {
@@ -198,9 +203,21 @@ pub async fn run_cook(
             let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
             let prompt =
                 compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Falsify)?;
-            let _ = timeout(step_dur, invoke_driver(&dev_drv, &prompt, &wt_dir))
-                .await
-                .context("falsify step timed out")??;
+            let dev_opts = InvokeOptions {
+                role: DriverRole::Dev,
+                model: opts.dev_model.clone(),
+                effort: Some(opts.dev_effort),
+                no_session_persistence: false,
+            };
+            let inv = timeout(
+                step_dur,
+                invoke_driver_with_options(&dev_drv, &prompt, &wt_dir, &dev_opts),
+            )
+            .await
+            .context("falsify step timed out")??;
+            for w in &inv.warnings {
+                emit(&log_tx, format!("[warn] {w}"));
+            }
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             let _ = run_git(&wt_dir, &["add", "-A"]).await;
             let _ = run_git(
@@ -283,9 +300,21 @@ pub async fn run_cook(
             let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
             let prompt =
                 compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Develop)?;
-            let _ = timeout(step_dur, invoke_driver(&dev_drv, &prompt, &wt_dir))
-                .await
-                .context("develop step timed out")??;
+            let dev_opts = InvokeOptions {
+                role: DriverRole::Dev,
+                model: opts.dev_model.clone(),
+                effort: Some(opts.dev_effort),
+                no_session_persistence: false,
+            };
+            let inv = timeout(
+                step_dur,
+                invoke_driver_with_options(&dev_drv, &prompt, &wt_dir, &dev_opts),
+            )
+            .await
+            .context("develop step timed out")??;
+            for w in &inv.warnings {
+                emit(&log_tx, format!("[warn] {w}"));
+            }
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             let _ = run_git(&wt_dir, &["add", "-A"]).await;
             let _ = run_git(
@@ -443,11 +472,21 @@ pub async fn run_cook(
             Some(&target_claim),
             PromptRole::Referee,
         )?;
-        let ref_out = timeout(step_dur, invoke_driver(&ref_drv, &ref_prompt, &wt_dir))
-            .await
-            .context("referee step timed out")??;
-        let (verdict, notes) =
-            parse_referee_output(&ref_out).unwrap_or((RefereeVerdict::Gap, ref_out));
+        let ref_opts = InvokeOptions {
+            role: DriverRole::Referee,
+            model: opts.referee_model.clone(),
+            effort: Some(opts.referee_effort),
+            no_session_persistence: false,
+        };
+        let (verdict, notes, ref_inv) = timeout(
+            step_dur,
+            invoke_referee_with_retry(&ref_drv, &ref_prompt, &wt_dir, &ref_opts),
+        )
+        .await
+        .context("referee step timed out")??;
+        for w in &ref_inv.warnings {
+            emit(&log_tx, format!("[warn] {w}"));
+        }
 
         let mut ev = ws_ref.threads[&opts.thread]
             .evidence

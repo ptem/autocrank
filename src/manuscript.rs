@@ -1,5 +1,8 @@
-use crate::drivers::{invoke_driver, load_drivers};
+use crate::drivers::{
+    DriverInvocation, DriverRole, InvokeOptions, invoke_driver_with_options, load_drivers,
+};
 use crate::merkle::sha256_file;
+use crate::model::EffortLevel;
 use crate::workspace::{Workspace, safe_join, slugify};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -445,8 +448,14 @@ pub async fn verify_manuscript(
     thread_slug: &str,
     rel_path: &str,
     driver_name: &str,
+    model_override: Option<&str>,
+    effort: EffortLevel,
     skip_prechecks: bool,
-) -> Result<(ManuscriptPrecheckReport, ManuscriptVerifyReceipt)> {
+) -> Result<(
+    ManuscriptPrecheckReport,
+    ManuscriptVerifyReceipt,
+    Option<DriverInvocation>,
+)> {
     let td = ws
         .threads
         .get(thread_slug)
@@ -481,7 +490,7 @@ pub async fn verify_manuscript(
             verified_at: Utc::now(),
         };
         save_manuscript_receipt(&ws.root, thread_slug, rel_path, &receipt)?;
-        return Ok((pre, receipt));
+        return Ok((pre, receipt, None));
     }
 
     let drivers = load_drivers(&ws.root)?;
@@ -491,8 +500,14 @@ pub async fn verify_manuscript(
         .ok_or_else(|| anyhow!("unknown driver `{driver_name}` in drivers.toml"))?;
     let body = extract_document_body(&raw);
     let prompt = compose_manuscript_prompt(rel_path, body);
-    let raw_out = invoke_driver(cfg, &prompt, &ws.root).await?;
-    let parsed = parse_manuscript_verdict(&raw_out)?;
+    let invoke_opts = InvokeOptions {
+        role: DriverRole::Referee,
+        model: model_override.map(|s| s.to_string()),
+        effort: Some(effort),
+        no_session_persistence: false,
+    };
+    let inv = invoke_driver_with_options(cfg, &prompt, &ws.root, &invoke_opts).await?;
+    let parsed = parse_manuscript_verdict(&inv.text)?;
 
     let mut ignorable = parsed.ignorable;
     for w in &pre.warnings {
@@ -510,7 +525,7 @@ pub async fn verify_manuscript(
         verified_at: Utc::now(),
     };
     save_manuscript_receipt(&ws.root, thread_slug, rel_path, &receipt)?;
-    Ok((pre, receipt))
+    Ok((pre, receipt, Some(inv)))
 }
 
 #[cfg(test)]

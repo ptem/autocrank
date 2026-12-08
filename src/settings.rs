@@ -1,5 +1,5 @@
 use crate::drivers::{DriverConfig, DriversFile, is_driver_runnable, user_drivers_path};
-use crate::model::{ProjectConfig, ThreadConfig};
+use crate::model::{EffortLevel, ProjectConfig, ThreadConfig};
 use crate::workspace::{Workspace, find_executable, is_valid_slug};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -126,6 +126,10 @@ pub struct LocalSettingsFile {
     pub default_dev_driver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_referee_driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_dev_effort: Option<EffortLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_referee_effort: Option<EffortLevel>,
     /// UI theme override: `"default"` | `"balmer"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
@@ -142,6 +146,8 @@ impl LocalSettingsFile {
         self.sync_auto_check_secs.is_none()
             && self.default_dev_driver.is_none()
             && self.default_referee_driver.is_none()
+            && self.default_dev_effort.is_none()
+            && self.default_referee_effort.is_none()
             && self.theme.is_none()
             && self.color_scheme.is_none()
             && self.editor_default.is_none()
@@ -155,6 +161,8 @@ pub struct EffectiveSettings {
     pub sync_auto_check_secs: u64,
     pub default_dev_driver: Option<String>,
     pub default_referee_driver: Option<String>,
+    pub default_dev_effort: EffortLevel,
+    pub default_referee_effort: EffortLevel,
     pub theme: String,
     pub color_scheme: ColorScheme,
     pub editor_default: EditorDefault,
@@ -242,6 +250,18 @@ pub fn resolve_effective_settings(
                 .filter(|s| !s.trim().is_empty())
         });
 
+    let default_dev_effort = repo
+        .default_dev_effort
+        .or(global.default_dev_effort)
+        .or(project.default_dev_effort)
+        .unwrap_or(EffortLevel::High);
+
+    let default_referee_effort = repo
+        .default_referee_effort
+        .or(global.default_referee_effort)
+        .or(project.default_referee_effort)
+        .unwrap_or(EffortLevel::High);
+
     let theme = normalize_theme(repo.theme.as_deref())
         .or_else(|| normalize_theme(global.theme.as_deref()))
         .or_else(|| normalize_theme(project.theme.as_deref()))
@@ -266,6 +286,8 @@ pub fn resolve_effective_settings(
         sync_auto_check_secs,
         default_dev_driver,
         default_referee_driver,
+        default_dev_effort,
+        default_referee_effort,
         theme,
         color_scheme,
         editor_default,
@@ -658,11 +680,14 @@ mod tests {
             theme: Some("balmer".into()),
             default_dev_driver: Some("claude-code".into()),
             default_referee_driver: Some("codex-cli".into()),
+            default_dev_effort: Some(EffortLevel::Medium),
+            default_referee_effort: Some(EffortLevel::Max),
             ..ProjectConfig::default()
         };
         let global = LocalSettingsFile {
             sync_auto_check_secs: Some(300),
             default_referee_driver: Some("agy-cli".into()),
+            default_referee_effort: Some(EffortLevel::High),
             color_scheme: Some(ColorScheme::Dark),
             editor_default: Some(EditorDefault::Preview),
             ..LocalSettingsFile::default()
@@ -670,6 +695,7 @@ mod tests {
         let repo = LocalSettingsFile {
             sync_auto_check_secs: Some(0),
             default_dev_driver: Some("ollama-local".into()),
+            default_dev_effort: Some(EffortLevel::Low),
             theme: Some("default".into()),
             ..LocalSettingsFile::default()
         };
@@ -678,6 +704,8 @@ mod tests {
         assert_eq!(eff.sync_auto_check_secs, 0);
         assert_eq!(eff.default_dev_driver.as_deref(), Some("ollama-local"));
         assert_eq!(eff.default_referee_driver.as_deref(), Some("agy-cli"));
+        assert_eq!(eff.default_dev_effort, EffortLevel::Low);
+        assert_eq!(eff.default_referee_effort, EffortLevel::High);
         assert_eq!(eff.theme, "default");
         assert_eq!(eff.color_scheme, ColorScheme::Dark);
         assert_eq!(eff.editor_default, EditorDefault::Preview);
@@ -686,7 +714,18 @@ mod tests {
         let eff2 = resolve_effective_settings(&project, &global, &LocalSettingsFile::default());
         assert_eq!(eff2.sync_auto_check_secs, 300);
         assert_eq!(eff2.default_dev_driver.as_deref(), Some("claude-code"));
+        assert_eq!(eff2.default_dev_effort, EffortLevel::Medium);
+        assert_eq!(eff2.default_referee_effort, EffortLevel::High);
         assert_eq!(eff2.theme, "balmer");
+
+        // Fresh default project resolves both efforts to High
+        let eff_def = resolve_effective_settings(
+            &ProjectConfig::default(),
+            &LocalSettingsFile::default(),
+            &LocalSettingsFile::default(),
+        );
+        assert_eq!(eff_def.default_dev_effort, EffortLevel::High);
+        assert_eq!(eff_def.default_referee_effort, EffortLevel::High);
     }
 
     #[test]

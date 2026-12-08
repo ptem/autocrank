@@ -1,5 +1,5 @@
 use crate::drivers::DriverConfig;
-use crate::model::VerificationMode;
+use crate::model::{EffortLevel, VerificationMode};
 use crate::settings::{
     ColorScheme, EditorDefault, LocalSettingsFile, PreviewWidth, SettingsScope, normalize_theme,
     parse_command_vec, remove_driver_in_scope, save_local_settings, save_project_config,
@@ -95,6 +95,10 @@ pub struct SaveLocalSettingsForm {
     #[serde(default)]
     pub default_referee_driver: String,
     #[serde(default)]
+    pub default_dev_effort: String,
+    #[serde(default)]
+    pub default_referee_effort: String,
+    #[serde(default)]
     pub theme: String,
     #[serde(default)]
     pub color_scheme: String,
@@ -148,6 +152,14 @@ pub async fn save_local_settings_handler(
                 Some(v.to_string())
             }
         };
+        let default_dev_effort = match form.default_dev_effort.trim() {
+            "" | "inherit" => None,
+            raw => EffortLevel::parse(raw),
+        };
+        let default_referee_effort = match form.default_referee_effort.trim() {
+            "" | "inherit" => None,
+            raw => EffortLevel::parse(raw),
+        };
         let theme = match form.theme.trim() {
             "" | "inherit" => None,
             raw => normalize_theme(Some(raw)),
@@ -168,6 +180,8 @@ pub async fn save_local_settings_handler(
             sync_auto_check_secs,
             default_dev_driver,
             default_referee_driver,
+            default_dev_effort,
+            default_referee_effort,
             theme,
             color_scheme,
             editor_default,
@@ -385,6 +399,10 @@ pub struct SaveWorkspaceSettingsForm {
     #[serde(default)]
     pub default_referee_driver: String,
     #[serde(default)]
+    pub default_dev_effort: String,
+    #[serde(default)]
+    pub default_referee_effort: String,
+    #[serde(default)]
     pub pdf_compiler: String,
 }
 
@@ -449,6 +467,8 @@ pub async fn save_workspace_settings_handler(
             Some(v.to_string())
         }
     };
+    cfg.default_dev_effort = EffortLevel::parse(&form.default_dev_effort);
+    cfg.default_referee_effort = EffortLevel::parse(&form.default_referee_effort);
     cfg.pdf_compiler = pdf_compiler;
 
     match save_project_config(&state.root, &cfg) {
