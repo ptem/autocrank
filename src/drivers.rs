@@ -637,7 +637,8 @@ pub fn compose_prompt(
                  Develop the proof of ONLY this claim (or its `proof_file` / Lean target if formal/hybrid).\n\
                  - Never edit `.evidence/` (state is derived by autocrank).\n\
                  - Keep working remarks in `## Notes`; put rigorous mathematics in `## Statement` and `## Proof`.\n\
-                 - Register every load-bearing external paper in `library/` (or `sources.toml`) with honest provenance and verified `#excerpt` pins.\n\
+                 - Register every load-bearing external paper in `library/` (or `sources.toml`) with honest provenance and `#excerpt` pins. \
+                 Leave newly transcribed excerpts in `draft`/`ocr_unverified` status and pause cleanly for the repository owner to verify them (never run `autocrank source verify-excerpt` or set `status = \"verified\"` yourself).\n\
                  - If a prior referee bug report is attached above: fix every genuine error or gap rigorously. \
                  If you believe a referee item misunderstood a valid step, do NOT blindly rewrite it—add an explicit justification right where the confusion arose so a fresh referee cannot misread it.\n\
                  - If this approach hits a decisive obstruction, log it as a `dead_end` in `routes.toml` instead of papering over the gap.\n",
@@ -648,14 +649,17 @@ pub fn compose_prompt(
                 "## Instructions (Adversarial Referee — Bug Report Only)\n\
                  Your job is to FIND ERRORS and GAPS, NOT to agree and NOT to rewrite or fix the proof.\n\
                  Audit systematically:\n\
-                 1. **Step-by-step logical validity:** flag every unjustified leap, handwave, sign/normalization slip, or circular step.\n\
+                 1. **Step-by-step logical validity (`PROOF_AUDIT`):** flag every unjustified leap, handwave, sign/normalization slip, or circular step. Mark `PROOF_AUDIT: FAIL` if any logical defect, unjustified transition, or unexplained unused hypothesis is found.\n\
                  2. **Unused-hypothesis audit:** list every assumption stated in `## Statement`. If any assumption is never used in `## Proof`, judge whether it is genuinely redundant or signals a missing argument/gap.\n\
-                 3. **External citation & definition expansion:** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses match this thread's conventions and ambient objects.\n\
-                 4. **Bound checks & Lean signatures:** inspect the actual inlined check script source code above (do not trust exit codes alone!). Verify that Python/CAS falsification scripts exercise non-trivial group/module actions, non-coboundary/non-degenerate inputs, and actually test the stated formula rather than a tautology or hardcoded instance; if Lean is present, verify that the Lean statement matches the prose statement without vacuous/unsatisfiable hypotheses, hardcoded bridges, or `sorry`/custom axioms, and flag any `UNRUN` or `STALE` checks.\n\n\
-                 Strict verdict rule: return `PASS` ONLY if BOTH `CRITICAL_ERRORS` and `GAPS` are `none`.\n\
+                 3. **External citation & definition expansion (`EXCERPT_COVERAGE`):** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses match this thread's conventions and ambient objects. Mark `EXCERPT_COVERAGE: FAIL` if any load-bearing cited source lacks an excerpt, is still `draft`/`ocr_unverified`, or mismatches how the proof invokes it (use `N/A` only when no external sources are cited).\n\
+                 4. **Bound checks & Lean signatures (`CHECK_AUDIT`):** inspect the actual inlined check script source code above (do not trust exit codes alone!). Verify that Python/CAS falsification scripts exercise non-trivial group/module actions, non-coboundary/non-degenerate inputs, and actually test the stated formula rather than a tautology or hardcoded instance; if Lean is present, verify that the Lean statement matches the prose statement without vacuous/unsatisfiable hypotheses, hardcoded bridges, or `sorry`/custom axioms, and flag any `UNRUN` or `STALE` checks. Mark `CHECK_AUDIT: FAIL` if any bound check is tautological, degenerate, mismatched, `UNRUN`/`STALE`, or incomplete (use `N/A` only when no checks are bound).\n\n\
+                 Strict verdict rule: return `PASS` ONLY if `CRITICAL_ERRORS` and `GAPS` are both `none`, AND none of `PROOF_AUDIT`, `CHECK_AUDIT`, or `EXCERPT_COVERAGE` is `FAIL`.\n\
                  End your response with this exact fenced verdict block so autocrank can record it:\n\
                  ```autocrank-verdict\n\
                  VERDICT: PASS | GAP | FAIL\n\
+                 PROOF_AUDIT: PASS | FAIL\n\
+                 CHECK_AUDIT: PASS | FAIL | N/A\n\
+                 EXCERPT_COVERAGE: PASS | FAIL | N/A\n\
                  CRITICAL_ERRORS: none | <critical logical errors, false implications, invalid theorem uses>\n\
                  GAPS: none | <missing steps, unjustified transitions, unexplained unused hypotheses>\n\
                  UNUSED_HYPOTHESES: none | <any hypothesis in Statement not used in Proof>\n\
@@ -822,9 +826,43 @@ fn is_empty_finding_field(lines: &[String]) -> bool {
         )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubcheckStatus {
+    Pass,
+    Fail,
+    Na,
+}
+
+impl SubcheckStatus {
+    fn parse(raw: &str) -> Option<Self> {
+        let token = raw
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| {
+                matches!(c, '*' | '`' | '_' | '[' | ']' | ':' | '.' | ',' | ';')
+            });
+        match token.to_ascii_uppercase().as_str() {
+            "PASS" | "OK" => Some(Self::Pass),
+            "FAIL" | "FAILED" => Some(Self::Fail),
+            "N/A" | "NA" | "NONE" => Some(Self::Na),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Na => "N/A",
+        }
+    }
+}
+
 /// Parse a fenced `autocrank-verdict` block (or plain `VERDICT: PASS|GAP|FAIL` line) from LLM/HITL output.
 /// Deterministically enforces verdict consistency: non-empty `CRITICAL_ERRORS` forces `FAIL`,
-/// and non-empty `GAPS` demotes `PASS` to `GAP` so an LLM cannot sneak a `PASS` past its own findings.
+/// and non-empty `GAPS` or any failing structured sub-check (`PROOF_AUDIT`, `CHECK_AUDIT`,
+/// `EXCERPT_COVERAGE`) demotes `PASS` to `GAP` so an LLM cannot sneak a `PASS` past its own findings.
 pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     let block = if let Some(start) = text.find("```autocrank-verdict") {
         let after = &text[start + "```autocrank-verdict".len()..];
@@ -847,6 +885,9 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     }
 
     let mut verdict = None;
+    let mut proof_audit: Option<SubcheckStatus> = None;
+    let mut check_audit: Option<SubcheckStatus> = None;
+    let mut excerpt_coverage: Option<SubcheckStatus> = None;
     let mut critical_lines = Vec::new();
     let mut gap_lines = Vec::new();
     let mut unused_lines = Vec::new();
@@ -864,6 +905,18 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
                 .unwrap_or("")
                 .trim_matches(|c: char| matches!(c, '*' | '`' | '_' | '[' | ']' | ':' | '.' | ','));
             verdict = RefereeVerdict::parse(token);
+            active = Field::None;
+        } else if upper.starts_with("PROOF_AUDIT:") || upper.starts_with("PROOF AUDIT:") {
+            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
+            proof_audit = SubcheckStatus::parse(rest);
+            active = Field::None;
+        } else if upper.starts_with("CHECK_AUDIT:") || upper.starts_with("CHECK AUDIT:") {
+            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
+            check_audit = SubcheckStatus::parse(rest);
+            active = Field::None;
+        } else if upper.starts_with("EXCERPT_COVERAGE:") || upper.starts_with("EXCERPT COVERAGE:") {
+            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
+            excerpt_coverage = SubcheckStatus::parse(rest);
             active = Field::None;
         } else if upper.starts_with("CRITICAL_ERRORS:") || upper.starts_with("CRITICAL ERRORS:") {
             let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
@@ -909,21 +962,57 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     let has_gaps = !is_empty_finding_field(&gap_lines);
     let has_unused = !is_empty_finding_field(&unused_lines);
 
+    let mut failed_subchecks = Vec::new();
+    if proof_audit == Some(SubcheckStatus::Fail) {
+        failed_subchecks.push("PROOF_AUDIT");
+    }
+    if check_audit == Some(SubcheckStatus::Fail) {
+        failed_subchecks.push("CHECK_AUDIT");
+    }
+    if excerpt_coverage == Some(SubcheckStatus::Fail) {
+        failed_subchecks.push("EXCERPT_COVERAGE");
+    }
+
     let mut guard_note: Option<String> = None;
     if has_critical && verdict != RefereeVerdict::Fail {
         guard_note = Some(format!(
             "[autocrank guard: demoted {verdict} -> FAIL because CRITICAL_ERRORS is non-empty]"
         ));
         verdict = RefereeVerdict::Fail;
-    } else if has_gaps && verdict == RefereeVerdict::Pass {
-        guard_note =
-            Some("[autocrank guard: demoted PASS -> GAP because GAPS is non-empty]".to_string());
+    } else if (has_gaps || !failed_subchecks.is_empty()) && verdict == RefereeVerdict::Pass {
+        guard_note = Some(match (has_gaps, failed_subchecks.is_empty()) {
+            (true, true) => {
+                "[autocrank guard: demoted PASS -> GAP because GAPS is non-empty]".to_string()
+            }
+            (false, false) => format!(
+                "[autocrank guard: demoted PASS -> GAP because sub-check(s) failed: {}]",
+                failed_subchecks.join(", ")
+            ),
+            (true, false) => format!(
+                "[autocrank guard: demoted PASS -> GAP because GAPS is non-empty and sub-check(s) failed: {}]",
+                failed_subchecks.join(", ")
+            ),
+            (false, true) => unreachable!(),
+        });
         verdict = RefereeVerdict::Gap;
     }
 
     let mut parts = Vec::new();
     if let Some(g) = guard_note {
         parts.push(g);
+    }
+    if !failed_subchecks.is_empty() {
+        let mut sc = Vec::new();
+        if let Some(s) = proof_audit {
+            sc.push(format!("PROOF_AUDIT={}", s.label()));
+        }
+        if let Some(s) = check_audit {
+            sc.push(format!("CHECK_AUDIT={}", s.label()));
+        }
+        if let Some(s) = excerpt_coverage {
+            sc.push(format!("EXCERPT_COVERAGE={}", s.label()));
+        }
+        parts.push(format!("Sub-checks: {}", sc.join(", ")));
     }
     if !summary_lines.is_empty() {
         parts.push(summary_lines.join("\n").trim().to_string());
@@ -996,10 +1085,30 @@ mod tests {
         assert!(n3.contains("demoted GAP -> FAIL"));
 
         // Clean PASS with explicit `none` fields stays PASS
-        let clean = "```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS: none\nGAPS: None.\nUNUSED_HYPOTHESES: none\nSUMMARY: All steps verified.\n```";
+        let clean = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: PASS\nCRITICAL_ERRORS: none\nGAPS: None.\nUNUSED_HYPOTHESES: none\nSUMMARY: All steps verified.\n```";
         let (v4, n4) = parse_referee_output(clean).unwrap();
         assert_eq!(v4, RefereeVerdict::Pass);
         assert_eq!(n4, "All steps verified.");
+
+        // PASS with CHECK_AUDIT: FAIL -> demoted to GAP
+        let taut_check = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: FAIL\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS: none\nGAPS: none\nUNUSED_HYPOTHESES: none\nSUMMARY: Proof ok, script is tautological.\n```";
+        let (v5, n5) = parse_referee_output(taut_check).unwrap();
+        assert_eq!(v5, RefereeVerdict::Gap);
+        assert!(n5.contains("demoted PASS -> GAP"));
+        assert!(n5.contains("CHECK_AUDIT"));
+
+        // PASS with EXCERPT_COVERAGE: FAIL -> demoted to GAP
+        let unverified_ex = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: PASS\nEXCERPT_COVERAGE: **FAIL**\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Excerpt still draft.\n```";
+        let (v6, n6) = parse_referee_output(unverified_ex).unwrap();
+        assert_eq!(v6, RefereeVerdict::Gap);
+        assert!(n6.contains("demoted PASS -> GAP"));
+        assert!(n6.contains("EXCERPT_COVERAGE"));
+
+        // PASS with PROOF_AUDIT: FAIL -> demoted to GAP
+        let bad_proof = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: FAIL\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Missing justification.\n```";
+        let (v7, n7) = parse_referee_output(bad_proof).unwrap();
+        assert_eq!(v7, RefereeVerdict::Gap);
+        assert!(n7.contains("PROOF_AUDIT"));
     }
 
     #[test]

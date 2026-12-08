@@ -1068,6 +1068,48 @@ pub fn create_excerpt_with_body(
     Ok((slug, path))
 }
 
+pub const AGENT_ENV_VARS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "GEMINI_CLI",
+    "ANTIGRAVITY_AGENT",
+    "CURSOR_AGENT",
+    "OPENCODE",
+];
+
+/// Enforce that `autocrank source verify-excerpt` can only run in a real human interactive TTY
+/// and never from an agent harness shell.
+pub fn check_human_excerpt_verify_gate<F>(is_tty: bool, mut env_lookup: F) -> Result<()>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for var in AGENT_ENV_VARS {
+        if let Some(val) = env_lookup(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+            {
+                bail!(
+                    "refusing to run `source verify-excerpt` from an agent shell (`{var}` is set).\n\
+                     Excerpt verification is human-only: leave the excerpt in `draft` or `ocr_unverified` status \
+                     and ask the repository owner to verify it against the source PDF in an interactive terminal or `autocrank serve`."
+                );
+            }
+        }
+    }
+    if !is_tty {
+        bail!(
+            "refusing to run `source verify-excerpt` without an interactive terminal (TTY).\n\
+             Excerpt verification is human-only: run this command interactively yourself or click Verify in `autocrank serve`."
+        );
+    }
+    Ok(())
+}
+
 pub fn set_excerpt_status(
     root: &Path,
     source_id: &str,
@@ -1573,5 +1615,42 @@ mod tests {
             .unwrap();
         assert!(!matched);
         assert_ne!(updated.sha256.as_deref(), Some(recorded_sha.as_str()));
+    }
+
+    #[test]
+    fn human_excerpt_verify_gate_blocks_non_tty_and_agent_envs() {
+        // Non-TTY fails even with clean environment
+        let err_tty = check_human_excerpt_verify_gate(false, |_| None).unwrap_err();
+        assert!(err_tty.to_string().contains("interactive terminal"));
+
+        // Agent env vars fail even if stdin is a TTY
+        for var in [
+            "CLAUDECODE",
+            "CODEX_SANDBOX",
+            "GEMINI_CLI",
+            "ANTIGRAVITY_AGENT",
+        ] {
+            let err_agent = check_human_excerpt_verify_gate(true, |k| {
+                if k == var { Some("1".into()) } else { None }
+            })
+            .unwrap_err();
+            assert!(
+                err_agent.to_string().contains(var),
+                "expected {var} in error: {err_agent}"
+            );
+        }
+
+        // Explicit "0"/"false" on an agent env does not false-trigger when on a real TTY
+        assert!(
+            check_human_excerpt_verify_gate(true, |k| {
+                if k == "CLAUDECODE" {
+                    Some("0".into())
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+        );
+        assert!(check_human_excerpt_verify_gate(true, |_| None).is_ok());
     }
 }

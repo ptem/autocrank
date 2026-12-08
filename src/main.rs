@@ -20,7 +20,7 @@ mod workspace;
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
-use std::io::Read;
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 use crate::cook::{CookOptions, run_cook};
@@ -30,10 +30,10 @@ use crate::drivers::{
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
-    add_arxiv_source, add_local_pdf, add_url_pdf, attach_local_pdf, collect_pdf_files,
-    create_excerpt_with_body, find_arxiv_theorems, hydrate_arxiv_source,
-    hydrate_local_pdfs_from_paths, hydrate_url_pdf, load_library, normalize_arxiv_id,
-    render_pdf_pages, search_library, set_excerpt_status,
+    add_arxiv_source, add_local_pdf, add_url_pdf, attach_local_pdf,
+    check_human_excerpt_verify_gate, collect_pdf_files, create_excerpt_with_body,
+    find_arxiv_theorems, hydrate_arxiv_source, hydrate_local_pdfs_from_paths, hydrate_url_pdf,
+    load_library, normalize_arxiv_id, render_pdf_pages, search_library, set_excerpt_status,
 };
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks, verify_manuscript,
@@ -330,7 +330,7 @@ enum Commands {
     },
     /// Execute a deterministic agent-harness hook (reads JSON payload on stdin)
     Hook {
-        /// Event handler: claude-pre-edit | claude-post-edit | agy-post-edit
+        /// Event handler: claude-pre-edit | claude-pre-bash | claude-post-edit | agy-post-edit
         #[arg(value_enum)]
         event: HookEventArg,
     },
@@ -340,6 +340,8 @@ enum Commands {
 enum HookEventArg {
     #[value(name = "claude-pre-edit")]
     ClaudePre,
+    #[value(name = "claude-pre-bash")]
+    ClaudePreBash,
     #[value(name = "claude-post-edit")]
     ClaudePost,
     #[value(name = "agy-post-edit")]
@@ -350,6 +352,7 @@ impl From<HookEventArg> for EditHookEvent {
     fn from(e: HookEventArg) -> Self {
         match e {
             HookEventArg::ClaudePre => EditHookEvent::ClaudePre,
+            HookEventArg::ClaudePreBash => EditHookEvent::ClaudePreBash,
             HookEventArg::ClaudePost => EditHookEvent::ClaudePost,
             HookEventArg::AgyPost => EditHookEvent::AgyPost,
         }
@@ -1641,7 +1644,32 @@ async fn main() -> Result<()> {
                 println!("Created excerpt `{source}#{slug}` at {}", path.display());
             }
             SourceAction::VerifyExcerpt { source, excerpt } => {
+                check_human_excerpt_verify_gate(std::io::stdin().is_terminal(), |k| {
+                    std::env::var(k).ok()
+                })?;
                 let root = resolve_root(cli.root)?;
+                let lib = load_library(&root);
+                let ex = lib
+                    .excerpts
+                    .get(&source)
+                    .and_then(|m| m.get(&excerpt))
+                    .ok_or_else(|| anyhow!("unknown excerpt `{source}#{excerpt}`"))?;
+                println!(
+                    "Excerpt: `{source}#{excerpt}` — {} (status: {}, pages: {})",
+                    ex.frontmatter.title,
+                    ex.frontmatter.status.label(),
+                    ex.frontmatter.pages.as_deref().unwrap_or("unspecified")
+                );
+                let preview: String = ex.body.trim().chars().take(600).collect();
+                println!("---\n{preview}\n---");
+                print!("Confirm you visually checked this excerpt against the source PDF [y/N]: ");
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                let ans = answer.trim().to_ascii_lowercase();
+                if !matches!(ans.as_str(), "y" | "yes" | "verify") {
+                    bail!("Aborted: excerpt `{source}#{excerpt}` was NOT marked verified.");
+                }
                 set_excerpt_status(&root, &source, &excerpt, ExcerptStatus::Verified)?;
                 println!("Verified excerpt `{source}#{excerpt}`");
             }

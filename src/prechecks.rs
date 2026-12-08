@@ -365,7 +365,24 @@ pub fn run_referee_prechecks(
         }
     }
 
-    // 6. Advisory: surface structural diagnostics from Merkle evaluator (missing deps/sources/conventions)
+    // 6. Advisory: unverified cited excerpts (human verification required)
+    for raw_src in &doc.frontmatter.sources {
+        let (src_id, ex_slug) = crate::library::parse_source_ref(raw_src);
+        if let Some(ex_id) = ex_slug
+            && let Some(ex) = ws.library.excerpts.get(src_id).and_then(|m| m.get(ex_id))
+            && ex.frontmatter.status != ExcerptStatus::Verified
+        {
+            report.warnings.push(PrecheckFinding {
+                code: "unverified_excerpt",
+                message: format!(
+                    "Cited excerpt `{src_id}#{ex_id}` has status `{}` (human verification required via interactive terminal or `autocrank serve`; agents must not self-verify).",
+                    ex.frontmatter.status.label()
+                ),
+            });
+        }
+    }
+
+    // 7. Advisory: surface structural diagnostics from Merkle evaluator (missing deps/sources/conventions)
     if let Some(st) = eval.states.get(claim_id) {
         if st.check_modified_since_referee {
             report.warnings.push(PrecheckFinding {

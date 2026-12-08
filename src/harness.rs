@@ -144,6 +144,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    `autocrank source render-page <source> <pages> --dpi 180` and read the PNGs visually rather than
    trusting `pdftotext`. Capture load-bearing statements with a single-quoted heredoc so TeX backslashes
    are never shell-escaped: `autocrank source add-excerpt <source> "<title>" --pages "..." --stdin <<'EOF'`.
+   **Excerpt verification is human-only:** leave newly transcribed excerpts in `draft`/`ocr_unverified` status and pause for the repository owner to verify them in an interactive terminal (`autocrank source verify-excerpt`) or `autocrank serve`. Never run `source verify-excerpt` or flip `status = "verified"` yourself.
 9. **Separate check scopes & Lean axiom hygiene:** tag scripts in card frontmatter as `falsification`
    (actively tries to break the claim on small/boundary/non-abelian cases with non-trivial actions),
    `sanity` (auxiliary check or example computation), or `formal_proof` (Lean 4 target; forbid
@@ -244,7 +245,7 @@ atomic, Merkle-tracked claim cards with refactored notation and machine-checked 
      ...
      EOF
      ```
-   - Once visually checked against the rendered PNGs, mark it verified: `autocrank source verify-excerpt <slug> <excerpt-slug>`.
+   - Leave new or edited excerpts in `draft` / `ocr_unverified` status and pause for the repository owner to confirm them against the source PDF (via `autocrank serve` or an interactive terminal). Never run `autocrank source verify-excerpt` or set `status = "verified"` yourself.
 4. **Split into atomic, prose-titled cards:**
    - Create one card per logical definition, lemma, or worked example:
      - `autocrank new-card <thread> "<clean prose title>" --kind definition` for multi-paragraph setups/constructions
@@ -318,6 +319,15 @@ pub fn claude_settings_json() -> &'static str {
             "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; if command -v autocrank >/dev/null 2>&1; then exec autocrank hook claude-pre-edit; elif [ -d .direnv ] && command -v direnv >/dev/null 2>&1; then exec direnv exec . autocrank hook claude-pre-edit; fi; exit 0'"
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'PATH=\"$HOME/.nix-profile/bin:$HOME/.cargo/bin:$PATH\"; if command -v autocrank >/dev/null 2>&1; then exec autocrank hook claude-pre-bash; elif [ -d .direnv ] && command -v direnv >/dev/null 2>&1; then exec direnv exec . autocrank hook claude-pre-bash; fi; exit 0'"
+          }
+        ]
       }
     ],
     "PostToolUse": [
@@ -359,6 +369,7 @@ pub fn agy_hooks_json() -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditHookEvent {
     ClaudePre,
+    ClaudePreBash,
     ClaudePost,
     AgyPost,
 }
@@ -441,6 +452,85 @@ fn is_evidence_path(rel: &Path) -> bool {
         .any(|c| matches!(c, Component::Normal(s) if s == ".evidence"))
 }
 
+fn is_excerpt_path(rel: &Path) -> bool {
+    let mut comps = rel.components();
+    matches!(comps.next(), Some(Component::Normal(a)) if a == "library")
+        && matches!(comps.next(), Some(Component::Normal(b)) if b == "excerpts")
+}
+
+fn text_sets_verified_status(text: &str) -> bool {
+    text.lines().any(|line| {
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            let key = lhs.trim();
+            let val = rhs
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(|c: char| matches!(c, '"' | '\''));
+            key.eq_ignore_ascii_case("status") && val.eq_ignore_ascii_case("verified")
+        } else {
+            false
+        }
+    })
+}
+
+fn edit_payload_sets_verified_status(v: &Value) -> bool {
+    if let Some(ti) = v.get("tool_input") {
+        for key in ["content", "new_string"] {
+            if ti
+                .get(key)
+                .and_then(|x| x.as_str())
+                .is_some_and(text_sets_verified_status)
+            {
+                return true;
+            }
+        }
+        if let Some(edits) = ti.get("edits").and_then(|x| x.as_array())
+            && edits.iter().any(|e| {
+                e.get("new_string")
+                    .and_then(|x| x.as_str())
+                    .is_some_and(text_sets_verified_status)
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
+    let low = cmd.to_ascii_lowercase();
+    if low.contains("verify-excerpt") {
+        return Some(
+            "Blocked by autocrank hook: `autocrank source verify-excerpt` is human-only. Leave new excerpts as `draft` or `ocr_unverified` and pause for the repository owner to verify them against the source PDF.\n",
+        );
+    }
+    if low.contains("library/excerpts") && low.contains("verified") {
+        return Some(
+            "Blocked by autocrank hook: do not mark `library/excerpts/` entries as `verified` from a shell command. Excerpt verification is human-only.\n",
+        );
+    }
+    if low.contains(".evidence") {
+        let mutates = low.contains('>')
+            || low.contains("tee ")
+            || low.contains("rm ")
+            || low.contains("mv ")
+            || low.contains("cp ")
+            || low.contains("sed -i")
+            || low.contains("perl -i")
+            || low.contains("truncate ")
+            || low.contains("dd ")
+            || low.contains("python");
+        if mutates {
+            return Some(
+                "Blocked by autocrank hook: never mutate `.evidence/` directly via shell commands. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n",
+            );
+        }
+    }
+    None
+}
+
 fn is_checked_workspace_path(rel: &Path) -> bool {
     let mut comps = rel.components();
     match comps.next() {
@@ -506,17 +596,35 @@ pub fn evaluate_hook(
             stdout: "{}\n".to_string(),
             stderr: String::new(),
         },
-        EditHookEvent::ClaudePre | EditHookEvent::ClaudePost => HookOutcome {
-            exit_code: 0,
-            stdout: String::new(),
-            stderr: String::new(),
-        },
+        EditHookEvent::ClaudePre | EditHookEvent::ClaudePreBash | EditHookEvent::ClaudePost => {
+            HookOutcome {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        }
     };
 
     let parsed: Value = match serde_json::from_str(stdin_payload) {
         Ok(v) => v,
         Err(_) => return ok_noop(event),
     };
+
+    if event == EditHookEvent::ClaudePreBash {
+        if let Some(cmd) = parsed
+            .get("tool_input")
+            .and_then(|ti| ti.get("command"))
+            .and_then(|c| c.as_str())
+            && let Some(reason) = bash_command_block_reason(cmd)
+        {
+            return HookOutcome {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: reason.to_string(),
+            };
+        }
+        return ok_noop(event);
+    }
 
     let Some(raw_path) = extract_hook_path(&parsed) else {
         return ok_noop(event);
@@ -545,12 +653,19 @@ pub fn evaluate_hook(
     };
 
     match event {
+        EditHookEvent::ClaudePreBash => unreachable!("handled before path extraction"),
         EditHookEvent::ClaudePre => {
             if is_evidence_path(&rel) {
                 HookOutcome {
                     exit_code: 2,
                     stdout: String::new(),
                     stderr: "Blocked by autocrank hook: never edit `.evidence/` directly. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n".to_string(),
+                }
+            } else if is_excerpt_path(&rel) && edit_payload_sets_verified_status(&parsed) {
+                HookOutcome {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`; leave the excerpt as `draft`/`ocr_unverified` and pause for the repository owner.\n".to_string(),
                 }
             } else {
                 ok_noop(event)
@@ -788,5 +903,58 @@ mod tests {
                 .unwrap()
                 .contains(".evidence/")
         );
+
+        // 5. ClaudePre blocks flipping status = "verified" in library/excerpts/, but allows draft edits
+        let ex_verify_edit = serde_json::json!({
+            "cwd": root,
+            "tool_input": {
+                "file_path": root.join("library/excerpts/kott5/lem-1.md"),
+                "old_string": "status = \"draft\"",
+                "new_string": "status = \"verified\""
+            }
+        })
+        .to_string();
+        let r_ex_block = evaluate_hook(EditHookEvent::ClaudePre, &ex_verify_edit, root);
+        assert_eq!(r_ex_block.exit_code, 2);
+        assert!(r_ex_block.stderr.contains("human-only"));
+
+        let ex_draft_edit = serde_json::json!({
+            "cwd": root,
+            "tool_input": {
+                "file_path": root.join("library/excerpts/kott5/lem-1.md"),
+                "old_string": "old typo",
+                "new_string": "fixed typo"
+            }
+        })
+        .to_string();
+        let r_ex_ok = evaluate_hook(EditHookEvent::ClaudePre, &ex_draft_edit, root);
+        assert_eq!(r_ex_ok.exit_code, 0);
+
+        // 6. ClaudePreBash blocks source verify-excerpt and .evidence/ shell mutations, allows reads
+        let bash_verify = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "command": "autocrank source verify-excerpt kott5 lem-1" }
+        })
+        .to_string();
+        let r_bv = evaluate_hook(EditHookEvent::ClaudePreBash, &bash_verify, root);
+        assert_eq!(r_bv.exit_code, 2);
+        assert!(r_bv.stderr.contains("verify-excerpt"));
+
+        let bash_ev_write = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "command": "echo '{}' > .evidence/main/c1.json" }
+        })
+        .to_string();
+        let r_bev = evaluate_hook(EditHookEvent::ClaudePreBash, &bash_ev_write, root);
+        assert_eq!(r_bev.exit_code, 2);
+        assert!(r_bev.stderr.contains(".evidence/"));
+
+        let bash_read_ok = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "command": "autocrank check && ls .evidence/main" }
+        })
+        .to_string();
+        let r_brok = evaluate_hook(EditHookEvent::ClaudePreBash, &bash_read_ok, root);
+        assert_eq!(r_brok.exit_code, 0);
     }
 }

@@ -155,11 +155,43 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
     assert!(st_tainted_out.contains("ocr_unverified excerpt: book-scan#theorem-1"));
     assert!(st_tainted_out.contains("scanned_pdf source: book-scan"));
 
-    let verify_ex = run_ac(
+    // Non-TTY CLI invocation (and agent shells) must be rejected by the human-only verify-excerpt gate.
+    let verify_ex_non_tty = run_ac(
         root,
         &["source", "verify-excerpt", "book-scan", "theorem-1"],
     );
-    assert!(verify_ex.status.success());
+    assert!(
+        !verify_ex_non_tty.status.success(),
+        "non-TTY source verify-excerpt must be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&verify_ex_non_tty.stderr).contains("interactive terminal"),
+        "expected TTY rejection message, got: {}",
+        String::from_utf8_lossy(&verify_ex_non_tty.stderr)
+    );
+
+    let verify_ex_agent = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(["source", "verify-excerpt", "book-scan", "theorem-1"])
+        .env("CLAUDECODE", "1")
+        .output()
+        .expect("run autocrank with CLAUDECODE=1");
+    assert!(!verify_ex_agent.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify_ex_agent.stderr).contains("CLAUDECODE"),
+        "expected agent env rejection message, got: {}",
+        String::from_utf8_lossy(&verify_ex_agent.stderr)
+    );
+
+    // Owner marks the excerpt verified (via interactive UI/TTY); verify that both taints clear.
+    let ex_path = root.join("library/excerpts/book-scan/theorem-1.md");
+    let ex_raw = fs::read_to_string(&ex_path).unwrap();
+    fs::write(
+        &ex_path,
+        ex_raw.replace("status = \"ocr_unverified\"", "status = \"verified\""),
+    )
+    .unwrap();
 
     let st_clean = run_ac(root, &["status"]);
     let st_clean_out = String::from_utf8_lossy(&st_clean.stdout);
