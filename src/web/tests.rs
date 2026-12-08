@@ -1792,4 +1792,115 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
     assert!(board_html.contains("Referee gap: (1) Descent modulo Delta_L is unproved."));
     assert!(board_html.contains("Pre-check blocked: [HANDWAVE_PHRASE]"));
     assert!(board_html.contains(r#""unchangedRefBlocked":true"#));
+
+    // 4. Web human sign-off gap waiver flow:
+    //    - checkbox renders on GAP card
+    assert!(math_html.contains(r#"name="waive_gap""#));
+
+    //    - empty note with waive_gap=1 is rejected (400)
+    let st2 = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
+    let app2 = build_router(st2);
+    let r_empty = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/math-gap/verify")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&waive_gap=1&note="))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_empty.status(), StatusCode::BAD_REQUEST);
+
+    //    - valid reason waives the GAP cleanly and preserves the original GAP notes
+    let r_waive = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/math-gap/verify")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&waive_gap=1&note=Routine+descent+step+verified+by+hand",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_waive.status(), StatusCode::SEE_OTHER);
+
+    let r_after = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/math-gap")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_after.status(), StatusCode::OK);
+    let after_html = String::from_utf8(
+        r_after
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(after_html.contains("Verified (human, gap waived)"));
+    assert!(after_html.contains("Verdict: GAP (waived)"));
+    assert!(after_html.contains("waived referee gap"));
+    assert!(after_html.contains("Routine descent step verified by hand"));
+
+    //    - FAIL referee verdict can never be waived via HTTP (400)
+    create_card(root, "t1", "fail-card", "Failed claim", CardKind::Claim).unwrap();
+    let ws_f = Workspace::load(root).unwrap();
+    let h_fail = evaluate_workspace(&ws_f).threads["t1"].states["fail-card"]
+        .merkle_hash
+        .clone();
+    ws_f.save_evidence(
+        "t1",
+        "fail-card",
+        &EvidenceFile {
+            referee: Some(RefereeRecord {
+                verdict: RefereeVerdict::Fail,
+                claim_hash: h_fail,
+                reviewer: "driver:claude-code".into(),
+                notes: "Critical errors: Counterexample at n=2.".into(),
+                recorded_at: chrono::Utc::now(),
+                check_file_hashes: std::collections::BTreeMap::new(),
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r_fail_waive = app2
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/fail-card/verify")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&waive_gap=1&note=Try+waive+fail"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_fail_waive.status(), StatusCode::BAD_REQUEST);
 }

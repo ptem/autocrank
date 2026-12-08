@@ -378,6 +378,7 @@ fn derive_card(
             referee_stale: false,
             human_current: false,
             human_stale: false,
+            referee_gap_waived: false,
             has_passed_falsification: false,
             has_passed_formal: false,
             has_failed_check: false,
@@ -594,10 +595,21 @@ fn derive_card(
     if kind == CardKind::Claim && has_passed_formal && check_modified_since_referee {
         taints.push("formal check added or modified since last referee pass".into());
     }
+    let referee_gap_waived = kind == CardKind::Claim
+        && human_current
+        && referee_current
+        && referee.is_some_and(|r| {
+            r.verdict == RefereeVerdict::Gap
+                && human.is_some_and(|h| {
+                    !h.note.trim().is_empty()
+                        && h.waived_referee_gap_hash.as_deref() == Some(r.finding_hash().as_str())
+                })
+        });
     if kind == CardKind::Claim
         && human_current
         && referee_current
         && referee.is_some_and(|r| r.verdict == RefereeVerdict::Gap)
+        && !referee_gap_waived
     {
         taints.push("open referee gap on current hash".into());
     }
@@ -700,6 +712,18 @@ fn derive_card(
         EpistemicState::HumanVerified => {
             if tainted {
                 ("Verified (tainted)".into(), BadgeTone::Warning, false)
+            } else if has_passed_formal && referee_gap_waived {
+                (
+                    "Verified (formal + human, gap waived)".into(),
+                    BadgeTone::Success,
+                    true,
+                )
+            } else if referee_gap_waived {
+                (
+                    "Verified (human, gap waived)".into(),
+                    BadgeTone::Success,
+                    true,
+                )
             } else if has_passed_formal {
                 ("Verified (formal + human)".into(), BadgeTone::Success, true)
             } else {
@@ -740,6 +764,7 @@ fn derive_card(
         referee_stale,
         human_current,
         human_stale,
+        referee_gap_waived,
         has_passed_falsification,
         has_passed_formal,
         has_failed_check,
@@ -1130,6 +1155,7 @@ mod tests {
                         note: "checked".into(),
                         signed_at: Utc::now(),
                         had_override_warnings: vec![],
+                        waived_referee_gap_hash: None,
                     }),
                     ..Default::default()
                 },
@@ -1208,6 +1234,7 @@ mod tests {
                     note: "override".into(),
                     signed_at: Utc::now(),
                     had_override_warnings: vec![],
+                    waived_referee_gap_hash: None,
                 }),
                 ..Default::default()
             },
@@ -1279,6 +1306,7 @@ mod tests {
                     note: "verified".into(),
                     signed_at: Utc::now(),
                     had_override_warnings: vec![],
+                    waived_referee_gap_hash: None,
                 }),
                 locked_statement_hash: None,
             },
@@ -1421,6 +1449,7 @@ mod tests {
                         note: "ok".into(),
                         signed_at: Utc::now(),
                         had_override_warnings: vec![],
+                        waived_referee_gap_hash: None,
                     }),
                     ..Default::default()
                 },
@@ -1722,6 +1751,7 @@ mod tests {
                     note: "signed earlier".into(),
                     signed_at: Utc::now(),
                     had_override_warnings: Vec::new(),
+                    waived_referee_gap_hash: None,
                 }),
                 ..Default::default()
             },
@@ -1732,6 +1762,103 @@ mod tests {
         let st3 = evaluate_workspace(&ws3).card("t1", "c1").unwrap().clone();
         assert_eq!(st3.state, EpistemicState::HumanVerified);
         assert!(!st3.is_clean_green);
+        assert!(!st3.referee_gap_waived);
         assert!(st3.taints.iter().any(|t| t.contains("open referee gap")));
+
+        // 3. Explicit human sign-off waiving that exact GAP finding (with non-empty note) clears the gap taint.
+        let gap_rec = RefereeRecord {
+            verdict: RefereeVerdict::Gap,
+            claim_hash: st3.merkle_hash.clone(),
+            reviewer: "blind-ref".into(),
+            notes: "Missing lemma".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: BTreeMap::new(),
+        };
+        let gap_fp = gap_rec.finding_hash();
+        ws3.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                referee: Some(gap_rec),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: st3.merkle_hash.clone(),
+                    note: "Routine step accepted as-is.".into(),
+                    signed_at: Utc::now(),
+                    had_override_warnings: vec!["waived referee gap".into()],
+                    waived_referee_gap_hash: Some(gap_fp.clone()),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ws4 = Workspace::load(dir.path()).unwrap();
+        let st4 = evaluate_workspace(&ws4).card("t1", "c1").unwrap().clone();
+        assert_eq!(st4.state, EpistemicState::HumanVerified);
+        assert!(st4.referee_gap_waived);
+        assert!(st4.is_clean_green);
+        assert_eq!(st4.label, "Verified (human, gap waived)");
+
+        // 4. A newer/different GAP finding on the same hash invalidates the old waiver automatically.
+        ws4.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Gap,
+                    claim_hash: st4.merkle_hash.clone(),
+                    reviewer: "blind-ref".into(),
+                    notes: "Different deeper gap in step 2".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: BTreeMap::new(),
+                }),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: st4.merkle_hash.clone(),
+                    note: "Routine step accepted as-is.".into(),
+                    signed_at: Utc::now(),
+                    had_override_warnings: vec!["waived referee gap".into()],
+                    waived_referee_gap_hash: Some(gap_fp.clone()),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ws5 = Workspace::load(dir.path()).unwrap();
+        let st5 = evaluate_workspace(&ws5).card("t1", "c1").unwrap().clone();
+        assert_eq!(st5.state, EpistemicState::HumanVerified);
+        assert!(!st5.referee_gap_waived);
+        assert!(!st5.is_clean_green);
+        assert!(st5.taints.iter().any(|t| t.contains("open referee gap")));
+
+        // 5. FAIL verdict can NEVER be waived even if a waiver hash is set.
+        let fail_rec = RefereeRecord {
+            verdict: RefereeVerdict::Fail,
+            claim_hash: st5.merkle_hash.clone(),
+            reviewer: "blind-ref".into(),
+            notes: "Counterexample at n = 2".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: BTreeMap::new(),
+        };
+        let fail_fp = fail_rec.finding_hash();
+        ws5.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                referee: Some(fail_rec),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: st5.merkle_hash.clone(),
+                    note: "Attempted waiver".into(),
+                    signed_at: Utc::now(),
+                    had_override_warnings: vec![],
+                    waived_referee_gap_hash: Some(fail_fp),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ws6 = Workspace::load(dir.path()).unwrap();
+        let st6 = evaluate_workspace(&ws6).card("t1", "c1").unwrap().clone();
+        assert_eq!(st6.state, EpistemicState::Falsified);
+        assert!(!st6.is_clean_green);
+        assert!(!st6.referee_gap_waived);
     }
 }

@@ -193,6 +193,7 @@ mod tests {
                     note: "checked".into(),
                     signed_at: Utc::now(),
                     had_override_warnings: Vec::new(),
+                    waived_referee_gap_hash: None,
                 }),
                 ..Default::default()
             },

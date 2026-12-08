@@ -1149,6 +1149,20 @@ html[data-theme="balmer"] .rr-tab.active {
 }
 .rr-subform summary { cursor: pointer; font-size: 13px; }
 .rr-subform .form-stack { margin-top: 8px; }
+.rr-check-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--fg);
+  cursor: pointer;
+}
+.rr-check-opt input[type="checkbox"] {
+  width: auto;
+  margin-top: 2px;
+  flex: 0 0 auto;
+}
 
 .rr-lifecycle-row {
   display: flex;

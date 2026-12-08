@@ -933,6 +933,8 @@ pub struct VerifyForm {
     csrf: String,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    waive_gap: Option<String>,
 }
 
 pub async fn verify_claim_handler(
@@ -953,26 +955,76 @@ pub async fn verify_claim_handler(
     let Some(st) = eval.states.get(&claim) else {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     };
-    let mut warnings = st.taints.clone();
+    let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+    let waive_gap = form
+        .waive_gap
+        .as_deref()
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    let cur_ref = ev
+        .referee
+        .as_ref()
+        .filter(|r| r.claim_hash == st.merkle_hash);
+    let waived_referee_gap_hash = if waive_gap {
+        match cur_ref {
+            Some(r) if r.verdict == RefereeVerdict::Fail => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Cannot waive a FAIL referee verdict; fix the error first.",
+                )
+                    .into_response());
+            }
+            Some(r) if r.verdict == RefereeVerdict::Gap => {
+                if form.note.trim().is_empty() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "A written reason is required to waive an open referee gap.",
+                    )
+                        .into_response());
+                }
+                Some(r.finding_hash())
+            }
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "No open referee GAP on the current revision to waive.",
+                )
+                    .into_response());
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut warnings: Vec<String> = st
+        .taints
+        .iter()
+        .filter(|t| !(waive_gap && *t == "open referee gap on current hash"))
+        .cloned()
+        .collect();
+    if waive_gap {
+        warnings.push("waived referee gap".into());
+    }
     if !st.referee_current {
         warnings.push("no current referee pass".into());
     }
     if st.has_failed_check {
         warnings.push("failed check present".into());
     }
-    let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
     ev.human_signoff = Some(HumanSignoff {
         claim_hash: st.merkle_hash.clone(),
         note: form.note.trim().to_string(),
         signed_at: Utc::now(),
         had_override_warnings: warnings,
+        waived_referee_gap_hash,
     });
     ws.save_evidence(&thread, &claim, &ev)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-    Ok(Redirect::to(&format!(
-        "/t/{thread}/c/{claim}?msg=Human%20sign-off%20recorded"
-    ))
-    .into_response())
+    let msg = if waive_gap {
+        "Human%20sign-off%20recorded%20(referee%20gap%20waived)"
+    } else {
+        "Human%20sign-off%20recorded"
+    };
+    Ok(Redirect::to(&format!("/t/{thread}/c/{claim}?msg={msg}")).into_response())
 }
 
 #[derive(Deserialize)]

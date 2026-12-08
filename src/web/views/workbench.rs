@@ -368,7 +368,7 @@ pub fn render_claim_workbench(
                     blocker_items.push((
                         false,
                         format!(
-                            r#"<strong>Referee gap:</strong> {detail} <button type="button" class="rr-jump-link" onclick="jumpToRefereeReport()">Full report &darr;</button><div class="rr-blocker-cue">Expand <code>## Proof</code>, split a helper lemma into <code>deps</code>, or pin a verified <code>#excerpt</code> before re-running.</div>"#
+                            r#"<strong>Referee gap:</strong> {detail} <button type="button" class="rr-jump-link" onclick="jumpToRefereeReport()">Full report &darr;</button><div class="rr-blocker-cue">Expand <code>## Proof</code>, split a helper lemma into <code>deps</code>, pin a verified <code>#excerpt</code>, or waive via human sign-off.</div>"#
                         ),
                     ));
                 }
@@ -768,7 +768,13 @@ pub fn render_claim_workbench(
             RefereeVerdict::Fail => "error",
         };
         let verdict_heading = if r.is_precheck() {
-            "Pre-check blocked".to_string()
+            if st.referee_gap_waived {
+                "Pre-check blocked (waived)".to_string()
+            } else {
+                "Pre-check blocked".to_string()
+            }
+        } else if st.referee_gap_waived {
+            format!("Verdict: {} (waived)", r.verdict)
         } else {
             format!("Verdict: {}", r.verdict)
         };
@@ -791,7 +797,12 @@ pub fn render_claim_workbench(
     }
 
     if let Some(hs) = ev.and_then(|e| e.human_signoff.as_ref()) {
-        let hs_label = if st.human_current {
+        let hs_label = if st.human_current && st.referee_gap_waived {
+            format!(
+                "Signed on <code>{}</code> &middot; waived referee gap",
+                escape_html(&st.short_hash)
+            )
+        } else if st.human_current {
             format!("Signed on <code>{}</code>", escape_html(&st.short_hash))
         } else {
             "Invalidated by edit".to_string()
@@ -808,23 +819,53 @@ pub fn render_claim_workbench(
 
     if !mode.is_read_only() {
         if doc.frontmatter.kind != CardKind::Definition {
-            let mut override_warns = Vec::new();
+            let has_open_gap = st.referee_current
+                && ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Gap)
+                && !st.referee_gap_waived;
+            let mut other_warns = Vec::new();
             if !st.referee_current {
-                override_warns.push("no current referee pass");
+                other_warns.push("no current referee pass");
             }
             if st.has_failed_check {
-                override_warns.push("a bound check failed");
+                other_warns.push("a bound check failed");
             }
-            if !st.taints.is_empty() {
-                override_warns.push("upstream/source taint present");
+            if st
+                .taints
+                .iter()
+                .any(|t| t != "open referee gap on current hash")
+            {
+                other_warns.push("upstream/source taint present");
             }
-            let warn_box = if override_warns.is_empty() {
-                String::new()
-            } else {
+            let warn_box = if has_open_gap && other_warns.is_empty() {
+                r#"<div class="rr-blocker-line">Open referee gap on this revision. Check the box below with a reason to waive it and unblock downstream cards.</div>"#.to_string()
+            } else if has_open_gap {
+                format!(
+                    r#"<div class="rr-blocker-line">Open referee gap plus {}. Waiving clears only the gap; other taints stay until resolved.</div>"#,
+                    other_warns.join(", ")
+                )
+            } else if !other_warns.is_empty() {
                 format!(
                     r#"<div class="rr-blocker-line">Override: {}. Status stays tainted until cleared.</div>"#,
-                    override_warns.join(", ")
+                    other_warns.join(", ")
                 )
+            } else {
+                String::new()
+            };
+            let waive_checkbox = if has_open_gap {
+                format!(
+                    r#"<label class="rr-check-opt"><input type="checkbox" name="waive_gap" value="1" /><span>Waive open referee gap on <code>{}</code> (requires reason below)</span></label>"#,
+                    escape_html(&st.short_hash)
+                )
+            } else {
+                String::new()
+            };
+            let note_required = has_open_gap || !other_warns.is_empty();
+            let note_ph = if has_open_gap {
+                "Reason for waiving/accepting gap (required)"
+            } else if !other_warns.is_empty() {
+                "Override reason (required)"
+            } else {
+                "Optional sign-off note"
             };
             ref_html.push_str(&format!(
                 r#"<details class="rr-subform">
@@ -832,7 +873,8 @@ pub fn render_claim_workbench(
   {warn_box}
   <form method="post" action="/t/{slug}/c/{cid}/verify" class="form-stack">
     <input type="hidden" name="csrf" value="{csrf}" />
-    <input type="text" name="note" placeholder="{ph}" {req_attr} />
+    {waive_checkbox}
+    <input type="text" name="note" placeholder="{note_ph}" {req_attr} />
     <button type="submit" class="primary">Stamp sign-off ({h})</button>
   </form>
 </details>
@@ -853,16 +895,7 @@ pub fn render_claim_workbench(
 </details>"#,
                 csrf = escape_html(csrf_token),
                 h = escape_html(&st.short_hash),
-                ph = if override_warns.is_empty() {
-                    "Optional sign-off note"
-                } else {
-                    "Override reason (required)"
-                },
-                req_attr = if override_warns.is_empty() {
-                    ""
-                } else {
-                    "required"
-                },
+                req_attr = if note_required { "required" } else { "" },
             ));
         }
 

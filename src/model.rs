@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Top-level `project.toml` configuration for a math research repository.
@@ -541,6 +542,22 @@ impl RefereeRecord {
         self.reviewer == "precheck:deterministic"
     }
 
+    /// Stable SHA-256 fingerprint of this referee record's finding (`verdict`, `claim_hash`,
+    /// `reviewer`, `notes`) so an explicit human gap waiver applies ONLY to the exact GAP
+    /// report the human reviewed, never to a later or concurrent referee finding.
+    pub fn finding_hash(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"autocrank-referee-finding-v1\n");
+        h.update(self.verdict.to_string().as_bytes());
+        h.update(b"\n");
+        h.update(self.claim_hash.as_bytes());
+        h.update(b"\n");
+        h.update(self.reviewer.as_bytes());
+        h.update(b"\n");
+        h.update(self.notes.trim().as_bytes());
+        hex::encode(h.finalize())
+    }
+
     /// Extract a single concise lead finding from `notes` for top-level blocker lines,
     /// Board footers, and `autocrank next` output (without modifying `.evidence/` schemas).
     pub fn lead_finding(&self, max_chars: usize) -> Option<String> {
@@ -712,6 +729,11 @@ pub struct HumanSignoff {
     pub signed_at: DateTime<Utc>,
     #[serde(default)]
     pub had_override_warnings: Vec<String>,
+    /// Optional SHA-256 fingerprint (`RefereeRecord::finding_hash`) of a specific
+    /// `RefereeVerdict::Gap` on this hash explicitly waived by a human with a non-empty `note`.
+    /// Never waives `RefereeVerdict::Fail`, failed checks, upstream/source taints, or a newer GAP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waived_referee_gap_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -772,6 +794,7 @@ pub struct DerivedClaimState {
     pub referee_stale: bool,
     pub human_current: bool,
     pub human_stale: bool,
+    pub referee_gap_waived: bool,
     pub has_passed_falsification: bool,
     pub has_passed_formal: bool,
     pub has_failed_check: bool,

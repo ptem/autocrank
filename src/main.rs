@@ -192,6 +192,9 @@ enum Commands {
         claim: String,
         #[arg(long, default_value = "")]
         note: String,
+        /// Explicitly waive an open referee GAP on the current revision (never waives FAIL; requires --note)
+        #[arg(long)]
+        waive_gap: bool,
     },
     /// Export a self-contained prompt packet for HITL paste or piping into an agent CLI
     Prompt {
@@ -1073,6 +1076,7 @@ async fn main() -> Result<()> {
             thread,
             claim,
             note,
+            waive_gap,
         } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
@@ -1086,7 +1090,41 @@ async fn main() -> Result<()> {
                 .states
                 .get(&claim)
                 .ok_or_else(|| anyhow!("unknown claim `{thread}/{claim}`"))?;
-            let mut warnings = st.taints.clone();
+            let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+            let cur_ref = ev
+                .referee
+                .as_ref()
+                .filter(|r| r.claim_hash == st.merkle_hash);
+            let waived_referee_gap_hash = if waive_gap {
+                match cur_ref {
+                    Some(r) if r.verdict == RefereeVerdict::Fail => {
+                        bail!("cannot waive a FAIL referee verdict; fix the error first");
+                    }
+                    Some(r) if r.verdict == RefereeVerdict::Gap => {
+                        if note.trim().is_empty() {
+                            bail!(
+                                "waiving an open referee gap requires a non-empty `--note \"...\"` explaining why"
+                            );
+                        }
+                        Some(r.finding_hash())
+                    }
+                    _ => bail!(
+                        "no open referee GAP on current revision `{}` to waive",
+                        st.short_hash
+                    ),
+                }
+            } else {
+                None
+            };
+            let mut warnings: Vec<String> = st
+                .taints
+                .iter()
+                .filter(|t| !(waive_gap && *t == "open referee gap on current hash"))
+                .cloned()
+                .collect();
+            if waive_gap {
+                warnings.push("waived referee gap".into());
+            }
             if !st.referee_current {
                 warnings.push("no current referee pass".into());
             }
@@ -1099,16 +1137,21 @@ async fn main() -> Result<()> {
                     warnings.join(", ")
                 );
             }
-            let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
             ev.human_signoff = Some(HumanSignoff {
                 claim_hash: st.merkle_hash.clone(),
-                note,
+                note: note.trim().to_string(),
                 signed_at: Utc::now(),
                 had_override_warnings: warnings,
+                waived_referee_gap_hash,
             });
             ws.save_evidence(&thread, &claim, &ev)?;
+            let waived_suffix = if waive_gap {
+                " (waived referee gap)"
+            } else {
+                ""
+            };
             println!(
-                "Recorded human sign-off on `{thread}/{claim}` (hash {})",
+                "Recorded human sign-off on `{thread}/{claim}` (hash {}){waived_suffix}",
                 st.short_hash
             );
         }

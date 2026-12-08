@@ -314,6 +314,7 @@ fn signoff_eq(a: Option<&HumanSignoff>, b: Option<&HumanSignoff>) -> bool {
                 && x.note == y.note
                 && x.signed_at == y.signed_at
                 && x.had_override_warnings == y.had_override_warnings
+                && x.waived_referee_gap_hash == y.waived_referee_gap_hash
         }
         _ => false,
     }
