@@ -2350,6 +2350,22 @@ async fn update_route_handler(
 #[derive(Deserialize, Default)]
 struct SyncPageQuery {
     msg: Option<String>,
+    t: Option<String>,
+}
+
+fn sync_redirect_url(thread: Option<&str>, msg: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(t) = thread.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("t={}", percent_encode_query(t)));
+    }
+    if let Some(m) = msg.filter(|s| !s.is_empty()) {
+        parts.push(format!("msg={}", percent_encode_query(m)));
+    }
+    if parts.is_empty() {
+        "/sync".to_string()
+    } else {
+        format!("/sync?{}", parts.join("&"))
+    }
 }
 
 async fn sync_page_handler(
@@ -2376,12 +2392,18 @@ async fn sync_page_handler(
             theirs_text,
         });
     }
-    let (project_name, default_theme) = match Workspace::load(&state.root) {
-        Ok(ws) => (
-            ws.config.name,
-            ws.config.theme.unwrap_or_else(|| "default".into()),
+    let loaded_ws = Workspace::load(&state.root).ok();
+    let active_thread = loaded_ws.as_ref().and_then(|ws| {
+        q.t.as_deref()
+            .and_then(|slug| ws.threads.get(slug))
+            .or_else(|| ws.threads.values().next())
+    });
+    let (project_name, default_theme) = match loaded_ws.as_ref() {
+        Some(ws) => (
+            ws.config.name.clone(),
+            ws.config.theme.clone().unwrap_or_else(|| "default".into()),
         ),
-        Err(_) => (
+        None => (
             state
                 .root
                 .file_name()
@@ -2396,6 +2418,7 @@ async fn sync_page_handler(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     Html(views::render_sync_page(
+        loaded_ws.as_ref().zip(active_thread),
         &project_name,
         &default_theme,
         &status,
@@ -2410,6 +2433,8 @@ async fn sync_page_handler(
 #[derive(Deserialize)]
 struct SyncRunForm {
     csrf: String,
+    #[serde(default)]
+    t: Option<String>,
     #[serde(default)]
     pull_only: Option<String>,
     #[serde(default)]
@@ -2484,12 +2509,14 @@ async fn sync_run_handler(
         },
     };
     *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
-    Redirect::to("/sync").into_response()
+    Redirect::to(&sync_redirect_url(form.t.as_deref(), None)).into_response()
 }
 
 #[derive(Deserialize)]
 struct SyncResolveForm {
     csrf: String,
+    #[serde(default)]
+    t: Option<String>,
     path: String,
     side: String,
 }
@@ -2509,12 +2536,10 @@ async fn sync_resolve_handler(
         _ => return (StatusCode::BAD_REQUEST, "Invalid side").into_response(),
     };
     match crate::sync::resolve_sync_conflict(&state.root, form.path.trim(), side).await {
-        Ok(msg) => {
-            Redirect::to(&format!("/sync?msg={}", percent_encode_query(&msg))).into_response()
-        }
-        Err(e) => Redirect::to(&format!(
-            "/sync?msg={}",
-            percent_encode_query(&format!("Error: {e}"))
+        Ok(msg) => Redirect::to(&sync_redirect_url(form.t.as_deref(), Some(&msg))).into_response(),
+        Err(e) => Redirect::to(&sync_redirect_url(
+            form.t.as_deref(),
+            Some(&format!("Error: {e}")),
         ))
         .into_response(),
     }
@@ -2523,6 +2548,8 @@ async fn sync_resolve_handler(
 #[derive(Deserialize)]
 struct SyncAbortForm {
     csrf: String,
+    #[serde(default)]
+    t: Option<String>,
 }
 
 async fn sync_abort_handler(
@@ -2537,11 +2564,11 @@ async fn sync_abort_handler(
     match crate::sync::abort_sync(&state.root).await {
         Ok(msg) => {
             *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            Redirect::to(&format!("/sync?msg={}", percent_encode_query(&msg))).into_response()
+            Redirect::to(&sync_redirect_url(form.t.as_deref(), Some(&msg))).into_response()
         }
-        Err(e) => Redirect::to(&format!(
-            "/sync?msg={}",
-            percent_encode_query(&format!("Error: {e}"))
+        Err(e) => Redirect::to(&sync_redirect_url(
+            form.t.as_deref(),
+            Some(&format!("Error: {e}")),
         ))
         .into_response(),
     }
@@ -3657,6 +3684,44 @@ mod tests {
     async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workbench() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "conflict-ui", "t1", VerificationMode::Hybrid).unwrap();
+        let st = Arc::new(AppState::new(
+            dir.path().canonicalize().unwrap(),
+            AccessMode::LocalEdit,
+            "tok".into(),
+            vec!["127.0.0.1:8765".into()],
+        ));
+        let app = build_router(st);
+
+        // Healthy workspace /sync keeps the full topbar (thread selector + Routes/Conventions/Cook)
+        // with live-reload polling disabled (`if (false && ...)`).
+        let r_healthy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sync?t=t1")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_healthy.status(), StatusCode::OK);
+        let healthy_html = String::from_utf8(
+            r_healthy
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(healthy_html.contains("Routes"));
+        assert!(healthy_html.contains("Conventions"));
+        assert!(healthy_html.contains("Cook"));
+        assert!(healthy_html.contains("Select thread"));
+        assert!(healthy_html.contains("if (false && typeof fetch"));
+
         // Simulate MERGE_HEAD with corrupted thread.toml (would otherwise HTTP 500 `load_ws`).
         fs::create_dir_all(dir.path().join(".git")).unwrap();
         fs::write(dir.path().join(".git/MERGE_HEAD"), "0123456789abcdef\n").unwrap();
@@ -3665,14 +3730,6 @@ mod tests {
             "<<<<<<< HEAD\ntitle = \"A\"\n=======\ntitle = \"B\"\n>>>>>>> origin/main\n",
         )
         .unwrap();
-
-        let st = Arc::new(AppState::new(
-            dir.path().canonicalize().unwrap(),
-            AccessMode::LocalEdit,
-            "tok".into(),
-            vec!["127.0.0.1:8765".into()],
-        ));
-        let app = build_router(st);
 
         // Workbench route redirects cleanly to /sync instead of returning plain-text 500!
         let r_wb = app

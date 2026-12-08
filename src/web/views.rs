@@ -126,7 +126,7 @@ pub fn page_shell(
             ""
         };
         format!(
-            r#"<a href="/t/{slug_esc}/runs" class="{rcls}">Cook</a><a href="/sync" class="{scls}">Sync{sync_badge}</a>"#,
+            r#"<a href="/t/{slug_esc}/runs" class="{rcls}">Cook</a><a href="/sync?t={slug_esc}" class="{scls}">Sync{sync_badge}</a>"#,
             rcls = if active_tab == "runs" { "active" } else { "" },
             scls = if active_tab == "sync" { "active" } else { "" },
         )
@@ -503,7 +503,7 @@ pub fn page_shell(
         cook_nav = cook_nav,
         new_thread_pop = new_thread_pop,
         tmode = active_thread.config.mode,
-        live_sync_enabled = if mode.is_static_export() {
+        live_sync_enabled = if mode.is_static_export() || active_tab == "sync" {
             "false"
         } else {
             "true"
@@ -4213,7 +4213,9 @@ fn render_inline_code(s: &str) -> String {
 /// Conflict-safe standalone `/sync` page. Does NOT require `Workspace::load` to succeed so users
 /// can always resolve conflicts (even in `project.toml`, `thread.toml`, or card frontmatter)
 /// without hitting HTTP 500/404, and omits `/api/version` polling so Sync banners never vanish.
+#[allow(clippy::too_many_arguments)]
 pub fn render_sync_page(
+    ws_ctx: Option<(&Workspace, &ThreadData)>,
     project_name: &str,
     default_theme: &str,
     status: &crate::sync::SyncStatus,
@@ -4223,6 +4225,14 @@ pub fn render_sync_page(
     csrf_token: &str,
 ) -> String {
     let csrf_esc = escape_html(csrf_token);
+    let thread_hidden = ws_ctx
+        .map(|(_, td)| {
+            format!(
+                r#"<input type="hidden" name="t" value="{}" />"#,
+                escape_html(&td.slug)
+            )
+        })
+        .unwrap_or_default();
     let theme_attr = if default_theme.eq_ignore_ascii_case("balmer") {
         "balmer"
     } else {
@@ -4401,12 +4411,14 @@ pub fn render_sync_page(
                     r#"<div class="sync-conflict-actions">
   <form method="post" action="/sync/resolve" style="display:inline">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
+    {thread_hidden}
     <input type="hidden" name="path" value="{p_esc}" />
     <input type="hidden" name="side" value="mine" />
     <button type="submit" class="primary">{mine_lbl}</button>
   </form>
   <form method="post" action="/sync/resolve" style="display:inline">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
+    {thread_hidden}
     <input type="hidden" name="path" value="{p_esc}" />
     <input type="hidden" name="side" value="theirs" />
     <button type="submit">{theirs_lbl}</button>
@@ -4481,10 +4493,12 @@ pub fn render_sync_page(
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <form method="post" action="/sync/run" style="display:inline">
         <input type="hidden" name="csrf" value="{csrf_esc}" />
+        {thread_hidden}
         <button type="submit" class="primary">Finish Sync &amp; Push</button>
       </form>
       <form method="post" action="/sync/abort" style="display:inline">
         <input type="hidden" name="csrf" value="{csrf_esc}" />
+        {thread_hidden}
         <button type="submit">Cancel sync</button>
       </form>
     </div>
@@ -4566,6 +4580,7 @@ pub fn render_sync_page(
   {branch_note}
   <form method="post" action="/sync/run" style="margin:12px 0;display:flex;flex-wrap:wrap;align-items:center;gap:14px">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
+    {thread_hidden}
     <button type="submit" class="primary"{dis}>Sync now</button>
     <label class="small muted" style="display:inline-flex;align-items:center;gap:6px">
       <input type="checkbox" name="pull_only" value="1" /> Pull only (do not push)
@@ -4580,6 +4595,26 @@ pub fn render_sync_page(
             dis = if status.has_origin { "" } else { " disabled" }
         )
     };
+
+    let body_inner = format!(
+        r#"<main class="sync-wrap">
+      {flash_html}
+      {report_html}
+      {main_section}
+    </main>"#
+    );
+
+    if let Some((ws, active_thread)) = ws_ctx {
+        return page_shell(
+            ws,
+            active_thread,
+            "sync",
+            "Sync",
+            AccessMode::LocalEdit,
+            csrf_token,
+            &body_inner,
+        );
+    }
 
     let sync_badge = if status.in_merge_conflict {
         r#" <span class="badge error" style="margin-left:3px;font-size:10px;padding:1px 5px">!</span>"#
@@ -4633,11 +4668,7 @@ pub fn render_sync_page(
         <button type="button" id="theme-toggle" class="theme-btn" onclick="toggleAutocrankTheme()"><span class="balmer-swatch" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span class="theme-lbl">Theme</span></button>
       </div>
     </header>
-    <main class="sync-wrap">
-      {flash_html}
-      {report_html}
-      {main_section}
-    </main>
+    {body_inner}
   </div>
 </body>
 </html>"#,
