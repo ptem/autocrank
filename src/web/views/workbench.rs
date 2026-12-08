@@ -46,7 +46,7 @@ pub fn render_claim_workbench(
     <p>No active cards in this thread yet. Add a card from the left rail or run <code>autocrank new-card {slug} "Your card title"</code>.</p>
   </div>
 </section>
-<aside class="right-rail">
+<aside class="right-rail rr-pad">
   <div class="rail-block">
     <h2>Thread info</h2>
     <div class="small muted">Mode: <code>{m}</code></div>
@@ -414,109 +414,154 @@ pub fn render_claim_workbench(
     let blockers_block = if blocker_items.is_empty() {
         String::new()
     } else {
-        let lis: String = blocker_items
+        let rows: String = blocker_items
             .iter()
             .map(|(is_err, html)| {
                 format!(
-                    r#"<li class="blocker-item{cls}">{html}</li>"#,
+                    r#"<div class="rr-blocker-line{cls}">{html}</div>"#,
                     cls = if *is_err { " err" } else { "" }
                 )
             })
             .collect();
         format!(
-            r#"<div class="rail-block">
-  <h2>Blockers</h2>
-  <ul class="blocker-list">{lis}</ul>
-</div>"#
+            r#"<div class="rr-pinned-blockers">
+  <div class="rr-head-row"><h2>Blockers</h2><span class="tabular">{n}</span></div>
+  <div class="rr-blocker-list">{rows}</div>
+</div>"#,
+            n = blocker_items.len(),
         )
     };
 
     let mut actions_block = String::new();
+    let effective_ref_driver = if mode.is_read_only() {
+        ws.config.default_referee_driver.clone()
+    } else {
+        crate::settings::load_effective_settings(ws).default_referee_driver
+    };
     if !mode.is_read_only() {
-        let lock_action_html = if st.statement_lock_broken {
+        let csrf_e = escape_html(csrf_token);
+        let lock_inline_html = if st.statement_lock_broken {
             format!(
-                r#"<div style="display:flex;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
-  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" style="flex:1">
-    <input type="hidden" name="csrf" value="{csrf}" />
+                r#"<span class="rr-actions-row">
+  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+    <input type="hidden" name="csrf" value="{csrf_e}" />
     <input type="hidden" name="op" value="lock" />
-    <button type="submit" style="width:100%">Re-lock statement</button>
+    <button type="submit" class="rr-link-btn warn">Re-lock</button>
   </form>
-  <form method="post" action="/t/{slug}/c/{cid}/lock-statement">
-    <input type="hidden" name="csrf" value="{csrf}" />
+  <span class="muted">&middot;</span>
+  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+    <input type="hidden" name="csrf" value="{csrf_e}" />
     <input type="hidden" name="op" value="unlock" />
-    <button type="submit">Unlock</button>
+    <button type="submit" class="rr-link-btn">Unlock</button>
   </form>
-</div>"#,
-                csrf = escape_html(csrf_token)
+</span>"#
             )
         } else if st.statement_locked {
             format!(
-                r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
-  <input type="hidden" name="csrf" value="{csrf}" />
+                r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+  <input type="hidden" name="csrf" value="{csrf_e}" />
   <input type="hidden" name="op" value="unlock" />
-  <button type="submit" style="width:100%">Unlock statement</button>
-</form>"#,
-                csrf = escape_html(csrf_token)
+  <button type="submit" class="rr-link-btn">Locked &middot; Unlock</button>
+</form>"#
             )
         } else {
             format!(
-                r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
-  <input type="hidden" name="csrf" value="{csrf}" />
+                r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+  <input type="hidden" name="csrf" value="{csrf_e}" />
   <input type="hidden" name="op" value="lock" />
-  <button type="submit" style="width:100%">Lock statement</button>
-</form>"#,
-                csrf = escape_html(csrf_token)
+  <button type="submit" class="rr-link-btn">Lock statement</button>
+</form>"#
             )
         };
-        let runnable = runnable_drivers(drivers);
-        if !runnable.is_empty() {
-            let mut ref_opts = String::new();
-            let default_ref = ws.config.default_referee_driver.as_deref().unwrap_or("");
-            for (name, cfg) in &runnable {
-                let sel = if *name == default_ref {
-                    " selected"
-                } else {
-                    ""
-                };
-                let kind_lbl = match cfg {
-                    DriverConfig::Cli { .. } => "CLI",
-                    DriverConfig::OpenAiCompat { .. } => "API/local",
-                    DriverConfig::Anthropic { .. } => "API",
-                };
-                ref_opts.push_str(&format!(
-                    r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
-                    n = escape_html(name)
-                ));
-            }
-            actions_block.push_str(&format!(
-                r#"<div class="rail-block">
-  <h2>Actions</h2>
-  <form method="post" action="/t/{slug}/c/{cid}/run-referee" style="display:flex;gap:6px;margin-bottom:8px">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <select name="driver" aria-label="Referee driver" style="flex:1;min-width:0">{ref_opts}</select>
-    <button type="submit" class="primary">Run referee</button>
+
+        if doc.frontmatter.kind == CardKind::Definition {
+            let lock_btn_html = if st.statement_lock_broken {
+                format!(
+                    r#"<div class="rr-actions-row">
+  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+    <input type="hidden" name="csrf" value="{csrf_e}" />
+    <input type="hidden" name="op" value="lock" />
+    <button type="submit" class="rr-btn-compact">Re-lock</button>
   </form>
-  <div class="actions-sub">
-    <button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
-  </div>
-  <div class="small muted" style="margin-top:4px">Or run <code>/autocrank-referee</code> in Claude Code or Antigravity.</div>
-  {lock_action_html}
-</div>"#,
-                csrf = escape_html(csrf_token)
-            ));
-        } else {
+  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+    <input type="hidden" name="csrf" value="{csrf_e}" />
+    <input type="hidden" name="op" value="unlock" />
+    <button type="submit" class="rr-btn-compact">Unlock</button>
+  </form>
+</div>"#
+                )
+            } else if st.statement_locked {
+                format!(
+                    r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+  <input type="hidden" name="csrf" value="{csrf_e}" />
+  <input type="hidden" name="op" value="unlock" />
+  <button type="submit" class="rr-btn-compact">Unlock</button>
+</form>"#
+                )
+            } else {
+                format!(
+                    r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+  <input type="hidden" name="csrf" value="{csrf_e}" />
+  <input type="hidden" name="op" value="lock" />
+  <button type="submit" class="rr-btn-compact">Lock statement</button>
+</form>"#
+                )
+            };
             actions_block.push_str(&format!(
-                r#"<div class="rail-block">
-  <h2>Actions</h2>
-  <button type="button" class="primary" style="width:100%" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
-  <div class="small muted" style="margin-top:6px">Or run <code>/autocrank-referee</code> in Claude Code or Antigravity.</div>
-  {lock_action_html}
+                r#"<div class="rr-def-strip">
+  <span>Definition &middot; no proof required</span>
+  {lock_btn_html}
 </div>"#
             ));
+        } else {
+            let runnable = runnable_drivers(drivers);
+            if !runnable.is_empty() {
+                let mut ref_opts = String::new();
+                let default_ref = effective_ref_driver.as_deref().unwrap_or("");
+                for (name, cfg) in &runnable {
+                    let sel = if *name == default_ref {
+                        " selected"
+                    } else {
+                        ""
+                    };
+                    let kind_lbl = match cfg {
+                        DriverConfig::Cli { .. } => "CLI",
+                        DriverConfig::OpenAiCompat { .. } => "API/local",
+                        DriverConfig::Anthropic { .. } => "API",
+                    };
+                    ref_opts.push_str(&format!(
+                        r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
+                        n = escape_html(name)
+                    ));
+                }
+                actions_block.push_str(&format!(
+                    r#"<div class="rr-actions">
+  <form method="post" action="/t/{slug}/c/{cid}/run-referee" class="rr-actions-row">
+    <input type="hidden" name="csrf" value="{csrf_e}" />
+    <select name="driver" aria-label="Referee driver">{ref_opts}</select>
+    <button type="submit" class="primary">Run referee</button>
+  </form>
+  <div class="rr-actions-meta">
+    <button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
+    {lock_inline_html}
+  </div>
+</div>"#
+                ));
+            } else {
+                actions_block.push_str(&format!(
+                    r#"<div class="rr-actions">
+  <button type="button" class="primary" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
+  <div class="rr-actions-meta">
+    <span class="muted">Or run <code>/autocrank-referee</code></span>
+    {lock_inline_html}
+  </div>
+</div>"#
+                ));
+            }
         }
     }
 
-    // Bound Checks block
+    // Tab 1: Audit (Bound checks + Referee & sign-off + Lifecycle)
     let mut checks_html = String::new();
     for ch in &doc.frontmatter.checks {
         let rec = ev.and_then(|e| e.checks.get(&ch.id));
@@ -525,25 +570,26 @@ pub fn render_claim_workbench(
             CheckKind::Sanity => "Sanity (non-proving)",
             CheckKind::FormalProof => "Formal (Lean 4)",
         };
-        let status_html = match rec {
-            None => r#"<span class="badge muted">Unrun</span>"#.to_string(),
-            Some(r) if !is_check_receipt_current(td, ch, r, &st.merkle_hash) => {
-                format!(
-                    r#"<span class="badge warning">Stale ({})</span>"#,
-                    if r.passed { "pass" } else { "fail" }
-                )
-            }
-            Some(r) if r.passed => r#"<span class="badge success">PASS</span>"#.to_string(),
-            Some(_) => r#"<span class="badge error">FAIL</span>"#.to_string(),
+        let (st_cls, st_txt) = match rec {
+            None => ("muted", "Unrun".to_string()),
+            Some(r) if !is_check_receipt_current(td, ch, r, &st.merkle_hash) => (
+                "warning",
+                format!("Stale ({})", if r.passed { "pass" } else { "fail" }),
+            ),
+            Some(r) if r.passed => ("success", "PASS".to_string()),
+            Some(_) => ("error", "FAIL".to_string()),
         };
+        let status_html = format!(
+            r#"<span class="rr-status-inline {st_cls}"><span class="rr-dot {st_cls}"></span>{st_txt}</span>"#
+        );
         let run_btn = if mode.is_read_only() {
             String::new()
         } else {
             format!(
-                r#"<form method="post" action="/t/{slug}/c/{cid}/run-check" style="display:inline">
+                r#"<form method="post" action="/t/{slug}/c/{cid}/run-check" class="rr-inline-form">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="check_id" value="{chid}" />
-  <button type="submit">Run</button>
+  <button type="submit" class="rr-btn-compact">Run</button>
 </form>"#,
                 csrf = escape_html(csrf_token),
                 chid = escape_html(&ch.id)
@@ -557,13 +603,13 @@ pub fn render_claim_workbench(
                 let mut s = String::new();
                 if let Some(ref ax) = r.lean_axioms {
                     s.push_str(&format!(
-                        r#"<div class="small muted" style="margin-top:4px">Axioms: <code>{}</code></div>"#,
+                        r#"<div class="rr-check-path">Axioms: <code>{}</code></div>"#,
                         escape_html(&ax.join(", "))
                     ));
                 }
                 if let Some(ref sig) = r.lean_signature {
                     s.push_str(&format!(
-                        r#"<pre class="log-out" style="margin-top:4px;border:1px solid var(--border);border-radius:4px;font-size:11px">{}</pre>"#,
+                        r#"<pre class="rr-code-pre">{}</pre>"#,
                         escape_html(sig)
                     ));
                 }
@@ -583,7 +629,7 @@ pub fn render_claim_workbench(
                     )
                 };
                 format!(
-                    r#"<details style="margin-top:4px"><summary class="small muted" style="cursor:pointer">Output (exit {}, {}ms)</summary><pre class="log-out" style="margin-top:4px;border:1px solid var(--border);border-radius:4px;font-size:11px;max-height:180px">{}</pre></details>"#,
+                    r#"<details class="rr-subform"><summary class="small muted">Output (exit {}, {}ms)</summary><pre class="rr-code-pre">{}</pre></details>"#,
                     r.exit_code,
                     r.duration_ms,
                     escape_html(&txt)
@@ -593,11 +639,11 @@ pub fn render_claim_workbench(
 
         checks_html.push_str(&format!(
             r#"<div class="check-row">
-  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+  <div class="rr-check-head">
     <strong>{kind_label}</strong>
-    <div style="display:flex;gap:6px;align-items:center">{status_html}{run_btn}</div>
+    <div class="rr-check-actions">{status_html}{run_btn}</div>
   </div>
-  <div class="muted" style="margin-top:2px;word-break:break-all"><code>{path}</code>{target}</div>
+  <div class="rr-check-path"><code>{path}</code>{target}</div>
   {lean_block}
   {tail_block}
 </div>"#,
@@ -613,34 +659,29 @@ pub fn render_claim_workbench(
         checks_html.push_str(r#"<div class="small muted">No checks bound in frontmatter.</div>"#);
     }
 
-    // Referee & Sign-off block
     let mut ref_html = String::new();
     let precheck = run_referee_prechecks(ws, td, eval, cid_raw);
     if !precheck.blockers.is_empty() || !precheck.warnings.is_empty() {
         let mut items = String::new();
         for b in &precheck.blockers {
             items.push_str(&format!(
-                r#"<li style="color:var(--error)"><strong>{}</strong>: {}</li>"#,
+                r#"<li><strong>{}</strong>: {}</li>"#,
                 escape_html(b.code),
                 escape_html(&b.message)
             ));
         }
         for w in &precheck.warnings {
             items.push_str(&format!(
-                r#"<li style="color:var(--warning)"><strong>{}</strong>: {}</li>"#,
+                r#"<li><strong>{}</strong>: {}</li>"#,
                 escape_html(w.code),
                 escape_html(&w.message)
             ));
         }
-        let alert_cls = if precheck.has_blockers() {
-            "error"
-        } else {
-            "warning"
-        };
+        let err_cls = if precheck.has_blockers() { " err" } else { "" };
         ref_html.push_str(&format!(
-            r#"<details class="alert inline {alert_cls}" style="margin-bottom:8px"{open}>
-  <summary style="cursor:pointer;font-weight:600">Pre-check: {nb} blocker(s), {nw} warning(s)</summary>
-  <ul class="small" style="margin:6px 0 0 16px;padding:0">{items}</ul>
+            r#"<details class="rr-precheck{err_cls}"{open}>
+  <summary>Pre-check: {nb} blocker(s), {nw} warning(s)</summary>
+  <ul>{items}</ul>
 </details>"#,
             open = if precheck.has_blockers() { " open" } else { "" },
             nb = precheck.blockers.len(),
@@ -650,25 +691,33 @@ pub fn render_claim_workbench(
     if let Some(r) = ev.and_then(|e| e.referee.as_ref()) {
         if st.referee_stale {
             ref_html.push_str(&format!(
-                r#"<div class="alert inline warning">Outdated: bound to <code>{}</code>, current hash is <code>{}</code>.</div>"#,
+                r#"<div class="rr-blocker-line">Outdated: bound to <code>{}</code>, current hash is <code>{}</code>.</div>"#,
                 escape_html(&r.claim_hash[..7.min(r.claim_hash.len())]),
                 escape_html(&st.short_hash)
             ));
         }
+        let v_cls = match r.verdict {
+            RefereeVerdict::Pass => "success",
+            RefereeVerdict::Gap => "warning",
+            RefereeVerdict::Fail => "error",
+        };
         ref_html.push_str(&format!(
-            r#"<div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;font-size:12px">
-  <strong>Verdict: {}</strong>
-  <span class="muted">{}</span>
+            r#"<div class="rr-verdict-head">
+  <span class="rr-status-inline {v_cls}"><span class="rr-dot {v_cls}"></span>Verdict: {}</span>
+  <span class="small muted">{}</span>
 </div>
-<div class="small" style="white-space:pre-wrap;margin-bottom:8px">{}</div>"#,
+<div class="rr-verdict-notes">{}</div>"#,
             r.verdict,
             escape_html(&r.reviewer),
             escape_html(&r.notes)
         ));
     } else {
-        ref_html.push_str(
-            r#"<div class="small muted" style="margin-bottom:8px">No referee record yet.</div>"#,
-        );
+        let msg = if doc.frontmatter.kind == CardKind::Definition {
+            "Definitions do not require a referee pass."
+        } else {
+            "No referee record yet."
+        };
+        ref_html.push_str(&format!(r#"<div class="small muted">{msg}</div>"#));
     }
 
     if let Some(hs) = ev.and_then(|e| e.human_signoff.as_ref()) {
@@ -678,7 +727,7 @@ pub fn render_claim_workbench(
             "Invalidated by edit".to_string()
         };
         ref_html.push_str(&format!(
-            r#"<div class="small muted" style="padding-top:6px;border-top:1px solid var(--border)">Human sign-off: {hs_label}{}</div>"#,
+            r#"<div class="rr-subform small muted">Human sign-off: {hs_label}{}</div>"#,
             if hs.note.is_empty() {
                 String::new()
             } else {
@@ -688,37 +737,38 @@ pub fn render_claim_workbench(
     }
 
     if !mode.is_read_only() {
-        let mut override_warns = Vec::new();
-        if !st.referee_current {
-            override_warns.push("no current referee pass");
-        }
-        if st.has_failed_check {
-            override_warns.push("a bound check failed");
-        }
-        if !st.taints.is_empty() {
-            override_warns.push("upstream/source taint present");
-        }
-        let warn_box = if override_warns.is_empty() {
-            String::new()
-        } else {
-            format!(
-                r#"<div class="alert inline warning">Override: {}. Badge stays tainted until cleared.</div>"#,
-                override_warns.join(", ")
-            )
-        };
-        ref_html.push_str(&format!(
-            r#"<details style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
-  <summary class="small" style="cursor:pointer;font-weight:600">Verify (human sign-off)</summary>
+        if doc.frontmatter.kind != CardKind::Definition {
+            let mut override_warns = Vec::new();
+            if !st.referee_current {
+                override_warns.push("no current referee pass");
+            }
+            if st.has_failed_check {
+                override_warns.push("a bound check failed");
+            }
+            if !st.taints.is_empty() {
+                override_warns.push("upstream/source taint present");
+            }
+            let warn_box = if override_warns.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#"<div class="rr-blocker-line">Override: {}. Status stays tainted until cleared.</div>"#,
+                    override_warns.join(", ")
+                )
+            };
+            ref_html.push_str(&format!(
+                r#"<details class="rr-subform">
+  <summary><strong>Verify (human sign-off)</strong></summary>
   {warn_box}
-  <form method="post" action="/t/{slug}/c/{cid}/verify" class="form-stack" style="margin-top:6px">
+  <form method="post" action="/t/{slug}/c/{cid}/verify" class="form-stack">
     <input type="hidden" name="csrf" value="{csrf}" />
     <input type="text" name="note" placeholder="{ph}" {req_attr} />
     <button type="submit" class="primary">Stamp sign-off ({h})</button>
   </form>
 </details>
-<details style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
-  <summary class="small muted" style="cursor:pointer">Record manual referee verdict</summary>
-  <form method="post" action="/t/{slug}/c/{cid}/referee" class="form-stack" style="margin-top:6px">
+<details class="rr-subform">
+  <summary class="muted">Record manual referee verdict</summary>
+  <form method="post" action="/t/{slug}/c/{cid}/referee" class="form-stack">
     <input type="hidden" name="csrf" value="{csrf}" />
     <select name="verdict">
       <option value="PASS">PASS</option>
@@ -730,49 +780,68 @@ pub fn render_claim_workbench(
     <textarea name="notes" rows="3" required placeholder="Findings..."></textarea>
     <button type="submit">Record verdict</button>
   </form>
-</details>
-<details style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
-  <summary class="small muted" style="cursor:pointer">Lifecycle: <code>{lc}</code></summary>
-  <form method="post" action="/t/{slug}/c/{cid}/lifecycle" style="display:flex;gap:6px;margin-top:6px">
+</details>"#,
+                csrf = escape_html(csrf_token),
+                h = escape_html(&st.short_hash),
+                ph = if override_warns.is_empty() {
+                    "Optional sign-off note"
+                } else {
+                    "Override reason (required)"
+                },
+                req_attr = if override_warns.is_empty() {
+                    ""
+                } else {
+                    "required"
+                },
+            ));
+        }
+
+        ref_html.push_str(&format!(
+            r#"<div class="rr-lifecycle-row">
+  <span class="muted">Lifecycle</span>
+  <form method="post" action="/t/{slug}/c/{cid}/lifecycle">
     <input type="hidden" name="csrf" value="{csrf}" />
-    <select name="lifecycle" aria-label="Claim lifecycle" style="flex:1;min-width:0">
+    <select name="lifecycle" aria-label="Claim lifecycle">
       <option value="active"{lc_act}>active</option>
       <option value="parked"{lc_prk}>parked</option>
       <option value="superseded"{lc_sup}>superseded</option>
       <option value="abandoned"{lc_abn}>abandoned</option>
     </select>
-    <button type="submit">Update</button>
+    <button type="submit" class="rr-btn-compact">Update</button>
   </form>
-</details>"#,
+</div>"#,
             csrf = escape_html(csrf_token),
-            h = escape_html(&st.short_hash),
-            lc = doc.frontmatter.lifecycle,
-            lc_act = if doc.frontmatter.lifecycle == Lifecycle::Active { " selected" } else { "" },
-            lc_prk = if doc.frontmatter.lifecycle == Lifecycle::Parked { " selected" } else { "" },
-            lc_sup = if doc.frontmatter.lifecycle == Lifecycle::Superseded { " selected" } else { "" },
-            lc_abn = if doc.frontmatter.lifecycle == Lifecycle::Abandoned { " selected" } else { "" },
-            ph = if override_warns.is_empty() {
-                "Optional sign-off note"
+            lc_act = if doc.frontmatter.lifecycle == Lifecycle::Active {
+                " selected"
             } else {
-                "Override reason (required)"
-            },
-            req_attr = if override_warns.is_empty() {
                 ""
+            },
+            lc_prk = if doc.frontmatter.lifecycle == Lifecycle::Parked {
+                " selected"
             } else {
-                "required"
+                ""
+            },
+            lc_sup = if doc.frontmatter.lifecycle == Lifecycle::Superseded {
+                " selected"
+            } else {
+                ""
+            },
+            lc_abn = if doc.frontmatter.lifecycle == Lifecycle::Abandoned {
+                " selected"
+            } else {
+                ""
             },
         ));
     }
 
-    // Premises & Impact block: readable titles, inline KaTeX excerpts, modal-confirmed Unlink (zero inline × buttons)
-    let mut deps_html = String::new();
+    // Shared Unlink helper (modal-confirmed via shell.rs)
     let csrf_esc = escape_html(csrf_token);
     let make_unlink_form = |field: &str, val: &str, kind_lbl: &str, display_lbl: &str| -> String {
         if mode.is_read_only() {
             return String::new();
         }
         format!(
-            r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="unlink-form" data-unlink-kind="{kind}" data-unlink-label="{disp}" style="display:inline">
+            r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="unlink-form rr-inline-form" data-unlink-kind="{kind}" data-unlink-label="{disp}">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
   <input type="hidden" name="field" value="{field}" />
   <input type="hidden" name="value" value="{v}" />
@@ -785,99 +854,99 @@ pub fn render_claim_workbench(
         )
     };
 
-    // 1. Upstream cards (local and cross-thread, by human title + derived badge)
-    if !doc.frontmatter.deps.is_empty() {
-        deps_html
-            .push_str(r#"<div class="small muted" style="margin-bottom:4px">Upstream cards</div>"#);
-        for d in &doc.frontmatter.deps {
-            let (dep_t, dep_c) = parse_card_ref(&td.slug, d);
-            if let (Some(dc), Some(dst)) = (ws.card(dep_t, dep_c), ws_eval.card(dep_t, dep_c)) {
-                let disp_title = if dep_t != td.slug {
-                    format!("{dep_t}: {}", dc.frontmatter.title)
-                } else {
-                    dc.frontmatter.title.clone()
-                };
-                let unlink = make_unlink_form("deps", d, "upstream card", &disp_title);
-                let foot = if unlink.is_empty() {
-                    String::new()
-                } else {
-                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
-                };
-                let thread_prefix = if dep_t != td.slug {
-                    format!(r#"<span class="scope-pill">{}/</span>"#, escape_html(dep_t))
-                } else {
-                    String::new()
-                };
-                let ktag = dc
-                    .frontmatter
-                    .kind
-                    .short_badge()
-                    .map(|b| format!(r#"<span class="kind-pill">{b}</span>"#))
-                    .unwrap_or_default();
-                deps_html.push_str(&format!(
-                    r#"<div class="premise-item">
+    // Tab 2: Premises (Upstream cards + Cited sources/excerpts + Downstream Used by + Link picker)
+    let mut upstream_html = String::new();
+    for d in &doc.frontmatter.deps {
+        let (dep_t, dep_c) = parse_card_ref(&td.slug, d);
+        if let (Some(dc), Some(dst)) = (ws.card(dep_t, dep_c), ws_eval.card(dep_t, dep_c)) {
+            let disp_title = if dep_t != td.slug {
+                format!("{dep_t}: {}", dc.frontmatter.title)
+            } else {
+                dc.frontmatter.title.clone()
+            };
+            let unlink = make_unlink_form("deps", d, "upstream card", &disp_title);
+            let foot = if unlink.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="premise-foot">{unlink}</div>"#)
+            };
+            let thread_prefix = if dep_t != td.slug {
+                format!(
+                    r#"<span class="rr-tag-prefix">{}/</span>"#,
+                    escape_html(dep_t)
+                )
+            } else {
+                String::new()
+            };
+            let ktag = dc
+                .frontmatter
+                .kind
+                .short_badge()
+                .map(|b| format!(r#"<span class="rr-tag-prefix">[{b}]</span>"#))
+                .unwrap_or_default();
+            let bcls = badge_class(dst.tone);
+            upstream_html.push_str(&format!(
+                r#"<div class="premise-item">
   <div class="link-row">
-    <a href="/t/{dt}/c/{dc}" style="font-weight:500">{thread_prefix}{ktag}{title}</a>
-    <span class="badge {bcls}">{lbl}</span>
+    <a href="/t/{dt}/c/{dc}">{thread_prefix}{ktag}{title}</a>
+    <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{lbl}</span>
   </div>
   {foot}
 </div>"#,
-                    dt = escape_html(dep_t),
-                    dc = escape_html(dep_c),
-                    title = escape_html(&dc.frontmatter.title),
-                    bcls = badge_class(dst.tone),
-                    lbl = escape_html(&dst.label),
-                ));
+                dt = escape_html(dep_t),
+                dc = escape_html(dep_c),
+                title = escape_html(&dc.frontmatter.title),
+                lbl = escape_html(&dst.label),
+            ));
+        } else {
+            let unlink = make_unlink_form("deps", d, "upstream card", d);
+            let foot = if unlink.is_empty() {
+                String::new()
             } else {
-                let unlink = make_unlink_form("deps", d, "upstream card", d);
-                let foot = if unlink.is_empty() {
-                    String::new()
-                } else {
-                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
-                };
-                deps_html.push_str(&format!(
-                    r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (missing)</span></div>{foot}</div>"#,
-                    escape_html(d)
-                ));
-            }
+                format!(r#"<div class="premise-foot">{unlink}</div>"#)
+            };
+            upstream_html.push_str(&format!(
+                r#"<div class="premise-item"><div class="link-row"><span class="rr-status-inline error"><code>{}</code> (missing)</span></div>{foot}</div>"#,
+                escape_html(d)
+            ));
         }
     }
+    if upstream_html.is_empty() {
+        upstream_html.push_str(r#"<div class="small muted">No upstream cards linked.</div>"#);
+    }
 
-    // 2. Cited sources & inline expandable excerpts
-    if !doc.frontmatter.sources.is_empty() {
-        deps_html.push_str(r#"<div class="small muted" style="margin:10px 0 4px">Cited sources &amp; excerpts</div>"#);
-        for raw_ref in &doc.frontmatter.sources {
-            let (sid, ex_opt) = parse_source_ref(raw_ref);
-
-            if let Some(ex) = ex_opt {
-                if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                    let bcls = if ex_doc.frontmatter.status == ExcerptStatus::Verified {
-                        "success"
-                    } else {
-                        "warning"
-                    };
-                    let ex_rendered = render_markdown_with_math(&ex_doc.body);
-                    let src_cit = ws
-                        .library
-                        .index
-                        .sources
-                        .get(sid)
-                        .map_or(sid, |s| s.citation.as_str());
-                    let unlink = make_unlink_form(
-                        "sources",
-                        raw_ref,
-                        "cited excerpt",
-                        &ex_doc.frontmatter.title,
-                    );
-                    deps_html.push_str(&format!(
-                        r#"<div class="premise-item">
+    let mut sources_html = String::new();
+    for raw_ref in &doc.frontmatter.sources {
+        let (sid, ex_opt) = parse_source_ref(raw_ref);
+        if let Some(ex) = ex_opt {
+            if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                let bcls = if ex_doc.frontmatter.status == ExcerptStatus::Verified {
+                    "success"
+                } else {
+                    "warning"
+                };
+                let ex_rendered = render_markdown_with_math(&ex_doc.body);
+                let src_cit = ws
+                    .library
+                    .index
+                    .sources
+                    .get(sid)
+                    .map_or(sid, |s| s.citation.as_str());
+                let unlink = make_unlink_form(
+                    "sources",
+                    raw_ref,
+                    "cited excerpt",
+                    &ex_doc.frontmatter.title,
+                );
+                sources_html.push_str(&format!(
+                    r#"<div class="premise-item">
   <div class="link-row">
-    <a href="/library/{s}/e/{e}" style="font-weight:500">{t}</a>
-    <span class="badge {bcls}">{st}</span>
+    <a href="/library/{s}/e/{e}">{t}</a>
+    <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{st}</span>
   </div>
   <div class="small muted">{cit}</div>
-  <details style="margin-top:4px">
-    <summary class="small" style="cursor:pointer;color:var(--link)">Read excerpt inline</summary>
+  <details class="rr-subform">
+    <summary class="small">Read excerpt inline</summary>
     <div class="excerpt-inline">{ex_rendered}
       <div class="conv-foot">
         <a href="/library/{s}/e/{e}">Open side-by-side PDF verifier &rarr;</a>
@@ -886,91 +955,128 @@ pub fn render_claim_workbench(
     </div>
   </details>
 </div>"#,
-                        s = escape_html(sid),
-                        e = escape_html(ex),
-                        t = escape_html(&ex_doc.frontmatter.title),
-                        st = ex_doc.frontmatter.status.label(),
-                        cit = escape_html(src_cit),
-                    ));
-                } else {
-                    let unlink = make_unlink_form("sources", raw_ref, "cited excerpt", raw_ref);
-                    let foot = if unlink.is_empty() {
-                        String::new()
-                    } else {
-                        format!(r#"<div class="premise-foot">{unlink}</div>"#)
-                    };
-                    deps_html.push_str(&format!(
-                        r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (missing excerpt)</span></div>{foot}</div>"#,
-                        escape_html(raw_ref)
-                    ));
-                }
-            } else if let Some(ls) = ws.library.index.sources.get(sid) {
-                let bcls = if ls.provenance.is_tainted() {
-                    "warning"
-                } else {
-                    "muted"
-                };
-                let unlink = make_unlink_form("sources", raw_ref, "cited source", &ls.citation);
-                let foot = if unlink.is_empty() {
-                    String::new()
-                } else {
-                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
-                };
-                deps_html.push_str(&format!(
-                    r#"<div class="premise-item">
-  <div class="link-row">
-    <a href="/library/{s}" style="font-weight:500">{cit}</a>
-    <span class="badge {bcls}">{prov}</span>
-  </div>
-  {foot}
-</div>"#,
                     s = escape_html(sid),
-                    cit = escape_html(&ls.citation),
-                    prov = ls.provenance.label(),
-                ));
-            } else if let Some(ts) = td.sources.sources.get(sid) {
-                let bcls = if ts.provenance.is_tainted() {
-                    "warning"
-                } else {
-                    "muted"
-                };
-                let unlink = make_unlink_form("sources", raw_ref, "cited source", &ts.citation);
-                let foot = if unlink.is_empty() {
-                    String::new()
-                } else {
-                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
-                };
-                deps_html.push_str(&format!(
-                    r#"<div class="premise-item">
-  <div class="link-row">
-    <a href="/t/{slug}/ledger" style="font-weight:500">{cit}</a>
-    <span class="badge {bcls}">{prov}</span>
-  </div>
-  {foot}
-</div>"#,
-                    cit = escape_html(&ts.citation),
-                    prov = ts.provenance.label(),
+                    e = escape_html(ex),
+                    t = escape_html(&ex_doc.frontmatter.title),
+                    st = ex_doc.frontmatter.status.label(),
+                    cit = escape_html(src_cit),
                 ));
             } else {
-                let unlink = make_unlink_form("sources", raw_ref, "cited source", raw_ref);
+                let unlink = make_unlink_form("sources", raw_ref, "cited excerpt", raw_ref);
                 let foot = if unlink.is_empty() {
                     String::new()
                 } else {
                     format!(r#"<div class="premise-foot">{unlink}</div>"#)
                 };
-                deps_html.push_str(&format!(
-                    r#"<div class="premise-item"><div class="link-row"><span style="color:var(--error)"><code>{}</code> (undefined)</span></div>{foot}</div>"#,
+                sources_html.push_str(&format!(
+                    r#"<div class="premise-item"><div class="link-row"><span class="rr-status-inline error"><code>{}</code> (missing excerpt)</span></div>{foot}</div>"#,
                     escape_html(raw_ref)
                 ));
             }
+        } else if let Some(ls) = ws.library.index.sources.get(sid) {
+            let bcls = if ls.provenance.is_tainted() {
+                "warning"
+            } else {
+                "muted"
+            };
+            let unlink = make_unlink_form("sources", raw_ref, "cited source", &ls.citation);
+            let foot = if unlink.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="premise-foot">{unlink}</div>"#)
+            };
+            sources_html.push_str(&format!(
+                r#"<div class="premise-item">
+  <div class="link-row">
+    <a href="/library/{s}">{cit}</a>
+    <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{prov}</span>
+  </div>
+  {foot}
+</div>"#,
+                s = escape_html(sid),
+                cit = escape_html(&ls.citation),
+                prov = ls.provenance.label(),
+            ));
+        } else if let Some(ts) = td.sources.sources.get(sid) {
+            let bcls = if ts.provenance.is_tainted() {
+                "warning"
+            } else {
+                "muted"
+            };
+            let unlink = make_unlink_form("sources", raw_ref, "cited source", &ts.citation);
+            let foot = if unlink.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="premise-foot">{unlink}</div>"#)
+            };
+            sources_html.push_str(&format!(
+                r#"<div class="premise-item">
+  <div class="link-row">
+    <a href="/t/{slug}/ledger">{cit}</a>
+    <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{prov}</span>
+  </div>
+  {foot}
+</div>"#,
+                cit = escape_html(&ts.citation),
+                prov = ts.provenance.label(),
+            ));
+        } else {
+            let unlink = make_unlink_form("sources", raw_ref, "cited source", raw_ref);
+            let foot = if unlink.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="premise-foot">{unlink}</div>"#)
+            };
+            sources_html.push_str(&format!(
+                r#"<div class="premise-item"><div class="link-row"><span class="rr-status-inline error"><code>{}</code> (undefined)</span></div>{foot}</div>"#,
+                escape_html(raw_ref)
+            ));
         }
     }
+    if sources_html.is_empty() {
+        sources_html.push_str(r#"<div class="small muted">No sources or excerpts linked.</div>"#);
+    }
 
-    // 3. Conventions (thread-local + workspace shared; modal-confirmed Unlink inside expanded detail)
+    let mut downstream: Vec<(&str, &str, &ClaimDoc)> = Vec::new();
+    for (ot_slug, otd) in &ws.threads {
+        for (oid, other) in &otd.claims {
+            if other
+                .frontmatter
+                .deps
+                .iter()
+                .any(|x| parse_card_ref(ot_slug, x) == (td.slug.as_str(), cid_raw))
+            {
+                downstream.push((ot_slug.as_str(), oid.as_str(), other));
+            }
+        }
+    }
+    let downstream_count = downstream.len();
+    let mut downstream_html = String::new();
+    for (ot_slug, oid, odoc) in downstream {
+        let prefix = if ot_slug != td.slug {
+            format!(
+                r#"<span class="rr-tag-prefix">{}/</span>"#,
+                escape_html(ot_slug)
+            )
+        } else {
+            String::new()
+        };
+        downstream_html.push_str(&format!(
+            r#"<div class="premise-item"><a href="/t/{ot}/c/{o}">{prefix}{t}</a></div>"#,
+            ot = escape_html(ot_slug),
+            o = escape_html(oid),
+            t = escape_html(&odoc.frontmatter.title),
+        ));
+    }
+    if downstream_html.is_empty() {
+        downstream_html
+            .push_str(r#"<div class="small muted">Nothing depends on this card yet.</div>"#);
+    }
+
+    // Tab 3: Notation (Promoted out of Premises into its own 1-click tab)
+    let mut notation_html = String::new();
     if !doc.frontmatter.conventions.is_empty() {
-        deps_html.push_str(
-            r#"<div class="small muted" style="margin:12px 0 4px">Conventions</div><div class="conv-list">"#,
-        );
+        notation_html.push_str(r#"<div class="conv-list">"#);
         for k in &doc.frontmatter.conventions {
             let k_esc = escape_html(k);
             let unlink_form = make_unlink_form("conventions", k, "convention", k);
@@ -987,21 +1093,17 @@ pub fn render_claim_workbench(
                         )
                     })
                     .unwrap_or_default();
-                let scope_tag = if is_shared {
-                    r#" <span class="scope-pill">shared</span>"#
-                } else {
-                    ""
-                };
+                let scope_lbl = if is_shared { "shared" } else { "thread" };
                 let anchor = if is_shared {
                     format!("shared-conv-{k_esc}")
                 } else {
                     format!("conv-{k_esc}")
                 };
-                deps_html.push_str(&format!(
+                notation_html.push_str(&format!(
                     r#"<details class="conv-row">
   <summary class="conv-summary">
     <span class="conv-sym">{sym}</span>
-    <span class="conv-key">{k_esc}{scope_tag}</span>
+    <span class="conv-key">{k_esc} &middot; {scope_lbl}</span>
   </summary>
   <div class="conv-detail">
     <div class="conv-def">{def_html}</div>
@@ -1015,9 +1117,9 @@ pub fn render_claim_workbench(
                     sym = escape_html(&cv.symbol),
                 ));
             } else {
-                deps_html.push_str(&format!(
+                notation_html.push_str(&format!(
                     r#"<details class="conv-row">
-  <summary class="conv-summary" style="color:var(--error)">
+  <summary class="conv-summary rr-status-inline error">
     <span class="conv-sym"><code>{k_esc}</code></span>
     <span class="conv-key">undefined</span>
   </summary>
@@ -1032,52 +1134,16 @@ pub fn render_claim_workbench(
                 ));
             }
         }
-        deps_html.push_str("</div>");
+        notation_html.push_str("</div>");
+    } else {
+        notation_html.push_str(r#"<div class="small muted">No conventions linked yet.</div>"#);
     }
 
-    // 4. Downstream impact across ALL threads (only shown when other cards depend on this one)
-    let mut downstream: Vec<(&str, &str, &ClaimDoc)> = Vec::new();
-    for (ot_slug, otd) in &ws.threads {
-        for (oid, other) in &otd.claims {
-            if other
-                .frontmatter
-                .deps
-                .iter()
-                .any(|x| parse_card_ref(ot_slug, x) == (td.slug.as_str(), cid_raw))
-            {
-                downstream.push((ot_slug.as_str(), oid.as_str(), other));
-            }
-        }
-    }
-    if !downstream.is_empty() {
-        deps_html.push_str(
-            r#"<div class="small muted" style="margin:10px 0 4px">Used by (staled on edit)</div>"#,
-        );
-        for (ot_slug, oid, odoc) in downstream {
-            let prefix = if ot_slug != td.slug {
-                format!(
-                    r#"<span class="scope-pill">{}/</span>"#,
-                    escape_html(ot_slug)
-                )
-            } else {
-                String::new()
-            };
-            deps_html.push_str(&format!(
-                r#"<div class="small" style="margin:3px 0"><a href="/t/{ot}/c/{o}">{prefix}{t}</a></div>"#,
-                ot = escape_html(ot_slug),
-                o = escape_html(oid),
-                t = escape_html(&odoc.frontmatter.title),
-            ));
-        }
-    }
-
-    if deps_html.is_empty() {
-        deps_html.push_str(r#"<div class="small muted">No linked premises yet.</div>"#);
-    }
-
-    // Single quiet `+ Link premise` picker (local + cross-thread cards, excerpts/sources, shared + thread conventions)
+    // Separate link pickers: premises/sources inside Premises tab, conventions inside Notation tab
+    let mut link_premise_section = String::new();
+    let mut link_conv_section = String::new();
     if !mode.is_read_only() {
-        let mut optgroups = String::new();
+        let mut premise_optgroups = String::new();
         let existing_deps: std::collections::BTreeSet<CardKey> = doc
             .frontmatter
             .deps
@@ -1103,7 +1169,7 @@ pub fn render_claim_workbench(
             })
             .collect();
         if !dep_opts.is_empty() {
-            optgroups.push_str(&format!(
+            premise_optgroups.push_str(&format!(
                 r#"<optgroup label="Upstream cards (this thread)">{dep_opts}</optgroup>"#
             ));
         }
@@ -1125,7 +1191,7 @@ pub fn render_claim_workbench(
             }
         }
         if !xdep_opts.is_empty() {
-            optgroups.push_str(&format!(
+            premise_optgroups.push_str(&format!(
                 r#"<optgroup label="Upstream cards (other threads)">{xdep_opts}</optgroup>"#
             ));
         }
@@ -1162,20 +1228,36 @@ pub fn render_claim_workbench(
             }
         }
         if !src_opts.is_empty() {
-            optgroups.push_str(&format!(
+            premise_optgroups.push_str(&format!(
                 r#"<optgroup label="Excerpts &amp; sources">{src_opts}</optgroup>"#
             ));
+        }
+
+        if !premise_optgroups.is_empty() {
+            link_premise_section = format!(
+                r#"<div class="rr-section">
+  <details>
+    <summary class="small"><a>+ Link premise or source</a></summary>
+    <form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
+      <input type="hidden" name="csrf" value="{csrf_esc}" />
+      <input type="hidden" name="op" value="add" />
+      <select name="packed" aria-label="Link premise">{premise_optgroups}</select>
+      <button type="submit">Add</button>
+    </form>
+  </details>
+</div>"#
+            );
         }
 
         let conv_opts: String = ws
             .effective_conventions(&td.slug)
             .into_iter()
             .filter(|(k, _)| !doc.frontmatter.conventions.contains(k))
-            .map(|(k, (_, is_shared, _))| {
+            .map(|(k, (cv, is_shared, _))| {
                 let lbl = if is_shared {
-                    format!("{k} [shared]")
+                    format!("{} — {k} [shared]", cv.symbol)
                 } else {
-                    k.clone()
+                    format!("{} — {k}", cv.symbol)
                 };
                 format!(
                     r#"<option value="conventions:{k}">{lbl}</option>"#,
@@ -1185,43 +1267,120 @@ pub fn render_claim_workbench(
             })
             .collect();
         if !conv_opts.is_empty() {
-            optgroups.push_str(&format!(
-                r#"<optgroup label="Conventions">{conv_opts}</optgroup>"#
-            ));
-        }
-
-        if !optgroups.is_empty() {
-            deps_html.push_str(&format!(
-                r#"<details style="margin-top:10px">
-  <summary class="small" style="cursor:pointer;color:var(--link)">+ Link premise</summary>
-  <form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
-    <input type="hidden" name="csrf" value="{csrf_esc}" />
-    <input type="hidden" name="op" value="add" />
-    <select name="packed" aria-label="Link premise">{optgroups}</select>
-    <button type="submit">Add</button>
-  </form>
-</details>"#
-            ));
+            link_conv_section = format!(
+                r#"<div class="rr-section">
+  <details>
+    <summary class="small"><a>+ Link convention</a></summary>
+    <form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
+      <input type="hidden" name="csrf" value="{csrf_esc}" />
+      <input type="hidden" name="op" value="add" />
+      <select name="packed" aria-label="Link convention">{conv_opts}</select>
+      <button type="submit">Add</button>
+    </form>
+  </details>
+</div>"#
+            );
         }
     }
+
+    let audit_count =
+        doc.frontmatter.checks.len() + usize::from(ev.and_then(|e| e.referee.as_ref()).is_some());
+    let premises_count =
+        doc.frontmatter.deps.len() + doc.frontmatter.sources.len() + downstream_count;
+    let notation_count = doc.frontmatter.conventions.len();
+    let audit_dot = if st.has_failed_check
+        || st.statement_lock_broken
+        || ev
+            .and_then(|e| e.referee.as_ref())
+            .is_some_and(|r| r.verdict == RefereeVerdict::Fail || r.verdict == RefereeVerdict::Gap)
+    {
+        r#"<span class="rr-dot error"></span>"#
+    } else if !blocker_items.is_empty() || st.referee_stale {
+        r#"<span class="rr-dot warning"></span>"#
+    } else {
+        ""
+    };
+    let default_tab =
+        if doc.frontmatter.kind == CardKind::Definition && doc.frontmatter.checks.is_empty() {
+            "premises"
+        } else {
+            "audit"
+        };
+    let audit_active = if default_tab == "audit" {
+        " active"
+    } else {
+        ""
+    };
+    let premises_active = if default_tab == "premises" {
+        " active"
+    } else {
+        ""
+    };
+    let audit_count_html = if audit_count > 0 {
+        format!(r#"<span class="rr-tab-count">{audit_count}</span>"#)
+    } else {
+        String::new()
+    };
 
     let right_rail = format!(
         r#"<aside class="right-rail">
   {blockers_block}
   {actions_block}
-  <div class="rail-block">
-    <h2>Bound checks</h2>
-    {checks_html}
+  <div class="rr-tabs" role="tablist" aria-label="Card inspector" data-default-tab="{default_tab}" data-card-kind="{kind}">
+    <button type="button" role="tab" class="rr-tab{audit_active}" data-rr-tab="audit" aria-selected="{audit_sel}" onclick="setRightRailTab('audit')">Audit{audit_count_html}{audit_dot}</button>
+    <button type="button" role="tab" class="rr-tab{premises_active}" data-rr-tab="premises" aria-selected="{prem_sel}" onclick="setRightRailTab('premises')">Premises<span class="rr-tab-count">{premises_count}</span></button>
+    <button type="button" role="tab" class="rr-tab" data-rr-tab="notation" aria-selected="false" onclick="setRightRailTab('notation')">Notation<span class="rr-tab-count">{notation_count}</span></button>
   </div>
-  <div class="rail-block">
-    <h2>Referee &amp; sign-off</h2>
-    {ref_html}
+  <div class="rr-body">
+    <div class="rr-panel{audit_active}" data-rr-panel="audit">
+      <div class="rr-section">
+        <div class="rr-head-row"><h2>Bound checks</h2><span class="tabular">{nc}</span></div>
+        {checks_html}
+      </div>
+      <div class="rr-section">
+        <div class="rr-head-row"><h2>Referee &amp; sign-off</h2></div>
+        {ref_html}
+      </div>
+    </div>
+    <div class="rr-panel{premises_active}" data-rr-panel="premises">
+      <div class="rr-section">
+        <div class="rr-head-row"><h2>Upstream cards</h2><span class="tabular">{nd}</span></div>
+        {upstream_html}
+      </div>
+      <div class="rr-section">
+        <div class="rr-head-row"><h2>Cited sources &amp; excerpts</h2><span class="tabular">{ns}</span></div>
+        {sources_html}
+      </div>
+      <div class="rr-section">
+        <div class="rr-head-row"><h2>Used by (staled on edit)</h2><span class="tabular">{nu}</span></div>
+        {downstream_html}
+      </div>
+      {link_premise_section}
+    </div>
+    <div class="rr-panel" data-rr-panel="notation">
+      <div class="rr-section">
+        <div class="rr-head-row"><h2>Linked notation</h2><a href="/t/{slug}/ledger">Full ledger &rarr;</a></div>
+        {notation_html}
+      </div>
+      {link_conv_section}
+    </div>
   </div>
-  <div class="rail-block">
-    <h2>Premises &amp; impact</h2>
-    {deps_html}
-  </div>
-</aside>"#
+</aside>"#,
+        kind = doc.frontmatter.kind,
+        audit_sel = if default_tab == "audit" {
+            "true"
+        } else {
+            "false"
+        },
+        prem_sel = if default_tab == "premises" {
+            "true"
+        } else {
+            "false"
+        },
+        nc = doc.frontmatter.checks.len(),
+        nd = doc.frontmatter.deps.len(),
+        ns = doc.frontmatter.sources.len(),
+        nu = downstream_count,
     );
 
     let body_inner =

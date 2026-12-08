@@ -866,7 +866,7 @@ pub fn init_workspace_with_options(root: &Path, opts: &InitOptions) -> Result<In
     if !gitignore.exists() {
         fs::write(
             &gitignore,
-            ".direnv/\n.autocrank-worktrees/\nlibrary/blobs/\nlibrary/cache/\n.env\n.env.*\ndrivers.toml\nresult\nresult-*\nsite/\n.DS_Store\nThumbs.db\n.venv/\n*.pyc\n__pycache__/\n.lake/\n*.aux\n*.log\n*.out\n*.fls\n*.fdb_latexmk\n*.synctex.gz\n*.toc\n*.bbl\n*.blg\n*.tmp\n",
+            ".direnv/\n.autocrank/\n.autocrank-worktrees/\nlibrary/blobs/\nlibrary/cache/\n.env\n.env.*\ndrivers.toml\nresult\nresult-*\nsite/\n.DS_Store\nThumbs.db\n.venv/\n*.pyc\n__pycache__/\n.lake/\n*.aux\n*.log\n*.out\n*.fls\n*.fdb_latexmk\n*.synctex.gz\n*.toc\n*.bbl\n*.blg\n*.tmp\n",
         )?;
     }
     fs::create_dir_all(root.join("library").join("excerpts"))?;

@@ -169,7 +169,9 @@ class SimpleCDPClient:
 GEOMETRY_JS = r"""
 (() => {
   const vw = window.innerWidth;
+  const vh = window.innerHeight;
   const sw = document.documentElement.scrollWidth;
+  const sh = document.documentElement.scrollHeight;
   const overflows = [];
   const containers = document.querySelectorAll('.pop-menu, .left-rail, .right-rail');
   for (const c of containers) {
@@ -196,8 +198,11 @@ GEOMETRY_JS = r"""
   const centerWidth = center ? Math.round(center.getBoundingClientRect().width) : null;
   return {
     vw,
+    vh,
     sw,
+    sh,
     pageOverflow: sw > vw + 1,
+    verticalOverflow: vw > 820 && sh > vh + 1,
     navOverflow,
     centerWidth,
     containerOverflows: overflows,
@@ -309,6 +314,7 @@ def main() -> int:
             ("notes-tex", "/t/spectral-gap/notes?file=spectral-gap-draft.tex", None),
             ("library-excerpt", "/library/ausoni-2009/e/theorem-1-1", None),
             ("ledger", "/t/spectral-gap/ledger", None),
+            ("settings", "/settings?t=spectral-gap&section=local", None),
         ]
         viewports = [
             ("1440x900", 1440, 900),
@@ -364,6 +370,8 @@ def main() -> int:
                     page_fail = []
                     if geom.get("pageOverflow"):
                         page_fail.append(f"page overflow scrollWidth={geom.get('sw')} > vw={geom.get('vw')}")
+                    if geom.get("verticalOverflow"):
+                        page_fail.append(f"vertical viewport leak scrollHeight={geom.get('sh')} > vh={geom.get('vh')}")
                     if geom.get("navOverflow"):
                         page_fail.append("topbar nav has horizontal overflow/scrollbar")
                     if geom.get("centerWidth") is not None and geom["centerWidth"] < 300:
@@ -378,7 +386,7 @@ def main() -> int:
                         page_fail.append(f"js errors: {js_errors}")
 
                     status_lbl = "PASS" if not page_fail else "FAIL"
-                    print(f"[{status_lbl}] {tag:34s} sw={geom.get('sw')}/{geom.get('vw')}")
+                    print(f"[{status_lbl}] {tag:34s} sw={geom.get('sw')}/{geom.get('vw')} sh={geom.get('sh')}/{geom.get('vh')}")
                     if page_fail:
                         for f in page_fail:
                             print(f"       -> {f}")
@@ -386,8 +394,8 @@ def main() -> int:
 
                     # Capture PNG screenshots for primary pages (all dark + light 1440 workbench/routes)
                     should_snap = (
-                        theme == "dark" and name in ("workbench", "graph", "routes-popover", "notes-tex", "library-excerpt")
-                    ) or (theme == "light" and vp_name == "1440x900" and name in ("workbench", "graph"))
+                        theme == "dark" and name in ("workbench", "graph", "routes-popover", "notes-tex", "library-excerpt", "settings")
+                    ) or (theme == "light" and vp_name == "1440x900" and name in ("workbench", "graph", "settings"))
                     if should_snap:
                         shot = cdp.call("Page.captureScreenshot", {"format": "png"})
                         png_path = out_dir / f"{tag}.png"

@@ -247,7 +247,8 @@ pub fn render_notes_workbench(
                     f = escape_html(&note.slug),
                 )
             } else {
-                let default_ref = ws.config.default_referee_driver.as_deref().unwrap_or("");
+                let eff = crate::settings::load_effective_settings(ws);
+                let default_ref = eff.default_referee_driver.as_deref().unwrap_or("");
                 let opts: String = runnable
                     .iter()
                     .map(|(name, _)| {
@@ -340,7 +341,7 @@ pub fn render_notes_workbench(
     {flash_html}
     <div class="center-body">{center_main}</div>
   </section>
-  <aside class="right-rail">
+  <aside class="right-rail rr-pad">
     {job_stream_html}
     {manuscript_block}
     {promote_block}

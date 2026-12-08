@@ -223,7 +223,7 @@ fn verify_mutation(
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    use handlers::{cook, ledger, library, notes, routes, sync, workbench};
+    use handlers::{cook, ledger, library, notes, routes, settings, sync, workbench};
 
     let read_routes = Router::new()
         .route("/", get(workbench::index_redirect))
@@ -357,6 +357,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/sync/run", post(sync::sync_run_handler))
             .route("/sync/resolve", post(sync::sync_resolve_handler))
             .route("/sync/abort", post(sync::sync_abort_handler))
+            .route("/settings", get(settings::settings_page_handler))
+            .route(
+                "/settings/local",
+                post(settings::save_local_settings_handler),
+            )
+            .route("/settings/driver", post(settings::save_driver_handler))
+            .route(
+                "/settings/workspace",
+                post(settings::save_workspace_settings_handler),
+            )
+            .route("/settings/runner", post(settings::save_runner_handler))
+            .route(
+                "/settings/thread",
+                post(settings::save_thread_settings_handler),
+            )
     };
 
     router

@@ -3,6 +3,7 @@ pub(super) mod ledger;
 pub(super) mod library;
 pub(super) mod notes;
 pub(super) mod routes;
+pub(super) mod settings;
 pub(super) mod sync;
 pub(super) mod workbench;
 

@@ -1,4 +1,4 @@
-use super::shell::{AccessMode, page_shell};
+use super::shell::{AccessMode, inline_wordmark_svg, page_shell};
 use crate::markdown::escape_html;
 use crate::workspace::{ThreadData, Workspace};
 
@@ -1077,38 +1077,27 @@ git push -u origin main</pre>
     } else {
         ""
     };
+    let global_s = crate::settings::load_global_settings();
+    let eff_theme = crate::settings::normalize_theme(global_s.theme.as_deref())
+        .unwrap_or_else(|| theme_attr.to_string());
+    let eff_scheme = global_s.color_scheme.unwrap_or_default().as_str();
+    let wordmark_svg = inline_wordmark_svg();
 
     format!(
         r#"<!DOCTYPE html>
-<html lang="en" data-theme="{theme_attr}">
+<html lang="en" data-theme="{eff_theme}" data-color-scheme="{eff_scheme}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sync — {proj} — autocrank</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/assets/app.css" />
-  <script>
-    (function () {{
-      try {{
-        var saved = localStorage.getItem("autocrank_theme");
-        if (saved === "balmer" || saved === "default") {{
-          document.documentElement.setAttribute("data-theme", saved);
-        }}
-      }} catch (_) {{}}
-    }})();
-    function toggleAutocrankTheme() {{
-      var cur = document.documentElement.getAttribute("data-theme") || "default";
-      var next = cur === "balmer" ? "default" : "balmer";
-      document.documentElement.setAttribute("data-theme", next);
-      try {{ localStorage.setItem("autocrank_theme", next); }} catch (_) {{}}
-    }}
-  </script>
 </head>
 <body>
   <div class="app-frame">
     <header class="topbar">
       <div class="topbar-left">
-        <a href="/" class="brand" aria-label="autocrank"><img src="/assets/wordmark.svg" alt="autocrank" class="brand-logo" /></a>
+        <a href="/" class="brand" aria-label="autocrank">{wordmark_svg}</a>
         <span class="vsep"></span>
         <nav class="nav" aria-label="Main navigation">
           <a href="/">Workbench</a>
@@ -1118,10 +1107,8 @@ git push -u origin main</pre>
         </nav>
       </div>
       <div class="topbar-right small muted tabular">
-        <span>{proj}</span>
-        <span>&middot;</span>
-        <span>local</span>
-        <button type="button" id="theme-toggle" class="theme-btn" onclick="toggleAutocrankTheme()"><span class="balmer-swatch" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span class="theme-lbl">Theme</span></button>
+        <span class="topbar-meta"><span>{proj}</span><span>&middot;</span><span>local</span></span>
+        <a href="/settings" class="settings-nav-link" title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg><span class="settings-nav-label">Settings</span></a>
       </div>
     </header>
     {body_inner}

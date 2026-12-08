@@ -642,7 +642,24 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
             !html.contains(r#"method="post""#),
             "read-only page `{uri}` unexpectedly rendered a POST form"
         );
+        assert!(
+            !html.contains(r#"href="/settings"#),
+            "read-only page `{uri}` unexpectedly rendered a Settings link"
+        );
     }
+
+    // ReadOnly also hides GET /settings
+    let r_set = ro_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/settings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_set.status(), StatusCode::NOT_FOUND);
 
     // 2. Every mutating route is unregistered (404/405/403) in ReadOnly mode
     let mutating_posts = [
@@ -668,6 +685,11 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/t/t1/manuscript/verify",
         "/t/t1/compile-pdf",
         "/t/t1/cook",
+        "/settings/local",
+        "/settings/driver",
+        "/settings/workspace",
+        "/settings/runner",
+        "/settings/thread",
     ];
     for uri in mutating_posts {
         let resp = ro_app
@@ -1208,4 +1230,205 @@ async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workb
     .unwrap();
     assert!(html.contains("Sync —"));
     assert!(!html.contains("/api/version"));
+}
+
+#[tokio::test]
+async fn settings_routes_and_right_rail_tabs_work() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    create_card(root, "t1", "def1", "Setup Def", CardKind::Definition).unwrap();
+    crate::workspace::add_shared_convention(
+        root,
+        "gamma_f",
+        "\\Gamma_F",
+        "Absolute Galois group",
+        None,
+        Some("G_F in kott5".to_string()),
+    )
+    .unwrap();
+    crate::workspace::update_claim_link(root, "t1", "c1", "conventions", "gamma_f", true).unwrap();
+
+    let st = Arc::new(AppState {
+        root: root.canonicalize().unwrap(),
+        mode: AccessMode::LocalEdit,
+        csrf_token: "tok".into(),
+        allowed_hosts: vec![],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st);
+
+    // 1. All 4 Settings sections render cleanly with zero /api/version poller
+    for sec in ["local", "workspace", "thread", "env"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/settings?t=t1&section={sec}&scope=repo"))
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "settings section {sec}");
+        let html = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("if (false && typeof fetch"));
+    }
+
+    // 2. Save repo-scoped local overrides -> writes gitignored .autocrank/local.toml and reflects on workbench HTML
+    let r_local = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/local")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=balmer&color_scheme=dark&editor_default=preview",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_local.status(), StatusCode::SEE_OTHER);
+    assert!(root.join(".autocrank/local.toml").is_file());
+
+    // 3. Save workspace runner and thread mode
+    let r_run = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/runner")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&thread=t1&op=upsert&ext=jl&cmd=julia+--project=.",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_run.status(), StatusCode::SEE_OTHER);
+    let ws_after = Workspace::load(root).unwrap();
+    assert_eq!(
+        ws_after.config.runners.get("jl").map(|v| v.as_slice()),
+        Some(["julia".to_string(), "--project=.".to_string()].as_slice())
+    );
+
+    let r_th = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/thread")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&thread=t1&title=Updated+Title&question=Main+Q&mode=formal",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_th.status(), StatusCode::SEE_OTHER);
+    let ws_after2 = Workspace::load(root).unwrap();
+    assert_eq!(
+        ws_after2.threads["t1"].config.mode,
+        VerificationMode::Formal
+    );
+    assert_eq!(ws_after2.threads["t1"].config.title, "Updated Title");
+
+    // 4. Reject raw API secret in api_key_env
+    let r_sec = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/driver")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&thread=t1&scope=repo&op=upsert&name=bad&kind=openai_compat&base_url=http://127.0.0.1:11434/v1&model=m&api_key_env=sk-secret-key",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sec.status(), StatusCode::SEE_OTHER);
+    assert!(!root.join("drivers.toml").exists());
+
+    // 5. Claim workbench reflects local overrides (balmer + dark + preview) + tabbed right rail + Notation tab
+    let r_c1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_c1.status(), StatusCode::OK);
+    let c1_html = String::from_utf8(
+        r_c1.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(c1_html.contains(r#"data-theme="balmer""#));
+    assert!(c1_html.contains(r#"data-color-scheme="dark""#));
+    assert!(c1_html.contains(r#"data-editor-default="preview""#));
+    assert!(c1_html.contains(r#"data-default-tab="audit""#));
+    assert!(c1_html.contains(r#"data-rr-panel="notation""#));
+    assert!(c1_html.contains("gamma_f"));
+    assert!(!c1_html.contains("id=\"theme-toggle\""));
+
+    // 6. Definition card defaults right rail straight to Premises tab
+    let r_def = app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/def1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_def.status(), StatusCode::OK);
+    let def_html = String::from_utf8(
+        r_def
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(def_html.contains(r#"data-default-tab="premises""#));
+    assert!(def_html.contains("Definition &middot; no proof required"));
 }

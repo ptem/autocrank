@@ -251,7 +251,8 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
     let file_name = parts.last().copied().unwrap_or("");
 
     // 1. Hard blocklist (secrets, local caches, machine configs, build artifacts)
-    if file_name == ".env"
+    if norm.starts_with(".autocrank/")
+        || file_name == ".env"
         || file_name.starts_with(".env.")
         || file_name == "drivers.toml"
         || file_name == ".DS_Store"

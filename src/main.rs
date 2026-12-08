@@ -12,6 +12,7 @@ mod merkle;
 mod model;
 mod prechecks;
 mod runners;
+mod settings;
 mod sync;
 mod web;
 mod workspace;
@@ -1040,8 +1041,9 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
 
+                let eff = crate::settings::load_effective_settings(&ws);
                 let driver_name = driver
-                    .or_else(|| ws.config.default_referee_driver.clone())
+                    .or(eff.default_referee_driver)
                     .unwrap_or_else(|| "anthropic-api".into());
                 let drivers = load_drivers(&root)?;
                 let drv = drivers
@@ -1333,14 +1335,12 @@ async fn main() -> Result<()> {
                 && let Ok(drivers) = load_drivers(&root)
             {
                 println!("\nWorkspace `{}` ({}):", ws.config.name, root.display());
+                let eff = crate::settings::load_effective_settings(&ws);
                 for (role, drv_opt) in [
-                    (
-                        "default_dev_driver",
-                        ws.config.default_dev_driver.as_deref(),
-                    ),
+                    ("default_dev_driver", eff.default_dev_driver.as_deref()),
                     (
                         "default_referee_driver",
-                        ws.config.default_referee_driver.as_deref(),
+                        eff.default_referee_driver.as_deref(),
                     ),
                 ] {
                     let Some(name) = drv_opt else {
@@ -1440,11 +1440,12 @@ async fn main() -> Result<()> {
         } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
+            let eff = crate::settings::load_effective_settings(&ws);
             let dev = dev_driver
-                .or_else(|| ws.config.default_dev_driver.clone())
+                .or(eff.default_dev_driver)
                 .unwrap_or_else(|| "claude-code".into());
             let ref_d = referee_driver
-                .or_else(|| ws.config.default_referee_driver.clone())
+                .or(eff.default_referee_driver)
                 .unwrap_or_else(|| "anthropic-api".into());
             let branch = run_cook(
                 &root,
@@ -1893,8 +1894,9 @@ async fn main() -> Result<()> {
             } => {
                 let root = resolve_root(cli.root)?;
                 let ws = Workspace::load(&root)?;
+                let eff = crate::settings::load_effective_settings(&ws);
                 let drv = driver
-                    .or_else(|| ws.config.default_referee_driver.clone())
+                    .or(eff.default_referee_driver)
                     .unwrap_or_else(|| "anthropic-api".into());
                 let (pre, receipt) =
                     verify_manuscript(&ws, &thread, &path, &drv, skip_prechecks).await?;

@@ -102,21 +102,36 @@ pub async fn sync_page_handler(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    const AUTO_CHECK_COOLDOWN_SECS: i64 = 60;
-    let now = Utc::now().timestamp();
-    let fetch_stale = status
-        .last_fetch_unix
-        .map(|ts| now - ts >= AUTO_CHECK_COOLDOWN_SECS)
-        .unwrap_or(true);
-    let probe_stale = last_probe
+    let auto_check_secs = loaded_ws
         .as_ref()
-        .map(|p| now - p.checked_unix >= AUTO_CHECK_COOLDOWN_SECS)
-        .unwrap_or(true);
-    let auto_check_needed = status.is_git_repo
-        && status.has_origin
-        && !status.in_merge_conflict
-        && fetch_stale
-        && probe_stale;
+        .map(crate::settings::load_effective_settings)
+        .map(|s| s.sync_auto_check_secs)
+        .unwrap_or_else(|| {
+            let global = crate::settings::load_global_settings();
+            let repo = crate::settings::load_repo_settings(&state.root);
+            repo.sync_auto_check_secs
+                .or(global.sync_auto_check_secs)
+                .unwrap_or(crate::settings::DEFAULT_SYNC_AUTO_CHECK_SECS)
+        });
+    let now = Utc::now().timestamp();
+    let auto_check_needed = if auto_check_secs == 0 {
+        false
+    } else {
+        let cooldown = auto_check_secs as i64;
+        let fetch_stale = status
+            .last_fetch_unix
+            .map(|ts| now - ts >= cooldown)
+            .unwrap_or(true);
+        let probe_stale = last_probe
+            .as_ref()
+            .map(|p| now - p.checked_unix >= cooldown)
+            .unwrap_or(true);
+        status.is_git_repo
+            && status.has_origin
+            && !status.in_merge_conflict
+            && fetch_stale
+            && probe_stale
+    };
 
     Html(views::render_sync_page(
         loaded_ws.as_ref().zip(active_thread),

@@ -25,8 +25,9 @@ pub fn render_runs_page(
     }
 
     let runnable = runnable_drivers(drivers);
-    let default_dev = ws.config.default_dev_driver.as_deref().unwrap_or("");
-    let default_ref = ws.config.default_referee_driver.as_deref().unwrap_or("");
+    let eff = crate::settings::load_effective_settings(ws);
+    let default_dev = eff.default_dev_driver.as_deref().unwrap_or("");
+    let default_ref = eff.default_referee_driver.as_deref().unwrap_or("");
     let mut cli_opts = String::new();
     let mut ref_opts = String::new();
     for (name, cfg) in &runnable {

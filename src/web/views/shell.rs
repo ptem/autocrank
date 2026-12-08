@@ -52,6 +52,16 @@ fn katex_macros_json(ws: &Workspace, td: &ThreadData) -> String {
         .replace("</", "<\\/")
 }
 
+pub(super) fn inline_wordmark_svg() -> String {
+    let raw = crate::web::assets::WORDMARK_SVG_STR;
+    let without_defs = if let (Some(a), Some(b)) = (raw.find("<defs>"), raw.find("</defs>")) {
+        format!("{}{}", &raw[..a], &raw[b + "</defs>".len()..])
+    } else {
+        raw.to_string()
+    };
+    without_defs.replacen("<svg ", r#"<svg class="brand-logo" "#, 1)
+}
+
 pub fn page_shell(
     ws: &Workspace,
     active_thread: &ThreadData,
@@ -148,19 +158,35 @@ pub fn page_shell(
     };
 
     let macros_json = katex_macros_json(ws, active_thread);
-    let initial_theme = match ws
-        .config
-        .theme
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-    {
-        Some(ref t) if t == "balmer" => "balmer",
-        _ => "default",
+    let (initial_theme, color_scheme, editor_default) = if mode.is_read_only() {
+        let th = crate::settings::normalize_theme(ws.config.theme.as_deref())
+            .unwrap_or_else(|| "default".to_string());
+        (th, "system", "auto")
+    } else {
+        let eff = crate::settings::load_effective_settings(ws);
+        (
+            eff.theme,
+            eff.color_scheme.as_str(),
+            eff.editor_default.as_str(),
+        )
+    };
+    let wordmark_svg = inline_wordmark_svg();
+    let settings_nav = if mode.is_read_only() {
+        String::new()
+    } else {
+        let set_cls = if active_tab == "settings" {
+            "active"
+        } else {
+            ""
+        };
+        format!(
+            r#"<a href="/settings?t={slug_esc}" class="settings-nav-link {set_cls}" title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg><span class="settings-nav-label">Settings</span></a>"#
+        )
     };
 
     format!(
         r#"<!DOCTYPE html>
-<html lang="en" data-theme="{initial_theme}">
+<html lang="en" data-theme="{initial_theme}" data-color-scheme="{color_scheme}" data-editor-default="{editor_default}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -168,16 +194,6 @@ pub fn page_shell(
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
-  <script>
-    (function () {{
-      try {{
-        var saved = localStorage.getItem("autocrank_theme");
-        if (saved === "balmer" || saved === "default") {{
-          document.documentElement.setAttribute("data-theme", saved);
-        }}
-      }} catch (_) {{}}
-    }})();
-  </script>
   <link rel="stylesheet" href="/assets/katex.min.css" />
   <link rel="stylesheet" href="/assets/app.css" />
   <script src="/assets/htmx.min.js" defer></script>
@@ -216,6 +232,11 @@ pub fn page_shell(
     function applyResponsiveViewMode() {{
       var ws = document.getElementById("split-ws");
       if (!ws || ws.hasAttribute("data-readonly") || window.AUTOCRANK_MANUAL_MODE) return;
+      var pref = document.documentElement.getAttribute("data-editor-default") || "auto";
+      if (pref === "preview" || pref === "split") {{
+        setViewMode(pref, false);
+        return;
+      }}
       setViewMode(window.innerWidth >= 1720 ? "split" : "preview", false);
     }}
     function applyRailState(side, hidden, persist) {{
@@ -231,20 +252,38 @@ pub fn page_shell(
         try {{ localStorage.setItem("autocrank_hide_" + side, hidden ? "1" : "0"); }} catch (_) {{}}
       }}
     }}
-    function syncThemeButton() {{
-      var cur = document.documentElement.getAttribute("data-theme") || "default";
-      var btn = document.getElementById("theme-toggle");
-      if (!btn) return;
-      var lbl = btn.querySelector(".theme-lbl");
-      if (lbl) lbl.textContent = cur === "balmer" ? "Balmer" : "Default";
-      btn.setAttribute("aria-pressed", cur === "balmer" ? "true" : "false");
+    function setRightRailTab(tab, persist) {{
+      var bar = document.querySelector(".rr-tabs");
+      if (!bar) return;
+      var target = document.querySelector(".rr-panel[data-rr-panel='" + tab + "']");
+      if (!target) return;
+      document.querySelectorAll(".rr-tab[data-rr-tab]").forEach(function (b) {{
+        var active = b.getAttribute("data-rr-tab") === tab;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      }});
+      document.querySelectorAll(".rr-panel[data-rr-panel]").forEach(function (p) {{
+        p.classList.toggle("active", p.getAttribute("data-rr-panel") === tab);
+      }});
+      if (persist !== false) {{
+        try {{ sessionStorage.setItem("autocrank_rr_tab", tab); }} catch (_) {{}}
+      }}
     }}
-    function toggleAutocrankTheme() {{
-      var cur = document.documentElement.getAttribute("data-theme") || "default";
-      var next = cur === "balmer" ? "default" : "balmer";
-      document.documentElement.setAttribute("data-theme", next);
-      try {{ localStorage.setItem("autocrank_theme", next); }} catch (_) {{}}
-      syncThemeButton();
+    function initRightRailTabs() {{
+      var bar = document.querySelector(".rr-tabs");
+      if (!bar) return;
+      var defTab = bar.getAttribute("data-default-tab") || "audit";
+      var cardKind = bar.getAttribute("data-card-kind") || "claim";
+      var chosen = defTab;
+      try {{
+        var saved = sessionStorage.getItem("autocrank_rr_tab");
+        if (saved && document.querySelector(".rr-panel[data-rr-panel='" + saved + "']")) {{
+          if (!(cardKind === "definition" && saved === "audit" && defTab !== "audit")) {{
+            chosen = saved;
+          }}
+        }}
+      }} catch (_) {{}}
+      setRightRailTab(chosen, false);
     }}
     function toggleRail(side) {{
       var shell = document.querySelector(".shell-3col");
@@ -292,7 +331,7 @@ pub fn page_shell(
     function reloadPreservingScroll() {{
       try {{
         var p = document.querySelector(".ws-preview-col");
-        var r = document.querySelector(".right-rail");
+        var r = document.querySelector(".rr-body") || document.querySelector(".right-rail");
         sessionStorage.setItem("autocrank_scroll", JSON.stringify({{
           path: location.pathname + location.search,
           preview: p ? p.scrollTop : 0,
@@ -358,8 +397,8 @@ pub fn page_shell(
       }}
     }});
     document.addEventListener("DOMContentLoaded", function () {{
-      syncThemeButton();
       renderAutocrankMath(document.body);
+      initRightRailTabs();
       var isHalfScreen = window.innerWidth <= 1200 && window.innerWidth > 820;
       var shell = document.querySelector(".shell-3col");
       if (shell) {{
@@ -404,7 +443,7 @@ pub fn page_shell(
           var sc = JSON.parse(rawSc);
           if (sc && sc.path === location.pathname + location.search) {{
             var p = document.querySelector(".ws-preview-col");
-            var r = document.querySelector(".right-rail");
+            var r = document.querySelector(".rr-body") || document.querySelector(".right-rail");
             if (p && sc.preview) p.scrollTop = sc.preview;
             if (r && sc.right) r.scrollTop = sc.right;
             if (sc.win) window.scrollTo(0, sc.win);
@@ -450,7 +489,7 @@ pub fn page_shell(
   <div class="app-frame">
     <header class="topbar">
       <div class="topbar-left">
-        <a href="/t/{slug_esc}" class="brand" aria-label="autocrank"><img src="/assets/wordmark.svg" alt="autocrank" class="brand-logo" /></a>
+        <a href="/t/{slug_esc}" class="brand" aria-label="autocrank">{wordmark_svg}</a>
         <span class="vsep"></span>
         <select aria-label="Select thread" onchange="window.location='/t/' + encodeURIComponent(this.value)">
           {thread_opts}
@@ -466,10 +505,8 @@ pub fn page_shell(
         </nav>
       </div>
       <div class="topbar-right small muted tabular">
-        <span>{tmode}</span>
-        <span>&middot;</span>
-        <span>{mode_label}</span>
-        <button type="button" id="theme-toggle" class="theme-btn" onclick="toggleAutocrankTheme()" title="Switch between Default and Hydrogen Balmer spectrography theme"><span class="balmer-swatch" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span class="theme-lbl">Theme</span></button>
+        <span class="topbar-meta"><span>{tmode}</span><span>&middot;</span><span>{mode_label}</span></span>
+        {settings_nav}
       </div>
     </header>
     {ro_strip}
@@ -499,11 +536,12 @@ pub fn page_shell(
         cook_nav = cook_nav,
         new_thread_pop = new_thread_pop,
         tmode = active_thread.config.mode,
-        live_sync_enabled = if mode.is_static_export() || active_tab == "sync" {
-            "false"
-        } else {
-            "true"
-        },
+        live_sync_enabled =
+            if mode.is_static_export() || active_tab == "sync" || active_tab == "settings" {
+                "false"
+            } else {
+                "true"
+            },
         mode_label = match mode {
             AccessMode::StaticExport { .. } => "static bundle",
             AccessMode::ReadOnly => "read-only",
