@@ -418,15 +418,40 @@ pub fn build_dag_layout(
             let lane_w =
                 ((max_layer + 1).max(1) as f64 - 1.0) * COL_STEP + CARD_W + LANE_PAD_X * 2.0;
 
-            for (t_slug, td) in &ws.threads {
-                let t_cards: Vec<CardKey> = all_cards
-                    .iter()
-                    .filter(|k| &k.thread == t_slug)
-                    .cloned()
-                    .collect();
-                if t_cards.is_empty() {
-                    continue;
-                }
+            // Sort threads by topological flow (average card layer ascending) so foundational
+            // threads sit above downstream threads, minimizing long cross-lane wire crossings.
+            let mut ordered_threads: Vec<(
+                &String,
+                &crate::workspace::ThreadData,
+                Vec<CardKey>,
+                f64,
+                i32,
+            )> = ws
+                .threads
+                .iter()
+                .filter_map(|(t_slug, td)| {
+                    let t_cards: Vec<CardKey> = all_cards
+                        .iter()
+                        .filter(|k| &k.thread == t_slug)
+                        .cloned()
+                        .collect();
+                    if t_cards.is_empty() {
+                        return None;
+                    }
+                    let sum_l: f64 = t_cards.iter().map(|k| layer_of[k] as f64).sum();
+                    let avg_l = sum_l / (t_cards.len() as f64);
+                    let max_l = t_cards.iter().map(|k| layer_of[k]).max().unwrap_or(0);
+                    Some((t_slug, td, t_cards, avg_l, max_l))
+                })
+                .collect();
+            ordered_threads.sort_by(|a, b| {
+                a.3.partial_cmp(&b.3)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.4.cmp(&b.4))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+
+            for (t_slug, td, t_cards, _, _) in ordered_threads {
                 let mut cols: BTreeMap<i32, Vec<CardKey>> = BTreeMap::new();
                 for k in &t_cards {
                     cols.entry(layer_of[k]).or_default().push(k.clone());

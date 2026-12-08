@@ -4,3 +4,5 @@
 .DS_Store
 *.swp
 .agents/
+__pycache__/
+*.pyc

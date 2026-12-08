@@ -3767,6 +3767,19 @@ pub fn render_graph_page(
     } else {
         ""
     };
+    let datalist_opts: String = layout
+        .nodes
+        .iter()
+        .filter(|n| n.node_kind == "card")
+        .map(|n| {
+            format!(
+                r#"<option value="{t} ({th}/{sl})"></option>"#,
+                t = escape_html(&n.title),
+                th = escape_html(&n.thread),
+                sl = escape_html(&n.slug),
+            )
+        })
+        .collect();
 
     let body_inner = format!(
         r##"<div class="cb-shell">
@@ -3779,7 +3792,9 @@ pub fn render_graph_page(
       <span class="small muted tabular cb-stats">{cc} cards &middot; {ec} deps &middot; {bc} with blockers &middot; {fc} on frontier</span>
     </div>
     <div class="cb-toolbar-right">
-      <button type="button" id="cb-frontier-btn" aria-pressed="false" title="Highlight unblocked next-step frontier (F)">Frontier ({fc})</button>
+      <input type="search" id="cb-find" class="cb-find" list="cb-card-list" placeholder="Jump to card... (/)" aria-label="Jump to card" />
+      <datalist id="cb-card-list">{datalist_opts}</datalist>
+      <button type="button" id="cb-frontier-btn" aria-pressed="false" title="Highlight &amp; frame unblocked next-step frontier (F)">Frontier ({fc})</button>
       {src_btn}
       <div class="seg" role="group" aria-label="Zoom controls">
         <button type="button" id="cb-zoom-out" title="Zoom out">&minus;</button>
@@ -3874,21 +3889,56 @@ pub fn render_graph_page(
     if (zoomPct) zoomPct.textContent = Math.round(scale * 100) + "%";
   }}
 
-  function fitBoard() {{
+  function fitBounds(b, maxScale) {{
     var r = vp.getBoundingClientRect();
     if (!r.width || !r.height) return;
-    var b = showSources ? DATA.allBounds : DATA.cardBounds;
     var bw = Math.max(260, b.maxX - b.minX);
     var bh = Math.max(180, b.maxY - b.minY);
     var pad = 42;
-    scale = Math.min(1.15, Math.max(0.32, Math.min((r.width - pad * 2) / bw, (r.height - pad * 2) / bh)));
+    scale = Math.min(maxScale || 1.15, Math.max(0.12, Math.min((r.width - pad * 2) / bw, (r.height - pad * 2) / bh)));
     tx = (r.width - bw * scale) * 0.5 - b.minX * scale;
     ty = (r.height - bh * scale) * 0.5 - b.minY * scale;
     applyTransform();
   }}
 
+  function fitBoard() {{
+    fitBounds(showSources ? DATA.allBounds : DATA.cardBounds, 1.15);
+  }}
+
+  function fitNodeSubset(els, maxScale) {{
+    if (!els || !els.length) {{ fitBoard(); return; }}
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    els.forEach(function (el) {{
+      var x = parseFloat(el.style.left) || 0;
+      var y = parseFloat(el.style.top) || 0;
+      var w = parseFloat(el.style.width) || 248;
+      var h = parseFloat(el.style.height) || 92;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x + w > maxX) maxX = x + w;
+      if (y + h > maxY) maxY = y + h;
+    }});
+    fitBounds({{ minX: minX - 24, minY: minY - 24, maxX: maxX + 24, maxY: maxY + 24 }}, maxScale || 1.05);
+  }}
+
+  function focusNode(id) {{
+    var el = nodeById[id];
+    if (!el) return;
+    pinnedId = id;
+    frontierOnly = false;
+    if (frontierBtn) {{ frontierBtn.setAttribute("aria-pressed", "false"); frontierBtn.classList.remove("primary"); }}
+    renderHighlight();
+    var r = vp.getBoundingClientRect();
+    var x = (parseFloat(el.style.left) || 0) + (parseFloat(el.style.width) || 248) * 0.5;
+    var y = (parseFloat(el.style.top) || 0) + (parseFloat(el.style.height) || 92) * 0.5;
+    scale = Math.max(scale, 0.92);
+    tx = r.width * 0.5 - x * scale;
+    ty = r.height * 0.5 - y * scale;
+    applyTransform();
+  }}
+
   function zoomAt(factor, cx, cy) {{
-    var next = Math.min(2.2, Math.max(0.25, scale * factor));
+    var next = Math.min(2.2, Math.max(0.10, scale * factor));
     var ratio = next / scale;
     tx = cx - (cx - tx) * ratio;
     ty = cy - (cy - ty) * ratio;
@@ -4042,7 +4092,44 @@ pub fn render_graph_page(
     frontierBtn.setAttribute("aria-pressed", frontierOnly ? "true" : "false");
     frontierBtn.classList.toggle("primary", frontierOnly);
     renderHighlight();
+    if (frontierOnly) {{
+      var fEls = nodeEls.filter(function (el) {{ return el.classList.contains("is-frontier"); }});
+      if (fEls.length) fitNodeSubset(fEls, 1.0);
+    }} else {{
+      fitBoard();
+    }}
   }});
+  var findInput = document.getElementById("cb-find");
+  if (findInput) {{
+    function tryJump(q) {{
+      var ql = (q || "").trim().toLowerCase();
+      if (!ql) return;
+      var best = null;
+      Object.keys(DATA.nodes).forEach(function (id) {{
+        if (best) return;
+        var info = DATA.nodes[id];
+        if (info.kind !== "card") return;
+        var full = (info.title + " (" + info.thread + "/" + info.slug + ")").toLowerCase();
+        if (full === ql || (info.thread + "/" + info.slug).toLowerCase() === ql || info.slug.toLowerCase() === ql) {{
+          best = id;
+        }}
+      }});
+      if (!best) {{
+        Object.keys(DATA.nodes).forEach(function (id) {{
+          if (best) return;
+          var info = DATA.nodes[id];
+          if (info.kind !== "card") return;
+          var hay = (info.title + " " + info.thread + "/" + info.slug).toLowerCase();
+          if (hay.indexOf(ql) !== -1) best = id;
+        }});
+      }}
+      if (best) {{ focusNode(best); findInput.blur(); }}
+    }}
+    findInput.addEventListener("change", function () {{ tryJump(findInput.value); }});
+    findInput.addEventListener("keydown", function (ev) {{
+      if (ev.key === "Enter") {{ ev.preventDefault(); tryJump(findInput.value); }}
+    }});
+  }}
   if (sourcesBtn) sourcesBtn.addEventListener("click", function () {{
     showSources = !showSources;
     vp.setAttribute("data-show-sources", showSources ? "1" : "0");
@@ -4055,6 +4142,7 @@ pub fn render_graph_page(
     if (ev.target && /INPUT|TEXTAREA|SELECT/.test(ev.target.tagName)) return;
     if (ev.key === "Escape" && pinnedId) {{ pinnedId = null; hoveredId = null; renderHighlight(); }}
     else if (ev.key === "0") {{ fitBoard(); }}
+    else if (ev.key === "/") {{ if (findInput) {{ ev.preventDefault(); findInput.focus(); findInput.select(); }} }}
     else if (ev.key === "f" || ev.key === "F") {{ if (frontierBtn) frontierBtn.click(); }}
     else if (ev.key === "s" || ev.key === "S") {{ if (sourcesBtn) sourcesBtn.click(); }}
   }});

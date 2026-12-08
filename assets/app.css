@@ -1350,9 +1350,21 @@ pre.log-out {
 .cb-toolbar-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
+
+.cb-find {
+  width: 175px;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+
+html[data-theme="balmer"] .cb-find { border-radius: 3px; }
 
 .seg-link {
   display: inline-flex;
@@ -1460,8 +1472,8 @@ pre.log-out {
 
 .cb-edge.edge-cross   { stroke-dasharray: 6 4; }
 .cb-edge.edge-cycle   { stroke-dasharray: 4 3; stroke-width: 2.4; }
-.cb-edge.is-lit       { stroke-width: 2.75; opacity: 1 !important; }
-.cb-edge.is-dim       { opacity: 0.12 !important; }
+.cb-edge.is-lit       { stroke-width: 3; opacity: 1 !important; }
+.cb-edge.is-dim       { opacity: 0.08 !important; }
 
 .cb-arr-blocker { fill: var(--error); }
 .cb-arr-clean   { fill: var(--success); }
