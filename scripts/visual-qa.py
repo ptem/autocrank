@@ -303,6 +303,8 @@ def main() -> int:
 
         checks = [
             ("workbench", "/t/spectral-gap/c/mixing-time-corollary", None),
+            ("graph", "/t/spectral-gap/graph", None),
+            ("graph-all", "/graph", None),
             ("routes-popover", "/t/spectral-gap/routes", "document.querySelector('.wide-page details.pop-wrap')?.setAttribute('open', '')"),
             ("notes-tex", "/t/spectral-gap/notes?file=spectral-gap-draft.tex", None),
             ("library-excerpt", "/library/ausoni-2009/e/theorem-1-1", None),
@@ -384,8 +386,8 @@ def main() -> int:
 
                     # Capture PNG screenshots for primary pages (all dark + light 1440 workbench/routes)
                     should_snap = (
-                        theme == "dark" and name in ("workbench", "routes-popover", "notes-tex", "library-excerpt")
-                    ) or (theme == "light" and vp_name == "1440x900" and name == "workbench")
+                        theme == "dark" and name in ("workbench", "graph", "routes-popover", "notes-tex", "library-excerpt")
+                    ) or (theme == "light" and vp_name == "1440x900" and name in ("workbench", "graph"))
                     if should_snap:
                         shot = cdp.call("Page.captureScreenshot", {"format": "png"})
                         png_path = out_dir / f"{tag}.png"

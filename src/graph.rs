@@ -1,0 +1,1072 @@
+use crate::library::parse_source_ref;
+use crate::merkle::{CardKey, WorkspaceEvaluation, compute_next_frontier, parse_card_ref};
+use crate::model::*;
+use crate::workspace::Workspace;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub const CARD_W: f64 = 248.0;
+pub const CARD_H: f64 = 92.0;
+pub const SRC_W: f64 = 212.0;
+pub const SRC_H: f64 = 58.0;
+const COL_STEP: f64 = 332.0;
+const ROW_STEP: f64 = 114.0;
+const LANE_PAD_X: f64 = 22.0;
+const LANE_PAD_TOP: f64 = 40.0;
+const LANE_PAD_BOT: f64 = 22.0;
+const LANE_GAP: f64 = 32.0;
+const SRC_X: f64 = -294.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphScope<'a> {
+    Thread(&'a str),
+    Workspace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeSeverity {
+    /// Active blocker: Falsified, RefereeGap, Cycle, broken statement lock, failed check, or tainted/missing source.
+    Blocker,
+    /// Clean verified claim, healthy Definition, checked Example, or verified/clean source.
+    Clean,
+    /// Stale, NeedsReferee, or tainted-pass card.
+    Warn,
+    /// Untested claim or unchecked example.
+    Muted,
+}
+
+impl EdgeSeverity {
+    pub fn css_class(self) -> &'static str {
+        match self {
+            EdgeSeverity::Blocker => "edge-blocker",
+            EdgeSeverity::Clean => "edge-clean",
+            EdgeSeverity::Warn => "edge-warn",
+            EdgeSeverity::Muted => "edge-muted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphNode {
+    pub id: String,
+    /// `"card"` or `"source"`
+    pub node_kind: String,
+    pub thread: String,
+    pub slug: String,
+    pub title: String,
+    pub card_kind: Option<CardKind>,
+    pub state_label: String,
+    pub tone: BadgeTone,
+    pub short_hash: String,
+    pub href: String,
+    pub is_external: bool,
+    pub statement_locked: bool,
+    pub statement_lock_broken: bool,
+    pub check_modified_since_referee: bool,
+    pub frontier_rank: Option<usize>,
+    pub frontier_action: Option<String>,
+    pub blockers: Vec<String>,
+    pub layer: i32,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub severity: EdgeSeverity,
+    pub is_cross_thread: bool,
+    pub is_cycle: bool,
+    pub is_source: bool,
+    pub path_d: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadLane {
+    pub slug: String,
+    pub title: String,
+    pub mode: String,
+    pub card_count: usize,
+    pub clean_count: usize,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DagLayout {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub lanes: Vec<ThreadLane>,
+    /// Transitive upstream ancestors (`node_id -> [ancestor_id, ...]`)
+    pub upstream: BTreeMap<String, Vec<String>>,
+    /// Transitive downstream blast radius (`node_id -> [descendant_id, ...]`)
+    pub downstream: BTreeMap<String, Vec<String>>,
+    pub card_count: usize,
+    pub source_count: usize,
+    pub edge_count: usize,
+    pub blocker_count: usize,
+    pub frontier_count: usize,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+fn card_node_id(thread: &str, card: &str) -> String {
+    format!("card:{thread}/{card}")
+}
+
+fn source_node_id(raw_ref: &str) -> String {
+    format!("src:{raw_ref}")
+}
+
+fn card_severity(st: &DerivedClaimState) -> EdgeSeverity {
+    if st.statement_lock_broken
+        || st.has_failed_check
+        || matches!(
+            st.state,
+            EpistemicState::Falsified | EpistemicState::Cycle | EpistemicState::RefereeGap
+        )
+    {
+        EdgeSeverity::Blocker
+    } else if st.is_clean_green
+        || (st.state == EpistemicState::RefereedPass && st.taints.is_empty())
+        || (st.state == EpistemicState::Definition && st.taints.is_empty())
+        || (st.state == EpistemicState::Example
+            && st.taints.is_empty()
+            && st.label.contains("checked"))
+    {
+        EdgeSeverity::Clean
+    } else if matches!(
+        st.state,
+        EpistemicState::Stale | EpistemicState::NeedsReferee
+    ) || !st.taints.is_empty()
+        || st.check_modified_since_referee
+    {
+        EdgeSeverity::Warn
+    } else {
+        EdgeSeverity::Muted
+    }
+}
+
+fn kind_sort_rank(k: CardKind) -> u8 {
+    match k {
+        CardKind::Definition => 0,
+        CardKind::Claim => 1,
+        CardKind::Example => 2,
+    }
+}
+
+fn bezier_path(from: &GraphNode, to: &GraphNode, is_cycle: bool) -> String {
+    let x1 = from.x + from.w;
+    let y1 = from.y + from.h * 0.5;
+    let x2 = to.x;
+    let y2 = to.y + to.h * 0.5;
+
+    if is_cycle || x2 <= x1 + 8.0 {
+        // Arc cleanly over the top for back-edges / cycles so they never slice across card text.
+        let top_y = y1.min(y2) - 56.0;
+        let cx1 = x1 + 48.0;
+        let cx2 = x2 - 48.0;
+        format!("M {x1:.1} {y1:.1} C {cx1:.1} {top_y:.1}, {cx2:.1} {top_y:.1}, {x2:.1} {y2:.1}")
+    } else {
+        let dx = (x2 - x1).max(40.0) * 0.45;
+        let cx1 = x1 + dx;
+        let cx2 = x2 - dx;
+        format!("M {x1:.1} {y1:.1} C {cx1:.1} {y1:.1}, {cx2:.1} {y2:.1}, {x2:.1} {y2:.1}")
+    }
+}
+
+/// Build a deterministic, crossing-minimized layered topological DAG layout for the Crank Board.
+/// Pure Rust, zero external JS layout dependencies; identical layout in live server & static exports.
+pub fn build_dag_layout(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    scope: GraphScope<'_>,
+) -> DagLayout {
+    // 1. Collect in-scope card keys (active cards; in Thread scope, also include 1-hop cross-thread
+    //    neighbors as external portal cards so cross-thread dependencies remain visible).
+    let mut primary_cards: BTreeSet<CardKey> = BTreeSet::new();
+    let mut external_cards: BTreeSet<CardKey> = BTreeSet::new();
+
+    match scope {
+        GraphScope::Workspace => {
+            for (t_slug, td) in &ws.threads {
+                for (cid, doc) in &td.claims {
+                    if doc.frontmatter.lifecycle == Lifecycle::Active {
+                        primary_cards.insert(CardKey::new(t_slug, cid));
+                    }
+                }
+            }
+        }
+        GraphScope::Thread(slug) => {
+            if let Some(td) = ws.threads.get(slug) {
+                for (cid, doc) in &td.claims {
+                    if doc.frontmatter.lifecycle == Lifecycle::Active {
+                        primary_cards.insert(CardKey::new(slug, cid));
+                    }
+                }
+                // Include cross-thread upstream deps of this thread's active cards
+                for cid in primary_cards
+                    .iter()
+                    .map(|k| k.card.clone())
+                    .collect::<Vec<_>>()
+                {
+                    if let Some(doc) = td.claims.get(&cid) {
+                        for raw_dep in &doc.frontmatter.deps {
+                            let (dt, dc) = parse_card_ref(slug, raw_dep);
+                            let dk = CardKey::new(dt, dc);
+                            if dt != slug
+                                && ws
+                                    .threads
+                                    .get(dt)
+                                    .is_some_and(|ot| ot.claims.contains_key(dc))
+                            {
+                                external_cards.insert(dk);
+                            }
+                        }
+                    }
+                }
+                // Include cross-thread downstream cards that depend on this thread's active cards
+                for (ot_slug, otd) in &ws.threads {
+                    if ot_slug == slug {
+                        continue;
+                    }
+                    for (ocid, odoc) in &otd.claims {
+                        if odoc.frontmatter.lifecycle != Lifecycle::Active {
+                            continue;
+                        }
+                        if odoc.frontmatter.deps.iter().any(|raw| {
+                            let (dt, dc) = parse_card_ref(ot_slug, raw);
+                            dt == slug && primary_cards.contains(&CardKey::new(dt, dc))
+                        }) {
+                            external_cards.insert(CardKey::new(ot_slug, ocid));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_cards: BTreeSet<CardKey> = primary_cards.clone();
+    all_cards.extend(external_cards.iter().cloned());
+
+    // 2. Compute frontier ranks (using the exact same deterministic `compute_next_frontier`).
+    let thread_filter = match scope {
+        GraphScope::Thread(slug) => Some(slug),
+        GraphScope::Workspace => None,
+    };
+    let frontier = compute_next_frontier(ws, ws_eval, thread_filter);
+    let mut frontier_map: BTreeMap<CardKey, (usize, String)> = BTreeMap::new();
+    for (idx, item) in frontier.iter().enumerate() {
+        frontier_map.insert(
+            CardKey::new(&item.thread, &item.card),
+            (idx + 1, item.suggested_action.clone()),
+        );
+    }
+
+    // 3. Build directed card edges `u -> v` (v depends on u).
+    let mut preds: BTreeMap<CardKey, BTreeSet<CardKey>> = BTreeMap::new();
+    let mut succs: BTreeMap<CardKey, BTreeSet<CardKey>> = BTreeMap::new();
+    for k in &all_cards {
+        preds.entry(k.clone()).or_default();
+        succs.entry(k.clone()).or_default();
+    }
+    let mut raw_card_edges: Vec<(CardKey, CardKey)> = Vec::new();
+    for k in &all_cards {
+        if let Some(doc) = ws
+            .threads
+            .get(&k.thread)
+            .and_then(|t| t.claims.get(&k.card))
+        {
+            for raw_dep in &doc.frontmatter.deps {
+                let (dt, dc) = parse_card_ref(&k.thread, raw_dep);
+                let u = CardKey::new(dt, dc);
+                if all_cards.contains(&u)
+                    && u != *k
+                    && preds.entry(k.clone()).or_default().insert(u.clone())
+                {
+                    succs.entry(u.clone()).or_default().insert(k.clone());
+                    raw_card_edges.push((u, k.clone()));
+                }
+            }
+        }
+    }
+
+    // 4. Deterministic cycle-safe topological ordering & longest-path layer assignment.
+    //    Kahn's algorithm; if a cycle leaves remaining nodes, break cleanly at the smallest key.
+    let mut indeg: BTreeMap<CardKey, usize> = all_cards
+        .iter()
+        .map(|k| (k.clone(), preds[k].len()))
+        .collect();
+    let mut topo: Vec<CardKey> = Vec::with_capacity(all_cards.len());
+    let mut placed: BTreeSet<CardKey> = BTreeSet::new();
+    let mut back_edges: BTreeSet<(CardKey, CardKey)> = BTreeSet::new();
+
+    while topo.len() < all_cards.len() {
+        let ready: Vec<CardKey> = indeg
+            .iter()
+            .filter(|(k, d)| **d == 0 && !placed.contains(*k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if let Some(next_key) = ready.into_iter().next() {
+            placed.insert(next_key.clone());
+            topo.push(next_key.clone());
+            for v in &succs[&next_key] {
+                if let Some(d) = indeg.get_mut(v)
+                    && *d > 0
+                {
+                    *d -= 1;
+                }
+            }
+        } else {
+            // Cycle present: deterministically pick the lexicographically smallest unplaced node,
+            // mark incoming edges from unplaced nodes as cycle back-edges, and continue.
+            let Some(break_key) = all_cards.iter().find(|k| !placed.contains(*k)).cloned() else {
+                break;
+            };
+            for u in &preds[&break_key] {
+                if !placed.contains(u) {
+                    back_edges.insert((u.clone(), break_key.clone()));
+                }
+            }
+            placed.insert(break_key.clone());
+            topo.push(break_key.clone());
+            for v in &succs[&break_key] {
+                if let Some(d) = indeg.get_mut(v)
+                    && *d > 0
+                {
+                    *d -= 1;
+                }
+            }
+        }
+    }
+
+    let mut layer_of: BTreeMap<CardKey, i32> = BTreeMap::new();
+    for k in &topo {
+        let mut l = 0i32;
+        for u in &preds[k] {
+            if back_edges.contains(&(u.clone(), k.clone())) {
+                continue;
+            }
+            if let Some(&ul) = layer_of.get(u) {
+                l = l.max(ul + 1);
+            }
+        }
+        layer_of.insert(k.clone(), l);
+    }
+
+    let max_layer = layer_of.values().copied().max().unwrap_or(0);
+
+    // 5. Assign coordinates:
+    //    - Workspace scope: horizontal swimlanes per thread (globally aligned by `layer_of`),
+    //      with 3 barycenter sweeps per (thread, layer) bucket to minimize crossings.
+    //    - Thread scope: single clean canvas with 3 global barycenter sweeps across layers.
+    let mut pos_of: BTreeMap<CardKey, (f64, f64)> = BTreeMap::new();
+    let mut lanes: Vec<ThreadLane> = Vec::new();
+
+    match scope {
+        GraphScope::Thread(_) => {
+            let mut cols: BTreeMap<i32, Vec<CardKey>> = BTreeMap::new();
+            for k in &all_cards {
+                cols.entry(layer_of[k]).or_default().push(k.clone());
+            }
+            for vec in cols.values_mut() {
+                vec.sort_by(|a, b| {
+                    let ext_a = external_cards.contains(a);
+                    let ext_b = external_cards.contains(b);
+                    let ka = ws
+                        .threads
+                        .get(&a.thread)
+                        .and_then(|t| t.claims.get(&a.card))
+                        .map(|d| kind_sort_rank(d.frontmatter.kind))
+                        .unwrap_or(1);
+                    let kb = ws
+                        .threads
+                        .get(&b.thread)
+                        .and_then(|t| t.claims.get(&b.card))
+                        .map(|d| kind_sort_rank(d.frontmatter.kind))
+                        .unwrap_or(1);
+                    ext_a
+                        .cmp(&ext_b)
+                        .then_with(|| ka.cmp(&kb))
+                        .then_with(|| a.cmp(b))
+                });
+            }
+            barycenter_order(&mut cols, &preds, &succs, &back_edges, 3);
+
+            let max_rows = cols.values().map(|v| v.len()).max().unwrap_or(1);
+            let total_h = (max_rows as f64) * ROW_STEP;
+            for (l, keys) in &cols {
+                let col_h = (keys.len() as f64) * ROW_STEP;
+                let y_offset = (total_h - col_h) * 0.5;
+                let x = (*l as f64) * COL_STEP;
+                for (row_idx, k) in keys.iter().enumerate() {
+                    let y = y_offset + (row_idx as f64) * ROW_STEP;
+                    pos_of.insert(k.clone(), (x, y));
+                }
+            }
+        }
+        GraphScope::Workspace => {
+            let mut lane_y = 0.0f64;
+            let lane_w =
+                ((max_layer + 1).max(1) as f64 - 1.0) * COL_STEP + CARD_W + LANE_PAD_X * 2.0;
+
+            for (t_slug, td) in &ws.threads {
+                let t_cards: Vec<CardKey> = all_cards
+                    .iter()
+                    .filter(|k| &k.thread == t_slug)
+                    .cloned()
+                    .collect();
+                if t_cards.is_empty() {
+                    continue;
+                }
+                let mut cols: BTreeMap<i32, Vec<CardKey>> = BTreeMap::new();
+                for k in &t_cards {
+                    cols.entry(layer_of[k]).or_default().push(k.clone());
+                }
+                for vec in cols.values_mut() {
+                    vec.sort_by(|a, b| {
+                        let ka = td
+                            .claims
+                            .get(&a.card)
+                            .map(|d| kind_sort_rank(d.frontmatter.kind))
+                            .unwrap_or(1);
+                        let kb = td
+                            .claims
+                            .get(&b.card)
+                            .map(|d| kind_sort_rank(d.frontmatter.kind))
+                            .unwrap_or(1);
+                        ka.cmp(&kb).then_with(|| a.card.cmp(&b.card))
+                    });
+                }
+                barycenter_order(&mut cols, &preds, &succs, &back_edges, 3);
+
+                let max_rows = cols.values().map(|v| v.len()).max().unwrap_or(1);
+                let inner_h = (max_rows as f64 - 1.0) * ROW_STEP + CARD_H;
+                let lane_h = LANE_PAD_TOP + inner_h + LANE_PAD_BOT;
+
+                let clean_count = t_cards
+                    .iter()
+                    .filter(|k| {
+                        ws_eval
+                            .card(&k.thread, &k.card)
+                            .is_some_and(|st| st.is_clean_green)
+                    })
+                    .count();
+
+                for (l, keys) in &cols {
+                    let col_h = (keys.len() as f64 - 1.0) * ROW_STEP + CARD_H;
+                    let y_offset = lane_y + LANE_PAD_TOP + (inner_h - col_h) * 0.5;
+                    let x = (*l as f64) * COL_STEP;
+                    for (row_idx, k) in keys.iter().enumerate() {
+                        let y = y_offset + (row_idx as f64) * ROW_STEP;
+                        pos_of.insert(k.clone(), (x, y));
+                    }
+                }
+
+                lanes.push(ThreadLane {
+                    slug: t_slug.clone(),
+                    title: td.config.title.clone(),
+                    mode: td.config.mode.to_string(),
+                    card_count: t_cards.len(),
+                    clean_count,
+                    x: -LANE_PAD_X,
+                    y: lane_y,
+                    w: lane_w,
+                    h: lane_h,
+                });
+                lane_y += lane_h + LANE_GAP;
+            }
+        }
+    }
+
+    // 6. Materialize card GraphNodes
+    let mut nodes: Vec<GraphNode> = Vec::new();
+    let mut node_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut blocker_count = 0usize;
+
+    for k in &all_cards {
+        let Some(td) = ws.threads.get(&k.thread) else {
+            continue;
+        };
+        let Some(doc) = td.claims.get(&k.card) else {
+            continue;
+        };
+        let Some(st) = ws_eval.card(&k.thread, &k.card) else {
+            continue;
+        };
+        let (x, y) = pos_of.get(k).copied().unwrap_or((0.0, 0.0));
+        let mut blockers = Vec::new();
+        if st.statement_lock_broken {
+            blockers.push("Statement lock broken".into());
+        }
+        if st.state == EpistemicState::Falsified {
+            blockers.push("Falsified (failed check or FAIL verdict)".into());
+        } else if st.has_failed_check {
+            blockers.push("Bound check failed".into());
+        }
+        if st.state == EpistemicState::Cycle {
+            blockers.push("Circular dependency".into());
+        }
+        if st.state == EpistemicState::RefereeGap {
+            blockers.push("Open blind-referee gap".into());
+        }
+        if st.check_modified_since_referee {
+            blockers.push("Check script modified since last referee pass".into());
+        }
+        for t in &st.taints {
+            if t != "statement lock broken" && !blockers.contains(t) {
+                blockers.push(t.clone());
+            }
+        }
+        if !blockers.is_empty() && !external_cards.contains(k) {
+            blocker_count += 1;
+        }
+
+        let (frontier_rank, frontier_action) = frontier_map
+            .get(k)
+            .map(|(r, a)| (Some(*r), Some(a.clone())))
+            .unwrap_or((None, None));
+
+        let id = card_node_id(&k.thread, &k.card);
+        node_index.insert(id.clone(), nodes.len());
+        nodes.push(GraphNode {
+            id,
+            node_kind: "card".into(),
+            thread: k.thread.clone(),
+            slug: k.card.clone(),
+            title: doc.frontmatter.title.clone(),
+            card_kind: Some(doc.frontmatter.kind),
+            state_label: st.label.clone(),
+            tone: st.tone,
+            short_hash: st.short_hash.clone(),
+            href: format!("/t/{}/c/{}", k.thread, k.card),
+            is_external: external_cards.contains(k),
+            statement_locked: st.statement_locked,
+            statement_lock_broken: st.statement_lock_broken,
+            check_modified_since_referee: st.check_modified_since_referee,
+            frontier_rank,
+            frontier_action,
+            blockers,
+            layer: layer_of.get(k).copied().unwrap_or(0),
+            x,
+            y,
+            w: CARD_W,
+            h: CARD_H,
+        });
+    }
+
+    // 7. Collect cited sources / excerpts into Layer -1 (at x = SRC_X, centered near their citers).
+    let mut source_citers: BTreeMap<String, Vec<CardKey>> = BTreeMap::new();
+    for k in &all_cards {
+        if let Some(doc) = ws
+            .threads
+            .get(&k.thread)
+            .and_then(|t| t.claims.get(&k.card))
+        {
+            for raw_ref in &doc.frontmatter.sources {
+                source_citers
+                    .entry(raw_ref.clone())
+                    .or_default()
+                    .push(k.clone());
+            }
+        }
+    }
+
+    let mut src_items: Vec<(String, f64, Vec<CardKey>)> = source_citers
+        .into_iter()
+        .map(|(raw_ref, citers)| {
+            let avg_y = if citers.is_empty() {
+                0.0
+            } else {
+                let sum: f64 = citers
+                    .iter()
+                    .filter_map(|ck| pos_of.get(ck).map(|(_, y)| *y + CARD_H * 0.5))
+                    .sum();
+                sum / (citers.len() as f64) - SRC_H * 0.5
+            };
+            (raw_ref, avg_y, citers)
+        })
+        .collect();
+    src_items.sort_by(|a, b| {
+        a.1.partial_cmp(&b.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    // Prevent vertical overlap among source provenance nodes
+    let mut prev_bottom = f64::NEG_INFINITY;
+    let mut source_edges_raw: Vec<(String, CardKey, EdgeSeverity)> = Vec::new();
+    let source_count = src_items.len();
+
+    for (raw_ref, desired_y, citers) in src_items {
+        let y = if desired_y < prev_bottom + 14.0 {
+            prev_bottom + 14.0
+        } else {
+            desired_y
+        };
+        prev_bottom = y + SRC_H;
+
+        let (sid, ex_opt) = parse_source_ref(&raw_ref);
+        let first_thread = citers.first().map(|c| c.thread.as_str()).unwrap_or("");
+        let (title, state_label, tone, sev, href, blockers) = if let Some(ex) = ex_opt {
+            if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                let verified = ex_doc.frontmatter.status == ExcerptStatus::Verified;
+                let src_tainted = ws.library.index.sources.get(sid).is_some_and(|s| {
+                    s.provenance.is_tainted()
+                        && !(s.provenance == SourceProvenance::ScannedPdf && verified)
+                });
+                let mut bl = Vec::new();
+                if !verified {
+                    bl.push(format!(
+                        "{} excerpt (verify against PDF)",
+                        ex_doc.frontmatter.status.label()
+                    ));
+                }
+                if src_tainted {
+                    bl.push("Tainted source provenance".into());
+                }
+                let (tone, sev) = if !verified || src_tainted {
+                    (BadgeTone::Warning, EdgeSeverity::Blocker)
+                } else {
+                    (BadgeTone::Success, EdgeSeverity::Clean)
+                };
+                (
+                    format!("{sid}: {}", ex_doc.frontmatter.title),
+                    ex_doc.frontmatter.status.label().to_string(),
+                    tone,
+                    sev,
+                    format!("/library/{sid}/e/{ex}"),
+                    bl,
+                )
+            } else {
+                (
+                    raw_ref.clone(),
+                    "missing excerpt".into(),
+                    BadgeTone::Error,
+                    EdgeSeverity::Blocker,
+                    "/library".into(),
+                    vec![format!("Missing library excerpt `{raw_ref}`")],
+                )
+            }
+        } else if let Some(ls) = ws.library.index.sources.get(sid) {
+            let (tone, sev, bl) = if ls.provenance.is_tainted() {
+                (
+                    BadgeTone::Warning,
+                    EdgeSeverity::Blocker,
+                    vec![format!("{} source", ls.provenance.label())],
+                )
+            } else {
+                (BadgeTone::Muted, EdgeSeverity::Clean, vec![])
+            };
+            (
+                ls.citation.clone(),
+                ls.provenance.label().to_string(),
+                tone,
+                sev,
+                format!("/library/{sid}"),
+                bl,
+            )
+        } else if let Some(ts) = ws
+            .threads
+            .get(first_thread)
+            .and_then(|td| td.sources.sources.get(sid))
+        {
+            let (tone, sev, bl) = if ts.provenance.is_tainted() {
+                (
+                    BadgeTone::Warning,
+                    EdgeSeverity::Blocker,
+                    vec![format!("{} source", ts.provenance.label())],
+                )
+            } else {
+                (BadgeTone::Muted, EdgeSeverity::Clean, vec![])
+            };
+            (
+                ts.citation.clone(),
+                ts.provenance.label().to_string(),
+                tone,
+                sev,
+                format!("/t/{first_thread}/ledger"),
+                bl,
+            )
+        } else {
+            (
+                raw_ref.clone(),
+                "undefined source".into(),
+                BadgeTone::Error,
+                EdgeSeverity::Blocker,
+                "/library".into(),
+                vec![format!("Undefined source `{raw_ref}`")],
+            )
+        };
+
+        let nid = source_node_id(&raw_ref);
+        node_index.insert(nid.clone(), nodes.len());
+        nodes.push(GraphNode {
+            id: nid.clone(),
+            node_kind: "source".into(),
+            thread: String::new(),
+            slug: raw_ref.clone(),
+            title,
+            card_kind: None,
+            state_label,
+            tone,
+            short_hash: "src".into(),
+            href,
+            is_external: false,
+            statement_locked: false,
+            statement_lock_broken: false,
+            check_modified_since_referee: false,
+            frontier_rank: None,
+            frontier_action: None,
+            blockers,
+            layer: -1,
+            x: SRC_X,
+            y,
+            w: SRC_W,
+            h: SRC_H,
+        });
+
+        for ck in citers {
+            source_edges_raw.push((nid.clone(), ck, sev));
+        }
+    }
+
+    // 8. Build SVG edges + full transitive upstream/downstream cone maps.
+    let mut edges: Vec<GraphEdge> = Vec::new();
+    let mut fwd_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rev_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (u, v) in &raw_card_edges {
+        let uid = card_node_id(&u.thread, &u.card);
+        let vid = card_node_id(&v.thread, &v.card);
+        let Some(&ui) = node_index.get(&uid) else {
+            continue;
+        };
+        let Some(&vi) = node_index.get(&vid) else {
+            continue;
+        };
+        let is_cycle = back_edges.contains(&(u.clone(), v.clone()))
+            || ws_eval
+                .card(&u.thread, &u.card)
+                .is_some_and(|st| st.state == EpistemicState::Cycle);
+        let sev = if is_cycle {
+            EdgeSeverity::Blocker
+        } else {
+            ws_eval
+                .card(&u.thread, &u.card)
+                .map(card_severity)
+                .unwrap_or(EdgeSeverity::Muted)
+        };
+        let path_d = bezier_path(&nodes[ui], &nodes[vi], is_cycle);
+        edges.push(GraphEdge {
+            from: uid.clone(),
+            to: vid.clone(),
+            severity: sev,
+            is_cross_thread: u.thread != v.thread,
+            is_cycle,
+            is_source: false,
+            path_d,
+        });
+        fwd_all.entry(uid.clone()).or_default().push(vid.clone());
+        rev_all.entry(vid).or_default().push(uid);
+    }
+
+    let card_edge_count = edges.len();
+
+    for (src_nid, ck, sev) in source_edges_raw {
+        let vid = card_node_id(&ck.thread, &ck.card);
+        let Some(&ui) = node_index.get(&src_nid) else {
+            continue;
+        };
+        let Some(&vi) = node_index.get(&vid) else {
+            continue;
+        };
+        let path_d = bezier_path(&nodes[ui], &nodes[vi], false);
+        edges.push(GraphEdge {
+            from: src_nid.clone(),
+            to: vid.clone(),
+            severity: sev,
+            is_cross_thread: false,
+            is_cycle: false,
+            is_source: true,
+            path_d,
+        });
+        fwd_all
+            .entry(src_nid.clone())
+            .or_default()
+            .push(vid.clone());
+        rev_all.entry(vid).or_default().push(src_nid);
+    }
+
+    // BFS transitive cones for every node (safe against cycles via `seen` set)
+    let bfs = |start: &str, adj: &BTreeMap<String, Vec<String>>| -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut q = VecDeque::new();
+        seen.insert(start.to_string());
+        q.push_back(start.to_string());
+        let mut out = Vec::new();
+        while let Some(cur) = q.pop_front() {
+            if let Some(nbrs) = adj.get(&cur) {
+                for n in nbrs {
+                    if seen.insert(n.clone()) {
+                        out.push(n.clone());
+                        q.push_back(n.clone());
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let mut upstream = BTreeMap::new();
+    let mut downstream = BTreeMap::new();
+    for n in &nodes {
+        upstream.insert(n.id.clone(), bfs(&n.id, &rev_all));
+        downstream.insert(n.id.clone(), bfs(&n.id, &fwd_all));
+    }
+
+    // Bounding box of cards + lanes (excluding optional source column; JS dynamically includes sources when toggled)
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for n in nodes.iter().filter(|n| n.node_kind == "card") {
+        min_x = min_x.min(n.x);
+        min_y = min_y.min(n.y);
+        max_x = max_x.max(n.x + n.w);
+        max_y = max_y.max(n.y + n.h);
+    }
+    for lane in &lanes {
+        min_x = min_x.min(lane.x);
+        min_y = min_y.min(lane.y);
+        max_x = max_x.max(lane.x + lane.w);
+        max_y = max_y.max(lane.y + lane.h);
+    }
+    if !min_x.is_finite() {
+        min_x = 0.0;
+        min_y = 0.0;
+        max_x = 640.0;
+        max_y = 320.0;
+    }
+
+    DagLayout {
+        card_count: primary_cards.len(),
+        source_count,
+        edge_count: card_edge_count,
+        blocker_count,
+        frontier_count: frontier.len(),
+        nodes,
+        edges,
+        lanes,
+        upstream,
+        downstream,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+    }
+}
+
+/// 3-pass barycenter crossing reduction across layers (forward + backward sweeps).
+fn barycenter_order(
+    cols: &mut BTreeMap<i32, Vec<CardKey>>,
+    preds: &BTreeMap<CardKey, BTreeSet<CardKey>>,
+    succs: &BTreeMap<CardKey, BTreeSet<CardKey>>,
+    back_edges: &BTreeSet<(CardKey, CardKey)>,
+    passes: usize,
+) {
+    let layer_keys: Vec<i32> = cols.keys().copied().collect();
+    if layer_keys.len() <= 1 {
+        return;
+    }
+    let build_ranks = |c: &BTreeMap<i32, Vec<CardKey>>| -> BTreeMap<CardKey, f64> {
+        let mut r = BTreeMap::new();
+        for vec in c.values() {
+            for (i, k) in vec.iter().enumerate() {
+                r.insert(k.clone(), i as f64);
+            }
+        }
+        r
+    };
+
+    for _ in 0..passes {
+        // Forward sweep (order layer by average rank of predecessors)
+        let ranks = build_ranks(cols);
+        for &l in layer_keys.iter().skip(1) {
+            if let Some(vec) = cols.get_mut(&l) {
+                let cur_idx: BTreeMap<CardKey, f64> = vec
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.clone(), i as f64))
+                    .collect();
+                vec.sort_by(|a, b| {
+                    let score = |k: &CardKey| -> f64 {
+                        let vals: Vec<f64> = preds
+                            .get(k)
+                            .into_iter()
+                            .flatten()
+                            .filter(|u| !back_edges.contains(&((*u).clone(), k.clone())))
+                            .filter_map(|u| ranks.get(u).copied())
+                            .collect();
+                        if vals.is_empty() {
+                            cur_idx[k]
+                        } else {
+                            vals.iter().sum::<f64>() / (vals.len() as f64)
+                        }
+                    };
+                    score(a)
+                        .partial_cmp(&score(b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.cmp(b))
+                });
+            }
+        }
+        // Backward sweep (order layer by average rank of successors)
+        let ranks = build_ranks(cols);
+        for &l in layer_keys.iter().rev().skip(1) {
+            if let Some(vec) = cols.get_mut(&l) {
+                let cur_idx: BTreeMap<CardKey, f64> = vec
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.clone(), i as f64))
+                    .collect();
+                vec.sort_by(|a, b| {
+                    let score = |k: &CardKey| -> f64 {
+                        let vals: Vec<f64> = succs
+                            .get(k)
+                            .into_iter()
+                            .flatten()
+                            .filter(|v| !back_edges.contains(&(k.clone(), (*v).clone())))
+                            .filter_map(|v| ranks.get(v).copied())
+                            .collect();
+                        if vals.is_empty() {
+                            cur_idx[k]
+                        } else {
+                            vals.iter().sum::<f64>() / (vals.len() as f64)
+                        }
+                    };
+                    score(a)
+                        .partial_cmp(&score(b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.cmp(b))
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle::evaluate_workspace;
+    use crate::workspace::{create_card, create_thread, init_workspace};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn deterministic_layered_layout_handles_cross_thread_and_cycles_without_looping() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "graph-demo", "t1", VerificationMode::Hybrid).unwrap();
+        create_thread(
+            dir.path(),
+            "t2",
+            "Thread Two",
+            "Q2",
+            VerificationMode::Hybrid,
+        )
+        .unwrap();
+
+        create_card(dir.path(), "t1", "def-a", "Setup Def", CardKind::Definition).unwrap();
+        create_card(dir.path(), "t1", "lem-b", "Lemma B", CardKind::Claim).unwrap();
+        create_card(dir.path(), "t2", "thm-c", "Main Theorem", CardKind::Claim).unwrap();
+
+        let b_p = dir.path().join("threads/t1/cards/lem-b.md");
+        fs::write(
+            &b_p,
+            fs::read_to_string(&b_p)
+                .unwrap()
+                .replace("deps = []", "deps = [\"def-a\"]"),
+        )
+        .unwrap();
+        let c_p = dir.path().join("threads/t2/cards/thm-c.md");
+        fs::write(
+            &c_p,
+            fs::read_to_string(&c_p)
+                .unwrap()
+                .replace("deps = []", "deps = [\"t1/lem-b\"]"),
+        )
+        .unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        let eval = evaluate_workspace(&ws);
+
+        // Workspace scope: 2 thread swimlanes, strictly increasing layers 0 -> 1 -> 2
+        let layout1 = build_dag_layout(&ws, &eval, GraphScope::Workspace);
+        let layout2 = build_dag_layout(&ws, &eval, GraphScope::Workspace);
+        assert_eq!(layout1.lanes.len(), 2);
+        assert_eq!(layout1.card_count, 3);
+        assert_eq!(layout1.edge_count, 2);
+
+        let pos = |l: &DagLayout, id: &str| {
+            let n = l.nodes.iter().find(|n| n.id == id).unwrap();
+            (n.layer, n.x, n.y)
+        };
+        assert_eq!(pos(&layout1, "card:t1/def-a").0, 0);
+        assert_eq!(pos(&layout1, "card:t1/lem-b").0, 1);
+        assert_eq!(pos(&layout1, "card:t2/thm-c").0, 2);
+        // Full determinism across repeated invocations
+        assert_eq!(
+            pos(&layout1, "card:t2/thm-c"),
+            pos(&layout2, "card:t2/thm-c")
+        );
+
+        // Blast radius of def-a includes BOTH lem-b and cross-thread thm-c!
+        let br = &layout1.downstream["card:t1/def-a"];
+        assert!(br.contains(&"card:t1/lem-b".to_string()));
+        assert!(br.contains(&"card:t2/thm-c".to_string()));
+
+        // Cross-thread edge is flagged as cross-thread
+        assert!(
+            layout1
+                .edges
+                .iter()
+                .any(|e| e.from == "card:t1/lem-b" && e.to == "card:t2/thm-c" && e.is_cross_thread)
+        );
+
+        // Thread scope on t1 still shows t2/thm-c as an external downstream portal card!
+        let t1_layout = build_dag_layout(&ws, &eval, GraphScope::Thread("t1"));
+        assert!(
+            t1_layout
+                .nodes
+                .iter()
+                .any(|n| n.id == "card:t2/thm-c" && n.is_external)
+        );
+
+        // Introduce a cycle: def-a -> thm-c -> lem-b -> def-a; layout terminates cleanly with cycle edge!
+        let a_p = dir.path().join("threads/t1/cards/def-a.md");
+        fs::write(
+            &a_p,
+            fs::read_to_string(&a_p)
+                .unwrap()
+                .replace("deps = []", "deps = [\"t2/thm-c\"]"),
+        )
+        .unwrap();
+        let ws_cyc = Workspace::load(dir.path()).unwrap();
+        let eval_cyc = evaluate_workspace(&ws_cyc);
+        let cyc_layout = build_dag_layout(&ws_cyc, &eval_cyc, GraphScope::Workspace);
+        assert!(
+            cyc_layout
+                .edges
+                .iter()
+                .any(|e| e.is_cycle && e.severity == EdgeSeverity::Blocker)
+        );
+    }
+}

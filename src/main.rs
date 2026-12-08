@@ -2,6 +2,7 @@ mod cook;
 mod digest;
 mod drivers;
 mod export;
+mod graph;
 mod harness;
 mod library;
 mod manuscript;

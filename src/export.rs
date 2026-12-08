@@ -1,10 +1,11 @@
 use crate::drivers::DriversFile;
+use crate::graph::GraphScope;
 use crate::markdown::escape_html;
 use crate::merkle::evaluate_workspace;
 use crate::model::Lifecycle;
 use crate::web::assets;
 use crate::web::views::{
-    AccessMode, render_claim_workbench, render_ledger_page, render_library_page,
+    AccessMode, render_claim_workbench, render_graph_page, render_ledger_page, render_library_page,
     render_notes_workbench, render_routes_page,
 };
 use crate::workspace::{Workspace, safe_join};
@@ -82,6 +83,9 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             write_page(out_dir, &format!("t/{slug}/c/{cid}"), &html, &mut stats)?;
         }
 
+        let graph_html = render_graph_page(&ws, td, &ws_eval, GraphScope::Thread(slug), mode, "");
+        write_page(out_dir, &format!("t/{slug}/graph"), &graph_html, &mut stats)?;
+
         let routes_html = render_routes_page(&ws, td, None, mode, "");
         write_page(
             out_dir,
@@ -127,8 +131,18 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         copy_thread_pdfs(td, out_dir, slug, &mut stats)?;
     }
 
-    // 3. Render library index, sources, and excerpts
+    // 3. Render workspace-wide Crank Board + library index, sources, and excerpts
     let active_thread = ws.threads.values().next().unwrap();
+    let ws_graph_html = render_graph_page(
+        &ws,
+        active_thread,
+        &ws_eval,
+        GraphScope::Workspace,
+        mode,
+        "",
+    );
+    write_page(out_dir, "graph", &ws_graph_html, &mut stats)?;
+
     let lib_index_html = render_library_page(
         &ws,
         active_thread,

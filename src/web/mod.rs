@@ -222,7 +222,9 @@ fn verify_mutation(
 pub fn build_router(state: Arc<AppState>) -> Router {
     let read_routes = Router::new()
         .route("/", get(index_redirect))
+        .route("/graph", get(workspace_graph_handler))
         .route("/t/{thread}", get(thread_workbench_handler))
+        .route("/t/{thread}/graph", get(thread_graph_handler))
         .route("/t/{thread}/c/{claim}", get(workbench_handler))
         .route("/t/{thread}/c/{claim}/diff", get(claim_diff_handler))
         .route(
@@ -516,6 +518,53 @@ struct FlashQuery {
     job: Option<String>,
     filter: Option<String>,
     inactive: Option<String>,
+}
+
+async fn thread_graph_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.get(&thread) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("Thread `{thread}` not found"),
+        )
+            .into_response();
+    };
+    let ws_eval = evaluate_workspace(&ws);
+    let html = views::render_graph_page(
+        &ws,
+        td,
+        &ws_eval,
+        crate::graph::GraphScope::Thread(&thread),
+        state.mode,
+        &state.csrf_token,
+    );
+    Html(html).into_response()
+}
+
+async fn workspace_graph_handler(State(state): State<Arc<AppState>>) -> Response {
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(td) = ws.threads.values().next() else {
+        return (StatusCode::NOT_FOUND, "Workspace has no threads yet").into_response();
+    };
+    let ws_eval = evaluate_workspace(&ws);
+    let html = views::render_graph_page(
+        &ws,
+        td,
+        &ws_eval,
+        crate::graph::GraphScope::Workspace,
+        state.mode,
+        &state.csrf_token,
+    );
+    Html(html).into_response()
 }
 
 async fn workbench_handler(
@@ -2832,6 +2881,8 @@ mod tests {
 
         let pages = [
             "/t/t1",
+            "/t/t1/graph",
+            "/graph",
             "/t/t1/c/c1",
             "/t/t1/notes",
             "/t/t1/notes?file=draft.tex",
