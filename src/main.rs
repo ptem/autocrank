@@ -2003,12 +2003,20 @@ async fn main() -> Result<()> {
                     "Branch: {} (default: {}, origin: {})",
                     st.branch.as_deref().unwrap_or("(detached)"),
                     st.default_branch.as_deref().unwrap_or("unknown"),
-                    if st.has_origin {
-                        "configured"
-                    } else {
-                        "missing"
-                    }
+                    st.origin_display.as_deref().unwrap_or("missing")
                 );
+                if st.has_remote_branch {
+                    println!(
+                        "Upstream (cached): {} ahead, {} behind",
+                        st.ahead_count, st.behind_count
+                    );
+                }
+                if !st.overlap_paths.is_empty() {
+                    println!(
+                        "Potential conflict overlap: {}",
+                        st.overlap_paths.join(", ")
+                    );
+                }
                 if st.in_merge_conflict {
                     println!("Sync status: PAUSED ({} conflict(s))", st.conflicts.len());
                     for c in &st.conflicts {

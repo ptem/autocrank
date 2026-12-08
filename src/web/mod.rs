@@ -61,6 +61,7 @@ pub struct AppState {
     pub sync_lock: AsyncMutex<()>,
     pub jobs: Mutex<JobStore>,
     pub last_sync: Mutex<Option<views::SyncWebReport>>,
+    pub last_probe: Mutex<Option<crate::sync::UpstreamProbe>>,
 }
 
 impl AppState {
@@ -79,6 +80,7 @@ impl AppState {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         }
     }
 }
@@ -341,6 +343,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/t/{thread}/cook", post(start_cook_handler))
             .route("/api/jobs/{job_id}/stream", get(stream_job_handler))
             .route("/sync", get(sync_page_handler))
+            .route("/sync/check", post(sync_check_handler))
             .route("/sync/run", post(sync_run_handler))
             .route("/sync/resolve", post(sync_resolve_handler))
             .route("/sync/abort", post(sync_abort_handler))
@@ -2393,6 +2396,21 @@ async fn sync_page_handler(
         });
     }
     let loaded_ws = Workspace::load(&state.root).ok();
+    let broken_locks: Vec<String> = loaded_ws
+        .as_ref()
+        .map(|ws| {
+            let eval = evaluate_workspace(ws);
+            let mut out = Vec::new();
+            for (t_slug, tev) in &eval.threads {
+                for (c_id, ev) in &tev.states {
+                    if ev.statement_lock_broken {
+                        out.push(format!("{t_slug}/{c_id}"));
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
     let active_thread = loaded_ws.as_ref().and_then(|ws| {
         q.t.as_deref()
             .and_then(|slug| ws.threads.get(slug))
@@ -2417,17 +2435,77 @@ async fn sync_page_handler(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let last_probe = state
+        .last_probe
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    const AUTO_CHECK_COOLDOWN_SECS: i64 = 60;
+    let now = Utc::now().timestamp();
+    let fetch_stale = status
+        .last_fetch_unix
+        .map(|ts| now - ts >= AUTO_CHECK_COOLDOWN_SECS)
+        .unwrap_or(true);
+    let probe_stale = last_probe
+        .as_ref()
+        .map(|p| now - p.checked_unix >= AUTO_CHECK_COOLDOWN_SECS)
+        .unwrap_or(true);
+    let auto_check_needed = status.is_git_repo
+        && status.has_origin
+        && !status.in_merge_conflict
+        && fetch_stale
+        && probe_stale;
+
     Html(views::render_sync_page(
         loaded_ws.as_ref().zip(active_thread),
         &project_name,
         &default_theme,
         &status,
         &conflict_views,
+        &broken_locks,
+        last_probe.as_ref(),
         last_report.as_ref(),
         q.msg.as_deref(),
+        auto_check_needed,
         &state.csrf_token,
     ))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct SyncCheckForm {
+    #[serde(default)]
+    csrf: Option<String>,
+    #[serde(default)]
+    t: Option<String>,
+}
+
+async fn sync_check_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SyncCheckForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, form.csrf.as_deref()) {
+        return e.into_response();
+    }
+    let _guard = state.sync_lock.lock().await;
+    let probe = crate::sync::probe_upstream(&state.root).await;
+    *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
+    let is_async = headers
+        .get("x-autocrank-async")
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+    if !is_async {
+        let mut rep_guard = state.last_sync.lock().unwrap_or_else(|e| e.into_inner());
+        if rep_guard.as_ref().is_some_and(|r| r.ok) {
+            *rep_guard = None;
+        }
+    }
+    if is_async {
+        (StatusCode::OK, "ok").into_response()
+    } else {
+        Redirect::to(&sync_redirect_url(form.t.as_deref(), None)).into_response()
+    }
 }
 
 #[derive(Deserialize)]
@@ -2465,39 +2543,65 @@ async fn sync_run_handler(
             skipped_files,
             warnings,
             changelog,
-        }) => views::SyncWebReport {
-            ok: true,
-            headline: format!(
-                "Synced branch `{branch}` ({}).",
-                if pushed {
-                    "pushed to origin"
-                } else {
-                    "local merge only"
-                }
-            ),
-            committed_message,
-            auto_resolved,
-            warnings,
-            skipped_files,
-            changelog: *changelog,
-        },
+        }) => {
+            let st_now = crate::sync::get_sync_status(&state.root).await;
+            let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
+            *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(crate::sync::UpstreamProbe {
+                    ok: true,
+                    transport: tr.clone(),
+                    summary: format!("{tr} ready"),
+                    detail: None,
+                    hint: None,
+                    checked_unix: Utc::now().timestamp(),
+                });
+            views::SyncWebReport {
+                ok: true,
+                headline: format!(
+                    "Synced branch `{branch}` ({}).",
+                    if pushed {
+                        "pushed to origin"
+                    } else {
+                        "local merge only"
+                    }
+                ),
+                committed_message,
+                auto_resolved,
+                warnings,
+                skipped_files,
+                changelog: *changelog,
+            }
+        }
         Ok(crate::sync::SyncOutcome::Conflicts {
             branch,
             auto_resolved,
             conflicts,
             skipped_files,
-        }) => views::SyncWebReport {
-            ok: false,
-            headline: format!(
-                "Sync paused on `{branch}`: {} conflict(s) need resolution below.",
-                conflicts.len()
-            ),
-            committed_message: None,
-            auto_resolved,
-            warnings: Vec::new(),
-            skipped_files,
-            changelog: crate::sync::SyncChangelog::default(),
-        },
+        }) => {
+            let st_now = crate::sync::get_sync_status(&state.root).await;
+            let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
+            *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(crate::sync::UpstreamProbe {
+                    ok: true,
+                    transport: tr.clone(),
+                    summary: format!("{tr} ready"),
+                    detail: None,
+                    hint: None,
+                    checked_unix: Utc::now().timestamp(),
+                });
+            views::SyncWebReport {
+                ok: false,
+                headline: format!(
+                    "Sync paused on `{branch}`: {} conflict(s) need resolution below.",
+                    conflicts.len()
+                ),
+                committed_message: None,
+                auto_resolved,
+                warnings: Vec::new(),
+                skipped_files,
+                changelog: crate::sync::SyncChangelog::default(),
+            }
+        }
         Err(e) => views::SyncWebReport {
             ok: false,
             headline: e.to_string(),
@@ -2600,6 +2704,7 @@ mod tests {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         });
         let app = build_router(st.clone());
 
@@ -2635,6 +2740,7 @@ mod tests {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         });
         let ro_app = build_router(ro_st);
         let req3 = Request::builder()
@@ -2801,6 +2907,7 @@ mod tests {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -2861,6 +2968,7 @@ mod tests {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -3051,6 +3159,7 @@ mod tests {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -3179,6 +3288,7 @@ mod tests {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         });
         let ro_app = build_router(ro_st);
 
@@ -3284,6 +3394,7 @@ mod tests {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -3364,6 +3475,7 @@ mod tests {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -3458,6 +3570,7 @@ mod tests {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -3580,6 +3693,7 @@ mod tests {
             sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
         });
         let app = build_router(st);
 

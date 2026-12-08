@@ -11,15 +11,17 @@ use crate::merkle::{
 use crate::model::{EpistemicState, EvidenceFile};
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::process::Command;
 
 const MAX_AUTO_STAGE_BYTES: u64 = 5 * 1024 * 1024;
 const GIT_NET_TIMEOUT_SECS: u64 = 30;
+const GIT_PROBE_TIMEOUT_SECS: u64 = 10;
 const SYNC_STATE_REL: &str = ".git/autocrank-sync-state.json";
 
 #[derive(Debug, Clone, Default)]
@@ -80,12 +82,53 @@ impl SyncChangelog {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitBrief {
+    pub short_sha: String,
+    pub author: String,
+    pub relative_time: String,
+    pub subject: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamProbe {
+    pub ok: bool,
+    pub transport: String,
+    pub summary: String,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+    pub checked_unix: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncNavIndicator {
+    Clean,
+    Behind(usize),
+    Conflict,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncStatus {
     pub is_git_repo: bool,
     pub branch: Option<String>,
     pub default_branch: Option<String>,
     pub has_origin: bool,
+    pub origin_url: Option<String>,
+    pub origin_display: Option<String>,
+    pub origin_transport: Option<String>,
+    pub git_user_name: Option<String>,
+    pub git_user_email: Option<String>,
+    pub has_remote_branch: bool,
+    pub ahead_count: usize,
+    pub behind_count: usize,
+    pub default_behind_count: usize,
+    pub unpushed_commits: Vec<CommitBrief>,
+    pub incoming_commits: Vec<CommitBrief>,
+    pub default_incoming_commits: Vec<CommitBrief>,
+    pub latest_remote_commit: Option<CommitBrief>,
+    pub overlap_paths: Vec<String>,
+    pub last_fetch_unix: Option<i64>,
     pub in_merge_conflict: bool,
     pub conflicts: Vec<SyncConflict>,
     pub dirty_paths: Vec<String>,
@@ -453,6 +496,335 @@ async fn head_sha(root: &Path) -> Option<String> {
     }
 }
 
+/// Format a Git remote URL safely for display (stripping embedded credentials) and infer transport.
+pub fn display_remote_url(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("git@") {
+        let cleaned = rest.trim_end_matches(".git").replacen(':', "/", 1);
+        return (cleaned, "SSH".into());
+    }
+    if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let host_path = rest.split_once('@').map(|(_, r)| r).unwrap_or(rest);
+        return (host_path.trim_end_matches(".git").to_string(), "SSH".into());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let host_path = rest.split_once('@').map(|(_, r)| r).unwrap_or(rest);
+        return (
+            host_path.trim_end_matches(".git").to_string(),
+            "HTTPS".into(),
+        );
+    }
+    (trimmed.trim_end_matches(".git").to_string(), "Local".into())
+}
+
+pub fn format_relative_age(unix_ts: i64) -> String {
+    let now = Utc::now().timestamp();
+    let delta = (now - unix_ts).max(0);
+    if delta < 45 {
+        "just now".into()
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3600)
+    } else {
+        format!("{}d ago", delta / 86_400)
+    }
+}
+
+fn read_git_ref_sha(git_dir: &Path, ref_name: &str) -> Option<String> {
+    let loose = git_dir.join(ref_name);
+    if let Ok(raw) = fs::read_to_string(loose) {
+        let t = raw.trim();
+        if t.len() >= 40 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(t.to_string());
+        }
+    }
+    let packed = fs::read_to_string(git_dir.join("packed-refs")).ok()?;
+    for line in packed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        if let Some((sha, rname)) = line.split_once(' ')
+            && rname.trim() == ref_name
+        {
+            return Some(sha.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Fast synchronous topbar sync indicator (zero network I/O; 0 subprocesses in the common clean case).
+pub fn quick_sync_indicator(root: &Path) -> SyncNavIndicator {
+    let git_dir = root.join(".git");
+    if !git_dir.is_dir() {
+        return SyncNavIndicator::Clean;
+    }
+    if git_dir.join("MERGE_HEAD").is_file() {
+        return SyncNavIndicator::Conflict;
+    }
+    let Ok(head_raw) = fs::read_to_string(git_dir.join("HEAD")) else {
+        return SyncNavIndicator::Clean;
+    };
+    let Some(branch) = head_raw.trim().strip_prefix("ref: refs/heads/") else {
+        return SyncNavIndicator::Clean;
+    };
+    let local_sha = read_git_ref_sha(&git_dir, &format!("refs/heads/{branch}"));
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    let remote_sha = read_git_ref_sha(&git_dir, &remote_ref);
+    if let (Some(l), Some(r)) = (local_sha, remote_sha)
+        && l != r
+        && let Ok(out) = std::process::Command::new("git")
+            .args(["rev-list", "--count", &format!("HEAD..{remote_ref}")])
+            .current_dir(root)
+            .output()
+        && out.status.success()
+        && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
+        && n > 0
+    {
+        return SyncNavIndicator::Behind(n);
+    }
+    SyncNavIndicator::Clean
+}
+
+fn read_fetch_head_unix(root: &Path) -> Option<i64> {
+    let meta = fs::metadata(root.join(".git/FETCH_HEAD")).ok()?;
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(dur.as_secs() as i64)
+}
+
+async fn rev_list_ahead_behind(root: &Path, left: &str, right: &str) -> (usize, usize) {
+    let Ok(out) = run_git_raw(
+        root,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{left}...{right}"),
+        ],
+        None,
+    )
+    .await
+    else {
+        return (0, 0);
+    };
+    if !out.success() {
+        return (0, 0);
+    }
+    let mut parts = out.stdout.split_whitespace();
+    let ahead = parts
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let behind = parts
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    (ahead, behind)
+}
+
+async fn list_commits_range(root: &Path, range: &str, limit: usize) -> Vec<CommitBrief> {
+    let limit_arg = format!("-n{limit}");
+    let Ok(out) = run_git_raw(
+        root,
+        &[
+            "log",
+            &limit_arg,
+            "--format=%x1e%h%x1f%an%x1f%ar%x1f%s",
+            "--name-only",
+            range,
+        ],
+        None,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if !out.success() {
+        return Vec::new();
+    }
+    let mut commits = Vec::new();
+    for rec in out.stdout.split('\x1e') {
+        let rec = rec.trim();
+        if rec.is_empty() {
+            continue;
+        }
+        let mut lines = rec.lines();
+        let Some(header) = lines.next() else {
+            continue;
+        };
+        let fields: Vec<&str> = header.split('\x1f').collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let mut files: Vec<String> = lines
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        files.sort();
+        files.dedup();
+        commits.push(CommitBrief {
+            short_sha: fields[0].to_string(),
+            author: fields[1].to_string(),
+            relative_time: fields[2].to_string(),
+            subject: fields[3].to_string(),
+            files,
+        });
+    }
+    commits
+}
+
+async fn latest_commit_on(root: &Path, rev: &str) -> Option<CommitBrief> {
+    list_commits_range(root, rev, 1).await.into_iter().next()
+}
+
+fn compute_overlap_paths(
+    dirty_paths: &[String],
+    unpushed: &[CommitBrief],
+    incoming: &[CommitBrief],
+    default_incoming: &[CommitBrief],
+) -> Vec<String> {
+    let mut local_set: BTreeSet<&str> = dirty_paths.iter().map(String::as_str).collect();
+    for c in unpushed {
+        for f in &c.files {
+            local_set.insert(f.as_str());
+        }
+    }
+    let mut remote_set: BTreeSet<&str> = BTreeSet::new();
+    for c in incoming.iter().chain(default_incoming.iter()) {
+        for f in &c.files {
+            remote_set.insert(f.as_str());
+        }
+    }
+    local_set
+        .intersection(&remote_set)
+        .filter(|p| classify_structured_path(p).is_none())
+        .map(|p| (*p).to_string())
+        .collect()
+}
+
+pub fn classify_fetch_failure(transport: &str, err_text: &str) -> (String, Option<String>) {
+    let lower = err_text.to_ascii_lowercase();
+    if lower.contains("permission denied (publickey)")
+        || lower.contains("host key verification failed")
+        || lower.contains("could not read from remote repository") && transport == "SSH"
+    {
+        return (
+            "SSH authentication failed".into(),
+            Some("Load your SSH key (`ssh-add`) or switch to HTTPS with `gh auth login`, then retry.".into()),
+        );
+    }
+    if lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("invalid username or token")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("403")
+    {
+        return (
+            "HTTPS authentication failed".into(),
+            Some("Run `gh auth login` (or configure your Git credential helper) and retry.".into()),
+        );
+    }
+    if lower.contains("could not resolve host")
+        || lower.contains("timed out")
+        || lower.contains("network is unreachable")
+        || lower.contains("unable to access")
+        || lower.contains("connection refused")
+    {
+        return (
+            "Cannot reach remote (offline or network blocked)".into(),
+            Some("Check network connectivity, then click Retry check.".into()),
+        );
+    }
+    if lower.contains("repository not found")
+        || lower.contains("does not appear to be a git repository")
+    {
+        return (
+            "Remote repository not found or no access".into(),
+            Some("Verify `git remote -v` and confirm you have access to the repository.".into()),
+        );
+    }
+    (format!("{transport} check failed"), None)
+}
+
+/// Strictly read-only on the working tree & HEAD: runs `git fetch --prune origin` with a short
+/// non-interactive timeout to verify Git auth/connectivity and refresh `refs/remotes/origin/*`.
+pub async fn probe_upstream(root: &Path) -> UpstreamProbe {
+    let checked_unix = Utc::now().timestamp();
+    let origin_url = run_git_raw(root, &["remote", "get-url", "origin"], None)
+        .await
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(url) = origin_url else {
+        return UpstreamProbe {
+            ok: false,
+            transport: "None".into(),
+            summary: "No origin remote configured".into(),
+            detail: None,
+            hint: Some("Run `git remote add origin <repo-url>` and push once.".into()),
+            checked_unix,
+        };
+    };
+    let (_, transport) = display_remote_url(&url);
+    match run_git_raw(
+        root,
+        &["fetch", "--prune", "origin"],
+        Some(GIT_PROBE_TIMEOUT_SECS),
+    )
+    .await
+    {
+        Ok(out) if out.success() => UpstreamProbe {
+            ok: true,
+            transport: transport.clone(),
+            summary: format!("{transport} ready"),
+            detail: None,
+            hint: None,
+            checked_unix,
+        },
+        Ok(out) => {
+            let raw_err = if !out.stderr.trim().is_empty() {
+                out.stderr.trim().to_string()
+            } else {
+                out.stdout.trim().to_string()
+            };
+            let first_line = raw_err
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("git fetch failed")
+                .to_string();
+            let (summary, hint) = classify_fetch_failure(&transport, &raw_err);
+            UpstreamProbe {
+                ok: false,
+                transport,
+                summary,
+                detail: Some(first_line),
+                hint,
+                checked_unix,
+            }
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let (summary, hint) = classify_fetch_failure(&transport, &msg);
+            UpstreamProbe {
+                ok: false,
+                transport,
+                summary,
+                detail: Some(msg),
+                hint,
+                checked_unix,
+            }
+        }
+    }
+}
+
 /// Inspect current Git + Sync status (strictly read-only; zero network I/O).
 pub async fn get_sync_status(root: &Path) -> SyncStatus {
     let is_git = run_git_raw(root, &["rev-parse", "--is-inside-work-tree"], None)
@@ -464,6 +836,21 @@ pub async fn get_sync_status(root: &Path) -> SyncStatus {
             branch: None,
             default_branch: None,
             has_origin: false,
+            origin_url: None,
+            origin_display: None,
+            origin_transport: None,
+            git_user_name: None,
+            git_user_email: None,
+            has_remote_branch: false,
+            ahead_count: 0,
+            behind_count: 0,
+            default_behind_count: 0,
+            unpushed_commits: Vec::new(),
+            incoming_commits: Vec::new(),
+            default_incoming_commits: Vec::new(),
+            latest_remote_commit: None,
+            overlap_paths: Vec::new(),
+            last_fetch_unix: None,
             in_merge_conflict: false,
             conflicts: Vec::new(),
             dirty_paths: Vec::new(),
@@ -476,17 +863,36 @@ pub async fn get_sync_status(root: &Path) -> SyncStatus {
         .ok()
         .filter(|o| o.success())
         .map(|o| o.stdout.trim().to_string());
-    let default_branch = branch
-        .as_deref()
-        .map(|b| b.to_string())
-        .map(|b| async move { detect_default_branch(root, &b).await });
-    let default_branch = match default_branch {
-        Some(fut) => Some(fut.await),
+    let default_branch = match branch.as_deref() {
+        Some(b) => Some(detect_default_branch(root, b).await),
         None => None,
     };
-    let has_origin = run_git_raw(root, &["remote", "get-url", "origin"], None)
+    let origin_url = run_git_raw(root, &["remote", "get-url", "origin"], None)
         .await
-        .is_ok_and(|o| o.success() && !o.stdout.trim().is_empty());
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_origin = origin_url.is_some();
+    let (origin_display, origin_transport) = match origin_url.as_deref() {
+        Some(u) => {
+            let (d, t) = display_remote_url(u);
+            (Some(d), Some(t))
+        }
+        None => (None, None),
+    };
+    let git_user_name = run_git_raw(root, &["config", "--get", "user.name"], None)
+        .await
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let git_user_email = run_git_raw(root, &["config", "--get", "user.email"], None)
+        .await
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let in_merge = root.join(".git/MERGE_HEAD").is_file();
     let saved = load_sync_state(root);
@@ -529,11 +935,81 @@ pub async fn get_sync_status(root: &Path) -> SyncStatus {
     dirty_paths.extend(wt.stage_rm);
     dirty_paths.sort();
 
+    let mut has_remote_branch = false;
+    let mut ahead_count = 0usize;
+    let mut behind_count = 0usize;
+    let mut default_behind_count = 0usize;
+    let mut unpushed_commits = Vec::new();
+    let mut incoming_commits = Vec::new();
+    let mut default_incoming_commits = Vec::new();
+    let mut latest_remote_commit = None;
+
+    if has_origin
+        && head_sha(root).await.is_some()
+        && let Some(ref br) = branch
+    {
+        let remote_ref = format!("refs/remotes/origin/{br}");
+        if ref_exists(root, &remote_ref).await {
+            has_remote_branch = true;
+            let (ah, bh) = rev_list_ahead_behind(root, "HEAD", &remote_ref).await;
+            ahead_count = ah;
+            behind_count = bh;
+            if ah > 0 {
+                unpushed_commits =
+                    list_commits_range(root, &format!("{remote_ref}..HEAD"), 10).await;
+            }
+            if bh > 0 {
+                incoming_commits =
+                    list_commits_range(root, &format!("HEAD..{remote_ref}"), 15).await;
+            }
+            latest_remote_commit = latest_commit_on(root, &remote_ref).await;
+        }
+        if let Some(ref def_br) = default_branch
+            && def_br != br
+        {
+            let def_ref = format!("refs/remotes/origin/{def_br}");
+            if ref_exists(root, &def_ref).await {
+                let (_, def_bh) = rev_list_ahead_behind(root, "HEAD", &def_ref).await;
+                default_behind_count = def_bh;
+                if def_bh > 0 {
+                    default_incoming_commits =
+                        list_commits_range(root, &format!("HEAD..{def_ref}"), 10).await;
+                }
+                if latest_remote_commit.is_none() {
+                    latest_remote_commit = latest_commit_on(root, &def_ref).await;
+                }
+            }
+        }
+    }
+
+    let overlap_paths = compute_overlap_paths(
+        &dirty_paths,
+        &unpushed_commits,
+        &incoming_commits,
+        &default_incoming_commits,
+    );
+    let last_fetch_unix = read_fetch_head_unix(root);
+
     SyncStatus {
         is_git_repo: true,
         branch,
         default_branch,
         has_origin,
+        origin_url,
+        origin_display,
+        origin_transport,
+        git_user_name,
+        git_user_email,
+        has_remote_branch,
+        ahead_count,
+        behind_count,
+        default_behind_count,
+        unpushed_commits,
+        incoming_commits,
+        default_incoming_commits,
+        latest_remote_commit,
+        overlap_paths,
+        last_fetch_unix,
         in_merge_conflict: in_merge,
         conflicts,
         dirty_paths,
@@ -1995,6 +2471,82 @@ mod tests {
                     .added_cards
                     .iter()
                     .any(|c| c.starts_with("main/m1"))
+            );
+        });
+    }
+
+    #[test]
+    fn upstream_probe_status_overlap_indicator_and_remote_url_sanitization() {
+        assert_eq!(
+            display_remote_url("git@github.com:ptem/shimura-cards.git"),
+            ("github.com/ptem/shimura-cards".into(), "SSH".into())
+        );
+        assert_eq!(
+            display_remote_url("https://x-access-token:ghp_secret123@github.com/ptem/shimura.git"),
+            ("github.com/ptem/shimura".into(), "HTTPS".into())
+        );
+        let (ssh_sum, ssh_hint) =
+            classify_fetch_failure("SSH", "git@github.com: Permission denied (publickey).");
+        assert!(ssh_sum.contains("SSH"));
+        assert!(ssh_hint.unwrap().contains("ssh-add"));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            let opts = SyncOptions {
+                skip_source_fetch: true,
+                ..Default::default()
+            };
+
+            assert_eq!(quick_sync_indicator(&bob), SyncNavIndicator::Clean);
+
+            // Alice edits c1 AND adds a convention, then pushes
+            let a_c1 = alice.join("threads/main/cards/c1.md");
+            fs::write(
+                &a_c1,
+                fs::read_to_string(&a_c1)
+                    .unwrap()
+                    .replace("Proof", "Proof\n\nAlice edit"),
+            )
+            .unwrap();
+            add_shared_convention(&alice, "alpha", "$\\alpha$", "Alice symbol", None, None)
+                .unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Bob edits c1 AND adds a disjoint convention locally
+            let b_c1 = bob.join("threads/main/cards/c1.md");
+            fs::write(
+                &b_c1,
+                fs::read_to_string(&b_c1)
+                    .unwrap()
+                    .replace("Proof", "Proof\n\nBob edit"),
+            )
+            .unwrap();
+            add_shared_convention(&bob, "beta", "$\\beta$", "Bob symbol", None, None).unwrap();
+
+            // Read-only probe_upstream fetches origin refs cleanly without touching Bob's edits
+            let probe = probe_upstream(&bob).await;
+            assert!(probe.ok, "expected probe ok, got {:?}", probe);
+            assert_eq!(quick_sync_indicator(&bob), SyncNavIndicator::Behind(1));
+
+            let st = get_sync_status(&bob).await;
+            assert!(st.has_origin);
+            assert!(st.has_remote_branch);
+            assert_eq!(st.behind_count, 1);
+            assert_eq!(st.incoming_commits.len(), 1);
+            assert!(
+                st.overlap_paths
+                    .iter()
+                    .any(|p| p == "threads/main/cards/c1.md"),
+                "expected overlap on c1.md, got {:?}",
+                st.overlap_paths
+            );
+            assert!(
+                !st.overlap_paths.iter().any(|p| p == "conventions.toml"),
+                "auto-merged conventions.toml must not trigger conflict overlap warning"
             );
         });
     }
