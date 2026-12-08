@@ -252,6 +252,7 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
 
     // 1. Hard blocklist (secrets, local caches, machine configs, build artifacts)
     if norm.starts_with(".autocrank/")
+        || norm.starts_with(".ledger/")
         || file_name == ".env"
         || file_name.starts_with(".env.")
         || file_name == "drivers.toml"
@@ -280,6 +281,7 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
             *p,
             ".direnv"
                 | ".autocrank-worktrees"
+                | ".ledger"
                 | ".lake"
                 | ".venv"
                 | "__pycache__"

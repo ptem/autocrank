@@ -348,6 +348,24 @@ pub async fn run_cook(
             }
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
+            let after_falsify_hash = Workspace::load(&wt_dir).ok().and_then(|w| {
+                evaluate_workspace(&w)
+                    .card(&opts.thread, &target_claim)
+                    .map(|s| s.merkle_hash.clone())
+            });
+            let entry = crate::ledger::build_ledger_entry(
+                "falsify",
+                "dev",
+                &opts.thread,
+                Some(&target_claim),
+                Some(&eval.states[&target_claim].merkle_hash),
+                after_falsify_hash.as_deref(),
+                &opts.dev_driver,
+                Some(opts.dev_effort.as_str()),
+                "ok",
+                &inv,
+            );
+            crate::ledger::record_run_ledger_best_effort(ws_root, &entry);
             let changed = list_porcelain_paths(&wt_dir).await;
             let card_doc = &ws.threads[&opts.thread].claims[&target_claim];
             let check_paths: Vec<String> = card_doc
@@ -479,6 +497,24 @@ pub async fn run_cook(
             }
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
+            let after_dev_hash = Workspace::load(&wt_dir).ok().and_then(|w| {
+                evaluate_workspace(&w)
+                    .card(&opts.thread, &target_claim)
+                    .map(|s| s.merkle_hash.clone())
+            });
+            let entry = crate::ledger::build_ledger_entry(
+                role_lbl,
+                "dev",
+                &opts.thread,
+                Some(&target_claim),
+                Some(&before_develop_hash),
+                after_dev_hash.as_deref(),
+                &opts.dev_driver,
+                Some(opts.dev_effort.as_str()),
+                "ok",
+                &inv,
+            );
+            crate::ledger::record_run_ledger_best_effort(ws_root, &entry);
             let changed = list_porcelain_paths(&wt_dir).await;
             let card_doc = &ws.threads[&opts.thread].claims[&target_claim];
             let check_paths: Vec<String> = card_doc
@@ -666,7 +702,7 @@ pub async fn run_cook(
             role: DriverRole::Referee,
             model: opts.referee_model.clone(),
             effort: Some(opts.referee_effort),
-            no_session_persistence: false,
+            no_session_persistence: true,
         };
         let (verdict, notes, ref_inv) = timeout(
             step_dur,
@@ -677,6 +713,20 @@ pub async fn run_cook(
         for w in &ref_inv.warnings {
             emit(&log_tx, format!("[warn] {w}"));
         }
+        let verdict_str = verdict.to_string();
+        let ref_ledger = crate::ledger::build_ledger_entry(
+            "referee",
+            "referee",
+            &opts.thread,
+            Some(&target_claim),
+            Some(&claim_hash),
+            Some(&claim_hash),
+            &opts.referee_driver,
+            Some(opts.referee_effort.as_str()),
+            &verdict_str,
+            &ref_inv,
+        );
+        crate::ledger::record_run_ledger_best_effort(ws_root, &ref_ledger);
 
         let mut ev = ws_ref.threads[&opts.thread]
             .evidence

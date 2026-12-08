@@ -328,6 +328,18 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
         st_stale.contains("Stale"),
         "statement edit must mark claim Stale:\n{st_stale}"
     );
+
+    // 6. Local run ledger (.ledger/runs/*.json) captured all 3 referee runs and `stats --json` summarizes them
+    let stats_out = run_ac(root, &["stats", "--json"]);
+    assert!(
+        stats_out.status.success(),
+        "stats failed: {}",
+        String::from_utf8_lossy(&stats_out.stderr)
+    );
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_out.stdout).expect("valid stats json");
+    assert_eq!(stats_json["total_runs"], 3);
+    assert!(root.join(".ledger/runs").is_dir());
 }
 
 #[test]

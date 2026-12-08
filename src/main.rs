@@ -4,6 +4,7 @@ mod drivers;
 mod export;
 mod graph;
 mod harness;
+mod ledger;
 mod library;
 mod manuscript;
 mod markdown;
@@ -237,6 +238,15 @@ enum Commands {
     },
     /// Check installed subscription CLIs, API keys, PDF tools, and math runners
     Doctor,
+    /// Summarize local driver invocations and token usage recorded in `.ledger/runs/`
+    Stats {
+        /// Restrict stats to a single thread slug
+        #[arg(long)]
+        thread: Option<String>,
+        /// Emit machine-readable JSON summary
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate a deterministic Markdown digest from validated states
     Digest {
         #[arg(long)]
@@ -1108,13 +1118,27 @@ async fn main() -> Result<()> {
                         role: DriverRole::Referee,
                         model,
                         effort: Some(eff_level),
-                        no_session_persistence: false,
+                        no_session_persistence: true,
                     };
                     let (v, notes, inv) =
                         invoke_referee_with_retry(drv, &prompt, &root, &invoke_opts).await?;
                     for w in &inv.warnings {
                         eprintln!("[warn] {w}");
                     }
+                    let outcome_str = v.to_string();
+                    let ledger_entry = ledger::build_ledger_entry(
+                        "referee",
+                        "referee",
+                        &thread,
+                        Some(&claim),
+                        Some(&claim_hash),
+                        Some(&claim_hash),
+                        &driver_name,
+                        Some(eff_level.as_str()),
+                        &outcome_str,
+                        &inv,
+                    );
+                    ledger::record_run_ledger_best_effort(&root, &ledger_entry);
                     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
                     ev.record_referee_pass(RefereeRecord {
                         verdict: v,
@@ -2423,6 +2447,19 @@ async fn main() -> Result<()> {
             }
             if out.exit_code != 0 {
                 std::process::exit(out.exit_code);
+            }
+        }
+        Commands::Stats { thread, json } => {
+            let root = resolve_root(cli.root)?;
+            let entries = ledger::load_run_ledger(&root, thread.as_deref());
+            let summary = ledger::summarize_ledger(&entries);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print!(
+                    "{}",
+                    ledger::render_stats_table(&summary, thread.as_deref())
+                );
             }
         }
     }

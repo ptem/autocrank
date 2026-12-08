@@ -504,10 +504,24 @@ pub async fn verify_manuscript(
         role: DriverRole::Referee,
         model: model_override.map(|s| s.to_string()),
         effort: Some(effort),
-        no_session_persistence: false,
+        no_session_persistence: true,
     };
     let inv = invoke_driver_with_options(cfg, &prompt, &ws.root, &invoke_opts).await?;
     let parsed = parse_manuscript_verdict(&inv.text)?;
+    let verdict_str = parsed.verdict.to_string();
+    let ledger_entry = crate::ledger::build_ledger_entry(
+        "manuscript_verify",
+        "referee",
+        thread_slug,
+        Some(rel_path),
+        Some(&file_hash),
+        Some(&file_hash),
+        driver_name,
+        Some(effort.as_str()),
+        &verdict_str,
+        &inv,
+    );
+    crate::ledger::record_run_ledger_best_effort(&ws.root, &ledger_entry);
 
     let mut ignorable = parsed.ignorable;
     for w in &pre.warnings {

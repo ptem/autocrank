@@ -642,13 +642,27 @@ pub async fn run_referee_handler(
             role: DriverRole::Referee,
             model: model_bg.clone(),
             effort: Some(eff_level),
-            no_session_persistence: false,
+            no_session_persistence: true,
         };
         match invoke_referee_with_retry(&drv, &prompt, &state_bg.root, &invoke_opts).await {
             Ok((verdict, notes, inv)) => {
                 for w in &inv.warnings {
                     append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
                 }
+                let verdict_str = verdict.to_string();
+                let ledger_entry = crate::ledger::build_ledger_entry(
+                    "referee",
+                    "referee",
+                    &thread_bg,
+                    Some(&claim_bg),
+                    Some(&prompt_merkle_hash),
+                    Some(&prompt_merkle_hash),
+                    &driver_bg,
+                    Some(eff_level.as_str()),
+                    &verdict_str,
+                    &inv,
+                );
+                crate::ledger::record_run_ledger_best_effort(&state_bg.root, &ledger_entry);
                 let _guard = state_bg.evidence_lock.lock().await;
                 let ws_now = match Workspace::load(&state_bg.root) {
                     Ok(w) => w,
