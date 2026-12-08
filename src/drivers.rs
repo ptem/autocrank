@@ -440,10 +440,7 @@ pub fn compose_prompt(
             for raw_dep in &claim.frontmatter.deps {
                 let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
                 let disp = CardKey::new(dt, dc_id).display_for(thread_slug);
-                if let (Some(dc), Some(dst)) = (
-                    ws.threads.get(dt).and_then(|t| t.claims.get(dc_id)),
-                    ws_eval.card(dt, dc_id),
-                ) {
+                if let (Some(dc), Some(dst)) = (ws.card(dt, dc_id), ws_eval.card(dt, dc_id)) {
                     out.push_str(&format!(
                         "- `{disp}` ({} | {} | hash `{}`): {}\n",
                         dc.frontmatter.kind.label(),
@@ -868,12 +865,7 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
                 .next()
                 .unwrap_or("")
                 .trim_matches(|c: char| matches!(c, '*' | '`' | '_' | '[' | ']' | ':' | '.' | ','));
-            verdict = match token.to_ascii_uppercase().as_str() {
-                "PASS" => Some(RefereeVerdict::Pass),
-                "GAP" => Some(RefereeVerdict::Gap),
-                "FAIL" => Some(RefereeVerdict::Fail),
-                _ => None,
-            };
+            verdict = RefereeVerdict::parse(token);
             active = Field::None;
         } else if upper.starts_with("CRITICAL_ERRORS:") || upper.starts_with("CRITICAL ERRORS:") {
             let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();

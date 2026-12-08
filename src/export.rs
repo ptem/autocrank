@@ -2,7 +2,6 @@ use crate::drivers::DriversFile;
 use crate::graph::GraphScope;
 use crate::markdown::escape_html;
 use crate::merkle::evaluate_workspace;
-use crate::model::Lifecycle;
 use crate::web::assets;
 use crate::web::views::{
     AccessMode, render_claim_workbench, render_graph_page, render_ledger_page, render_library_page,
@@ -44,12 +43,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     let ws_eval = evaluate_workspace(&ws);
     for (slug, td) in &ws.threads {
         let eval = &ws_eval.threads[slug];
-        let first_claim = td
-            .claims
-            .iter()
-            .find(|(_, d)| d.frontmatter.lifecycle == Lifecycle::Active)
-            .or_else(|| td.claims.iter().next())
-            .map(|(id, _)| id.as_str());
+        let first_claim = td.default_card_id();
 
         let index_html = render_claim_workbench(
             &ws,

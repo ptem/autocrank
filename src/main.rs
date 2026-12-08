@@ -907,12 +907,9 @@ async fn main() -> Result<()> {
                 };
                 let (v, parsed_notes) = match verdict {
                     Some(vs) => {
-                        let parsed_v = match vs.to_ascii_uppercase().as_str() {
-                            "PASS" => RefereeVerdict::Pass,
-                            "GAP" => RefereeVerdict::Gap,
-                            "FAIL" => RefereeVerdict::Fail,
-                            _ => bail!("invalid verdict `{vs}` (expected PASS | GAP | FAIL)"),
-                        };
+                        let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
+                            anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL)")
+                        })?;
                         (parsed_v, raw_notes.trim().to_string())
                     }
                     None => parse_referee_output(&raw_notes)?,
@@ -1212,15 +1209,11 @@ async fn main() -> Result<()> {
                 lifecycle,
             } => {
                 let root = resolve_root(cli.root)?;
-                let lc = match lifecycle.trim().to_ascii_lowercase().as_str() {
-                    "active" => Lifecycle::Active,
-                    "parked" => Lifecycle::Parked,
-                    "superseded" => Lifecycle::Superseded,
-                    "abandoned" => Lifecycle::Abandoned,
-                    _ => bail!(
+                let lc = Lifecycle::parse(&lifecycle).ok_or_else(|| {
+                    anyhow!(
                         "invalid lifecycle `{lifecycle}` (expected active | parked | superseded | abandoned)"
-                    ),
-                };
+                    )
+                })?;
                 set_claim_lifecycle(&root, &thread, &claim, lc)?;
                 println!("Updated `{thread}/{claim}` lifecycle -> {lc}");
             }

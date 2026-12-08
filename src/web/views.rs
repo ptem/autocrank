@@ -1485,10 +1485,7 @@ pub fn render_claim_workbench(
             .push_str(r#"<div class="small muted" style="margin-bottom:4px">Upstream cards</div>"#);
         for d in &doc.frontmatter.deps {
             let (dep_t, dep_c) = parse_card_ref(&td.slug, d);
-            if let (Some(dc), Some(dst)) = (
-                ws.threads.get(dep_t).and_then(|ot| ot.claims.get(dep_c)),
-                ws_eval.card(dep_t, dep_c),
-            ) {
+            if let (Some(dc), Some(dst)) = (ws.card(dep_t, dep_c), ws_eval.card(dep_t, dep_c)) {
                 let disp_title = if dep_t != td.slug {
                     format!("{dep_t}: {}", dc.frontmatter.title)
                 } else {

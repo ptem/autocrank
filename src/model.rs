@@ -63,6 +63,17 @@ pub enum VerificationMode {
     Formal,
 }
 
+impl VerificationMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "informal" => Some(Self::Informal),
+            "hybrid" => Some(Self::Hybrid),
+            "formal" => Some(Self::Formal),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for VerificationMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -306,6 +317,18 @@ pub enum Lifecycle {
     Abandoned,
 }
 
+impl Lifecycle {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active" => Some(Self::Active),
+            "parked" => Some(Self::Parked),
+            "superseded" => Some(Self::Superseded),
+            "abandoned" => Some(Self::Abandoned),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for Lifecycle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -459,6 +482,17 @@ pub enum RefereeVerdict {
     Pass,
     Gap,
     Fail,
+}
+
+impl RefereeVerdict {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "PASS" => Some(Self::Pass),
+            "GAP" => Some(Self::Gap),
+            "FAIL" => Some(Self::Fail),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for RefereeVerdict {

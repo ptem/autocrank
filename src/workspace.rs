@@ -19,6 +19,17 @@ pub struct ThreadData {
     pub parse_errors: Vec<String>,
 }
 
+impl ThreadData {
+    /// Preferred landing card for workbench/static index pages: first active card, else first card.
+    pub fn default_card_id(&self) -> Option<&str> {
+        self.claims
+            .iter()
+            .find(|(_, d)| d.frontmatter.lifecycle == Lifecycle::Active)
+            .or_else(|| self.claims.iter().next())
+            .map(|(id, _)| id.as_str())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Workspace {
     pub root: PathBuf,
@@ -516,6 +527,11 @@ impl Workspace {
             .pdf_compiler
             .clone()
             .or_else(|| self.config.pdf_compiler.clone())
+    }
+
+    /// Look up any card across threads by `(thread_slug, card_slug)`.
+    pub fn card(&self, thread: &str, card: &str) -> Option<&ClaimDoc> {
+        self.threads.get(thread).and_then(|td| td.claims.get(card))
     }
 
     /// Resolve a convention key in `thread`, falling back to workspace-root `conventions.toml`.
@@ -1491,10 +1507,7 @@ pub fn render_thread_context(
                 } else {
                     format!("{dt}/{dc_id}")
                 };
-                if let (Some(dc), Some(dst)) = (
-                    ws.threads.get(dt).and_then(|t| t.claims.get(dc_id)),
-                    ws_eval.card(dt, dc_id),
-                ) {
+                if let (Some(dc), Some(dst)) = (ws.card(dt, dc_id), ws_eval.card(dt, dc_id)) {
                     let st_one = dc.statement_section.replace('\n', " ");
                     out.push_str(&format!(
                         "- `{label_id}` [{}]: {} — {}\n",

@@ -456,15 +456,55 @@ async fn serve_katex_font(AxPath(name): AxPath<String>) -> Response {
 
 // ---------- Read routes ----------
 
-async fn index_redirect(State(state): State<Arc<AppState>>) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+fn load_ws(state: &AppState) -> Result<Workspace, Response> {
+    Workspace::load(&state.root)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
+}
+
+fn require_thread<'a>(
+    ws: &'a Workspace,
+    thread: &str,
+) -> Result<&'a crate::workspace::ThreadData, Response> {
+    ws.threads.get(thread).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("Thread `{thread}` not found"),
+        )
+            .into_response()
+    })
+}
+
+fn require_default_thread(ws: &Workspace) -> Result<&crate::workspace::ThreadData, Response> {
+    ws.threads
+        .values()
+        .next()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "No threads initialized").into_response())
+}
+
+fn serve_pdf_file(path: &std::path::Path) -> Response {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/pdf"),
+            );
+            hdrs.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("inline"),
+            );
+            (hdrs, bytes).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
     if let Some(first) = ws.threads.keys().next() {
-        Redirect::temporary(&format!("/t/{first}")).into_response()
+        Ok(Redirect::temporary(&format!("/t/{first}")).into_response())
     } else {
-        Html("<h1>autocrank</h1><p>No threads found. Run <code>autocrank new-thread &lt;slug&gt;</code>.</p>").into_response()
+        Ok(Html("<h1>autocrank</h1><p>No threads found. Run <code>autocrank new-thread &lt;slug&gt;</code>.</p>").into_response())
     }
 }
 
@@ -478,26 +518,12 @@ async fn thread_workbench_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
     Query(q): Query<QueueQuery>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (
-            StatusCode::NOT_FOUND,
-            format!("Thread `{thread}` not found"),
-        )
-            .into_response();
-    };
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
     let ws_eval = evaluate_workspace(&ws);
     let drivers = load_drivers(&state.root).unwrap_or_default();
-    let first_claim = td
-        .claims
-        .iter()
-        .find(|(_, d)| d.frontmatter.lifecycle == Lifecycle::Active)
-        .or_else(|| td.claims.iter().next())
-        .map(|(id, _)| id.as_str());
+    let first_claim = td.default_card_id();
 
     let html = views::render_claim_workbench(
         &ws,
@@ -512,7 +538,7 @@ async fn thread_workbench_handler(
         state.mode,
         &state.csrf_token,
     );
-    Html(html).into_response()
+    Ok(Html(html).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -526,18 +552,9 @@ struct FlashQuery {
 async fn thread_graph_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (
-            StatusCode::NOT_FOUND,
-            format!("Thread `{thread}` not found"),
-        )
-            .into_response();
-    };
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
     let ws_eval = evaluate_workspace(&ws);
     let html = views::render_graph_page(
         &ws,
@@ -547,17 +564,12 @@ async fn thread_graph_handler(
         state.mode,
         &state.csrf_token,
     );
-    Html(html).into_response()
+    Ok(Html(html).into_response())
 }
 
-async fn workspace_graph_handler(State(state): State<Arc<AppState>>) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.values().next() else {
-        return (StatusCode::NOT_FOUND, "Workspace has no threads yet").into_response();
-    };
+async fn workspace_graph_handler(State(state): State<Arc<AppState>>) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_default_thread(&ws)?;
     let ws_eval = evaluate_workspace(&ws);
     let html = views::render_graph_page(
         &ws,
@@ -567,23 +579,18 @@ async fn workspace_graph_handler(State(state): State<Arc<AppState>>) -> Response
         state.mode,
         &state.csrf_token,
     );
-    Html(html).into_response()
+    Ok(Html(html).into_response())
 }
 
 async fn workbench_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, claim)): AxPath<(String, String)>,
     Query(q): Query<FlashQuery>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
-    };
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
-        return (StatusCode::NOT_FOUND, "Claim not found").into_response();
+        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
     let ws_eval = evaluate_workspace(&ws);
     let drivers = load_drivers(&state.root).unwrap_or_default();
@@ -600,7 +607,7 @@ async fn workbench_handler(
         state.mode,
         &state.csrf_token,
     );
-    Html(html).into_response()
+    Ok(Html(html).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -613,27 +620,22 @@ struct NotesQuery {
 async fn referee_prompt_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, claim)): AxPath<(String, String)>,
-) -> Response {
+) -> Result<Response, Response> {
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
-        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
-    };
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
-        return (StatusCode::NOT_FOUND, "Claim not found").into_response();
+        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
     match compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee) {
-        Ok(prompt) => (
+        Ok(prompt) => Ok((
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
             prompt,
         )
-            .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            .into_response()),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
     }
 }
 
@@ -799,14 +801,9 @@ async fn notes_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
     Query(q): Query<NotesQuery>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
-    };
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
     let ws_eval = evaluate_workspace(&ws);
     let eval = &ws_eval.threads[&thread];
     let drivers = load_drivers(&state.root).unwrap_or_default();
@@ -821,29 +818,24 @@ async fn notes_handler(
         state.mode,
         &state.csrf_token,
     );
-    Html(html).into_response()
+    Ok(Html(html).into_response())
 }
 
 async fn ledger_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
     Query(q): Query<FlashQuery>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
-    };
-    Html(views::render_ledger_page(
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
+    Ok(Html(views::render_ledger_page(
         &ws,
         td,
         q.msg.as_deref(),
         state.mode,
         &state.csrf_token,
     ))
-    .into_response()
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -936,27 +928,23 @@ async fn lock_statement_handler(
     headers: HeaderMap,
     AxPath((thread, claim)): AxPath<(String, String)>,
     Form(form): Form<LockStatementForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
-    }
+) -> Result<Response, Response> {
+    verify_mutation(&state, &headers, Some(&form.csrf)).map_err(IntoResponse::into_response)?;
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
-        return (StatusCode::BAD_REQUEST, "Invalid thread or card slug").into_response();
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or card slug").into_response());
     }
     let _guard = state.evidence_lock.lock().await;
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+    let ws = load_ws(&state)?;
     let unlock = form.op.trim().eq_ignore_ascii_case("unlock");
     match lock_card_statement(&ws, &thread, &claim, unlock) {
-        Ok(Some(_)) => {
-            Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Statement%20locked")).into_response()
-        }
-        Ok(None) => {
-            Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Statement%20unlocked")).into_response()
-        }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Ok(Some(_)) => Ok(
+            Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Statement%20locked")).into_response(),
+        ),
+        Ok(None) => Ok(
+            Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Statement%20unlocked"))
+                .into_response(),
+        ),
+        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string()).into_response()),
     }
 }
 
@@ -975,18 +963,12 @@ async fn set_claim_lifecycle_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let lc = match form.lifecycle.trim().to_ascii_lowercase().as_str() {
-        "active" => Lifecycle::Active,
-        "parked" => Lifecycle::Parked,
-        "superseded" => Lifecycle::Superseded,
-        "abandoned" => Lifecycle::Abandoned,
-        other => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Invalid lifecycle `{other}`"),
-            )
-                .into_response();
-        }
+    let Some(lc) = Lifecycle::parse(&form.lifecycle) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid lifecycle `{}`", form.lifecycle.trim()),
+        )
+            .into_response();
     };
     match set_claim_lifecycle(&state.root, &thread, &claim, lc) {
         Ok(()) => {
@@ -1008,14 +990,9 @@ async fn set_claim_lifecycle_handler(
 async fn pdf_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, rel)): AxPath<(String, String)>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
-    };
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
     let clean = rel.trim_start_matches('/');
     let resolved = safe_join(&td.dir, clean)
         .ok()
@@ -1023,34 +1000,20 @@ async fn pdf_handler(
         .or_else(|| safe_join(&ws.root, clean).ok().filter(|p| p.is_file()));
 
     let Some(path) = resolved else {
-        return (
+        return Err((
             StatusCode::NOT_FOUND,
             "PDF not found (compile the .tex/.typ source first if not yet generated)",
         )
-            .into_response();
+            .into_response());
     };
     if path.extension().and_then(|e| e.to_str()) != Some("pdf") {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
             "Only .pdf files are served on this endpoint",
         )
-            .into_response();
+            .into_response());
     }
-    match fs::read(&path) {
-        Ok(bytes) => {
-            let mut hdrs = HeaderMap::new();
-            hdrs.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/pdf"),
-            );
-            hdrs.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("inline"),
-            );
-            (hdrs, bytes).into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
+    Ok(serve_pdf_file(&path))
 }
 
 // ---------- Mutating routes (CSRF + Origin/Host protected; omitted in --read-only) ----------
@@ -1499,35 +1462,23 @@ async fn record_referee_handler(
     headers: HeaderMap,
     AxPath((thread, claim)): AxPath<(String, String)>,
     Form(form): Form<RecordRefereeForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
-    }
+) -> Result<Response, Response> {
+    verify_mutation(&state, &headers, Some(&form.csrf)).map_err(IntoResponse::into_response)?;
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
-        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
     let _guard = state.evidence_lock.lock().await;
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
+    let Some(doc) = td.claims.get(&claim) else {
+        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
-    };
-    if !td.claims.contains_key(&claim) {
-        return (StatusCode::NOT_FOUND, "Claim not found").into_response();
-    }
     let (verdict, notes) = if form.verdict.eq_ignore_ascii_case("AUTO") {
-        match parse_referee_output(&form.notes) {
-            Ok(pair) => pair,
-            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-        }
+        parse_referee_output(&form.notes)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?
     } else {
-        let v = match form.verdict.to_ascii_uppercase().as_str() {
-            "PASS" => RefereeVerdict::Pass,
-            "GAP" => RefereeVerdict::Gap,
-            "FAIL" => RefereeVerdict::Fail,
-            _ => return (StatusCode::BAD_REQUEST, "Invalid verdict").into_response(),
+        let Some(v) = RefereeVerdict::parse(&form.verdict) else {
+            return Err((StatusCode::BAD_REQUEST, "Invalid verdict").into_response());
         };
         (v, form.notes.trim().to_string())
     };
@@ -1535,11 +1486,7 @@ async fn record_referee_handler(
     let ws_eval = evaluate_workspace(&ws);
     let eval = &ws_eval.threads[&thread];
     let claim_hash = eval.states[&claim].merkle_hash.clone();
-    let check_file_hashes = td
-        .claims
-        .get(&claim)
-        .map(|doc| current_check_file_hashes(td, doc))
-        .unwrap_or_default();
+    let check_file_hashes = current_check_file_hashes(td, doc);
     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
     ev.referee = Some(RefereeRecord {
         verdict,
@@ -1549,13 +1496,12 @@ async fn record_referee_handler(
         recorded_at: Utc::now(),
         check_file_hashes,
     });
-    if let Err(e) = ws.save_evidence(&thread, &claim, &ev) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-    }
-    Redirect::to(&format!(
+    ws.save_evidence(&thread, &claim, &ev)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    Ok(Redirect::to(&format!(
         "/t/{thread}/c/{claim}?msg=Referee%20verdict%20recorded"
     ))
-    .into_response()
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -1570,25 +1516,18 @@ async fn verify_claim_handler(
     headers: HeaderMap,
     AxPath((thread, claim)): AxPath<(String, String)>,
     Form(form): Form<VerifyForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
-    }
+) -> Result<Response, Response> {
+    verify_mutation(&state, &headers, Some(&form.csrf)).map_err(IntoResponse::into_response)?;
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
-        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
     let _guard = state.evidence_lock.lock().await;
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
-    };
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
     let ws_eval = evaluate_workspace(&ws);
     let eval = &ws_eval.threads[&thread];
     let Some(st) = eval.states.get(&claim) else {
-        return (StatusCode::NOT_FOUND, "Claim not found").into_response();
+        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     };
     let mut warnings = st.taints.clone();
     if !st.referee_current {
@@ -1604,13 +1543,12 @@ async fn verify_claim_handler(
         signed_at: Utc::now(),
         had_override_warnings: warnings,
     });
-    if let Err(e) = ws.save_evidence(&thread, &claim, &ev) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-    }
-    Redirect::to(&format!(
+    ws.save_evidence(&thread, &claim, &ev)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    Ok(Redirect::to(&format!(
         "/t/{thread}/c/{claim}?msg=Human%20sign-off%20recorded"
     ))
-    .into_response()
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -1657,32 +1595,27 @@ async fn compile_pdf_handler(
     headers: HeaderMap,
     AxPath(thread): AxPath<String>,
     Form(form): Form<CompilePdfForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
-    }
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+) -> Result<Response, Response> {
+    verify_mutation(&state, &headers, None).map_err(IntoResponse::into_response)?;
+    let ws = load_ws(&state)?;
     match compile_pdf(&ws, &thread, &form.source).await {
         Ok((pdf, _)) => {
             let mut hdrs = HeaderMap::new();
             hdrs.insert("HX-Refresh", HeaderValue::from_static("true"));
-            (
+            Ok((
                 hdrs,
                 Html(format!(
                     r#"<span style="color:var(--success)">Compiled {}. Refreshing preview...</span>"#,
                     escape_html(pdf.file_name().unwrap_or_default().to_string_lossy().as_ref())
                 )),
             )
-                .into_response()
+                .into_response())
         }
-        Err(e) => Html(format!(
+        Err(e) => Ok(Html(format!(
             r#"<span style="color:var(--error)">{}</span>"#,
             escape_html(&e.to_string())
         ))
-        .into_response(),
+        .into_response()),
     }
 }
 
@@ -1695,16 +1628,11 @@ async fn runs_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
     Query(q): Query<RunsQuery>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
-    };
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
     let drivers = load_drivers(&state.root).unwrap_or_default();
-    Html(views::render_runs_page(
+    Ok(Html(views::render_runs_page(
         &ws,
         td,
         &drivers,
@@ -1712,7 +1640,7 @@ async fn runs_handler(
         state.mode,
         &state.csrf_token,
     ))
-    .into_response()
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -1821,21 +1749,12 @@ struct LibraryQuery {
     msg: Option<String>,
 }
 
-fn default_thread_ref(ws: &Workspace) -> Option<&crate::workspace::ThreadData> {
-    ws.threads.values().next()
-}
-
 async fn library_index_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<LibraryQuery>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = default_thread_ref(&ws) else {
-        return (StatusCode::NOT_FOUND, "No threads initialized").into_response();
-    };
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_default_thread(&ws)?;
     let hits =
         q.q.as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -1858,7 +1777,7 @@ async fn library_index_handler(
     } else {
         None
     };
-    Html(views::render_library_page(
+    Ok(Html(views::render_library_page(
         &ws,
         td,
         first_src,
@@ -1872,7 +1791,7 @@ async fn library_index_handler(
         state.mode,
         &state.csrf_token,
     ))
-    .into_response()
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -1926,15 +1845,10 @@ async fn library_source_handler(
     State(state): State<Arc<AppState>>,
     AxPath(source): AxPath<String>,
     Query(q): Query<LibraryQuery>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = default_thread_ref(&ws) else {
-        return (StatusCode::NOT_FOUND, "No threads initialized").into_response();
-    };
-    Html(views::render_library_page(
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_default_thread(&ws)?;
+    Ok(Html(views::render_library_page(
         &ws,
         td,
         Some(&source),
@@ -1948,22 +1862,17 @@ async fn library_source_handler(
         state.mode,
         &state.csrf_token,
     ))
-    .into_response()
+    .into_response())
 }
 
 async fn library_excerpt_handler(
     State(state): State<Arc<AppState>>,
     AxPath((source, excerpt)): AxPath<(String, String)>,
     Query(q): Query<LibraryQuery>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = default_thread_ref(&ws) else {
-        return (StatusCode::NOT_FOUND, "No threads initialized").into_response();
-    };
-    Html(views::render_library_page(
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_default_thread(&ws)?;
+    Ok(Html(views::render_library_page(
         &ws,
         td,
         Some(&source),
@@ -1977,20 +1886,17 @@ async fn library_excerpt_handler(
         state.mode,
         &state.csrf_token,
     ))
-    .into_response()
+    .into_response())
 }
 
 async fn library_pdf_handler(
     State(state): State<Arc<AppState>>,
     AxPath(source): AxPath<String>,
-) -> Response {
+) -> Result<Response, Response> {
     if !is_valid_slug(&source) {
-        return (StatusCode::BAD_REQUEST, "Invalid source id").into_response();
+        return Err((StatusCode::BAD_REQUEST, "Invalid source id").into_response());
     }
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+    let ws = load_ws(&state)?;
     let Some(rel) = ws
         .library
         .index
@@ -1998,28 +1904,14 @@ async fn library_pdf_handler(
         .get(&source)
         .and_then(|s| s.pdf_blob.as_deref())
     else {
-        return (StatusCode::NOT_FOUND, "No local PDF for this source").into_response();
+        return Err((StatusCode::NOT_FOUND, "No local PDF for this source").into_response());
     };
     let lib_dir = state.root.join("library");
     let path = match safe_join(&lib_dir, rel) {
         Ok(p) if p.is_file() => p,
-        _ => return (StatusCode::NOT_FOUND, "PDF blob missing on disk").into_response(),
+        _ => return Err((StatusCode::NOT_FOUND, "PDF blob missing on disk").into_response()),
     };
-    match fs::read(&path) {
-        Ok(bytes) => {
-            let mut hdrs = HeaderMap::new();
-            hdrs.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/pdf"),
-            );
-            hdrs.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("inline"),
-            );
-            (hdrs, bytes).into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
+    Ok(serve_pdf_file(&path))
 }
 
 #[derive(Deserialize)]
@@ -2039,11 +1931,7 @@ async fn new_thread_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let mode = match form.mode.as_str() {
-        "informal" => VerificationMode::Informal,
-        "formal" => VerificationMode::Formal,
-        _ => VerificationMode::Hybrid,
-    };
+    let mode = VerificationMode::parse(&form.mode).unwrap_or(VerificationMode::Hybrid);
     let threads_dir = state.root.join("threads");
     let _ = fs::create_dir_all(&threads_dir);
     let slug = unique_slug_in(&threads_dir, &slugify(form.title.trim()), "");
@@ -2309,22 +2197,17 @@ async fn routes_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
     Query(q): Query<RoutesQuery>,
-) -> Response {
-    let ws = match Workspace::load(&state.root) {
-        Ok(w) => w,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let Some(td) = ws.threads.get(&thread) else {
-        return (StatusCode::NOT_FOUND, "Thread not found").into_response();
-    };
-    Html(views::render_routes_page(
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
+    Ok(Html(views::render_routes_page(
         &ws,
         td,
         q.msg.as_deref(),
         state.mode,
         &state.csrf_token,
     ))
-    .into_response()
+    .into_response())
 }
 
 #[derive(Deserialize)]

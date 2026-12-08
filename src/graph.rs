@@ -222,12 +222,7 @@ pub fn build_dag_layout(
                         for raw_dep in &doc.frontmatter.deps {
                             let (dt, dc) = parse_card_ref(slug, raw_dep);
                             let dk = CardKey::new(dt, dc);
-                            if dt != slug
-                                && ws
-                                    .threads
-                                    .get(dt)
-                                    .is_some_and(|ot| ot.claims.contains_key(dc))
-                            {
+                            if dt != slug && ws.card(dt, dc).is_some() {
                                 external_cards.insert(dk);
                             }
                         }
@@ -280,11 +275,7 @@ pub fn build_dag_layout(
     }
     let mut raw_card_edges: Vec<(CardKey, CardKey)> = Vec::new();
     for k in &all_cards {
-        if let Some(doc) = ws
-            .threads
-            .get(&k.thread)
-            .and_then(|t| t.claims.get(&k.card))
-        {
+        if let Some(doc) = ws.card(&k.thread, &k.card) {
             for raw_dep in &doc.frontmatter.deps {
                 let (dt, dc) = parse_card_ref(&k.thread, raw_dep);
                 let u = CardKey::new(dt, dc);
@@ -382,17 +373,11 @@ pub fn build_dag_layout(
                     let ext_a = external_cards.contains(a);
                     let ext_b = external_cards.contains(b);
                     let ka = ws
-                        .threads
-                        .get(&a.thread)
-                        .and_then(|t| t.claims.get(&a.card))
-                        .map(|d| kind_sort_rank(d.frontmatter.kind))
-                        .unwrap_or(1);
+                        .card(&a.thread, &a.card)
+                        .map_or(1, |d| kind_sort_rank(d.frontmatter.kind));
                     let kb = ws
-                        .threads
-                        .get(&b.thread)
-                        .and_then(|t| t.claims.get(&b.card))
-                        .map(|d| kind_sort_rank(d.frontmatter.kind))
-                        .unwrap_or(1);
+                        .card(&b.thread, &b.card)
+                        .map_or(1, |d| kind_sort_rank(d.frontmatter.kind));
                     ext_a
                         .cmp(&ext_b)
                         .then_with(|| ka.cmp(&kb))
@@ -591,11 +576,7 @@ pub fn build_dag_layout(
     // 7. Collect cited sources / excerpts into Layer -1 (at x = SRC_X, centered near their citers).
     let mut source_citers: BTreeMap<String, Vec<CardKey>> = BTreeMap::new();
     for k in &all_cards {
-        if let Some(doc) = ws
-            .threads
-            .get(&k.thread)
-            .and_then(|t| t.claims.get(&k.card))
-        {
+        if let Some(doc) = ws.card(&k.thread, &k.card) {
             for raw_ref in &doc.frontmatter.sources {
                 source_citers
                     .entry(raw_ref.clone())
