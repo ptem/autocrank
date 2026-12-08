@@ -27,8 +27,9 @@ use crate::drivers::{
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
-    add_arxiv_source, add_local_pdf, add_url_pdf, create_excerpt_with_body, find_arxiv_theorems,
-    load_library, normalize_arxiv_id, render_pdf_pages, search_library, set_excerpt_status,
+    add_arxiv_source, add_local_pdf, add_url_pdf, attach_local_pdf, collect_pdf_files,
+    create_excerpt_with_body, find_arxiv_theorems, hydrate_local_pdfs_from_paths, load_library,
+    normalize_arxiv_id, render_pdf_pages, search_library, set_excerpt_status,
 };
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks, verify_manuscript,
@@ -323,15 +324,16 @@ impl From<HookEventArg> for EditHookEvent {
 
 #[derive(Subcommand)]
 enum SourceAction {
-    /// Add an arXiv ID/URL, direct HTTP(S) PDF URL, or local PDF file
+    /// Add one or more arXiv IDs/URLs, direct HTTP(S) PDF URLs, local PDF files, or folders of PDFs
     Add {
-        /// arXiv ID/URL (e.g. 2412.04241), direct https://...pdf URL, or path to a local PDF file
-        target: String,
+        /// One or more arXiv IDs/URLs, https://...pdf URLs, local PDF files, or directories of PDFs
+        #[arg(required = true)]
+        targets: Vec<String>,
         #[arg(long)]
         id: Option<String>,
         #[arg(long)]
         citation: Option<String>,
-        /// Symlink local PDF into library/blobs/ instead of copying
+        /// Symlink local PDF(s) into library/blobs/ instead of copying
         #[arg(long)]
         symlink: bool,
     },
@@ -383,8 +385,28 @@ enum SourceAction {
         #[arg(long)]
         json: bool,
     },
-    /// Re-fetch missing arXiv PDF/TeX blobs listed in library/index.toml
-    Fetch,
+    /// Re-fetch missing arXiv/URL sources and optionally match local PDFs by SHA-256 from `--from <dir>`
+    Fetch {
+        /// Local directory or PDF file to scan for missing local PDFs (matched by SHA-256, repeatable)
+        #[arg(long = "from")]
+        from: Vec<PathBuf>,
+        /// Symlink matched local PDFs into library/blobs/ instead of copying
+        #[arg(long)]
+        symlink: bool,
+    },
+    /// Attach a local PDF file to an existing registered library source ID (verifies SHA-256)
+    Attach {
+        /// Existing source ID from `library/index.toml`
+        id: String,
+        /// Path to local PDF file
+        path: PathBuf,
+        /// Symlink local PDF into library/blobs/ instead of copying
+        #[arg(long)]
+        symlink: bool,
+        /// Attach even if SHA-256 differs from `library/index.toml` (updates the recorded hash)
+        #[arg(long)]
+        force: bool,
+    },
     /// List registered library sources and excerpts
     List,
 }
@@ -1400,44 +1422,88 @@ async fn main() -> Result<()> {
         }
         Commands::Source { action } => match action {
             SourceAction::Add {
-                target,
+                targets,
                 id,
                 citation,
                 symlink,
             } => {
                 let root = resolve_root(cli.root)?;
-                if let Some(arxiv_id) = normalize_arxiv_id(&target) {
-                    let (slug, entry) = add_arxiv_source(&root, &arxiv_id, id.as_deref()).await?;
-                    println!(
-                        "Added arXiv source `{slug}` [{}] — {}",
-                        entry.provenance.label(),
-                        entry.citation
+                let has_dir = targets.iter().any(|t| PathBuf::from(t).is_dir());
+                if (targets.len() > 1 || has_dir) && (id.is_some() || citation.is_some()) {
+                    bail!(
+                        "`--id` and `--citation` can only be used when adding a single source (not multiple targets or a directory)"
                     );
-                } else if target.trim().starts_with("https://")
-                    || target.trim().starts_with("http://")
-                {
-                    let (slug, entry) =
-                        add_url_pdf(&root, &target, citation.as_deref(), id.as_deref()).await?;
-                    println!(
-                        "Added URL PDF `{slug}` [{}] — {}",
-                        entry.provenance.label(),
-                        entry.citation
-                    );
-                } else {
-                    let pdf_path = PathBuf::from(&target);
-                    let (slug, entry) = add_local_pdf(
-                        &root,
-                        &pdf_path,
-                        citation.as_deref(),
-                        id.as_deref(),
-                        symlink,
-                    )
-                    .await?;
-                    println!(
-                        "Added local PDF `{slug}` [{}] — {}",
-                        entry.provenance.label(),
-                        entry.citation
-                    );
+                }
+                for target in targets {
+                    if let Some(arxiv_id) = normalize_arxiv_id(&target) {
+                        let (slug, entry) =
+                            add_arxiv_source(&root, &arxiv_id, id.as_deref()).await?;
+                        println!(
+                            "Added arXiv source `{slug}` [{}] — {}",
+                            entry.provenance.label(),
+                            entry.citation
+                        );
+                    } else if target.trim().starts_with("https://")
+                        || target.trim().starts_with("http://")
+                    {
+                        let (slug, entry) =
+                            add_url_pdf(&root, &target, citation.as_deref(), id.as_deref()).await?;
+                        println!(
+                            "Added URL PDF `{slug}` [{}] — {}",
+                            entry.provenance.label(),
+                            entry.citation
+                        );
+                    } else {
+                        let pdf_path = PathBuf::from(&target);
+                        if pdf_path.is_dir() {
+                            let pdfs = collect_pdf_files(std::slice::from_ref(&pdf_path));
+                            if pdfs.is_empty() {
+                                println!("No .pdf files found under {}", pdf_path.display());
+                                continue;
+                            }
+                            let mut existing_shas: std::collections::BTreeMap<String, String> =
+                                load_library(&root)
+                                    .index
+                                    .sources
+                                    .into_iter()
+                                    .filter_map(|(s, src)| src.sha256.map(|h| (h, s)))
+                                    .collect();
+                            for f in pdfs {
+                                if let Ok(bytes) = std::fs::read(&f) {
+                                    let sha = crate::merkle::sha256_bytes(&bytes);
+                                    if let Some(existing_slug) = existing_shas.get(&sha) {
+                                        println!(
+                                            "Skipped {} (already registered as `{existing_slug}`)",
+                                            f.display()
+                                        );
+                                        continue;
+                                    }
+                                    let (slug, entry) =
+                                        add_local_pdf(&root, &f, None, None, symlink).await?;
+                                    existing_shas.insert(sha, slug.clone());
+                                    println!(
+                                        "Added local PDF `{slug}` [{}] — {}",
+                                        entry.provenance.label(),
+                                        entry.citation
+                                    );
+                                }
+                            }
+                        } else {
+                            let (slug, entry) = add_local_pdf(
+                                &root,
+                                &pdf_path,
+                                citation.as_deref(),
+                                id.as_deref(),
+                                symlink,
+                            )
+                            .await?;
+                            println!(
+                                "Added local PDF `{slug}` [{}] — {}",
+                                entry.provenance.label(),
+                                entry.citation
+                            );
+                        }
+                    }
                 }
             }
             SourceAction::RenderPage {
@@ -1547,10 +1613,17 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            SourceAction::Fetch => {
+            SourceAction::Fetch { from, symlink } => {
                 let root = resolve_root(cli.root)?;
-                let lib = load_library(&root);
                 let mut fetched = 0usize;
+                if !from.is_empty() {
+                    let matched = hydrate_local_pdfs_from_paths(&root, &from, symlink).await?;
+                    for (slug, path) in matched {
+                        println!("Attached `{slug}` (SHA-256 match) <- {}", path.display());
+                        fetched += 1;
+                    }
+                }
+                let lib = load_library(&root);
                 for (slug, src) in &lib.index.sources {
                     let missing_pdf = src
                         .pdf_blob
@@ -1573,7 +1646,55 @@ async fn main() -> Result<()> {
                         fetched += 1;
                     }
                 }
-                println!("Done ({fetched} source(s) fetched).");
+                let lib_after = load_library(&root);
+                let mut still_missing: Vec<(String, String, Option<String>)> = Vec::new();
+                for (slug, src) in &lib_after.index.sources {
+                    let missing_pdf = src
+                        .pdf_blob
+                        .as_ref()
+                        .is_none_or(|p| !root.join("library").join(p).is_file());
+                    if missing_pdf && src.arxiv_id.is_none() && src.url.is_none() {
+                        still_missing.push((
+                            slug.clone(),
+                            src.citation.clone(),
+                            src.sha256.clone(),
+                        ));
+                    }
+                }
+                if !still_missing.is_empty() {
+                    println!("\nMissing local-only PDF(s) (not downloadable automatically):");
+                    for (slug, cit, sha) in &still_missing {
+                        let sha_short = sha.as_deref().map_or("unknown", |h| &h[..12.min(h.len())]);
+                        println!("  - `{slug}` (sha256 {sha_short}) — {cit}");
+                    }
+                    println!(
+                        "Run `autocrank source fetch --from <dir>` (matches by SHA-256 regardless of filename) or `autocrank source attach <id> <file.pdf>`."
+                    );
+                }
+                println!(
+                    "Done ({fetched} source(s) fetched/attached, {} local PDF(s) still missing).",
+                    still_missing.len()
+                );
+            }
+            SourceAction::Attach {
+                id,
+                path,
+                symlink,
+                force,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let (updated, hash_matched) =
+                    attach_local_pdf(&root, &id, &path, symlink, force).await?;
+                let note = if hash_matched {
+                    "SHA-256 verified"
+                } else {
+                    "SHA-256 updated via --force"
+                };
+                println!(
+                    "Attached `{id}` [{}, {note}] <- {}",
+                    updated.provenance.label(),
+                    path.display()
+                );
             }
             SourceAction::List => {
                 let root = resolve_root(cli.root)?;

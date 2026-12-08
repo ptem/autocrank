@@ -138,9 +138,9 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    notation in root `conventions.toml` (`autocrank convention add --shared ...`), thread-specific
    overrides in `threads/<thread>/conventions.toml`, and wire local or cross-thread dependencies via
    `autocrank link <thread> <card> --dep <card-or-other-thread/card> --source ... --conv ...`.
-8. **Honest source provenance & visual reading:** register papers via
-   `autocrank source add <arxiv-id|https://...pdf|local.pdf>` (or discover verbatim arXiv theorems with
-   `autocrank source find-theorem "<statement>"`). For dense PDFs without `.tex`, render pages with
+8. **Honest source provenance, bulk import & visual reading:** register papers via
+   `autocrank source add <arxiv-id|https://...pdf|local.pdf|dir/>...` (accepts multiple targets or a whole folder of PDFs; discover verbatim arXiv theorems with
+   `autocrank source find-theorem "<statement>"`). To hydrate missing PDFs after `git clone`, run `autocrank source fetch` (or `autocrank source fetch --from <dir>` to match private local PDFs by SHA-256 regardless of filename, or `autocrank source attach <id> <file.pdf>` — never hand-copy into `library/blobs/`). For dense PDFs without `.tex`, render pages with
    `autocrank source render-page <source> <pages> --dpi 180` and read the PNGs visually rather than
    trusting `pdftotext`. Capture load-bearing statements with a single-quoted heredoc so TeX backslashes
    are never shell-escaped: `autocrank source add-excerpt <source> "<title>" --pages "..." --stdin <<'EOF'`.
@@ -159,7 +159,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 
 ## Workflows & repo skills
 
-Portable skills are installed in both `.claude/skills/` (Claude Code) and `.agents/skills/` (Antigravity):
+Portable skills are installed in both `.claude/skills/` (Claude Code) and `.agents/skills/` (OpenAI Codex & Antigravity):
 
 - **`autocrank-orient`** (`/autocrank-orient`): Run `autocrank check` and `autocrank context <thread>`,
   surface active blockers and open `?` questions, and recommend the next claim or action.

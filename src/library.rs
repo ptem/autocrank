@@ -576,6 +576,150 @@ pub async fn add_url_pdf(
     Ok((slug, entry))
 }
 
+/// Collect `.pdf` files from a mix of files and directories in deterministic sorted order.
+pub fn collect_pdf_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut kids: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        kids.sort();
+        for p in kids {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if p.is_dir() {
+                if name.starts_with('.') || name == "target" {
+                    continue;
+                }
+                walk(&p, out);
+            } else if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            {
+                out.push(p);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            walk(p, &mut out);
+        } else if p.is_file() {
+            out.push(p.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Attach a local PDF file to an existing registered source in `library/index.toml`.
+/// Verifies SHA-256 against the recorded hash unless `force` is true.
+pub async fn attach_local_pdf(
+    root: &Path,
+    source_id: &str,
+    pdf_src: &Path,
+    use_symlink: bool,
+    force: bool,
+) -> Result<(LibrarySource, bool)> {
+    if !pdf_src.is_file() {
+        bail!("PDF file not found: {}", pdf_src.display());
+    }
+    let mut data = load_library(root);
+    let Some(existing) = data.index.sources.get(source_id).cloned() else {
+        bail!("unknown library source `{source_id}` (check `autocrank source list`)");
+    };
+
+    let bytes = fs::read(pdf_src)?;
+    let actual_sha = sha256_bytes(&bytes);
+    let hash_matched = match existing.sha256.as_deref() {
+        Some(expected) if expected != actual_sha => {
+            if !force {
+                bail!(
+                    "SHA-256 mismatch for `{source_id}`: library/index.toml expects `{}`, but `{}` has `{}` (pass --force to attach anyway and update the recorded hash)",
+                    &expected[..12.min(expected.len())],
+                    pdf_src.display(),
+                    &actual_sha[..12.min(actual_sha.len())]
+                );
+            }
+            false
+        }
+        _ => true,
+    };
+
+    let lib_dir = root.join("library");
+    let blobs_dir = lib_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let pdf_rel = format!("blobs/{source_id}.pdf");
+    let dest = lib_dir.join(&pdf_rel);
+    if dest.exists() || dest.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&dest);
+    }
+    if use_symlink {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(pdf_src.canonicalize()?, &dest)?;
+        #[cfg(not(unix))]
+        fs::write(&dest, &bytes)?;
+    } else {
+        fs::write(&dest, &bytes)?;
+    }
+
+    let text_cache = try_extract_pdf_pages(&lib_dir, source_id, &dest).await;
+    let mut updated = existing;
+    updated.pdf_blob = Some(pdf_rel);
+    updated.text_cache = text_cache.clone();
+    if updated.sha256.is_none() || !hash_matched {
+        updated.sha256 = Some(actual_sha);
+    }
+    if updated.provenance == SourceProvenance::ScannedPdf && text_cache.is_some() {
+        updated.provenance = SourceProvenance::LocalPdf;
+    }
+
+    data.index
+        .sources
+        .insert(source_id.to_string(), updated.clone());
+    save_library_index(root, &data.index)?;
+    Ok((updated, hash_matched))
+}
+
+/// Scan local directories/files and attach any missing library PDFs whose SHA-256 matches `library/index.toml`.
+pub async fn hydrate_local_pdfs_from_paths(
+    root: &Path,
+    search_paths: &[PathBuf],
+    use_symlink: bool,
+) -> Result<Vec<(String, PathBuf)>> {
+    let candidates = collect_pdf_files(search_paths);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_sha: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for p in candidates {
+        if let Ok(bytes) = fs::read(&p) {
+            by_sha.entry(sha256_bytes(&bytes)).or_insert(p);
+        }
+    }
+
+    let lib = load_library(root);
+    let mut hydrated = Vec::new();
+    for (slug, src) in &lib.index.sources {
+        let missing = src
+            .pdf_blob
+            .as_ref()
+            .is_none_or(|rel| !root.join("library").join(rel).is_file());
+        if !missing {
+            continue;
+        }
+        if let Some(ref want_sha) = src.sha256
+            && let Some(found_path) = by_sha.get(want_sha)
+        {
+            attach_local_pdf(root, slug, found_path, use_symlink, false).await?;
+            hydrated.push((slug.clone(), found_path.clone()));
+        }
+    }
+    Ok(hydrated)
+}
+
 /// Parse a 1-indexed page selector like `"83"` or `"76-84"` into `(first, last)`.
 pub fn parse_page_range(spec: &str) -> Result<(u32, u32)> {
     let s = spec.trim();
@@ -1188,5 +1332,73 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("0x08"));
+    }
+
+    #[test]
+    fn hydrates_local_pdfs_by_sha256_and_enforces_hash_on_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let pdf_orig = inbox.path().join("Kottwitz_Draft_v3.pdf");
+        let pdf_other = inbox.path().join("unrelated.pdf");
+        fs::write(&pdf_orig, b"%PDF-1.4\nkottwitz cocycle preprint\n").unwrap();
+        fs::write(&pdf_other, b"%PDF-1.4\ncompletely different paper\n").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (slug, entry) = rt
+            .block_on(add_local_pdf(
+                dir.path(),
+                &pdf_orig,
+                Some("Kottwitz Draft"),
+                Some("kott5-local"),
+                false,
+            ))
+            .unwrap();
+        assert_eq!(slug, "kott5-local");
+        let recorded_sha = entry.sha256.clone().unwrap();
+
+        // Simulate fresh git clone where library/blobs/ is missing.
+        fs::remove_dir_all(dir.path().join("library/blobs")).unwrap();
+        assert!(!dir.path().join("library/blobs/kott5-local.pdf").exists());
+
+        // Mismatched PDF is rejected by attach without --force.
+        let err = rt
+            .block_on(attach_local_pdf(
+                dir.path(),
+                "kott5-local",
+                &pdf_other,
+                false,
+                false,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+
+        // Hash-matched hydration finds the file even under a different filename inside a subdir.
+        let renamed_dir = inbox.path().join("downloads");
+        fs::create_dir_all(&renamed_dir).unwrap();
+        let renamed_pdf = renamed_dir.join("totally_arbitrary_name.pdf");
+        fs::copy(&pdf_orig, &renamed_pdf).unwrap();
+        let hydrated = rt
+            .block_on(hydrate_local_pdfs_from_paths(
+                dir.path(),
+                &[renamed_dir],
+                false,
+            ))
+            .unwrap();
+        assert_eq!(hydrated.len(), 1);
+        assert_eq!(hydrated[0].0, "kott5-local");
+        assert!(dir.path().join("library/blobs/kott5-local.pdf").is_file());
+
+        // --force attaches an updated revision and refreshes the recorded SHA-256.
+        let (updated, matched) = rt
+            .block_on(attach_local_pdf(
+                dir.path(),
+                "kott5-local",
+                &pdf_other,
+                false,
+                true,
+            ))
+            .unwrap();
+        assert!(!matched);
+        assert_ne!(updated.sha256.as_deref(), Some(recorded_sha.as_str()));
     }
 }
