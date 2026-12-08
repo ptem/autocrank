@@ -158,16 +158,17 @@ pub fn page_shell(
     };
 
     let macros_json = katex_macros_json(ws, active_thread);
-    let (initial_theme, color_scheme, editor_default) = if mode.is_read_only() {
+    let (initial_theme, color_scheme, editor_default, preview_width) = if mode.is_read_only() {
         let th = crate::settings::normalize_theme(ws.config.theme.as_deref())
             .unwrap_or_else(|| "default".to_string());
-        (th, "system", "auto")
+        (th, "system", "auto", "wide")
     } else {
         let eff = crate::settings::load_effective_settings(ws);
         (
             eff.theme,
             eff.color_scheme.as_str(),
             eff.editor_default.as_str(),
+            eff.preview_width.as_str(),
         )
     };
     let wordmark_svg = inline_wordmark_svg();
@@ -186,7 +187,7 @@ pub fn page_shell(
 
     format!(
         r#"<!DOCTYPE html>
-<html lang="en" data-theme="{initial_theme}" data-color-scheme="{color_scheme}" data-editor-default="{editor_default}">
+<html lang="en" data-theme="{initial_theme}" data-color-scheme="{color_scheme}" data-editor-default="{editor_default}" data-preview-width="{preview_width}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />

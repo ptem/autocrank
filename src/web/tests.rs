@@ -1300,7 +1300,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
                 .header(header::ORIGIN, "http://127.0.0.1:8765")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(
-                    "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=balmer&color_scheme=dark&editor_default=preview",
+                    "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=balmer&color_scheme=dark&editor_default=preview&preview_width=full",
                 ))
                 .unwrap(),
         )
@@ -1402,6 +1402,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
     assert!(c1_html.contains(r#"data-theme="balmer""#));
     assert!(c1_html.contains(r#"data-color-scheme="dark""#));
     assert!(c1_html.contains(r#"data-editor-default="preview""#));
+    assert!(c1_html.contains(r#"data-preview-width="full""#));
     assert!(c1_html.contains(r#"data-default-tab="audit""#));
     assert!(c1_html.contains(r#"data-rr-panel="notation""#));
     assert!(c1_html.contains("gamma_f"));

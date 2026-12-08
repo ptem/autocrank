@@ -1,7 +1,7 @@
 use crate::drivers::DriverConfig;
 use crate::model::VerificationMode;
 use crate::settings::{
-    ColorScheme, EditorDefault, LocalSettingsFile, SettingsScope, normalize_theme,
+    ColorScheme, EditorDefault, LocalSettingsFile, PreviewWidth, SettingsScope, normalize_theme,
     parse_command_vec, remove_driver_in_scope, save_local_settings, save_project_config,
     save_thread_config, upsert_driver_in_scope,
 };
@@ -100,6 +100,8 @@ pub struct SaveLocalSettingsForm {
     pub color_scheme: String,
     #[serde(default)]
     pub editor_default: String,
+    #[serde(default)]
+    pub preview_width: String,
 }
 
 pub async fn save_local_settings_handler(
@@ -158,6 +160,10 @@ pub async fn save_local_settings_handler(
             "" | "inherit" => None,
             raw => EditorDefault::parse(raw),
         };
+        let preview_width = match form.preview_width.trim() {
+            "" | "inherit" => None,
+            raw => PreviewWidth::parse(raw),
+        };
         LocalSettingsFile {
             sync_auto_check_secs,
             default_dev_driver,
@@ -165,6 +171,7 @@ pub async fn save_local_settings_handler(
             theme,
             color_scheme,
             editor_default,
+            preview_width,
         }
     };
 

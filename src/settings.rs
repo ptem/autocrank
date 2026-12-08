@@ -65,6 +65,34 @@ impl EditorDefault {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewWidth {
+    Standard,
+    #[default]
+    Wide,
+    Full,
+}
+
+impl PreviewWidth {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "wide" => Some(Self::Wide),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Wide => "wide",
+            Self::Full => "full",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsScope {
     Global,
@@ -105,6 +133,8 @@ pub struct LocalSettingsFile {
     pub color_scheme: Option<ColorScheme>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor_default: Option<EditorDefault>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_width: Option<PreviewWidth>,
 }
 
 impl LocalSettingsFile {
@@ -115,6 +145,7 @@ impl LocalSettingsFile {
             && self.theme.is_none()
             && self.color_scheme.is_none()
             && self.editor_default.is_none()
+            && self.preview_width.is_none()
     }
 }
 
@@ -127,6 +158,7 @@ pub struct EffectiveSettings {
     pub theme: String,
     pub color_scheme: ColorScheme,
     pub editor_default: EditorDefault,
+    pub preview_width: PreviewWidth,
 }
 
 pub fn normalize_theme(raw: Option<&str>) -> Option<String> {
@@ -225,6 +257,11 @@ pub fn resolve_effective_settings(
         .or(global.editor_default)
         .unwrap_or(EditorDefault::Auto);
 
+    let preview_width = repo
+        .preview_width
+        .or(global.preview_width)
+        .unwrap_or(PreviewWidth::Wide);
+
     EffectiveSettings {
         sync_auto_check_secs,
         default_dev_driver,
@@ -232,6 +269,7 @@ pub fn resolve_effective_settings(
         theme,
         color_scheme,
         editor_default,
+        preview_width,
     }
 }
 

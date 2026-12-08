@@ -2,8 +2,8 @@ use super::shell::{AccessMode, page_shell};
 use crate::markdown::escape_html;
 use crate::model::VerificationMode;
 use crate::settings::{
-    ColorScheme, DEFAULT_SYNC_AUTO_CHECK_SECS, EditorDefault, LocalSettingsFile, SettingsScope,
-    format_command_vec, inspect_drivers, inspect_env_tools, inspect_flake_nix,
+    ColorScheme, DEFAULT_SYNC_AUTO_CHECK_SECS, EditorDefault, LocalSettingsFile, PreviewWidth,
+    SettingsScope, format_command_vec, inspect_drivers, inspect_env_tools, inspect_flake_nix,
     load_global_settings, load_repo_settings, normalize_theme, repo_settings_path,
     resolve_effective_settings, user_settings_path,
 };
@@ -41,6 +41,14 @@ fn fmt_editor(ed: EditorDefault) -> &'static str {
         EditorDefault::Auto => "Auto (<1720px Preview)",
         EditorDefault::Preview => "Preview",
         EditorDefault::Split => "Split",
+    }
+}
+
+fn fmt_preview_width(pw: PreviewWidth) -> &'static str {
+    match pw {
+        PreviewWidth::Standard => "Standard (76ch)",
+        PreviewWidth::Wide => "Wide (104ch)",
+        PreviewWidth::Full => "Full width",
     }
 }
 
@@ -289,6 +297,37 @@ pub fn render_settings_page(
                 ));
             }
 
+            // Preview text width radio group
+            let cur_pw = active_cfg.preview_width;
+            let mut pw_radios = String::new();
+            if scope == SettingsScope::Repo {
+                pw_radios.push_str(&radio_opt(
+                    "preview_width",
+                    "inherit",
+                    &format!(
+                        "Inherit ({})",
+                        fmt_preview_width(inherited_for_repo.preview_width)
+                    ),
+                    cur_pw.is_none(),
+                ));
+            }
+            for pw in [
+                PreviewWidth::Standard,
+                PreviewWidth::Wide,
+                PreviewWidth::Full,
+            ] {
+                let checked = match scope {
+                    SettingsScope::Global => cur_pw.unwrap_or(PreviewWidth::Wide) == pw,
+                    SettingsScope::Repo => cur_pw == Some(pw),
+                };
+                pw_radios.push_str(&radio_opt(
+                    "preview_width",
+                    pw.as_str(),
+                    fmt_preview_width(pw),
+                    checked,
+                ));
+            }
+
             let clear_repo_btn = if scope == SettingsScope::Repo && !repo_cfg.is_empty() {
                 format!(
                     r#"<form method="post" action="/settings/local" class="rr-inline-form">
@@ -416,6 +455,10 @@ pub fn render_settings_page(
       <div class="settings-field">
         <span>Default card view</span>
         <div class="settings-radio-group">{ed_radios}</div>
+      </div>
+      <div class="settings-field">
+        <span>Preview text width</span>
+        <div class="settings-radio-group">{pw_radios}</div>
       </div>
     </div>
   </div>

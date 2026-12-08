@@ -20,7 +20,12 @@
   --primary-tint: #dbeafe;
   --muted-bg: #f1f3f5;
   --brand-accent: #e85d26;
+  --prose-max-w: 104ch;
 }
+
+:root[data-preview-width="standard"] { --prose-max-w: 76ch; }
+:root[data-preview-width="wide"]     { --prose-max-w: 104ch; }
+:root[data-preview-width="full"]     { --prose-max-w: none; }
 
 :root[data-color-scheme="light"] {
   color-scheme: light;
@@ -1703,7 +1708,7 @@ html[data-theme="balmer"] .settings-nav a.active {
 }
 .split-workspace[data-view-mode="preview"] .prose {
   margin: 0 auto;
-  max-width: 72ch;
+  max-width: var(--prose-max-w);
 }
 
 .ws-diff-col { display: none; min-width: 0; padding: 18px 24px; overflow: auto; }
@@ -1781,7 +1786,7 @@ textarea.code-ed {
 
 /* Typography for rendered math & markdown */
 .prose {
-  max-width: 68ch;
+  max-width: var(--prose-max-w);
   line-height: 1.7;
   font-size: 15.5px;
 }
