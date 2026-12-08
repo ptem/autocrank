@@ -499,15 +499,34 @@ fn derive_card(
                 | EpistemicState::Definition
                 | EpistemicState::Example
         );
+        let mut push_taint = |msg: String| {
+            if !taints.contains(&msg) {
+                taints.push(msg);
+            }
+        };
         if !up_clean_role {
-            taints.push(format!("upstream {dep_disp} ({})", up.label.to_lowercase()));
+            push_taint(format!("upstream {dep_disp} ({})", up.label.to_lowercase()));
         } else if up.has_failed_check {
-            taints.push(format!("upstream {dep_disp} (check failed)"));
+            push_taint(format!("upstream {dep_disp} (check failed)"));
         }
         for t in &up.taints {
-            if !taints.contains(t) {
-                taints.push(t.clone());
-            }
+            let normalized = if dep_t != key.thread
+                && let Some(rest) = t.strip_prefix("upstream ")
+            {
+                let mut parts = rest.splitn(2, ' ');
+                let raw_ref = parts.next().unwrap_or("");
+                let tail = parts.next().unwrap_or("");
+                let (rt, rc) = parse_card_ref(dep_t, raw_ref);
+                let disp = CardKey::new(rt, rc).display_for(&key.thread);
+                if tail.is_empty() {
+                    format!("upstream {disp}")
+                } else {
+                    format!("upstream {disp} {tail}")
+                }
+            } else {
+                t.clone()
+            };
+            push_taint(normalized);
         }
     }
 
