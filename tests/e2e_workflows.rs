@@ -589,7 +589,7 @@ fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
     let post_resp = http_request(
         &ro_addr,
         &format!(
-            "POST /t/main/claims/new HTTP/1.1\r\nHost: {ro_addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 14\r\nConnection: close\r\n\r\ncsrf=x&title=y"
+            "POST /t/main/cards/new HTTP/1.1\r\nHost: {ro_addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 14\r\nConnection: close\r\n\r\ncsrf=x&title=y"
         ),
     );
     assert!(

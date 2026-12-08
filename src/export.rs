@@ -53,7 +53,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         let index_html = render_claim_workbench(
             &ws,
             td,
-            eval,
+            &ws_eval,
             &drivers,
             first_claim,
             "all",
@@ -69,7 +69,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             let html = render_claim_workbench(
                 &ws,
                 td,
-                eval,
+                &ws_eval,
                 &drivers,
                 Some(cid.as_str()),
                 "all",

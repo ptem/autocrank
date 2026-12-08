@@ -2,7 +2,10 @@ use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::library::{SearchHit, TheoremSearchHit, parse_source_ref};
 use crate::manuscript::{ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks};
 use crate::markdown::{escape_html, render_markdown_with_math};
-use crate::merkle::{ThreadEvaluation, is_check_receipt_current, sha256_bytes, sha256_file};
+use crate::merkle::{
+    CardKey, ThreadEvaluation, WorkspaceEvaluation, is_check_receipt_current, parse_card_ref,
+    sha256_bytes, sha256_file,
+};
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{ThreadData, Workspace};
@@ -44,9 +47,9 @@ pub fn badge_class(tone: BadgeTone) -> &'static str {
     }
 }
 
-fn katex_macros_json(td: &ThreadData) -> String {
+fn katex_macros_json(ws: &Workspace, td: &ThreadData) -> String {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
-    for cv in td.conventions.symbols.values() {
+    for (cv, _, _) in ws.effective_conventions(&td.slug).values() {
         if let Some((ref k, ref v)) = cv.katex_macro {
             map.insert(k.clone(), v.clone());
         }
@@ -140,7 +143,7 @@ pub fn page_shell(
         )
     };
 
-    let macros_json = katex_macros_json(active_thread);
+    let macros_json = katex_macros_json(ws, active_thread);
     let initial_theme = match ws
         .config
         .theme
@@ -565,12 +568,25 @@ fn render_left_rail(
                 f = escape_html(filter)
             )
         };
+        let kind_tag = doc
+            .frontmatter
+            .kind
+            .short_badge()
+            .map(|b| format!(r#"<span class="kind-pill">{b}</span>"#))
+            .unwrap_or_default();
+        let lock_tag = if st.statement_lock_broken {
+            r#"<span class="lock-pill broken" title="Statement lock broken">LOCK!</span>"#
+        } else if st.statement_locked {
+            r#"<span class="lock-pill" title="Statement locked">LOCK</span>"#
+        } else {
+            ""
+        };
         claim_items.push_str(&format!(
             r#"<a href="{claim_href}" class="rail-item{act_cls}">
-  <div class="rail-item-title">{title}</div>
+  <div class="rail-item-title">{kind_tag}{title}</div>
   <div class="rail-item-meta">
     <span class="badge {bcls}">{label}</span>
-    <span class="muted tabular"><code>{hash}</code></span>
+    <span class="muted tabular">{lock_tag}<code>{hash}</code></span>
   </div>
 </a>"#,
             title = escape_html(&doc.frontmatter.title),
@@ -581,7 +597,7 @@ fn render_left_rail(
     }
     if claim_items.is_empty() {
         claim_items.push_str(
-            r#"<div class="small muted" style="padding:6px 4px">No matching claims.</div>"#,
+            r#"<div class="small muted" style="padding:6px 4px">No matching cards.</div>"#,
         );
     }
 
@@ -589,9 +605,14 @@ fn render_left_rail(
         String::new()
     } else {
         format!(
-            r#"<form method="post" action="/t/{slug}/claims/new" class="quick-add">
+            r#"<form method="post" action="/t/{slug}/cards/new" class="quick-add">
   <input type="hidden" name="csrf" value="{csrf}" />
-  <input type="text" name="title" placeholder="New claim title..." required />
+  <select name="kind" class="kind-sel" aria-label="Card kind" title="Card kind">
+    <option value="claim">claim</option>
+    <option value="definition">def</option>
+    <option value="example">ex</option>
+  </select>
+  <input type="text" name="title" placeholder="New card title..." required />
   <button type="submit">+</button>
 </form>"#,
             csrf = escape_html(csrf_token)
@@ -678,12 +699,12 @@ fn render_left_rail(
     )
 }
 
-/// Full 16:9 three-column claim workbench (no prompt copying; direct actions in right rail).
+/// Full 16:9 three-column card workbench (direct actions in right rail, workspace-wide Merkle DAG).
 #[allow(clippy::too_many_arguments)]
 pub fn render_claim_workbench(
     ws: &Workspace,
     td: &ThreadData,
-    eval: &ThreadEvaluation,
+    ws_eval: &WorkspaceEvaluation,
     drivers: &DriversFile,
     claim_id: Option<&str>,
     filter: &str,
@@ -693,6 +714,7 @@ pub fn render_claim_workbench(
     mode: AccessMode,
     csrf_token: &str,
 ) -> String {
+    let eval = &ws_eval.threads[&td.slug];
     let left_rail = render_left_rail(
         td,
         eval,
@@ -711,7 +733,7 @@ pub fn render_claim_workbench(
   <div class="prose" style="margin:0 auto">
     <h1 style="margin:0 0 8px">{title}</h1>
     <p class="muted">{q}</p>
-    <p>No active claims in this thread yet. Add a claim from the left rail or run <code>autocrank new-claim {slug} "Your claim title"</code>.</p>
+    <p>No active cards in this thread yet. Add a card from the left rail or run <code>autocrank new-card {slug} "Your card title"</code>.</p>
   </div>
 </section>
 <aside class="right-rail">
@@ -844,6 +866,19 @@ pub fn render_claim_workbench(
             st.taints.len()
         )
     };
+    let head_kind_badge = doc
+        .frontmatter
+        .kind
+        .short_badge()
+        .map(|b| format!(r#"<span class="kind-pill">{b}</span>"#))
+        .unwrap_or_default();
+    let head_lock_badge = if st.statement_lock_broken {
+        r#"<span class="badge error">Lock broken</span>"#
+    } else if st.statement_locked {
+        r#"<span class="badge muted">Statement locked</span>"#
+    } else {
+        ""
+    };
 
     let view_toggle = if mode.is_static_export() {
         String::new()
@@ -883,7 +918,7 @@ pub fn render_claim_workbench(
   <input type="hidden" name="expected_sha256" value="{raw_sha}" />
   <div class="ws-editor-col">
     <div class="col-bar">
-      <span><code>claims/{cid}.md</code> (Ctrl/Cmd+S to save)</span>
+      <span><code>cards/{cid}.md</code> (Ctrl/Cmd+S to save)</span>
       <button type="submit" class="primary">Save</button>
     </div>
     <textarea name="raw_text" class="code-ed" spellcheck="false"
@@ -915,7 +950,9 @@ pub fn render_claim_workbench(
   <div class="center-head">
     <div style="min-width:0">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:2px">
+        {head_kind_badge}
         <span class="badge {bcls}">{label}</span>
+        {head_lock_badge}
         {taint_badge}
         <span class="small muted tabular"><code class="copy-slug" title="Click to copy {slug}/{cid}" onclick="copyAutocrankRef(this, '{slug}/{cid}')">{slug}/{cid}</code> &middot; <code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
       </div>
@@ -948,43 +985,70 @@ pub fn render_claim_workbench(
 
     // ---------- Right Rail: Blockers (if any), Actions, Checks, Referee/Sign-off, Premises & Impact ----------
     let mut blocker_items: Vec<(bool, String)> = Vec::new();
+    if st.statement_lock_broken {
+        blocker_items.push((
+            true,
+            "Statement lock broken: statement was modified while locked. Revert or unlock below."
+                .into(),
+        ));
+    }
     if st.state == EpistemicState::Falsified {
         blocker_items.push((
             true,
-            "Claim is falsified (failed falsification check or FAIL referee verdict).".into(),
+            "Card is falsified (failed check or FAIL referee verdict).".into(),
         ));
     } else if st.has_failed_check {
         blocker_items.push((true, "A bound check failed on the current revision.".into()));
     }
-    if st.state == EpistemicState::Stale {
+    if st.check_modified_since_referee {
         blocker_items.push((
             false,
-            "Edited since last verdict; rerun checks and referee.".into(),
+            "Check script modified since last blind referee pass — re-audit check script.".into(),
         ));
-    } else if st.state == EpistemicState::RefereeGap {
-        blocker_items.push((
-            false,
-            "Referee flagged a gap on the current revision.".into(),
-        ));
-    } else if !st.referee_current && !st.human_current && st.state != EpistemicState::Falsified {
-        blocker_items.push((false, "No referee pass on the current revision yet.".into()));
+    }
+    if doc.frontmatter.kind == CardKind::Claim {
+        if st.state == EpistemicState::Stale {
+            blocker_items.push((
+                false,
+                "Edited since last verdict; rerun checks and referee.".into(),
+            ));
+        } else if st.state == EpistemicState::RefereeGap {
+            blocker_items.push((
+                false,
+                "Referee flagged a gap on the current revision.".into(),
+            ));
+        } else if !st.referee_current && !st.human_current && st.state != EpistemicState::Falsified
+        {
+            blocker_items.push((false, "No referee pass on the current revision yet.".into()));
+        }
     }
     for t in &st.taints {
+        if t == "statement lock broken" {
+            continue;
+        }
         if let Some(rest) = t.strip_prefix("upstream ") {
-            let dep_id = rest.split_whitespace().next().unwrap_or("");
-            let dep_title = td
-                .claims
-                .get(dep_id)
+            let dep_raw = rest.split_whitespace().next().unwrap_or("");
+            let (dep_t, dep_c) = parse_card_ref(&td.slug, dep_raw);
+            let dep_title = ws
+                .threads
+                .get(dep_t)
+                .and_then(|ot| ot.claims.get(dep_c))
                 .map(|c| c.frontmatter.title.as_str())
-                .unwrap_or(dep_id);
+                .unwrap_or(dep_raw);
+            let prefix = if dep_t != td.slug {
+                format!("<code>{}/</code> ", escape_html(dep_t))
+            } else {
+                String::new()
+            };
             blocker_items.push((
                 false,
                 format!(
-                    r#"Upstream: <a href="/t/{slug}/c/{did}">{dt}</a> ({reason})"#,
-                    did = escape_html(dep_id),
+                    r#"Upstream: {prefix}<a href="/t/{dt_slug}/c/{did}">{dt}</a> ({reason})"#,
+                    dt_slug = escape_html(dep_t),
+                    did = escape_html(dep_c),
                     dt = escape_html(dep_title),
                     reason = escape_html(
-                        rest.trim_start_matches(dep_id)
+                        rest.trim_start_matches(dep_raw)
                             .trim()
                             .trim_matches(|c| c == '(' || c == ')')
                     )
@@ -1060,6 +1124,41 @@ pub fn render_claim_workbench(
 
     let mut actions_block = String::new();
     if !mode.is_read_only() {
+        let lock_action_html = if st.statement_lock_broken {
+            format!(
+                r#"<div style="display:flex;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" style="flex:1">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <input type="hidden" name="op" value="lock" />
+    <button type="submit" style="width:100%">Re-lock statement</button>
+  </form>
+  <form method="post" action="/t/{slug}/c/{cid}/lock-statement">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <input type="hidden" name="op" value="unlock" />
+    <button type="submit">Unlock</button>
+  </form>
+</div>"#,
+                csrf = escape_html(csrf_token)
+            )
+        } else if st.statement_locked {
+            format!(
+                r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="op" value="unlock" />
+  <button type="submit" style="width:100%">Unlock statement</button>
+</form>"#,
+                csrf = escape_html(csrf_token)
+            )
+        } else {
+            format!(
+                r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="op" value="lock" />
+  <button type="submit" style="width:100%">Lock statement</button>
+</form>"#,
+                csrf = escape_html(csrf_token)
+            )
+        };
         let runnable = runnable_drivers(drivers);
         if !runnable.is_empty() {
             let mut ref_opts = String::new();
@@ -1092,6 +1191,7 @@ pub fn render_claim_workbench(
     <button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
   </div>
   <div class="small muted" style="margin-top:4px">Or run <code>/autocrank-referee</code> in Claude Code or Antigravity.</div>
+  {lock_action_html}
 </div>"#,
                 csrf = escape_html(csrf_token)
             ));
@@ -1101,6 +1201,7 @@ pub fn render_claim_workbench(
   <h2>Actions</h2>
   <button type="button" class="primary" style="width:100%" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
   <div class="small muted" style="margin-top:6px">Or run <code>/autocrank-referee</code> in Claude Code or Antigravity.</div>
+  {lock_action_html}
 </div>"#
             ));
         }
@@ -1375,34 +1476,54 @@ pub fn render_claim_workbench(
         )
     };
 
-    // 1. Upstream claims (by human title + derived badge)
+    // 1. Upstream cards (local and cross-thread, by human title + derived badge)
     if !doc.frontmatter.deps.is_empty() {
-        deps_html.push_str(
-            r#"<div class="small muted" style="margin-bottom:4px">Upstream claims</div>"#,
-        );
+        deps_html
+            .push_str(r#"<div class="small muted" style="margin-bottom:4px">Upstream cards</div>"#);
         for d in &doc.frontmatter.deps {
-            if let (Some(dc), Some(dst)) = (td.claims.get(d), eval.states.get(d)) {
-                let unlink = make_unlink_form("deps", d, "upstream claim", &dc.frontmatter.title);
+            let (dep_t, dep_c) = parse_card_ref(&td.slug, d);
+            if let (Some(dc), Some(dst)) = (
+                ws.threads.get(dep_t).and_then(|ot| ot.claims.get(dep_c)),
+                ws_eval.card(dep_t, dep_c),
+            ) {
+                let disp_title = if dep_t != td.slug {
+                    format!("{dep_t}: {}", dc.frontmatter.title)
+                } else {
+                    dc.frontmatter.title.clone()
+                };
+                let unlink = make_unlink_form("deps", d, "upstream card", &disp_title);
                 let foot = if unlink.is_empty() {
                     String::new()
                 } else {
                     format!(r#"<div class="premise-foot">{unlink}</div>"#)
                 };
+                let thread_prefix = if dep_t != td.slug {
+                    format!(r#"<span class="scope-pill">{}/</span>"#, escape_html(dep_t))
+                } else {
+                    String::new()
+                };
+                let ktag = dc
+                    .frontmatter
+                    .kind
+                    .short_badge()
+                    .map(|b| format!(r#"<span class="kind-pill">{b}</span>"#))
+                    .unwrap_or_default();
                 deps_html.push_str(&format!(
                     r#"<div class="premise-item">
   <div class="link-row">
-    <a href="/t/{slug}/c/{dep}" style="font-weight:500">{title}</a>
+    <a href="/t/{dt}/c/{dc}" style="font-weight:500">{thread_prefix}{ktag}{title}</a>
     <span class="badge {bcls}">{lbl}</span>
   </div>
   {foot}
 </div>"#,
-                    dep = escape_html(d),
+                    dt = escape_html(dep_t),
+                    dc = escape_html(dep_c),
                     title = escape_html(&dc.frontmatter.title),
                     bcls = badge_class(dst.tone),
                     lbl = escape_html(&dst.label),
                 ));
             } else {
-                let unlink = make_unlink_form("deps", d, "upstream claim", d);
+                let unlink = make_unlink_form("deps", d, "upstream card", d);
                 let foot = if unlink.is_empty() {
                     String::new()
                 } else {
@@ -1540,7 +1661,7 @@ pub fn render_claim_workbench(
         }
     }
 
-    // 3. Conventions (clean expandable notation glossary; modal-confirmed Unlink lives inside expanded detail)
+    // 3. Conventions (thread-local + workspace shared; modal-confirmed Unlink inside expanded detail)
     if !doc.frontmatter.conventions.is_empty() {
         deps_html.push_str(
             r#"<div class="small muted" style="margin:12px 0 4px">Conventions</div><div class="conv-list">"#,
@@ -1548,7 +1669,7 @@ pub fn render_claim_workbench(
         for k in &doc.frontmatter.conventions {
             let k_esc = escape_html(k);
             let unlink_form = make_unlink_form("conventions", k, "convention", k);
-            if let Some(cv) = td.conventions.symbols.get(k) {
+            if let Some((cv, is_shared)) = ws.resolve_convention(&td.slug, k) {
                 let def_html = render_markdown_with_math(&cv.definition);
                 let src_html = cv
                     .source_notation
@@ -1561,17 +1682,27 @@ pub fn render_claim_workbench(
                         )
                     })
                     .unwrap_or_default();
+                let scope_tag = if is_shared {
+                    r#" <span class="scope-pill">shared</span>"#
+                } else {
+                    ""
+                };
+                let anchor = if is_shared {
+                    format!("shared-conv-{k_esc}")
+                } else {
+                    format!("conv-{k_esc}")
+                };
                 deps_html.push_str(&format!(
                     r#"<details class="conv-row">
   <summary class="conv-summary">
     <span class="conv-sym">{sym}</span>
-    <span class="conv-key">{k_esc}</span>
+    <span class="conv-key">{k_esc}{scope_tag}</span>
   </summary>
   <div class="conv-detail">
     <div class="conv-def">{def_html}</div>
     {src_html}
     <div class="conv-foot">
-      <a href="/t/{slug}/ledger#conv-{k_esc}">View in ledger &rarr;</a>
+      <a href="/t/{slug}/ledger#{anchor}">View in ledger &rarr;</a>
       {unlink_form}
     </div>
   </div>
@@ -1599,19 +1730,36 @@ pub fn render_claim_workbench(
         deps_html.push_str("</div>");
     }
 
-    // 4. Downstream impact (only shown when other claims depend on this one)
-    let downstream: Vec<(&String, &ClaimDoc)> = td
-        .claims
-        .iter()
-        .filter(|(_, other)| other.frontmatter.deps.iter().any(|x| x == cid_raw))
-        .collect();
+    // 4. Downstream impact across ALL threads (only shown when other cards depend on this one)
+    let mut downstream: Vec<(&str, &str, &ClaimDoc)> = Vec::new();
+    for (ot_slug, otd) in &ws.threads {
+        for (oid, other) in &otd.claims {
+            if other
+                .frontmatter
+                .deps
+                .iter()
+                .any(|x| parse_card_ref(ot_slug, x) == (td.slug.as_str(), cid_raw))
+            {
+                downstream.push((ot_slug.as_str(), oid.as_str(), other));
+            }
+        }
+    }
     if !downstream.is_empty() {
         deps_html.push_str(
             r#"<div class="small muted" style="margin:10px 0 4px">Used by (staled on edit)</div>"#,
         );
-        for (oid, odoc) in downstream {
+        for (ot_slug, oid, odoc) in downstream {
+            let prefix = if ot_slug != td.slug {
+                format!(
+                    r#"<span class="scope-pill">{}/</span>"#,
+                    escape_html(ot_slug)
+                )
+            } else {
+                String::new()
+            };
             deps_html.push_str(&format!(
-                r#"<div class="small" style="margin:3px 0"><a href="/t/{slug}/c/{o}">{t}</a></div>"#,
+                r#"<div class="small" style="margin:3px 0"><a href="/t/{ot}/c/{o}">{prefix}{t}</a></div>"#,
+                ot = escape_html(ot_slug),
                 o = escape_html(oid),
                 t = escape_html(&odoc.frontmatter.title),
             ));
@@ -1622,13 +1770,25 @@ pub fn render_claim_workbench(
         deps_html.push_str(r#"<div class="small muted">No linked premises yet.</div>"#);
     }
 
-    // Single quiet `+ Link premise` picker (replaces 3 noisy dropdown bars)
+    // Single quiet `+ Link premise` picker (local + cross-thread cards, excerpts/sources, shared + thread conventions)
     if !mode.is_read_only() {
         let mut optgroups = String::new();
+        let existing_deps: std::collections::BTreeSet<CardKey> = doc
+            .frontmatter
+            .deps
+            .iter()
+            .map(|raw| {
+                let (dt, dc) = parse_card_ref(&td.slug, raw);
+                CardKey::new(dt, dc)
+            })
+            .collect();
         let dep_opts: String = td
             .claims
             .iter()
-            .filter(|(k, _)| k.as_str() != cid_raw && !doc.frontmatter.deps.contains(*k))
+            .filter(|(k, _)| {
+                k.as_str() != cid_raw
+                    && !existing_deps.contains(&CardKey::new(&td.slug, k.as_str()))
+            })
             .map(|(k, c)| {
                 format!(
                     r#"<option value="deps:{k}">{t}</option>"#,
@@ -1639,7 +1799,29 @@ pub fn render_claim_workbench(
             .collect();
         if !dep_opts.is_empty() {
             optgroups.push_str(&format!(
-                r#"<optgroup label="Upstream claims">{dep_opts}</optgroup>"#
+                r#"<optgroup label="Upstream cards (this thread)">{dep_opts}</optgroup>"#
+            ));
+        }
+
+        let mut xdep_opts = String::new();
+        for (ot_slug, otd) in &ws.threads {
+            if ot_slug == &td.slug {
+                continue;
+            }
+            for (ok, oc) in &otd.claims {
+                if !existing_deps.contains(&CardKey::new(ot_slug.as_str(), ok.as_str())) {
+                    xdep_opts.push_str(&format!(
+                        r#"<option value="deps:{ot}/{ok}">{ot}: {t}</option>"#,
+                        ot = escape_html(ot_slug),
+                        ok = escape_html(ok),
+                        t = escape_html(&oc.frontmatter.title)
+                    ));
+                }
+            }
+        }
+        if !xdep_opts.is_empty() {
+            optgroups.push_str(&format!(
+                r#"<optgroup label="Upstream cards (other threads)">{xdep_opts}</optgroup>"#
             ));
         }
 
@@ -1680,15 +1862,20 @@ pub fn render_claim_workbench(
             ));
         }
 
-        let conv_opts: String = td
-            .conventions
-            .symbols
-            .keys()
-            .filter(|k| !doc.frontmatter.conventions.contains(*k))
-            .map(|k| {
+        let conv_opts: String = ws
+            .effective_conventions(&td.slug)
+            .into_iter()
+            .filter(|(k, _)| !doc.frontmatter.conventions.contains(k))
+            .map(|(k, (_, is_shared, _))| {
+                let lbl = if is_shared {
+                    format!("{k} [shared]")
+                } else {
+                    k.clone()
+                };
                 format!(
-                    r#"<option value="conventions:{k}">{k}</option>"#,
-                    k = escape_html(k)
+                    r#"<option value="conventions:{k}">{lbl}</option>"#,
+                    k = escape_html(&k),
+                    lbl = escape_html(&lbl)
                 )
             })
             .collect();
@@ -2032,11 +2219,16 @@ pub fn render_notes_workbench(
     } else {
         format!(
             r#"<div class="rail-block">
-  <h2>Promote to claim</h2>
-  <form method="post" action="/t/{slug}/claims/new" class="form-stack">
+  <h2>Promote to card</h2>
+  <form method="post" action="/t/{slug}/cards/new" class="form-stack">
     <input type="hidden" name="csrf" value="{csrf}" />
-    <input type="text" name="title" placeholder="Claim title..." required />
-    <button type="submit" class="primary">Create claim</button>
+    <select name="kind" aria-label="Card kind">
+      <option value="claim">Claim (theorem / lemma)</option>
+      <option value="definition">Definition (setup / construction)</option>
+      <option value="example">Example (worked case / script)</option>
+    </select>
+    <input type="text" name="title" placeholder="Card title..." required />
+    <button type="submit" class="primary">Create card</button>
   </form>
 </div>"#,
             csrf = escape_html(csrf_token)
@@ -2117,9 +2309,146 @@ pub fn render_ledger_page(
         })
         .unwrap_or_default();
 
+    let conv_colspan = if mode.is_read_only() { 5 } else { 6 };
+    let conv_action_th = if mode.is_read_only() {
+        ""
+    } else {
+        "<th>Actions</th>"
+    };
+
+    // 1. Shared workspace-root conventions (`conventions.toml`)
+    let mut shared_rows = String::new();
+    for (key, cv) in &ws.conventions.symbols {
+        let k_esc = escape_html(key);
+        let shadowed = td.conventions.symbols.contains_key(key);
+        let shadow_tag = if shadowed {
+            r#" <span class="badge warning" title="Overridden by thread conventions.toml">shadowed in thread</span>"#
+        } else {
+            ""
+        };
+        let mut used: Vec<(String, String)> = Vec::new();
+        for (ot_slug, otd) in &ws.threads {
+            for (oid, oc) in &otd.claims {
+                if oc.frontmatter.conventions.iter().any(|x| x == key) {
+                    used.push((ot_slug.clone(), oid.clone()));
+                }
+            }
+        }
+        let macro_col = cv
+            .katex_macro
+            .as_ref()
+            .map(|(k, v)| format!("<code>{} &rarr; {}</code>", escape_html(k), escape_html(v)))
+            .unwrap_or_else(|| r#"<span class="muted">None</span>"#.into());
+        let macro_val = cv
+            .katex_macro
+            .as_ref()
+            .map(|(k, v)| format!("{k}={v}"))
+            .unwrap_or_default();
+        let src_note_html = cv
+            .source_notation
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                format!(
+                    r#"<div class="small muted" style="margin-top:4px">Source notation: {}</div>"#,
+                    render_markdown_with_math(s.trim())
+                )
+            })
+            .unwrap_or_default();
+        let action_col = if mode.is_read_only() {
+            String::new()
+        } else {
+            format!(
+                r#"<td>
+  <details>
+    <summary class="small" style="cursor:pointer;color:var(--link)">Edit</summary>
+    <form method="post" action="/t/{slug}/conventions/save" class="form-stack" style="margin-top:6px;min-width:250px">
+      <input type="hidden" name="csrf" value="{csrf}" />
+      <input type="hidden" name="scope" value="shared" />
+      <input type="hidden" name="key" value="{k_esc}" />
+      <input type="text" name="symbol" value="{sym_v}" placeholder="Symbol (e.g. $G$)" required />
+      <textarea name="definition" rows="2" required>{def_v}</textarea>
+      <input type="text" name="source_notation" value="{src_v}" placeholder="Source paper notation (optional)" />
+      <input type="text" name="katex_macro" value="{mac_v}" placeholder="KaTeX macro e.g. \cO=\mathcal{{O}}" />
+      <button type="submit" class="primary">Save shared</button>
+    </form>
+  </details>
+</td>"#,
+                sym_v = escape_html(&cv.symbol),
+                def_v = escape_html(&cv.definition),
+                src_v = escape_html(cv.source_notation.as_deref().unwrap_or("")),
+                mac_v = escape_html(&macro_val),
+            )
+        };
+        let used_html = if used.is_empty() {
+            "unused".into()
+        } else {
+            used.iter()
+                .map(|(ot, u)| {
+                    let lbl = if ot == &td.slug {
+                        u.clone()
+                    } else {
+                        format!("{ot}/{u}")
+                    };
+                    format!(
+                        r#"<a href="/t/{ot}/c/{u}"><code>{lbl}</code></a>"#,
+                        ot = escape_html(ot),
+                        u = escape_html(u),
+                        lbl = escape_html(&lbl)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        shared_rows.push_str(&format!(
+            r#"<tr id="shared-conv-{k_esc}">
+  <td><code>{k_esc}</code>{shadow_tag}</td>
+  <td>{sym}</td>
+  <td>{def}{src_note_html}</td>
+  <td>{macro_col}</td>
+  <td class="muted">{used_html}</td>
+  {action_col}
+</tr>"#,
+            sym = render_markdown_with_math(&cv.symbol),
+            def = render_markdown_with_math(&cv.definition),
+        ));
+    }
+    if shared_rows.is_empty() {
+        shared_rows.push_str(&format!(
+            r#"<tr><td colspan="{conv_colspan}" class="muted" style="text-align:center;padding:14px">No workspace-wide shared conventions in <code>conventions.toml</code> yet.</td></tr>"#
+        ));
+    }
+    let add_shared_pop = if mode.is_read_only() {
+        String::new()
+    } else {
+        format!(
+            r#"<details class="pop-wrap">
+  <summary class="btn">+ Add shared convention</summary>
+  <div class="pop-menu pop-right" style="min-width:340px">
+    <form method="post" action="/t/{slug}/conventions/save" class="form-stack">
+      <input type="hidden" name="csrf" value="{csrf}" />
+      <input type="hidden" name="scope" value="shared" />
+      <input type="text" name="key" placeholder="Key slug (e.g. g_grp)" required />
+      <input type="text" name="symbol" placeholder="Symbol (e.g. $G$)" required />
+      <textarea name="definition" rows="2" placeholder="Definition shared across all threads (KaTeX supported)" required></textarea>
+      <input type="text" name="source_notation" placeholder="Source notation (optional)" />
+      <input type="text" name="katex_macro" placeholder="KaTeX macro (optional, e.g. \cO=\mathcal{{O}})" />
+      <button type="submit" class="primary">Save shared convention</button>
+    </form>
+  </div>
+</details>"#
+        )
+    };
+
+    // 2. Thread-local conventions (`threads/<slug>/conventions.toml`)
     let mut conv_rows = String::new();
     for (key, cv) in &td.conventions.symbols {
         let k_esc = escape_html(key);
+        let overrides_tag = if ws.conventions.symbols.contains_key(key) {
+            r#" <span class="scope-pill">overrides shared</span>"#
+        } else {
+            ""
+        };
         let used: Vec<&str> = td
             .claims
             .iter()
@@ -2173,7 +2502,7 @@ pub fn render_ledger_page(
         };
         conv_rows.push_str(&format!(
             r#"<tr id="conv-{k_esc}">
-  <td><code>{k_esc}</code></td>
+  <td><code>{k_esc}</code>{overrides_tag}</td>
   <td>{sym}</td>
   <td>{def}{src_note_html}</td>
   <td>{macro_col}</td>
@@ -2197,23 +2526,17 @@ pub fn render_ledger_page(
             }
         ));
     }
-    let conv_colspan = if mode.is_read_only() { 5 } else { 6 };
     if conv_rows.is_empty() {
         conv_rows.push_str(&format!(
-            r#"<tr><td colspan="{conv_colspan}" class="muted" style="text-align:center;padding:18px">No conventions defined in <code>conventions.toml</code> yet.</td></tr>"#
+            r#"<tr><td colspan="{conv_colspan}" class="muted" style="text-align:center;padding:18px">No thread-local conventions defined in <code>threads/{slug}/conventions.toml</code> yet.</td></tr>"#
         ));
     }
-    let conv_action_th = if mode.is_read_only() {
-        ""
-    } else {
-        "<th>Actions</th>"
-    };
     let add_conv_pop = if mode.is_read_only() {
         String::new()
     } else {
         format!(
             r#"<details class="pop-wrap">
-  <summary class="btn">+ Add convention</summary>
+  <summary class="btn">+ Add thread convention</summary>
   <div class="pop-menu pop-right" style="min-width:340px">
     <form method="post" action="/t/{slug}/conventions/save" class="form-stack">
       <input type="hidden" name="csrf" value="{csrf}" />
@@ -2275,6 +2598,20 @@ pub fn render_ledger_page(
     let body_inner = format!(
         r#"<div class="wide-page"><div class="wide-inner">
   {flash_html}
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:12px;flex-wrap:wrap">
+    <div>
+      <h1 style="font-size:17px;margin:0">Shared workspace conventions</h1>
+      <div class="small muted" style="margin-top:2px"><code>conventions.toml</code> &middot; inherited by all threads (thread conventions override on key collision)</div>
+    </div>
+    {add_shared_pop}
+  </div>
+  <div class="table-wrap" style="margin-bottom:28px">
+    <table>
+      <thead><tr><th>Key</th><th>Symbol</th><th>Definition</th><th>KaTeX macro</th><th>Used by</th>{conv_action_th}</tr></thead>
+      <tbody>{shared_rows}</tbody>
+    </table>
+  </div>
+
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:12px;flex-wrap:wrap">
     <div>
       <h1 style="font-size:17px;margin:0">Thread conventions</h1>

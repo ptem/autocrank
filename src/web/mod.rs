@@ -16,9 +16,9 @@ use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::runners::{compile_pdf, run_bound_check};
 use crate::workspace::{
-    Workspace, add_convention, add_route, create_card_from_title, create_note, create_thread,
-    is_valid_slug, safe_join, set_claim_lifecycle, slugify, split_frontmatter, unique_slug_in,
-    update_claim_link, update_route,
+    Workspace, add_convention, add_route, add_shared_convention, create_card_from_title,
+    create_note, create_thread, is_valid_slug, lock_card_statement, safe_join, set_claim_lifecycle,
+    slugify, split_frontmatter, unique_slug_in, update_claim_link, update_route,
 };
 use anyhow::Result;
 use axum::{
@@ -274,7 +274,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 post(library_verify_excerpt_handler),
             )
             .route("/t/{thread}/runs", get(runs_handler))
-            .route("/t/{thread}/claims/new", post(new_claim_handler))
+            .route("/t/{thread}/cards/new", post(new_claim_handler))
             .route("/t/{thread}/notes/new", post(new_note_handler))
             .route("/t/{thread}/routes/add", post(add_route_handler))
             .route("/t/{thread}/routes/update", post(update_route_handler))
@@ -286,6 +286,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route(
                 "/t/{thread}/c/{claim}/lifecycle",
                 post(set_claim_lifecycle_handler),
+            )
+            .route(
+                "/t/{thread}/c/{claim}/lock-statement",
+                post(lock_statement_handler),
             )
             .route(
                 "/t/{thread}/c/{claim}/links",
@@ -482,7 +486,6 @@ async fn thread_workbench_handler(
             .into_response();
     };
     let ws_eval = evaluate_workspace(&ws);
-    let eval = &ws_eval.threads[&thread];
     let drivers = load_drivers(&state.root).unwrap_or_default();
     let first_claim = td
         .claims
@@ -494,7 +497,7 @@ async fn thread_workbench_handler(
     let html = views::render_claim_workbench(
         &ws,
         td,
-        eval,
+        &ws_eval,
         &drivers,
         first_claim,
         q.filter.as_deref().unwrap_or("all"),
@@ -531,12 +534,11 @@ async fn workbench_handler(
         return (StatusCode::NOT_FOUND, "Claim not found").into_response();
     }
     let ws_eval = evaluate_workspace(&ws);
-    let eval = &ws_eval.threads[&thread];
     let drivers = load_drivers(&state.root).unwrap_or_default();
     let html = views::render_claim_workbench(
         &ws,
         td,
-        eval,
+        &ws_eval,
         &drivers,
         Some(&claim),
         q.filter.as_deref().unwrap_or("all"),
@@ -795,6 +797,8 @@ async fn ledger_handler(
 #[derive(Deserialize)]
 struct SaveConventionForm {
     csrf: String,
+    #[serde(default)]
+    scope: String,
     key: String,
     symbol: String,
     definition: String,
@@ -848,12 +852,58 @@ async fn save_convention_handler(
     } else {
         Some(form.source_notation.trim().to_string())
     };
-    match add_convention(&state.root, &thread, key, sym, def, katex_macro, src_note) {
+    let is_shared = form.scope.trim().eq_ignore_ascii_case("shared");
+    let res = if is_shared {
+        add_shared_convention(&state.root, key, sym, def, katex_macro, src_note)
+    } else {
+        add_convention(&state.root, &thread, key, sym, def, katex_macro, src_note)
+    };
+    let anchor = if is_shared {
+        format!("shared-conv-{}", percent_encode_query(key))
+    } else {
+        format!("conv-{}", percent_encode_query(key))
+    };
+    match res {
         Ok(()) => Redirect::to(&format!(
-            "/t/{thread}/ledger?msg=Saved%20convention#conv-{}",
-            percent_encode_query(key)
+            "/t/{thread}/ledger?msg=Saved%20convention#{anchor}",
         ))
         .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LockStatementForm {
+    csrf: String,
+    #[serde(default)]
+    op: String,
+}
+
+async fn lock_statement_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<LockStatementForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or card slug").into_response();
+    }
+    let _guard = state.evidence_lock.lock().await;
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let unlock = form.op.trim().eq_ignore_ascii_case("unlock");
+    match lock_card_statement(&ws, &thread, &claim, unlock) {
+        Ok(Some(_)) => {
+            Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Statement%20locked")).into_response()
+        }
+        Ok(None) => {
+            Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Statement%20unlocked")).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
@@ -958,6 +1008,8 @@ struct NewClaimForm {
     csrf: String,
     #[serde(default)]
     slug: Option<String>,
+    #[serde(default)]
+    kind: String,
     title: String,
 }
 
@@ -973,11 +1025,19 @@ async fn new_claim_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
+    let kind = if form.kind.trim().is_empty() {
+        CardKind::Claim
+    } else {
+        match CardKind::parse(&form.kind) {
+            Some(k) => k,
+            None => return (StatusCode::BAD_REQUEST, "Invalid card kind").into_response(),
+        }
+    };
     match create_card_from_title(
         &state.root,
         &thread,
         form.title.trim(),
-        CardKind::Claim,
+        kind,
         form.slug.as_deref(),
     ) {
         Ok((slug, _)) => Redirect::to(&format!("/t/{thread}/c/{slug}")).into_response(),
@@ -2329,7 +2389,7 @@ mod tests {
 
         let req = Request::builder()
             .method("POST")
-            .uri("/t/t1/claims/new")
+            .uri("/t/t1/cards/new")
             .header("host", "127.0.0.1:8765")
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from("csrf=wrong&slug=c2&title=Claim2"))
@@ -2340,7 +2400,7 @@ mod tests {
         // 2. Cross-origin POST is rejected even with valid CSRF token
         let req2 = Request::builder()
             .method("POST")
-            .uri("/t/t1/claims/new")
+            .uri("/t/t1/cards/new")
             .header("host", "127.0.0.1:8765")
             .header("origin", "https://evil.example")
             .header("content-type", "application/x-www-form-urlencoded")
@@ -2934,13 +2994,14 @@ mod tests {
             "/library/book-1990/excerpts/new",
             "/library/book-1990/e/theorem-1/save",
             "/library/book-1990/e/theorem-1/verify",
-            "/t/t1/claims/new",
+            "/t/t1/cards/new",
             "/t/t1/notes/new",
             "/t/t1/routes/add",
             "/t/t1/routes/update",
             "/t/t1/conventions/save",
             "/t/t1/c/c1/save",
             "/t/t1/c/c1/lifecycle",
+            "/t/t1/c/c1/lock-statement",
             "/t/t1/c/c1/links",
             "/t/t1/c/c1/run-check",
             "/t/t1/c/c1/run-referee",
@@ -3095,7 +3156,6 @@ mod tests {
         let ws = Workspace::load(root).unwrap();
         let td = &ws.threads["t1"];
         let ws_eval = evaluate_workspace(&ws);
-        let eval = &ws_eval.threads["t1"];
         let mut empty_drivers = crate::drivers::DriversFile {
             drivers: std::collections::BTreeMap::new(),
         };
@@ -3109,7 +3169,7 @@ mod tests {
         let html_none = views::render_claim_workbench(
             &ws,
             td,
-            eval,
+            &ws_eval,
             &empty_drivers,
             Some("c1"),
             "all",
@@ -3134,7 +3194,7 @@ mod tests {
         let html_some = views::render_claim_workbench(
             &ws,
             td,
-            eval,
+            &ws_eval,
             &empty_drivers,
             Some("c1"),
             "all",
@@ -3184,6 +3244,53 @@ mod tests {
             .unwrap();
         assert_eq!(r_conv.status(), StatusCode::SEE_OTHER);
 
+        // Save shared workspace convention via browser POST
+        let r_shared = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/t1/conventions/save")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "csrf=tok&scope=shared&key=g_grp&symbol=%24G%24&definition=Reductive+group",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_shared.status(), StatusCode::SEE_OTHER);
+
+        // Create a definition card via browser POST
+        let r_def = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/t1/cards/new")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("csrf=tok&kind=definition&title=Ambient+Setup"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_def.status(), StatusCode::SEE_OTHER);
+
+        // Lock statement via browser POST
+        let r_lock = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/t1/c/c1/lock-statement")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("csrf=tok&op=lock"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_lock.status(), StatusCode::SEE_OTHER);
+
         // Update claim lifecycle via browser POST
         let r_lc = app
             .clone()
@@ -3207,6 +3314,16 @@ mod tests {
         assert_eq!(
             cv.katex_macro.as_ref(),
             Some(&("\\cL".to_string(), "\\mathcal{L}".to_string()))
+        );
+        assert_eq!(ws.conventions.symbols["g_grp"].symbol, "$G$");
+        assert_eq!(
+            ws.threads["t1"].claims["ambient-setup"].frontmatter.kind,
+            CardKind::Definition
+        );
+        assert!(
+            ws.threads["t1"].evidence["c1"]
+                .locked_statement_hash
+                .is_some()
         );
         assert_eq!(
             ws.threads["t1"].claims["c1"].frontmatter.lifecycle,
