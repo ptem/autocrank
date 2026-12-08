@@ -1,6 +1,6 @@
 use super::shell::{AccessMode, page_shell};
 use crate::library::{SearchHit, TheoremSearchHit};
-use crate::markdown::{escape_html, render_markdown_with_math};
+use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
 use crate::model::ExcerptStatus;
 use crate::workspace::{ThreadData, Workspace};
 
@@ -350,7 +350,7 @@ pub fn render_library_page(
                 )
             };
 
-            let rendered = render_markdown_with_math(&ex_doc.body);
+            let rendered = render_markdown_in_workspace(&ex_doc.body, ws, &active_thread.slug);
             let left_col = if mode.is_read_only() {
                 format!(r#"<div class="ws-preview-col"><div class="prose">{rendered}</div></div>"#)
             } else {

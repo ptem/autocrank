@@ -2,7 +2,7 @@ use super::FlashQuery;
 use crate::drivers::{
     PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
 };
-use crate::markdown::{escape_html, render_markdown_with_math};
+use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
 use crate::merkle::{
     compute_next_frontier, current_check_file_hashes, evaluate_workspace, sha256_bytes,
 };
@@ -757,14 +757,19 @@ pub struct PreviewForm {
 pub async fn preview_claim_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
     Form(form): Form<PreviewForm>,
 ) -> Response {
     if let Err(e) = verify_mutation(&state, &headers, None) {
         return e.into_response();
     }
+    let ws = Workspace::load(&state.root).ok();
     match split_frontmatter(&form.raw_text) {
         Ok((_, body)) => {
-            let html = render_markdown_with_math(&body);
+            let html = match ws.as_ref() {
+                Some(w) => render_markdown_in_workspace(&body, w, &thread),
+                None => render_markdown_with_math(&body),
+            };
             Html(format!(r#"<div class="prose">{html}</div>"#)).into_response()
         }
         Err(e) => Html(format!(
@@ -778,12 +783,17 @@ pub async fn preview_claim_handler(
 pub async fn preview_md_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
     Form(form): Form<PreviewForm>,
 ) -> Response {
     if let Err(e) = verify_mutation(&state, &headers, None) {
         return e.into_response();
     }
-    Html(render_markdown_with_math(&form.raw_text)).into_response()
+    let html = match Workspace::load(&state.root) {
+        Ok(w) => render_markdown_in_workspace(&form.raw_text, &w, &thread),
+        Err(_) => render_markdown_with_math(&form.raw_text),
+    };
+    Html(html).into_response()
 }
 
 #[derive(Deserialize)]

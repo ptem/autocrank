@@ -1,5 +1,5 @@
 use super::shell::{AccessMode, page_shell};
-use crate::markdown::{escape_html, render_markdown_with_math};
+use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::model::RouteStatus;
 use crate::workspace::{ThreadData, Workspace};
 
@@ -47,19 +47,19 @@ pub fn render_routes_page(
         if !r.summary.trim().is_empty() {
             details.push_str(&format!(
                 r#"<div class="route-note">{}</div>"#,
-                render_markdown_with_math(&r.summary)
+                render_markdown_in_workspace(&r.summary, ws, &td.slug)
             ));
         }
         if !r.obstacle.trim().is_empty() {
             details.push_str(&format!(
                 r#"<div class="small route-note" style="margin-top:4px;color:var(--error)"><strong>Obstacle:</strong> {}</div>"#,
-                render_markdown_with_math(&r.obstacle)
+                render_markdown_in_workspace(&r.obstacle, ws, &td.slug)
             ));
         }
         if !r.revisit_when.trim().is_empty() {
             details.push_str(&format!(
                 r#"<div class="small muted route-note" style="margin-top:4px"><strong>Revisit when:</strong> {}</div>"#,
-                render_markdown_with_math(&r.revisit_when)
+                render_markdown_in_workspace(&r.revisit_when, ws, &td.slug)
             ));
         }
         if details.is_empty() {

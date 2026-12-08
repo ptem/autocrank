@@ -1,7 +1,7 @@
 use super::shell::{AccessMode, page_shell, render_left_rail};
 use crate::drivers::{DriversFile, runnable_drivers};
 use crate::manuscript::{ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks};
-use crate::markdown::{escape_html, render_markdown_with_math};
+use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::merkle::{WorkspaceEvaluation, sha256_file};
 use crate::workspace::{ThreadData, Workspace};
 
@@ -129,7 +129,7 @@ pub fn render_notes_workbench(
                 ),
             )
         } else {
-            let rendered = render_markdown_with_math(&note.raw_text);
+            let rendered = render_markdown_in_workspace(&note.raw_text, ws, &td.slug);
             let body = if mode.is_read_only() {
                 format!(
                     r#"<div id="split-ws" class="split-workspace" data-view-mode="preview" data-readonly="1">

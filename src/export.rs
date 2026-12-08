@@ -445,6 +445,14 @@ mod tests {
         let out = tempdir().unwrap();
         init_workspace(dir.path(), "export-demo", "t1", VerificationMode::Hybrid).unwrap();
         create_card(dir.path(), "t1", "c1", "Main Lemma", CardKind::Claim).unwrap();
+        create_card(
+            dir.path(),
+            "t1",
+            "c2",
+            "Follow-up Corollary",
+            CardKind::Claim,
+        )
+        .unwrap();
         create_note(dir.path(), "t1", "draft.tex").unwrap();
         fs::write(
             dir.path().join("threads/t1/notes/draft.pdf"),
@@ -473,11 +481,29 @@ mod tests {
             Some("Let $G$ be a group."),
         )
         .unwrap();
+        // Exercise nLab-style wiki-links in exported card prose (card, excerpt, paper, broken, and math)
+        let c2_path = dir.path().join("threads/t1/cards/c2.md");
+        let c2_orig = fs::read_to_string(&c2_path).unwrap();
+        fs::write(
+            &c2_path,
+            format!(
+                "{c2_orig}\n\nUses [[c1]], [[c1|Main]], [[taylor#lemma-8-2]], [[taylor]], [[missing-target]], and $\\mathbb{{Z}}_p[[T]]$.\n"
+            ),
+        )
+        .unwrap();
 
         let stats = export_static_site(dir.path(), out.path(), true).unwrap();
-        assert!(stats.pages >= 8);
+        assert!(stats.pages >= 9);
         assert!(stats.assets >= 25);
         assert_eq!(stats.pdfs, 2);
+
+        let c2_exported = fs::read_to_string(out.path().join("t/t1/c/c2/index.html")).unwrap();
+        assert!(c2_exported.contains("wikilink-card"));
+        assert!(c2_exported.contains(">Main Lemma</a>"));
+        assert!(c2_exported.contains(">Main</a>"));
+        assert!(c2_exported.contains(">Lemma 8.2</a>"));
+        assert!(c2_exported.contains("wikilink-broken"));
+        assert!(c2_exported.contains("$\\mathbb{Z}_p[[T]]$"));
 
         let mut html_files = Vec::new();
         collect_html_files(out.path(), &mut html_files);

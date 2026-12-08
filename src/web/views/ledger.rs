@@ -1,5 +1,5 @@
 use super::shell::{AccessMode, page_shell};
-use crate::markdown::{escape_html, render_markdown_with_math};
+use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
 use crate::workspace::{ThreadData, Workspace};
 
 pub fn render_ledger_page(
@@ -61,7 +61,7 @@ pub fn render_ledger_page(
             .map(|s| {
                 format!(
                     r#"<div class="small muted" style="margin-top:4px">Source notation: {}</div>"#,
-                    render_markdown_with_math(s.trim())
+                    render_markdown_in_workspace(s.trim(), ws, &td.slug)
                 )
             })
             .unwrap_or_default();
@@ -120,7 +120,7 @@ pub fn render_ledger_page(
   {action_col}
 </tr>"#,
             sym = render_markdown_with_math(&cv.symbol),
-            def = render_markdown_with_math(&cv.definition),
+            def = render_markdown_in_workspace(&cv.definition, ws, &td.slug),
         ));
     }
     if shared_rows.is_empty() {
@@ -181,7 +181,7 @@ pub fn render_ledger_page(
             .map(|s| {
                 format!(
                     r#"<div class="small muted" style="margin-top:4px">Source notation: {}</div>"#,
-                    render_markdown_with_math(s.trim())
+                    render_markdown_in_workspace(s.trim(), ws, &td.slug)
                 )
             })
             .unwrap_or_default();
@@ -219,7 +219,7 @@ pub fn render_ledger_page(
   {action_col}
 </tr>"#,
             sym = render_markdown_with_math(&cv.symbol),
-            def = render_markdown_with_math(&cv.definition),
+            def = render_markdown_in_workspace(&cv.definition, ws, &td.slug),
             used = if used.is_empty() {
                 "unused".into()
             } else {

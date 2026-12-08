@@ -1904,3 +1904,159 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
         .unwrap();
     assert_eq!(r_fail_waive.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn wikilinks_render_across_workbench_notes_routes_and_live_preview() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "wiki", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "base-lem", "Base Lemma", CardKind::Claim).unwrap();
+    create_card(root, "t1", "main-thm", "Main Theorem", CardKind::Claim).unwrap();
+
+    // Put wiki-links in card prose, notes/scratch.md, and routes.toml
+    let thm_path = root.join("threads/t1/cards/main-thm.md");
+    let orig = fs::read_to_string(&thm_path).unwrap();
+    fs::write(
+        &thm_path,
+        format!(
+            "{orig}\n\nFollows from [[base-lem]] and [[missing-lem]] over $\\mathbb{{Z}}_p[[T]]$.\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/notes/scratch.md"),
+        "Check [[base-lem|Base]] before [[main-thm]].\n",
+    )
+    .unwrap();
+    crate::workspace::add_route(
+        root,
+        "t1",
+        Some("r1"),
+        RouteEntry {
+            title: "Direct route".into(),
+            status: RouteStatus::Active,
+            summary: "Reduce via [[base-lem]].".into(),
+            obstacle: String::new(),
+            revisit_when: String::new(),
+            claims: vec![],
+            updated_at: None,
+        },
+    )
+    .unwrap();
+
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
+    let app = build_router(st);
+
+    // 1. Workbench card view
+    let r_card = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/main-thm")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_card.status(), StatusCode::OK);
+    let card_html = String::from_utf8(
+        r_card
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(card_html.contains(r#"class="wikilink wikilink-card" href="/t/t1/c/base-lem""#));
+    assert!(card_html.contains(">Base Lemma</a>"));
+    assert!(card_html.contains(r#"class="wikilink wikilink-broken""#));
+    assert!(card_html.contains("$\\mathbb{Z}_p[[T]]$"));
+
+    // 2. Notes view
+    let r_notes = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/notes?file=scratch.md")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_notes.status(), StatusCode::OK);
+    let notes_html = String::from_utf8(
+        r_notes
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(notes_html.contains(">Base</a>"));
+    assert!(notes_html.contains(">Main Theorem</a>"));
+
+    // 3. Routes view
+    let r_routes = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/routes")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_routes.status(), StatusCode::OK);
+    let routes_html = String::from_utf8(
+        r_routes
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(routes_html.contains(r#"href="/t/t1/c/base-lem""#));
+
+    // 4. Live HTMX preview endpoint
+    let r_prev = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/api/preview-md")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("x-autocrank-csrf", "tok")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("raw_text=See+%5B%5Bbase-lem%5D%5D."))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_prev.status(), StatusCode::OK);
+    let prev_html = String::from_utf8(
+        r_prev
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prev_html.contains(r#"href="/t/t1/c/base-lem""#));
+    assert!(prev_html.contains(">Base Lemma</a>"));
+}

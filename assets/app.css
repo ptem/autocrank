@@ -1874,6 +1874,31 @@ textarea.code-ed {
 }
 .prose pre code { background: transparent; padding: 0; }
 
+/* nLab-style [[slug]] wiki-links */
+.wikilink {
+  color: var(--link);
+  text-decoration: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--link) 45%, transparent);
+  transition: border-color 120ms ease-out;
+}
+.wikilink:hover {
+  border-bottom-color: var(--link);
+  text-decoration: none;
+}
+.wikilink-src {
+  border-bottom-style: dotted;
+}
+.wikilink-broken {
+  color: var(--error);
+  border-bottom: 1px dashed var(--error);
+  font-family: var(--mono);
+  font-size: 0.92em;
+  cursor: help;
+}
+.wikilink-broken:hover {
+  border-bottom-color: var(--error);
+}
+
 /* Right rail sections (hairline dividers, no nested cages) */
 .rail-block {
   padding-bottom: 18px;

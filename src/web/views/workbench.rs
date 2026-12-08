@@ -1,7 +1,7 @@
 use super::shell::{AccessMode, badge_class, page_shell, render_left_rail};
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::library::parse_source_ref;
-use crate::markdown::{escape_html, render_markdown_with_math};
+use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::merkle::{
     CardKey, WorkspaceEvaluation, is_check_receipt_current, parse_card_ref, sha256_bytes,
 };
@@ -73,7 +73,7 @@ pub fn render_claim_workbench(
     let slug = escape_html(&td.slug);
     let cid = escape_html(cid_raw);
     let raw_sha = sha256_bytes(doc.raw_text.as_bytes());
-    let rendered_body = render_markdown_with_math(&doc.body);
+    let rendered_body = render_markdown_in_workspace(&doc.body, ws, &td.slug);
 
     let mut diags_html = String::new();
     if !eval.diagnostics.is_empty() {
@@ -1028,7 +1028,7 @@ pub fn render_claim_workbench(
                 } else {
                     "warning"
                 };
-                let ex_rendered = render_markdown_with_math(&ex_doc.body);
+                let ex_rendered = render_markdown_in_workspace(&ex_doc.body, ws, &td.slug);
                 let src_cit = ws
                     .library
                     .index
@@ -1184,7 +1184,7 @@ pub fn render_claim_workbench(
             let k_esc = escape_html(k);
             let unlink_form = make_unlink_form("conventions", k, "convention", k);
             if let Some((cv, is_shared)) = ws.resolve_convention(&td.slug, k) {
-                let def_html = render_markdown_with_math(&cv.definition);
+                let def_html = render_markdown_in_workspace(&cv.definition, ws, &td.slug);
                 let src_html = cv
                     .source_notation
                     .as_deref()
@@ -1192,7 +1192,7 @@ pub fn render_claim_workbench(
                     .map(|sn| {
                         format!(
                             r#"<div class="conv-src">Source: {}</div>"#,
-                            render_markdown_with_math(sn.trim())
+                            render_markdown_in_workspace(sn.trim(), ws, &td.slug)
                         )
                     })
                     .unwrap_or_default();
