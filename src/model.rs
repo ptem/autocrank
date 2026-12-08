@@ -545,6 +545,7 @@ pub struct HumanSignoff {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidenceFile {
     #[serde(default)]
     pub checks: BTreeMap<String, CheckReceipt>,

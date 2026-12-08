@@ -1202,6 +1202,18 @@ async fn run_referee_handler(
             );
             return;
         };
+        let Some(prompt_merkle_hash) = eval_pre
+            .states
+            .get(&claim_bg)
+            .map(|st| st.merkle_hash.clone())
+        else {
+            append_job_line(
+                &state_bg,
+                &jid_bg,
+                format!("[error] unknown card `{thread_bg}/{claim_bg}`"),
+            );
+            return;
+        };
         let prompt = match compose_prompt(&ws, &thread_bg, Some(&claim_bg), PromptRole::Referee) {
             Ok(p) => p,
             Err(e) => {
@@ -1224,40 +1236,47 @@ async fn run_referee_handler(
                 if let Some(td) = ws_now.threads.get(&thread_bg) {
                     let ws_eval_now = evaluate_workspace(&ws_now);
                     let eval = &ws_eval_now.threads[&thread_bg];
-                    let check_hashes_now = td
-                        .claims
+                    let changed_during_run = eval
+                        .states
                         .get(&claim_bg)
-                        .map(|doc| current_check_file_hashes(td, doc))
-                        .unwrap_or_default();
-                    if let Some(st) = eval.states.get(&claim_bg) {
-                        let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
-                        ev.referee = Some(RefereeRecord {
-                            verdict,
-                            claim_hash: st.merkle_hash.clone(),
-                            reviewer: format!("driver:{driver_bg}"),
-                            notes: notes.clone(),
-                            recorded_at: Utc::now(),
-                            check_file_hashes: check_hashes_now,
-                        });
-                        if let Err(e) = ws_now.save_evidence(&thread_bg, &claim_bg, &ev) {
-                            append_job_line(
-                                &state_bg,
-                                &jid_bg,
-                                format!("[error] save evidence: {e:#}"),
-                            );
-                            return;
-                        }
+                        .is_some_and(|st| st.merkle_hash != prompt_merkle_hash);
+                    let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
+                    ev.referee = Some(RefereeRecord {
+                        verdict,
+                        claim_hash: prompt_merkle_hash.clone(),
+                        reviewer: format!("driver:{driver_bg}"),
+                        notes: notes.clone(),
+                        recorded_at: Utc::now(),
+                        check_file_hashes: check_hashes_pre,
+                    });
+                    if let Err(e) = ws_now.save_evidence(&thread_bg, &claim_bg, &ev) {
                         append_job_line(
                             &state_bg,
                             &jid_bg,
-                            format!("[referee] verdict={verdict} bound to {}", st.short_hash),
+                            format!("[error] save evidence: {e:#}"),
                         );
-                        for line in notes.lines().take(25) {
-                            append_job_line(&state_bg, &jid_bg, format!("  {line}"));
-                        }
-                        append_job_line(&state_bg, &jid_bg, format!("[done] verdict={verdict}"));
                         return;
                     }
+                    let short = &prompt_merkle_hash[..7.min(prompt_merkle_hash.len())];
+                    if changed_during_run {
+                        append_job_line(
+                            &state_bg,
+                            &jid_bg,
+                            format!(
+                                "[warn] card changed while referee ran; recorded {verdict} against audited hash {short} (now Stale)"
+                            ),
+                        );
+                    }
+                    append_job_line(
+                        &state_bg,
+                        &jid_bg,
+                        format!("[referee] verdict={verdict} bound to {short}"),
+                    );
+                    for line in notes.lines().take(25) {
+                        append_job_line(&state_bg, &jid_bg, format!("  {line}"));
+                    }
+                    append_job_line(&state_bg, &jid_bg, format!("[done] verdict={verdict}"));
+                    return;
                 }
                 append_job_line(
                     &state_bg,

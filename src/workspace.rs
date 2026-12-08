@@ -427,6 +427,11 @@ impl Workspace {
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_string();
+                // Whole-manuscript verification receipts live alongside card receipts under
+                // `.evidence/<thread>/manuscript-<slug>.json` with their own schema.
+                if id.starts_with("manuscript-") {
+                    continue;
+                }
                 match fs::read_to_string(&p)
                     .map_err(anyhow::Error::from)
                     .and_then(|raw| Ok(serde_json::from_str::<EvidenceFile>(&raw)?))
@@ -1937,6 +1942,39 @@ mod tests {
                 },
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn evidence_loader_skips_manuscript_receipts_and_rejects_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace(dir.path(), "ms-ev", "main", VerificationMode::Hybrid).unwrap();
+        let ms_json = r#"{
+  "rel_path": "notes/paper.tex",
+  "file_hash": "abc123",
+  "verdict": "FAIL",
+  "reviewer": "blind-ref",
+  "must_fix": ["Missing hypothesis"],
+  "ignorable": [],
+  "summary": "Failed",
+  "verified_at": "2026-01-01T00:00:00Z"
+}"#;
+        // EvidenceFile must refuse ManuscriptVerifyReceipt JSON rather than silently defaulting.
+        assert!(serde_json::from_str::<EvidenceFile>(ms_json).is_err());
+
+        let ms_path = dir
+            .path()
+            .join(".evidence/main/manuscript-notes-paper-tex.json");
+        fs::create_dir_all(ms_path.parent().unwrap()).unwrap();
+        fs::write(&ms_path, ms_json).unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        assert!(ws.parse_errors.is_empty());
+        assert!(ws.threads["main"].parse_errors.is_empty());
+        assert!(
+            !ws.threads["main"]
+                .evidence
+                .contains_key("manuscript-notes-paper-tex")
         );
     }
 }

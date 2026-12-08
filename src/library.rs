@@ -237,12 +237,12 @@ pub async fn add_arxiv_source(
 
     // 1. Metadata
     let api_url = format!("https://export.arxiv.org/api/query?id_list={arxiv_id}");
-    let citation = match client.get(&api_url).send().await {
+    let (citation, metadata_ok) = match client.get(&api_url).send().await {
         Ok(resp) if resp.status().is_success() => {
             let xml = resp.text().await.unwrap_or_default();
-            extract_arxiv_citation(&xml, arxiv_id)
+            (extract_arxiv_citation(&xml, arxiv_id), true)
         }
-        _ => format!("arXiv:{arxiv_id}"),
+        _ => (format!("arXiv:{arxiv_id}"), false),
     };
 
     // 2. PDF download
@@ -311,6 +311,10 @@ pub async fn add_arxiv_source(
                 let _ = fs::remove_dir_all(&tex_dir);
             }
         }
+    }
+
+    if !metadata_ok && !has_pdf && !has_tex {
+        bail!("failed to reach arXiv for `{arxiv_id}` (offline or rate-limited)");
     }
 
     // Extract page text cache if born-digital PDF and no TeX
@@ -665,22 +669,184 @@ pub async fn attach_local_pdf(
         fs::write(&dest, &bytes)?;
     }
 
-    let text_cache = try_extract_pdf_pages(&lib_dir, source_id, &dest).await;
+    let _text_cache = try_extract_pdf_pages(&lib_dir, source_id, &dest).await;
+    // Preserve tracked `library/index.toml` verbatim on hash-matched hydration so running
+    // `source fetch --from` or `source attach` on a machine with/without `pdftotext` never
+    // dirties Git or downgrades shared provenance/Merkle hashes.
+    let needs_index_update = !hash_matched
+        || existing.sha256.is_none()
+        || existing.pdf_blob.as_deref() != Some(pdf_rel.as_str());
     let mut updated = existing;
-    updated.pdf_blob = Some(pdf_rel);
-    updated.text_cache = text_cache.clone();
-    if updated.sha256.is_none() || !hash_matched {
-        updated.sha256 = Some(actual_sha);
+    if needs_index_update {
+        updated.pdf_blob = Some(pdf_rel);
+        if updated.sha256.is_none() || !hash_matched {
+            updated.sha256 = Some(actual_sha);
+        }
+        if updated.provenance == SourceProvenance::ScannedPdf && _text_cache.is_some() {
+            updated.provenance = SourceProvenance::LocalPdf;
+        }
+        if _text_cache.is_some() {
+            updated.text_cache = _text_cache;
+        }
+        data.index
+            .sources
+            .insert(source_id.to_string(), updated.clone());
+        save_library_index(root, &data.index)?;
     }
-    if updated.provenance == SourceProvenance::ScannedPdf && text_cache.is_some() {
-        updated.provenance = SourceProvenance::LocalPdf;
+    Ok((updated, hash_matched))
+}
+
+/// Download missing git-ignored arXiv PDF/TeX blobs and local text cache without mutating `library/index.toml`.
+pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) -> Result<()> {
+    let Some(ref arxiv_id) = src.arxiv_id else {
+        bail!("source `{slug}` has no arxiv_id");
+    };
+    let lib_dir = root.join("library");
+    let blobs_dir = lib_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let client = reqwest::Client::builder()
+        .user_agent("autocrank/0.1 (math research workbench)")
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
+
+    let pdf_rel = src
+        .pdf_blob
+        .clone()
+        .unwrap_or_else(|| format!("blobs/{slug}.pdf"));
+    let pdf_path = safe_join(&lib_dir, &pdf_rel)?;
+    let mut has_pdf = pdf_path.is_file();
+    if !has_pdf {
+        let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
+        if let Ok(resp) = client.get(&pdf_url).send().await
+            && resp.status().is_success()
+        {
+            let bytes = resp.bytes().await?;
+            if bytes.starts_with(b"%PDF") {
+                if let Some(parent) = pdf_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&pdf_path, &bytes)?;
+                has_pdf = true;
+            }
+        }
     }
 
-    data.index
-        .sources
-        .insert(source_id.to_string(), updated.clone());
-    save_library_index(root, &data.index)?;
-    Ok((updated, hash_matched))
+    let tex_rel = src
+        .tex_dir
+        .clone()
+        .unwrap_or_else(|| format!("blobs/{slug}-src"));
+    let tex_dir = safe_join(&lib_dir, &tex_rel)?;
+    let mut has_tex = tex_dir.is_dir() && dir_has_tex_files(&tex_dir);
+    if !has_tex && src.tex_dir.is_some() {
+        let eprint_url = format!("https://arxiv.org/e-print/{arxiv_id}");
+        if let Ok(resp) = client.get(&eprint_url).send().await
+            && resp.status().is_success()
+        {
+            let bytes = resp.bytes().await?;
+            if !bytes.starts_with(b"%PDF") && !bytes.is_empty() {
+                let _ = fs::remove_dir_all(&tex_dir);
+                fs::create_dir_all(&tex_dir)?;
+                let archive = blobs_dir.join(format!("{slug}.eprint"));
+                fs::write(&archive, &bytes)?;
+                let tar_ok = Command::new("tar")
+                    .arg("-xzf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&tex_dir)
+                    .output()
+                    .await
+                    .is_ok_and(|o| o.status.success());
+                if !tar_ok {
+                    let gz_out = Command::new("gunzip")
+                        .arg("-c")
+                        .arg(&archive)
+                        .output()
+                        .await;
+                    match gz_out {
+                        Ok(o) if o.status.success() && !o.stdout.is_empty() => {
+                            fs::write(tex_dir.join("main.tex"), &o.stdout)?;
+                        }
+                        _ => {
+                            if bytes.windows(14).any(|w| w == b"\\documentclass")
+                                || bytes.windows(6).any(|w| w == b"\\begin")
+                            {
+                                fs::write(tex_dir.join("main.tex"), &bytes)?;
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&archive);
+                has_tex = dir_has_tex_files(&tex_dir);
+                if !has_tex {
+                    let _ = fs::remove_dir_all(&tex_dir);
+                }
+            }
+        }
+    }
+
+    if !has_pdf && !has_tex {
+        bail!("failed to hydrate arXiv:{arxiv_id} for `{slug}` (offline or unavailable)");
+    }
+    if has_pdf && !has_tex {
+        let _ = try_extract_pdf_pages(&lib_dir, slug, &pdf_path).await;
+    }
+    Ok(())
+}
+
+/// Download a missing git-ignored URL PDF blob and build local text cache without mutating `library/index.toml`.
+/// Returns `Ok(Some(warning))` if the downloaded PDF's SHA-256 differs from the recorded hash.
+pub async fn hydrate_url_pdf(
+    root: &Path,
+    slug: &str,
+    src: &LibrarySource,
+) -> Result<Option<String>> {
+    let Some(ref url) = src.url else {
+        bail!("source `{slug}` has no url");
+    };
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        bail!("expected an http(s):// PDF URL for `{slug}`, got `{trimmed}`");
+    }
+    let client = reqwest::Client::builder()
+        .user_agent("autocrank/0.1 (math research workbench)")
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
+    let resp = client
+        .get(trimmed)
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch `{trimmed}`"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("HTTP {status} fetching `{trimmed}`");
+    }
+    let bytes = resp.bytes().await?;
+    if !bytes.starts_with(b"%PDF") {
+        bail!("URL `{trimmed}` did not return a PDF payload (missing `%PDF` header)");
+    }
+
+    let lib_dir = root.join("library");
+    let pdf_rel = src
+        .pdf_blob
+        .clone()
+        .unwrap_or_else(|| format!("blobs/{slug}.pdf"));
+    let dest = safe_join(&lib_dir, &pdf_rel)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&dest, &bytes)?;
+    let _ = try_extract_pdf_pages(&lib_dir, slug, &dest).await;
+
+    let actual_sha = sha256_bytes(&bytes);
+    let warn = match src.sha256.as_deref() {
+        Some(expected) if expected != actual_sha => Some(format!(
+            "downloaded `{slug}` differs from recorded sha256 {} (got {})",
+            &expected[..12.min(expected.len())],
+            &actual_sha[..12.min(actual_sha.len())]
+        )),
+        _ => None,
+    };
+    Ok(warn)
 }
 
 /// Scan local directories/files and attach any missing library PDFs whose SHA-256 matches `library/index.toml`.
@@ -994,13 +1160,14 @@ pub fn search_library(
         }
     }
 
-    // Tier 3: Born-digital PDF page caches
+    // Tier 3: Born-digital PDF page caches (supports both recorded `text_cache` and hydrated local cache)
     for (src_id, src) in &lib.index.sources {
         if source_filter.is_some_and(|sf| sf != src_id) {
             continue;
         }
-        if let Some(ref tc) = src.text_cache
-            && let Ok(p) = safe_join(&lib_dir, tc)
+        let default_tc = format!("cache/{src_id}.pages.txt");
+        let tc = src.text_cache.as_deref().unwrap_or(&default_tc);
+        if let Ok(p) = safe_join(&lib_dir, tc)
             && let Ok(content) = fs::read_to_string(&p)
         {
             let mut cur_page = "1".to_string();
@@ -1357,6 +1524,7 @@ mod tests {
         let recorded_sha = entry.sha256.clone().unwrap();
 
         // Simulate fresh git clone where library/blobs/ is missing.
+        let index_before = fs::read_to_string(dir.path().join("library/index.toml")).unwrap();
         fs::remove_dir_all(dir.path().join("library/blobs")).unwrap();
         assert!(!dir.path().join("library/blobs/kott5-local.pdf").exists());
 
@@ -1372,7 +1540,8 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"));
 
-        // Hash-matched hydration finds the file even under a different filename inside a subdir.
+        // Hash-matched hydration finds the file even under a different filename inside a subdir,
+        // and leaves tracked `library/index.toml` byte-for-byte untouched!
         let renamed_dir = inbox.path().join("downloads");
         fs::create_dir_all(&renamed_dir).unwrap();
         let renamed_pdf = renamed_dir.join("totally_arbitrary_name.pdf");
@@ -1387,6 +1556,10 @@ mod tests {
         assert_eq!(hydrated.len(), 1);
         assert_eq!(hydrated[0].0, "kott5-local");
         assert!(dir.path().join("library/blobs/kott5-local.pdf").is_file());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("library/index.toml")).unwrap(),
+            index_before
+        );
 
         // --force attaches an updated revision and refreshes the recorded SHA-256.
         let (updated, matched) = rt

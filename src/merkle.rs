@@ -564,14 +564,19 @@ fn derive_card(
     let referee_current = referee.is_some_and(|r| r.claim_hash == merkle_hash);
     let referee_stale = referee.is_some_and(|r| r.claim_hash != merkle_hash);
 
-    let check_modified_since_referee = if referee_current
-        && let Some(rr) = referee
-        && !rr.check_file_hashes.is_empty()
-    {
-        current_check_file_hashes(thread, claim) != rr.check_file_hashes
-    } else {
-        false
-    };
+    let cur_check_hashes = current_check_file_hashes(thread, claim);
+    let check_modified_since_referee = referee_current
+        && referee.is_some_and(|rr| {
+            if rr.check_file_hashes.is_empty() {
+                claim
+                    .frontmatter
+                    .checks
+                    .iter()
+                    .any(|c| c.kind == CheckKind::FormalProof)
+            } else {
+                cur_check_hashes != rr.check_file_hashes
+            }
+        });
 
     let human = ev.and_then(|e| e.human_signoff.as_ref());
     let human_current = human.is_some_and(|h| h.claim_hash == merkle_hash);
@@ -585,6 +590,16 @@ fn derive_card(
         && human_current
     {
         taints.push("formal thread missing passing formal_proof check".into());
+    }
+    if kind == CardKind::Claim && has_passed_formal && check_modified_since_referee {
+        taints.push("formal check added or modified since last referee pass".into());
+    }
+    if kind == CardKind::Claim
+        && human_current
+        && referee_current
+        && referee.is_some_and(|r| r.verdict == RefereeVerdict::Gap)
+    {
+        taints.push("open referee gap on current hash".into());
     }
 
     // Compute raw epistemic state based on CardKind
@@ -1606,5 +1621,103 @@ mod tests {
         assert_eq!(f[0].unblocks_count, 2);
         assert_eq!(f[1].card, "leaf-small");
         assert_eq!(f[1].unblocks_count, 0);
+    }
+
+    #[test]
+    fn formal_check_modification_and_open_referee_gap_taint_green_badges() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "soundness", "t1", VerificationMode::Hybrid).unwrap();
+        let lean_path = dir.path().join("threads/t1/formal/Fake.lean");
+        fs::create_dir_all(lean_path.parent().unwrap()).unwrap();
+        fs::write(&lean_path, "theorem fake : True := trivial\n").unwrap();
+        let fhash = sha256_file(&lean_path).unwrap();
+
+        fs::write(
+            dir.path().join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n[[checks]]\nid = \"lean1\"\nkind = \"formal_proof\"\npath = \"formal/Fake.lean\"\ntarget = \"fake\"\n+++\n\n## Statement\n\n$P$.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(dir.path()).unwrap();
+        let h1 = evaluate_workspace(&ws1)
+            .card("t1", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+
+        // 1. Referee PASS recorded before the formal check existed (empty check_file_hashes)
+        //    combined with a passing formal_proof check must NOT yield clean-green FormalProved.
+        let mut checks = BTreeMap::new();
+        checks.insert(
+            "lean1".to_string(),
+            CheckReceipt {
+                check_id: "lean1".into(),
+                kind: CheckKind::FormalProof,
+                claim_hash: h1.clone(),
+                file_hash: fhash,
+                passed: true,
+                exit_code: 0,
+                duration_ms: 10,
+                ran_at: Utc::now(),
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                lean_axioms: Some(vec![]),
+                lean_signature: Some("fake : True".into()),
+            },
+        );
+        ws1.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                checks,
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Pass,
+                    claim_hash: h1.clone(),
+                    reviewer: "blind-ref".into(),
+                    notes: "ok".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: BTreeMap::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws2 = Workspace::load(dir.path()).unwrap();
+        let st2 = evaluate_workspace(&ws2).card("t1", "c1").unwrap().clone();
+        assert_eq!(st2.state, EpistemicState::FormalProved);
+        assert!(!st2.is_clean_green);
+        assert!(st2.check_modified_since_referee);
+        assert!(st2.taints.iter().any(|t| t.contains("formal check")));
+
+        // 2. Concurrent human_signoff + referee GAP on the same hash must taint HumanVerified.
+        ws2.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Gap,
+                    claim_hash: h1.clone(),
+                    reviewer: "blind-ref".into(),
+                    notes: "Missing lemma".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: BTreeMap::new(),
+                }),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: h1,
+                    note: "signed earlier".into(),
+                    signed_at: Utc::now(),
+                    had_override_warnings: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws3 = Workspace::load(dir.path()).unwrap();
+        let st3 = evaluate_workspace(&ws3).card("t1", "c1").unwrap().clone();
+        assert_eq!(st3.state, EpistemicState::HumanVerified);
+        assert!(!st3.is_clean_green);
+        assert!(st3.taints.iter().any(|t| t.contains("open referee gap")));
     }
 }

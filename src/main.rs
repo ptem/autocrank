@@ -28,8 +28,9 @@ use crate::drivers::{
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
     add_arxiv_source, add_local_pdf, add_url_pdf, attach_local_pdf, collect_pdf_files,
-    create_excerpt_with_body, find_arxiv_theorems, hydrate_local_pdfs_from_paths, load_library,
-    normalize_arxiv_id, render_pdf_pages, search_library, set_excerpt_status,
+    create_excerpt_with_body, find_arxiv_theorems, hydrate_arxiv_source,
+    hydrate_local_pdfs_from_paths, hydrate_url_pdf, load_library, normalize_arxiv_id,
+    render_pdf_pages, search_library, set_excerpt_status,
 };
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks, verify_manuscript,
@@ -1624,26 +1625,44 @@ async fn main() -> Result<()> {
                     }
                 }
                 let lib = load_library(&root);
+                let mut failed = 0usize;
                 for (slug, src) in &lib.index.sources {
                     let missing_pdf = src
                         .pdf_blob
                         .as_ref()
                         .is_none_or(|p| !root.join("library").join(p).is_file());
-                    if !missing_pdf {
+                    let missing_tex = src
+                        .tex_dir
+                        .as_ref()
+                        .is_some_and(|d| !root.join("library").join(d).is_dir());
+                    if !missing_pdf && !missing_tex {
                         continue;
                     }
                     if let Some(ref aid) = src.arxiv_id {
-                        let (_, updated) = add_arxiv_source(&root, aid, Some(slug)).await?;
-                        println!(
-                            "Fetched `{slug}` (arXiv:{aid}) -> {}",
-                            updated.provenance.label()
-                        );
-                        fetched += 1;
+                        match hydrate_arxiv_source(&root, slug, src).await {
+                            Ok(()) => {
+                                println!("Fetched `{slug}` (arXiv:{aid})");
+                                fetched += 1;
+                            }
+                            Err(e) => {
+                                eprintln!("[warn] could not fetch `{slug}` (arXiv:{aid}): {e}");
+                                failed += 1;
+                            }
+                        }
                     } else if let Some(ref url) = src.url {
-                        let (_, updated) =
-                            add_url_pdf(&root, url, Some(&src.citation), Some(slug)).await?;
-                        println!("Fetched `{slug}` ({url}) -> {}", updated.provenance.label());
-                        fetched += 1;
+                        match hydrate_url_pdf(&root, slug, src).await {
+                            Ok(warn) => {
+                                println!("Fetched `{slug}` ({url})");
+                                if let Some(w) = warn {
+                                    eprintln!("[warn] {w}");
+                                }
+                                fetched += 1;
+                            }
+                            Err(e) => {
+                                eprintln!("[warn] could not fetch `{slug}` ({url}): {e}");
+                                failed += 1;
+                            }
+                        }
                     }
                 }
                 let lib_after = load_library(&root);
@@ -1672,7 +1691,7 @@ async fn main() -> Result<()> {
                     );
                 }
                 println!(
-                    "Done ({fetched} source(s) fetched/attached, {} local PDF(s) still missing).",
+                    "Done ({fetched} source(s) fetched/attached, {failed} download failure(s), {} local PDF(s) still missing).",
                     still_missing.len()
                 );
             }
