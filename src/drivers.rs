@@ -1,11 +1,13 @@
 use crate::library::parse_source_ref;
-use crate::merkle::evaluate_thread;
+use crate::merkle::{
+    CardKey, compute_next_frontier, evaluate_workspace, is_check_receipt_current, parse_card_ref,
+};
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{Workspace, find_executable, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -13,6 +15,48 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+const MAX_INLINED_CHECK_BYTES: usize = 20_480;
+
+fn fence_lang_for_path(path: &str) -> &'static str {
+    match Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("py") | Some("sage") => "python",
+        Some("lean") => "lean",
+        Some("sh") | Some("bash") => "sh",
+        Some("gp") => "gp",
+        Some("tex") => "latex",
+        Some("rs") => "rust",
+        _ => "",
+    }
+}
+
+fn format_numbered_source(raw: &str) -> String {
+    let total_bytes = raw.len();
+    let (slice, truncated) = if total_bytes > MAX_INLINED_CHECK_BYTES {
+        let mut cut = MAX_INLINED_CHECK_BYTES;
+        while cut > 0 && !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        (&raw[..cut], true)
+    } else {
+        (raw, false)
+    };
+    let mut out = String::new();
+    for (idx, line) in slice.lines().enumerate() {
+        out.push_str(&format!("{:>4} | {line}\n", idx + 1));
+    }
+    if truncated {
+        out.push_str(&format!(
+            "... [truncated after {MAX_INLINED_CHECK_BYTES} bytes of {total_bytes} total bytes]\n"
+        ));
+    }
+    out
+}
 
 /// Strictly ToS-compliant driver definitions (official CLIs, official APIs, or local OpenAI-compat servers).
 /// Never scrapes or wraps consumer web sessions.
@@ -243,7 +287,8 @@ pub fn compose_prompt(
         .threads
         .get(thread_slug)
         .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
-    let eval = evaluate_thread(thread, &ws.library);
+    let ws_eval = evaluate_workspace(ws);
+    let eval = &ws_eval.threads[thread_slug];
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -259,9 +304,17 @@ pub fn compose_prompt(
         thread.config.mode
     ));
 
-    if !thread.conventions.symbols.is_empty() {
-        out.push_str("## Thread conventions (do not deviate silently)\n");
-        for (k, cv) in &thread.conventions.symbols {
+    let eff_convs = ws.effective_conventions(thread_slug);
+    if !eff_convs.is_empty() {
+        out.push_str("## Conventions (do not deviate silently)\n");
+        for (k, (cv, is_shared, shadows)) in &eff_convs {
+            let scope = if *is_shared {
+                " [shared]"
+            } else if *shadows {
+                " [overrides shared]"
+            } else {
+                ""
+            };
             let src = cv
                 .source_notation
                 .as_deref()
@@ -269,15 +322,33 @@ pub fn compose_prompt(
                 .map(|s| format!(" [source notation: {}]", s.trim()))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "- `{k}` ({}): {}{src}\n",
+                "- `{k}` ({}): {}{scope}{src}\n",
                 cv.symbol, cv.definition
             ));
         }
         out.push('\n');
     }
 
-    // Inject route board & dead ends for exploratory/proving roles, never for Referee
+    // Inject bottom-up frontier & route board for exploratory/proving roles, never for Referee
     // (keep the referee blind to search-history bias).
+    if role != PromptRole::Referee {
+        let frontier = compute_next_frontier(ws, &ws_eval, Some(thread_slug));
+        if !frontier.is_empty() {
+            out.push_str("## Next unblocked frontier (work bottom-up)\n");
+            for item in frontier.iter().take(5) {
+                let unblocks = if item.unblocks_count > 0 {
+                    format!(" | unblocks {}", item.unblocks_count)
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "- `{}` [{}]{unblocks} — {} ({})\n",
+                    item.card, item.label, item.title, item.suggested_action
+                ));
+            }
+            out.push('\n');
+        }
+    }
     if role != PromptRole::Referee && !thread.routes.routes.is_empty() {
         out.push_str("## Thread routes & dead ends (do not repeat refuted paths)\n");
         for (rid, r) in &thread.routes.routes {
@@ -295,7 +366,7 @@ pub fn compose_prompt(
                 out.push_str(&format!("\n  Revisit when: {}", r.revisit_when.trim()));
             }
             if !r.claims.is_empty() {
-                out.push_str(&format!("\n  Claims: {}", r.claims.join(", ")));
+                out.push_str(&format!("\n  Cards: {}", r.claims.join(", ")));
             }
             out.push('\n');
         }
@@ -306,21 +377,42 @@ pub fn compose_prompt(
         let claim = thread
             .claims
             .get(cid)
-            .ok_or_else(|| anyhow!("unknown claim `{thread_slug}/{cid}`"))?;
+            .ok_or_else(|| anyhow!("unknown card `{thread_slug}/{cid}`"))?;
         let st = &eval.states[cid];
+        let lock_tag = if st.statement_lock_broken {
+            " | STATEMENT LOCK BROKEN"
+        } else if st.statement_locked {
+            " | statement locked"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "## Target claim: `{}/{}` (Merkle hash `{}` | current derived state: {})\n\n",
-            thread.slug, cid, st.short_hash, st.label
+            "## Target card: `{}/{}` ({}, Merkle hash `{}` | current derived state: {}{lock_tag})\n\n",
+            thread.slug,
+            cid,
+            claim.frontmatter.kind.label(),
+            st.short_hash,
+            st.label
         ));
         if !st.taints.is_empty() {
             out.push_str(&format!("**Active taints:** {}\n\n", st.taints.join("; ")));
         }
+        if st.check_modified_since_referee {
+            out.push_str(
+                "**Warning:** A bound check script was modified since the last blind referee pass.\n\n",
+            );
+        }
         if role == PromptRole::Referee {
             // Keep the referee strictly blind to unhashed `## Notes` so verdicts
             // grade only the Merkle-hashed mathematical statement and proof.
+            let stmt_heading = match claim.frontmatter.kind {
+                CardKind::Definition => "Definition",
+                CardKind::Example => "Example",
+                CardKind::Claim => "Statement",
+            };
             out.push_str("```markdown\n");
             out.push_str(&format!(
-                "# {}\n\n## Statement\n\n{}\n\n## Proof\n\n{}\n",
+                "# {}\n\n## {stmt_heading}\n\n{}\n\n## Proof\n\n{}\n",
                 claim.frontmatter.title,
                 claim.statement_section.trim(),
                 claim.proof_section.trim()
@@ -344,16 +436,59 @@ pub fn compose_prompt(
 
         if !claim.frontmatter.deps.is_empty() {
             out.push_str("### Upstream dependencies\n");
-            for dep in &claim.frontmatter.deps {
-                if let Some(dc) = thread.claims.get(dep) {
-                    let dst = &eval.states[dep];
+            let mut cross_convs: BTreeSet<(String, String)> = BTreeSet::new();
+            for raw_dep in &claim.frontmatter.deps {
+                let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
+                let disp = CardKey::new(dt, dc_id).display_for(thread_slug);
+                if let (Some(dc), Some(dst)) = (
+                    ws.threads.get(dt).and_then(|t| t.claims.get(dc_id)),
+                    ws_eval.card(dt, dc_id),
+                ) {
                     out.push_str(&format!(
-                        "- `{dep}` [{} | hash `{}`]: {}\n",
-                        dst.label, dst.short_hash, dc.statement_section
+                        "- `{disp}` ({} | {} | hash `{}`): {}\n",
+                        dc.frontmatter.kind.label(),
+                        dst.label,
+                        dst.short_hash,
+                        dc.statement_section
                     ));
+                    if dt != thread_slug {
+                        for ck in &dc.frontmatter.conventions {
+                            cross_convs.insert((dt.to_string(), ck.clone()));
+                        }
+                    }
+                } else {
+                    out.push_str(&format!("- `{disp}` [MISSING]\n"));
                 }
             }
             out.push('\n');
+
+            if !cross_convs.is_empty() {
+                let mut lines = Vec::new();
+                for (other_t, ck) in &cross_convs {
+                    if let Some((cv, is_shared)) = ws.resolve_convention(other_t, ck) {
+                        if is_shared && eff_convs.get(ck).is_some_and(|(_, sh, _)| *sh) {
+                            continue;
+                        }
+                        let src = cv
+                            .source_notation
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| format!(" [source notation: {}]", s.trim()))
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "- [from thread `{other_t}`] `{ck}` ({}): {}{src}\n",
+                            cv.symbol, cv.definition
+                        ));
+                    }
+                }
+                if !lines.is_empty() {
+                    out.push_str("### Cross-thread upstream conventions\n");
+                    for l in lines {
+                        out.push_str(&l);
+                    }
+                    out.push('\n');
+                }
+            }
         }
 
         if !claim.frontmatter.sources.is_empty() {
@@ -389,54 +524,86 @@ pub fn compose_prompt(
             out.push('\n');
         }
 
-        if let Some(ev) = thread.evidence.get(cid) {
-            if !ev.checks.is_empty() {
-                out.push_str("### Bound check receipts\n");
-                for (kid, rec) in &ev.checks {
-                    let fresh = if rec.claim_hash == st.merkle_hash {
-                        "current"
-                    } else {
-                        "STALE"
-                    };
-                    out.push_str(&format!(
-                        "- `{kid}` ({}, {}): passed={} (exit {})\n",
-                        rec.kind.label(),
-                        fresh,
-                        rec.passed,
-                        rec.exit_code
-                    ));
-                    if let Some(ref sig) = rec.lean_signature {
-                        out.push_str(&format!("  Lean signature: `{sig}`\n"));
+        let ev_opt = thread.evidence.get(cid);
+        if !claim.frontmatter.checks.is_empty() {
+            out.push_str("### Bound checks & receipts\n");
+            for spec in &claim.frontmatter.checks {
+                match ev_opt.and_then(|e| e.checks.get(&spec.id)) {
+                    Some(rec) => {
+                        let current = is_check_receipt_current(thread, spec, rec, &st.merkle_hash);
+                        let fresh = if current { "current" } else { "STALE" };
+                        out.push_str(&format!(
+                            "- `{}` (`{}`, {}, {}): passed={} (exit {})\n",
+                            spec.id,
+                            spec.path,
+                            spec.kind.label(),
+                            fresh,
+                            rec.passed,
+                            rec.exit_code
+                        ));
+                        if let Some(ref sig) = rec.lean_signature {
+                            out.push_str(&format!("  Lean signature: `{sig}`\n"));
+                        }
+                        if let Some(ref ax) = rec.lean_axioms {
+                            out.push_str(&format!("  Lean axioms: {:?}\n", ax));
+                        }
                     }
-                    if let Some(ref ax) = rec.lean_axioms {
-                        out.push_str(&format!("  Lean axioms: {:?}\n", ax));
+                    None => {
+                        out.push_str(&format!(
+                            "- `{}` (`{}`, {}, UNRUN): no receipt recorded yet\n",
+                            spec.id,
+                            spec.path,
+                            spec.kind.label()
+                        ));
                     }
                 }
-                out.push('\n');
+                if role == PromptRole::Referee {
+                    match safe_join(&thread.dir, &spec.path)
+                        .and_then(|p| Ok(fs::read_to_string(p)?))
+                    {
+                        Ok(src_code) => {
+                            let lang = fence_lang_for_path(&spec.path);
+                            out.push_str(&format!(
+                                "\n#### Check script source: `{}` (`{}`)\n```{lang}\n{}```\n",
+                                spec.id,
+                                spec.path,
+                                format_numbered_source(&src_code)
+                            ));
+                        }
+                        Err(e) => {
+                            out.push_str(&format!(
+                                "  > [MISSING/UNREADABLE CHECK FILE `{}`: {e}]\n",
+                                spec.path
+                            ));
+                        }
+                    }
+                }
             }
+            out.push('\n');
+        }
 
-            // Inject prior referee bug report into Develop/Falsify prompts so revisions address it.
-            if matches!(role, PromptRole::Develop | PromptRole::Falsify)
-                && let Some(ref r) = ev.referee
-                && r.verdict != RefereeVerdict::Pass
-            {
-                let fresh = if r.claim_hash == st.merkle_hash {
-                    "current hash"
-                } else {
-                    "prior hash"
-                };
-                out.push_str(&format!(
-                    "### Prior referee bug report ({} by {}, {})\n{}\n\n",
-                    r.verdict,
-                    r.reviewer,
-                    fresh,
-                    r.notes.trim()
-                ));
-            }
+        // Inject prior referee bug report into Develop/Falsify prompts so revisions address it.
+        if let Some(ev) = ev_opt
+            && matches!(role, PromptRole::Develop | PromptRole::Falsify)
+            && let Some(ref r) = ev.referee
+            && r.verdict != RefereeVerdict::Pass
+        {
+            let fresh = if r.claim_hash == st.merkle_hash {
+                "current hash"
+            } else {
+                "prior hash"
+            };
+            out.push_str(&format!(
+                "### Prior referee bug report ({} by {}, {})\n{}\n\n",
+                r.verdict,
+                r.reviewer,
+                fresh,
+                r.notes.trim()
+            ));
         }
 
         if role == PromptRole::Referee {
-            let pre = run_referee_prechecks(thread, &eval, cid);
+            let pre = run_referee_prechecks(ws, thread, eval, cid);
             if !pre.blockers.is_empty() || !pre.warnings.is_empty() {
                 out.push_str("### Deterministic pre-check notes\n");
                 for b in &pre.blockers {
@@ -488,8 +655,8 @@ pub fn compose_prompt(
                  Audit systematically:\n\
                  1. **Step-by-step logical validity:** flag every unjustified leap, handwave, sign/normalization slip, or circular step.\n\
                  2. **Unused-hypothesis audit:** list every assumption stated in `## Statement`. If any assumption is never used in `## Proof`, judge whether it is genuinely redundant or signals a missing argument/gap.\n\
-                 3. **External citation & definition expansion:** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses match this thread's `conventions.toml` and ambient objects.\n\
-                 4. **Bound checks & Lean signatures:** verify whether bound checks actually test the main claim (and if Lean is present, that the printed Lean type matches the mathematical statement without vacuous hypotheses).\n\n\
+                 3. **External citation & definition expansion:** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses match this thread's conventions and ambient objects.\n\
+                 4. **Bound checks & Lean signatures:** inspect the actual inlined check script source code above (do not trust exit codes alone!). Verify that Python/CAS falsification scripts exercise non-trivial group/module actions, non-coboundary/non-degenerate inputs, and actually test the stated formula rather than a tautology or hardcoded instance; if Lean is present, verify that the Lean statement matches the prose statement without vacuous/unsatisfiable hypotheses, hardcoded bridges, or `sorry`/custom axioms, and flag any `UNRUN` or `STALE` checks.\n\n\
                  Strict verdict rule: return `PASS` ONLY if BOTH `CRITICAL_ERRORS` and `GAPS` are `none`.\n\
                  End your response with this exact fenced verdict block so autocrank can record it:\n\
                  ```autocrank-verdict\n\
@@ -800,7 +967,7 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{add_route, create_claim, init_workspace};
+    use crate::workspace::{add_route, create_card, init_workspace};
     use tempfile::tempdir;
 
     #[test]
@@ -851,7 +1018,7 @@ mod tests {
     fn injects_routes_for_develop_but_hides_from_referee() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+        create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
         add_route(
             dir.path(),
             "t1",
@@ -883,8 +1050,8 @@ mod tests {
     fn hides_unhashed_notes_from_referee_prompt() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
-        let claim_path = dir.path().join("threads/t1/claims/c1.md");
+        create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+        let claim_path = dir.path().join("threads/t1/cards/c1.md");
         let raw = fs::read_to_string(&claim_path).unwrap();
         fs::write(
             &claim_path,
@@ -900,6 +1067,48 @@ mod tests {
         assert!(!ref_prompt.contains("SECRET_UNHASHED_HINT"));
         assert!(ref_prompt.contains("## Statement"));
         assert!(ref_prompt.contains("## Proof"));
+    }
+
+    #[test]
+    fn referee_prompt_inlines_check_source_even_when_unrun_and_cross_thread_deps() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_thread(dir.path(), "t2", "T2", "Q2", VerificationMode::Hybrid)
+            .unwrap();
+        crate::workspace::add_convention(
+            dir.path(),
+            "t1",
+            "alpha_c",
+            "$\\alpha$",
+            "T1-only cocycle normalization",
+            None,
+            None,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/base.md"),
+            "+++\ntitle = \"Base\"\nconventions = [\"alpha_c\"]\n+++\n\n## Statement\n\nBase formula using $\\alpha$.\n\n## Proof\n\nDirect.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t2/checks/test_nonabelian.py"),
+            "def check():\n    assert 2 + 2 == 4\ncheck()\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t2/cards/app.md"),
+            "+++\ntitle = \"App\"\ndeps = [\"t1/base\"]\n[[checks]]\nid = \"py-check\"\nkind = \"falsification\"\npath = \"checks/test_nonabelian.py\"\n+++\n\n## Statement\n\nApplication of `t1/base`.\n\n## Proof\n\nImmediate.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        let rp = compose_prompt(&ws, "t2", Some("app"), PromptRole::Referee).unwrap();
+        assert!(rp.contains("`py-check` (`checks/test_nonabelian.py`, falsification, UNRUN)"));
+        assert!(rp.contains("1 | def check():"));
+        assert!(rp.contains("2 |     assert 2 + 2 == 4"));
+        assert!(rp.contains("`t1/base`"));
+        assert!(rp.contains("[from thread `t1`] `alpha_c`"));
+        assert!(rp.contains("T1-only cocycle normalization"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::drivers::DriversFile;
 use crate::markdown::escape_html;
-use crate::merkle::evaluate_thread;
+use crate::merkle::evaluate_workspace;
 use crate::model::Lifecycle;
 use crate::web::assets;
 use crate::web::views::{
@@ -39,9 +39,10 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     // 1. Write bundled offline CSS/JS/brand/KaTeX fonts
     write_assets(out_dir, &mut stats)?;
 
-    // 2. Render every thread (workbench index, every claim, routes, ledger, notes)
+    // 2. Render every thread (workbench index, every card, routes, ledger, notes)
+    let ws_eval = evaluate_workspace(&ws);
     for (slug, td) in &ws.threads {
-        let eval = evaluate_thread(td, &ws.library);
+        let eval = &ws_eval.threads[slug];
         let first_claim = td
             .claims
             .iter()
@@ -52,7 +53,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         let index_html = render_claim_workbench(
             &ws,
             td,
-            &eval,
+            eval,
             &drivers,
             first_claim,
             "all",
@@ -68,7 +69,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             let html = render_claim_workbench(
                 &ws,
                 td,
-                &eval,
+                eval,
                 &drivers,
                 Some(cid.as_str()),
                 "all",
@@ -98,7 +99,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         )?;
 
         let notes_default_html =
-            render_notes_workbench(&ws, td, &eval, &drivers, None, None, None, mode, "");
+            render_notes_workbench(&ws, td, eval, &drivers, None, None, None, mode, "");
         write_page(
             out_dir,
             &format!("t/{slug}/notes"),
@@ -110,7 +111,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             let nh = render_notes_workbench(
                 &ws,
                 td,
-                &eval,
+                eval,
                 &drivers,
                 Some(&n.slug),
                 None,
@@ -414,8 +415,8 @@ pub fn rewrite_html_links(html: &str, depth: usize) -> String {
 mod tests {
     use super::*;
     use crate::library::{add_local_pdf, create_excerpt_with_body};
-    use crate::model::{ExcerptStatus, VerificationMode};
-    use crate::workspace::{create_claim, create_note, init_workspace};
+    use crate::model::{CardKind, ExcerptStatus, VerificationMode};
+    use crate::workspace::{create_card, create_note, init_workspace};
     use tempfile::tempdir;
 
     fn collect_html_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -434,7 +435,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let out = tempdir().unwrap();
         init_workspace(dir.path(), "export-demo", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(dir.path(), "t1", "c1", "Main Lemma").unwrap();
+        create_card(dir.path(), "t1", "c1", "Main Lemma", CardKind::Claim).unwrap();
         create_note(dir.path(), "t1", "draft.tex").unwrap();
         fs::write(
             dir.path().join("threads/t1/notes/draft.pdf"),

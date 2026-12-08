@@ -1205,7 +1205,7 @@ pub fn render_claim_workbench(
 
     // Referee & Sign-off block
     let mut ref_html = String::new();
-    let precheck = run_referee_prechecks(td, eval, cid_raw);
+    let precheck = run_referee_prechecks(ws, td, eval, cid_raw);
     if !precheck.blockers.is_empty() || !precheck.warnings.is_empty() {
         let mut items = String::new();
         for b in &precheck.blockers {

@@ -1,4 +1,4 @@
-use crate::merkle::evaluate_thread;
+use crate::merkle::evaluate_workspace;
 use crate::model::EpistemicState;
 use crate::workspace::Workspace;
 use anyhow::Result;
@@ -99,53 +99,63 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
   3. On non-Nix machines (`nix` not installed), ignore `flake.nix`/`.envrc` and use native `autocrank` and local runners directly.
 - **Directory map:**
   - `project.toml` — project config, runners, optional `theme = "balmer"`
-  - `threads/<thread>/claims/*.md` — atomic claim cards (`## Statement` + `## Proof` hashed; `## Notes` unhashed)
-  - `threads/<thread>/conventions.toml` — thread notation, KaTeX macros, and `source_notation` mappings
+  - `conventions.toml` — optional workspace-wide shared notation inherited by all threads
+  - `threads/<thread>/cards/*.md` — atomic cards (`kind = "claim" | "definition" | "example"`; `## Statement`/`## Definition`/`## Example` + `## Proof` hashed; `## Notes` unhashed)
+  - `threads/<thread>/conventions.toml` — thread-local notation additions or overrides, KaTeX macros, and `source_notation` mappings
   - `threads/<thread>/routes.toml` — active strategies and logged dead ends
-  - `threads/<thread>/checks/` & `formal/` — Python/Sage/PARI/Lean 4 checks bound in claim frontmatter
+  - `threads/<thread>/checks/` & `formal/` — Python/Sage/PARI/Lean 4 checks bound in card frontmatter
   - `threads/<thread>/notes/` — `scratch.md` and full `.tex`/`.typ` manuscripts
   - `library/index.toml` & `library/excerpts/` — registered papers and verified theorem excerpts
-  - `.evidence/` — CLI-owned JSON receipts (read-only for agents)
+  - `.evidence/` — CLI-owned JSON receipts and statement locks (read-only for agents)
 - **Live browser sync:** The user may already have `autocrank serve` open beside you. Your file edits
   and CLI receipt updates sync to the browser automatically; do not start another server unless asked.
 
 ## Hard rules
 
 1. **Never edit `.evidence/` directly.** Only `autocrank run-check`, `autocrank referee run/record`,
-   `autocrank manuscript verify`, and `autocrank verify` write receipts.
-2. **Orient cheaply at session start:** run `autocrank context <thread> [claim]` (instead of reading
-   every file manually) and `autocrank check` to see active claims, blockers, conventions, and dead ends.
-3. **Never self-referee in the same chat session:** if you drafted or edited a claim in the current
+   `autocrank lock-statement`, `autocrank manuscript verify`, and `autocrank verify` write receipts.
+2. **Orient cheaply at session start:** run `autocrank next` (deterministic bottom-up frontier of
+   unblocked cards) plus `autocrank context <thread> [card]` and `autocrank check` instead of reading
+   every file manually.
+3. **Never self-referee in the same chat session:** if you drafted or edited a card in the current
    conversation, do NOT grade your own proof with `autocrank referee record --verdict PASS`. Always
-   run `autocrank referee run <thread> <claim> --driver <driver>` (fresh process, zero chat history)
-   or pass `autocrank prompt referee <thread> <claim>` to a fresh zero-history subagent.
-4. **Two-stage funnel and clean card titles:** keep rough brainstorming, heuristics, and half-baked
-   hunches in `threads/<thread>/notes/scratch.md` or a claim's unhashed `## Notes` section. Promote to
-   `claims/` via `autocrank new-claim` only once a statement is concrete enough to falsify. Keep card
-   titles in clean prose (put dense formulas and heavy TeX inside `## Statement`, not the title).
-5. **Preserve working intuition before ending a chat:** `## Statement`, `## Proof`, and `proof_file`
-   are Merkle-hashed; `## Notes` is excluded. Before closing a long chat, distill key heuristics, source
-   errata, or open `?` questions into `## Notes` or `notes/scratch.md` so the next session inherits intuition.
-6. **Use CLI helpers for metadata & links:** follow `threads/<thread>/conventions.toml` and use
-   `autocrank link`, `autocrank convention add`, and `autocrank claim set-lifecycle` instead of
-   hand-editing TOML frontmatter arrays.
-7. **Honest source provenance & visual reading:** register papers via
+   run `autocrank referee run <thread> <card> --driver <driver>` (fresh process, zero chat history)
+   or pass `autocrank prompt referee <thread> <card>` to a fresh zero-history subagent.
+4. **Respect statement locks:** if a card is statement-locked (`LOCKED`), do NOT alter `## Statement`
+   (or `## Definition`) without explicit user approval and `autocrank lock-statement --unlock`.
+   Breaking a lock fails `autocrank check` and blocks verification.
+5. **Two-stage funnel, card kinds, and clean titles:** keep rough brainstorming and hunches in
+   `threads/<thread>/notes/scratch.md` or a card's unhashed `## Notes` section. Promote to `cards/`
+   via `autocrank new-card <thread> "<title>" [--kind claim|definition|example]` once concrete:
+   - `claim` (default) — theorems, lemmas, propositions requiring checks + blind referee.
+   - `definition` — multi-paragraph setups/constructions hashed into downstream `deps` (no proof/referee required).
+   - `example` — worked examples, toy models, or computational experiments with bound scripts.
+   Keep card titles in clean prose (put dense formulas and heavy TeX inside `## Statement`, not the title).
+6. **Preserve working intuition before ending a chat:** `## Statement`/`## Definition`/`## Example`,
+   `## Proof`, and `proof_file` are Merkle-hashed; `## Notes` is excluded. Before closing a long chat,
+   distill key heuristics, source errata, or open `?` questions into `## Notes` or `notes/scratch.md`.
+7. **Use CLI helpers for metadata, shared conventions, and cross-thread links:** put shared workspace
+   notation in root `conventions.toml` (`autocrank convention add --shared ...`), thread-specific
+   overrides in `threads/<thread>/conventions.toml`, and wire local or cross-thread dependencies via
+   `autocrank link <thread> <card> --dep <card-or-other-thread/card> --source ... --conv ...`.
+8. **Honest source provenance & visual reading:** register papers via
    `autocrank source add <arxiv-id|https://...pdf|local.pdf>` (or discover verbatim arXiv theorems with
    `autocrank source find-theorem "<statement>"`). For dense PDFs without `.tex`, render pages with
    `autocrank source render-page <source> <pages> --dpi 180` and read the PNGs visually rather than
    trusting `pdftotext`. Capture load-bearing statements with a single-quoted heredoc so TeX backslashes
    are never shell-escaped: `autocrank source add-excerpt <source> "<title>" --pages "..." --stdin <<'EOF'`.
-8. **Separate check scopes & Lean axiom hygiene:** tag scripts in claim frontmatter as `falsification`
-   (actively tries to break the claim on small/boundary/non-abelian cases), `sanity` (auxiliary check),
-   or `formal_proof` (Lean 4 target; forbid `sorry`/`admit`/custom axioms and verify `#print axioms`
-   stays within `propext`, `Quot.sound`, `Classical.choice`).
-9. **Log dead ends, parked routes, and source typos:** whenever an approach stalls or a paper has a
-   printed typo, record the concrete obstruction or counterexample in `routes.toml` via
-   `autocrank route add/set` and in the affected claim's `## Notes`.
-10. **Whole-manuscript seam check:** before sharing or submitting a `.tex`/`.typ` writeup, run
+9. **Separate check scopes & Lean axiom hygiene:** tag scripts in card frontmatter as `falsification`
+   (actively tries to break the claim on small/boundary/non-abelian cases with non-trivial actions),
+   `sanity` (auxiliary check or example computation), or `formal_proof` (Lean 4 target; forbid
+   `sorry`/`admit`/custom axioms and verify `#print axioms` stays within `propext`, `Quot.sound`,
+   `Classical.choice`). Bound check script sources are inlined into blind referee prompts for audit.
+10. **Log dead ends, parked routes, and source typos:** whenever an approach stalls or a paper has a
+    printed typo, record the concrete obstruction or counterexample in `routes.toml` via
+    `autocrank route add/set` and in the affected card's `## Notes`.
+11. **Whole-manuscript seam check:** before sharing or submitting a `.tex`/`.typ` writeup, run
     `autocrank manuscript precheck <thread> notes/<paper>.tex` and
     `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone draft with zero
-    claim-card side context.
+    card side context.
 
 ## Workflows & repo skills
 
@@ -189,9 +199,9 @@ Stay read-only during orientation unless the user asks for an edit.
 1. **Shell check:** If `autocrank` is not on `PATH` and both `flake.nix` and `nix` are present, prefix
    `autocrank` commands with `direnv exec .` (when `.direnv/` exists and `direnv` is installed) or
    `nix develop --command` (e.g. `nix develop --command autocrank check`). On non-Nix machines, run `autocrank` directly.
-2. Run `autocrank check` and `autocrank status` from the repository root.
-3. For the active thread (or a specific claim), run `autocrank context <thread> [claim]`
-   instead of reading every claim file by hand.
+2. Run `autocrank check`, `autocrank next`, and `autocrank status` from the repository root.
+3. For the active thread (or a specific card), run `autocrank context <thread> [card]`
+   instead of reading every card file by hand.
 4. Check `threads/<thread>/routes.toml` and any open `?` questions in `threads/<thread>/notes/scratch.md`.
 5. Report concisely:
    - Current epistemic state of active claims and any structural/taint blockers.
@@ -234,10 +244,14 @@ atomic, Merkle-tracked claim cards with refactored notation and machine-checked 
      EOF
      ```
    - Once visually checked against the rendered PNGs, mark it verified: `autocrank source verify-excerpt <slug> <excerpt-slug>`.
-4. **Split into atomic, prose-titled claim cards:**
-   - Create one card per logical lemma or sub-step: `autocrank new-claim <thread> "<clean prose title>"`.
-   - Keep titles readable in plain prose (no raw ASCII TeX clutter in titles); put exact formulas in `## Statement` and `## Proof`.
-   - Wire dependencies, excerpts, and conventions using `autocrank link <thread> <claim> --dep ... --source <slug>#<excerpt> --conv ...`.
+4. **Split into atomic, prose-titled cards:**
+   - Create one card per logical definition, lemma, or worked example:
+     - `autocrank new-card <thread> "<clean prose title>" --kind definition` for multi-paragraph setups/constructions
+     - `autocrank new-card <thread> "<clean prose title>"` (default `claim`) for theorems/lemmas
+     - `autocrank new-card <thread> "<clean prose title>" --kind example` for worked computations/toy models
+   - Keep titles readable in plain prose (no raw ASCII TeX clutter in titles); put exact formulas in `## Statement` / `## Definition` / `## Example` and `## Proof`.
+   - Wire local or cross-thread dependencies (`other-thread/card`), excerpts, and conventions using `autocrank link <thread> <card> --dep ... --source <slug>#<excerpt> --conv ...`.
+   - Lock fixed theorem statements against silent drift with `autocrank lock-statement <thread> <card>`.
 5. **Bind computational falsification and/or formal Lean 4 checks:**
    - Write a fast Python script under `threads/<thread>/checks/` (`kind = "falsification"`) that tests the exact formula on
      non-trivial finite/non-abelian cases and explicitly checks any suspected paper typo.
@@ -275,13 +289,16 @@ The referee MUST run in a fresh zero-history process or subagent and see ONLY th
    - **Preferred (external CLI/API configured):** check `autocrank doctor`; if a cross-family driver
      is available, run `autocrank referee run <thread> <claim> --driver <driver>`.
    - **Harness-native (Claude Code / Antigravity without separate CLI):**
-     a. Generate the blind prompt packet (automatically strips unhashed `## Notes` and route history):
-        `autocrank prompt referee <thread> <claim>`
+     a. Generate the blind prompt packet (automatically strips unhashed `## Notes` and route history,
+        and inlines bound check script sources with line numbers plus cross-thread upstream conventions):
+        `autocrank prompt referee <thread> <card>`
      b. Spawn a **fresh, zero-history, read-only subagent** and pass ONLY that prompt packet.
-        Instruct the subagent to return a bug-report-only audit ending with the fenced `autocrank-verdict` block
-        (`VERDICT: PASS`, `GAP`, or `FAIL`). Do not give it our scratch notes or chat history.
+        Instruct the subagent to audit BOTH the proof AND the inlined check scripts (non-trivial actions,
+        non-degenerate inputs, Lean satisfiability), returning a bug-report-only audit ending with the
+        fenced `autocrank-verdict` block (`VERDICT: PASS`, `GAP`, or `FAIL`). Do not give it our scratch
+        notes or chat history.
      c. Pipe the subagent's verdict output directly into:
-        `autocrank referee record <thread> <claim> --reviewer "<model-or-harness>"`
+        `autocrank referee record <thread> <card> --reviewer "<model-or-harness>"`
 3. Never rewrite the proof inside the referee step. If the verdict is `GAP` or `FAIL`, present the
    concrete defects so the author or a separate development turn can address them.
 "#
@@ -426,7 +443,10 @@ fn is_checked_workspace_path(rel: &Path) -> bool {
     let mut comps = rel.components();
     match comps.next() {
         Some(Component::Normal(first)) => {
-            first == "threads" || first == "library" || first == "project.toml"
+            first == "threads"
+                || first == "library"
+                || first == "project.toml"
+                || first == "conventions.toml"
         }
         _ => false,
     }
@@ -437,13 +457,10 @@ fn collect_check_errors(ws_root: &Path) -> Vec<String> {
         Ok(w) => w,
         Err(e) => return vec![format!("workspace load failed: {e:#}")],
     };
-    let mut errs = Vec::new();
-    for (slug, td) in &ws.threads {
-        let eval = evaluate_thread(td, &ws.library);
-        for d in &eval.diagnostics {
-            errs.push(d.clone());
-        }
-        for (cid, st) in &eval.states {
+    let ws_eval = evaluate_workspace(&ws);
+    let mut errs = ws_eval.diagnostics.clone();
+    for (slug, te) in &ws_eval.threads {
+        for (cid, st) in &te.states {
             if st.state == EpistemicState::Cycle {
                 errs.push(format!("{slug}/{cid}: dependency cycle"));
             }
@@ -683,7 +700,7 @@ mod tests {
 
         let ok_payload = serde_json::json!({
             "cwd": root,
-            "tool_input": { "file_path": root.join("threads/main/claims/c1.md") }
+            "tool_input": { "file_path": root.join("threads/main/cards/c1.md") }
         })
         .to_string();
         let res_ok = evaluate_hook(EditHookEvent::ClaudePre, &ok_payload, root);
@@ -695,22 +712,22 @@ mod tests {
 
         let agy_ok = serde_json::json!({
             "cwd": root,
-            "toolCall": { "name": "edit_file", "args": { "Path": root.join("threads/main/claims/c1.md") } }
+            "toolCall": { "name": "edit_file", "args": { "Path": root.join("threads/main/cards/c1.md") } }
         })
         .to_string();
         let res_clean_agy = evaluate_hook(EditHookEvent::AgyPost, &agy_ok, root);
         assert_eq!(res_clean_agy.exit_code, 0);
         assert_eq!(res_clean_agy.stdout.trim(), "{}");
 
-        // 3. Broken claim causes ClaudePostEdit -> exit 2 and AgyPostEdit -> overwriteResult
+        // 3. Broken card causes ClaudePostEdit -> exit 2 and AgyPostEdit -> overwriteResult
         fs::write(
-            root.join("threads/main/claims/bad.md"),
+            root.join("threads/main/cards/bad.md"),
             "+++\ntitle = \"Broken\"\ndeps = [\"nonexistent_dep\"]\n+++\n## Statement\nX\n## Proof\nY\n",
         )
         .unwrap();
         let bad_claude = serde_json::json!({
             "cwd": root,
-            "tool_input": { "file_path": root.join("threads/main/claims/bad.md") }
+            "tool_input": { "file_path": root.join("threads/main/cards/bad.md") }
         })
         .to_string();
         let r_bad_c = evaluate_hook(EditHookEvent::ClaudePost, &bad_claude, root);
@@ -719,7 +736,7 @@ mod tests {
 
         let bad_agy = serde_json::json!({
             "cwd": root,
-            "toolCall": { "name": "write_file", "args": { "Path": root.join("threads/main/claims/bad.md") } }
+            "toolCall": { "name": "write_file", "args": { "Path": root.join("threads/main/cards/bad.md") } }
         })
         .to_string();
         let r_bad_a = evaluate_hook(EditHookEvent::AgyPost, &bad_agy, root);

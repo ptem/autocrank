@@ -1,7 +1,7 @@
 use crate::drivers::{
     DriverConfig, PromptRole, compose_prompt, invoke_driver, load_drivers, parse_referee_output,
 };
-use crate::merkle::evaluate_thread;
+use crate::merkle::{compute_next_frontier, current_check_file_hashes, evaluate_workspace};
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::runners::run_bound_check;
@@ -149,38 +149,29 @@ pub async fn run_cook(
             .threads
             .get(&opts.thread)
             .ok_or_else(|| anyhow!("thread `{}` not found", opts.thread))?;
-        let eval = evaluate_thread(thread, &ws.library);
+        let ws_eval = evaluate_workspace(&ws);
+        let eval = &ws_eval.threads[&opts.thread];
 
         let target_claim = match &opts.claim {
             Some(c) => {
                 if !thread.claims.contains_key(c) {
-                    bail!("claim `{}/{}` not found", opts.thread, c);
+                    bail!("card `{}/{}` not found", opts.thread, c);
                 }
                 c.clone()
             }
             None => {
-                // Pick first active claim needing attention (Untested -> NeedsReferee -> RefereeGap -> Stale)
-                let picked = thread
-                    .claims
-                    .iter()
-                    .filter(|(_, doc)| doc.frontmatter.lifecycle == Lifecycle::Active)
-                    .find(|(id, _)| {
-                        matches!(
-                            eval.states[*id].state,
-                            EpistemicState::Untested
-                                | EpistemicState::NeedsReferee
-                                | EpistemicState::RefereeGap
-                                | EpistemicState::Stale
-                        )
-                    })
-                    .map(|(id, _)| id.clone());
+                let frontier = compute_next_frontier(&ws, &ws_eval, Some(&opts.thread));
+                let picked = frontier
+                    .into_iter()
+                    .find(|f| f.kind == CardKind::Claim && f.state != EpistemicState::Cycle)
+                    .map(|f| f.card);
                 match picked {
                     Some(id) => id,
                     None => {
                         emit(
                             &log_tx,
                             format!(
-                                "[cook] step {step}: no active claims need attention; stopping cleanly."
+                                "[cook] step {step}: no unblocked active claims need attention; stopping cleanly."
                             ),
                         );
                         break;
@@ -315,8 +306,8 @@ pub async fn run_cook(
             // stop early instead of paying for a redundant referee pass on identical bytes.
             if cur_state == EpistemicState::RefereeGap {
                 let ws_post = Workspace::load(&wt_dir)?;
-                let post_eval = evaluate_thread(&ws_post.threads[&opts.thread], &ws_post.library);
-                let after_hash = &post_eval.states[&target_claim].merkle_hash;
+                let post_eval = evaluate_workspace(&ws_post);
+                let after_hash = &post_eval.threads[&opts.thread].states[&target_claim].merkle_hash;
                 if *after_hash == before_develop_hash {
                     emit(
                         &log_tx,
@@ -370,9 +361,19 @@ pub async fn run_cook(
 
         // 4. Deterministic referee pre-checks before paying for an LLM referee call
         let ws_ref = Workspace::load(&wt_dir)?;
-        let ref_eval = evaluate_thread(&ws_ref.threads[&opts.thread], &ws_ref.library);
+        let ws_ref_eval = evaluate_workspace(&ws_ref);
+        let ref_eval = &ws_ref_eval.threads[&opts.thread];
         let claim_hash = ref_eval.states[&target_claim].merkle_hash.clone();
-        let pre = run_referee_prechecks(&ws_ref.threads[&opts.thread], &ref_eval, &target_claim);
+        let ref_check_hashes = current_check_file_hashes(
+            &ws_ref.threads[&opts.thread],
+            &ws_ref.threads[&opts.thread].claims[&target_claim],
+        );
+        let pre = run_referee_prechecks(
+            &ws_ref,
+            &ws_ref.threads[&opts.thread],
+            ref_eval,
+            &target_claim,
+        );
         if pre.has_blockers() {
             let notes = pre.format_blocker_notes();
             emit(
@@ -396,6 +397,7 @@ pub async fn run_cook(
                 reviewer: "precheck:deterministic".into(),
                 notes,
                 recorded_at: Utc::now(),
+                check_file_hashes: ref_check_hashes,
             });
             ws_ref.save_evidence(&opts.thread, &target_claim, &ev)?;
             let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
@@ -462,6 +464,7 @@ pub async fn run_cook(
             reviewer: format!("driver:{}", opts.referee_driver),
             notes: notes.clone(),
             recorded_at: Utc::now(),
+            check_file_hashes: ref_check_hashes,
         });
         ws_ref.save_evidence(&opts.thread, &target_claim, &ev)?;
         let _ = run_git(&wt_dir, &["add", ".evidence"]).await;

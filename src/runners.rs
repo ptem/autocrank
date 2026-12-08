@@ -1,4 +1,4 @@
-use crate::merkle::{evaluate_thread, sha256_file};
+use crate::merkle::{evaluate_workspace, sha256_file};
 use crate::model::*;
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
@@ -105,8 +105,12 @@ pub async fn run_bound_check(
         .find(|c| c.id == check_id)
         .ok_or_else(|| anyhow!("unknown check `{check_id}` on `{thread_slug}/{claim_id}`"))?;
 
-    let eval = evaluate_thread(thread, &ws.library);
-    let claim_hash = eval.states[claim_id].merkle_hash.clone();
+    let eval = evaluate_workspace(ws);
+    let claim_hash = eval
+        .card(thread_slug, claim_id)
+        .unwrap()
+        .merkle_hash
+        .clone();
     let check_path = safe_join(&thread.dir, &spec.path)?;
     if !check_path.is_file() {
         bail!("check file not found: {}", check_path.display());
@@ -486,7 +490,7 @@ mod tests {
         std::fs::write(tdir.join("checks/c1.sh"), "echo ok1\n").unwrap();
         std::fs::write(tdir.join("checks/c2.sh"), "echo ok2\n").unwrap();
         std::fs::write(
-            tdir.join("claims/m1.md"),
+            tdir.join("cards/m1.md"),
             "+++\ntitle = \"Multi-check claim\"\n\n[[checks]]\nid = \"chk1\"\nkind = \"falsification\"\npath = \"checks/c1.sh\"\nrunner = \"sh\"\n\n[[checks]]\nid = \"chk2\"\nkind = \"sanity\"\npath = \"checks/c2.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n$1 = 1$.\n\n## Proof\nTrivial.\n",
         )
         .unwrap();

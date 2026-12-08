@@ -187,9 +187,10 @@ fn contains_tex_macro(text: &str, macro_name: &str) -> bool {
     false
 }
 
-/// Run deterministic, zero-token pre-checks on a claim before invoking an LLM referee.
+/// Run deterministic, zero-token pre-checks on a card before invoking an LLM referee.
 /// Purely additive: can only catch broken/vacuous drafts or surface warnings, never upgrade status.
 pub fn run_referee_prechecks(
+    ws: &crate::workspace::Workspace,
     td: &ThreadData,
     eval: &ThreadEvaluation,
     claim_id: &str,
@@ -198,10 +199,31 @@ pub fn run_referee_prechecks(
     let Some(doc) = td.claims.get(claim_id) else {
         report.blockers.push(PrecheckFinding {
             code: "missing_claim",
-            message: format!("Claim `{claim_id}` does not exist in thread `{}`.", td.slug),
+            message: format!("Card `{claim_id}` does not exist in thread `{}`.", td.slug),
         });
         return report;
     };
+
+    if eval
+        .states
+        .get(claim_id)
+        .is_some_and(|st| st.statement_lock_broken)
+    {
+        report.blockers.push(PrecheckFinding {
+            code: "statement_lock_broken",
+            message: "Statement lock is broken: statement was edited while locked. Revert the edit or run `autocrank lock-statement --unlock`.".into(),
+        });
+    }
+
+    if doc.frontmatter.kind != CardKind::Claim {
+        report.warnings.push(PrecheckFinding {
+            code: "non_claim_card",
+            message: format!(
+                "Card `{claim_id}` has `kind = \"{}\"` (definitions and examples do not require blind referee passes).",
+                doc.frontmatter.kind.label()
+            ),
+        });
+    }
 
     // 1. Statement vacuousness / starter placeholder check
     let stmt_clean = strip_markdown_noise(&doc.statement_section);
@@ -323,26 +345,34 @@ pub fn run_referee_prechecks(
         }
     }
 
-    // 5. Advisory: thread convention macros used in Statement/Proof but omitted from frontmatter `conventions = [...]`
+    // 5. Advisory: effective convention macros (thread + workspace shared) used in Statement/Proof
+    // but omitted from frontmatter `conventions = [...]`
     let full_math = format!("{}\n{}", doc.statement_section, combined_proof);
-    for (key, conv) in &td.conventions.symbols {
-        if doc.frontmatter.conventions.iter().any(|k| k == key) {
+    for (key, (conv, is_shared, _)) in ws.effective_conventions(&td.slug) {
+        if doc.frontmatter.conventions.iter().any(|k| k == &key) {
             continue;
         }
         if let Some((ref macro_name, _)) = conv.katex_macro
             && contains_tex_macro(&full_math, macro_name)
         {
+            let scope = if is_shared { "shared" } else { "thread" };
             report.warnings.push(PrecheckFinding {
-                    code: "unlinked_convention",
-                    message: format!(
-                        "Uses macro `{macro_name}` from thread convention `{key}`, but `{key}` is not listed in `conventions = [...]` (edits to `{key}` will not invalidate this claim's Merkle hash)."
-                    ),
-                });
+                code: "unlinked_convention",
+                message: format!(
+                    "Uses macro `{macro_name}` from {scope} convention `{key}`, but `{key}` is not listed in `conventions = [...]` (edits to `{key}` will not invalidate this card's Merkle hash)."
+                ),
+            });
         }
     }
 
     // 6. Advisory: surface structural diagnostics from Merkle evaluator (missing deps/sources/conventions)
     if let Some(st) = eval.states.get(claim_id) {
+        if st.check_modified_since_referee {
+            report.warnings.push(PrecheckFinding {
+                code: "check_modified_since_referee",
+                message: "A bound check script was modified since the last referee pass.".into(),
+            });
+        }
         for d in &st.diagnostics {
             report.warnings.push(PrecheckFinding {
                 code: "structural_diagnostic",
@@ -357,21 +387,21 @@ pub fn run_referee_prechecks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::merkle::evaluate_thread;
-    use crate::workspace::{Workspace, create_claim, init_workspace};
+    use crate::merkle::evaluate_workspace;
+    use crate::workspace::{Workspace, create_card, init_workspace};
     use tempfile::tempdir;
 
     #[test]
     fn blocks_vacuous_and_handwave_proofs() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+        create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
         // Starter template should be blocked as placeholder statement & proof
         let ws = Workspace::load(dir.path()).unwrap();
         let td = &ws.threads["t1"];
-        let eval = evaluate_thread(td, &ws.library);
-        let rep = run_referee_prechecks(td, &eval, "c1");
+        let eval = &evaluate_workspace(&ws).threads["t1"];
+        let rep = run_referee_prechecks(&ws, td, eval, "c1");
         assert!(rep.has_blockers());
         assert!(
             rep.blockers
@@ -382,14 +412,14 @@ mod tests {
 
         // Handwave + TODO should be blocked
         fs::write(
-            dir.path().join("threads/t1/claims/c1.md"),
+            dir.path().join("threads/t1/cards/c1.md"),
             "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nFor every prime $p \\ge 5$, the sequence $a_p$ converges.\n\n## Proof\n\nAs is well known, the tail vanishes by a standard argument. TODO: fill in the constant bound.\n",
         )
         .unwrap();
         let ws2 = Workspace::load(dir.path()).unwrap();
         let td2 = &ws2.threads["t1"];
-        let eval2 = evaluate_thread(td2, &ws2.library);
-        let rep2 = run_referee_prechecks(td2, &eval2, "c1");
+        let eval2 = &evaluate_workspace(&ws2).threads["t1"];
+        let rep2 = run_referee_prechecks(&ws2, td2, eval2, "c1");
         assert!(rep2.blockers.iter().any(|b| b.code == "handwave_gesture"));
         assert!(rep2.blockers.iter().any(|b| b.code == "stub_marker"));
     }
@@ -404,15 +434,15 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            dir.path().join("threads/t1/claims/c1.md"),
+            dir.path().join("threads/t1/cards/c1.md"),
             "+++\ntitle = \"Spectral bound\"\nconventions = []\n+++\n\n## Statement\n\nThe smallest nonzero eigenvalue of $\\cL$ satisfies $\\lambda_2 \\ge h(G)^2 / 2$.\n\n## Proof\n\nApply the discrete coarea formula to the eigenvector $f$ normalized so that $\\sum_v d_v f(v) = 0$, then bound the Rayleigh quotient by Cauchy-Schwarz.\n",
         )
         .unwrap();
 
         let ws = Workspace::load(dir.path()).unwrap();
         let td = &ws.threads["t1"];
-        let eval = evaluate_thread(td, &ws.library);
-        let rep = run_referee_prechecks(td, &eval, "c1");
+        let eval = &evaluate_workspace(&ws).threads["t1"];
+        let rep = run_referee_prechecks(&ws, td, eval, "c1");
         assert!(
             !rep.has_blockers(),
             "unexpected blockers: {:?}",

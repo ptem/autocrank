@@ -143,7 +143,7 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
         "#!/bin/sh\necho 'checked p=3,5,7'\nexit 0\n",
     );
     fs::write(
-        root.join("threads/main/claims/gap-bound.md"),
+        root.join("threads/main/cards/gap-bound.md"),
         "+++\ntitle = \"Spectral gap bound\"\nsources = [\"book-scan#theorem-1\"]\n[[checks]]\nid = \"bound\"\nkind = \"falsification\"\npath = \"checks/bound.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor every finite connected $d$-regular graph $G$, the normalized Laplacian spectral gap satisfies $\\lambda_1(G) \\ge h(G)^2 / 2$.\n\n## Proof\n\nApply Theorem 1 of `book-scan#theorem-1` directly to the normalized adjacency operator of $G$. Since $G$ is connected and $d$-regular, every hypothesis of Theorem 1 holds, yielding $\\lambda_1(G) \\ge h(G)^2 / 2$ via the discrete coarea inequality and Cauchy-Schwarz.\n\n## Notes\n\nInitial draft.\n",
     )
     .unwrap();
@@ -242,7 +242,7 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
     );
 
     // 5. Editing `## Notes` preserves hash & verdict; editing `## Statement` marks Stale
-    let claim_path = root.join("threads/main/claims/gap-bound.md");
+    let claim_path = root.join("threads/main/cards/gap-bound.md");
     let orig = fs::read_to_string(&claim_path).unwrap();
     fs::write(
         &claim_path,
@@ -414,7 +414,7 @@ fn e2e_cook_worktree_lifecycle_and_evidence_tamper_guard() {
         "#!/bin/sh\necho 'check ok'\nexit 0\n",
     );
     fs::write(
-        root.join("threads/main/claims/c1.md"),
+        root.join("threads/main/cards/c1.md"),
         "+++\ntitle = \"Bounded trace lemma\"\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor any symmetric matrix $A$ with eigenvalues in $[-1, 1]$, $\\operatorname{tr}(A^2) \\le n$.\n\n## Proof\n\nSince each eigenvalue $\\mu_i \\in [-1, 1]$, we have $\\mu_i^2 \\le 1$ and summing over $i = 1, \\dots, n$ yields $\\operatorname{tr}(A^2) = \\sum_{i=1}^n \\mu_i^2 \\le n$.\n\n## Notes\n\nReady for cook test.\n",
     )
     .unwrap();
@@ -423,7 +423,7 @@ fn e2e_cook_worktree_lifecycle_and_evidence_tamper_guard() {
     let dev_ok = root.join("mock-dev-ok.sh");
     write_exec_script(
         &dev_ok,
-        "#!/bin/sh\ncat >/dev/null\nprintf '\\nRefined in cook worktree.\\n' >> threads/main/claims/c1.md\n",
+        "#!/bin/sh\ncat >/dev/null\nprintf '\\nRefined in cook worktree.\\n' >> threads/main/cards/c1.md\n",
     );
     let dev_tamper = root.join("mock-dev-tamper.sh");
     write_exec_script(
@@ -721,7 +721,7 @@ fn e2e_agent_cli_context_link_convention_lifecycle_excerpt_and_doctor() {
     );
 
     // Append an open `?` question to ## Notes
-    let mix_path = root.join("threads/main/claims/logarithmic-mixing-time.md");
+    let mix_path = root.join("threads/main/cards/logarithmic-mixing-time.md");
     let mix_raw = fs::read_to_string(&mix_path).unwrap();
     fs::write(
         &mix_path,
@@ -732,7 +732,7 @@ fn e2e_agent_cli_context_link_convention_lifecycle_excerpt_and_doctor() {
     // 3. Compact thread context + fuzzy title-substring claim context
     let ctx_thread =
         String::from_utf8_lossy(&run_ac(root, &["context", "main"]).stdout).to_string();
-    assert!(ctx_thread.contains("## Active Claims"));
+    assert!(ctx_thread.contains("## Active Cards"));
     assert!(ctx_thread.contains("## Open Questions"));
     assert!(ctx_thread.contains("factor of 1/2"));
     assert!(ctx_thread.contains("## Conventions"));
@@ -740,7 +740,7 @@ fn e2e_agent_cli_context_link_convention_lifecycle_excerpt_and_doctor() {
     let ctx_claim =
         String::from_utf8_lossy(&run_ac(root, &["context", "main", "mixing time"]).stdout)
             .to_string();
-    assert!(ctx_claim.contains("Target Claim: `main/logarithmic-mixing-time`"));
+    assert!(ctx_claim.contains("Target Card: `main/logarithmic-mixing-time`"));
     assert!(ctx_claim.contains("cheeger-base-lemma"));
     assert!(ctx_claim.contains("Uniform spectral gap"));
     assert!(ctx_claim.contains("Normalized graph Laplacian"));
@@ -809,7 +809,7 @@ fn e2e_cook_stagnation_circuit_breaker_stops_early() {
         "#!/bin/sh\necho 'check ok'\nexit 0\n",
     );
     fs::write(
-        root.join("threads/main/claims/c1.md"),
+        root.join("threads/main/cards/c1.md"),
         "+++\ntitle = \"Stagnating lemma\"\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, the sequence $a_n = n^2 + 1$ is strictly positive.\n\n## Proof\n\nSince $n^2 \\ge 0$ for every integer $n \\ge 1$, adding $1$ gives $a_n = n^2 + 1 \\ge 1 > 0$.\n",
     )
     .unwrap();
@@ -871,4 +871,178 @@ fn e2e_cook_stagnation_circuit_breaker_stops_early() {
         1,
         "stagnant no-op develop step must not burn a second referee call:\n{stdout}"
     );
+}
+
+#[test]
+fn e2e_cards_shared_conventions_cross_thread_lock_and_next_frontier() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init", "--name", "dag-e2e", "--thread", "t1", "--mode", "hybrid", "--no-nix",
+            "--no-git",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    // 1. Shared workspace convention + second thread
+    assert!(
+        run_ac(
+            root,
+            &[
+                "convention",
+                "add",
+                "--shared",
+                "g_grp",
+                "--symbol",
+                "$G$",
+                "--def",
+                "Connected reductive group over F"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(root, &["new-thread", "Second Thread", "--slug", "t2"])
+            .status
+            .success()
+    );
+
+    // 2. Definition, Example, and Claim cards across two threads
+    assert!(
+        run_ac(
+            root,
+            &[
+                "new-card",
+                "t1",
+                "Ambient Setup",
+                "--kind",
+                "definition",
+                "--slug",
+                "setup"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "new-card",
+                "t1",
+                "Toy Example",
+                "--kind",
+                "example",
+                "--slug",
+                "toy"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &["new-card", "t1", "Base Lemma", "--slug", "base-lemma"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &["new-card", "t2", "Downstream Theorem", "--slug", "main-thm"]
+        )
+        .status
+        .success()
+    );
+
+    // Wire t1/base-lemma -> setup + shared g_grp, and t2/main-thm -> t1/base-lemma
+    assert!(
+        run_ac(
+            root,
+            &[
+                "link",
+                "t1",
+                "base-lemma",
+                "--dep",
+                "setup",
+                "--conv",
+                "g_grp"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "link",
+                "t2",
+                "main-thm",
+                "--dep",
+                "t1/base-lemma",
+                "--conv",
+                "g_grp"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(run_ac(root, &["check"]).status.success());
+
+    // 3. `next --json` returns ONLY unblocked `t1/base-lemma` (unblocks_count = 1), NOT `setup`, `toy`, or blocked `t2/main-thm`!
+    let next_out = run_ac(root, &["next", "--json"]);
+    assert!(next_out.status.success());
+    let next_json: serde_json::Value =
+        serde_json::from_slice(&next_out.stdout).expect("valid next JSON");
+    let arr = next_json.as_array().unwrap();
+    assert_eq!(
+        arr.len(),
+        1,
+        "expected only base-lemma on frontier: {arr:?}"
+    );
+    assert_eq!(arr[0]["thread"], "t1");
+    assert_eq!(arr[0]["card"], "base-lemma");
+    assert_eq!(arr[0]["unblocks_count"], 1);
+
+    // 4. Lock statement, mutate it -> `check` fails & `next` marks `broken`
+    assert!(
+        run_ac(root, &["lock-statement", "t1", "base-lemma"])
+            .status
+            .success()
+    );
+    let bp = root.join("threads/t1/cards/base-lemma.md");
+    let raw = fs::read_to_string(&bp).unwrap();
+    fs::write(
+        &bp,
+        raw.replace("State the precise claim", "Silently altered claim"),
+    )
+    .unwrap();
+
+    let chk_fail = run_ac(root, &["check"]);
+    assert!(!chk_fail.status.success());
+    assert!(
+        String::from_utf8_lossy(&chk_fail.stderr).contains("statement lock broken"),
+        "expected statement lock broken error"
+    );
+
+    let next_broken = run_ac(root, &["next", "--json"]);
+    let arr2: serde_json::Value = serde_json::from_slice(&next_broken.stdout).unwrap();
+    assert_eq!(arr2[0]["reason"], "broken");
+
+    // Unlock restores clean check
+    assert!(
+        run_ac(root, &["lock-statement", "t1", "base-lemma", "--unlock"])
+            .status
+            .success()
+    );
+    assert!(run_ac(root, &["check"]).status.success());
 }

@@ -68,7 +68,7 @@ status = "ocr_unverified"
 Let $p \ge 5$ be prime and $V(1)$ the Smith-Toda complex. Then $V(1)_* K(ku)$ is a free $P(v_2)$-module on explicitly listed generators.
 EOF
 
-cat > "$TARGET/threads/spectral-gap/claims/cheeger-inequality.md" <<'EOF'
+cat > "$TARGET/threads/spectral-gap/cards/cheeger-inequality.md" <<'EOF'
 +++
 title = "Discrete Cheeger inequality for normalized Laplacian"
 lifecycle = "active"
@@ -97,7 +97,7 @@ Standard Rayleigh quotient minimization on the Fiedler vector $f \perp \mathbf{1
 Clean green anchor claim for QA.
 EOF
 
-cat > "$TARGET/threads/spectral-gap/claims/explicit-small-prime-constant.md" <<'EOF'
+cat > "$TARGET/threads/spectral-gap/cards/explicit-small-prime-constant.md" <<'EOF'
 +++
 title = "Explicit small-prime expansion constant"
 lifecycle = "active"
@@ -120,7 +120,7 @@ Combines the Bourgain-Gamburd flattening lemma with explicit matrix computations
 Intentionally carries an `unrefereed_preprint` source taint and a referee gap.
 EOF
 
-cat > "$TARGET/threads/spectral-gap/claims/mixing-time-corollary.md" <<'EOF'
+cat > "$TARGET/threads/spectral-gap/cards/mixing-time-corollary.md" <<'EOF'
 +++
 title = "Logarithmic mixing time corollary"
 lifecycle = "active"

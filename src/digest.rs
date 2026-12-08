@@ -1,4 +1,4 @@
-use crate::merkle::evaluate_thread;
+use crate::merkle::evaluate_workspace;
 use crate::model::*;
 use crate::workspace::Workspace;
 
@@ -11,13 +11,14 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
         out.push_str(&format!("{}\n\n", ws.config.description));
     }
 
+    let ws_eval = evaluate_workspace(ws);
     for (slug, td) in &ws.threads {
         if let Some(tf) = thread_filter
             && tf != slug
         {
             continue;
         }
-        let eval = evaluate_thread(td, &ws.library);
+        let eval = &ws_eval.threads[slug];
         out.push_str(&format!("## Thread `{}` — {}\n\n", slug, td.config.title));
         out.push_str(&format!(
             "- **Question:** {}\n- **Verification mode:** `{}`\n- **Tools:** {}\n\n",

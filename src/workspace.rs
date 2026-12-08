@@ -23,8 +23,11 @@ pub struct ThreadData {
 pub struct Workspace {
     pub root: PathBuf,
     pub config: ProjectConfig,
+    /// Optional workspace-wide shared conventions from `<root>/conventions.toml`.
+    pub conventions: ConventionsFile,
     pub threads: BTreeMap<String, ThreadData>,
     pub library: LibraryData,
+    pub parse_errors: Vec<String>,
 }
 
 /// Strictly confine a relative path inside `base` (blocks `..`, root paths, and symlink escapes).
@@ -109,7 +112,8 @@ pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
     Ok((fm, body))
 }
 
-/// Partition markdown body into `## Statement`, `## Proof`, and `## Notes` (case-insensitive heading match).
+/// Partition markdown body into `## Statement` (or `## Definition` / `## Example`),
+/// `## Proof`, and `## Notes` (case-insensitive heading match).
 /// ONLY `## Notes` is excluded from the Merkle hash; any subsequent non-Notes `## ` heading
 /// (such as `## Appendix` or `## Proof (continued)`) switches back into `Proof` so it is hashed.
 pub fn split_body_sections(body: &str) -> (String, String, String) {
@@ -130,7 +134,10 @@ pub fn split_body_sections(body: &str) -> (String, String, String) {
         let trimmed = line.trim();
         if let Some(h) = trimmed.strip_prefix("## ") {
             let low = h.trim().to_ascii_lowercase();
-            if low.starts_with("statement") {
+            if low.starts_with("statement")
+                || low.starts_with("definition")
+                || low.starts_with("example")
+            {
                 cur = Sec::Statement;
                 continue;
             } else if low.starts_with("proof") {
@@ -250,6 +257,25 @@ impl Workspace {
         let config: ProjectConfig =
             toml::from_str(&proj_str).with_context(|| format!("parse {}", proj_path.display()))?;
 
+        let mut parse_errors = Vec::new();
+        let conventions = {
+            let p = root.join("conventions.toml");
+            if p.is_file() {
+                match fs::read_to_string(&p).and_then(|s| {
+                    toml::from_str::<ConventionsFile>(&s)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        parse_errors.push(format!("conventions.toml: {e}"));
+                        ConventionsFile::default()
+                    }
+                }
+            } else {
+                ConventionsFile::default()
+            }
+        };
+
         let mut threads = BTreeMap::new();
         let threads_dir = root.join("threads");
         if threads_dir.is_dir() {
@@ -277,8 +303,10 @@ impl Workspace {
         Ok(Self {
             root,
             config,
+            conventions,
             threads,
             library,
+            parse_errors,
         })
     }
 
@@ -345,9 +373,9 @@ impl Workspace {
         };
 
         let mut claims = BTreeMap::new();
-        let claims_dir = dir.join("claims");
-        if claims_dir.is_dir() {
-            let mut entries: Vec<_> = fs::read_dir(&claims_dir)?.filter_map(|e| e.ok()).collect();
+        let cards_dir = dir.join("cards");
+        if cards_dir.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(&cards_dir)?.filter_map(|e| e.ok()).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 let p = entry.path();
@@ -359,7 +387,7 @@ impl Workspace {
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_string();
-                let rel = format!("threads/{slug}/claims/{id}.md");
+                let rel = format!("threads/{slug}/cards/{id}.md");
                 match fs::read_to_string(&p)
                     .map_err(anyhow::Error::from)
                     .and_then(|raw| parse_claim_file(&raw))
@@ -486,6 +514,38 @@ impl Workspace {
             .pdf_compiler
             .clone()
             .or_else(|| self.config.pdf_compiler.clone())
+    }
+
+    /// Resolve a convention key in `thread`, falling back to workspace-root `conventions.toml`.
+    /// Returns `(convention, is_shared)`.
+    pub fn resolve_convention(&self, thread: &str, key: &str) -> Option<(&Convention, bool)> {
+        if let Some(cv) = self
+            .threads
+            .get(thread)
+            .and_then(|td| td.conventions.symbols.get(key))
+        {
+            return Some((cv, false));
+        }
+        self.conventions.symbols.get(key).map(|cv| (cv, true))
+    }
+
+    /// Return merged effective conventions for `thread` (workspace shared + thread-local overrides),
+    /// mapping `key -> (&Convention, is_shared, shadows_shared)`.
+    pub fn effective_conventions(
+        &self,
+        thread: &str,
+    ) -> BTreeMap<String, (&Convention, bool, bool)> {
+        let mut out = BTreeMap::new();
+        for (k, cv) in &self.conventions.symbols {
+            out.insert(k.clone(), (cv, true, false));
+        }
+        if let Some(td) = self.threads.get(thread) {
+            for (k, cv) in &td.conventions.symbols {
+                let shadows = self.conventions.symbols.contains_key(k);
+                out.insert(k.clone(), (cv, false, shadows));
+            }
+        }
+        out
     }
 }
 
@@ -807,7 +867,7 @@ pub fn create_thread(
     if tdir.exists() {
         bail!("thread `{slug}` already exists");
     }
-    fs::create_dir_all(tdir.join("claims"))?;
+    fs::create_dir_all(tdir.join("cards"))?;
     fs::create_dir_all(tdir.join("checks"))?;
     fs::create_dir_all(tdir.join("notes"))?;
     if matches!(mode, VerificationMode::Hybrid | VerificationMode::Formal) {
@@ -861,66 +921,111 @@ pub fn create_thread(
         format!(
             "# Scratch & ideas ({slug})\n\n\
              Free-form mathematical notes, hunches, and literature summaries.\n\
-             This file sits outside the epistemic state machine; promote solid ideas to `claims/`.\n"
+             This file sits outside the epistemic state machine; promote solid ideas to `cards/`.\n"
         ),
     )?;
     Ok(())
 }
 
-pub fn create_claim(root: &Path, thread: &str, slug: &str, title: &str) -> Result<PathBuf> {
+pub fn create_card(
+    root: &Path,
+    thread: &str,
+    slug: &str,
+    title: &str,
+    kind: CardKind,
+) -> Result<PathBuf> {
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
     }
     if !is_valid_slug(slug) {
-        bail!("invalid claim slug `{slug}`");
+        bail!("invalid card slug `{slug}`");
     }
     let path = root
         .join("threads")
         .join(thread)
-        .join("claims")
+        .join("cards")
         .join(format!("{slug}.md"));
     if path.exists() {
-        bail!("claim `{thread}/{slug}` already exists");
+        bail!("card `{thread}/{slug}` already exists");
     }
-    let content = format!(
-        "+++\n\
-         title = {:?}\n\
-         lifecycle = \"active\"\n\
-         deps = []\n\
-         conventions = []\n\
-         sources = []\n\
-         checks = []\n\
-         +++\n\n\
-         ## Statement\n\n\
-         State the precise claim, objects, maps, and reduction to the known classical case.\n\n\
-         ## Proof\n\n\
-         Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
-         ## Notes\n\n\
-         Working notes, cheapest falsification idea, and most likely failure mode.\n\
-         Edits under `## Notes` do not invalidate the Merkle hash.\n",
-        title
-    );
+    let content = match kind {
+        CardKind::Claim => format!(
+            "+++\n\
+             title = {:?}\n\
+             lifecycle = \"active\"\n\
+             deps = []\n\
+             conventions = []\n\
+             sources = []\n\
+             checks = []\n\
+             +++\n\n\
+             ## Statement\n\n\
+             State the precise claim, objects, maps, and reduction to the known classical case.\n\n\
+             ## Proof\n\n\
+             Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
+             ## Notes\n\n\
+             Working notes, cheapest falsification idea, and most likely failure mode.\n\
+             Edits under `## Notes` do not invalidate the Merkle hash.\n",
+            title
+        ),
+        CardKind::Definition => format!(
+            "+++\n\
+             title = {:?}\n\
+             kind = \"definition\"\n\
+             lifecycle = \"active\"\n\
+             deps = []\n\
+             conventions = []\n\
+             sources = []\n\
+             checks = []\n\
+             +++\n\n\
+             ## Definition\n\n\
+             Give the precise setup, objects, assumptions, and constructions here.\n\
+             Downstream cards referencing this card in `deps` hash this section into their Merkle hash.\n\n\
+             ## Notes\n\n\
+             Motivation, source notation comparisons, and edge cases.\n\
+             Edits under `## Notes` do not invalidate the Merkle hash.\n",
+            title
+        ),
+        CardKind::Example => format!(
+            "+++\n\
+             title = {:?}\n\
+             kind = \"example\"\n\
+             lifecycle = \"active\"\n\
+             deps = []\n\
+             conventions = []\n\
+             sources = []\n\
+             checks = []\n\
+             +++\n\n\
+             ## Example\n\n\
+             Describe the worked example, toy model, or computational experiment here.\n\
+             Bind scripts under `[[checks]]` to reproduce explicit cases or numerical tables.\n\n\
+             ## Notes\n\n\
+             Observations, parameter regimes, and follow-up experiments.\n\
+             Edits under `## Notes` do not invalidate the Merkle hash.\n",
+            title
+        ),
+    };
     fs::write(&path, content)?;
     Ok(path)
 }
 
-/// Create a claim from just a title, auto-deriving a unique slug. Returns `(slug, path)`.
-pub fn create_claim_from_title(
+/// Create a card from just a title, auto-deriving a unique slug. Returns `(slug, path)`.
+pub fn create_card_from_title(
     root: &Path,
     thread: &str,
     title: &str,
+    kind: CardKind,
     explicit_slug: Option<&str>,
 ) -> Result<(String, PathBuf)> {
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
     }
-    let claims_dir = root.join("threads").join(thread).join("claims");
-    fs::create_dir_all(&claims_dir)?;
+    let cards_dir = root.join("threads").join(thread).join("cards");
+    fs::create_dir_all(&cards_dir)?;
     let slug = match explicit_slug {
         Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => unique_slug_in(&claims_dir, &slugify(title), ".md"),
+        _ => unique_slug_in(&cards_dir, &slugify(title), ".md"),
     };
-    let path = create_claim(root, thread, &slug, title)?;
+    let path = create_card(root, thread, &slug, title, kind)?;
     Ok((slug, path))
 }
 
@@ -958,8 +1063,8 @@ pub fn create_note(root: &Path, thread: &str, name: &str) -> Result<(String, Pat
     Ok((fname, path))
 }
 
-/// Safely add or remove an entry in a claim's frontmatter array (`deps`, `sources`, or `conventions`)
-/// while preserving the claim markdown body verbatim.
+/// Safely add or remove an entry in a card's frontmatter array (`deps`, `sources`, or `conventions`)
+/// while preserving the card markdown body verbatim. Supports cross-thread `deps = ["other-thread/card"]`.
 pub fn update_claim_link(
     root: &Path,
     thread: &str,
@@ -969,7 +1074,7 @@ pub fn update_claim_link(
     add: bool,
 ) -> Result<()> {
     if !is_valid_slug(thread) || !is_valid_slug(claim) {
-        bail!("invalid thread or claim slug");
+        bail!("invalid thread or card slug");
     }
     let val = value.trim();
     if val.is_empty() {
@@ -978,25 +1083,45 @@ pub fn update_claim_link(
     let path = root
         .join("threads")
         .join(thread)
-        .join("claims")
+        .join("cards")
         .join(format!("{claim}.md"));
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let (mut fm, body) = split_frontmatter(&raw)?;
-    let list = match field {
+    let (list, norm_val) = match field {
         "deps" => {
-            if add && val == claim {
-                bail!("claim cannot depend on itself");
+            let (dep_t, dep_c) = crate::merkle::parse_card_ref(thread, val);
+            if add && dep_t == thread && dep_c == claim {
+                bail!("card cannot depend on itself");
             }
-            &mut fm.deps
+            if add && (!is_valid_slug(dep_t) || !is_valid_slug(dep_c)) {
+                bail!("invalid dependency reference `{val}`");
+            }
+            let norm = if dep_t == thread {
+                dep_c.to_string()
+            } else {
+                format!("{dep_t}/{dep_c}")
+            };
+            (&mut fm.deps, norm)
         }
-        "sources" => &mut fm.sources,
-        "conventions" => &mut fm.conventions,
+        "sources" => (&mut fm.sources, val.to_string()),
+        "conventions" => (&mut fm.conventions, val.to_string()),
         _ => bail!("unsupported link field `{field}`"),
     };
     if add {
-        if !list.iter().any(|x| x == val) {
-            list.push(val.to_string());
+        if field == "deps" {
+            let target_ref = crate::merkle::parse_card_ref(thread, &norm_val);
+            if !list
+                .iter()
+                .any(|x| crate::merkle::parse_card_ref(thread, x) == target_ref)
+            {
+                list.push(norm_val);
+            }
+        } else if !list.iter().any(|x| x == &norm_val) {
+            list.push(norm_val);
         }
+    } else if field == "deps" {
+        let target_ref = crate::merkle::parse_card_ref(thread, val);
+        list.retain(|x| crate::merkle::parse_card_ref(thread, x) != target_ref);
     } else {
         list.retain(|x| x != val);
     }
@@ -1114,26 +1239,16 @@ pub fn update_route(
     Ok(())
 }
 
-/// Add or update a symbol entry in `threads/<thread>/conventions.toml`.
-pub fn add_convention(
-    root: &Path,
-    thread: &str,
+fn upsert_convention_file(
+    cpath: &Path,
     key: &str,
     symbol: &str,
     definition: &str,
     katex_macro: Option<(String, String)>,
     source_notation: Option<String>,
 ) -> Result<()> {
-    if !is_valid_slug(thread) || !is_valid_slug(key) {
-        bail!("invalid thread slug `{thread}` or convention key `{key}`");
-    }
-    let tdir = root.join("threads").join(thread);
-    if !tdir.join("thread.toml").is_file() {
-        bail!("unknown thread `{thread}`");
-    }
-    let cpath = tdir.join("conventions.toml");
     let mut cf: ConventionsFile = if cpath.is_file() {
-        toml::from_str(&fs::read_to_string(&cpath)?)
+        toml::from_str(&fs::read_to_string(cpath)?)
             .with_context(|| format!("parse {}", cpath.display()))?
     } else {
         ConventionsFile::default()
@@ -1151,11 +1266,89 @@ pub fn add_convention(
         },
     );
     let body = toml::to_string_pretty(&cf)?;
-    fs::write(&cpath, body)?;
+    fs::write(cpath, body)?;
     Ok(())
 }
 
-/// Update `lifecycle` on a claim without disturbing its Markdown body or notes.
+/// Add or update a symbol entry in `threads/<thread>/conventions.toml`.
+pub fn add_convention(
+    root: &Path,
+    thread: &str,
+    key: &str,
+    symbol: &str,
+    definition: &str,
+    katex_macro: Option<(String, String)>,
+    source_notation: Option<String>,
+) -> Result<()> {
+    if !is_valid_slug(thread) || !is_valid_slug(key) {
+        bail!("invalid thread slug `{thread}` or convention key `{key}`");
+    }
+    let tdir = root.join("threads").join(thread);
+    if !tdir.join("thread.toml").is_file() {
+        bail!("unknown thread `{thread}`");
+    }
+    upsert_convention_file(
+        &tdir.join("conventions.toml"),
+        key,
+        symbol,
+        definition,
+        katex_macro,
+        source_notation,
+    )
+}
+
+/// Add or update a workspace-wide shared symbol entry in `<root>/conventions.toml`.
+pub fn add_shared_convention(
+    root: &Path,
+    key: &str,
+    symbol: &str,
+    definition: &str,
+    katex_macro: Option<(String, String)>,
+    source_notation: Option<String>,
+) -> Result<()> {
+    if !is_valid_slug(key) {
+        bail!("invalid convention key `{key}`");
+    }
+    upsert_convention_file(
+        &root.join("conventions.toml"),
+        key,
+        symbol,
+        definition,
+        katex_macro,
+        source_notation,
+    )
+}
+
+/// Lock or unlock a card's canonical statement hash inside CLI-owned `.evidence/<thread>/<card>.json`.
+/// Returns `Ok(Some(statement_hash))` when locked, or `Ok(None)` when unlocked.
+pub fn lock_card_statement(
+    ws: &Workspace,
+    thread: &str,
+    card_id: &str,
+    unlock: bool,
+) -> Result<Option<String>> {
+    let td = ws
+        .threads
+        .get(thread)
+        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+    let doc = td
+        .claims
+        .get(card_id)
+        .ok_or_else(|| anyhow!("unknown card `{thread}/{card_id}`"))?;
+    let mut ev = ws.load_evidence(thread, card_id);
+    if unlock {
+        ev.locked_statement_hash = None;
+        ws.save_evidence(thread, card_id, &ev)?;
+        Ok(None)
+    } else {
+        let sh = crate::merkle::compute_statement_hash(&doc.statement_section);
+        ev.locked_statement_hash = Some(sh.clone());
+        ws.save_evidence(thread, card_id, &ev)?;
+        Ok(Some(sh))
+    }
+}
+
+/// Update `lifecycle` on a card without disturbing its Markdown body or notes.
 pub fn set_claim_lifecycle(
     root: &Path,
     thread: &str,
@@ -1163,12 +1356,12 @@ pub fn set_claim_lifecycle(
     lifecycle: Lifecycle,
 ) -> Result<()> {
     if !is_valid_slug(thread) || !is_valid_slug(claim_id) {
-        bail!("invalid thread or claim slug");
+        bail!("invalid thread or card slug");
     }
     let path = root
         .join("threads")
         .join(thread)
-        .join("claims")
+        .join("cards")
         .join(format!("{claim_id}.md"));
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let (mut fm, body) = split_frontmatter(&raw)?;
@@ -1211,7 +1404,7 @@ pub fn resolve_claim_ref<'a>(td: &'a ThreadData, query: &str) -> Result<&'a str>
     }
 }
 
-/// Render a compact, token-budgeted orientation dump for an agent chat (thread overview or expanded single claim).
+/// Render a compact, token-budgeted orientation dump for an agent chat (thread overview or expanded single card).
 pub fn render_thread_context(
     ws: &Workspace,
     thread_slug: &str,
@@ -1221,7 +1414,8 @@ pub fn render_thread_context(
         .threads
         .get(thread_slug)
         .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
-    let eval = crate::merkle::evaluate_thread(td, &ws.library);
+    let ws_eval = crate::merkle::evaluate_workspace(ws);
+    let eval = &ws_eval.threads[thread_slug];
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -1233,18 +1427,44 @@ pub fn render_thread_context(
         let cid = resolve_claim_ref(td, q)?;
         let doc = &td.claims[cid];
         let st = &eval.states[cid];
+        let lock_tag = if st.statement_lock_broken {
+            " | LOCK BROKEN"
+        } else if st.statement_locked {
+            " | LOCKED"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "\n## Target Claim: `{}/{}` — {}\nState: {} | Hash: {} | Lifecycle: {}\n",
-            td.slug, cid, doc.frontmatter.title, st.label, st.short_hash, doc.frontmatter.lifecycle
+            "\n## Target Card: `{}/{}` ({}) — {}\nState: {} | Hash: {} | Lifecycle: {}{lock_tag}\n",
+            td.slug,
+            cid,
+            doc.frontmatter.kind.label(),
+            doc.frontmatter.title,
+            st.label,
+            st.short_hash,
+            doc.frontmatter.lifecycle
         ));
         if !st.taints.is_empty() {
             out.push_str(&format!("Blockers/Taints: {}\n", st.taints.join("; ")));
         }
+        if st.check_modified_since_referee {
+            out.push_str("Warning: bound check script modified since last blind referee pass.\n");
+        }
         if let Some(ref pf) = doc.frontmatter.proof_file {
             out.push_str(&format!("Proof file: `{pf}`\n"));
         }
-        out.push_str(&format!("\n### Statement\n{}\n", doc.statement_section));
-        out.push_str(&format!("\n### Proof\n{}\n", doc.proof_section));
+        let stmt_heading = match doc.frontmatter.kind {
+            CardKind::Definition => "Definition",
+            CardKind::Example => "Example",
+            CardKind::Claim => "Statement",
+        };
+        out.push_str(&format!(
+            "\n### {stmt_heading}\n{}\n",
+            doc.statement_section
+        ));
+        if !doc.proof_section.trim().is_empty() {
+            out.push_str(&format!("\n### Proof\n{}\n", doc.proof_section));
+        }
         let (_, _, notes_sec) = split_body_sections(&doc.body);
         if !notes_sec.is_empty() {
             out.push_str(&format!("\n### Notes (unhashed)\n{notes_sec}\n"));
@@ -1261,18 +1481,27 @@ pub fn render_thread_context(
         }
 
         if !doc.frontmatter.deps.is_empty() {
-            out.push_str("\n### Upstream Claims (1-hop)\n");
+            out.push_str("\n### Upstream Cards (1-hop)\n");
             for d in &doc.frontmatter.deps {
-                if let (Some(dc), Some(dst)) = (td.claims.get(d), eval.states.get(d)) {
+                let (dt, dc_id) = crate::merkle::parse_card_ref(thread_slug, d);
+                let label_id = if dt == thread_slug {
+                    dc_id.to_string()
+                } else {
+                    format!("{dt}/{dc_id}")
+                };
+                if let (Some(dc), Some(dst)) = (
+                    ws.threads.get(dt).and_then(|t| t.claims.get(dc_id)),
+                    ws_eval.card(dt, dc_id),
+                ) {
                     let st_one = dc.statement_section.replace('\n', " ");
                     out.push_str(&format!(
-                        "- `{d}` [{}]: {} — {}\n",
+                        "- `{label_id}` [{}]: {} — {}\n",
                         dst.label,
                         dc.frontmatter.title,
                         st_one.chars().take(200).collect::<String>()
                     ));
                 } else {
-                    out.push_str(&format!("- `{d}` [MISSING]\n"));
+                    out.push_str(&format!("- `{label_id}` [MISSING]\n"));
                 }
             }
         }
@@ -1313,7 +1542,8 @@ pub fn render_thread_context(
         if !doc.frontmatter.conventions.is_empty() {
             out.push_str("\n### Conventions Used\n");
             for k in &doc.frontmatter.conventions {
-                if let Some(cv) = td.conventions.symbols.get(k) {
+                if let Some((cv, is_shared)) = ws.resolve_convention(thread_slug, k) {
+                    let scope = if is_shared { " [shared]" } else { "" };
                     let src = cv
                         .source_notation
                         .as_deref()
@@ -1321,7 +1551,7 @@ pub fn render_thread_context(
                         .map(|s| format!(" [source: {}]", s.trim()))
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "- `{k}` ({}): {}{src}\n",
+                        "- `{k}` ({}): {}{scope}{src}\n",
                         cv.symbol, cv.definition
                     ));
                 } else {
@@ -1330,12 +1560,23 @@ pub fn render_thread_context(
             }
         }
 
-        let downstream: Vec<&str> = td
-            .claims
-            .iter()
-            .filter(|(_, other)| other.frontmatter.deps.iter().any(|x| x == cid))
-            .map(|(oid, _)| oid.as_str())
-            .collect();
+        let mut downstream: Vec<String> = Vec::new();
+        for (ot_slug, otd) in &ws.threads {
+            for (oid, other) in &otd.claims {
+                if other
+                    .frontmatter
+                    .deps
+                    .iter()
+                    .any(|x| crate::merkle::parse_card_ref(ot_slug, x) == (thread_slug, cid))
+                {
+                    if ot_slug == thread_slug {
+                        downstream.push(oid.clone());
+                    } else {
+                        downstream.push(format!("{ot_slug}/{oid}"));
+                    }
+                }
+            }
+        }
         if !downstream.is_empty() {
             out.push_str(&format!(
                 "\n### Used By (staled on edit)\n- {}\n",
@@ -1364,7 +1605,23 @@ pub fn render_thread_context(
     }
 
     // Thread-level compact overview
-    out.push_str("\n## Active Claims\n");
+    let frontier = crate::merkle::compute_next_frontier(ws, &ws_eval, Some(thread_slug));
+    if !frontier.is_empty() {
+        out.push_str("\n## Next Unblocked Frontier\n");
+        for item in frontier.iter().take(5) {
+            let unblocks = if item.unblocks_count > 0 {
+                format!(" | unblocks {}", item.unblocks_count)
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "- `{}` [{}]{unblocks} — {} ({})\n",
+                item.card, item.label, item.title, item.suggested_action
+            ));
+        }
+    }
+
+    out.push_str("\n## Active Cards\n");
     let mut open_questions: Vec<String> = Vec::new();
     let mut active_count = 0usize;
     for (id, doc) in &td.claims {
@@ -1373,13 +1630,26 @@ pub fn render_thread_context(
         }
         active_count += 1;
         let st = &eval.states[id];
+        let kind_tag = doc
+            .frontmatter
+            .kind
+            .short_badge()
+            .map(|b| format!("[{b}] "))
+            .unwrap_or_default();
+        let lock_tag = if st.statement_lock_broken {
+            " | LOCK BROKEN"
+        } else if st.statement_locked {
+            " | LOCKED"
+        } else {
+            ""
+        };
         let taint = if st.taints.is_empty() {
             String::new()
         } else {
             format!(" | TAINT: {}", st.taints.join("; "))
         };
         out.push_str(&format!(
-            "- `{id}` [{} | {}] {}{taint}\n",
+            "- {kind_tag}`{id}` [{} | {}] {}{lock_tag}{taint}\n",
             st.label, st.short_hash, doc.frontmatter.title
         ));
         let (_, _, notes_sec) = split_body_sections(&doc.body);
@@ -1415,9 +1685,17 @@ pub fn render_thread_context(
         }
     }
 
-    if !td.conventions.symbols.is_empty() {
+    let eff_convs = ws.effective_conventions(thread_slug);
+    if !eff_convs.is_empty() {
         out.push_str("\n## Conventions\n");
-        for (k, cv) in &td.conventions.symbols {
+        for (k, (cv, is_shared, shadows)) in eff_convs {
+            let scope = if is_shared {
+                " [shared]"
+            } else if shadows {
+                " [overrides shared]"
+            } else {
+                ""
+            };
             let src = cv
                 .source_notation
                 .as_deref()
@@ -1425,7 +1703,7 @@ pub fn render_thread_context(
                 .map(|s| format!(" [source: {}]", s.trim()))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "- `{k}` ({}): {}{src}\n",
+                "- `{k}` ({}): {}{scope}{src}\n",
                 cv.symbol, cv.definition
             ));
         }
@@ -1488,10 +1766,23 @@ mod tests {
         init_workspace(dir.path(), "demo", "main", VerificationMode::Hybrid).unwrap();
         assert!(dir.path().join("AGENTS.md").is_file());
         assert!(dir.path().join("CLAUDE.md").is_file());
-        let (s1, _) = create_claim_from_title(dir.path(), "main", "Spectral Gap", None).unwrap();
-        let (s2, _) = create_claim_from_title(dir.path(), "main", "Spectral Gap", None).unwrap();
+        let (s1, _) =
+            create_card_from_title(dir.path(), "main", "Spectral Gap", CardKind::Claim, None)
+                .unwrap();
+        let (s2, _) =
+            create_card_from_title(dir.path(), "main", "Spectral Gap", CardKind::Claim, None)
+                .unwrap();
         assert_eq!(s1, "spectral-gap");
         assert_eq!(s2, "spectral-gap-2");
+
+        // Definition and Example headings parse into statement_section
+        let (ds, dp, dn) =
+            split_body_sections("## Definition\n\nLet $G$ be a group.\n\n## Notes\n\nUnchecked.\n");
+        assert_eq!(ds, "Let $G$ be a group.");
+        assert!(dp.is_empty());
+        assert_eq!(dn, "Unchecked.");
+        let (es, _, _) = split_body_sections("## Example\n\nTake $G = S_3$.\n");
+        assert_eq!(es, "Take $G = S_3$.");
     }
 
     #[test]

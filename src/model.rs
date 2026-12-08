@@ -317,6 +317,56 @@ impl std::fmt::Display for Lifecycle {
     }
 }
 
+/// Mathematical role of a card under `threads/<slug>/cards/<id>.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CardKind {
+    /// A theorem, lemma, proposition, or corollary requiring checks/proof/referee.
+    #[default]
+    Claim,
+    /// A multi-paragraph definition, setup, or construction hashed into downstream `deps`.
+    Definition,
+    /// A worked example, toy model, or computational experiment (no proof/referee required).
+    Example,
+}
+
+impl CardKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CardKind::Claim => "claim",
+            CardKind::Definition => "definition",
+            CardKind::Example => "example",
+        }
+    }
+
+    pub fn short_badge(self) -> Option<&'static str> {
+        match self {
+            CardKind::Claim => None,
+            CardKind::Definition => Some("DEF"),
+            CardKind::Example => Some("EX"),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claim" | "lemma" | "theorem" | "proposition" | "corollary" => Some(Self::Claim),
+            "definition" | "def" | "setup" | "construction" => Some(Self::Definition),
+            "example" | "ex" | "computation" | "experiment" => Some(Self::Example),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CardKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+fn is_default_card_kind(k: &CardKind) -> bool {
+    *k == CardKind::Claim
+}
+
 /// Scope of a bound check script or formal target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -365,6 +415,8 @@ pub struct CheckSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimFrontmatter {
     pub title: String,
+    #[serde(default, skip_serializing_if = "is_default_card_kind")]
+    pub kind: CardKind,
     #[serde(default)]
     pub lifecycle: Lifecycle,
     #[serde(default)]
@@ -444,6 +496,9 @@ pub struct RefereeRecord {
     pub reviewer: String,
     pub notes: String,
     pub recorded_at: DateTime<Utc>,
+    /// SHA-256 of each bound check script at the moment the blind referee recorded this verdict.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub check_file_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,6 +518,9 @@ pub struct EvidenceFile {
     pub referee: Option<RefereeRecord>,
     #[serde(default)]
     pub human_signoff: Option<HumanSignoff>,
+    /// Optional SHA-256 of canonicalized `statement_section` locked against silent agent drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_statement_hash: Option<String>,
 }
 
 // ---------- Derived Epistemic State ----------
@@ -479,6 +537,8 @@ pub enum EpistemicState {
     HumanVerified,
     Stale,
     Cycle,
+    Definition,
+    Example,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,6 +555,8 @@ pub enum BadgeTone {
 pub struct DerivedClaimState {
     pub merkle_hash: String,
     pub short_hash: String,
+    pub statement_hash: String,
+    pub kind: CardKind,
     pub state: EpistemicState,
     pub label: String,
     pub tone: BadgeTone,
@@ -508,4 +570,7 @@ pub struct DerivedClaimState {
     pub has_passed_falsification: bool,
     pub has_passed_formal: bool,
     pub has_failed_check: bool,
+    pub statement_locked: bool,
+    pub statement_lock_broken: bool,
+    pub check_modified_since_referee: bool,
 }

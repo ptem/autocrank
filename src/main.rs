@@ -32,15 +32,18 @@ use crate::library::{
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks, verify_manuscript,
 };
-use crate::merkle::{evaluate_thread, sha256_file};
+use crate::merkle::{
+    compute_next_frontier, current_check_file_hashes, evaluate_workspace, sha256_file,
+};
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::runners::{compile_pdf, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
-    InitOptions, Workspace, add_convention, add_route, create_claim_from_title, create_thread,
-    detect_default_drivers, find_executable, init_workspace_with_options, render_thread_context,
-    set_claim_lifecycle, slugify, unique_slug_in, update_claim_link, update_route,
+    InitOptions, Workspace, add_convention, add_route, add_shared_convention,
+    create_card_from_title, create_thread, detect_default_drivers, find_executable,
+    init_workspace_with_options, lock_card_statement, render_thread_context, set_claim_lifecycle,
+    slugify, unique_slug_in, update_claim_link, update_route,
 };
 
 #[derive(Parser)]
@@ -117,12 +120,33 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
         mode: ModeArg,
     },
-    /// Create a new claim card inside a thread (slug auto-derived from title unless --slug is set)
-    NewClaim {
+    /// Create a new card (claim, definition, or example) inside a thread
+    #[command(alias = "new-claim")]
+    NewCard {
         thread: String,
         title: String,
+        /// Card role: claim | definition | example
+        #[arg(long, default_value = "claim")]
+        kind: String,
         #[arg(long)]
         slug: Option<String>,
+    },
+    /// Lock (or --unlock) a card's canonical statement hash inside CLI-owned `.evidence/`
+    LockStatement {
+        thread: String,
+        card: String,
+        /// Remove the statement lock instead of setting it
+        #[arg(long)]
+        unlock: bool,
+    },
+    /// Show the deterministic bottom-up frontier of unblocked cards to work on next
+    Next {
+        /// Optional single thread filter
+        #[arg(long)]
+        thread: Option<String>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Validate schemas, references, cycles, and Merkle receipts (exits non-zero on errors)
     Check {
@@ -190,13 +214,14 @@ enum Commands {
         #[arg(long)]
         unlink: bool,
     },
-    /// Manage thread conventions (`conventions.toml`)
+    /// Manage shared workspace (`conventions.toml`) or thread conventions (`threads/<t>/conventions.toml`)
     Convention {
         #[command(subcommand)]
         action: ConventionAction,
     },
-    /// Update claim metadata (lifecycle disposition)
-    Claim {
+    /// Update card metadata (lifecycle disposition)
+    #[command(alias = "claim")]
+    Card {
         #[command(subcommand)]
         action: ClaimAction,
     },
@@ -428,12 +453,23 @@ enum ManuscriptAction {
 
 #[derive(Subcommand)]
 enum ConventionAction {
-    /// List symbols and KaTeX macros declared in `threads/<thread>/conventions.toml`
-    List { thread: String },
-    /// Add or update a symbol in `threads/<thread>/conventions.toml`
+    /// List conventions (for a thread, merged with workspace-root shared conventions; or `--shared` only)
+    List {
+        /// Thread slug (omit or pass `--shared` to list workspace-root `conventions.toml`)
+        thread: Option<String>,
+        /// List only workspace-root shared `conventions.toml`
+        #[arg(long)]
+        shared: bool,
+    },
+    /// Add or update a convention in `threads/<thread>/conventions.toml` or workspace-root `conventions.toml` (`--shared`)
     Add {
-        thread: String,
-        key: String,
+        /// Thread slug (or convention `<key>` directly when `--shared` is passed)
+        first: String,
+        /// Convention key (required for a thread; omit when `--shared` is passed)
+        second: Option<String>,
+        /// Write to workspace-root `conventions.toml` shared across all threads
+        #[arg(long)]
+        shared: bool,
         #[arg(long)]
         symbol: String,
         #[arg(long, alias = "definition")]
@@ -590,30 +626,92 @@ async fn main() -> Result<()> {
             create_thread(&root, &resolved_slug, &title, &question, mode.into())?;
             println!("Created thread `threads/{resolved_slug}`");
         }
-        Commands::NewClaim {
+        Commands::NewCard {
             thread,
             title,
+            kind,
             slug,
         } => {
             let root = resolve_root(cli.root)?;
+            let parsed_kind = CardKind::parse(&kind).ok_or_else(|| {
+                anyhow!("invalid card kind `{kind}` (expected claim | definition | example)")
+            })?;
             let (resolved_slug, p) =
-                create_claim_from_title(&root, &thread, &title, slug.as_deref())?;
+                create_card_from_title(&root, &thread, &title, parsed_kind, slug.as_deref())?;
             println!(
-                "Created claim `{thread}/{resolved_slug}` at {}",
+                "Created {} card `{thread}/{resolved_slug}` at {}",
+                parsed_kind.label(),
                 p.display()
             );
+        }
+        Commands::LockStatement {
+            thread,
+            card,
+            unlock,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            match lock_card_statement(&ws, &thread, &card, unlock)? {
+                Some(h) => println!(
+                    "Locked statement on `{thread}/{card}` (statement hash {})",
+                    &h[..7.min(h.len())]
+                ),
+                None => println!("Unlocked statement on `{thread}/{card}`"),
+            }
+        }
+        Commands::Next { thread, json } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            if let Some(ref tf) = thread
+                && !ws.threads.contains_key(tf)
+            {
+                bail!("unknown thread `{tf}`");
+            }
+            let ws_eval = evaluate_workspace(&ws);
+            let frontier = compute_next_frontier(&ws, &ws_eval, thread.as_deref());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&frontier)?);
+            } else if frontier.is_empty() {
+                println!("No unblocked active cards need attention.");
+            } else {
+                println!("== Next unblocked frontier ({} card(s)) ==", frontier.len());
+                for (i, item) in frontier.iter().enumerate() {
+                    let unb = if item.unblocks_count > 0 {
+                        format!(" | unblocks {}", item.unblocks_count)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  {}. [{}] {}/{} ({}) [{}]{unb}",
+                        i + 1,
+                        item.reason.label(),
+                        item.thread,
+                        item.card,
+                        item.title,
+                        item.label
+                    );
+                    println!("     -> {}", item.suggested_action);
+                }
+            }
         }
         Commands::Check { thread } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
+            let ws_eval = evaluate_workspace(&ws);
             let mut total_errors = 0usize;
-            for (slug, td) in &ws.threads {
+            if thread.is_none() {
+                for d in &ws.parse_errors {
+                    eprintln!("[ERROR] {d}");
+                    total_errors += 1;
+                }
+            }
+            for slug in ws.threads.keys() {
                 if let Some(ref tf) = thread
                     && tf != slug
                 {
                     continue;
                 }
-                let eval = evaluate_thread(td, &ws.library);
+                let eval = &ws_eval.threads[slug];
                 for d in &eval.diagnostics {
                     eprintln!("[ERROR] {d}");
                     total_errors += 1;
@@ -633,15 +731,16 @@ async fn main() -> Result<()> {
         Commands::Status { thread, json } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
+            let ws_eval = evaluate_workspace(&ws);
             if json {
                 let mut out = serde_json::Map::new();
-                for (slug, td) in &ws.threads {
+                for slug in ws.threads.keys() {
                     if let Some(ref tf) = thread
                         && tf != slug
                     {
                         continue;
                     }
-                    let eval = evaluate_thread(td, &ws.library);
+                    let eval = &ws_eval.threads[slug];
                     out.insert(slug.clone(), serde_json::to_value(&eval.states)?);
                 }
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -652,18 +751,40 @@ async fn main() -> Result<()> {
                     {
                         continue;
                     }
-                    let eval = evaluate_thread(td, &ws.library);
+                    let eval = &ws_eval.threads[slug];
                     println!("== Thread: {slug} ({}) ==", td.config.mode);
                     for (cid, doc) in &td.claims {
                         let st = &eval.states[cid];
-                        let taint_s = if st.taints.is_empty() {
+                        let kind_tag = doc
+                            .frontmatter
+                            .kind
+                            .short_badge()
+                            .map(|b| format!("[{b}] "))
+                            .unwrap_or_default();
+                        let mut extras = Vec::new();
+                        if st.statement_lock_broken {
+                            extras.push("LOCK BROKEN".to_string());
+                        } else if st.statement_locked {
+                            extras.push("LOCKED".to_string());
+                        }
+                        if st.check_modified_since_referee {
+                            extras.push("CHECK MODIFIED".to_string());
+                        }
+                        if !st.taints.is_empty() {
+                            extras.push(format!("TAINT: {}", st.taints.join("; ")));
+                        }
+                        let tail = if extras.is_empty() {
                             "clean".to_string()
                         } else {
-                            format!("TAINT: {}", st.taints.join("; "))
+                            extras.join(" | ")
                         };
                         println!(
-                            "  {:<24} {:<24} {}  [{}]  {}",
-                            cid, st.label, st.short_hash, doc.frontmatter.lifecycle, taint_s
+                            "  {:<24} {:<26} {}  [{}]  {}",
+                            format!("{kind_tag}{cid}"),
+                            st.label,
+                            st.short_hash,
+                            doc.frontmatter.lifecycle,
+                            tail
                         );
                     }
                 }
@@ -739,8 +860,9 @@ async fn main() -> Result<()> {
                     .threads
                     .get(&thread)
                     .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                let eval = evaluate_thread(td, &ws.library);
-                let rep = run_referee_prechecks(td, &eval, &claim);
+                let ws_eval = evaluate_workspace(&ws);
+                let eval = &ws_eval.threads[&thread];
+                let rep = run_referee_prechecks(&ws, td, eval, &claim);
                 for b in &rep.blockers {
                     eprintln!("[BLOCKER:{}] {}", b.code, b.message);
                 }
@@ -771,9 +893,9 @@ async fn main() -> Result<()> {
                     .threads
                     .get(&thread)
                     .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                if !td.claims.contains_key(&claim) {
-                    bail!("unknown claim `{thread}/{claim}`");
-                }
+                let Some(doc) = td.claims.get(&claim) else {
+                    bail!("unknown card `{thread}/{claim}`");
+                };
                 let raw_notes = match notes {
                     Some(n) => n,
                     None => {
@@ -794,8 +916,9 @@ async fn main() -> Result<()> {
                     }
                     None => parse_referee_output(&raw_notes)?,
                 };
-                let eval = evaluate_thread(td, &ws.library);
-                let claim_hash = eval.states[&claim].merkle_hash.clone();
+                let ws_eval = evaluate_workspace(&ws);
+                let claim_hash = ws_eval.card(&thread, &claim).unwrap().merkle_hash.clone();
+                let check_file_hashes = current_check_file_hashes(td, doc);
                 let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
                 ev.referee = Some(RefereeRecord {
                     verdict: v,
@@ -803,6 +926,7 @@ async fn main() -> Result<()> {
                     reviewer,
                     notes: parsed_notes,
                     recorded_at: Utc::now(),
+                    check_file_hashes,
                 });
                 ws.save_evidence(&thread, &claim, &ev)?;
                 println!(
@@ -822,13 +946,15 @@ async fn main() -> Result<()> {
                     .threads
                     .get(&thread)
                     .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                if !td.claims.contains_key(&claim) {
-                    bail!("unknown claim `{thread}/{claim}`");
-                }
-                let eval = evaluate_thread(td, &ws.library);
+                let Some(doc) = td.claims.get(&claim) else {
+                    bail!("unknown card `{thread}/{claim}`");
+                };
+                let ws_eval = evaluate_workspace(&ws);
+                let eval = &ws_eval.threads[&thread];
                 let claim_hash = eval.states[&claim].merkle_hash.clone();
+                let check_file_hashes = current_check_file_hashes(td, doc);
 
-                let pre = run_referee_prechecks(td, &eval, &claim);
+                let pre = run_referee_prechecks(&ws, td, eval, &claim);
                 for w in &pre.warnings {
                     eprintln!("[precheck:warn:{}] {}", w.code, w.message);
                 }
@@ -841,6 +967,7 @@ async fn main() -> Result<()> {
                         reviewer: "precheck:deterministic".into(),
                         notes: notes.clone(),
                         recorded_at: Utc::now(),
+                        check_file_hashes,
                     });
                     ws.save_evidence(&thread, &claim, &ev)?;
                     println!(
@@ -868,6 +995,7 @@ async fn main() -> Result<()> {
                     reviewer: format!("driver:{driver_name}"),
                     notes: notes.clone(),
                     recorded_at: Utc::now(),
+                    check_file_hashes,
                 });
                 ws.save_evidence(&thread, &claim, &ev)?;
                 println!(
@@ -887,7 +1015,8 @@ async fn main() -> Result<()> {
                 .threads
                 .get(&thread)
                 .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-            let eval = evaluate_thread(td, &ws.library);
+            let ws_eval = evaluate_workspace(&ws);
+            let eval = &ws_eval.threads[&thread];
             let st = eval
                 .states
                 .get(&claim)
@@ -965,35 +1094,65 @@ async fn main() -> Result<()> {
             );
         }
         Commands::Convention { action } => match action {
-            ConventionAction::List { thread } => {
+            ConventionAction::List { thread, shared } => {
                 let root = resolve_root(cli.root)?;
                 let ws = Workspace::load(&root)?;
-                let td = ws
-                    .threads
-                    .get(&thread)
-                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                if td.conventions.symbols.is_empty() {
-                    println!("No conventions defined in `{thread}`.");
-                } else {
-                    for (k, cv) in &td.conventions.symbols {
-                        let m = cv
-                            .katex_macro
-                            .as_ref()
-                            .map(|(a, b)| format!(" [macro {a} -> {b}]"))
-                            .unwrap_or_default();
-                        let s = cv
-                            .source_notation
-                            .as_deref()
-                            .filter(|x| !x.trim().is_empty())
-                            .map(|x| format!(" [source: {}]", x.trim()))
-                            .unwrap_or_default();
-                        println!("  {k:<18} {} — {}{s}{m}", cv.symbol, cv.definition);
+                if shared || thread.is_none() {
+                    if ws.conventions.symbols.is_empty() {
+                        println!("No workspace-shared conventions in `conventions.toml`.");
+                    } else {
+                        println!("== Shared workspace conventions (`conventions.toml`) ==");
+                        for (k, cv) in &ws.conventions.symbols {
+                            let m = cv
+                                .katex_macro
+                                .as_ref()
+                                .map(|(a, b)| format!(" [macro {a} -> {b}]"))
+                                .unwrap_or_default();
+                            let s = cv
+                                .source_notation
+                                .as_deref()
+                                .filter(|x| !x.trim().is_empty())
+                                .map(|x| format!(" [source: {}]", x.trim()))
+                                .unwrap_or_default();
+                            println!("  {k:<18} {} — {}{s}{m}", cv.symbol, cv.definition);
+                        }
+                    }
+                } else if let Some(t) = thread {
+                    if !ws.threads.contains_key(&t) {
+                        bail!("unknown thread `{t}`");
+                    }
+                    let eff = ws.effective_conventions(&t);
+                    if eff.is_empty() {
+                        println!("No conventions defined in `{t}` (or workspace root).");
+                    } else {
+                        for (k, (cv, is_shared, shadows)) in eff {
+                            let scope = if is_shared {
+                                " [shared]"
+                            } else if shadows {
+                                " [overrides shared]"
+                            } else {
+                                ""
+                            };
+                            let m = cv
+                                .katex_macro
+                                .as_ref()
+                                .map(|(a, b)| format!(" [macro {a} -> {b}]"))
+                                .unwrap_or_default();
+                            let s = cv
+                                .source_notation
+                                .as_deref()
+                                .filter(|x| !x.trim().is_empty())
+                                .map(|x| format!(" [source: {}]", x.trim()))
+                                .unwrap_or_default();
+                            println!("  {k:<18} {} — {}{scope}{s}{m}", cv.symbol, cv.definition);
+                        }
                     }
                 }
             }
             ConventionAction::Add {
-                thread,
-                key,
+                first,
+                second,
+                shared,
                 symbol,
                 def,
                 katex_macro,
@@ -1009,19 +1168,39 @@ async fn main() -> Result<()> {
                     }
                     None => None,
                 };
-                add_convention(
-                    &root,
-                    &thread,
-                    &key,
-                    &symbol,
-                    &def,
-                    parsed_macro,
-                    source_notation,
-                )?;
-                println!("Saved convention `{key}` in `{thread}/conventions.toml`");
+                if shared {
+                    if second.is_some() {
+                        bail!(
+                            "with `--shared`, pass only `<key>` (no thread slug): `autocrank convention add --shared <key> --symbol ... --def ...`"
+                        );
+                    }
+                    add_shared_convention(
+                        &root,
+                        &first,
+                        &symbol,
+                        &def,
+                        parsed_macro,
+                        source_notation,
+                    )?;
+                    println!("Saved shared convention `{first}` in `conventions.toml`");
+                } else {
+                    let key = second.ok_or_else(|| {
+                        anyhow!("missing `<key>`: pass `<thread> <key>` or pass `--shared <key>`")
+                    })?;
+                    add_convention(
+                        &root,
+                        &first,
+                        &key,
+                        &symbol,
+                        &def,
+                        parsed_macro,
+                        source_notation,
+                    )?;
+                    println!("Saved convention `{key}` in `threads/{first}/conventions.toml`");
+                }
             }
         },
-        Commands::Claim { action } => match action {
+        Commands::Card { action } => match action {
             ClaimAction::SetLifecycle {
                 thread,
                 claim,

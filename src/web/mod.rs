@@ -11,12 +11,12 @@ use crate::library::{
 };
 use crate::manuscript::verify_manuscript;
 use crate::markdown::{escape_html, render_markdown_with_math};
-use crate::merkle::{evaluate_thread, sha256_bytes};
+use crate::merkle::{current_check_file_hashes, evaluate_workspace, sha256_bytes};
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::runners::{compile_pdf, run_bound_check};
 use crate::workspace::{
-    Workspace, add_convention, add_route, create_claim_from_title, create_note, create_thread,
+    Workspace, add_convention, add_route, create_card_from_title, create_note, create_thread,
     is_valid_slug, safe_join, set_claim_lifecycle, slugify, split_frontmatter, unique_slug_in,
     update_claim_link, update_route,
 };
@@ -481,7 +481,8 @@ async fn thread_workbench_handler(
         )
             .into_response();
     };
-    let eval = evaluate_thread(td, &ws.library);
+    let ws_eval = evaluate_workspace(&ws);
+    let eval = &ws_eval.threads[&thread];
     let drivers = load_drivers(&state.root).unwrap_or_default();
     let first_claim = td
         .claims
@@ -493,7 +494,7 @@ async fn thread_workbench_handler(
     let html = views::render_claim_workbench(
         &ws,
         td,
-        &eval,
+        eval,
         &drivers,
         first_claim,
         q.filter.as_deref().unwrap_or("all"),
@@ -529,12 +530,13 @@ async fn workbench_handler(
     if !td.claims.contains_key(&claim) {
         return (StatusCode::NOT_FOUND, "Claim not found").into_response();
     }
-    let eval = evaluate_thread(td, &ws.library);
+    let ws_eval = evaluate_workspace(&ws);
+    let eval = &ws_eval.threads[&thread];
     let drivers = load_drivers(&state.root).unwrap_or_default();
     let html = views::render_claim_workbench(
         &ws,
         td,
-        &eval,
+        eval,
         &drivers,
         Some(&claim),
         q.filter.as_deref().unwrap_or("all"),
@@ -588,7 +590,7 @@ async fn claim_diff_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
-    let rel = format!("threads/{thread}/claims/{claim}.md");
+    let rel = format!("threads/{thread}/cards/{claim}.md");
     let claim_abs = state.root.join(&rel);
     if !claim_abs.is_file() {
         return (StatusCode::NOT_FOUND, "Claim file not found").into_response();
@@ -709,7 +711,7 @@ fn hash_dir_metadata(
 fn workspace_fingerprint(root: &std::path::Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for rel in ["project.toml", "library/index.toml"] {
+    for rel in ["project.toml", "conventions.toml", "library/index.toml"] {
         let p = root.join(rel);
         if let Ok(md) = fs::metadata(&p) {
             rel.hash(&mut hasher);
@@ -751,12 +753,13 @@ async fn notes_handler(
     let Some(td) = ws.threads.get(&thread) else {
         return (StatusCode::NOT_FOUND, "Thread not found").into_response();
     };
-    let eval = evaluate_thread(td, &ws.library);
+    let ws_eval = evaluate_workspace(&ws);
+    let eval = &ws_eval.threads[&thread];
     let drivers = load_drivers(&state.root).unwrap_or_default();
     let html = views::render_notes_workbench(
         &ws,
         td,
-        &eval,
+        eval,
         &drivers,
         q.file.as_deref(),
         q.msg.as_deref(),
@@ -970,10 +973,11 @@ async fn new_claim_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
-    match create_claim_from_title(
+    match create_card_from_title(
         &state.root,
         &thread,
         form.title.trim(),
+        CardKind::Claim,
         form.slug.as_deref(),
     ) {
         Ok((slug, _)) => Redirect::to(&format!("/t/{thread}/c/{slug}")).into_response(),
@@ -1059,8 +1063,14 @@ async fn run_referee_handler(
             );
             return;
         };
-        let eval_pre = evaluate_thread(td, &ws.library);
-        let pre = run_referee_prechecks(td, &eval_pre, &claim_bg);
+        let ws_eval_pre = evaluate_workspace(&ws);
+        let eval_pre = &ws_eval_pre.threads[&thread_bg];
+        let pre = run_referee_prechecks(&ws, td, eval_pre, &claim_bg);
+        let check_hashes_pre = td
+            .claims
+            .get(&claim_bg)
+            .map(|doc| current_check_file_hashes(td, doc))
+            .unwrap_or_default();
         for w in &pre.warnings {
             append_job_line(
                 &state_bg,
@@ -1086,6 +1096,7 @@ async fn run_referee_handler(
                     reviewer: "precheck:deterministic".into(),
                     notes,
                     recorded_at: Utc::now(),
+                    check_file_hashes: check_hashes_pre,
                 });
                 if let Err(e) = ws.save_evidence(&thread_bg, &claim_bg, &ev) {
                     append_job_line(&state_bg, &jid_bg, format!("[error] save evidence: {e:#}"));
@@ -1138,7 +1149,13 @@ async fn run_referee_handler(
                     }
                 };
                 if let Some(td) = ws_now.threads.get(&thread_bg) {
-                    let eval = evaluate_thread(td, &ws_now.library);
+                    let ws_eval_now = evaluate_workspace(&ws_now);
+                    let eval = &ws_eval_now.threads[&thread_bg];
+                    let check_hashes_now = td
+                        .claims
+                        .get(&claim_bg)
+                        .map(|doc| current_check_file_hashes(td, doc))
+                        .unwrap_or_default();
                     if let Some(st) = eval.states.get(&claim_bg) {
                         let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
                         ev.referee = Some(RefereeRecord {
@@ -1147,6 +1164,7 @@ async fn run_referee_handler(
                             reviewer: format!("driver:{driver_bg}"),
                             notes: notes.clone(),
                             recorded_at: Utc::now(),
+                            check_file_hashes: check_hashes_now,
                         });
                         if let Err(e) = ws_now.save_evidence(&thread_bg, &claim_bg, &ev) {
                             append_job_line(
@@ -1214,7 +1232,7 @@ async fn save_claim_handler(
         .root
         .join("threads")
         .join(&thread)
-        .join("claims")
+        .join("cards")
         .join(format!("{claim}.md"));
     if let Ok(existing) = fs::read(&path) {
         let cur_sha = sha256_bytes(&existing);
@@ -1402,8 +1420,14 @@ async fn record_referee_handler(
         (v, form.notes.trim().to_string())
     };
 
-    let eval = evaluate_thread(td, &ws.library);
+    let ws_eval = evaluate_workspace(&ws);
+    let eval = &ws_eval.threads[&thread];
     let claim_hash = eval.states[&claim].merkle_hash.clone();
+    let check_file_hashes = td
+        .claims
+        .get(&claim)
+        .map(|doc| current_check_file_hashes(td, doc))
+        .unwrap_or_default();
     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
     ev.referee = Some(RefereeRecord {
         verdict,
@@ -1411,6 +1435,7 @@ async fn record_referee_handler(
         reviewer: form.reviewer.trim().to_string(),
         notes,
         recorded_at: Utc::now(),
+        check_file_hashes,
     });
     if let Err(e) = ws.save_evidence(&thread, &claim, &ev) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
@@ -1448,7 +1473,8 @@ async fn verify_claim_handler(
     let Some(td) = ws.threads.get(&thread) else {
         return (StatusCode::NOT_FOUND, "Thread not found").into_response();
     };
-    let eval = evaluate_thread(td, &ws.library);
+    let ws_eval = evaluate_workspace(&ws);
+    let eval = &ws_eval.threads[&thread];
     let Some(st) = eval.states.get(&claim) else {
         return (StatusCode::NOT_FOUND, "Claim not found").into_response();
     };
@@ -2277,7 +2303,7 @@ async fn update_route_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{create_claim, init_workspace};
+    use crate::workspace::{create_card, init_workspace};
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
@@ -2288,7 +2314,7 @@ mod tests {
     async fn csrf_and_readonly_boundaries_are_enforced() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+        create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
         // 1. LocalEdit rejects POST without CSRF token
         let st = Arc::new(AppState {
@@ -2412,7 +2438,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            dir.path().join("threads/t1/claims/c1.md"),
+            dir.path().join("threads/t1/cards/c1.md"),
             "+++\ntitle = \"Claim 1\"\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nTrue.\n",
         )
         .unwrap();
@@ -2449,8 +2475,22 @@ mod tests {
     async fn packed_premise_link_and_right_rail_blockers_render() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(dir.path(), "t1", "base-lemma", "Base Lemma").unwrap();
-        create_claim(dir.path(), "t1", "main-thm", "Main Theorem").unwrap();
+        create_card(
+            dir.path(),
+            "t1",
+            "base-lemma",
+            "Base Lemma",
+            CardKind::Claim,
+        )
+        .unwrap();
+        create_card(
+            dir.path(),
+            "t1",
+            "main-thm",
+            "Main Theorem",
+            CardKind::Claim,
+        )
+        .unwrap();
 
         let pdf_src = dir.path().join("book.pdf");
         fs::write(&pdf_src, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
@@ -2530,7 +2570,7 @@ mod tests {
     async fn routes_board_and_deterministic_referee_precheck_work() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+        create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
         let st = Arc::new(AppState {
             root: dir.path().canonicalize().unwrap(),
@@ -2669,14 +2709,21 @@ mod tests {
     async fn offline_contract_and_html_invariants_hold_across_pages() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(dir.path(), "t1", "c1", "Spectral gap claim").unwrap();
+        create_card(
+            dir.path(),
+            "t1",
+            "c1",
+            "Spectral gap claim",
+            CardKind::Claim,
+        )
+        .unwrap();
         fs::write(
             dir.path().join("threads/t1/conventions.toml"),
             "[symbols.lap]\nsymbol = '$\\mathcal{L}_G$'\ndefinition = 'Normalized Laplacian'\n",
         )
         .unwrap();
         fs::write(
-            dir.path().join("threads/t1/claims/c1.md"),
+            dir.path().join("threads/t1/cards/c1.md"),
             "+++\ntitle = \"Spectral gap claim\"\nconventions = [\"lap\"]\n+++\n\n## Statement\n\n$\\lambda_1(\\mathcal{L}_G) > 0$.\n\n## Proof\n\nDirect bound.\n",
         )
         .unwrap();
@@ -2815,7 +2862,7 @@ mod tests {
     async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(dir.path(), "t1", "c1", "Claim 1").unwrap();
+        create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
         let pdf_src = dir.path().join("book.pdf");
         fs::write(&pdf_src, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
         crate::library::add_local_pdf(
@@ -2933,10 +2980,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(root, "t1", "c1", "Claim 1").unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
         let fp1 = workspace_fingerprint(root);
-        let claim_path = root.join("threads/t1/claims/c1.md");
+        let claim_path = root.join("threads/t1/cards/c1.md");
         let orig = fs::read_to_string(&claim_path).unwrap();
 
         let st = Arc::new(AppState {
@@ -3008,8 +3055,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(root, "t1", "c1", "Claim 1").unwrap();
-        let claim_path = root.join("threads/t1/claims/c1.md");
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+        let claim_path = root.join("threads/t1/cards/c1.md");
         let orig = fs::read_to_string(&claim_path).unwrap();
         fs::write(
             &claim_path,
@@ -3047,7 +3094,8 @@ mod tests {
         // Actions box with zero runnable drivers omits dead select dropdown and shows copy button
         let ws = Workspace::load(root).unwrap();
         let td = &ws.threads["t1"];
-        let eval = evaluate_thread(td, &ws.library);
+        let ws_eval = evaluate_workspace(&ws);
+        let eval = &ws_eval.threads["t1"];
         let mut empty_drivers = crate::drivers::DriversFile {
             drivers: std::collections::BTreeMap::new(),
         };
@@ -3061,7 +3109,7 @@ mod tests {
         let html_none = views::render_claim_workbench(
             &ws,
             td,
-            &eval,
+            eval,
             &empty_drivers,
             Some("c1"),
             "all",
@@ -3086,7 +3134,7 @@ mod tests {
         let html_some = views::render_claim_workbench(
             &ws,
             td,
-            &eval,
+            eval,
             &empty_drivers,
             Some("c1"),
             "all",
@@ -3107,7 +3155,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
-        create_claim(root, "t1", "c1", "Claim 1").unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
         let st = Arc::new(AppState {
             root: root.canonicalize().unwrap(),
