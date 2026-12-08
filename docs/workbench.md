@@ -68,6 +68,10 @@ Open the **Library** tab to add papers by arXiv ID or direct `https://...pdf` UR
 
 ![Library excerpt verifier showing a verified excerpt with live KaTeX preview on the left and the source PDF open to page 77 on the right](./images/library-verifier.png)
 
+## Team Sync (`/sync`)
+
+Open the **Sync** tab (omitted in `--read-only` mode and static exports) to pull collaborator updates, auto-merge TOML registries and `.evidence/` receipts, read the incoming math changelog, and push your changes without touching raw Git commands. If two collaborators edit the same lines of a card, a red `!` badge appears next to **Sync** and `/sync` shows **Yours (local)** vs. **Theirs (remote)** side by side with **Keep mine**, **Keep theirs**, **Finish Sync & Push**, and **Cancel sync** — see the illustrated walkthrough in [Team workflow & sharing](./sharing.md#3-daily-team-workflow-with-autocrank-sync).
+
 ## Themes (`Default` and `Balmer`)
 
 `autocrank` ships with two themes, both supporting automatic light and dark OS color schemes:

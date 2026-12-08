@@ -32,5 +32,5 @@ Most real math work mixes reading dense papers with pushing past them into new c
 - [Workflows](./workflows.md) — step-by-step guide through ingesting papers, notation maps, multi-thread cards, checks, and blind audits.
 - [Agents](./agents.md) — point Claude Code, OpenAI Codex, or Antigravity at your math repo using built-in skills and hooks.
 - [Workbench](./workbench.md) — tour of the 16:9 browser UI, Crank Board DAG view, keyboard shortcuts, Library verifier, and themes.
-- [Team workflow & sharing](./sharing.md) — set up a shared math repo, onboard collaborators, add PR CI, export static HTML, or host `--read-only`.
+- [Team workflow & sharing](./sharing.md) — set up a shared math repo, onboard collaborators, sync via `autocrank sync` / `/sync` (with conflict resolution screenshots), add PR CI, export static HTML, or host `--read-only`.
 - [CLI reference](./cli-reference.md) — exact syntax for every subcommand and flag.

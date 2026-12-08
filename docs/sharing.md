@@ -106,31 +106,38 @@ autocrank serve
 
 ## 3. Daily team workflow with `autocrank sync`
 
-Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, or `git push`. After one-time GitHub login (`gh auth login` or SSH key), the daily loop is:
+Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, or `git push`. After one-time GitHub login (`gh auth login` or SSH key), open the **Sync** tab (`/sync`) in the browser workbench and click **Sync now** — or run `autocrank sync` in the terminal — before starting work and after finishing a card or check.
 
-1. **Sync before starting** (and after finishing a card or check):
-   ```bash
-   autocrank sync
-   ```
-   Or open the **Sync** tab (`/sync`) in the browser workbench and click **Sync now**.
-2. **What `autocrank sync` does automatically:**
-   - **Fetches first** (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline or auth errors never leave stray local commits.
-   - **Auto-commits allowlisted workspace changes** with a readable math summary (`sync: update cocycles/lemma-8-2, 1 receipt(s), conventions`), skipping `.env`, `drivers.toml`, `*.key`, `site/`, raw PDFs outside `threads/*/notes/`, and files over 5 MB.
-   - **Auto-merges bookkeeping files cleanly:** runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, `routes.toml`, and `sources.toml` (disjoint keys never conflict, even adjacent alphabetically), plus post-merge hash-aware, epistemically conservative merges on `.evidence/<t>/<card>.json` (`Falsified` and `Fail > Gap > Pass` verdicts are never overwritten by stale or weaker runs) and `.evidence/<t>/manuscript-*.json`.
-   - **Respects your branch:** on `main` (small trusted groups), syncs directly with `origin/main`; on a feature branch `foo`, stays on `foo`, pulls updates from `origin/foo` and `origin/main` (disable pulling `main` with `--no-pull-main`), and pushes `origin/foo`.
-   - **Enforces structural checks and statement locks:** blocks pushing parse errors, leftover conflict markers, cycles, dangling refs, or locally broken statement locks (pass `--allow-broken-lock` to override explicitly — noted in the commit message; pre-existing remote broken locks warn without deadlocking unrelated threads).
-   - **Hydrates new remote papers read-only** (downloads new arXiv/URL blobs without touching `library/index.toml`) and prints a **math changelog** of new cards, state upgrades, newly stale cards, and any missing local-only PDFs.
+![Team Sync page in Balmer dark mode after clicking Sync now, showing auto-merged conventions.toml, incoming math changelog with new cards, newly Stale downstream cards, referee pass upgrades, missing local PDF hint, and a skipped raw PDF](./images/sync-changelog.png)
+
+### Reading the `/sync` page
+
+1. **Branch and remote status (`Team Sync` card):** shows your active branch (`branch: main` or your feature branch), `origin connected`, any local workspace files ready to commit, and two optional checkboxes: **Pull only (do not push)** and **Allow broken statement locks (note in commit)**.
+2. **Auto-commit and bookkeeping auto-merge:** `autocrank sync` fetches first (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline/auth errors never leave stray commits. It auto-commits allowlisted workspace changes with a readable math summary (`sync: update cocycles/d4-faithful-example, conventions`) and runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, `routes.toml`, and `sources.toml` (disjoint keys never conflict, even adjacent alphabetically), plus post-merge hash-aware, epistemically conservative merges on `.evidence/<t>/<card>.json` (`Falsified` and `Fail > Gap > Pass` verdicts are never overwritten by stale or weaker runs) and `.evidence/<t>/manuscript-*.json`.
+3. **Incoming math changelog:** summarizes what changed mathematically rather than raw Git hashes:
+   - **`+ card` / `- card`** — cards added or removed by collaborators.
+   - **`! STALE`** (highlighted in violet/amber) — cards whose upstream premise or statement changed and need checks + a fresh blind referee pass.
+   - **`~`** — state upgrades (for example `Untested -> Refereed pass`).
+   - **`+ convention` / `+ source` / `fetched`** — newly synced notation and auto-hydrated arXiv/URL papers (downloaded read-only without touching `library/index.toml`).
+   - **`missing local PDF`** — unpublished PDFs registered by a teammate with their exact SHA-256 hash and the one-line `autocrank source fetch --from <dir>` command to attach them.
+4. **Skipped files (not auto-staged):** secrets and stray artifacts (`.env*`, `drivers.toml`, `*.key`, `site/`, raw PDFs outside `threads/*/notes/`, files over 5 MB) are never staged or pushed and appear in the **Skipped** list with the reason.
+5. **Branch and structural-check policy:** on `main`, syncs directly with `origin/main`; on a feature branch `foo`, stays on `foo`, pulls updates from `origin/foo` and `origin/main` (disable pulling `main` with `--no-pull-main`), and pushes `origin/foo`. Parse errors, leftover conflict markers, cycles, dangling refs, and locally broken statement locks block pushing (pass `--allow-broken-lock` or check the box to override explicitly — noted in the commit message; pre-existing remote broken locks warn without deadlocking unrelated threads).
 
 ### Handling a real proof conflict (two people edited the same lines)
-If two people rewrite the same paragraph of the same card (or redefine the same convention key differently), `autocrank sync` pauses cleanly without pushing. You have three conflict-safe exit paths:
 
-- **In the browser (`/sync`):** opens even if `project.toml`, `thread.toml`, or card frontmatter has conflict markers (other workbench routes redirect straight to `/sync`). Shows **Yours** vs. **Theirs** side by side with **Keep mine**, **Keep theirs**, **Finish Sync & Push**, and **Cancel sync**.
-- **With Claude / Codex:** ask your agent *"reconcile the conflict in `cocycles/lemma-8-2` between my proof and Sasha's"*, then click **Finish Sync & Push** (or run `autocrank sync`).
+If two people rewrite the same paragraph of the same card (or redefine the same convention key differently), `autocrank sync` pauses cleanly without pushing and lights up a red **`!`** badge next to **Sync** in the top bar.
+
+![Conflict resolution view on /sync showing the red Sync ! topbar badge, Sync paused banner with Finish Sync & Push and Cancel sync actions, and side-by-side Yours (local) vs Theirs (remote) panes with Keep mine and Keep theirs buttons](./images/sync-conflict.png)
+
+Other workbench routes redirect straight to `/sync` while a merge conflict is open, and `/sync` itself renders without needing `project.toml`, `thread.toml`, or card frontmatter to parse. You have three conflict-safe exit paths:
+
+- **In the browser (`/sync`):** inspect **Yours (local)** and **Theirs (remote)** side by side. Click **Keep mine** or **Keep theirs** on each conflicted file, then click **Finish Sync & Push** to complete the merge (including `.evidence/` re-merge) and push — or click **Cancel sync** to unwind the merge cleanly and restore your local edits.
+- **With Claude / Codex / Antigravity:** leave `/sync` open and ask your agent *"reconcile the conflict in `cocycles/transfer-twist-commutation` between my proof and Sasha's"*, then click **Finish Sync & Push** (or run `autocrank sync`).
 - **From the CLI:**
   ```bash
-  autocrank sync --resolve threads/cocycles/cards/lemma-8-2.md --keep mine   # or --keep theirs
-  autocrank sync                                                              # finishes merge & pushes
-  autocrank sync --abort                                                      # cancels cleanly & restores local edits
+  autocrank sync --resolve threads/cocycles/cards/transfer-twist-commutation.md --keep mine   # or --keep theirs
+  autocrank sync                                                                            # finishes merge & pushes
+  autocrank sync --abort                                                                    # cancels cleanly & restores local edits
   ```
 
 ### Small habits that keep conflicts rare
@@ -227,4 +234,4 @@ What `--read-only` + server middleware enforce:
 - Every `POST` route, editor save handler, check runner, and `cook` route is omitted at the Axum router boundary (not merely hidden in HTML).
 - Outbound lookup proxies are disabled (`/library/preview-arxiv` returns `403`; `/library?thm=...` skips `leansearch.net` and hides the form).
 - Every request checks the `Host` header against the bound localhost addresses plus any `--allow-host` values (rejecting unknown hosts with `403`).
-- Every response sets strict headers: `Content-Security-Policy` (`default-src 'self'`, `frame-src 'self'`, `object-src 'self'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `X-Frame-Options: SAMEORIGIN`.
+- Every response sets strict headers: `Content-Security-Policy` (`default-src 'self'`, `frame-src 'self'`, `object-src 'self'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and `X-Frame-Options: SAMEORIGIN`.
