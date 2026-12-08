@@ -11,21 +11,23 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank init [dir] [--name <name>] [--thread <slug>] [--mode informal\|hybrid\|formal] [--theme default\|balmer] [--tools python,lean4,...] [--nix\|--no-nix] [--no-git]` | Initialize a complete workspace in one step (infers `--name` from `dir`, writes `flake.nix` + `.envrc` when `nix` is on `PATH` or `--nix`/`--tools` is set, defaults standalone `lean = ["lean"]` unless a Lakefile exists, scaffolds skills/hooks, and initializes Git + stages `flake.nix`). |
 | `autocrank setup-harness [--force]` | Scaffold or refresh `AGENTS.md`, `CLAUDE.md`, `.claude/skills/`, `.agents/skills/`, `.claude/settings.json`, and `.agents/hooks.json`. |
 | `autocrank doctor` | Check installed CLI agents, API key env vars, `pdftotext`/`pdftoppm`, and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`). |
-| `autocrank check [--thread <slug>]` | Validate schemas, links, conventions, excerpts, and DAG acyclicity. Exits non-zero on errors. |
-| `autocrank status [--thread <slug>] [--json]` | Print derived epistemic states, short Merkle hashes, lifecycle, and active taints. |
-| `autocrank context <thread> [claim]` | Print a compact orientation dump for a thread or single claim (matches slug or unique title substring). |
-| `autocrank digest [--thread <slug>]` | Generate a deterministic Markdown summary of validated claim states. |
+| `autocrank check [--thread <slug>]` | Validate schemas, links, shared/thread conventions, excerpts, statement locks, and workspace-wide DAG acyclicity. Exits non-zero on errors. |
+| `autocrank next [--thread <slug>] [--json]` | Print the deterministic bottom-up frontier of unblocked actionable cards (Broken → RefereeGap → Stale → NeedsReferee → Untested, ties broken by transitive `unblocks_count`). |
+| `autocrank status [--thread <slug>] [--json]` | Print derived epistemic states, card kind tags (`[DEF]`/`[EX]`), short Merkle hashes, statement lock status, lifecycle, and active taints. |
+| `autocrank context <thread> [card]` | Print a compact orientation dump for a thread (including top `next` frontier and shared conventions) or single card (matches slug or unique title substring). |
+| `autocrank digest [--thread <slug>]` | Generate a deterministic Markdown summary of validated card states. |
 
-## Threads, claims, links, and conventions
+## Threads, cards, links, locks, and conventions
 
 | Command | What it does |
 | --- | --- |
 | `autocrank new-thread "<title>" [--slug <slug>] [--question "<q>"] [--mode informal\|hybrid\|formal]` | Create a new scoped research thread under `threads/<slug>/`. |
-| `autocrank new-claim <thread> "<title>" [--slug <slug>]` | Create an atomic claim card under `threads/<thread>/claims/<slug>.md`. |
-| `autocrank link <thread> <claim> [--dep <c>] [--source <ref>] [--conv <key>] [--unlink]` | Add (or remove with `--unlink`) dependencies, source/excerpt refs, and conventions in claim frontmatter. Flags are repeatable. |
-| `autocrank claim set-lifecycle <thread> <claim> active\|parked\|superseded\|abandoned` | Update claim lifecycle disposition. |
-| `autocrank convention list <thread>` | List all symbols declared in `threads/<thread>/conventions.toml`. |
-| `autocrank convention add <thread> <key> --symbol '<tex>' --def '<text>' [--macro '\a=\b'] [--source-notation '<orig>']` | Add or update a convention entry (`--definition` is accepted as an alias for `--def`). |
+| `autocrank new-card <thread> "<title>" [--kind claim\|definition\|example] [--slug <slug>]` | Create an atomic card under `threads/<thread>/cards/<slug>.md` (`new-claim` is accepted as an alias). |
+| `autocrank lock-statement <thread> <card> [--unlock]` | Lock (or `--unlock`) a card's canonical statement hash inside CLI-owned `.evidence/` so silent edits trigger `LOCK BROKEN` and fail `autocrank check`. |
+| `autocrank link <thread> <card> [--dep <card-or-thread/card>] [--source <ref>] [--conv <key>] [--unlink]` | Add (or remove with `--unlink`) local or cross-thread dependencies, source/excerpt refs, and conventions in card frontmatter. Flags are repeatable. |
+| `autocrank card set-lifecycle <thread> <card> active\|parked\|superseded\|abandoned` | Update card lifecycle disposition (`claim` is accepted as an alias for `card`). |
+| `autocrank convention list [thread] [--shared]` | List merged effective conventions for a thread (marking `[shared]` and `[overrides shared]`), or list workspace-root `conventions.toml` with `--shared` (or no thread). |
+| `autocrank convention add <thread> <key> --symbol '<tex>' --def '<text>' [--macro '\a=\b'] [--source-notation '<orig>']` | Add or update a thread convention (`--definition` is an alias for `--def`). Pass `--shared <key>` (without `<thread>`) to write workspace-root `conventions.toml`. |
 
 ## Checks, verification, and refereeing
 
@@ -37,7 +39,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank referee run <thread> <claim> [--driver <name>] [--skip-prechecks]` | Run pre-checks, invoke a fresh-context driver, validate verdict consistency, and record receipt. |
 | `autocrank referee record <thread> <claim> [--verdict PASS\|GAP\|FAIL] [--reviewer <name>] [--notes <text>]` | Record a referee verdict on the current Merkle hash (omit `--verdict` to parse a fenced `autocrank-verdict` block from stdin). |
 | `autocrank verify <thread> <claim> [--note "<text>"]` | Record human sign-off on the claim's current Merkle hash. |
-| `autocrank prompt scout\|falsify\|develop\|referee <thread> [claim]` | Print a self-contained prompt packet. `referee` strips unhashed `## Notes` and route history. |
+| `autocrank prompt scout\|falsify\|develop\|referee <thread> [card]` | Print a self-contained prompt packet. `referee` strips unhashed `## Notes` and route history, inlines bound check script sources with line numbers (including `UNRUN`/`STALE`), and inlines cross-thread upstream conventions. |
 
 ## Routes and dead ends
 

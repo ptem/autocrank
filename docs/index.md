@@ -6,29 +6,31 @@
 
 Everything lives in plain Markdown, TOML, and code files inside a normal Git repo. There is no hosted backend, no database, and no Node runtime. The tool builds as one Rust binary and bundles HTMX and KaTeX offline.
 
-![autocrank workbench in Balmer dark mode showing a Kottwitz cohomology claim card, Lean 4 and Python PASS receipts, and upstream blockers](./images/workbench-balmer-dark.png)
+![autocrank workbench in Balmer dark mode showing a Kottwitz cohomology card, Lean 4 and Python checks, statement lock, and upstream blockers](./images/workbench-balmer-dark.png)
 
 ## The mental model in 60 seconds
 
-Most math projects break down in the same way: you edit a definition in lemma 2, forget that lemma 5 depended on the old sign convention, and three days later an LLM enthusiastically writes a proof on top of a broken assumption.
+Most math projects break down in the same way: you edit a definition in lemma 2, forget that lemma 5 (or a second thread) depended on the old sign convention, and three days later an agent builds a proof on top of a broken assumption.
 
-`autocrank` fixes that with four simple rules:
+`autocrank` fixes that with five rules:
 
-1. **Every claim card gets a Merkle hash.** `autocrank` hashes each card's `## Statement`, `## Proof`, optional external `proof_file`, referenced conventions, referenced excerpts, and upstream claim hashes. If any of those change, the claim hash changes.
+1. **Every card gets a workspace-wide Merkle hash.** Cards live under `threads/<thread>/cards/*.md` with `kind = "claim"` (default), `"definition"`, or `"example"`. `autocrank` hashes `## Statement` (or `## Definition` / `## Example`), `## Proof`, optional external `proof_file`, referenced shared or thread conventions, cited excerpts, and upstream card hashes — including cross-thread dependencies (`other-thread/card`).
 2. **Working notes stay unhashed.** Anything under `## Notes` (or inside `notes/scratch.md`) is outside the hash. You can jot down intuition, open `?` questions, or paper typos without invalidating verdicts.
-3. **Status comes from CLI receipts, never hand-edited badges.** Check runs, blind referee verdicts, and human sign-offs live as JSON receipts under `.evidence/`, bound to the exact claim hash they tested. Edit a premise, and downstream claims automatically turn `Stale`.
-4. **Taint propagates downstream.** If an upstream claim has an open referee gap, or cites an unverified excerpt or scanned PDF, downstream claims stay amber (`Tainted`) instead of turning green.
+3. **Status comes from CLI receipts, never hand-edited badges.** Check runs, blind referee verdicts, statement locks, and human sign-offs live as JSON receipts under `.evidence/`, bound to the exact card hash they tested. Edit a premise, and downstream cards automatically turn `Stale`.
+4. **Taint propagates downstream.** If an upstream claim has an open referee gap, a broken statement lock, a failed check, or an unverified excerpt or scanned PDF, downstream cards stay flagged instead of turning green. Definitions hash into downstream cards cleanly without requiring a proof of their own.
+5. **Audit the whole graph bottom-up.** `autocrank next` lists the unblocked leaves ready for work, and the **Board** view (`/graph` and `/t/{thread}/graph`) plots the workspace DAG left-to-right with red blocker strings and click-to-pin upstream cones and blast radii.
 
-## Two ways people use it
+![Multi-thread Crank Board showing kottwitz-rigidification and shim2-formalism swimlanes, dashed cross-thread edges, and a pinned upstream cone + downstream blast radius](./images/crank-board-workspace.png)
 
-- **Paper decompilation:** Pull in a dense PDF or arXiv paper, render hard pages as PNGs so your agent can read subscripts directly, build a clean notation map in `conventions.toml`, split a long proof into atomic cards, and check the index-heavy parts in Python or Lean 4.
-- **Original research:** Keep rough ideas in `notes/scratch.md`, log dead ends in `routes.toml` so future chats do not repeat them, promote concrete statements into claim cards, run falsification scripts first, and audit proofs with a fresh blind referee.
+## One continuous research loop
+
+Most real math work mixes reading dense papers with pushing past them into new claims. `autocrank` keeps both in the same workspace: pull in PDFs or arXiv papers, map awkward paper symbols into shared or thread-local `conventions.toml`, extract setups into `definition` cards, test ideas and edge cases in `example` cards and falsification scripts, prove new `claim` cards across threads, lock fixed theorem statements against drift, and audit every proof plus its check scripts with a fresh blind referee.
 
 ## Where to go next
 
 - [Getting started](./getting-started.md) — install `autocrank`, initialize a workspace, and wire up Python, Sage, or Lean 4.
-- [Workflows](./workflows.md) — step-by-step guides for paper decompilation and original research.
+- [Workflows](./workflows.md) — step-by-step guide through ingesting papers, notation maps, multi-thread cards, checks, and blind audits.
 - [Agents](./agents.md) — point Claude Code, Antigravity, or another CLI harness at your repo using built-in skills and hooks.
-- [Workbench](./workbench.md) — visual tour of the 16:9 browser UI, keyboard shortcuts, Library verifier, and themes.
+- [Workbench](./workbench.md) — tour of the 16:9 browser UI, Crank Board DAG view, keyboard shortcuts, Library verifier, and themes.
 - [Sharing](./sharing.md) — collaborate over Git, export a static offline HTML bundle, or host `--read-only`.
 - [CLI reference](./cli-reference.md) — exact syntax for every subcommand and flag.

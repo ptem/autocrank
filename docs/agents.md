@@ -40,24 +40,24 @@ This writes:
 In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-decompile`, `/autocrank-referee`). In Antigravity they load automatically from `.agents/skills/`.
 
 ### `autocrank-orient`
-Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank status`, and `autocrank context <thread> [claim]`, checks `routes.toml` and open `?` questions in `notes/scratch.md`, and recommends the next concrete step without editing files.
+Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank next`, `autocrank status`, and `autocrank context <thread> [card]`, checks `routes.toml` and open `?` questions in `notes/scratch.md`, and recommends the next concrete unblocked step without editing files.
 
 ### `autocrank-decompile`
-Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs, creating atomic prose-titled cards, binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
+Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding shared or thread `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs, creating atomic prose-titled `definition`, `claim`, and `example` cards (`autocrank new-card`), wiring local or cross-thread dependencies, locking fixed statements (`autocrank lock-statement`), binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
 
 ### `autocrank-referee`
 Runs a strict blind adversarial audit without confirmation bias:
 
-1. Runs zero-token deterministic pre-checks (`autocrank referee precheck <thread> <claim>`).
-2. Never grades a proof inside the chat that drafted it. If a separate CLI or API driver is configured, it runs `autocrank referee run <thread> <claim> --driver <driver>`.
-3. Otherwise it calls `autocrank prompt referee <thread> <claim>` (which automatically strips unhashed `## Notes` and route history), passes **only** that prompt packet to a fresh zero-history read-only subagent, and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
+1. Runs zero-token deterministic pre-checks (`autocrank referee precheck <thread> <card>`), blocking broken statement locks, stubs, and handwaves.
+2. Never grades a proof inside the chat that drafted it. If a separate CLI or API driver is configured, it runs `autocrank referee run <thread> <card> --driver <driver>`.
+3. Otherwise it calls `autocrank prompt referee <thread> <card>` — which automatically strips unhashed `## Notes` and route history, **inlines the actual bound check script source code with line numbers** (including `UNRUN` and `STALE` checks), and inlines cross-thread upstream conventions — passes **only** that prompt packet to a fresh zero-history read-only subagent, and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
 
 ## 4. Fast deterministic hooks
 
 Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq` or Python required). They check `PATH` first, then fall back to `direnv exec` if `.direnv/` already exists (~50 ms cached; never invokes slow `nix develop` on file edits, and no-ops cleanly otherwise):
 
-- **Claude Code (`PreToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-pre-edit` blocks direct edits under `.evidence/` with exit code `2`.
-- **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, or `project.toml`, surfacing schema, link, or cycle errors immediately.
+- **Claude Code (`PreToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-pre-edit` blocks direct edits under `.evidence/` with exit code `2` (protecting receipts and statement locks).
+- **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, `conventions.toml`, or `project.toml`, surfacing schema, link, cycle, or broken statement-lock errors immediately.
 - **Antigravity (`PostToolUse` on file edit/write tools):** `autocrank hook agy-post-edit` returns `{}` when clean, or returns `overwriteResult` with exact diagnostics if `.evidence/` was edited or `autocrank check` fails.
 
 ## 5. Blind refereeing without external API keys

@@ -11,20 +11,26 @@ A local notebook and browser workbench for working through hard math papers and 
 Everything is plain Markdown, TOML, and code inside a normal Git folder. No cloud account, no database, works offline.
 
 <p align="center">
-  <img alt="autocrank workbench showing a claim card, rendered math, passing Lean 4 and Python checks, and upstream dependencies" src="./docs/images/workbench-balmer-dark.png" width="960" />
+  <img alt="autocrank workbench showing a card, rendered math, Lean 4 and Python checks, statement lock, and upstream blockers" src="./docs/images/workbench-balmer-dark.png" width="960" />
+</p>
+
+<p align="center">
+  <img alt="autocrank Crank Board showing a multi-thread dependency DAG with cross-thread wires, upstream cone highlight, and blast-radius inspector" src="./docs/images/crank-board-workspace.png" width="960" />
 </p>
 
 ## Why it exists
 
-Long math projects fall apart in boring, predictable ways: you change a sign in lemma 2 and forget lemma 5 depended on it, you lose track of which paper notation maps to yours, or an LLM signs off on its own shaky proof.
+Long math projects fall apart in boring, predictable ways: you change a sign in lemma 2 and forget lemma 5 (or another thread) depended on it, you lose track of which paper notation maps to yours, or an agent silently weakens a theorem statement or signs off on its own shaky proof.
 
 `autocrank` keeps the bookkeeping honest:
 
-- **Changes mark downstream proofs stale automatically.** Edit a statement, proof, or notation entry, and everything depending on it flags itself for re-checking. Scratch notes stay separate so you can jot down intuition freely.
-- **Checks and reviews come from real runs.** Bind Python, Sage, PARI/GP, or Lean 4 scripts to any claim card, and run blind adversarial reviews in a fresh context so an agent never grades its own work.
-- **Read dense PDFs without guessing.** Pull in arXiv papers or PDF URLs, render dense pages as images, keep a clean notation glossary mapped back to the paper, and check excerpts side by side with the PDF.
-- **Works with the agent you already use.** Each project includes built-in skills and fast checks for Claude Code and Antigravity. Open the project folder in your agent, keep the browser open beside it, and watch changes sync live.
-- **Easy to share.** Collaborate over Git, export the whole project as a standalone offline HTML site, or run a read-only web view.
+- **Changes stale downstream proofs across threads automatically.** Organize work into `definition`, `claim`, and `example` cards with workspace-wide dependencies (`other-thread/card`) and shared `conventions.toml`. Edit a definition, statement, proof, or notation entry, and everything depending on it marks itself stale. Scratch notes (`## Notes` and `notes/scratch.md`) stay unhashed.
+- **Lock statements against drift.** Run `autocrank lock-statement` (or click **Lock statement**) to pin a card's statement hash inside CLI-owned `.evidence/`. Any silent statement edit breaks the lock and blocks `autocrank check`.
+- **Checks and blind reviews come from real runs.** Bind Python, Sage, PARI/GP, or Lean 4 scripts to any card. Blind referee passes run in a fresh zero-history context and automatically inline the actual bound check script source code with line numbers so the reviewer audits both the proof and the tests.
+- **See the whole dependency graph and next frontier.** `autocrank next` computes the bottom-up unblocked frontier; the offline **Board** view (`/graph` and `/t/{thread}/graph`) lays out every thread left-to-right with red blocker strings, upstream cone / blast-radius highlighting, frontier auto-framing, and instant card jump.
+- **Read dense PDFs without guessing.** Pull in arXiv papers or PDF URLs, render dense pages as images, keep a two-tier notation glossary mapped back to the paper, and check excerpts side by side with the PDF.
+- **Works with the agent you already use.** Each project ships built-in skills and fast hooks for Claude Code and Antigravity. Open the project folder in your agent, keep the browser open beside it, and watch changes sync live.
+- **Easy to share.** Collaborate over Git, export the whole project (including interactive Crank Boards) as a standalone offline HTML site, or run a `--read-only` web view.
 
 ## Quick start
 
@@ -54,8 +60,8 @@ Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocran
 
 - [Overview](./docs/index.md)
 - [Getting started](./docs/getting-started.md) — Nix + `direnv`, non-Nix install, and math tools
-- [Workflows](./docs/workflows.md) — decompiling papers vs. original research
+- [Workflows](./docs/workflows.md) — reading papers, formalizing steps, and proving new results in one loop
 - [Working with agents](./docs/agents.md) — Claude Code & Antigravity skills, hooks, and blind reviews
-- [The web workbench](./docs/workbench.md) — shortcuts, live sync, Library PDF verifier, and themes
+- [The web workbench](./docs/workbench.md) — Crank Board DAG audit view, shortcuts, live sync, Library verifier, and themes
 - [Sharing](./docs/sharing.md) — offline HTML export, read-only hosting, and Git
 - [CLI reference](./docs/cli-reference.md)

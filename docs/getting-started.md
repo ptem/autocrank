@@ -66,6 +66,7 @@ CLAUDE.md                            # pointer + slash-skill index for Claude Co
 .agents/skills/autocrank-*/SKILL.md  # identical skills for Antigravity
 .agents/hooks.json                   # PostToolUse check + .evidence guard for Antigravity
 project.toml                         # runners, PDF compiler, default drivers, optional theme
+conventions.toml                     # optional workspace-wide shared notation inherited by all threads
 library/
   index.toml                         # papers and books catalog
   excerpts/                          # curated theorem/lemma excerpts
@@ -73,14 +74,14 @@ library/
   cache/                             # git-ignored page text caches and rendered PNGs
 threads/<thread>/
   thread.toml                        # title, research question, mode, tools
-  conventions.toml                   # thread symbols, source_notation, KaTeX macros
+  conventions.toml                   # thread symbols/overrides, source_notation, KaTeX macros
   sources.toml                       # optional thread-local source overrides
   routes.toml                        # active, parked, dead_end, and succeeded routes
-  claims/                            # atomic claim cards (+++ TOML frontmatter +++)
-  checks/                            # Python / Sage / Lean 4 scripts bound to claims
+  cards/                             # atomic cards (kind = claim | definition | example)
+  checks/                            # Python / Sage / Lean 4 scripts bound to cards
   formal/                            # optional Lean 4 files (hybrid and formal modes)
   notes/scratch.md                   # free-form scratchpad outside the Merkle hash
-.evidence/                           # CLI-owned JSON receipts (never edit by hand)
+.evidence/                           # CLI-owned JSON receipts & statement locks (never edit by hand)
 ```
 
 `.gitignore` ignores `.direnv/`, `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts — **not** `.claude/` or `.agents/`. Collaborators get the exact same skills and hooks on `git clone`.

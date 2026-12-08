@@ -6,7 +6,7 @@ Because an `autocrank` workspace is plain files in Git, collaborators have three
 
 ## 1. Static offline HTML bundle (zero server)
 
-Export the entire workspace (all threads, claim cards, conventions, routes, scratch notes, library excerpts, compiled thread PDFs, and bundled offline KaTeX/CSS/fonts) to a static directory:
+Export the entire workspace (all threads, cards, interactive single-thread and workspace-wide Crank Boards, two-tier conventions, routes, scratch notes, library excerpts, compiled thread PDFs, and bundled offline KaTeX/CSS/fonts) to a static directory:
 
 ```bash
 autocrank export --out ./site
@@ -42,7 +42,7 @@ What `--read-only` + server middleware enforce:
 
 ## 3. Shared Git repository
 
-Commit `project.toml`, `flake.nix` / `.envrc` (if using Nix), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `threads/`, `library/index.toml`, `library/excerpts/`, and `.evidence/` to Git.
+Commit `project.toml`, root `conventions.toml` (if used), `flake.nix` / `.envrc` (if using Nix), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `threads/`, `library/index.toml`, `library/excerpts/`, and `.evidence/` to Git.
 
 Do **not** commit `.direnv/`, `library/blobs/`, or `library/cache/` (already in `.gitignore`). When a collaborator clones the repository, they re-hydrate arXiv papers and direct PDF URLs in one command:
 
