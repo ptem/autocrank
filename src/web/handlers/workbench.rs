@@ -575,10 +575,13 @@ pub async fn run_referee_handler(
             let _guard = state_bg.evidence_lock.lock().await;
             if let Some(st) = eval_pre.states.get(&claim_bg) {
                 let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
-                ev.referee = Some(RefereeRecord {
+                ev.record_referee_pass(RefereeRecord {
                     verdict: RefereeVerdict::Gap,
                     claim_hash: st.merkle_hash.clone(),
                     reviewer: "precheck:deterministic".into(),
+                    driver: None,
+                    model: None,
+                    effort: None,
                     notes,
                     recorded_at: Utc::now(),
                     check_file_hashes: check_hashes_pre,
@@ -662,10 +665,13 @@ pub async fn run_referee_handler(
                         .get(&claim_bg)
                         .is_some_and(|st| st.merkle_hash != prompt_merkle_hash);
                     let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
-                    ev.referee = Some(RefereeRecord {
+                    ev.record_referee_pass(RefereeRecord {
                         verdict,
                         claim_hash: prompt_merkle_hash.clone(),
                         reviewer: format!("driver:{driver_bg}"),
+                        driver: Some(driver_bg.clone()),
+                        model: inv.model.clone().or_else(|| model_bg.clone()),
+                        effort: Some(eff_level.as_str().to_string()),
                         notes: notes.clone(),
                         recorded_at: Utc::now(),
                         check_file_hashes: check_hashes_pre,
@@ -688,10 +694,20 @@ pub async fn run_referee_handler(
                             ),
                         );
                     }
+                    let gov = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
+                    let pass_cnt = ev.all_referee_passes().len();
+                    let pass_note = if pass_cnt > 1 {
+                        format!(" (governing={gov} across {pass_cnt} passes)")
+                    } else {
+                        String::new()
+                    };
                     append_job_line(
                         &state_bg,
                         &jid_bg,
-                        format!("[referee] verdict={verdict} bound to {short}"),
+                        format!(
+                            "[referee] verdict={verdict} bound to {short}{pass_note} [effort={eff_level}, {}ms]",
+                            inv.wall_ms
+                        ),
                     );
                     for line in notes.lines().take(25) {
                         append_job_line(&state_bg, &jid_bg, format!("  {line}"));
@@ -945,10 +961,13 @@ pub async fn record_referee_handler(
     let claim_hash = eval.states[&claim].merkle_hash.clone();
     let check_file_hashes = current_check_file_hashes(td, doc);
     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-    ev.referee = Some(RefereeRecord {
+    ev.record_referee_pass(RefereeRecord {
         verdict,
         claim_hash,
         reviewer: form.reviewer.trim().to_string(),
+        driver: None,
+        model: None,
+        effort: None,
         notes,
         recorded_at: Utc::now(),
         check_file_hashes,

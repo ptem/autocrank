@@ -254,7 +254,42 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
         "expected Falsified after demotion, got:\n{st_fail}"
     );
 
-    // Clean PASS upgrades state to Refereed (PASS)
+    // Second opinion PASS on the SAME unmodified hash must NOT erase an unresolved FAIL!
+    let ref_second_same_hash = run_ac(
+        root,
+        &[
+            "referee",
+            "run",
+            "main",
+            "gap-bound",
+            "--driver",
+            "mock-pass",
+        ],
+    );
+    assert!(ref_second_same_hash.status.success());
+    let ref_second_out = String::from_utf8_lossy(&ref_second_same_hash.stdout);
+    assert!(
+        ref_second_out.contains("governing=FAIL (2 passes)"),
+        "expected conservative multi-verdict governing=FAIL, got:\n{ref_second_out}"
+    );
+    let st_still_fail = String::from_utf8_lossy(&run_ac(root, &["status"]).stdout).to_string();
+    assert!(
+        st_still_fail.contains("Falsified"),
+        "PASS second opinion on unchanged hash must keep Falsified, got:\n{st_still_fail}"
+    );
+
+    // Fix the proof (producing a new Merkle hash), re-run check, and re-referee -> Refereed pass
+    let claim_path = root.join("threads/main/cards/gap-bound.md");
+    let fixed = fs::read_to_string(&claim_path).unwrap().replace(
+        "Cauchy-Schwarz.",
+        "Cauchy-Schwarz (sign checked explicitly).",
+    );
+    fs::write(&claim_path, fixed).unwrap();
+    assert!(
+        run_ac(root, &["run-check", "main", "gap-bound"])
+            .status
+            .success()
+    );
     let ref_ok = run_ac(
         root,
         &[
@@ -270,11 +305,10 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
     let st_pass = String::from_utf8_lossy(&run_ac(root, &["status"]).stdout).to_string();
     assert!(
         st_pass.contains("Refereed pass"),
-        "expected Refereed pass, got:\n{st_pass}"
+        "expected Refereed pass on fixed revision, got:\n{st_pass}"
     );
 
     // 5. Editing `## Notes` preserves hash & verdict; editing `## Statement` marks Stale
-    let claim_path = root.join("threads/main/cards/gap-bound.md");
     let orig = fs::read_to_string(&claim_path).unwrap();
     fs::write(
         &claim_path,

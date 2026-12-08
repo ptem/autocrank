@@ -767,6 +767,7 @@ pub fn render_claim_workbench(
             RefereeVerdict::Gap => "warning",
             RefereeVerdict::Fail => "error",
         };
+        let passes = ev.map(|e| e.all_referee_passes()).unwrap_or_default();
         let verdict_heading = if r.is_precheck() {
             if st.referee_gap_waived {
                 "Pre-check blocked (waived)".to_string()
@@ -775,18 +776,49 @@ pub fn render_claim_workbench(
             }
         } else if st.referee_gap_waived {
             format!("Verdict: {} (waived)", r.verdict)
+        } else if passes.len() > 1 {
+            format!("Governing: {} ({} passes)", r.verdict, passes.len())
         } else {
             format!("Verdict: {}", r.verdict)
         };
-        ref_html.push_str(&format!(
-            r#"<div class="rr-verdict-head">
+        if passes.len() > 1 {
+            ref_html.push_str(&format!(
+                r#"<div class="rr-verdict-head">
+  <span class="rr-status-inline {v_cls}"><span class="rr-dot {v_cls}"></span>{verdict_heading}</span>
+  <span class="small muted">strictest wins</span>
+</div>"#
+            ));
+            for (idx, p) in passes.iter().enumerate() {
+                let p_cls = match p.verdict {
+                    RefereeVerdict::Pass => "success",
+                    RefereeVerdict::Gap => "warning",
+                    RefereeVerdict::Fail => "error",
+                };
+                ref_html.push_str(&format!(
+                    r#"<div class="rr-subform">
+  <div class="rr-verdict-head">
+    <span class="rr-status-inline {p_cls}"><span class="rr-dot {p_cls}"></span>Pass #{n}: {v}</span>
+    <span class="small muted">{meta}</span>
+  </div>
+  <div class="rr-verdict-notes">{notes}</div>
+</div>"#,
+                    n = idx + 1,
+                    v = p.verdict,
+                    meta = escape_html(&p.meta_summary()),
+                    notes = escape_html(&p.notes),
+                ));
+            }
+        } else {
+            ref_html.push_str(&format!(
+                r#"<div class="rr-verdict-head">
   <span class="rr-status-inline {v_cls}"><span class="rr-dot {v_cls}"></span>{verdict_heading}</span>
   <span class="small muted">{}</span>
 </div>
 <div class="rr-verdict-notes">{}</div>"#,
-            escape_html(&r.reviewer),
-            escape_html(&r.notes)
-        ));
+                escape_html(&r.meta_summary()),
+                escape_html(&r.notes)
+            ));
+        }
     } else {
         let msg = if doc.frontmatter.kind == CardKind::Definition {
             "Definitions do not require a referee pass."
@@ -867,8 +899,59 @@ pub fn render_claim_workbench(
             } else {
                 "Optional sign-off note"
             };
+            let runnable_for_so = runnable_drivers(drivers);
+            let second_opinion_html = if st.referee_current && !runnable_for_so.is_empty() {
+                let last_drv = ref_rec
+                    .and_then(|r| r.driver.as_deref())
+                    .or(effective_ref_driver.as_deref())
+                    .unwrap_or("");
+                let preferred_alt = runnable_for_so
+                    .iter()
+                    .find(|(n, _)| *n != last_drv)
+                    .map(|(n, _)| *n)
+                    .unwrap_or(last_drv);
+                let mut so_opts = String::new();
+                for (name, cfg) in &runnable_for_so {
+                    let sel = if *name == preferred_alt {
+                        " selected"
+                    } else {
+                        ""
+                    };
+                    let kind_lbl = match cfg {
+                        DriverConfig::Cli { .. } => "CLI",
+                        DriverConfig::OpenAiCompat { .. } => "API/local",
+                        DriverConfig::Anthropic { .. } => "API",
+                    };
+                    so_opts.push_str(&format!(
+                        r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
+                        n = escape_html(name)
+                    ));
+                }
+                let def_eff = crate::settings::load_effective_settings(ws).default_referee_effort;
+                format!(
+                    r#"<details class="rr-subform">
+  <summary>Get second opinion</summary>
+  <form method="post" action="/t/{slug}/c/{cid}/run-referee" class="form-stack">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select name="driver" aria-label="Second opinion driver">{so_opts}</select>
+    <input type="text" name="model" placeholder="Model override (optional, e.g. opus, o3)" />
+    <select name="effort" aria-label="Second opinion effort">
+      <option value="">Effort: default ({def_eff})</option>
+      <option value="low">low</option>
+      <option value="medium">medium</option>
+      <option value="high">high</option>
+      <option value="max">max</option>
+    </select>
+    <button type="submit">Run second opinion</button>
+  </form>
+</details>"#,
+                    csrf = escape_html(csrf_token),
+                )
+            } else {
+                String::new()
+            };
             ref_html.push_str(&format!(
-                r#"<details class="rr-subform">
+                r#"{second_opinion_html}<details class="rr-subform">
   <summary><strong>Verify (human sign-off)</strong></summary>
   {warn_box}
   <form method="post" action="/t/{slug}/c/{cid}/verify" class="form-stack">

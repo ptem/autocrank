@@ -199,7 +199,7 @@ enum Commands {
     },
     /// Export a self-contained prompt packet for HITL paste or piping into an agent CLI
     Prompt {
-        /// Role: scout | falsify | develop | referee
+        /// Role: scout | falsify | develop | fix | referee
         role: String,
         thread: String,
         claim: Option<String>,
@@ -1016,17 +1016,27 @@ async fn main() -> Result<()> {
                         .clone();
                     let check_file_hashes = current_check_file_hashes(td, doc);
                     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                    ev.referee = Some(RefereeRecord {
+                    ev.record_referee_pass(RefereeRecord {
                         verdict: v,
                         claim_hash: claim_hash.clone(),
                         reviewer,
+                        driver: None,
+                        model: None,
+                        effort: None,
                         notes: parsed_notes,
                         recorded_at: Utc::now(),
                         check_file_hashes,
                     });
                     ws.save_evidence(&thread, &claim, &ev)?;
+                    let gov = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(v);
+                    let pass_cnt = ev.all_referee_passes().len();
+                    let pass_note = if pass_cnt > 1 {
+                        format!(" (governing={gov} across {pass_cnt} passes)")
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "Recorded referee verdict `{v}` for `{thread}/{claim}` on hash {}",
+                        "Recorded referee verdict `{v}` for `{thread}/{claim}` on hash {}{pass_note}",
                         &claim_hash[..7.min(claim_hash.len())]
                     );
                 }
@@ -1059,10 +1069,13 @@ async fn main() -> Result<()> {
                     if !skip_prechecks && pre.has_blockers() {
                         let notes = pre.format_blocker_notes();
                         let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                        ev.referee = Some(RefereeRecord {
+                        ev.record_referee_pass(RefereeRecord {
                             verdict: RefereeVerdict::Gap,
                             claim_hash: claim_hash.clone(),
                             reviewer: "precheck:deterministic".into(),
+                            driver: None,
+                            model: None,
+                            effort: None,
                             notes: notes.clone(),
                             recorded_at: Utc::now(),
                             check_file_hashes,
@@ -1103,22 +1116,32 @@ async fn main() -> Result<()> {
                         eprintln!("[warn] {w}");
                     }
                     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                    ev.referee = Some(RefereeRecord {
+                    ev.record_referee_pass(RefereeRecord {
                         verdict: v,
                         claim_hash: claim_hash.clone(),
                         reviewer: format!("driver:{driver_name}"),
+                        driver: Some(driver_name.clone()),
+                        model: inv.model.clone(),
+                        effort: Some(eff_level.as_str().to_string()),
                         notes: notes.clone(),
                         recorded_at: Utc::now(),
                         check_file_hashes,
                     });
                     ws.save_evidence(&thread, &claim, &ev)?;
+                    let gov = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(v);
+                    let pass_cnt = ev.all_referee_passes().len();
+                    let pass_note = if pass_cnt > 1 {
+                        format!(" | governing={gov} ({pass_cnt} passes)")
+                    } else {
+                        String::new()
+                    };
                     let model_tag = inv
                         .model
                         .as_deref()
                         .map(|m| format!(", model={m}"))
                         .unwrap_or_default();
                     println!(
-                        "Referee ({driver_name}, {}, effort={eff_level}{model_tag}, {}ms) verdict: {v} on {}\n{notes}",
+                        "Referee ({driver_name}, {}, effort={eff_level}{model_tag}, {}ms) verdict: {v} on {}{pass_note}\n{notes}",
                         inv.harness,
                         inv.wall_ms,
                         &claim_hash[..7]

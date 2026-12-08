@@ -1674,6 +1674,9 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
                 verdict: RefereeVerdict::Gap,
                 claim_hash: h_math,
                 reviewer: "driver:claude-code".into(),
+                driver: Some("claude-code".into()),
+                model: None,
+                effort: None,
                 notes: "Summary line.\nGaps: (1) Descent modulo Delta_L is unproved.\nUnused hypotheses: none.".into(),
                 recorded_at: chrono::Utc::now(),
                 check_file_hashes: std::collections::BTreeMap::new(),
@@ -1690,6 +1693,9 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
                 verdict: RefereeVerdict::Gap,
                 claim_hash: h_pre,
                 reviewer: "precheck:deterministic".into(),
+                driver: None,
+                model: None,
+                effort: None,
                 notes: "Deterministic pre-check blocked referee run before invoking LLM:\n- [HANDWAVE_PHRASE] Proof uses \"by a standard argument\".".into(),
                 recorded_at: chrono::Utc::now(),
                 check_file_hashes: std::collections::BTreeMap::new(),
@@ -1881,6 +1887,9 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
                 verdict: RefereeVerdict::Fail,
                 claim_hash: h_fail,
                 reviewer: "driver:claude-code".into(),
+                driver: Some("claude-code".into()),
+                model: None,
+                effort: None,
                 notes: "Critical errors: Counterexample at n=2.".into(),
                 recorded_at: chrono::Utc::now(),
                 check_file_hashes: std::collections::BTreeMap::new(),
@@ -2059,4 +2068,108 @@ async fn wikilinks_render_across_workbench_notes_routes_and_live_preview() {
     .unwrap();
     assert!(prev_html.contains(r#"href="/t/t1/c/base-lem""#));
     assert!(prev_html.contains(">Base Lemma</a>"));
+}
+
+#[tokio::test]
+async fn second_opinion_multi_verdict_and_effort_settings_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "so-demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Second opinion target", CardKind::Claim).unwrap();
+    fs::write(
+        root.join("drivers.toml"),
+        "[drivers.sh-a]\nkind = \"cli\"\ncmd = [\"sh\"]\nstdin_prompt = true\n\n[drivers.sh-b]\nkind = \"cli\"\ncmd = [\"sh\"]\nstdin_prompt = true\n",
+    )
+    .unwrap();
+
+    let ws = Workspace::load(root).unwrap();
+    let h = evaluate_workspace(&ws).threads["t1"].states["c1"]
+        .merkle_hash
+        .clone();
+    let mut ev = EvidenceFile::default();
+    let t0 = chrono::Utc::now();
+    ev.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Pass,
+        claim_hash: h.clone(),
+        reviewer: "driver:sh-a".into(),
+        driver: Some("sh-a".into()),
+        model: Some("sonnet".into()),
+        effort: Some("high".into()),
+        notes: "Initial pass clean.".into(),
+        recorded_at: t0,
+        check_file_hashes: std::collections::BTreeMap::new(),
+    });
+    ev.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Gap,
+        claim_hash: h,
+        reviewer: "driver:sh-b".into(),
+        driver: Some("sh-b".into()),
+        model: Some("opus".into()),
+        effort: Some("max".into()),
+        notes: "Gaps: Boundary case p=2 omitted.".into(),
+        recorded_at: t0 + chrono::Duration::seconds(5),
+        check_file_hashes: std::collections::BTreeMap::new(),
+    });
+    ws.save_evidence("t1", "c1", &ev).unwrap();
+
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
+    let app = build_router(st);
+
+    let r_wb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wb.status(), StatusCode::OK);
+    let wb_html = String::from_utf8(
+        r_wb.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(wb_html.contains("Governing: GAP (2 passes)"));
+    assert!(wb_html.contains("Pass #1: PASS"));
+    assert!(wb_html.contains("Pass #2: GAP"));
+    assert!(wb_html.contains("opus · effort=max"));
+    assert!(wb_html.contains("Get second opinion"));
+    assert!(wb_html.contains("Run second opinion"));
+
+    let r_set = app
+        .oneshot(
+            Request::builder()
+                .uri("/settings?t=t1&section=local&scope=repo")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_set.status(), StatusCode::OK);
+    let set_html = String::from_utf8(
+        r_set
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(set_html.contains("Default blind referee effort"));
+    assert!(set_html.contains(r#"name="default_referee_effort""#));
+    assert!(set_html.contains(r#"name="default_dev_effort""#));
 }

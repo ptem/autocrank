@@ -631,6 +631,7 @@ pub enum PromptRole {
     Scout,
     Falsify,
     Develop,
+    Fix,
     Referee,
 }
 
@@ -640,8 +641,9 @@ impl PromptRole {
             "scout" => Ok(Self::Scout),
             "falsify" => Ok(Self::Falsify),
             "develop" => Ok(Self::Develop),
+            "fix" | "fixer" => Ok(Self::Fix),
             "referee" => Ok(Self::Referee),
-            _ => bail!("unknown role `{s}` (expected scout | falsify | develop | referee)"),
+            _ => bail!("unknown role `{s}` (expected scout | falsify | develop | fix | referee)"),
         }
     }
 }
@@ -674,34 +676,63 @@ pub fn compose_prompt(
         thread.config.mode
     ));
 
+    if role == PromptRole::Fix && claim_id.is_none() {
+        bail!("prompt role `fix` requires a target `<claim>` id");
+    }
+
     let eff_convs = ws.effective_conventions(thread_slug);
+    let linked_convs: Option<BTreeSet<&str>> = if role == PromptRole::Fix
+        && let Some(cid) = claim_id
+        && let Some(cl) = thread.claims.get(cid)
+        && !cl.frontmatter.conventions.is_empty()
+    {
+        Some(
+            cl.frontmatter
+                .conventions
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        )
+    } else {
+        None
+    };
     if !eff_convs.is_empty() {
-        out.push_str("## Conventions (do not deviate silently)\n");
-        for (k, (cv, is_shared, shadows)) in &eff_convs {
-            let scope = if *is_shared {
-                " [shared]"
-            } else if *shadows {
-                " [overrides shared]"
-            } else {
-                ""
-            };
-            let src = cv
-                .source_notation
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| format!(" [source notation: {}]", s.trim()))
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "- `{k}` ({}): {}{scope}{src}\n",
-                cv.symbol, cv.definition
-            ));
+        let filtered: Vec<_> = eff_convs
+            .iter()
+            .filter(|(k, _)| {
+                linked_convs
+                    .as_ref()
+                    .is_none_or(|set| set.contains(k.as_str()))
+            })
+            .collect();
+        if !filtered.is_empty() {
+            out.push_str("## Conventions (do not deviate silently)\n");
+            for (k, (cv, is_shared, shadows)) in filtered {
+                let scope = if *is_shared {
+                    " [shared]"
+                } else if *shadows {
+                    " [overrides shared]"
+                } else {
+                    ""
+                };
+                let src = cv
+                    .source_notation
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(" [source notation: {}]", s.trim()))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- `{k}` ({}): {}{scope}{src}\n",
+                    cv.symbol, cv.definition
+                ));
+            }
+            out.push('\n');
         }
-        out.push('\n');
     }
 
     // Inject bottom-up frontier & route board for exploratory/proving roles, never for Referee
-    // (keep the referee blind to search-history bias).
-    if role != PromptRole::Referee {
+    // (keep the referee blind to search-history bias) and omit frontier bloat for scoped Fix runs.
+    if !matches!(role, PromptRole::Referee | PromptRole::Fix) {
         let frontier = compute_next_frontier(ws, &ws_eval, Some(thread_slug));
         if !frontier.is_empty() {
             out.push_str("## Next unblocked frontier (work bottom-up)\n");
@@ -924,7 +955,7 @@ pub fn compose_prompt(
                         ));
                     }
                 }
-                if role == PromptRole::Referee {
+                if matches!(role, PromptRole::Referee | PromptRole::Fix) {
                     match safe_join(&thread.dir, &spec.path)
                         .and_then(|p| Ok(fs::read_to_string(p)?))
                     {
@@ -949,24 +980,32 @@ pub fn compose_prompt(
             out.push('\n');
         }
 
-        // Inject prior referee bug report into Develop/Falsify prompts so revisions address it.
+        // Inject prior referee bug report(s) into Fix/Develop/Falsify prompts so revisions address all findings.
         if let Some(ev) = ev_opt
-            && matches!(role, PromptRole::Develop | PromptRole::Falsify)
-            && let Some(ref r) = ev.referee
-            && r.verdict != RefereeVerdict::Pass
+            && matches!(
+                role,
+                PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify
+            )
         {
-            let fresh = if r.claim_hash == st.merkle_hash {
-                "current hash"
-            } else {
-                "prior hash"
-            };
-            out.push_str(&format!(
-                "### Prior referee bug report ({} by {}, {})\n{}\n\n",
-                r.verdict,
-                r.reviewer,
-                fresh,
-                r.notes.trim()
-            ));
+            let non_pass: Vec<&RefereeRecord> = ev
+                .all_referee_passes()
+                .into_iter()
+                .filter(|r| r.verdict != RefereeVerdict::Pass)
+                .collect();
+            for r in non_pass {
+                let fresh = if r.claim_hash == st.merkle_hash {
+                    "current hash"
+                } else {
+                    "prior hash"
+                };
+                out.push_str(&format!(
+                    "### Prior referee bug report ({} by {}, {})\n{}\n\n",
+                    r.verdict,
+                    r.meta_summary(),
+                    fresh,
+                    r.notes.trim()
+                ));
+            }
         }
 
         if role == PromptRole::Referee {
@@ -1015,6 +1054,23 @@ pub fn compose_prompt(
                  If you believe a referee item misunderstood a valid step, do NOT blindly rewrite it—add an explicit justification right where the confusion arose so a fresh referee cannot misread it.\n\
                  - If this approach hits a decisive obstruction, log it as a `dead_end` in `routes.toml` instead of papering over the gap.\n",
             );
+        }
+        PromptRole::Fix => {
+            let cid = claim_id.unwrap_or("<claim>");
+            out.push_str(&format!(
+                "## Instructions (Scoped Fixer — Pre-Packed Context)\n\
+                 Everything you need to resolve the referee findings above (the full target card, referee report(s), \
+                 linked conventions, upstream dependency statements, cited excerpts, and numbered check script sources) \
+                 is ALREADY inlined above.\n\
+                 - Do NOT waste turns re-reading `AGENTS.md`, `project.toml`, or running `autocrank context` / `autocrank status`.\n\
+                 - Edit ONLY `threads/{t}/cards/{cid}.md`, its declared `proof_file` (if any), and its bound check script(s) under `threads/{t}/checks/`.\n\
+                 - Do NOT create stray draft, scratch, or summary files under `notes/` or elsewhere in the repository.\n\
+                 - Never edit `.evidence/` and never run `autocrank source verify-excerpt` or set `status = \"verified\"` in `library/excerpts/`. \
+                 If fixing a gap requires an unverified or missing excerpt, add/update it as `draft` and state clearly that repository owner verification is required.\n\
+                 - Fix every genuine mathematical error, gap, or weak/tautological check script. If a referee item misunderstood a valid step, add an explicit justification right where the confusion arose.\n\
+                 - Before finishing, run `autocrank run-check {t} {cid}` (if checks are bound) and `autocrank referee precheck {t} {cid}` to verify zero mechanical blockers.\n",
+                t = thread.slug,
+            ));
         }
         PromptRole::Referee => {
             out.push_str(
@@ -1940,5 +1996,80 @@ mod tests {
         assert_eq!(inv.model.as_deref(), Some("mock-opus"));
         assert!(inv.policy_flags.contains(&"parse_retry".to_string()));
         assert_eq!(inv.harness, "cli:custom");
+    }
+
+    #[test]
+    fn fix_prompt_prepacks_check_sources_and_all_non_pass_referee_reports_without_frontier() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::add_convention(
+            dir.path(),
+            "t1",
+            "used_sym",
+            "$A$",
+            "Linked convention",
+            None,
+            None,
+        )
+        .unwrap();
+        crate::workspace::add_convention(
+            dir.path(),
+            "t1",
+            "unused_sym",
+            "$B$",
+            "Unlinked convention that should be skipped",
+            None,
+            None,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/checks/test_gap.py"),
+            "assert 1 + 1 == 2\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Target\"\nconventions = [\"used_sym\"]\n[[checks]]\nid = \"py1\"\nkind = \"falsification\"\npath = \"checks/test_gap.py\"\n+++\n\n## Statement\n\nStatement using $A$.\n\n## Proof\n\nDraft proof.\n",
+        )
+        .unwrap();
+        let ws0 = Workspace::load(dir.path()).unwrap();
+        let h = evaluate_workspace(&ws0).threads["t1"].states["c1"]
+            .merkle_hash
+            .clone();
+        let mut ev = EvidenceFile::default();
+        ev.record_referee_pass(RefereeRecord {
+            verdict: RefereeVerdict::Gap,
+            claim_hash: h.clone(),
+            reviewer: "driver:claude-code".into(),
+            driver: Some("claude-code".into()),
+            model: Some("sonnet".into()),
+            effort: Some("high".into()),
+            notes: "Gaps: Check script is tautological.".into(),
+            recorded_at: chrono::Utc::now(),
+            check_file_hashes: BTreeMap::new(),
+        });
+        ev.record_referee_pass(RefereeRecord {
+            verdict: RefereeVerdict::Gap,
+            claim_hash: h,
+            reviewer: "driver:codex-cli".into(),
+            driver: Some("codex-cli".into()),
+            model: Some("o3".into()),
+            effort: Some("high".into()),
+            notes: "Gaps: Boundary case p=2 missing.".into(),
+            recorded_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+            check_file_hashes: BTreeMap::new(),
+        });
+        ws0.save_evidence("t1", "c1", &ev).unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        let fix = compose_prompt(&ws, "t1", Some("c1"), PromptRole::Fix).unwrap();
+        assert!(fix.contains("Scoped Fixer"));
+        assert!(fix.contains("Do NOT waste turns re-reading `AGENTS.md`"));
+        assert!(fix.contains("1 | assert 1 + 1 == 2"));
+        assert!(fix.contains("Check script is tautological."));
+        assert!(fix.contains("Boundary case p=2 missing."));
+        assert!(fix.contains("Linked convention"));
+        assert!(!fix.contains("Unlinked convention that should be skipped"));
+        assert!(!fix.contains("## Next unblocked frontier"));
     }
 }

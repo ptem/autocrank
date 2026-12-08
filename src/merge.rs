@@ -298,12 +298,25 @@ fn referee_eq(a: Option<&RefereeRecord>, b: Option<&RefereeRecord>) -> bool {
             x.verdict == y.verdict
                 && x.claim_hash == y.claim_hash
                 && x.reviewer == y.reviewer
+                && x.driver == y.driver
+                && x.model == y.model
+                && x.effort == y.effort
                 && x.notes == y.notes
                 && x.recorded_at == y.recorded_at
                 && x.check_file_hashes == y.check_file_hashes
         }
         _ => false,
     }
+}
+
+fn referee_passes_eq(a: &EvidenceFile, b: &EvidenceFile) -> bool {
+    let ap = a.all_referee_passes();
+    let bp = b.all_referee_passes();
+    ap.len() == bp.len()
+        && ap
+            .iter()
+            .zip(bp.iter())
+            .all(|(x, y)| referee_eq(Some(x), Some(y)))
 }
 
 fn signoff_eq(a: Option<&HumanSignoff>, b: Option<&HumanSignoff>) -> bool {
@@ -366,52 +379,61 @@ fn pick_check_receipt(
     }
 }
 
-fn pick_referee_record(
-    o: &RefereeRecord,
-    t: &RefereeRecord,
+fn merge_referee_passes(
+    o: &EvidenceFile,
+    t: &EvidenceFile,
     current_merkle_hash: Option<&str>,
-) -> RefereeRecord {
-    let oc = current_merkle_hash.is_some_and(|h| o.claim_hash == h);
-    let tc = current_merkle_hash.is_some_and(|h| t.claim_hash == h);
-    if oc && !tc {
-        return o.clone();
+) -> (Option<RefereeRecord>, Vec<RefereeRecord>) {
+    let mut all: Vec<RefereeRecord> = o
+        .all_referee_passes()
+        .into_iter()
+        .chain(t.all_referee_passes())
+        .cloned()
+        .collect();
+    if all.is_empty() {
+        return (None, Vec::new());
     }
-    if tc && !oc {
-        return t.clone();
-    }
-    if o.claim_hash == t.claim_hash {
-        let os = referee_severity(o.verdict);
-        let ts = referee_severity(t.verdict);
-        if os > ts {
-            return o.clone();
-        }
-        if ts > os {
-            return t.clone();
-        }
-        // Same hash and same severity: if both found defects with distinct notes, keep both notes.
-        let mut winner = if t.recorded_at > o.recorded_at {
-            t.clone()
-        } else {
-            o.clone()
-        };
-        if o.verdict != RefereeVerdict::Pass && o.notes.trim() != t.notes.trim() {
-            let other = if t.recorded_at > o.recorded_at { o } else { t };
-            if !other.notes.trim().is_empty() && !winner.notes.contains(other.notes.trim()) {
-                winner.notes = format!(
-                    "{}\n\n--- Additional concurrent referee notes ({}) ---\n{}",
-                    winner.notes.trim(),
-                    other.reviewer,
-                    other.notes.trim()
-                );
-            }
-        }
-        return winner;
-    }
-    if t.recorded_at > o.recorded_at {
-        t.clone()
+
+    let target_hash = if let Some(cur) = current_merkle_hash
+        && all.iter().any(|p| p.claim_hash == cur)
+    {
+        cur.to_string()
     } else {
-        o.clone()
+        all.iter()
+            .max_by_key(|p| p.recorded_at)
+            .map(|p| p.claim_hash.clone())
+            .unwrap_or_default()
+    };
+
+    all.retain(|p| p.claim_hash == target_hash);
+    if all.iter().any(|p| !p.is_precheck()) {
+        all.retain(|p| !p.is_precheck());
     }
+    all.sort_by_key(|p| p.recorded_at);
+    let mut deduped: Vec<RefereeRecord> = Vec::new();
+    for pass in all {
+        if !deduped
+            .iter()
+            .any(|existing| referee_eq(Some(existing), Some(&pass)))
+        {
+            deduped.push(pass);
+        }
+    }
+
+    let governing = deduped
+        .iter()
+        .max_by(|a, b| {
+            referee_severity(a.verdict)
+                .cmp(&referee_severity(b.verdict))
+                .then_with(|| a.recorded_at.cmp(&b.recorded_at))
+        })
+        .cloned();
+    let stored_passes = if deduped.len() > 1 {
+        deduped
+    } else {
+        Vec::new()
+    };
+    (governing, stored_passes)
 }
 
 fn pick_human_signoff(
@@ -454,6 +476,7 @@ pub fn merge_evidence_3way(
     let ev_eq = |a: &EvidenceFile, c: &EvidenceFile| -> bool {
         a.locked_statement_hash == c.locked_statement_hash
             && referee_eq(a.referee.as_ref(), c.referee.as_ref())
+            && referee_passes_eq(a, c)
             && signoff_eq(a.human_signoff.as_ref(), c.human_signoff.as_ref())
             && a.checks.len() == c.checks.len()
             && a.checks
@@ -511,18 +534,17 @@ pub fn merge_evidence_3way(
         }
     }
 
-    // 2. Merge `referee`.
-    let merged_referee = if referee_eq(o.referee.as_ref(), t.referee.as_ref()) {
-        o.referee.clone()
-    } else if referee_eq(o.referee.as_ref(), b.referee.as_ref()) {
-        t.referee.clone()
-    } else if referee_eq(t.referee.as_ref(), b.referee.as_ref()) {
-        o.referee.clone()
-    } else if let (Some(or), Some(tr)) = (&o.referee, &t.referee) {
-        Some(pick_referee_record(or, tr, current_merkle_hash))
-    } else {
-        o.referee.clone().or_else(|| t.referee.clone())
-    };
+    // 2. Merge `referee` and `referee_passes` (preserving concurrent independent passes conservatively).
+    let (merged_referee, merged_referee_passes) =
+        if referee_eq(o.referee.as_ref(), t.referee.as_ref()) && referee_passes_eq(o, t) {
+            (o.referee.clone(), o.referee_passes.clone())
+        } else if referee_eq(o.referee.as_ref(), b.referee.as_ref()) && referee_passes_eq(o, b) {
+            (t.referee.clone(), t.referee_passes.clone())
+        } else if referee_eq(t.referee.as_ref(), b.referee.as_ref()) && referee_passes_eq(t, b) {
+            (o.referee.clone(), o.referee_passes.clone())
+        } else {
+            merge_referee_passes(o, t, current_merkle_hash)
+        };
 
     // 3. Merge `human_signoff`.
     let merged_signoff = if signoff_eq(o.human_signoff.as_ref(), t.human_signoff.as_ref()) {
@@ -556,6 +578,7 @@ pub fn merge_evidence_3way(
     MergeOutcome::Clean(EvidenceFile {
         checks: merged_checks,
         referee: merged_referee,
+        referee_passes: merged_referee_passes,
         human_signoff: merged_signoff,
         locked_statement_hash: merged_lock,
     })
@@ -707,6 +730,9 @@ mod tests {
             verdict: RefereeVerdict::Pass,
             claim_hash: "H1".into(),
             reviewer: "alice-ref".into(),
+            driver: Some("claude-code".into()),
+            model: Some("sonnet".into()),
+            effort: Some("high".into()),
             notes: "looks good".into(),
             recorded_at: Utc::now() + Duration::seconds(60),
             check_file_hashes: cur_files.clone(),
@@ -720,6 +746,9 @@ mod tests {
             verdict: RefereeVerdict::Gap,
             claim_hash: "H1".into(),
             reviewer: "bob-ref".into(),
+            driver: Some("codex-cli".into()),
+            model: Some("o3".into()),
+            effort: Some("high".into()),
             notes: "Step 3 is missing bound".into(),
             recorded_at: Utc::now(),
             check_file_hashes: cur_files.clone(),
@@ -733,8 +762,12 @@ mod tests {
         // Current (H1, F1) failing check MUST beat newer stale (H1, F0) passing check!
         assert!(!merged.checks["py1"].passed);
         assert_eq!(merged.checks["py1"].file_hash, "F1");
-        // Conservative referee merge: GAP MUST beat newer PASS on identical hash H1!
-        assert_eq!(merged.referee.unwrap().verdict, RefereeVerdict::Gap);
+        // Conservative referee merge: GAP MUST beat newer PASS on identical hash H1, and both passes are preserved!
+        assert_eq!(
+            merged.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Gap
+        );
+        assert_eq!(merged.referee_passes.len(), 2);
 
         // Conflicting statement locks MUST return Conflict!
         let mut lock_a = EvidenceFile {

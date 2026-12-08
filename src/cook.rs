@@ -69,6 +69,134 @@ async fn verify_no_evidence_tampering(worktree: &Path, before_sha: &str) -> Resu
     Ok(())
 }
 
+fn text_has_verified_excerpt_status(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            let k = lhs.trim();
+            let v = rhs
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(|c: char| matches!(c, '"' | '\''));
+            k.eq_ignore_ascii_case("status") && v.eq_ignore_ascii_case("verified")
+        } else {
+            false
+        }
+    })
+}
+
+/// Ensure an unattended agent subprocess never marked a `library/excerpts/*.md` file `status = "verified"`.
+async fn verify_no_excerpt_self_verification(worktree: &Path, before_sha: &str) -> Result<()> {
+    let uncommitted = run_git(
+        worktree,
+        &["status", "--porcelain", "--", "library/excerpts"],
+    )
+    .await
+    .unwrap_or_default();
+    let committed = run_git(
+        worktree,
+        &["diff", "--name-only", before_sha, "--", "library/excerpts"],
+    )
+    .await
+    .unwrap_or_default();
+    let mut touched = std::collections::BTreeSet::new();
+    for line in uncommitted.lines() {
+        if line.len() > 3 {
+            touched.insert(line[3..].trim().to_string());
+        }
+    }
+    for line in committed.lines() {
+        if !line.trim().is_empty() {
+            touched.insert(line.trim().to_string());
+        }
+    }
+    for rel in touched {
+        if !rel.ends_with(".md") {
+            continue;
+        }
+        let abs = worktree.join(&rel);
+        let Ok(now_text) = tokio::fs::read_to_string(&abs).await else {
+            continue;
+        };
+        if !text_has_verified_excerpt_status(&now_text) {
+            continue;
+        }
+        let before_verified = run_git(worktree, &["show", &format!("{before_sha}:{rel}")])
+            .await
+            .ok()
+            .is_some_and(|old| text_has_verified_excerpt_status(&old));
+        if !before_verified {
+            let _ = run_git(worktree, &["checkout", before_sha, "--", &rel]).await;
+            bail!(
+                "agent attempted to mark excerpt `{rel}` as `status = \"verified\"` (human-only gate; reverted and halted)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Identify changed/untracked paths outside the expected scope of a single-card cook step
+/// (e.g. stray draft files dropped into `notes/` or unrelated cards).
+pub fn detect_out_of_scope_files(
+    changed_paths: &[String],
+    thread: &str,
+    claim: &str,
+    declared_check_paths: &[String],
+    proof_file: Option<&str>,
+) -> Vec<String> {
+    let target_card = format!("threads/{thread}/cards/{claim}.md");
+    let checks_prefix = format!("threads/{thread}/checks/");
+    let routes_path = format!("threads/{thread}/routes.toml");
+    let thread_conv = format!("threads/{thread}/conventions.toml");
+    let proof_rel =
+        proof_file.map(|pf| format!("threads/{thread}/{}", pf.trim_start_matches("./")));
+    let check_rels: Vec<String> = declared_check_paths
+        .iter()
+        .map(|p| format!("threads/{thread}/{}", p.trim_start_matches("./")))
+        .collect();
+
+    changed_paths
+        .iter()
+        .filter(|raw| {
+            let p = raw.trim().trim_start_matches("./");
+            if p.is_empty() {
+                return false;
+            }
+            let in_scope = p == target_card
+                || p.starts_with(&checks_prefix)
+                || check_rels.iter().any(|cp| cp == p)
+                || proof_rel.as_deref() == Some(p)
+                || p == routes_path
+                || p == thread_conv
+                || p == "conventions.toml"
+                || p.starts_with("library/excerpts/");
+            !in_scope
+        })
+        .cloned()
+        .collect()
+}
+
+async fn list_porcelain_paths(worktree: &Path) -> Vec<String> {
+    let raw = run_git(worktree, &["status", "--porcelain"])
+        .await
+        .unwrap_or_default();
+    raw.lines()
+        .filter_map(|line| {
+            if line.len() <= 3 {
+                return None;
+            }
+            let path = line[3..].trim();
+            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
+            if path.is_empty() {
+                None
+            } else {
+                Some(path.to_string())
+            }
+        })
+        .collect()
+}
+
 /// Run a bounded unattended research loop on an isolated git worktree/branch.
 /// Every `develop` step is strictly followed by deterministic checks + fresh-context `referee`.
 pub async fn run_cook(
@@ -219,6 +347,31 @@ pub async fn run_cook(
                 emit(&log_tx, format!("[warn] {w}"));
             }
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
+            verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
+            let changed = list_porcelain_paths(&wt_dir).await;
+            let card_doc = &ws.threads[&opts.thread].claims[&target_claim];
+            let check_paths: Vec<String> = card_doc
+                .frontmatter
+                .checks
+                .iter()
+                .map(|c| c.path.clone())
+                .collect();
+            let stray = detect_out_of_scope_files(
+                &changed,
+                &opts.thread,
+                &target_claim,
+                &check_paths,
+                card_doc.frontmatter.proof_file.as_deref(),
+            );
+            if !stray.is_empty() {
+                emit(
+                    &log_tx,
+                    format!(
+                        "[cook] [warn] falsify step touched out-of-scope file(s): {}",
+                        stray.join(", ")
+                    ),
+                );
+            }
             let _ = run_git(&wt_dir, &["add", "-A"]).await;
             let _ = run_git(
                 &wt_dir,
@@ -287,19 +440,28 @@ pub async fn run_cook(
             continue;
         }
 
-        // 2. Develop step (if RefereeGap or Stale)
+        // 2. Scoped fix (if RefereeGap) or develop step (if Stale)
         let before_develop_hash = eval.states[&target_claim].merkle_hash.clone();
         if matches!(
             cur_state,
             EpistemicState::RefereeGap | EpistemicState::Stale
         ) {
+            let role = if cur_state == EpistemicState::RefereeGap {
+                PromptRole::Fix
+            } else {
+                PromptRole::Develop
+            };
+            let role_lbl = if role == PromptRole::Fix {
+                "fix"
+            } else {
+                "develop"
+            };
             emit(
                 &log_tx,
-                format!("[cook] invoking develop ({}) ...", opts.dev_driver),
+                format!("[cook] invoking {role_lbl} ({}) ...", opts.dev_driver),
             );
             let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
-            let prompt =
-                compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Develop)?;
+            let prompt = compose_prompt(&ws, &opts.thread, Some(&target_claim), role)?;
             let dev_opts = InvokeOptions {
                 role: DriverRole::Dev,
                 model: opts.dev_model.clone(),
@@ -316,6 +478,31 @@ pub async fn run_cook(
                 emit(&log_tx, format!("[warn] {w}"));
             }
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
+            verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
+            let changed = list_porcelain_paths(&wt_dir).await;
+            let card_doc = &ws.threads[&opts.thread].claims[&target_claim];
+            let check_paths: Vec<String> = card_doc
+                .frontmatter
+                .checks
+                .iter()
+                .map(|c| c.path.clone())
+                .collect();
+            let stray = detect_out_of_scope_files(
+                &changed,
+                &opts.thread,
+                &target_claim,
+                &check_paths,
+                card_doc.frontmatter.proof_file.as_deref(),
+            );
+            if !stray.is_empty() {
+                emit(
+                    &log_tx,
+                    format!(
+                        "[cook] [warn] {role_lbl} step touched out-of-scope file(s): {}",
+                        stray.join(", ")
+                    ),
+                );
+            }
             let _ = run_git(&wt_dir, &["add", "-A"]).await;
             let _ = run_git(
                 &wt_dir,
@@ -416,10 +603,13 @@ pub async fn run_cook(
                 .get(&target_claim)
                 .cloned()
                 .unwrap_or_default();
-            ev.referee = Some(RefereeRecord {
+            ev.record_referee_pass(RefereeRecord {
                 verdict: RefereeVerdict::Gap,
                 claim_hash,
                 reviewer: "precheck:deterministic".into(),
+                driver: None,
+                model: None,
+                effort: None,
                 notes,
                 recorded_at: Utc::now(),
                 check_file_hashes: ref_check_hashes,
@@ -493,10 +683,13 @@ pub async fn run_cook(
             .get(&target_claim)
             .cloned()
             .unwrap_or_default();
-        ev.referee = Some(RefereeRecord {
+        ev.record_referee_pass(RefereeRecord {
             verdict,
             claim_hash,
             reviewer: format!("driver:{}", opts.referee_driver),
+            driver: Some(opts.referee_driver.clone()),
+            model: ref_inv.model.clone().or_else(|| opts.referee_model.clone()),
+            effort: Some(opts.referee_effort.as_str().to_string()),
             notes: notes.clone(),
             recorded_at: Utc::now(),
             check_file_hashes: ref_check_hashes,
@@ -562,4 +755,37 @@ pub async fn run_cook(
         ),
     );
     Ok(branch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_stray_out_of_scope_files_while_allowing_card_and_checks() {
+        let changed = vec![
+            "threads/main/cards/c1.md".to_string(),
+            "threads/main/checks/test_c1.py".to_string(),
+            "threads/main/notes/stray_draft.md".to_string(),
+            "threads/main/cards/other.md".to_string(),
+            "threads/main/routes.toml".to_string(),
+            "library/excerpts/kott5/lem-1.md".to_string(),
+            "tmp_scratch.txt".to_string(),
+        ];
+        let stray = detect_out_of_scope_files(
+            &changed,
+            "main",
+            "c1",
+            &["checks/test_c1.py".to_string()],
+            None,
+        );
+        assert_eq!(
+            stray,
+            vec![
+                "threads/main/notes/stray_draft.md".to_string(),
+                "threads/main/cards/other.md".to_string(),
+                "tmp_scratch.txt".to_string(),
+            ]
+        );
+    }
 }
