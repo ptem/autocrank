@@ -4192,6 +4192,24 @@ pub struct SyncWebReport {
     pub changelog: crate::sync::SyncChangelog,
 }
 
+fn render_inline_code(s: &str) -> String {
+    let parts: Vec<&str> = s.split('`').collect();
+    if parts.len() < 3 || parts.len().is_multiple_of(2) {
+        return escape_html(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for (idx, part) in parts.iter().enumerate() {
+        if idx % 2 == 1 {
+            out.push_str("<code>");
+            out.push_str(&escape_html(part));
+            out.push_str("</code>");
+        } else {
+            out.push_str(&escape_html(part));
+        }
+    }
+    out
+}
+
 /// Conflict-safe standalone `/sync` page. Does NOT require `Workspace::load` to succeed so users
 /// can always resolve conflicts (even in `project.toml`, `thread.toml`, or card frontmatter)
 /// without hitting HTTP 500/404, and omits `/api/version` polling so Sync banners never vanish.
@@ -4221,8 +4239,14 @@ pub fn render_sync_page(
         })
         .unwrap_or_default();
 
+    let suppress_duplicate_pause_report = status.in_merge_conflict
+        && last_report
+            .map(|r| !r.ok && r.headline.starts_with("Sync paused on "))
+            .unwrap_or(false);
+
     let report_html = match last_report {
         None => String::new(),
+        Some(_) if suppress_duplicate_pause_report => String::new(),
         Some(rep) => {
             let tone = if rep.ok { "success" } else { "error" };
             let mut items = String::new();
@@ -4311,7 +4335,7 @@ pub fn render_sync_page(
                         format!(
                             "<li><code>{}</code> — {}</li>",
                             escape_html(p),
-                            escape_html(why)
+                            render_inline_code(why)
                         )
                     })
                     .collect();
@@ -4328,7 +4352,7 @@ pub fn render_sync_page(
   {items}
 </div>"#,
                 if rep.ok { "Synced" } else { "Attention" },
-                escape_html(&rep.headline)
+                render_inline_code(&rep.headline)
             )
         }
     };
@@ -4416,6 +4440,37 @@ pub fn render_sync_page(
         } else {
             r#"<p class="small muted">Choose <strong>Keep mine</strong> / <strong>Keep theirs</strong> below, or ask Claude / Codex to combine both proofs on disk, then click <strong>Finish Sync &amp; Push</strong>.</p>"#
         };
+        let pause_details = if suppress_duplicate_pause_report {
+            let mut extra = String::new();
+            if let Some(rep) = last_report {
+                if !rep.auto_resolved.is_empty() {
+                    extra.push_str(&format!(
+                        r#"<div class="small muted" style="margin-top:6px">Auto-merged bookkeeping files: <code>{}</code></div>"#,
+                        escape_html(&rep.auto_resolved.join(", "))
+                    ));
+                }
+                if !rep.skipped_files.is_empty() {
+                    let sk: String = rep
+                        .skipped_files
+                        .iter()
+                        .take(10)
+                        .map(|(p, why)| {
+                            format!(
+                                "<li><code>{}</code> — {}</li>",
+                                escape_html(p),
+                                render_inline_code(why)
+                            )
+                        })
+                        .collect();
+                    extra.push_str(&format!(
+                        r#"<div style="margin-top:6px"><div class="small muted">Skipped (not auto-staged):</div><ul class="sync-list">{sk}</ul></div>"#
+                    ));
+                }
+            }
+            extra
+        } else {
+            String::new()
+        };
         format!(
             r#"<div class="card sync-card sync-report-error" style="margin-bottom:16px">
   <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
@@ -4435,6 +4490,7 @@ pub fn render_sync_page(
     </div>
   </div>
   {finish_note}
+  {pause_details}
 </div>
 {cards_html}"#,
             conflict_views.len(),
@@ -4481,7 +4537,7 @@ pub fn render_sync_page(
                     format!(
                         "<li><code>{}</code> — {}</li>",
                         escape_html(p),
-                        escape_html(why)
+                        render_inline_code(why)
                     )
                 })
                 .collect();
@@ -4525,6 +4581,12 @@ pub fn render_sync_page(
         )
     };
 
+    let sync_badge = if status.in_merge_conflict {
+        r#" <span class="badge error" style="margin-left:3px;font-size:10px;padding:1px 5px">!</span>"#
+    } else {
+        ""
+    };
+
     format!(
         r#"<!DOCTYPE html>
 <html lang="en" data-theme="{theme_attr}">
@@ -4561,7 +4623,7 @@ pub fn render_sync_page(
           <a href="/">Workbench</a>
           <a href="/graph">Board</a>
           <a href="/library">Library</a>
-          <a href="/sync" class="active">Sync</a>
+          <a href="/sync" class="active">Sync{sync_badge}</a>
         </nav>
       </div>
       <div class="topbar-right small muted tabular">

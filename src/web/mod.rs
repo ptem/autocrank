@@ -166,7 +166,7 @@ async fn security_headers_middleware(
     );
     hdrs.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     hdrs.insert(
         header::X_FRAME_OPTIONS,
@@ -216,10 +216,7 @@ fn verify_mutation(
                     Some(p) => format!("{h}:{p}"),
                     None => h.to_string(),
                 };
-                Some(
-                    state.allowed_hosts.is_empty()
-                        || state.allowed_hosts.iter().any(|a| a == &hp || a == h),
-                )
+                Some(is_host_allowed(&state.allowed_hosts, &hp))
             })
             .unwrap_or(false);
         if !ok {
@@ -3573,7 +3570,7 @@ mod tests {
             .unwrap();
         assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
 
-        // 2. Allowed --allow-host succeeds and emits CSP + nosniff + SAMEORIGIN + no-referrer
+        // 2. Allowed --allow-host succeeds and emits CSP + nosniff + SAMEORIGIN + same-origin Referrer-Policy
         let ok_resp = app
             .clone()
             .oneshot(
@@ -3605,7 +3602,7 @@ mod tests {
                 .headers()
                 .get(header::REFERRER_POLICY)
                 .and_then(|v| v.to_str().ok()),
-            Some("no-referrer")
+            Some("same-origin")
         );
         let csp = ok_resp
             .headers()

@@ -1731,7 +1731,7 @@ html[data-theme="balmer"] .dot-warn    { background: #7d00db; }
 .sync-pre {
   margin: 0;
   padding: 10px 12px;
-  max-height: 360px;
+  max-height: 440px;
   overflow: auto;
   font-size: 12px;
   line-height: 1.45;
