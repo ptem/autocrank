@@ -108,26 +108,28 @@ autocrank serve
 
 Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, or `git push`. After one-time GitHub login (`gh auth login` or SSH key), open the **Sync** tab (`/sync`) in the browser workbench and click **Sync now** — or run `autocrank sync` in the terminal — before starting work and after finishing a card or check.
 
-![Team Sync page in Balmer dark mode after clicking Sync now, showing auto-merged conventions.toml, incoming math changelog with new cards, newly Stale downstream cards, referee pass upgrades, missing local PDF hint, and a skipped raw PDF](./images/sync-changelog.png)
+![Team Sync page in Balmer dark mode after clicking Sync now, showing the flush status bar, clickable math changelog with new cards, Stale transitions, referee pass upgrades, missing local PDF fetch button, and Local vs. Upstream split panes](./images/sync-changelog.png)
 
 ### Reading the `/sync` page
 
-1. **Branch and remote status (`Team Sync` card):** shows your active branch (`branch: main` or your feature branch), `origin connected`, any local workspace files ready to commit, and two optional checkboxes: **Pull only (do not push)** and **Allow broken statement locks (note in commit)**.
-2. **Auto-commit and bookkeeping auto-merge:** `autocrank sync` fetches first (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline/auth errors never leave stray commits. It auto-commits allowlisted workspace changes with a readable math summary (`sync: update cocycles/d4-faithful-example, conventions`) and runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, `routes.toml`, and `sources.toml` (disjoint keys never conflict, even adjacent alphabetically), plus post-merge hash-aware, epistemically conservative merges on `.evidence/<t>/<card>.json` (`Falsified` and `Fail > Gap > Pass` verdicts are never overwritten by stale or weaker runs) and `.evidence/<t>/manuscript-*.json`.
-3. **Incoming math changelog:** summarizes what changed mathematically rather than raw Git hashes:
+1. **Header bar & Git preflight:** shows your branch, remote URL, transport/auth check (`SSH ready`, `HTTPS ready`, or exact auth error with one-line `ssh-add` / `gh auth login` fix), and last check age. Opening `/sync` renders immediately from cached Git refs and automatically runs a read-only background check (`POST /sync/check`, 60-second cooldown) to refresh upstream status; click **Check upstream** anytime to re-check manually.
+2. **Local vs. Upstream split:**
+   - **Local** lists unpushed commits and working-tree changes grouped by role (`card`, `notation`, collapsed `evidence` receipts), warns if `git config user.name`/`email` is unset, tucks skipped secrets/PDFs into a collapsible line, and shows the broken-lock override checkbox only when a lock is actually broken.
+   - **Upstream (`origin/<branch>`)** previews incoming commits from collaborators (plus `origin/<default>` on feature branches) and flags **file overlap** before you click **Sync now** if both you and a teammate edited the same card. When a repository has no `origin` remote yet, this pane displays copyable setup commands.
+3. **Auto-commit and bookkeeping auto-merge:** `autocrank sync` fetches first (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline/auth errors never leave stray commits. It auto-commits allowlisted workspace changes with a readable math summary (`sync: update cocycles/d4-faithful-example, conventions`) and runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, `routes.toml`, and `sources.toml` (disjoint keys never conflict, even adjacent alphabetically), plus post-merge hash-aware, epistemically conservative merges on `.evidence/<t>/<card>.json` (`Falsified` and `Fail > Gap > Pass` verdicts are never overwritten by stale or weaker runs) and `.evidence/<t>/manuscript-*.json`.
+4. **Incoming math changelog:** appears as a flush band right under the header bar with clickable links to every affected card:
    - **`+ card` / `- card`** — cards added or removed by collaborators.
-   - **`! STALE`** (highlighted in violet/amber) — cards whose upstream premise or statement changed and need checks + a fresh blind referee pass.
-   - **`~`** — state upgrades (for example `Untested -> Refereed pass`).
-   - **`+ convention` / `+ source` / `fetched`** — newly synced notation and auto-hydrated arXiv/URL papers (downloaded read-only without touching `library/index.toml`).
-   - **`missing local PDF`** — unpublished PDFs registered by a teammate with their exact SHA-256 hash and the one-line `autocrank source fetch --from <dir>` command to attach them.
-4. **Skipped files (not auto-staged):** secrets and stray artifacts (`.env*`, `drivers.toml`, `*.key`, `site/`, raw PDFs outside `threads/*/notes/`, files over 5 MB) are never staged or pushed and appear in the **Skipped** list with the reason.
-5. **Branch and structural-check policy:** on `main`, syncs directly with `origin/main`; on a feature branch `foo`, stays on `foo`, pulls updates from `origin/foo` and `origin/main` (disable pulling `main` with `--no-pull-main`), and pushes `origin/foo`. Parse errors, leftover conflict markers, cycles, dangling refs, and locally broken statement locks block pushing (pass `--allow-broken-lock` or check the box to override explicitly — noted in the commit message; pre-existing remote broken locks warn without deadlocking unrelated threads).
+   - **`! stale`** — cards whose upstream premise or statement changed and need checks + a fresh blind referee pass.
+   - **`~ state`** — state upgrades (for example `Untested -> Refereed pass`).
+   - **`+ conv` / `+ source` / `fetched`** — newly synced notation and auto-hydrated arXiv/URL papers (downloaded read-only without touching `library/index.toml`).
+   - **`pdf`** — unpublished PDFs registered by a teammate with their exact SHA-256 hash and a one-click **Copy fetch command** button (`autocrank source fetch --from <dir>`).
+5. **Skipped files & branch policy:** secrets and stray artifacts (`.env*`, `drivers.toml`, `*.key`, `site/`, raw PDFs outside `threads/*/notes/`, files over 5 MB) are never staged or pushed. On `main`, sync merges and pushes `origin/main`; on a feature branch `foo`, sync stays on `foo`, pulls `origin/foo` and `origin/main` (disable pulling `main` with `--no-pull-main`), and pushes `origin/foo`. Parse errors, leftover conflict markers, cycles, dangling refs, and locally broken statement locks block pushing (`--allow-broken-lock` overrides explicitly and notes it in the commit message; pre-existing remote broken locks warn without deadlocking unrelated threads).
 
 ### Handling a real proof conflict (two people edited the same lines)
 
-If two people rewrite the same paragraph of the same card (or redefine the same convention key differently), `autocrank sync` pauses cleanly without pushing and lights up a red **`!`** badge next to **Sync** in the top bar.
+If two people rewrite the same paragraph of the same card (or redefine the same convention key differently), `autocrank sync` pauses cleanly without pushing and shows a red status dot on the **Sync** tab (an amber/violet dot appears whenever cached remote refs are behind upstream).
 
-![Conflict resolution view on /sync showing the red Sync ! topbar badge, Sync paused banner with Finish Sync & Push and Cancel sync actions, and side-by-side Yours (local) vs Theirs (remote) panes with Keep mine and Keep theirs buttons](./images/sync-conflict.png)
+![Conflict resolution view on /sync showing the red Sync status dot, Finish sync & push and Cancel sync actions, and full-bleed side-by-side Yours vs Theirs diff with differing lines highlighted and KaTeX-rendered math](./images/sync-conflict.png)
 
 Other workbench routes redirect straight to `/sync` while a merge conflict is open, and `/sync` itself renders without needing `project.toml`, `thread.toml`, or card frontmatter to parse. You have three conflict-safe exit paths:
 
