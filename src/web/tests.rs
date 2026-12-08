@@ -2173,3 +2173,289 @@ async fn second_opinion_multi_verdict_and_effort_settings_render() {
     assert!(set_html.contains(r#"name="default_referee_effort""#));
     assert!(set_html.contains(r#"name="default_dev_effort""#));
 }
+
+#[tokio::test]
+async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "share-demo", "t1", VerificationMode::Hybrid).unwrap();
+    crate::workspace::create_thread(root, "t2", "Second Thread", "Q2", VerificationMode::Hybrid)
+        .unwrap();
+    create_card(root, "t1", "c1", "Clean Lemma", CardKind::Claim).unwrap();
+    create_card(root, "t2", "c2", "Gap Theorem", CardKind::Claim).unwrap();
+
+    // Mark t1/c1 PASS (clean green) and t2/c2 GAP
+    let ws = Workspace::load(root).unwrap();
+    let eval = evaluate_workspace(&ws);
+    let h1 = eval.threads["t1"].states["c1"].merkle_hash.clone();
+    let h2 = eval.threads["t2"].states["c2"].merkle_hash.clone();
+    let mut ev1 = EvidenceFile::default();
+    ev1.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Pass,
+        claim_hash: h1,
+        reviewer: "driver:claude-cli".into(),
+        driver: Some("claude-cli".into()),
+        model: Some("claude-opus-4-6".into()),
+        effort: Some("high".into()),
+        notes: "Verified.".into(),
+        recorded_at: chrono::Utc::now(),
+        check_file_hashes: std::collections::BTreeMap::new(),
+    });
+    ws.save_evidence("t1", "c1", &ev1).unwrap();
+
+    let mut ev2 = EvidenceFile::default();
+    ev2.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Gap,
+        claim_hash: h2,
+        reviewer: "driver:codex-cli".into(),
+        driver: Some("codex-cli".into()),
+        model: Some("gpt-5.4".into()),
+        effort: Some("high".into()),
+        notes: "Missing edge case.".into(),
+        recorded_at: chrono::Utc::now(),
+        check_file_hashes: std::collections::BTreeMap::new(),
+    });
+    ws.save_evidence("t2", "c2", &ev2).unwrap();
+
+    // Seed two ledger runs across t1 and t2
+    crate::ledger::write_run_ledger_entry(
+        root,
+        &crate::ledger::RunLedgerEntry {
+            schema_version: crate::ledger::LEDGER_SCHEMA_VERSION,
+            run_id: "run-t1-pass".into(),
+            recorded_at: chrono::Utc::now(),
+            task_type: "referee".into(),
+            role: "referee".into(),
+            thread: "t1".into(),
+            card: Some("c1".into()),
+            claim_hash_before: None,
+            claim_hash_after: None,
+            driver: "claude-cli".into(),
+            model: Some("claude-opus-4-6".into()),
+            effort: Some("high".into()),
+            harness: "claude-cli-locked".into(),
+            wall_ms: 14_200,
+            raw_outcome: "PASS".into(),
+            policy_flags: vec!["no-cache".into()],
+            requests: vec![crate::drivers::TokenUsage {
+                input_tokens: 18_400,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+                output_tokens: 920,
+            }],
+        },
+    )
+    .unwrap();
+    crate::ledger::write_run_ledger_entry(
+        root,
+        &crate::ledger::RunLedgerEntry {
+            schema_version: crate::ledger::LEDGER_SCHEMA_VERSION,
+            run_id: "run-t2-gap".into(),
+            recorded_at: chrono::Utc::now(),
+            task_type: "referee".into(),
+            role: "referee".into(),
+            thread: "t2".into(),
+            card: Some("c2".into()),
+            claim_hash_before: None,
+            claim_hash_after: None,
+            driver: "codex-cli".into(),
+            model: Some("gpt-5.4".into()),
+            effort: Some("high".into()),
+            harness: "codex-cli".into(),
+            wall_ms: 22_000,
+            raw_outcome: "GAP".into(),
+            policy_flags: vec![],
+            requests: vec![crate::drivers::TokenUsage {
+                input_tokens: 4_500,
+                cache_write_tokens: 0,
+                cache_read_tokens: 12_000,
+                output_tokens: 1_350,
+            }],
+        },
+    )
+    .unwrap();
+
+    let canon = root.canonicalize().unwrap();
+    let fp_before = workspace_fingerprint(&canon);
+    // Writing another ledger entry changes workspace_fingerprint so live refresh triggers
+    crate::ledger::write_run_ledger_entry(
+        root,
+        &crate::ledger::RunLedgerEntry {
+            schema_version: crate::ledger::LEDGER_SCHEMA_VERSION,
+            run_id: "run-t1-cook".into(),
+            recorded_at: chrono::Utc::now(),
+            task_type: "cook".into(),
+            role: "develop".into(),
+            thread: "t1".into(),
+            card: Some("c1".into()),
+            claim_hash_before: None,
+            claim_hash_after: None,
+            driver: "claude-cli".into(),
+            model: Some("claude-sonnet-4-6".into()),
+            effort: Some("medium".into()),
+            harness: "claude-cli".into(),
+            wall_ms: 31_000,
+            raw_outcome: "ok".into(),
+            policy_flags: vec![],
+            requests: vec![crate::drivers::TokenUsage {
+                input_tokens: 2_100,
+                cache_write_tokens: 6_400,
+                cache_read_tokens: 42_000,
+                output_tokens: 2_400,
+            }],
+        },
+    )
+    .unwrap();
+    let fp_after = workspace_fingerprint(&canon);
+    assert_ne!(fp_before, fp_after);
+
+    let st = Arc::new(AppState::new(
+        canon.clone(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
+    let app = build_router(st);
+
+    // All-threads scope renders full progress, both models, copy payloads, and leaks zero local paths
+    let r_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/stats?t=t1&scope=all")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_all.status(), StatusCode::OK);
+    let html_all = String::from_utf8(
+        r_all
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_all.contains(r#"href="/stats?t=t1""#));
+    assert!(html_all.contains("Copy Markdown"));
+    assert!(html_all.contains("Copy JSON"));
+    assert!(html_all.contains(r#"id="stats-md-payload""#));
+    assert!(html_all.contains(r#"id="stats-json-payload""#));
+    assert!(html_all.contains("Epistemic progress"));
+    assert!(html_all.contains("Driver &amp; token ledger"));
+    assert!(html_all.contains("claude-opus-4-6"));
+    assert!(html_all.contains("gpt-5.4"));
+    assert!(html_all.contains("claude-sonnet-4-6"));
+    assert!(html_all.contains("All threads (2)"));
+    assert!(html_all.contains("Show Detailed view"));
+    // Even in Summary view, embedded Copy Markdown and Copy JSON payloads always include advanced metrics
+    assert!(html_all.contains("Task efficiency & latency"));
+    assert!(html_all.contains("Top card hotspots"));
+    assert!(html_all.contains(r#""card_hotspots""#));
+    assert!(html_all.contains(r#""checks_by_kind""#));
+    assert!(html_all.contains(r#""per_thread""#));
+    assert!(!html_all.contains(&canon.display().to_string()));
+    assert!(!html_all.contains(&root.display().to_string()));
+
+    // Detailed view expands all advanced panels inside the share frame
+    let r_det = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/stats?t=t1&scope=all&detail=full")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_det.status(), StatusCode::OK);
+    let html_det = String::from_utf8(
+        r_det
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_det.contains("Verification rigor &amp; provenance"));
+    assert!(html_det.contains("Per-thread breakdown"));
+    assert!(html_det.contains("Task efficiency &amp; latency"));
+    assert!(html_det.contains("Top card hotspots"));
+    assert!(!html_det.contains("Show Detailed view"));
+
+    // Thread-only scope filters out t2's gpt-5.4 run
+    let r_th = app
+        .oneshot(
+            Request::builder()
+                .uri("/stats?t=t1&scope=thread")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_th.status(), StatusCode::OK);
+    let html_th = String::from_utf8(
+        r_th.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_th.contains("Thread: t1"));
+    assert!(html_th.contains("claude-opus-4-6"));
+    assert!(!html_th.contains("gpt-5.4"));
+
+    // Read-only mode omits /stats route (404) and topbar link
+    let st_ro = Arc::new(AppState::new(
+        canon,
+        AccessMode::ReadOnly,
+        "tok".into(),
+        vec![],
+    ));
+    let app_ro = build_router(st_ro);
+    let r_ro_stats = app_ro
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/stats?t=t1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ro_stats.status(), StatusCode::NOT_FOUND);
+
+    let r_ro_wb = app_ro
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ro_wb.status(), StatusCode::OK);
+    let html_ro_wb = String::from_utf8(
+        r_ro_wb
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!html_ro_wb.contains(r#"href="/stats?"#));
+}

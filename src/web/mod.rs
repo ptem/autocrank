@@ -234,7 +234,7 @@ fn verify_mutation(
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    use handlers::{cook, ledger, library, notes, routes, settings, sync, workbench};
+    use handlers::{cook, ledger, library, notes, routes, settings, stats, sync, workbench};
 
     let read_routes = Router::new()
         .route("/", get(workbench::index_redirect))
@@ -372,6 +372,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/sync/run", post(sync::sync_run_handler))
             .route("/sync/resolve", post(sync::sync_resolve_handler))
             .route("/sync/abort", post(sync::sync_abort_handler))
+            .route("/stats", get(stats::stats_page_handler))
             .route("/settings", get(settings::settings_page_handler))
             .route(
                 "/settings/local",
@@ -545,7 +546,7 @@ fn workspace_fingerprint(root: &std::path::Path) -> u64 {
             }
         }
     }
-    for sub in ["threads", "library/excerpts", ".evidence"] {
+    for sub in ["threads", "library/excerpts", ".evidence", ".ledger/runs"] {
         hash_dir_metadata(&root.join(sub), &mut hasher);
     }
     hasher.finish()

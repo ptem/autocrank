@@ -75,6 +75,17 @@ Open the **Library** tab to add papers by arXiv ID or direct `https://...pdf` UR
 
 Open the **Sync** tab (omitted in `--read-only` mode and static exports) to compare local edits against incoming collaborator commits, verify Git SSH/HTTPS auth via **Check upstream** (auto-checked periodically on open), auto-merge TOML registries and `.evidence/` receipts, read the clickable math changelog, and push without raw Git commands. A subtle dot next to **Sync** turns amber/violet when cached remote refs are behind upstream and red during a merge conflict, where `/sync` shows a full-bleed **Yours** vs. **Theirs** diff with differing lines highlighted — see the illustrated walkthrough in [Team workflow & sharing](./sharing.md#3-daily-team-workflow-with-autocrank-sync).
 
+## Stats & Sharing (`/stats`)
+
+Click **Stats** next to **Settings** in the top-right corner (`/stats`, local mode only) to open a clean, screenshot-ready snapshot of workspace progress and token usage with zero local filesystem paths:
+
+- **Scope & detail toggles:** switch between **All threads** and **This thread**, and between **Summary** (compact screenshot frame) and **Detailed** (full verification rigor, per-thread rollup, task latency percentiles `p50`/`p95`, referee verdict/retry signal, top card hotspots, and daily activity).
+- **Epistemic progress:** live active cards, clean-green rate (with tainted pass counts broken out), open referee gaps, falsified/broken locks, pending queue, passing checks, and a segmented progress bar.
+- **Driver & token ledger:** raw token totals (`Input`, `Cache write`, `Cache read` with `% of prompt`, `Output`), run/request counts, `p50`/average wall time, and a per-`(Task, Model, Effort)` breakdown from gitignored `.ledger/runs/`, plus a collapsible **Recent runs** log below the share frame.
+- **One-click copy:** **Copy Markdown** and **Copy JSON** always include the full advanced breakdown (check counts by `formal_proof` / `falsification` / `sanity`, multi-pass referee depth, waived gaps, conventions/routes/library provenance, latency percentiles, and per-card hotspots) ready for GitHub, Discord, or notes.
+
+![Stats pane in Balmer dark mode showing All threads vs This thread scope toggle, Summary vs Detailed toggle, Copy Markdown and Copy JSON buttons, epistemic progress KPIs, and per-model token ledger breakdown](./images/stats-share.png)
+
 ## Settings & Themes (`/settings`)
 
 Click **Settings** in the top-right corner to configure preferences without hand-editing TOML:

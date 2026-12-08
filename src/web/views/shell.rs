@@ -172,6 +172,14 @@ pub fn page_shell(
         )
     };
     let wordmark_svg = inline_wordmark_svg();
+    let stats_nav = if mode.is_read_only() {
+        String::new()
+    } else {
+        let st_cls = if active_tab == "stats" { "active" } else { "" };
+        format!(
+            r#"<a href="/stats?t={slug_esc}" class="settings-nav-link {st_cls}" title="Stats" aria-label="Stats"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg><span class="settings-nav-label">Stats</span></a>"#
+        )
+    };
     let settings_nav = if mode.is_read_only() {
         String::new()
     } else {
@@ -512,6 +520,7 @@ pub fn page_shell(
       </div>
       <div class="topbar-right small muted tabular">
         <span class="topbar-meta"><span>{tmode}</span><span>&middot;</span><span>{mode_label}</span></span>
+        {stats_nav}
         {settings_nav}
       </div>
     </header>

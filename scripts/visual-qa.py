@@ -282,6 +282,85 @@ def main() -> int:
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
+            # Seed realistic local run-ledger entries so /stats tests the populated table & KPI strip
+            ledger_dir = ws_dir / ".ledger" / "runs"
+            ledger_dir.mkdir(parents=True, exist_ok=True)
+            demo_runs = [
+                {
+                    "schema_version": 1,
+                    "run_id": "2026-04-09T14-12-00Z-referee-cheeger",
+                    "recorded_at": "2026-04-09T14:12:00Z",
+                    "task_type": "referee",
+                    "role": "referee",
+                    "thread": "spectral-gap",
+                    "card": "cheeger-lower-bound",
+                    "driver": "claude-cli",
+                    "model": "claude-opus-4-6",
+                    "effort": "high",
+                    "harness": "claude-cli-locked",
+                    "wall_ms": 18400,
+                    "raw_outcome": "PASS",
+                    "policy_flags": ["no-cache"],
+                    "requests": [
+                        {
+                            "input_tokens": 21400,
+                            "cache_write_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 1180,
+                        }
+                    ],
+                },
+                {
+                    "schema_version": 1,
+                    "run_id": "2026-04-09T14-18-30Z-referee-mixing",
+                    "recorded_at": "2026-04-09T14:18:30Z",
+                    "task_type": "referee",
+                    "role": "referee",
+                    "thread": "spectral-gap",
+                    "card": "mixing-time-corollary",
+                    "driver": "codex-cli",
+                    "model": "gpt-5.4",
+                    "effort": "high",
+                    "harness": "codex-cli",
+                    "wall_ms": 26100,
+                    "raw_outcome": "GAP",
+                    "policy_flags": [],
+                    "requests": [
+                        {
+                            "input_tokens": 19200,
+                            "cache_write_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 1640,
+                        }
+                    ],
+                },
+                {
+                    "schema_version": 1,
+                    "run_id": "2026-04-09T15-04-10Z-cook-mixing",
+                    "recorded_at": "2026-04-09T15:04:10Z",
+                    "task_type": "cook",
+                    "role": "develop",
+                    "thread": "spectral-gap",
+                    "card": "mixing-time-corollary",
+                    "driver": "claude-cli",
+                    "model": "claude-sonnet-4-6",
+                    "effort": "medium",
+                    "harness": "claude-cli",
+                    "wall_ms": 48200,
+                    "raw_outcome": "ok",
+                    "policy_flags": [],
+                    "requests": [
+                        {
+                            "input_tokens": 6400,
+                            "cache_write_tokens": 14800,
+                            "cache_read_tokens": 86200,
+                            "output_tokens": 3920,
+                        }
+                    ],
+                },
+            ]
+            for run in demo_runs:
+                (ledger_dir / f"{run['run_id']}.json").write_text(json.dumps(run, indent=2), encoding="utf-8")
             ac_bin = os.environ.get("AUTOCRANK_BIN", str(repo_root / "target" / "debug" / "autocrank"))
             srv_env = os.environ.copy()
             srv_env["XDG_CONFIG_HOME"] = str(tmp_dir / "xdg-config")
@@ -331,6 +410,8 @@ def main() -> int:
             ("notes-tex", "/t/spectral-gap/notes?file=spectral-gap-draft.tex", None),
             ("library-excerpt", "/library/ausoni-2009/e/theorem-1-1", None),
             ("ledger", "/t/spectral-gap/ledger", None),
+            ("stats", "/stats?t=spectral-gap&scope=all", None),
+            ("stats-detailed", "/stats?t=spectral-gap&scope=all&detail=full", None),
             ("settings", "/settings?t=spectral-gap&section=local", None),
         ]
         viewports = [
@@ -414,8 +495,8 @@ def main() -> int:
 
                     # Capture PNG screenshots for primary pages (all dark + light 1440 workbench/routes)
                     should_snap = (
-                        theme == "dark" and name in ("workbench", "workbench-frontier", "graph", "graph-pinned", "routes-popover", "notes-tex", "library-excerpt", "settings") and vp_name in ("1440x900", "960x900")
-                    ) or (theme == "dark" and vp_name == "1120x900" and name in ("workbench-frontier", "graph-pinned")) or (theme == "light" and vp_name == "1440x900" and name in ("workbench-frontier", "graph-pinned", "settings"))
+                        theme == "dark" and name in ("workbench", "workbench-frontier", "graph", "graph-pinned", "routes-popover", "notes-tex", "library-excerpt", "stats", "stats-detailed", "settings") and vp_name in ("1440x900", "960x900")
+                    ) or (theme == "dark" and vp_name == "1120x900" and name in ("workbench-frontier", "graph-pinned", "stats", "stats-detailed")) or (theme == "light" and vp_name == "1440x900" and name in ("workbench-frontier", "graph-pinned", "stats", "stats-detailed", "settings"))
                     if should_snap:
                         shot = cdp.call("Page.captureScreenshot", {"format": "png"})
                         png_path = out_dir / f"{tag}.png"
