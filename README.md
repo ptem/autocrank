@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-A local notebook and browser workbench for working through hard math papers and developing new proofs — with Python, Lean 4, and your own coding agent (Claude Code, Antigravity, etc.).
+A local notebook and browser workbench for working through hard math papers and developing new proofs — with Python, Lean 4, and your own coding agent (Claude Code, OpenAI Codex, Antigravity, etc.).
 
 Everything is plain Markdown, TOML, and code inside a normal Git folder. No cloud account, no database, works offline.
 
@@ -29,7 +29,7 @@ Long math projects fall apart in boring, predictable ways: you change a sign in 
 - **Checks and blind reviews come from real runs.** Bind Python, Sage, PARI/GP, or Lean 4 scripts to any card. Blind referee passes run in a fresh zero-history context and automatically inline the actual bound check script source code with line numbers so the reviewer audits both the proof and the tests.
 - **See the whole dependency graph and next frontier.** `autocrank next` computes the bottom-up unblocked frontier; the offline **Board** view (`/graph` and `/t/{thread}/graph`) lays out every thread left-to-right with red blocker strings, upstream cone / blast-radius highlighting, frontier auto-framing, and instant card jump.
 - **Read dense PDFs without guessing.** Pull in arXiv papers or PDF URLs, render dense pages as images, keep a two-tier notation glossary mapped back to the paper, and check excerpts side by side with the PDF.
-- **Works with the agent you already use.** Each project ships built-in skills and fast hooks for Claude Code and Antigravity. Open the project folder in your agent, keep the browser open beside it, and watch changes sync live.
+- **Works with the agent you already use.** Each project ships built-in instructions, skills, and fast hooks for Claude Code, OpenAI Codex, and Antigravity. Open the project folder in your agent, keep the browser open beside it, and watch changes sync live.
 - **Easy to share.** Collaborate over Git, export the whole project (including interactive Crank Boards) as a standalone offline HTML site, or run a `--read-only` web view.
 
 ## Quick start
@@ -52,7 +52,7 @@ cd my-research
 autocrank serve
 ```
 
-Open `http://127.0.0.1:8765`, then open `my-research` in Antigravity or Claude Code.
+Open `http://127.0.0.1:8765`, then open `my-research` in Claude Code, OpenAI Codex, or Antigravity.
 
 ## Docs
 
@@ -61,7 +61,7 @@ Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocran
 - [Overview](./docs/index.md)
 - [Getting started](./docs/getting-started.md) — Nix + `direnv`, non-Nix install, and math tools
 - [Workflows](./docs/workflows.md) — reading papers, formalizing steps, and proving new results in one loop
-- [Working with agents](./docs/agents.md) — Claude Code & Antigravity skills, hooks, and blind reviews
+- [Working with agents](./docs/agents.md) — pointing Claude Code, OpenAI Codex, and Antigravity at your math repo
 - [The web workbench](./docs/workbench.md) — Crank Board DAG audit view, shortcuts, live sync, Library verifier, and themes
-- [Sharing](./docs/sharing.md) — offline HTML export, read-only hosting, and Git
+- [Team workflow & sharing](./docs/sharing.md) — shared math repo setup, collaborator onboarding, PR CI, static HTML export, and `--read-only` hosting
 - [CLI reference](./docs/cli-reference.md)

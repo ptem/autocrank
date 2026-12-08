@@ -2,13 +2,54 @@
 
 # Working with agents
 
-`autocrank` does not try to replace your coding agent with an in-browser chat window. Open the **math project folder itself** (e.g. `shimura-cards`) directly in **Antigravity** or **Claude Code**, and keep `autocrank serve` open in a browser beside it.
+`autocrank` does not try to replace your coding agent with an in-browser chat window. Open your **math repository folder itself** (e.g. `my-math-project`, not `ptem/autocrank`) directly in **Claude Code**, **OpenAI Codex**, or **Antigravity**, and keep `autocrank serve` open in a browser beside it.
 
-As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on disk, the browser workbench detects the change via `/api/version` and refreshes automatically.
+As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on disk, the browser workbench polls `/api/version` and refreshes automatically.
 
-## 1. Scaffold or refresh the harness pack
+## 1. Pointing each harness at your math repo
 
-`autocrank init` creates the full harness pack automatically. For an existing workspace, run:
+`autocrank init` (and `autocrank setup-harness`) commits all agent instructions, skills, and hooks directly inside the math repo so every collaborator gets the same setup on `git clone`.
+
+| Harness | How to launch | Files loaded automatically | Edit hooks |
+| --- | --- | --- | --- |
+| **Claude Code** | `cd my-math-project && claude` | `CLAUDE.md` → `AGENTS.md`, `.claude/skills/autocrank-*/SKILL.md`, `.claude/settings.json` | Yes (`PreToolUse` `.evidence/` block + `PostToolUse` `autocrank check`) |
+| **OpenAI Codex** (CLI / app) | `cd my-math-project && codex` (or open folder in Codex app) | `AGENTS.md`, `.agents/skills/autocrank-*/SKILL.md` | No native hooks (relies on `AGENTS.md` + `autocrank check` / PR CI) |
+| **Antigravity** | Open `my-math-project/` workspace | `AGENTS.md`, `.agents/skills/autocrank-*/SKILL.md`, `.agents/hooks.json` | Yes (`PostToolUse` `.evidence/` guard + `autocrank check`) |
+
+### Claude Code quickstart
+1. Activate the project shell if using Nix (`direnv allow` once, or run inside `nix develop`), then start Claude inside the math repo:
+   ```bash
+   cd my-math-project
+   claude
+   ```
+2. Run `/autocrank-orient` at the start of a session to get the bottom-up frontier (`autocrank next`), blockers, and logged dead ends without burning tokens reading every file.
+3. Use `/autocrank-decompile` to unpack a PDF/arXiv paper into conventions, excerpts, cards, and checks, and `/autocrank-referee` to run a fresh-context blind proof audit.
+4. Direct edits to `.evidence/` are blocked automatically by `.claude/settings.json` (`exit 2`), and every card/convention edit automatically triggers `autocrank check`.
+
+### OpenAI Codex (CLI / desktop app) quickstart
+1. Activate the project shell if using Nix (`direnv allow` or `nix develop`), then launch Codex inside the math repo (or open the folder in the Codex desktop app):
+   ```bash
+   cd my-math-project
+   codex
+   ```
+2. Codex automatically reads `AGENTS.md` (directory map, Nix/non-Nix shell rules, hard rules, CLI recipes) and the three skills under `.agents/skills/autocrank-{orient,decompile,referee}/SKILL.md`.
+3. Good opening prompts in Codex:
+   - *"Use `autocrank-orient` to inspect this workspace and tell me the highest-leverage unblocked card."*
+   - *"Use `autocrank-decompile` on `kott5` pages 76–83 and add checks."*
+   - *"Use `autocrank-referee` to run a blind audit on `cocycles/transfer-twist-commutation`."*
+4. **Two Codex-specific notes:**
+   - **Hooks:** Codex does not execute `.claude/settings.json` or `.agents/hooks.json`. Have Codex run `autocrank check` after edits (instructed in `AGENTS.md`) and enforce `autocrank check` in PR CI (see [Team workflow & sharing](./sharing.md#gate-pull-requests-with-github-actions-ci-and-optional-static-crank-board)).
+   - **Zero-history blind refereeing:** Do not grade a proof in the same Codex session that drafted it. Either run `autocrank referee run <thread> <card> --driver codex-cli` (which invokes a fresh zero-history `codex exec -` subprocess with only the stripped blind prompt), run a cross-family referee (`--driver claude-code` or `--driver gemini-cli`), or spawn a fresh zero-history read-only subagent with `autocrank prompt referee <thread> <card>`.
+
+### Antigravity quickstart
+1. Open the cloned `my-math-project/` folder directly in Antigravity (not `ptem/autocrank`).
+2. Antigravity automatically loads `AGENTS.md`, discovers `.agents/skills/autocrank-{orient,decompile,referee}/SKILL.md`, and activates `.agents/hooks.json` so file edits automatically run `autocrank hook agy-post-edit`.
+
+---
+
+## 2. Scaffold or refresh the harness pack
+
+`autocrank init` creates the full harness pack automatically. For an existing workspace (or after upgrading `autocrank`), run:
 
 ```bash
 autocrank setup-harness
@@ -18,14 +59,16 @@ autocrank setup-harness --force
 
 This writes:
 
-- `AGENTS.md` — environment/shell rules, directory map, hard rules, and CLI recipes read by any repo-aware agent.
+- `AGENTS.md` — environment/shell rules, directory map, hard rules, and CLI recipes read by Claude Code, OpenAI Codex, Antigravity, and any other `AGENTS.md`-aware agent.
 - `CLAUDE.md` — short pointer to `AGENTS.md` plus the Claude Code slash-skill index.
 - `.claude/skills/autocrank-{orient,decompile,referee}/SKILL.md` — slash skills for **Claude Code**.
-- `.agents/skills/autocrank-{orient,decompile,referee}/SKILL.md` — identical skills for **Antigravity**.
+- `.agents/skills/autocrank-{orient,decompile,referee}/SKILL.md` — identical skills for **OpenAI Codex** and **Antigravity**.
 - `.claude/settings.json` — deterministic `PreToolUse` and `PostToolUse` hooks for Claude Code.
 - `.agents/hooks.json` — deterministic `PostToolUse` hook for Antigravity.
 
-## 2. Per-project Nix shells and non-Nix safety
+---
+
+## 3. Per-project Nix shells and non-Nix safety
 
 `AGENTS.md` and all three skills instruct agents to resolve `autocrank` and math tools cleanly without ever installing global packages:
 
@@ -35,9 +78,11 @@ This writes:
    - Otherwise run `nix develop --command autocrank ...` (or `nix develop --command bash -c '...'` for heredocs and pipes).
 3. On non-Nix machines (`nix` not installed), ignore `flake.nix` and `.envrc` and run native `autocrank` and local runners directly.
 
-## 3. The three built-in skills
+---
 
-In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-decompile`, `/autocrank-referee`). In Antigravity they load automatically from `.agents/skills/`.
+## 4. The three built-in skills
+
+In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-decompile`, `/autocrank-referee`). In OpenAI Codex and Antigravity they load automatically from `.agents/skills/`.
 
 ### `autocrank-orient`
 Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank next`, `autocrank status`, and `autocrank context <thread> [card]`, checks `routes.toml` and open `?` questions in `notes/scratch.md`, and recommends the next concrete unblocked step without editing files.
@@ -49,10 +94,12 @@ Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, ren
 Runs a strict blind adversarial audit without confirmation bias:
 
 1. Runs zero-token deterministic pre-checks (`autocrank referee precheck <thread> <card>`), blocking broken statement locks, stubs, and handwaves.
-2. Never grades a proof inside the chat that drafted it. If a separate CLI or API driver is configured, it runs `autocrank referee run <thread> <card> --driver <driver>`.
+2. Never grades a proof inside the chat that drafted it. If a separate CLI or API driver is configured (for example `claude-code`, `codex-cli`, or `gemini-cli`), it runs `autocrank referee run <thread> <card> --driver <driver>`.
 3. Otherwise it calls `autocrank prompt referee <thread> <card>` — which automatically strips unhashed `## Notes` and route history, **inlines the actual bound check script source code with line numbers** (including `UNRUN` and `STALE` checks), and inlines cross-thread upstream conventions — passes **only** that prompt packet to a fresh zero-history read-only subagent, and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
 
-## 4. Fast deterministic hooks
+---
+
+## 5. Fast deterministic hooks
 
 Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq` or Python required). They check `PATH` first, then fall back to `direnv exec` if `.direnv/` already exists (~50 ms cached; never invokes slow `nix develop` on file edits, and no-ops cleanly otherwise):
 
@@ -60,16 +107,20 @@ Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq
 - **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, `conventions.toml`, or `project.toml`, surfacing schema, link, cycle, or broken statement-lock errors immediately.
 - **Antigravity (`PostToolUse` on file edit/write tools):** `autocrank hook agy-post-edit` returns `{}` when clean, or returns `overwriteResult` with exact diagnostics if `.evidence/` was edited or `autocrank check` fails.
 
-## 5. Blind refereeing without external API keys
+---
+
+## 6. Blind refereeing without external API keys
 
 You do not need an Anthropic or OpenAI API key to run blind referee passes:
 
-- **Inside Claude Code or Antigravity:** run `/autocrank-referee` (spawns a fresh read-only subagent with only the stripped referee packet).
+- **Inside Claude Code, Codex, or Antigravity:** invoke `autocrank-referee` (runs a fresh `codex exec -` / `claude -p` subprocess or spawns a fresh read-only subagent with only the stripped referee packet).
 - **From the browser workbench:** when no external CLI binary or API key is runnable, the right-rail **Actions** box hides the driver dropdown and shows a single **Copy blind referee prompt** button (backed by `GET /t/{thread}/c/{claim}/referee-prompt`). Paste it into a fresh chat, then paste the `autocrank-verdict` block into `autocrank referee record <thread> <claim>` or the **Record manual referee verdict** drawer in the right rail.
 
-## 6. Optional: external drivers and unattended `cook`
+---
 
-If you want one-click cross-family referee runs or unattended multi-step loops (`autocrank cook`), configure official CLIs, official HTTP APIs, or local OpenAI-compatible endpoints in `~/.config/autocrank/drivers.toml` (or per repo in `drivers.toml`).
+## 7. Optional: external drivers and unattended `cook`
+
+If you want one-click cross-family referee runs (for example, Claude drafts and Codex referees, or vice versa) or unattended multi-step loops (`autocrank cook`), configure official CLIs, official HTTP APIs, or local OpenAI-compatible endpoints in `~/.config/autocrank/drivers.toml` (or per repo in `drivers.toml`).
 
 Built-in driver defaults:
 
@@ -124,5 +175,5 @@ max_tokens = 4096
 Unattended `cook` runs inside an isolated git worktree under `.autocrank-worktrees/`, enforces a per-step timeout, runs bound checks plus a fresh-context referee after every `develop` step, blocks `.evidence/` tampering, and stops early if consecutive steps make no progress:
 
 ```bash
-autocrank cook --thread main --max-steps 4 --dev-driver claude-code --referee-driver gemini-cli
+autocrank cook --thread main --max-steps 4 --dev-driver claude-code --referee-driver codex-cli
 ```

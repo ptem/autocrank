@@ -19,7 +19,7 @@ In one step, `autocrank init`:
 - Creates `my-research/` and infers the project name from the folder name (override with `--name`).
 - Writes `flake.nix` (`mkResearchShell` with your `--tools`) and a 1-line `.envrc` (`use flake`).
 - Writes `project.toml` with `lean = ["lean"]` for standalone Lean 4 files (or `["lake", "env", "lean"]` if a `lakefile.lean` / `lakefile.toml` already exists).
-- Scaffolds `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `.gitignore` (ignoring `.direnv/`, `library/blobs/`, `library/cache/`, `.lake/`), and the initial thread under `threads/main/`.
+- Scaffolds `README.md` (collaborator quickstart), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `.gitignore` (ignoring `.direnv/`, `library/blobs/`, `library/cache/`, `.lake/`), and the initial thread under `threads/main/`.
 - Runs `git init -b main` (if not already inside a Git repo) and stages `flake.nix` so Nix sees it immediately.
 
 Then activate the project's isolated shell:
@@ -121,6 +121,8 @@ lean = ["lean"]
 autocrank serve
 ```
 
-Open `http://127.0.0.1:8765` in your browser (pass `--port 8766` if running a second project alongside it), and open your project folder directly in Antigravity or Claude Code.
+Open `http://127.0.0.1:8765` in your browser (pass `--port 8766` if running a second project alongside it), and open your project folder directly in Claude Code, OpenAI Codex, or Antigravity.
 
-Next: pick your workflow in [Workflows](./workflows.md), or see how Claude Code and Antigravity interact with the repo in [Agents](./agents.md).
+Joining an existing team repository instead of starting a new one? See [Team workflow & sharing](./sharing.md#2-joining-an-existing-math-repository-collaborator-quickstart).
+
+Next: pick your workflow in [Workflows](./workflows.md), or see how Claude Code, OpenAI Codex, and Antigravity interact with the repo in [Agents](./agents.md).
