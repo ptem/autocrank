@@ -1,0 +1,825 @@
+use crate::manuscript::{ManuscriptVerdict, ManuscriptVerifyReceipt};
+use crate::model::{CheckReceipt, EvidenceFile, HumanSignoff, RefereeRecord, RefereeVerdict};
+use anyhow::{Context, Result};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome<T> {
+    Clean(T),
+    Deleted,
+    Conflict { reasons: Vec<String> },
+}
+
+/// Detect standard Git conflict markers at the beginning of lines.
+pub fn has_conflict_markers(text: &str) -> bool {
+    let mut saw_start = false;
+    let mut saw_sep = false;
+    for line in text.lines() {
+        if line.starts_with("<<<<<<< ") || line == "<<<<<<<" {
+            saw_start = true;
+        } else if saw_start && line == "=======" {
+            saw_sep = true;
+        } else if saw_sep && (line.starts_with(">>>>>>> ") || line == ">>>>>>>") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan workspace-tracked text files for leftover Git conflict markers (catches body conflicts
+/// inside Markdown/LaTeX/TOML/scripts that TOML parsers alone would miss).
+pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, hits: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if p.is_dir() {
+                if name.starts_with('.')
+                    || matches!(name, "blobs" | "cache" | "target" | "__pycache__" | "site")
+                {
+                    continue;
+                }
+                walk(base, &p, hits);
+            } else if p.is_file() {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if matches!(
+                    ext,
+                    "md" | "toml" | "json" | "tex" | "typ" | "py" | "lean" | "sh" | "sage" | "gp"
+                ) && let Ok(meta) = fs::metadata(&p)
+                    && meta.len() <= 2 * 1024 * 1024
+                    && let Ok(text) = fs::read_to_string(&p)
+                    && has_conflict_markers(&text)
+                    && let Ok(rel) = p.strip_prefix(base)
+                {
+                    hits.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+
+    let mut hits = Vec::new();
+    for top in ["project.toml", "conventions.toml"] {
+        let p = root.join(top);
+        if p.is_file()
+            && let Ok(text) = fs::read_to_string(&p)
+            && has_conflict_markers(&text)
+        {
+            hits.push(top.to_string());
+        }
+    }
+    for dir in ["threads", "library/excerpts", ".evidence"] {
+        let p = root.join(dir);
+        if p.is_dir() {
+            walk(root, &p, &mut hits);
+        }
+    }
+    let idx = root.join("library/index.toml");
+    if idx.is_file()
+        && let Ok(text) = fs::read_to_string(&idx)
+        && has_conflict_markers(&text)
+    {
+        hits.push("library/index.toml".to_string());
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+/// Classify a workspace-relative path to determine whether a structured merger owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructuredFileKind {
+    /// `[symbols]` table (`conventions.toml` or `threads/<t>/conventions.toml`)
+    ConventionsToml,
+    /// `[sources]` table (`library/index.toml` or `threads/<t>/sources.toml`)
+    SourcesToml,
+    /// `[routes]` table (`threads/<t>/routes.toml`)
+    RoutesToml,
+    /// `.evidence/<t>/<card>.json` (`EvidenceFile`)
+    CardEvidenceJson,
+    /// `.evidence/<t>/manuscript-<slug>.json` (`ManuscriptVerifyReceipt`)
+    ManuscriptReceiptJson,
+}
+
+pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
+    let p = rel_path.trim_start_matches("./");
+    if p == "conventions.toml" {
+        return Some(StructuredFileKind::ConventionsToml);
+    }
+    if p == "library/index.toml" {
+        return Some(StructuredFileKind::SourcesToml);
+    }
+    if let Some(rest) = p.strip_prefix("threads/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 2 {
+            match parts[1] {
+                "conventions.toml" => return Some(StructuredFileKind::ConventionsToml),
+                "sources.toml" => return Some(StructuredFileKind::SourcesToml),
+                "routes.toml" => return Some(StructuredFileKind::RoutesToml),
+                _ => {}
+            }
+        }
+    }
+    if let Some(rest) = p.strip_prefix(".evidence/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 2 && parts[1].ends_with(".json") {
+            if parts[1].starts_with("manuscript-") {
+                return Some(StructuredFileKind::ManuscriptReceiptJson);
+            }
+            return Some(StructuredFileKind::CardEvidenceJson);
+        }
+    }
+    None
+}
+
+impl StructuredFileKind {
+    pub fn toml_table_key(self) -> Option<&'static str> {
+        match self {
+            Self::ConventionsToml => Some("symbols"),
+            Self::SourcesToml => Some("sources"),
+            Self::RoutesToml => Some("routes"),
+            Self::CardEvidenceJson | Self::ManuscriptReceiptJson => None,
+        }
+    }
+}
+
+/// Key-level 3-way TOML merger for registry tables (`[symbols]`, `[sources]`, `[routes]`).
+/// Disjoint key additions merge cleanly even when adjacent alphabetically; conflicting edits to
+/// the exact same key return `MergeOutcome::Conflict` rather than silently overwriting.
+pub fn merge_toml_table_3way(
+    base: Option<&str>,
+    ours: Option<&str>,
+    theirs: Option<&str>,
+    table_key: &str,
+) -> Result<MergeOutcome<String>> {
+    if ours.is_none() && theirs.is_none() {
+        return Ok(MergeOutcome::Deleted);
+    }
+    if ours == base && theirs.is_none() {
+        return Ok(MergeOutcome::Deleted);
+    }
+    if theirs == base && ours.is_none() {
+        return Ok(MergeOutcome::Deleted);
+    }
+
+    let parse_tbl =
+        |raw: Option<&str>, label: &str| -> Result<toml::map::Map<String, toml::Value>> {
+            match raw {
+                None => Ok(toml::map::Map::new()),
+                Some(s) if s.trim().is_empty() => Ok(toml::map::Map::new()),
+                Some(s) => {
+                    let val: toml::Value =
+                        toml::from_str(s).with_context(|| format!("parse {label} TOML"))?;
+                    Ok(val.as_table().cloned().unwrap_or_default())
+                }
+            }
+        };
+
+    let b_root = parse_tbl(base, "base")?;
+    let o_root = parse_tbl(ours, "ours")?;
+    let t_root = parse_tbl(theirs, "theirs")?;
+
+    let mut conflicts = Vec::new();
+    let mut merged_root = toml::map::Map::new();
+
+    // Merge non-registry top-level keys conservatively (3-way exact equality).
+    let mut top_keys: BTreeSet<String> = BTreeSet::new();
+    for m in [&b_root, &o_root, &t_root] {
+        for k in m.keys() {
+            if k != table_key {
+                top_keys.insert(k.clone());
+            }
+        }
+    }
+    for k in top_keys {
+        let bv = b_root.get(&k);
+        let ov = o_root.get(&k);
+        let tv = t_root.get(&k);
+        if ov == tv {
+            if let Some(v) = ov {
+                merged_root.insert(k, v.clone());
+            }
+        } else if ov == bv {
+            if let Some(v) = tv {
+                merged_root.insert(k, v.clone());
+            }
+        } else if tv == bv {
+            if let Some(v) = ov {
+                merged_root.insert(k, v.clone());
+            }
+        } else {
+            conflicts.push(format!("conflicting edits to top-level key `{k}`"));
+        }
+    }
+
+    // Merge the keyed registry table entry-by-entry.
+    let sub_map =
+        |root: &toml::map::Map<String, toml::Value>| -> toml::map::Map<String, toml::Value> {
+            root.get(table_key)
+                .and_then(|v| v.as_table())
+                .cloned()
+                .unwrap_or_default()
+        };
+    let b_sub = sub_map(&b_root);
+    let o_sub = sub_map(&o_root);
+    let t_sub = sub_map(&t_root);
+
+    let mut entry_keys: BTreeSet<String> = BTreeSet::new();
+    for m in [&b_sub, &o_sub, &t_sub] {
+        for k in m.keys() {
+            entry_keys.insert(k.clone());
+        }
+    }
+
+    let mut merged_sub = toml::map::Map::new();
+    for k in entry_keys {
+        let bv = b_sub.get(&k);
+        let ov = o_sub.get(&k);
+        let tv = t_sub.get(&k);
+        if ov == tv {
+            if let Some(v) = ov {
+                merged_sub.insert(k, v.clone());
+            }
+        } else if ov == bv {
+            if let Some(v) = tv {
+                merged_sub.insert(k, v.clone());
+            }
+        } else if tv == bv {
+            if let Some(v) = ov {
+                merged_sub.insert(k, v.clone());
+            }
+        } else {
+            conflicts.push(format!("conflicting edits to `[{table_key}.{k}]`"));
+        }
+    }
+
+    if !conflicts.is_empty() {
+        return Ok(MergeOutcome::Conflict { reasons: conflicts });
+    }
+
+    if !merged_sub.is_empty() || o_root.contains_key(table_key) || t_root.contains_key(table_key) {
+        merged_root.insert(table_key.to_string(), toml::Value::Table(merged_sub));
+    }
+
+    let rendered = toml::to_string_pretty(&toml::Value::Table(merged_root))
+        .context("serialize merged TOML")?;
+    Ok(MergeOutcome::Clean(rendered))
+}
+
+fn check_eq(a: Option<&CheckReceipt>, b: Option<&CheckReceipt>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.check_id == y.check_id
+                && x.kind == y.kind
+                && x.claim_hash == y.claim_hash
+                && x.file_hash == y.file_hash
+                && x.passed == y.passed
+                && x.exit_code == y.exit_code
+                && x.ran_at == y.ran_at
+                && x.stdout_tail == y.stdout_tail
+                && x.stderr_tail == y.stderr_tail
+                && x.lean_axioms == y.lean_axioms
+                && x.lean_signature == y.lean_signature
+        }
+        _ => false,
+    }
+}
+
+fn referee_eq(a: Option<&RefereeRecord>, b: Option<&RefereeRecord>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.verdict == y.verdict
+                && x.claim_hash == y.claim_hash
+                && x.reviewer == y.reviewer
+                && x.notes == y.notes
+                && x.recorded_at == y.recorded_at
+                && x.check_file_hashes == y.check_file_hashes
+        }
+        _ => false,
+    }
+}
+
+fn signoff_eq(a: Option<&HumanSignoff>, b: Option<&HumanSignoff>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.claim_hash == y.claim_hash
+                && x.note == y.note
+                && x.signed_at == y.signed_at
+                && x.had_override_warnings == y.had_override_warnings
+        }
+        _ => false,
+    }
+}
+
+fn referee_severity(v: RefereeVerdict) -> u8 {
+    match v {
+        RefereeVerdict::Fail => 3,
+        RefereeVerdict::Gap => 2,
+        RefereeVerdict::Pass => 1,
+    }
+}
+
+fn manuscript_severity(v: ManuscriptVerdict) -> u8 {
+    match v {
+        ManuscriptVerdict::Fail => 3,
+        ManuscriptVerdict::NeedsRevision => 2,
+        ManuscriptVerdict::Pass => 1,
+    }
+}
+
+fn pick_check_receipt(
+    o: &CheckReceipt,
+    t: &CheckReceipt,
+    current_merkle_hash: Option<&str>,
+    current_file_hash: Option<&str>,
+) -> CheckReceipt {
+    let is_current = |r: &CheckReceipt| -> bool {
+        current_merkle_hash.is_some_and(|h| r.claim_hash == h)
+            && current_file_hash.is_some_and(|fh| r.file_hash == fh)
+    };
+    let oc = is_current(o);
+    let tc = is_current(t);
+    if oc && !tc {
+        return o.clone();
+    }
+    if tc && !oc {
+        return t.clone();
+    }
+    // On equal currency (especially both matching post-merge (merkle_hash, file_hash)),
+    // conservative merge: a failing check NEVER gets overwritten by a passing check.
+    if o.claim_hash == t.claim_hash && o.file_hash == t.file_hash && o.passed != t.passed {
+        return if !o.passed { o.clone() } else { t.clone() };
+    }
+    if t.ran_at > o.ran_at {
+        t.clone()
+    } else {
+        o.clone()
+    }
+}
+
+fn pick_referee_record(
+    o: &RefereeRecord,
+    t: &RefereeRecord,
+    current_merkle_hash: Option<&str>,
+) -> RefereeRecord {
+    let oc = current_merkle_hash.is_some_and(|h| o.claim_hash == h);
+    let tc = current_merkle_hash.is_some_and(|h| t.claim_hash == h);
+    if oc && !tc {
+        return o.clone();
+    }
+    if tc && !oc {
+        return t.clone();
+    }
+    if o.claim_hash == t.claim_hash {
+        let os = referee_severity(o.verdict);
+        let ts = referee_severity(t.verdict);
+        if os > ts {
+            return o.clone();
+        }
+        if ts > os {
+            return t.clone();
+        }
+        // Same hash and same severity: if both found defects with distinct notes, keep both notes.
+        let mut winner = if t.recorded_at > o.recorded_at {
+            t.clone()
+        } else {
+            o.clone()
+        };
+        if o.verdict != RefereeVerdict::Pass && o.notes.trim() != t.notes.trim() {
+            let other = if t.recorded_at > o.recorded_at { o } else { t };
+            if !other.notes.trim().is_empty() && !winner.notes.contains(other.notes.trim()) {
+                winner.notes = format!(
+                    "{}\n\n--- Additional concurrent referee notes ({}) ---\n{}",
+                    winner.notes.trim(),
+                    other.reviewer,
+                    other.notes.trim()
+                );
+            }
+        }
+        return winner;
+    }
+    if t.recorded_at > o.recorded_at {
+        t.clone()
+    } else {
+        o.clone()
+    }
+}
+
+fn pick_human_signoff(
+    o: &HumanSignoff,
+    t: &HumanSignoff,
+    current_merkle_hash: Option<&str>,
+) -> HumanSignoff {
+    let oc = current_merkle_hash.is_some_and(|h| o.claim_hash == h);
+    let tc = current_merkle_hash.is_some_and(|h| t.claim_hash == h);
+    if oc && !tc {
+        return o.clone();
+    }
+    if tc && !oc {
+        return t.clone();
+    }
+    if t.signed_at > o.signed_at {
+        t.clone()
+    } else {
+        o.clone()
+    }
+}
+
+/// Hash-aware, epistemically conservative 3-way merger for `.evidence/<thread>/<card>.json`.
+/// Must run AFTER card and check-script merges so `current_merkle_hash` and `current_check_hashes`
+/// reflect the post-merge workspace state.
+pub fn merge_evidence_3way(
+    base: Option<&EvidenceFile>,
+    ours: Option<&EvidenceFile>,
+    theirs: Option<&EvidenceFile>,
+    current_merkle_hash: Option<&str>,
+    current_check_hashes: &BTreeMap<String, String>,
+) -> MergeOutcome<EvidenceFile> {
+    if ours.is_none() && theirs.is_none() {
+        return MergeOutcome::Deleted;
+    }
+    let b_def = EvidenceFile::default();
+    let b = base.unwrap_or(&b_def);
+
+    // Clean modify/delete check: if one side deleted the receipt and the other did not modify it.
+    let ev_eq = |a: &EvidenceFile, c: &EvidenceFile| -> bool {
+        a.locked_statement_hash == c.locked_statement_hash
+            && referee_eq(a.referee.as_ref(), c.referee.as_ref())
+            && signoff_eq(a.human_signoff.as_ref(), c.human_signoff.as_ref())
+            && a.checks.len() == c.checks.len()
+            && a.checks
+                .iter()
+                .all(|(k, v)| check_eq(Some(v), c.checks.get(k)))
+    };
+    if let (Some(o), None) = (ours, theirs) {
+        if base.is_some_and(|bv| ev_eq(o, bv)) {
+            return MergeOutcome::Deleted;
+        }
+        return MergeOutcome::Clean(o.clone());
+    }
+    if let (None, Some(t)) = (ours, theirs) {
+        if base.is_some_and(|bv| ev_eq(t, bv)) {
+            return MergeOutcome::Deleted;
+        }
+        return MergeOutcome::Clean(t.clone());
+    }
+
+    let o = ours.unwrap_or(&b_def);
+    let t = theirs.unwrap_or(&b_def);
+
+    // 1. Merge `checks` map per `check_id`.
+    let mut check_ids: BTreeSet<&String> = BTreeSet::new();
+    for m in [&b.checks, &o.checks, &t.checks] {
+        for k in m.keys() {
+            check_ids.insert(k);
+        }
+    }
+    let mut merged_checks = BTreeMap::new();
+    for cid in check_ids {
+        let bv = b.checks.get(cid);
+        let ov = o.checks.get(cid);
+        let tv = t.checks.get(cid);
+        if check_eq(ov, tv) {
+            if let Some(r) = ov {
+                merged_checks.insert(cid.clone(), r.clone());
+            }
+        } else if check_eq(ov, bv) {
+            if let Some(r) = tv {
+                merged_checks.insert(cid.clone(), r.clone());
+            }
+        } else if check_eq(tv, bv) {
+            if let Some(r) = ov {
+                merged_checks.insert(cid.clone(), r.clone());
+            }
+        } else if let (Some(or), Some(tr)) = (ov, tv) {
+            let cur_fh = current_check_hashes.get(cid).map(String::as_str);
+            merged_checks.insert(
+                cid.clone(),
+                pick_check_receipt(or, tr, current_merkle_hash, cur_fh),
+            );
+        } else if let Some(r) = ov.or(tv) {
+            merged_checks.insert(cid.clone(), r.clone());
+        }
+    }
+
+    // 2. Merge `referee`.
+    let merged_referee = if referee_eq(o.referee.as_ref(), t.referee.as_ref()) {
+        o.referee.clone()
+    } else if referee_eq(o.referee.as_ref(), b.referee.as_ref()) {
+        t.referee.clone()
+    } else if referee_eq(t.referee.as_ref(), b.referee.as_ref()) {
+        o.referee.clone()
+    } else if let (Some(or), Some(tr)) = (&o.referee, &t.referee) {
+        Some(pick_referee_record(or, tr, current_merkle_hash))
+    } else {
+        o.referee.clone().or_else(|| t.referee.clone())
+    };
+
+    // 3. Merge `human_signoff`.
+    let merged_signoff = if signoff_eq(o.human_signoff.as_ref(), t.human_signoff.as_ref()) {
+        o.human_signoff.clone()
+    } else if signoff_eq(o.human_signoff.as_ref(), b.human_signoff.as_ref()) {
+        t.human_signoff.clone()
+    } else if signoff_eq(t.human_signoff.as_ref(), b.human_signoff.as_ref()) {
+        o.human_signoff.clone()
+    } else if let (Some(oh), Some(th)) = (&o.human_signoff, &t.human_signoff) {
+        Some(pick_human_signoff(oh, th, current_merkle_hash))
+    } else {
+        o.human_signoff.clone().or_else(|| t.human_signoff.clone())
+    };
+
+    // 4. Merge `locked_statement_hash` — conflict if both sides changed it differently.
+    let merged_lock = if o.locked_statement_hash == t.locked_statement_hash {
+        o.locked_statement_hash.clone()
+    } else if o.locked_statement_hash == b.locked_statement_hash {
+        t.locked_statement_hash.clone()
+    } else if t.locked_statement_hash == b.locked_statement_hash {
+        o.locked_statement_hash.clone()
+    } else {
+        return MergeOutcome::Conflict {
+            reasons: vec![format!(
+                "conflicting statement lock changes (ours={:?}, theirs={:?})",
+                o.locked_statement_hash, t.locked_statement_hash
+            )],
+        };
+    };
+
+    MergeOutcome::Clean(EvidenceFile {
+        checks: merged_checks,
+        referee: merged_referee,
+        human_signoff: merged_signoff,
+        locked_statement_hash: merged_lock,
+    })
+}
+
+fn manuscript_eq(a: Option<&ManuscriptVerifyReceipt>, b: Option<&ManuscriptVerifyReceipt>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.rel_path == y.rel_path
+                && x.file_hash == y.file_hash
+                && x.verdict == y.verdict
+                && x.reviewer == y.reviewer
+                && x.must_fix == y.must_fix
+                && x.ignorable == y.ignorable
+                && x.summary == y.summary
+                && x.verified_at == y.verified_at
+        }
+        _ => false,
+    }
+}
+
+/// Hash-aware, conservative 3-way merger for `.evidence/<thread>/manuscript-*.json`.
+pub fn merge_manuscript_3way(
+    base: Option<&ManuscriptVerifyReceipt>,
+    ours: Option<&ManuscriptVerifyReceipt>,
+    theirs: Option<&ManuscriptVerifyReceipt>,
+    current_file_hash: Option<&str>,
+) -> MergeOutcome<ManuscriptVerifyReceipt> {
+    if manuscript_eq(ours, theirs) {
+        return match ours {
+            Some(v) => MergeOutcome::Clean(v.clone()),
+            None => MergeOutcome::Deleted,
+        };
+    }
+    if manuscript_eq(ours, base) {
+        return match theirs {
+            Some(v) => MergeOutcome::Clean(v.clone()),
+            None => MergeOutcome::Deleted,
+        };
+    }
+    if manuscript_eq(theirs, base) {
+        return match ours {
+            Some(v) => MergeOutcome::Clean(v.clone()),
+            None => MergeOutcome::Deleted,
+        };
+    }
+    let (Some(o), Some(t)) = (ours, theirs) else {
+        return match ours.or(theirs) {
+            Some(v) => MergeOutcome::Clean(v.clone()),
+            None => MergeOutcome::Deleted,
+        };
+    };
+
+    let oc = current_file_hash.is_some_and(|h| o.file_hash == h);
+    let tc = current_file_hash.is_some_and(|h| t.file_hash == h);
+    if oc && !tc {
+        return MergeOutcome::Clean(o.clone());
+    }
+    if tc && !oc {
+        return MergeOutcome::Clean(t.clone());
+    }
+    if o.file_hash == t.file_hash {
+        let os = manuscript_severity(o.verdict);
+        let ts = manuscript_severity(t.verdict);
+        if os > ts {
+            return MergeOutcome::Clean(o.clone());
+        }
+        if ts > os {
+            return MergeOutcome::Clean(t.clone());
+        }
+    }
+    if t.verified_at > o.verified_at {
+        MergeOutcome::Clean(t.clone())
+    } else {
+        MergeOutcome::Clean(o.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CheckKind;
+    use chrono::{Duration, Utc};
+
+    fn mk_check(
+        id: &str,
+        claim_hash: &str,
+        file_hash: &str,
+        passed: bool,
+        offset_secs: i64,
+    ) -> CheckReceipt {
+        CheckReceipt {
+            check_id: id.into(),
+            kind: CheckKind::Falsification,
+            claim_hash: claim_hash.into(),
+            file_hash: file_hash.into(),
+            passed,
+            exit_code: if passed { 0 } else { 1 },
+            duration_ms: 10,
+            ran_at: Utc::now() + Duration::seconds(offset_secs),
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            lean_axioms: None,
+            lean_signature: None,
+        }
+    }
+
+    #[test]
+    fn toml_merger_merges_adjacent_keys_and_catches_same_key_conflict() {
+        let base = "[symbols.mid]\nsymbol = '$M$'\ndefinition = 'Middle.'\n";
+        let ours = "[symbols.a]\nsymbol = '$A$'\ndefinition = 'A.'\n\n[symbols.mid]\nsymbol = '$M$'\ndefinition = 'Middle.'\n";
+        let theirs = "[symbols.b]\nsymbol = '$B$'\ndefinition = 'B.'\n\n[symbols.mid]\nsymbol = '$M$'\ndefinition = 'Middle.'\n";
+
+        let MergeOutcome::Clean(merged) =
+            merge_toml_table_3way(Some(base), Some(ours), Some(theirs), "symbols").unwrap()
+        else {
+            panic!("expected clean TOML merge");
+        };
+        let val: toml::Value = toml::from_str(&merged).unwrap();
+        let syms = val["symbols"].as_table().unwrap();
+        assert!(syms.contains_key("a"));
+        assert!(syms.contains_key("b"));
+        assert!(syms.contains_key("mid"));
+
+        // Same key added differently on both sides (even when text-disjoint) must conflict!
+        let ours_dup = "[symbols.q]\nsymbol = '$Q_1$'\ndefinition = 'Ours.'\n\n[symbols.mid]\nsymbol = '$M$'\ndefinition = 'Middle.'\n";
+        let theirs_dup = "[symbols.mid]\nsymbol = '$M$'\ndefinition = 'Middle.'\n\n[symbols.q]\nsymbol = '$Q_2$'\ndefinition = 'Theirs.'\n";
+        match merge_toml_table_3way(Some(base), Some(ours_dup), Some(theirs_dup), "symbols")
+            .unwrap()
+        {
+            MergeOutcome::Conflict { reasons } => {
+                assert!(reasons.iter().any(|r| r.contains("[symbols.q]")));
+            }
+            other => panic!("expected conflict on duplicate key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evidence_merger_prefers_current_hash_and_conservative_verdicts() {
+        let mut cur_files = BTreeMap::new();
+        cur_files.insert("py1".to_string(), "F1".to_string());
+
+        // Alice strengthened falsify script (F1) and got FAIL at T1; Bob ran stale F0 and got PASS at T2 > T1.
+        let mut ours = EvidenceFile::default();
+        ours.checks
+            .insert("py1".into(), mk_check("py1", "H1", "F1", false, 0));
+        ours.referee = Some(RefereeRecord {
+            verdict: RefereeVerdict::Pass,
+            claim_hash: "H1".into(),
+            reviewer: "alice-ref".into(),
+            notes: "looks good".into(),
+            recorded_at: Utc::now() + Duration::seconds(60),
+            check_file_hashes: cur_files.clone(),
+        });
+
+        let mut theirs = EvidenceFile::default();
+        theirs
+            .checks
+            .insert("py1".into(), mk_check("py1", "H1", "F0", true, 120));
+        theirs.referee = Some(RefereeRecord {
+            verdict: RefereeVerdict::Gap,
+            claim_hash: "H1".into(),
+            reviewer: "bob-ref".into(),
+            notes: "Step 3 is missing bound".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: cur_files.clone(),
+        });
+
+        let MergeOutcome::Clean(merged) =
+            merge_evidence_3way(None, Some(&ours), Some(&theirs), Some("H1"), &cur_files)
+        else {
+            panic!("expected clean evidence merge");
+        };
+        // Current (H1, F1) failing check MUST beat newer stale (H1, F0) passing check!
+        assert!(!merged.checks["py1"].passed);
+        assert_eq!(merged.checks["py1"].file_hash, "F1");
+        // Conservative referee merge: GAP MUST beat newer PASS on identical hash H1!
+        assert_eq!(merged.referee.unwrap().verdict, RefereeVerdict::Gap);
+
+        // Conflicting statement locks MUST return Conflict!
+        let mut lock_a = EvidenceFile {
+            locked_statement_hash: Some("S1".into()),
+            ..Default::default()
+        };
+        let lock_b = EvidenceFile {
+            locked_statement_hash: Some("S2".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            merge_evidence_3way(None, Some(&lock_a), Some(&lock_b), Some("H1"), &cur_files),
+            MergeOutcome::Conflict { .. }
+        ));
+        // One side locking while other untouched succeeds cleanly.
+        lock_a.locked_statement_hash = Some("S1".into());
+        let MergeOutcome::Clean(locked) = merge_evidence_3way(
+            Some(&EvidenceFile::default()),
+            Some(&lock_a),
+            Some(&EvidenceFile::default()),
+            Some("H1"),
+            &cur_files,
+        ) else {
+            panic!("expected single-side lock to merge cleanly");
+        };
+        assert_eq!(locked.locked_statement_hash.as_deref(), Some("S1"));
+    }
+
+    #[test]
+    fn manuscript_merger_preserves_conservative_fail_verdict() {
+        let o = ManuscriptVerifyReceipt {
+            rel_path: "notes/paper.tex".into(),
+            file_hash: "M1".into(),
+            verdict: ManuscriptVerdict::Pass,
+            reviewer: "r1".into(),
+            must_fix: vec![],
+            ignorable: vec![],
+            summary: "ok".into(),
+            verified_at: Utc::now() + Duration::seconds(30),
+        };
+        let t = ManuscriptVerifyReceipt {
+            rel_path: "notes/paper.tex".into(),
+            file_hash: "M1".into(),
+            verdict: ManuscriptVerdict::Fail,
+            reviewer: "r2".into(),
+            must_fix: vec!["Missing hypothesis".into()],
+            ignorable: vec![],
+            summary: "fail".into(),
+            verified_at: Utc::now(),
+        };
+        let MergeOutcome::Clean(m) = merge_manuscript_3way(None, Some(&o), Some(&t), Some("M1"))
+        else {
+            panic!("expected clean manuscript merge");
+        };
+        assert_eq!(m.verdict, ManuscriptVerdict::Fail);
+        assert_eq!(m.must_fix, vec!["Missing hypothesis".to_string()]);
+    }
+
+    #[test]
+    fn conflict_marker_detector_catches_real_markers_only() {
+        assert!(has_conflict_markers(
+            "## Proof\n<<<<<<< HEAD\nA\n=======\nB\n>>>>>>> origin/main\n"
+        ));
+        assert!(!has_conflict_markers(
+            "## Proof\nWe note $a \\ll b$ and ======= divider.\n"
+        ));
+    }
+
+    #[test]
+    fn classifies_structured_paths_accurately() {
+        assert_eq!(
+            classify_structured_path("conventions.toml"),
+            Some(StructuredFileKind::ConventionsToml)
+        );
+        assert_eq!(
+            classify_structured_path("threads/cocycles/sources.toml"),
+            Some(StructuredFileKind::SourcesToml)
+        );
+        assert_eq!(
+            classify_structured_path(".evidence/main/manuscript-notes-paper-tex.json"),
+            Some(StructuredFileKind::ManuscriptReceiptJson)
+        );
+        assert_eq!(
+            classify_structured_path(".evidence/main/lemma-1.json"),
+            Some(StructuredFileKind::CardEvidenceJson)
+        );
+        assert_eq!(classify_structured_path("threads/main/cards/c1.md"), None);
+    }
+}

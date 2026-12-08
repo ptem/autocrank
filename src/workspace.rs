@@ -766,7 +766,8 @@ Open this repository directly in your agent (keep `autocrank serve` open beside 
 ## Rules
 
 - Do not edit `.evidence/` by hand — receipts and statement locks are written by `autocrank`.
-- Work on short branches and run `autocrank check` before pushing.
+- Sync progress with `autocrank sync` (or the **Sync** tab at `/sync` in the workbench) instead of raw `git push`/`pull`.
+- Put personal scratch notes in your own file under `threads/<thread>/notes/<name>.md` to avoid scratchpad conflicts.
 - Full workflow and team docs: [ptem.github.io/autocrank](https://ptem.github.io/autocrank/sharing.html)
 "#
     )
@@ -865,7 +866,7 @@ pub fn init_workspace_with_options(root: &Path, opts: &InitOptions) -> Result<In
     if !gitignore.exists() {
         fs::write(
             &gitignore,
-            ".direnv/\n.autocrank-worktrees/\nlibrary/blobs/\nlibrary/cache/\n*.aux\n*.log\n*.out\n*.fls\n*.fdb_latexmk\n__pycache__/\n.lake/\n",
+            ".direnv/\n.autocrank-worktrees/\nlibrary/blobs/\nlibrary/cache/\n.env\n.env.*\ndrivers.toml\nresult\nresult-*\nsite/\n.DS_Store\nThumbs.db\n.venv/\n*.pyc\n__pycache__/\n.lake/\n*.aux\n*.log\n*.out\n*.fls\n*.fdb_latexmk\n*.synctex.gz\n*.toc\n*.bbl\n*.blg\n*.tmp\n",
         )?;
     }
     fs::create_dir_all(root.join("library").join("excerpts"))?;

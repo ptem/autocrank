@@ -152,10 +152,11 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 10. **Log dead ends, parked routes, and source typos:** whenever an approach stalls or a paper has a
     printed typo, record the concrete obstruction or counterexample in `routes.toml` via
     `autocrank route add/set` and in the affected card's `## Notes`.
-11. **Whole-manuscript seam check:** before sharing or submitting a `.tex`/`.typ` writeup, run
+11. **Whole-manuscript seam check & team sync:** before sharing or submitting a `.tex`/`.typ` writeup, run
     `autocrank manuscript precheck <thread> notes/<paper>.tex` and
     `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone draft with zero
-    card side context.
+    card side context. To sync with collaborators over Git without `.evidence/` or TOML registry
+    conflicts, use `autocrank sync` (never force-push or hand-edit `.evidence/` during a merge).
 
 ## Workflows & repo skills
 
@@ -453,13 +454,36 @@ fn is_checked_workspace_path(rel: &Path) -> bool {
     }
 }
 
-fn collect_check_errors(ws_root: &Path) -> Vec<String> {
+fn collect_check_errors(ws_root: &Path, edited_rel: &Path) -> Vec<String> {
+    let in_merge = ws_root.join(".git/MERGE_HEAD").is_file();
+    if in_merge {
+        // While resolving a multi-file merge conflict one file at a time, only validate that
+        // the file just edited no longer contains raw Git conflict markers.
+        let p = ws_root.join(edited_rel);
+        if p.is_file()
+            && let Ok(text) = fs::read_to_string(&p)
+            && crate::merge::has_conflict_markers(&text)
+        {
+            return vec![format!(
+                "{}: still contains unresolved Git conflict markers (`<<<<<<<`)",
+                edited_rel.display()
+            )];
+        }
+        return Vec::new();
+    }
+    let mut errs: Vec<String> = crate::merge::scan_workspace_conflict_markers(ws_root)
+        .into_iter()
+        .map(|f| format!("{f}: unresolved Git conflict markers (`<<<<<<<`)"))
+        .collect();
     let ws = match Workspace::load(ws_root) {
         Ok(w) => w,
-        Err(e) => return vec![format!("workspace load failed: {e:#}")],
+        Err(e) => {
+            errs.push(format!("workspace load failed: {e:#}"));
+            return errs;
+        }
     };
     let ws_eval = evaluate_workspace(&ws);
-    let mut errs = ws_eval.diagnostics.clone();
+    errs.extend(ws_eval.diagnostics.clone());
     for (slug, te) in &ws_eval.threads {
         for (cid, st) in &te.states {
             if st.state == EpistemicState::Cycle {
@@ -536,7 +560,7 @@ pub fn evaluate_hook(
             if !is_checked_workspace_path(&rel) {
                 return ok_noop(event);
             }
-            let errs = collect_check_errors(&ws_root);
+            let errs = collect_check_errors(&ws_root, &rel);
             if errs.is_empty() {
                 ok_noop(event)
             } else {
@@ -568,7 +592,7 @@ pub fn evaluate_hook(
             if !is_checked_workspace_path(&rel) {
                 return ok_noop(event);
             }
-            let errs = collect_check_errors(&ws_root);
+            let errs = collect_check_errors(&ws_root, &rel);
             if errs.is_empty() {
                 ok_noop(event)
             } else {
