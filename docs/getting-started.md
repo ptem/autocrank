@@ -18,8 +18,8 @@ cd my-research
 In one step, `autocrank init`:
 - Creates `my-research/` and infers the project name from the folder name (override with `--name`).
 - Writes `flake.nix` (`mkResearchShell` with your `--tools`) and a 1-line `.envrc` (`use flake`).
-- Writes `project.toml` with `lean = ["lean"]` for standalone Lean 4 files (or `["lake", "env", "lean"]` if a `lakefile.lean` / `lakefile.toml` already exists).
-- Scaffolds `README.md` (collaborator quickstart), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `.gitignore` (ignoring `.direnv/`, `library/blobs/`, `library/cache/`, `.lake/`), and the initial thread under `threads/main/`.
+- Writes `project.toml` with `lean = ["lean"]` for standalone Lean 4 files (or `["lake", "env", "lean"]` if a `lakefile.lean` / `lakefile.toml` already exists) and auto-detected default drivers preferring installed subscription CLIs (`claude-code`, `codex-cli`, `agy-cli`, `gemini-cli`) over metered API keys.
+- Scaffolds `README.md` (collaborator quickstart), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `.gitignore` (ignoring `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `library/blobs/`, `library/cache/`, `drivers.toml`, `.lake/`), and the initial thread under `threads/main/`.
 - Runs `git init -b main` (if not already inside a Git repo) and stages `flake.nix` so Nix sees it immediately.
 
 Then activate the project's isolated shell:
@@ -62,11 +62,13 @@ flake.nix                            # (Nix only) per-project autocrank + math t
 AGENTS.md                            # environment rules, directory map, and CLI recipes
 CLAUDE.md                            # pointer + slash-skill index for Claude Code
 .claude/skills/autocrank-*/SKILL.md  # portable skills for Claude Code
-.claude/settings.json                # PreToolUse (.evidence guard) + PostToolUse (check)
-.agents/skills/autocrank-*/SKILL.md  # identical skills for Antigravity
+.claude/settings.json                # PreToolUse (.evidence/ + verify-excerpt guards) + PostToolUse (check)
+.agents/skills/autocrank-*/SKILL.md  # identical skills for Antigravity and OpenAI Codex
 .agents/hooks.json                   # PostToolUse check + .evidence guard for Antigravity
-project.toml                         # runners, PDF compiler, default drivers, optional theme
+project.toml                         # runners, PDF compiler, default drivers/effort, optional theme
 conventions.toml                     # optional workspace-wide shared notation inherited by all threads
+.autocrank/local.toml                # git-ignored per-repo settings overrides (theme, effort, width)
+.ledger/runs/                        # git-ignored local token & run stats (`autocrank stats`)
 library/
   index.toml                         # papers and books catalog
   excerpts/                          # curated theorem/lemma excerpts
@@ -84,11 +86,11 @@ threads/<thread>/
 .evidence/                           # CLI-owned JSON receipts & statement locks (never edit by hand)
 ```
 
-`.gitignore` ignores `.direnv/`, `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts — **not** `.claude/` or `.agents/`. Collaborators get the exact same skills and hooks on `git clone`.
+`.gitignore` ignores `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `drivers.toml`, `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts — **not** `.claude/` or `.agents/`. Collaborators get the exact same skills and hooks on `git clone`.
 
 ## 3. Check your environment and customize math tools
 
-Run `autocrank doctor` to inspect available CLI agents, API keys, PDF tools (`pdftotext`, `pdftoppm`), and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`):
+Run `autocrank doctor` to inspect available CLI agents, API keys (including a warning if `ANTHROPIC_API_KEY` is exported alongside `claude`, which overrides Claude Pro/Max subscription OAuth), PDF tools (`pdftotext`, `pdftoppm`), and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`):
 
 ```bash
 autocrank doctor

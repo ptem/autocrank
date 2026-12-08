@@ -6,17 +6,20 @@ Start the local workbench with `autocrank serve` (default `http://127.0.0.1:8765
 
 ## Three-column layout and view modes
 
-The workbench splits into three columns:
+The workbench splits into three columns clamped cleanly to viewport height (each pane scrolls independently):
 
-- **Left rail (`Cards` and `Notes & scratch`):** filter cards by `All`, `Todo`, `Clean`, or `Taint`, toggle `Show archived`, see subtle `DEF` / `EX` role tags and `LOCK` / `LOCK!` indicators alongside each card's short Merkle hash, add a new `claim` / `def` / `ex` card inline, or open free-form Markdown / LaTeX notes.
-- **Center pane:** renders the full card (`## Statement` / `## Definition` / `## Example`, `## Proof`, `## Notes`) or scratch note with KaTeX using every macro from both workspace-root and thread `conventions.toml`, plus full-file Markdown editing and an inline Git `Diff` view against `HEAD`.
-- **Right rail (`Inspector`):** surfaces **Blockers** first (including broken statement locks, cross-thread upstream links, and post-referee check-script edits), then driver-aware **Actions** (with **Lock statement** / **Unlock statement** and one-click **Copy blind referee prompt**), **Bound checks** (with live output and Lean axioms/type signatures), **Referee & sign-off** (including a collapsible **Lifecycle** control), and **Premises & impact** (local and cross-thread upstream cards, cross-thread **Used by**, cited excerpts, expandable **Conventions** glossary with `shared` indicators, and the `+ Link premise` picker).
+- **Left rail (`Cards` and `Notes & scratch`):** filter cards by `All`, `Frontier` (unblocked `autocrank next` leaves), `Todo`, `Clean`, or `Taint`, toggle `Show archived`, see subtle `DEF` / `EX` role tags and `LOCK` / `LOCK!` indicators alongside each card's short Merkle hash, add a new `claim` / `def` / `ex` card inline, or open free-form Markdown / LaTeX notes.
+- **Center pane:** renders the full card (`## Statement` / `## Definition` / `## Example`, `## Proof`, `## Notes`) or scratch note with KaTeX using every macro from both workspace-root and thread `conventions.toml`, resolves nLab-style `[[slug]]` wiki-links (`[[card]]`, `[[thread/card]]`, `[[slug|label]]`, `[[source#excerpt]]`) while skipping math spans like `$\mathbb{Z}_p[[T]]$`, and supports full-file Markdown editing plus an inline Git `Diff` view against `HEAD`. Preview line width defaults to **Wide (`104ch`)** and is configurable in **Settings** (`Standard 76ch`, `Wide 104ch`, `Full width`).
+- **Right rail (`Inspector`):** pins **Blockers** (with extracted lead `GAP`/`FAIL`/pre-check findings, a `Full report ↓` jump, and concrete action cues) and driver-aware **Actions** (**Run referee** — de-emphasized to **Re-run referee** when unchanged — plus **Copy blind referee prompt** and inline **Lock statement** / **Locked · Unlock**) above three clean tabs:
+  - **`Audit`:** bound checks (with live output and Lean axioms/type signatures), deterministic pre-check warnings/blockers, governing and multi-pass referee verdicts, **Get second opinion** drawer (`driver`, optional `model`, `effort`), **Verify (human sign-off)** with an explicit finding-bound GAP waiver checkbox (never waives `FAIL`), manual verdict drawer, and Lifecycle control.
+  - **`Premises`:** local and cross-thread upstream cards, cross-thread **Used by**, cited excerpts, and the `+ Link premise` picker.
+  - **`Notation`:** linked conventions glossary with `shared` / `thread` indicators, `source_notation` mappings, and confirm-guarded **Unlink**.
 
-![Wide 16:9 Split view showing raw Markdown editor, live KaTeX preview, and expanded Conventions glossary with source_notation mappings](./images/workbench-split-conventions.png)
+![Wide 16:9 Split view showing raw Markdown editor, live KaTeX preview, and the Notation right-rail tab with expanded source_notation mappings](./images/workbench-split-conventions.png)
 
 ### Responsive defaults
 
-- On wide monitors (`>= 1720px`), cards and Markdown notes open in **Split** mode (editor + live preview side by side).
+- On wide monitors (`>= 1720px`), cards and Markdown notes open in **Split** mode (editor + live preview side by side) by default — or pin **Preview** / **Split** permanently in **Settings**.
 - On half-screen or laptop windows (`< 1720px`), they open in **Preview** mode so proofs stay easy to read beside a sidecar terminal or editor. Clicking **Split**, **Preview**, **Edit**, or **Diff** overrides auto-switching for the rest of the page view.
 - On half-screen windows (`821px`–`1200px`), the left `Cards` rail starts collapsed so the proof and right inspector stay side by side.
 
@@ -40,16 +43,16 @@ While you work with an agent in another window, the workbench polls `/api/versio
 
 Open the **Board** tab to inspect a single thread (`/t/{thread}/graph`) or the entire multi-thread workspace (`/graph`) as a deterministic left-to-right layered DAG — computed in pure Rust with zero force-directed physics hairballs, working identically live and in static HTML exports.
 
-![Multi-thread Crank Board showing kottwitz-rigidification and shim2-formalism swimlanes, red blocker strings, and a pinned upstream cone + blast radius](./images/crank-board-workspace.png)
+![Multi-thread Crank Board showing kottwitz-rigidification and shim2-formalism swimlanes, red blocker strings, a pinned upstream cone + blast radius, and the balanced 2-row footer with Run referee controls](./images/crank-board-workspace.png)
 
 What makes the Crank Board practical for auditing real projects:
 
 - **Strict topological flow & thread swimlanes:** roots and definitions sit on the left; dependent lemmas and theorems flow left-to-right by longest-path depth with 3-pass barycenter crossing reduction. In **All threads** mode, each thread gets its own horizontal swimlane ordered topologically from foundational threads at the top to downstream threads below; cross-thread dependencies appear as dashed wires (and as external portal cards in single-thread mode).
 - **Semantic string colors:** red strings appear **only** on real blockers (`Falsified`, `Referee gap`, `Cycle`, broken statement lock, failed check, or tainted/missing sources). Cyan/green wires mean verified/clean, violet/amber mean stale/tainted, and muted slate means untested.
-- **Click to pin upstream cone & blast radius:** clicking any card highlights its exact transitive **Upstream** premises and **Downstream blast radius** (every card across all threads that will stale if you edit it), dimming unrelated nodes and updating the pinned bottom **Audit Inspector** bar with blocker counts and a direct **Open card →** link. Double-click any card to jump straight to it in the workbench.
+- **1-click card titles & pinned upstream cone / blast radius:** clicking an underlined card title opens that card directly in the Workbench. Clicking anywhere else on a card pins its exact transitive **Upstream** premises and **Downstream blast radius**, dimming unrelated nodes and updating the balanced 2-row **Audit Inspector** footer with blocker summary, **Run referee** (dispatched in-place without leaving the board, lighting up a pulsing status indicator on the card via `/api/referee-status`), **Clear**, and **Open card →**.
 - **Frontier auto-framing (`F`), Sources (`S`), and Jump to card (`/`):** click **Frontier** (or press `F`) to highlight and zoom straight onto your `autocrank next` unblocked leaves; click **Sources** (or press `S`) to reveal the Layer `-1` library source/excerpt provenance column; press `/` to jump to any card by slug or title substring; press `0` to `Fit`.
 
-Even at 56 cards and 89 dependencies across 5 interacting research threads, the Rust layout engine renders `/graph` in ~13 ms with clean full-board fit and instant cone/frontier filtering:
+Even at 56 cards and 81 dependencies across 5 interacting research threads, the Rust layout engine renders `/graph` in ~13 ms with clean full-board fit and instant cone/frontier filtering:
 
 ![56-card, 5-thread Crank Board stress test showing topological swimlanes across five interacting threads](./images/crank-board-stress.png)
 
@@ -57,14 +60,14 @@ Even at 56 cards and 89 dependencies across 5 interacting research threads, the 
 
 ## Two-tier Conventions ledger and safe unlinking
 
-- Clicking a symbol in the right-rail **Conventions** list expands its full KaTeX definition, `shared` scope pill (if inherited from root `conventions.toml`), original `Source:` notation mapping, a link to the **Conventions** ledger, and an **Unlink** control. Every **Unlink** opens a confirmation modal first so a stray click never changes a Merkle hash by accident.
+- Clicking a symbol in the right-rail **Notation** tab expands its full KaTeX definition, `shared` / `thread` scope label, original `Source:` notation mapping, a link to the **Conventions** ledger, and an **Unlink** control. Every **Unlink** opens a confirmation modal first so a stray click never changes a Merkle hash by accident.
 - On the **Conventions** tab (`/t/{thread}/ledger`), manage both **Shared workspace conventions** (`conventions.toml`, inherited across all threads) and **Thread conventions** (`threads/<thread>/conventions.toml`, flagging `overrides shared` / `shadowed in thread` on key collisions) directly in the browser.
 
 ![Two-tier Conventions ledger showing shared workspace conventions and thread conventions with inline Edit controls](./images/conventions-ledger.png)
 
 ## Library and side-by-side excerpt verifier
 
-Open the **Library** tab to add papers by arXiv ID or direct `https://...pdf` URL, run offline full-text search across excerpts / arXiv `.tex` / PDF caches, search arXiv theorem statements (via `leansearch.net`, disabled automatically in `--read-only` mode), or verify an excerpt side by side against its PDF page.
+Open the **Library** tab to add papers by arXiv ID or direct `https://...pdf` URL, run offline full-text search across excerpts / arXiv `.tex` / PDF caches, search arXiv theorem statements (via `leansearch.net`, disabled automatically in `--read-only` mode), or verify an excerpt side by side against its PDF page. Excerpt verification is human-only — agents leave newly created excerpts `draft` or `ocr_unverified` for you to confirm here or in an interactive terminal.
 
 ![Library excerpt verifier showing a verified excerpt with live KaTeX preview on the left and the source PDF open to page 77 on the right](./images/library-verifier.png)
 
@@ -72,13 +75,20 @@ Open the **Library** tab to add papers by arXiv ID or direct `https://...pdf` UR
 
 Open the **Sync** tab (omitted in `--read-only` mode and static exports) to compare local edits against incoming collaborator commits, verify Git SSH/HTTPS auth via **Check upstream** (auto-checked periodically on open), auto-merge TOML registries and `.evidence/` receipts, read the clickable math changelog, and push without raw Git commands. A subtle dot next to **Sync** turns amber/violet when cached remote refs are behind upstream and red during a merge conflict, where `/sync` shows a full-bleed **Yours** vs. **Theirs** diff with differing lines highlighted — see the illustrated walkthrough in [Team workflow & sharing](./sharing.md#3-daily-team-workflow-with-autocrank-sync).
 
-## Themes (`Default` and `Balmer`)
+## Settings & Themes (`/settings`)
 
-`autocrank` ships with two themes, both supporting automatic light and dark OS color schemes:
+Click **Settings** in the top-right corner to configure preferences without hand-editing TOML:
+
+- **This machine (`Global (~/.config)` vs `This repo (.autocrank)`):** two-tier local overrides stored in `~/.config/autocrank/settings.toml` and gitignored `.autocrank/local.toml` (never committed to Git). Configure sync upstream auto-check interval, default dev and blind-referee drivers, **default dev and blind-referee reasoning effort** (`Low`, `Medium`, `High`, `Max`), theme (`Hydrogen Balmer` or `Default`), explicit color scheme (`System`, `Dark`, `Light`), default card view (`Auto`, `Preview`, `Split`), preview text width (`Standard 76ch`, `Wide 104ch`, `Full width`), and custom drivers (`drivers.toml`).
+- **Workspace (`project.toml`):** Git-tracked project name, description, fallback theme, fallback dev/referee drivers and effort levels, PDF compiler command, and check runners.
+- **Active thread (`thread.toml`):** thread title, research question, verification mode, and per-thread runner overrides.
+- **Environment & Nix:** read-only diagnostics of detected CLIs, math runners, PDF tools, and `flake.nix` tool keys.
+
+![Settings page in Balmer dark mode showing Global vs This repo local overrides, driver defaults, dev and referee reasoning effort controls, theme, color scheme, and preview text width](./images/settings-local.png)
+
+`autocrank` ships with two themes, both supporting `System`, `Dark`, and `Light` color schemes:
 
 - **`Default`** — neutral slate and paper tones.
 - **`Balmer`** — high-contrast obsidian/quartz optical bench built around the four visible Hydrogen Balmer emission lines (`H-α 656.3nm #ff0000`, `H-β 486.1nm #00efff`, `H-γ 434.1nm #2800ff`, `H-δ 410.1nm #7d00db`), with a `2px` first-order diffraction hairline across the top edge.
 
-Switch themes anytime using the toggle button in the top-right corner (saved in `localStorage`, works in live, `--read-only`, and static HTML exports). To make `Balmer` the default for a repository, set `theme = "balmer"` in `project.toml` (or pass `--theme balmer` to `autocrank init`).
-
-![Workbench in Balmer light mode on quartz white with high-contrast blue, cyan, and violet spectral badges](./images/workbench-balmer-light.png)
+![Workbench in Balmer light mode on quartz white with wide KaTeX preview, Audit right rail, Lean 4 and Python checks, and high-contrast blue, cyan, and violet spectral accents](./images/workbench-balmer-light.png)

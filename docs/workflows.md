@@ -38,11 +38,13 @@ State the verbatim definition or lemma here using the paper's notation.
 EOF
 ```
 
-Verify the excerpt against the rendered PDF in the **Library** tab, then mark it verified:
+Verify the excerpt against the rendered PDF in the **Library** tab, or mark it verified yourself in an interactive terminal:
 
 ```bash
 autocrank source verify-excerpt kott5 lemma-8-2-galois-rigidifications
 ```
+
+`source verify-excerpt` is **human-only**: it requires an interactive TTY with explicit confirmation and rejects non-TTY or agent shells (`CLAUDECODE`, `CODEX_SANDBOX`, `GEMINI_CLI`, `ANTIGRAVITY_AGENT`, etc.). Agents leave newly transcribed excerpts in `draft` or `ocr_unverified` status for the repository owner to confirm.
 
 ---
 
@@ -91,7 +93,7 @@ Keep rough hunches, partial sketches, and reading notes in `threads/<thread>/not
     --kind example --slug nonabelian-d4-faithful-action-example
   ```
 
-Keep card titles in clean prose (put dense formulas inside `## Statement` / `## Definition` / `## Example`). Wire local or **cross-thread** dependencies (`other-thread/card`), conventions, and verified excerpts with `autocrank link`:
+Keep card titles in clean prose (put dense formulas inside `## Statement` / `## Definition` / `## Example`). Cross-reference cards and excerpts anywhere in prose with nLab-style wiki-links (`[[transfer-twist-commutation]]`, `[[other-thread/card]]`, `[[slug|custom label]]`, `[[kott5#lemma-8-2]]`) — math spans like `$\mathbb{Z}_p[[T]]$` and code spans are skipped automatically. Wire local or **cross-thread** dependencies (`other-thread/card`), conventions, and excerpts with `autocrank link`:
 
 ```bash
 autocrank link shim2-formalism rigidified-weil-group-functoriality \
@@ -176,7 +178,7 @@ For long proofs or publishable drafts, keep a normal LaTeX/Typst file and point 
 
 ---
 
-## 5. Run a blind referee audit (including check-script source)
+## 5. Run a blind referee audit (including check-script source & second opinions)
 
 Never grade a proof inside the same chat that drafted it. Run deterministic pre-checks first (`autocrank referee precheck`), then run a fresh zero-history referee (see [Agents](./agents.md)).
 
@@ -185,19 +187,33 @@ When `autocrank` builds a blind referee prompt (`autocrank prompt referee <threa
 - Strips unhashed `## Notes` and route history so the referee grades only the hashed mathematics.
 - Inlines every declared bound check script's **source code with line numbers** (including `UNRUN` and `STALE` checks, up to 20 KB per file) so the referee catches subtle bugs like trivial group actions, coboundary-only inputs, or vacuous Lean hypotheses.
 - Inlines cross-thread upstream statements alongside any conventions from those upstream threads.
+- Requires structured sub-check fields (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE` = `PASS | FAIL | N/A`) inside `autocrank-verdict` and mechanically demotes `VERDICT: PASS` to `GAP` whenever any sub-check is `FAIL` (or `CRITICAL_ERRORS` / `GAPS` is non-empty).
 - Records SHA-256 hashes of every bound check script inside the referee verdict receipt — if you later edit a check script without touching the proof, `autocrank` flags a non-staling warning (`Check script modified since last referee pass`) without invalidating downstream proofs.
+
+### Second-opinion multi-verdict passes and scoped fixes
+
+- **Get a second opinion on the same revision:** run `autocrank referee run <thread> <card> --driver <other-driver> [--model <m>] [--effort high|max]` (or open **Get second opinion** in the Workbench `Audit` tab). Independent passes on the same `claim_hash` are preserved in `.evidence/` and aggregated conservatively (`FAIL > GAP > PASS`), so a second opinion catches missed defects and never erases an unresolved `GAP` or `FAIL` on an unchanged revision. Editing the card produces a new Merkle hash and starts a fresh pass list.
+- **Close gaps cheaply:** generate a pre-packed scoped fixer prompt with `autocrank prompt fix <thread> <card>` (bundles the card, all non-PASS referee reports, linked conventions, upstream statements, excerpts, and numbered check scripts into turn 1 while skipping thread-wide frontier bloat).
 
 ---
 
-## 6. Sign off and audit the standalone manuscript
+## 6. Sign off, waive non-blocking gaps, and audit the standalone manuscript
 
-Once you have checked the proof yourself, record human sign-off with `autocrank verify <thread> <card> --note "..."` (or use the right rail in the workbench).
+Once you have checked the proof yourself, record human sign-off with `autocrank verify <thread> <card> --note "..."` (or use **Verify (human sign-off)** in the Workbench `Audit` tab).
+
+If a referee raises a `GAP` you judge to be a false positive or an intentional assumption, you can waive that exact finding explicitly:
+
+```bash
+autocrank verify <thread> <card> --waive-gap --note "Boundary case p=2 excluded by ambient assumption"
+```
+
+Waivers bind to the exact `finding_hash` of that `GAP` report: any newer or different `GAP` automatically invalidates the waiver, and `FAIL` verdicts can never be waived.
 
 Before sharing or submitting a full `.tex` or `.typ` writeup, run standalone manuscript seam verification:
 
 ```bash
 autocrank manuscript precheck <thread> notes/paper.tex
-autocrank manuscript verify <thread> notes/paper.tex --driver <driver>
+autocrank manuscript verify <thread> notes/paper.tex --driver <driver> [--model <m>] [--effort high]
 ```
 
-Manuscript verification audits the standalone document with zero card side context and splits findings into `MUST_FIX` vs `IGNORABLE`.
+Manuscript verification audits the standalone document with zero card side context and splits findings into `MUST_FIX` vs `IGNORABLE`. Inspect local per-run token usage across referee, fix, cook, and manuscript passes anytime with `autocrank stats [--thread <slug>] [--json]`.

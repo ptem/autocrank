@@ -12,7 +12,7 @@ As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on
 
 | Harness | How to launch | Files loaded automatically | Edit hooks |
 | --- | --- | --- | --- |
-| **Claude Code** | `cd my-math-project && claude` | `CLAUDE.md` → `AGENTS.md`, `.claude/skills/autocrank-*/SKILL.md`, `.claude/settings.json` | Yes (`PreToolUse` `.evidence/` block + `PostToolUse` `autocrank check`) |
+| **Claude Code** | `cd my-math-project && claude` | `CLAUDE.md` → `AGENTS.md`, `.claude/skills/autocrank-*/SKILL.md`, `.claude/settings.json` | Yes (`PreToolUse` `.evidence/` + `verify-excerpt` blocks, `PostToolUse` `autocrank check`) |
 | **OpenAI Codex** (CLI / app) | `cd my-math-project && codex` (or open folder in Codex app) | `AGENTS.md`, `.agents/skills/autocrank-*/SKILL.md` | No native hooks (relies on `AGENTS.md` + `autocrank check` / PR CI) |
 | **Antigravity** | Open `my-math-project/` workspace | `AGENTS.md`, `.agents/skills/autocrank-*/SKILL.md`, `.agents/hooks.json` | Yes (`PostToolUse` `.evidence/` guard + `autocrank check`) |
 
@@ -24,7 +24,7 @@ As your agent edits cards, runs Lean 4 or Python checks, and records verdicts on
    ```
 2. Run `/autocrank-orient` at the start of a session to get the bottom-up frontier (`autocrank next`), blockers, and logged dead ends without burning tokens reading every file.
 3. Use `/autocrank-decompile` to unpack a PDF/arXiv paper into conventions, excerpts, cards, and checks, and `/autocrank-referee` to run a fresh-context blind proof audit.
-4. Direct edits to `.evidence/` are blocked automatically by `.claude/settings.json` (`exit 2`), and every card/convention edit automatically triggers `autocrank check`.
+4. Direct edits to `.evidence/`, edits flipping `status = "verified"` in `library/excerpts/`, and shell calls to `source verify-excerpt` are blocked automatically by `.claude/settings.json` (`exit 2`), and every card/convention edit automatically triggers `autocrank check`.
 
 ### OpenAI Codex (CLI / desktop app) quickstart
 1. Activate the project shell if using Nix (`direnv allow` or `nix develop`), then launch Codex inside the math repo (or open the folder in the Codex desktop app):
@@ -88,14 +88,17 @@ In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-
 Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank next`, `autocrank status`, and `autocrank context <thread> [card]`, checks `routes.toml` and open `?` questions in `notes/scratch.md`, and recommends the next concrete unblocked step without editing files.
 
 ### `autocrank-decompile`
-Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding shared or thread `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs, creating atomic prose-titled `definition`, `claim`, and `example` cards (`autocrank new-card`), wiring local or cross-thread dependencies, locking fixed statements (`autocrank lock-statement`), binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
+Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding shared or thread `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs (leaving them `draft`/`ocr_unverified` for owner verification — agents never call `source verify-excerpt` or set `status = "verified"`), creating atomic prose-titled `definition`, `claim`, and `example` cards (`autocrank new-card`), wiring local or cross-thread dependencies, locking fixed statements (`autocrank lock-statement`), binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
 
 ### `autocrank-referee`
 Runs a strict blind adversarial audit without confirmation bias:
 
-1. Runs zero-token deterministic pre-checks (`autocrank referee precheck <thread> <card>`), blocking broken statement locks, stubs, and handwaves.
-2. Never grades a proof inside the chat that drafted it. If a separate CLI or API driver is configured (for example `claude-code`, `codex-cli`, or `gemini-cli`), it runs `autocrank referee run <thread> <card> --driver <driver>`.
-3. Otherwise it calls `autocrank prompt referee <thread> <card>` — which automatically strips unhashed `## Notes` and route history, **inlines the actual bound check script source code with line numbers** (including `UNRUN` and `STALE` checks), and inlines cross-thread upstream conventions — passes **only** that prompt packet to a fresh zero-history read-only subagent, and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
+1. Runs zero-token deterministic pre-checks (`autocrank referee precheck <thread> <card>`), blocking broken statement locks, stubs, and handwaves, and warning on unverified excerpts or unlinked convention macros.
+2. Never grades a proof inside the chat that drafted it. If a CLI or API driver is configured (for example `claude-code`, `codex-cli`, or `gemini-cli`), it runs `autocrank referee run <thread> <card> --driver <driver> [--model <m>] [--effort <e>]`.
+   - For `claude-code`, `autocrank` invokes `claude -p` locked down and single-turn: `--tools "" --strict-mcp-config --disable-slash-commands --setting-sources "" --system-prompt <short> --output-format json --no-session-persistence`, passes `--effort` (default `high`) and optional `--model`, and sets `DISABLE_PROMPT_CACHING=1` (avoiding wasted 1.25× cache writes on 1-turn calls). It never passes `--bare` (which breaks Claude Pro/Max subscription OAuth) and warns if `ANTHROPIC_API_KEY` is exported in the shell.
+   - For `codex-cli`, `autocrank` passes `--sandbox read-only` plus effort/model flags; for malformed outputs missing `VERDICT:`, it performs at most one lightweight formatting-repair retry.
+   - `parse_referee_output` enforces structured sub-checks (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE`) and mechanically demotes `VERDICT: PASS` to `GAP` if any sub-check is `FAIL`.
+3. Otherwise (harness-native fallback), it calls `autocrank prompt referee <thread> <card>` — which automatically strips unhashed `## Notes` and route history, **inlines the actual bound check script source code with line numbers** (including `UNRUN` and `STALE` checks), and inlines cross-thread upstream conventions — pastes the entire packet inline into a fresh zero-history read-only subagent with tool calls forbidden (completing in 1 turn), and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
 
 ---
 
@@ -103,7 +106,8 @@ Runs a strict blind adversarial audit without confirmation bias:
 
 Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq` or Python required). They check `PATH` first, then fall back to `direnv exec` if `.direnv/` already exists (~50 ms cached; never invokes slow `nix develop` on file edits, and no-ops cleanly otherwise):
 
-- **Claude Code (`PreToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-pre-edit` blocks direct edits under `.evidence/` with exit code `2` (protecting receipts and statement locks).
+- **Claude Code (`PreToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-pre-edit` blocks direct edits under `.evidence/` AND blocks edits setting `status = "verified"` under `library/excerpts/` with exit code `2`.
+- **Claude Code (`PreToolUse` on `Bash`):** `autocrank hook claude-pre-bash` blocks `autocrank source verify-excerpt` and shell mutations targeting `.evidence/` or `library/excerpts/` with exit code `2`.
 - **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, `conventions.toml`, or `project.toml`, surfacing schema, link, cycle, or broken statement-lock errors immediately.
 - **Antigravity (`PostToolUse` on file edit/write tools):** `autocrank hook agy-post-edit` returns `{}` when clean, or returns `overwriteResult` with exact diagnostics if `.evidence/` was edited or `autocrank check` fails.
 
@@ -118,9 +122,9 @@ You do not need an Anthropic or OpenAI API key to run blind referee passes:
 
 ---
 
-## 7. Optional: external drivers and unattended `cook`
+## 7. External drivers, unattended `cook`, and local token stats
 
-If you want one-click cross-family referee runs (for example, Claude drafts and Codex referees, or vice versa) or unattended multi-step loops (`autocrank cook`), configure official CLIs, official HTTP APIs, or local OpenAI-compatible endpoints in `~/.config/autocrank/drivers.toml` (or per repo in `drivers.toml`).
+On `autocrank init`, installed subscription CLIs (`claude-code`, `codex-cli`, `agy-cli`, `gemini-cli`) are always preferred over metered API keys (choosing a cross-family CLI for the referee when multiple are installed, and falling back to direct HTTP APIs only when no CLI is present). You can customize drivers in `~/.config/autocrank/drivers.toml`, per-repo `drivers.toml`, or `/settings`.
 
 Built-in driver defaults:
 
@@ -172,8 +176,17 @@ model = "qwen2.5:32b"
 max_tokens = 4096
 ```
 
-Unattended `cook` runs inside an isolated git worktree under `.autocrank-worktrees/`, enforces a per-step timeout, runs bound checks plus a fresh-context referee after every `develop` step, blocks `.evidence/` tampering, and stops early if consecutive steps make no progress:
+Unattended `cook` runs inside an isolated git worktree under `.autocrank-worktrees/`, enforces a per-step timeout, uses the pre-packed scoped `fix` prompt on `RefereeGap` (passing `--strict-mcp-config` on `claude-code` dev runs while keeping core tools and prompt caching enabled), runs bound checks plus a locked-down fresh-context referee after every step, blocks both `.evidence/` tampering and excerpt self-verification, warns on out-of-scope stray files, and stops early if consecutive steps make no progress:
 
 ```bash
-autocrank cook --thread main --max-steps 4 --dev-driver claude-code --referee-driver codex-cli
+autocrank cook --thread main --max-steps 4 \
+  --dev-driver claude-code --dev-effort high \
+  --referee-driver codex-cli --referee-effort high
+```
+
+Every driver invocation (`referee run`, web referee, `cook`, `manuscript verify`) writes a compact JSON record under gitignored `.ledger/runs/` containing raw per-request token counts (`input`, `cache_write`, `cache_read`, `output`), latency, model, effort, and outcome. Inspect totals grouped by `(task_type, model, effort)` anytime:
+
+```bash
+autocrank stats
+autocrank stats --thread main --json
 ```

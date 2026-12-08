@@ -57,7 +57,7 @@ git push -u origin main
 
 What goes in Git: `README.md`, `project.toml`, root `conventions.toml`, `flake.nix` / `.envrc` (if using Nix), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `threads/`, `library/index.toml`, `library/excerpts/`, and `.evidence/`.
 
-What stays out of Git (already in `.gitignore`): `.direnv/`, `.autocrank-worktrees/`, `library/blobs/`, `library/cache/`, and `.lake/`.
+What stays out of Git (already in `.gitignore`): `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `drivers.toml`, `library/blobs/`, `library/cache/`, and `.lake/`.
 
 ---
 
@@ -116,14 +116,14 @@ Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, o
 2. **Local vs. Upstream split:**
    - **Local** lists unpushed commits and working-tree changes grouped by role (`card`, `notation`, collapsed `evidence` receipts), warns if `git config user.name`/`email` is unset, tucks skipped secrets/PDFs into a collapsible line, and shows the broken-lock override checkbox only when a lock is actually broken.
    - **Upstream (`origin/<branch>`)** previews incoming commits from collaborators (plus `origin/<default>` on feature branches) and flags **file overlap** before you click **Sync now** if both you and a teammate edited the same card. When a repository has no `origin` remote yet, this pane displays copyable setup commands.
-3. **Auto-commit and bookkeeping auto-merge:** `autocrank sync` fetches first (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline/auth errors never leave stray commits. It auto-commits allowlisted workspace changes with a readable math summary (`sync: update cocycles/d4-faithful-example, conventions`) and runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, `routes.toml`, and `sources.toml` (disjoint keys never conflict, even adjacent alphabetically), plus post-merge hash-aware, epistemically conservative merges on `.evidence/<t>/<card>.json` (`Falsified` and `Fail > Gap > Pass` verdicts are never overwritten by stale or weaker runs) and `.evidence/<t>/manuscript-*.json`.
+3. **Auto-commit and bookkeeping auto-merge:** `autocrank sync` fetches first (`GIT_TERMINAL_PROMPT=0`, 30s timeout) so offline/auth errors never leave stray commits. It auto-commits allowlisted workspace changes with a readable math summary (`sync: update cocycles/d4-faithful-example, conventions`) and runs key-level 3-way TOML merges on `conventions.toml`, `library/index.toml`, `routes.toml`, and `sources.toml` (disjoint keys never conflict, even adjacent alphabetically), plus post-merge hash-aware, epistemically conservative merges on `.evidence/<t>/<card>.json` (`Falsified` and `Fail > Gap > Pass` verdicts are never overwritten by stale or weaker runs, and concurrent multi-verdict `referee_passes` on the same hash are unioned conservatively) and `.evidence/<t>/manuscript-*.json`.
 4. **Incoming math changelog:** appears as a flush band right under the header bar with clickable links to every affected card:
    - **`+ card` / `- card`** — cards added or removed by collaborators.
    - **`! stale`** — cards whose upstream premise or statement changed and need checks + a fresh blind referee pass.
    - **`~ state`** — state upgrades (for example `Untested -> Refereed pass`).
    - **`+ conv` / `+ source` / `fetched`** — newly synced notation and auto-hydrated arXiv/URL papers (downloaded read-only without touching `library/index.toml`).
    - **`pdf`** — unpublished PDFs registered by a teammate with their exact SHA-256 hash and a one-click **Copy fetch command** button (`autocrank source fetch --from <dir>`).
-5. **Skipped files & branch policy:** secrets and stray artifacts (`.env*`, `drivers.toml`, `*.key`, `site/`, raw PDFs outside `threads/*/notes/`, files over 5 MB) are never staged or pushed. On `main`, sync merges and pushes `origin/main`; on a feature branch `foo`, sync stays on `foo`, pulls `origin/foo` and `origin/main` (disable pulling `main` with `--no-pull-main`), and pushes `origin/foo`. Parse errors, leftover conflict markers, cycles, dangling refs, and locally broken statement locks block pushing (`--allow-broken-lock` overrides explicitly and notes it in the commit message; pre-existing remote broken locks warn without deadlocking unrelated threads).
+5. **Skipped files & branch policy:** secrets, local configs, and stray artifacts (`.autocrank/`, `.ledger/`, `.env*`, `drivers.toml`, `*.key`, `site/`, raw PDFs outside `threads/*/notes/`, files over 5 MB) are never staged or pushed. On `main`, sync merges and pushes `origin/main`; on a feature branch `foo`, sync stays on `foo`, pulls `origin/foo` and `origin/main` (disable pulling `main` with `--no-pull-main`), and pushes `origin/foo`. Parse errors, leftover conflict markers, cycles, dangling refs, and locally broken statement locks block pushing (`--allow-broken-lock` overrides explicitly and notes it in the commit message; pre-existing remote broken locks warn without deadlocking unrelated threads).
 
 ### Handling a real proof conflict (two people edited the same lines)
 
@@ -202,7 +202,7 @@ jobs:
 
 ## 4. Static offline HTML bundle (zero server)
 
-Export the entire workspace (all threads, cards, interactive single-thread and workspace-wide Crank Boards, two-tier conventions, routes, scratch notes, library excerpts, compiled thread PDFs, and bundled offline KaTeX/CSS/fonts) to a static directory:
+Export the entire workspace (all threads, cards, interactive single-thread and workspace-wide Crank Boards, resolved `[[slug]]` wiki-links, two-tier conventions, routes, scratch notes, library excerpts, compiled thread PDFs, and bundled offline KaTeX/CSS/fonts) to a static directory:
 
 ```bash
 autocrank export --out ./site
