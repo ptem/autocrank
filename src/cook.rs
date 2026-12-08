@@ -108,16 +108,12 @@ pub async fn run_cook(
     tokio::fs::create_dir_all(&wt_base).await?;
     let wt_dir: PathBuf = wt_base.join(format!("{}-{}", opts.thread, ts));
 
+    let wt_dir_str = wt_dir
+        .to_str()
+        .ok_or_else(|| anyhow!("worktree path is not valid UTF-8: {}", wt_dir.display()))?;
     run_git(
         ws_root,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            &branch,
-            wt_dir.to_str().unwrap(),
-            "HEAD",
-        ],
+        &["worktree", "add", "-b", &branch, wt_dir_str, "HEAD"],
     )
     .await?;
 

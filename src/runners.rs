@@ -108,7 +108,7 @@ pub async fn run_bound_check(
     let eval = evaluate_workspace(ws);
     let claim_hash = eval
         .card(thread_slug, claim_id)
-        .unwrap()
+        .ok_or_else(|| anyhow!("missing evaluation for `{thread_slug}/{claim_id}`"))?
         .merkle_hash
         .clone();
     let check_path = safe_join(&thread.dir, &spec.path)?;

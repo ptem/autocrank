@@ -279,20 +279,18 @@ pub async fn add_arxiv_source(
             fs::write(&archive, &bytes)?;
             // Try tar -xzf first (multi-file arXiv tarball), then gunzip (single .tex.gz), else plain .tex
             let tar_ok = Command::new("tar")
-                .args([
-                    "-xzf",
-                    archive.to_str().unwrap(),
-                    "-C",
-                    tex_dir.to_str().unwrap(),
-                ])
+                .arg("-xzf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&tex_dir)
                 .output()
                 .await
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+                .is_ok_and(|o| o.status.success());
             if !tar_ok {
                 // Try single gzipped .tex
                 let gz_out = Command::new("gunzip")
-                    .args(["-c", archive.to_str().unwrap()])
+                    .arg("-c")
+                    .arg(&archive)
                     .output()
                     .await;
                 match gz_out {

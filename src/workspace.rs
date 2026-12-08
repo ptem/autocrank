@@ -445,7 +445,9 @@ impl Workspace {
                 if ext != "md" && ext != "tex" {
                     continue;
                 }
-                let fname = p.file_name().unwrap().to_string_lossy().to_string();
+                let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                    continue;
+                };
                 let raw_text = fs::read_to_string(&p).unwrap_or_default();
                 notes.push(NoteDoc {
                     slug: fname,

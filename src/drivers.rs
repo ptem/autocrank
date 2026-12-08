@@ -876,8 +876,7 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
             };
             active = Field::None;
         } else if upper.starts_with("CRITICAL_ERRORS:") || upper.starts_with("CRITICAL ERRORS:") {
-            let colon = trimmed.find(':').unwrap();
-            let rest = trimmed[colon + 1..].trim();
+            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
             active = Field::CriticalErrors;
             if !rest.is_empty() {
                 critical_lines.push(rest.to_string());
@@ -890,8 +889,7 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
             }
         } else if upper.starts_with("UNUSED_HYPOTHESES:") || upper.starts_with("UNUSED HYPOTHESES:")
         {
-            let colon = trimmed.find(':').unwrap();
-            let rest = trimmed[colon + 1..].trim();
+            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
             active = Field::UnusedHypotheses;
             if !rest.is_empty() {
                 unused_lines.push(rest.to_string());

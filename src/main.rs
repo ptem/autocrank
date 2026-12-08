@@ -918,7 +918,11 @@ async fn main() -> Result<()> {
                     None => parse_referee_output(&raw_notes)?,
                 };
                 let ws_eval = evaluate_workspace(&ws);
-                let claim_hash = ws_eval.card(&thread, &claim).unwrap().merkle_hash.clone();
+                let claim_hash = ws_eval
+                    .card(&thread, &claim)
+                    .ok_or_else(|| anyhow!("missing evaluation for `{thread}/{claim}`"))?
+                    .merkle_hash
+                    .clone();
                 let check_file_hashes = current_check_file_hashes(td, doc);
                 let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
                 ev.referee = Some(RefereeRecord {

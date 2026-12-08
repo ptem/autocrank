@@ -60,9 +60,13 @@ pub struct AppState {
     pub jobs: Mutex<JobStore>,
 }
 
+fn lock_jobs(state: &AppState) -> std::sync::MutexGuard<'_, JobStore> {
+    state.jobs.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn register_job(state: &AppState, job_id: String) -> broadcast::Sender<String> {
     let (tx, _) = broadcast::channel::<String>(256);
-    let mut guard = state.jobs.lock().unwrap();
+    let mut guard = lock_jobs(state);
     let (ref mut order, ref mut map) = *guard;
     while order.len() >= MAX_JOBS_RETAINED {
         if let Some(old) = order.pop_front() {
@@ -75,9 +79,8 @@ fn register_job(state: &AppState, job_id: String) -> broadcast::Sender<String> {
 }
 
 fn append_job_line(state: &AppState, job_id: &str, line: String) {
-    if let Ok(mut guard) = state.jobs.lock()
-        && let Some((buf, tx)) = guard.1.get_mut(job_id)
-    {
+    let mut guard = lock_jobs(state);
+    if let Some((buf, tx)) = guard.1.get_mut(job_id) {
         buf.push(line.clone());
         let _ = tx.send(line);
     }
@@ -1780,7 +1783,7 @@ async fn stream_job_handler(
     AxPath(job_id): AxPath<String>,
 ) -> Response {
     let (history, mut rx) = {
-        let guard = state.jobs.lock().unwrap();
+        let guard = lock_jobs(&state);
         match guard.1.get(&job_id) {
             Some((buf, tx)) => (buf.clone(), tx.subscribe()),
             None => return (StatusCode::NOT_FOUND, "Job not found").into_response(),

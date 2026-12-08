@@ -28,9 +28,9 @@ fn note_file_slug(note_slug: &str) -> String {
 /// `file://.../index.html` and when hosted under any HTTP subpath (e.g. GitHub Pages).
 pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Result<ExportStats> {
     let ws = Workspace::load(root)?;
-    if ws.threads.is_empty() {
+    let Some((first_slug, active_thread)) = ws.threads.iter().next() else {
         bail!("workspace has no threads to export");
-    }
+    };
 
     fs::create_dir_all(out_dir)?;
     let mut stats = ExportStats::default();
@@ -132,7 +132,6 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     }
 
     // 3. Render workspace-wide Crank Board + library index, sources, and excerpts
-    let active_thread = ws.threads.values().next().unwrap();
     let ws_graph_html = render_graph_page(
         &ws,
         active_thread,
@@ -219,7 +218,6 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     }
 
     // 4. Write root index.html redirecting to the first thread
-    let first_slug = ws.threads.keys().next().unwrap();
     let target = format!("t/{}/index.html", escape_html(first_slug));
     let root_html = format!(
         r#"<!DOCTYPE html>
@@ -288,7 +286,9 @@ fn copy_thread_pdfs(
         for entry in fs::read_dir(&notes_dir)?.filter_map(|e| e.ok()) {
             let p = entry.path();
             if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("pdf") {
-                let name = p.file_name().unwrap().to_string_lossy();
+                let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                    continue;
+                };
                 let rel = format!("notes/{name}");
                 if copied.insert(rel.clone()) {
                     let dest = out_dir.join("t").join(slug).join("pdf").join(&rel);
