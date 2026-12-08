@@ -979,6 +979,31 @@ tr[id^="conv-"]:target {
 .rr-blocker-line strong { color: var(--warning); font-weight: 600; }
 .rr-blocker-line.err strong { color: var(--error); }
 .rr-blocker-line a { color: var(--fg); font-weight: 500; }
+.rr-blocker-cue {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.rr-blocker-cue code {
+  font-size: 11px;
+}
+.rr-jump-link {
+  display: inline;
+  padding: 0;
+  margin-left: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--link);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.rr-jump-link:hover {
+  background: transparent;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 
 .rr-actions {
   flex: 0 0 auto;

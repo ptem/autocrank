@@ -135,6 +135,7 @@ pub fn render_graph_page(
                 "locked": n.statement_locked,
                 "lockBroken": n.statement_lock_broken,
                 "checkModified": n.check_modified_since_referee,
+                "unchangedRefBlocked": n.has_unchanged_ref_block,
                 "frontierRank": n.frontier_rank,
                 "frontierAction": n.frontier_action,
                 "blockers": n.blockers,
@@ -479,7 +480,16 @@ pub fn render_graph_page(
         inspRefBtn.hidden = false;
         var busy = startingKey === info.cardKey;
         inspRefBtn.disabled = busy;
-        inspRefBtn.textContent = busy ? "Starting…" : "Run referee";
+        if (busy) {{
+          inspRefBtn.textContent = "Starting…";
+          inspRefBtn.removeAttribute("title");
+        }} else if (info.unchangedRefBlocked) {{
+          inspRefBtn.textContent = "Re-run referee";
+          inspRefBtn.setAttribute("title", "Current revision already has a referee gap or fail — expand ## Proof, split a helper lemma, or pin a verified #excerpt before re-running");
+        }} else {{
+          inspRefBtn.textContent = "Run referee";
+          inspRefBtn.removeAttribute("title");
+        }}
       }}
       if (inspCopyPrompt) inspCopyPrompt.hidden = false;
       if (inspRefLive) inspRefLive.hidden = true;
@@ -632,7 +642,9 @@ pub fn render_graph_page(
       inspCounts.textContent = "Upstream: " + info.upstream.length + " · Blast radius: " + info.blastCards + (info.blastCards === 1 ? " card" : " cards");
       if (info.blockers && info.blockers.length > 0) {{
         inspBlockers.className = "cb-insp-blockers cb-insp-err";
-        inspBlockers.textContent = "Blockers: " + info.blockers.slice(0, 3).join("; ");
+        var firstB = info.blockers[0] || "";
+        var hasPrefix = /^(Referee gap:|Pre-check blocked:|Referee FAIL:)/.test(firstB);
+        inspBlockers.textContent = (hasPrefix ? "" : "Blockers: ") + info.blockers.slice(0, 3).join(" · ");
       }} else if (info.frontierRank) {{
         inspBlockers.className = "cb-insp-blockers cb-insp-frontier";
         inspBlockers.textContent = "Frontier #" + info.frontierRank + ": " + (info.frontierAction || "");

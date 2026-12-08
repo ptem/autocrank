@@ -303,11 +303,34 @@ pub fn render_claim_workbench(
                 .into(),
         ));
     }
+    let ref_rec = ev.and_then(|e| e.referee.as_ref());
+    let unchanged_ref_blocked = st.referee_current
+        && !st.check_modified_since_referee
+        && matches!(
+            st.state,
+            EpistemicState::RefereeGap | EpistemicState::Falsified
+        );
     if st.state == EpistemicState::Falsified {
-        blocker_items.push((
-            true,
-            "Card is falsified (failed check or FAIL referee verdict).".into(),
-        ));
+        if st.referee_current
+            && let Some(r) = ref_rec
+            && r.verdict == RefereeVerdict::Fail
+        {
+            let detail = r
+                .lead_finding(160)
+                .map(|l| escape_html(&l))
+                .unwrap_or_else(|| "blind referee returned FAIL on the current revision.".into());
+            blocker_items.push((
+                true,
+                format!(
+                    r#"<strong>Referee FAIL:</strong> {detail} <button type="button" class="rr-jump-link" onclick="jumpToRefereeReport()">Full report &darr;</button>"#
+                ),
+            ));
+        } else {
+            blocker_items.push((
+                true,
+                "Card is falsified (failed check or FAIL referee verdict).".into(),
+            ));
+        }
     } else if st.has_failed_check {
         blocker_items.push((true, "A bound check failed on the current revision.".into()));
     }
@@ -324,10 +347,38 @@ pub fn render_claim_workbench(
                 "Edited since last verdict; rerun checks and referee.".into(),
             ));
         } else if st.state == EpistemicState::RefereeGap {
-            blocker_items.push((
-                false,
-                "Referee flagged a gap on the current revision.".into(),
-            ));
+            match ref_rec {
+                Some(r) if r.is_precheck() => {
+                    let detail = r
+                        .lead_finding(160)
+                        .map(|l| escape_html(&l))
+                        .unwrap_or_else(|| "deterministic pre-check blocked this card.".into());
+                    blocker_items.push((
+                        false,
+                        format!(
+                            r#"<strong>Pre-check blocked:</strong> {detail} <button type="button" class="rr-jump-link" onclick="jumpToRefereeReport()">Details &darr;</button><div class="rr-blocker-cue">Fix the pre-check issue in this card before running a blind referee.</div>"#
+                        ),
+                    ));
+                }
+                Some(r) => {
+                    let detail = r
+                        .lead_finding(160)
+                        .map(|l| escape_html(&l))
+                        .unwrap_or_else(|| "referee flagged a gap on the current revision.".into());
+                    blocker_items.push((
+                        false,
+                        format!(
+                            r#"<strong>Referee gap:</strong> {detail} <button type="button" class="rr-jump-link" onclick="jumpToRefereeReport()">Full report &darr;</button><div class="rr-blocker-cue">Expand <code>## Proof</code>, split a helper lemma into <code>deps</code>, or pin a verified <code>#excerpt</code> before re-running.</div>"#
+                        ),
+                    ));
+                }
+                None => {
+                    blocker_items.push((
+                        false,
+                        r#"<strong>Referee gap:</strong> Open gap on the current revision.<div class="rr-blocker-cue">Expand <code>## Proof</code>, split a helper lemma into <code>deps</code>, or pin a verified <code>#excerpt</code> before re-running.</div>"#.into(),
+                    ));
+                }
+            }
         } else if !st.referee_current && !st.human_current && st.state != EpistemicState::Falsified
         {
             blocker_items.push((false, "No referee pass on the current revision yet.".into()));
@@ -535,12 +586,21 @@ pub fn render_claim_workbench(
                         n = escape_html(name)
                     ));
                 }
+                let (ref_btn_cls, ref_btn_lbl, ref_btn_title) = if unchanged_ref_blocked {
+                    (
+                        "",
+                        "Re-run referee",
+                        r#" title="Current revision already has a referee verdict — expand ## Proof, split a helper lemma, or pin a verified #excerpt before re-running""#,
+                    )
+                } else {
+                    (r#" class="primary""#, "Run referee", "")
+                };
                 actions_block.push_str(&format!(
                     r#"<div class="rr-actions">
   <form method="post" action="/t/{slug}/c/{cid}/run-referee" class="rr-actions-row">
     <input type="hidden" name="csrf" value="{csrf_e}" />
     <select name="driver" aria-label="Referee driver">{ref_opts}</select>
-    <button type="submit" class="primary">Run referee</button>
+    <button type="submit"{ref_btn_cls}{ref_btn_title}>{ref_btn_lbl}</button>
   </form>
   <div class="rr-actions-meta">
     <button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
@@ -549,9 +609,14 @@ pub fn render_claim_workbench(
 </div>"#
                 ));
             } else {
+                let copy_btn_cls = if unchanged_ref_blocked {
+                    ""
+                } else {
+                    r#" class="primary""#
+                };
                 actions_block.push_str(&format!(
                     r#"<div class="rr-actions">
-  <button type="button" class="primary" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
+  <button type="button"{copy_btn_cls} onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
   <div class="rr-actions-meta">
     <span class="muted">Or run <code>/autocrank-referee</code></span>
     {lock_inline_html}
@@ -702,13 +767,17 @@ pub fn render_claim_workbench(
             RefereeVerdict::Gap => "warning",
             RefereeVerdict::Fail => "error",
         };
+        let verdict_heading = if r.is_precheck() {
+            "Pre-check blocked".to_string()
+        } else {
+            format!("Verdict: {}", r.verdict)
+        };
         ref_html.push_str(&format!(
             r#"<div class="rr-verdict-head">
-  <span class="rr-status-inline {v_cls}"><span class="rr-dot {v_cls}"></span>Verdict: {}</span>
+  <span class="rr-status-inline {v_cls}"><span class="rr-dot {v_cls}"></span>{verdict_heading}</span>
   <span class="small muted">{}</span>
 </div>
 <div class="rr-verdict-notes">{}</div>"#,
-            r.verdict,
             escape_html(&r.reviewer),
             escape_html(&r.notes)
         ));
@@ -1338,7 +1407,7 @@ pub fn render_claim_workbench(
         <div class="rr-head-row"><h2>Bound checks</h2><span class="tabular">{nc}</span></div>
         {checks_html}
       </div>
-      <div class="rr-section">
+      <div class="rr-section" id="rr-referee-section">
         <div class="rr-head-row"><h2>Referee &amp; sign-off</h2></div>
         {ref_html}
       </div>

@@ -1643,3 +1643,153 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
     assert!(!ro_html.contains(r#"id="cb-insp-ref-wrap""#));
     assert!(ro_html.contains(r#""liveRef":false"#));
 }
+
+#[tokio::test]
+async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "test", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "math-gap", "Math gap claim", CardKind::Claim).unwrap();
+    create_card(
+        root,
+        "t1",
+        "precheck-gap",
+        "Precheck blocked claim",
+        CardKind::Claim,
+    )
+    .unwrap();
+
+    let ws = Workspace::load(root).unwrap();
+    let eval = evaluate_workspace(&ws);
+    let h_math = eval.threads["t1"].states["math-gap"].merkle_hash.clone();
+    let h_pre = eval.threads["t1"].states["precheck-gap"]
+        .merkle_hash
+        .clone();
+
+    ws.save_evidence(
+        "t1",
+        "math-gap",
+        &EvidenceFile {
+            referee: Some(RefereeRecord {
+                verdict: RefereeVerdict::Gap,
+                claim_hash: h_math,
+                reviewer: "driver:claude-code".into(),
+                notes: "Summary line.\nGaps: (1) Descent modulo Delta_L is unproved.\nUnused hypotheses: none.".into(),
+                recorded_at: chrono::Utc::now(),
+                check_file_hashes: std::collections::BTreeMap::new(),
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ws.save_evidence(
+        "t1",
+        "precheck-gap",
+        &EvidenceFile {
+            referee: Some(RefereeRecord {
+                verdict: RefereeVerdict::Gap,
+                claim_hash: h_pre,
+                reviewer: "precheck:deterministic".into(),
+                notes: "Deterministic pre-check blocked referee run before invoking LLM:\n- [HANDWAVE_PHRASE] Proof uses \"by a standard argument\".".into(),
+                recorded_at: chrono::Utc::now(),
+                check_file_hashes: std::collections::BTreeMap::new(),
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
+    let app = build_router(st);
+
+    // 1. Math GAP on Workbench: shows actual lead finding, jump link, action cue, and de-emphasized CTA
+    let r_math = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/math-gap")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_math.status(), StatusCode::OK);
+    let math_html = String::from_utf8(
+        r_math
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        math_html.contains("<strong>Referee gap:</strong> (1) Descent modulo Delta_L is unproved.")
+    );
+    assert!(math_html.contains("jumpToRefereeReport()"));
+    assert!(math_html.contains("Expand <code>## Proof</code>"));
+    assert!(math_html.contains(r#"id="rr-referee-section""#));
+    assert!(
+        !math_html.contains(r#"<button type="button" class="primary" onclick="copyRefereePrompt"#)
+    );
+
+    // 2. Deterministic pre-check GAP on Workbench: clearly distinguished from LLM critique
+    let r_pre = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/precheck-gap")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pre.status(), StatusCode::OK);
+    let pre_html = String::from_utf8(
+        r_pre
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(pre_html.contains("<strong>Pre-check blocked:</strong> [HANDWAVE_PHRASE]"));
+    assert!(pre_html.contains("Fix the pre-check issue in this card"));
+    assert!(pre_html.contains("Pre-check blocked</span>"));
+
+    // 3. Crank Board surfaces both specific findings and unchangedRefBlocked flag
+    let r_board = app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_board.status(), StatusCode::OK);
+    let board_html = String::from_utf8(
+        r_board
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(board_html.contains("Referee gap: (1) Descent modulo Delta_L is unproved."));
+    assert!(board_html.contains("Pre-check blocked: [HANDWAVE_PHRASE]"));
+    assert!(board_html.contains(r#""unchangedRefBlocked":true"#));
+}

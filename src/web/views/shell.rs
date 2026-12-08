@@ -270,6 +270,11 @@ pub fn page_shell(
         try {{ sessionStorage.setItem("autocrank_rr_tab", tab); }} catch (_) {{}}
       }}
     }}
+    function jumpToRefereeReport() {{
+      setRightRailTab("audit", true);
+      var sec = document.getElementById("rr-referee-section");
+      if (sec) sec.scrollIntoView({{ behavior: "smooth", block: "start" }});
+    }}
     function initRightRailTabs() {{
       var bar = document.querySelector(".rr-tabs");
       if (!bar) return;

@@ -1025,13 +1025,27 @@ pub fn compute_next_frontier(
             }
 
             let (reason, detail, suggested_action) = match st.state {
-                EpistemicState::RefereeGap => (
-                    FrontierReason::RefereeGap,
-                    "open blind-referee gap".into(),
-                    format!(
-                        "close gap in `{t_slug}/{c_id}`, re-run checks, then run a fresh blind referee"
-                    ),
-                ),
+                EpistemicState::RefereeGap => {
+                    let ref_rec = td.evidence.get(c_id).and_then(|e| e.referee.as_ref());
+                    let detail = match ref_rec {
+                        Some(r) if r.is_precheck() => r
+                            .lead_finding(110)
+                            .map(|l| format!("pre-check blocked: {l}"))
+                            .unwrap_or_else(|| "pre-check blocked".into()),
+                        Some(r) => r
+                            .lead_finding(110)
+                            .map(|l| format!("referee gap: {l}"))
+                            .unwrap_or_else(|| "open blind-referee gap".into()),
+                        None => "open blind-referee gap".into(),
+                    };
+                    (
+                        FrontierReason::RefereeGap,
+                        detail,
+                        format!(
+                            "expand proof, split helper lemma, or pin verified #excerpt in `{t_slug}/{c_id}`, then re-run checks & blind referee"
+                        ),
+                    )
+                }
                 EpistemicState::Stale => (
                     FrontierReason::Stale,
                     "evidence staled by edit or upstream change".into(),

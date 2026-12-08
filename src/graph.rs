@@ -64,6 +64,8 @@ pub struct GraphNode {
     pub statement_locked: bool,
     pub statement_lock_broken: bool,
     pub check_modified_since_referee: bool,
+    /// True when the current unchanged revision already has a GAP or FAIL referee verdict.
+    pub has_unchanged_ref_block: bool,
     pub frontier_rank: Option<usize>,
     pub frontier_action: Option<String>,
     pub blockers: Vec<String>,
@@ -511,12 +513,27 @@ pub fn build_dag_layout(
             continue;
         };
         let (x, y) = pos_of.get(k).copied().unwrap_or((0.0, 0.0));
+        let ref_rec = td.evidence.get(&k.card).and_then(|e| e.referee.as_ref());
+        let has_unchanged_ref_block = st.referee_current
+            && !st.check_modified_since_referee
+            && matches!(
+                st.state,
+                EpistemicState::RefereeGap | EpistemicState::Falsified
+            );
         let mut blockers = Vec::new();
         if st.statement_lock_broken {
             blockers.push("Statement lock broken".into());
         }
         if st.state == EpistemicState::Falsified {
-            blockers.push("Falsified (failed check or FAIL verdict)".into());
+            if st.referee_current
+                && let Some(r) = ref_rec
+                && r.verdict == RefereeVerdict::Fail
+                && let Some(lead) = r.lead_finding(140)
+            {
+                blockers.push(format!("Referee FAIL: {lead}"));
+            } else {
+                blockers.push("Falsified (failed check or FAIL verdict)".into());
+            }
         } else if st.has_failed_check {
             blockers.push("Bound check failed".into());
         }
@@ -524,7 +541,23 @@ pub fn build_dag_layout(
             blockers.push("Circular dependency".into());
         }
         if st.state == EpistemicState::RefereeGap {
-            blockers.push("Open blind-referee gap".into());
+            match ref_rec {
+                Some(r) if r.is_precheck() => {
+                    let msg = r
+                        .lead_finding(140)
+                        .map(|l| format!("Pre-check blocked: {l}"))
+                        .unwrap_or_else(|| "Pre-check blocked".into());
+                    blockers.push(msg);
+                }
+                Some(r) => {
+                    let msg = r
+                        .lead_finding(140)
+                        .map(|l| format!("Referee gap: {l}"))
+                        .unwrap_or_else(|| "Open blind-referee gap".into());
+                    blockers.push(msg);
+                }
+                None => blockers.push("Open blind-referee gap".into()),
+            }
         }
         if st.check_modified_since_referee {
             blockers.push("Check script modified since last referee pass".into());
@@ -559,6 +592,7 @@ pub fn build_dag_layout(
             statement_locked: st.statement_locked,
             statement_lock_broken: st.statement_lock_broken,
             check_modified_since_referee: st.check_modified_since_referee,
+            has_unchanged_ref_block,
             frontier_rank,
             frontier_action,
             blockers,
@@ -727,6 +761,7 @@ pub fn build_dag_layout(
             statement_locked: false,
             statement_lock_broken: false,
             check_modified_since_referee: false,
+            has_unchanged_ref_block: false,
             frontier_rank: None,
             frontier_action: None,
             blockers,
