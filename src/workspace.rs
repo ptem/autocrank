@@ -613,11 +613,7 @@ pub fn detect_default_drivers() -> (String, String) {
     ];
     let configured_apis: Vec<(&str, &str)> = api_candidates
         .iter()
-        .filter(|(env_k, _, _)| {
-            std::env::var(env_k)
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
-        })
+        .filter(|(env_k, _, _)| std::env::var(env_k).is_ok_and(|v| !v.trim().is_empty()))
         .map(|(_, drv, fam)| (*drv, *fam))
         .collect();
 
@@ -855,8 +851,7 @@ pub fn init_workspace_with_options(root: &Path, opts: &InitOptions) -> Result<In
             .args(["init", "-b", "main"])
             .current_dir(root)
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+            .is_ok_and(|o| o.status.success());
         if ok {
             report.git_initialized = true;
             if root.join("flake.nix").is_file() {
@@ -969,7 +964,7 @@ pub fn create_card(
     let content = match kind {
         CardKind::Claim => format!(
             "+++\n\
-             title = {:?}\n\
+             title = {title:?}\n\
              lifecycle = \"active\"\n\
              deps = []\n\
              conventions = []\n\
@@ -982,12 +977,11 @@ pub fn create_card(
              Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
              ## Notes\n\n\
              Working notes, cheapest falsification idea, and most likely failure mode.\n\
-             Edits under `## Notes` do not invalidate the Merkle hash.\n",
-            title
+             Edits under `## Notes` do not invalidate the Merkle hash.\n"
         ),
         CardKind::Definition => format!(
             "+++\n\
-             title = {:?}\n\
+             title = {title:?}\n\
              kind = \"definition\"\n\
              lifecycle = \"active\"\n\
              deps = []\n\
@@ -1000,12 +994,11 @@ pub fn create_card(
              Downstream cards referencing this card in `deps` hash this section into their Merkle hash.\n\n\
              ## Notes\n\n\
              Motivation, source notation comparisons, and edge cases.\n\
-             Edits under `## Notes` do not invalidate the Merkle hash.\n",
-            title
+             Edits under `## Notes` do not invalidate the Merkle hash.\n"
         ),
         CardKind::Example => format!(
             "+++\n\
-             title = {:?}\n\
+             title = {title:?}\n\
              kind = \"example\"\n\
              lifecycle = \"active\"\n\
              deps = []\n\
@@ -1018,8 +1011,7 @@ pub fn create_card(
              Bind scripts under `[[checks]]` to reproduce explicit cases or numerical tables.\n\n\
              ## Notes\n\n\
              Observations, parameter regimes, and follow-up experiments.\n\
-             Edits under `## Notes` do not invalidate the Merkle hash.\n",
-            title
+             Edits under `## Notes` do not invalidate the Merkle hash.\n"
         ),
     };
     fs::write(&path, content)?;

@@ -328,7 +328,7 @@ pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
             continue;
         }
         if upper.starts_with("MUST_FIX:") || upper.starts_with("MUST-FIX:") {
-            let rest = t.split_once(':').map(|x| x.1).unwrap_or("").trim();
+            let rest = t.split_once(':').map_or("", |x| x.1).trim();
             if !is_none_like(rest) {
                 must_fix.push(rest.trim_start_matches(['-', '*', '•']).trim().to_string());
             }

@@ -92,7 +92,7 @@ fn percent_encode_query(s: &str) -> String {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            out.push_str(&format!("%{b:02X}"));
         }
     }
     out
@@ -659,9 +659,7 @@ async fn claim_diff_handler(
             .output()
     };
 
-    let in_git = git_out(&["rev-parse", "--is-inside-work-tree"])
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let in_git = git_out(&["rev-parse", "--is-inside-work-tree"]).is_ok_and(|o| o.status.success());
     if !in_git {
         return Html(
             r#"<div class="diff-meta">Not a git repository yet. Initialize git (<code>git init</code>) to inspect claim diffs here.</div>"#
@@ -1117,11 +1115,11 @@ async fn run_referee_handler(
         ),
     );
 
-    let state_bg = state.clone();
+    let state_bg = state;
     let jid_bg = job_id.clone();
     let thread_bg = thread.clone();
     let claim_bg = claim.clone();
-    let driver_bg = form.driver.clone();
+    let driver_bg = form.driver;
     tokio::spawn(async move {
         let ws = match Workspace::load(&state_bg.root) {
             Ok(w) => w,
@@ -1391,11 +1389,11 @@ async fn run_check_handler(
         ),
     );
 
-    let state_bg = state.clone();
+    let state_bg = state;
     let jid_bg = job_id.clone();
     let thread_bg = thread.clone();
     let claim_bg = claim.clone();
-    let check_bg = form.check_id.clone();
+    let check_bg = form.check_id;
     tokio::spawn(async move {
         let _guard = state_bg.evidence_lock.lock().await;
         let ws = match Workspace::load(&state_bg.root) {
@@ -1423,7 +1421,7 @@ async fn run_check_handler(
                     ),
                 );
                 if let Some(ref ax) = rec.lean_axioms {
-                    append_job_line(&state_bg, &jid_bg, format!("[lean] axioms: {:?}", ax));
+                    append_job_line(&state_bg, &jid_bg, format!("[lean] axioms: {ax:?}"));
                 }
                 if let Some(ref sig) = rec.lean_signature {
                     append_job_line(&state_bg, &jid_bg, format!("[lean] signature: {sig}"));
@@ -1677,7 +1675,7 @@ async fn start_cook_handler(
         referee_driver: form.referee_driver,
     };
 
-    let state_bg = state.clone();
+    let state_bg = state;
     let jid_bg = job_id.clone();
     tokio::spawn(async move {
         let mut rx_store = tx.subscribe();
@@ -2106,9 +2104,9 @@ async fn verify_manuscript_handler(
     let job_id = format!("manuscript-{}", Utc::now().timestamp_millis());
     register_job(&state, job_id.clone());
 
-    let state_bg = state.clone();
+    let state_bg = state;
     let thread_bg = thread.clone();
-    let rel_bg = rel_path.clone();
+    let rel_bg = rel_path;
     let driver_bg = form.driver.clone();
     let jid_bg = job_id.clone();
 
@@ -2823,7 +2821,7 @@ mod tests {
             // 3. Every internal <iframe src="/..."> must resolve to HTTP 200 (never a 404 black void)
             let mut rest = html.as_str();
             while let Some(idx) = rest.find("<iframe ") {
-                let tag_end = rest[idx..].find('>').map(|e| idx + e).unwrap_or(rest.len());
+                let tag_end = rest[idx..].find('>').map_or(rest.len(), |e| idx + e);
                 let tag = &rest[idx..tag_end];
                 if let Some(sidx) = tag.find(r#"src=""#) {
                     let after = &tag[sidx + 5..];

@@ -501,8 +501,7 @@ pub fn evaluate_hook(
         .get("cwd")
         .and_then(|c| c.as_str())
         .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| fallback_cwd.to_path_buf());
+        .map_or_else(|| fallback_cwd.to_path_buf(), PathBuf::from);
 
     let raw_p = PathBuf::from(&raw_path);
     let abs_target = normalize_lexical(&if raw_p.is_absolute() {

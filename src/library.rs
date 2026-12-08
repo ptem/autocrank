@@ -182,8 +182,7 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
 fn extract_arxiv_citation(atom_xml: &str, arxiv_id: &str) -> String {
     let entry = atom_xml
         .find("<entry>")
-        .map(|i| &atom_xml[i..])
-        .unwrap_or(atom_xml);
+        .map_or(atom_xml, |i| &atom_xml[i..]);
     let title = extract_xml_tag(entry, "title").unwrap_or_else(|| format!("arXiv:{arxiv_id}"));
     let year = extract_xml_tag(entry, "published")
         .map(|d| d.chars().take(4).collect::<String>())
@@ -982,8 +981,7 @@ pub struct ArxivPreview {
 pub fn parse_arxiv_preview_xml(atom_xml: &str, arxiv_id: &str) -> ArxivPreview {
     let entry = atom_xml
         .find("<entry>")
-        .map(|i| &atom_xml[i..])
-        .unwrap_or(atom_xml);
+        .map_or(atom_xml, |i| &atom_xml[i..]);
     let title = extract_xml_tag(entry, "title").unwrap_or_else(|| format!("arXiv:{arxiv_id}"));
     let published = extract_xml_tag(entry, "published")
         .map(|d| d.chars().take(10).collect::<String>())

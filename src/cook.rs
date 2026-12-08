@@ -36,7 +36,7 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
         .current_dir(dir)
         .output()
         .await
-        .with_context(|| format!("failed to spawn git {:?}", args))?;
+        .with_context(|| format!("failed to spawn git {args:?}"))?;
     if !out.status.success() {
         bail!(
             "git {:?} failed: {}",

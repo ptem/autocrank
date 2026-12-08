@@ -212,18 +212,16 @@ pub fn is_driver_runnable(cfg: &DriverConfig) -> bool {
             };
             Path::new(bin).is_file() || find_executable(bin).is_some()
         }
-        DriverConfig::Anthropic { api_key_env, .. } => std::env::var(api_key_env)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false),
+        DriverConfig::Anthropic { api_key_env, .. } => {
+            std::env::var(api_key_env).is_ok_and(|v| !v.trim().is_empty())
+        }
         DriverConfig::OpenAiCompat {
             base_url,
             api_key_env,
             ..
         } => {
             if let Some(env_name) = api_key_env.as_deref().filter(|s| !s.trim().is_empty()) {
-                return std::env::var(env_name)
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false);
+                return std::env::var(env_name).is_ok_and(|v| !v.trim().is_empty());
             }
             let Ok(parsed) = url::Url::parse(base_url) else {
                 return false;
@@ -542,7 +540,7 @@ pub fn compose_prompt(
                             out.push_str(&format!("  Lean signature: `{sig}`\n"));
                         }
                         if let Some(ref ax) = rec.lean_axioms {
-                            out.push_str(&format!("  Lean axioms: {:?}\n", ax));
+                            out.push_str(&format!("  Lean axioms: {ax:?}\n"));
                         }
                     }
                     None => {

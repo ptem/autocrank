@@ -263,7 +263,7 @@ pub fn run_referee_prechecks(
     let combined_proof = if external_proof.is_empty() {
         doc.proof_section.clone()
     } else if doc.proof_section.trim().is_empty() {
-        external_proof.clone()
+        external_proof
     } else {
         format!("{}\n\n{}", doc.proof_section, external_proof)
     };

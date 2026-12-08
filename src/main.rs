@@ -551,9 +551,7 @@ async fn main() -> Result<()> {
                 let abs = if dir.is_absolute() {
                     dir.clone()
                 } else {
-                    std::env::current_dir()
-                        .map(|c| c.join(&dir))
-                        .unwrap_or_else(|_| dir.clone())
+                    std::env::current_dir().map_or_else(|_| dir.clone(), |c| c.join(&dir))
                 };
                 abs.canonicalize()
                     .ok()
@@ -831,7 +829,7 @@ async fn main() -> Result<()> {
                     &rec.claim_hash[..7.min(rec.claim_hash.len())]
                 );
                 if let Some(ref ax) = rec.lean_axioms {
-                    println!("  Lean axioms: {:?}", ax);
+                    println!("  Lean axioms: {ax:?}");
                 }
                 if let Some(ref sig) = rec.lean_signature {
                     println!("  Lean type:   {sig}");
@@ -1239,9 +1237,7 @@ async fn main() -> Result<()> {
                 ("OPENAI_API_KEY", "openai-api"),
                 ("GEMINI_API_KEY", "gemini-api"),
             ] {
-                let present = std::env::var(env_k)
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false);
+                let present = std::env::var(env_k).is_ok_and(|v| !v.trim().is_empty());
                 println!(
                     "  [{}] {env_k:<18} ({drv})",
                     if present { "set    " } else { "unset  " }
@@ -1291,7 +1287,7 @@ async fn main() -> Result<()> {
                     match drivers.drivers.get(name) {
                         None => println!("  [error]   {role} = `{name}` not found in drivers.toml"),
                         Some(DriverConfig::Cli { cmd, .. }) => {
-                            let bin = cmd.first().map(|s| s.as_str()).unwrap_or("");
+                            let bin = cmd.first().map_or("", |s| s.as_str());
                             if find_executable(bin).is_some() || std::path::Path::new(bin).is_file()
                             {
                                 println!("  [ok]      {role} = `{name}` (CLI `{bin}` found)");
@@ -1302,9 +1298,8 @@ async fn main() -> Result<()> {
                             }
                         }
                         Some(DriverConfig::Anthropic { api_key_env, .. }) => {
-                            let set = std::env::var(api_key_env)
-                                .map(|v| !v.trim().is_empty())
-                                .unwrap_or(false);
+                            let set =
+                                std::env::var(api_key_env).is_ok_and(|v| !v.trim().is_empty());
                             if set {
                                 println!("  [ok]      {role} = `{name}` ({api_key_env} set)");
                             } else if rec_ref != name {
@@ -1323,9 +1318,7 @@ async fn main() -> Result<()> {
                             ..
                         }) => match api_key_env {
                             Some(env_k) => {
-                                let set = std::env::var(env_k)
-                                    .map(|v| !v.trim().is_empty())
-                                    .unwrap_or(false);
+                                let set = std::env::var(env_k).is_ok_and(|v| !v.trim().is_empty());
                                 if set {
                                     println!("  [ok]      {role} = `{name}` ({env_k} set)");
                                 } else {
@@ -1589,7 +1582,7 @@ async fn main() -> Result<()> {
                     println!("Library is empty. Run `autocrank source add <arxiv-id|pdf>`.");
                 } else {
                     for (slug, src) in &lib.index.sources {
-                        let ex_count = lib.excerpts.get(slug).map(|m| m.len()).unwrap_or(0);
+                        let ex_count = lib.excerpts.get(slug).map_or(0, |m| m.len());
                         println!(
                             "  {:<26} {:<20} ({} excerpt(s))  {}",
                             slug,

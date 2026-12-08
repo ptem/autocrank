@@ -1036,8 +1036,7 @@ pub fn render_claim_workbench(
                 .threads
                 .get(dep_t)
                 .and_then(|ot| ot.claims.get(dep_c))
-                .map(|c| c.frontmatter.title.as_str())
-                .unwrap_or(dep_raw);
+                .map_or(dep_raw, |c| c.frontmatter.title.as_str());
             let prefix = if dep_t != td.slug {
                 format!("<code>{}/</code> ", escape_html(dep_t))
             } else {
@@ -1556,8 +1555,7 @@ pub fn render_claim_workbench(
                         .index
                         .sources
                         .get(sid)
-                        .map(|s| s.citation.as_str())
-                        .unwrap_or(sid);
+                        .map_or(sid, |s| s.citation.as_str());
                     let unlink = make_unlink_form(
                         "sources",
                         raw_ref,
@@ -2334,11 +2332,10 @@ pub fn render_ledger_page(
                 }
             }
         }
-        let macro_col = cv
-            .katex_macro
-            .as_ref()
-            .map(|(k, v)| format!("<code>{} &rarr; {}</code>", escape_html(k), escape_html(v)))
-            .unwrap_or_else(|| r#"<span class="muted">None</span>"#.into());
+        let macro_col = cv.katex_macro.as_ref().map_or_else(
+            || r#"<span class="muted">None</span>"#.into(),
+            |(k, v)| format!("<code>{} &rarr; {}</code>", escape_html(k), escape_html(v)),
+        );
         let macro_val = cv
             .katex_macro
             .as_ref()
@@ -2455,11 +2452,10 @@ pub fn render_ledger_page(
             .filter(|(_, c)| c.frontmatter.conventions.iter().any(|x| x == key))
             .map(|(id, _)| id.as_str())
             .collect();
-        let macro_col = cv
-            .katex_macro
-            .as_ref()
-            .map(|(k, v)| format!("<code>{} &rarr; {}</code>", escape_html(k), escape_html(v)))
-            .unwrap_or_else(|| r#"<span class="muted">None</span>"#.into());
+        let macro_col = cv.katex_macro.as_ref().map_or_else(
+            || r#"<span class="muted">None</span>"#.into(),
+            |(k, v)| format!("<code>{} &rarr; {}</code>", escape_html(k), escape_html(v)),
+        );
         let macro_val = cv
             .katex_macro
             .as_ref()
@@ -2722,8 +2718,7 @@ pub fn render_routes_page(
                     let title = td
                         .claims
                         .get(c)
-                        .map(|doc| doc.frontmatter.title.as_str())
-                        .unwrap_or(c.as_str());
+                        .map_or(c.as_str(), |doc| doc.frontmatter.title.as_str());
                     format!(
                         r#"<a href="/t/{slug}/c/{c}">{t}</a>"#,
                         c = escape_html(c),
@@ -3009,9 +3004,7 @@ pub fn render_runs_page(
   </div>
   {stream_js}
 </div></div>"#,
-        job_status = active_job_id
-            .map(|j| format!("Streaming {j}"))
-            .unwrap_or_else(|| "Idle".into()),
+        job_status = active_job_id.map_or_else(|| "Idle".into(), |j| format!("Streaming {j}")),
         initial_msg = if active_job_id.is_some() {
             "Connecting to live job stream...\n"
         } else {
@@ -3060,7 +3053,7 @@ pub fn render_library_page(
         } else {
             "muted"
         };
-        let ex_count = lib.excerpts.get(sid).map(|m| m.len()).unwrap_or(0);
+        let ex_count = lib.excerpts.get(sid).map_or(0, |m| m.len());
         src_items.push_str(&format!(
             r#"<a href="/library/{s}" class="rail-item{act_cls}">
   <div class="rail-item-title">{cit}</div>

@@ -446,13 +446,11 @@ pub fn build_dag_layout(
                         let ka = td
                             .claims
                             .get(&a.card)
-                            .map(|d| kind_sort_rank(d.frontmatter.kind))
-                            .unwrap_or(1);
+                            .map_or(1, |d| kind_sort_rank(d.frontmatter.kind));
                         let kb = td
                             .claims
                             .get(&b.card)
-                            .map(|d| kind_sort_rank(d.frontmatter.kind))
-                            .unwrap_or(1);
+                            .map_or(1, |d| kind_sort_rank(d.frontmatter.kind));
                         ka.cmp(&kb).then_with(|| a.card.cmp(&b.card))
                     });
                 }
@@ -542,8 +540,7 @@ pub fn build_dag_layout(
 
         let (frontier_rank, frontier_action) = frontier_map
             .get(k)
-            .map(|(r, a)| (Some(*r), Some(a.clone())))
-            .unwrap_or((None, None));
+            .map_or((None, None), |(r, a)| (Some(*r), Some(a.clone())));
 
         let id = card_node_id(&k.thread, &k.card);
         node_index.insert(id.clone(), nodes.len());
@@ -621,7 +618,7 @@ pub fn build_dag_layout(
         prev_bottom = y + SRC_H;
 
         let (sid, ex_opt) = parse_source_ref(&raw_ref);
-        let first_thread = citers.first().map(|c| c.thread.as_str()).unwrap_or("");
+        let first_thread = citers.first().map_or("", |c| c.thread.as_str());
         let (title, state_label, tone, sev, href, blockers) = if let Some(ex) = ex_opt {
             if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
                 let verified = ex_doc.frontmatter.status == ExcerptStatus::Verified;
@@ -768,8 +765,7 @@ pub fn build_dag_layout(
         } else {
             ws_eval
                 .card(&u.thread, &u.card)
-                .map(card_severity)
-                .unwrap_or(EdgeSeverity::Muted)
+                .map_or(EdgeSeverity::Muted, card_severity)
         };
         let path_d = bezier_path(&nodes[ui], &nodes[vi], is_cycle);
         edges.push(GraphEdge {
