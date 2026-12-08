@@ -319,7 +319,7 @@ pub fn page_shell(
           var bodyEl = document.getElementById("unlink-dialog-body");
           if (titleEl) titleEl.textContent = "Unlink " + kind + "?";
           if (bodyEl) {{
-            bodyEl.textContent = "Remove \"" + label + "\" from this claim? This edits the claim frontmatter and updates its Merkle hash.";
+            bodyEl.textContent = "Remove \"" + label + "\" from this card? This edits the card frontmatter and updates its Merkle hash.";
           }}
           dlg.showModal();
           return;
@@ -948,7 +948,7 @@ pub fn render_claim_workbench(
 
     let center_pane = format!(
         r#"<section class="center-pane">
-  <button type="button" class="rail-edge rail-edge-left" data-rail-btn="left" onclick="toggleRail('left')" aria-label="Toggle claims sidebar" title="Toggle claims sidebar ([)"><span aria-hidden="true">&#8249;</span></button>
+  <button type="button" class="rail-edge rail-edge-left" data-rail-btn="left" onclick="toggleRail('left')" aria-label="Toggle cards sidebar" title="Toggle cards sidebar ([)"><span aria-hidden="true">&#8249;</span></button>
   <button type="button" class="rail-edge rail-edge-right" data-rail-btn="right" onclick="toggleRail('right')" aria-label="Toggle inspector sidebar" title="Toggle inspector sidebar (])"><span aria-hidden="true">&#8250;</span></button>
   <div class="center-head">
     <div style="min-width:0">
@@ -2251,7 +2251,7 @@ pub fn render_notes_workbench(
         r#"<div class="shell-3col">
   {left_rail}
   <section class="center-pane">
-    <button type="button" class="rail-edge rail-edge-left" data-rail-btn="left" onclick="toggleRail('left')" aria-label="Toggle claims sidebar" title="Toggle claims sidebar ([)"><span aria-hidden="true">&#8249;</span></button>
+    <button type="button" class="rail-edge rail-edge-left" data-rail-btn="left" onclick="toggleRail('left')" aria-label="Toggle cards sidebar" title="Toggle cards sidebar ([)"><span aria-hidden="true">&#8249;</span></button>
     <button type="button" class="rail-edge rail-edge-right" data-rail-btn="right" onclick="toggleRail('right')" aria-label="Toggle inspector sidebar" title="Toggle inspector sidebar (])"><span aria-hidden="true">&#8250;</span></button>
     <div class="center-head">
       <div>

@@ -57,11 +57,12 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
             out.push('\n');
         }
 
-        out.push_str("| Claim | Lifecycle | Derived state | Hash | Referee | Taints |\n");
-        out.push_str("|---|---|---|---|---|---|\n");
+        out.push_str("| Card | Kind | Lifecycle | Derived state | Hash | Referee | Taints |\n");
+        out.push_str("|---|---|---|---|---|---|---|\n");
         for (cid, doc) in &td.claims {
             let st = &eval.states[cid];
             let ref_col = match td.evidence.get(cid).and_then(|e| e.referee.as_ref()) {
+                None if doc.frontmatter.kind != CardKind::Claim => "n/a".to_string(),
                 None => "none".to_string(),
                 Some(r) if st.referee_stale => format!("{} (stale)", r.verdict),
                 Some(r) => format!("{} ({})", r.verdict, r.reviewer),
@@ -72,8 +73,9 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
                 st.taints.join("; ")
             };
             out.push_str(&format!(
-                "| `{cid}` ({}) | {} | **{}** | `{}` | {} | {} |\n",
+                "| `{cid}` ({}) | `{}` | {} | **{}** | `{}` | {} | {} |\n",
                 doc.frontmatter.title.replace('|', "\\|"),
+                doc.frontmatter.kind.label(),
                 doc.frontmatter.lifecycle,
                 st.label,
                 st.short_hash,
@@ -85,21 +87,28 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
 
         let clean_verified: Vec<_> = td
             .claims
-            .keys()
-            .filter(|id| eval.states[*id].is_clean_green)
+            .iter()
+            .filter(|(id, doc)| {
+                doc.frontmatter.kind == CardKind::Claim && eval.states[*id].is_clean_green
+            })
+            .map(|(id, _)| id.as_str())
             .collect();
-        let needs_ref: Vec<_> = td
+        let needs_attention: Vec<_> = td
             .claims
             .iter()
             .filter(|(id, doc)| {
+                let st = &eval.states[*id];
                 doc.frontmatter.lifecycle == Lifecycle::Active
-                    && matches!(
-                        eval.states[*id].state,
-                        EpistemicState::Untested
-                            | EpistemicState::NeedsReferee
-                            | EpistemicState::RefereeGap
-                            | EpistemicState::Stale
-                    )
+                    && (st.statement_lock_broken
+                        || st.has_failed_check
+                        || matches!(
+                            st.state,
+                            EpistemicState::Untested
+                                | EpistemicState::NeedsReferee
+                                | EpistemicState::RefereeGap
+                                | EpistemicState::Stale
+                                | EpistemicState::Falsified
+                        ))
             })
             .map(|(id, _)| id.as_str())
             .collect();
@@ -117,11 +126,11 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
             }
         ));
         out.push_str(&format!(
-            "- **Active claims needing attention:** {}\n\n",
-            if needs_ref.is_empty() {
+            "- **Active cards needing attention:** {}\n\n",
+            if needs_attention.is_empty() {
                 "none".into()
             } else {
-                needs_ref
+                needs_attention
                     .iter()
                     .map(|s| format!("`{s}`"))
                     .collect::<Vec<_>>()
@@ -131,4 +140,94 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::{create_card, init_workspace, lock_card_statement};
+    use chrono::Utc;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn digest_separates_card_kinds_and_flags_falsified_and_broken_locks() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "digest-test", "t1", VerificationMode::Informal).unwrap();
+        create_card(
+            dir.path(),
+            "t1",
+            "setup-def",
+            "Ambient Setup",
+            CardKind::Definition,
+        )
+        .unwrap();
+        create_card(dir.path(), "t1", "toy-ex", "Toy Example", CardKind::Example).unwrap();
+        create_card(
+            dir.path(),
+            "t1",
+            "good-claim",
+            "Good Claim",
+            CardKind::Claim,
+        )
+        .unwrap();
+        create_card(dir.path(), "t1", "bad-claim", "Bad Claim", CardKind::Claim).unwrap();
+
+        let ws1 = Workspace::load(dir.path()).unwrap();
+        let ev1 = evaluate_workspace(&ws1);
+        let good_hash = ev1.card("t1", "good-claim").unwrap().merkle_hash.clone();
+        ws1.save_evidence(
+            "t1",
+            "good-claim",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Pass,
+                    claim_hash: good_hash.clone(),
+                    reviewer: "blind-ref".into(),
+                    notes: "ok".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: Default::default(),
+                }),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: good_hash,
+                    note: "checked".into(),
+                    signed_at: Utc::now(),
+                    had_override_warnings: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ws1.save_evidence(
+            "t1",
+            "bad-claim",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Fail,
+                    claim_hash: ev1.card("t1", "bad-claim").unwrap().merkle_hash.clone(),
+                    reviewer: "blind-ref".into(),
+                    notes: "counterexample".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: Default::default(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        lock_card_statement(&ws1, "t1", "setup-def", false).unwrap();
+        let def_path = dir.path().join("threads/t1/cards/setup-def.md");
+        let mutated = fs::read_to_string(&def_path)
+            .unwrap()
+            .replace("## Definition\n", "## Definition\n\nMutated.\n");
+        fs::write(&def_path, mutated).unwrap();
+
+        let ws2 = Workspace::load(dir.path()).unwrap();
+        let md = render_digest(&ws2, None);
+
+        assert!(md.contains("| Card | Kind | Lifecycle |"));
+        assert!(md.contains("| `setup-def` (Ambient Setup) | `definition` |"));
+        assert!(md.contains("| `toy-ex` (Toy Example) | `example` |"));
+        assert!(md.contains("- **Clean verified claims:** `good-claim`\n"));
+        assert!(md.contains("- **Active cards needing attention:** `bad-claim`, `setup-def`\n"));
+    }
 }

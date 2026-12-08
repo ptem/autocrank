@@ -181,7 +181,7 @@ enum Commands {
         #[command(subcommand)]
         action: RefereeAction,
     },
-    /// Record human sign-off on a claim's current Merkle hash
+    /// Record human sign-off on a card's current Merkle hash
     Verify {
         thread: String,
         claim: String,
@@ -195,13 +195,13 @@ enum Commands {
         thread: String,
         claim: Option<String>,
     },
-    /// Compact, token-lean orientation dump for a thread or single claim (exact slug or title match)
+    /// Compact, token-lean orientation dump for a thread or single card (exact slug or title match)
     Context {
         thread: String,
-        /// Optional claim slug or unique title substring
+        /// Optional card slug or unique title substring
         claim: Option<String>,
     },
-    /// Link or unlink upstream claims, sources/excerpts, or conventions on a claim
+    /// Link or unlink upstream cards, sources/excerpts, or conventions on a card
     Link {
         thread: String,
         claim: String,
