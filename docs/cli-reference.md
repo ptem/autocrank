@@ -53,13 +53,14 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 
 | Command | What it does |
 | --- | --- |
-| `autocrank source add <arxiv-id\|url\|local.pdf> [--id <slug>] [--citation "<text>"] [--symlink]` | Register an arXiv paper, direct PDF URL, or local PDF into `library/index.toml` and `library/blobs/`. |
+| `autocrank source add <target...> [--id <slug>] [--citation "<text>"] [--symlink]` | Register one or more arXiv IDs/URLs, direct PDF URLs, local PDFs, or folders of PDFs (folder scan deduplicates by SHA-256). |
 | `autocrank source render-page <source> <pages> [--out <dir>] [--dpi 180]` | Render 1-indexed PDF page(s) (e.g. `83` or `76-85`) to PNG via `pdftoppm`. |
 | `autocrank source add-excerpt <source> "<title>" [--pages "<range>"] [--page <n>] [--ocr] [--body "<text>" \| --stdin]` | Create a curated excerpt under `library/excerpts/<source>/`. Prefer `--stdin <<'EOF'` for TeX. |
 | `autocrank source verify-excerpt <source> <excerpt>` | Mark an excerpt verified against the source PDF. |
 | `autocrank source search "<query>" [--source <slug>] [--limit 25]` | Search excerpts, unpacked arXiv `.tex`, and PDF page text caches offline. |
 | `autocrank source find-theorem "<statement>" [--limit 5] [--json]` | Search verbatim arXiv theorem statements via `leansearch.net` (free, no API key). |
-| `autocrank source fetch` | Re-download missing arXiv or URL PDF blobs listed in `library/index.toml`. |
+| `autocrank source fetch [--from <dir>...] [--symlink]` | Re-download missing arXiv/URL sources, match missing local PDFs by SHA-256 from `--from` folders, and list any local PDFs still missing. |
+| `autocrank source attach <id> <file.pdf> [--symlink] [--force]` | Attach a local PDF to an existing source ID in `library/index.toml` (verifies SHA-256 unless `--force` is passed). |
 | `autocrank source list` | List all registered sources and excerpts. |
 
 ## Whole-manuscript verification

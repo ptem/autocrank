@@ -2,7 +2,7 @@
 
 # Team workflow & sharing
 
-Keep `ptem/autocrank` strictly for the tool itself. Your actual math project lives in its **own Git repository** (private or public) containing plain Markdown cards, TOML configs, check scripts, and `.evidence/` receipts.
+Each math project lives in its own Git repository; `autocrank` is the tool that manages it. Everything inside a project is plain Markdown, TOML, code, and `.evidence/` receipts.
 
 This page covers:
 1. Setting up a shared math repository (project lead)
@@ -26,31 +26,34 @@ autocrank init my-math-project --theme balmer
 cd my-math-project
 ```
 
-Before inviting collaborators, set up the shared foundation:
+### Seed papers, notation, and threads with your agent (recommended)
 
-1. **Register core papers** in `library/`:
-   ```bash
-   autocrank source add 2412.04241
-   autocrank source add https://example.org/paper.pdf --id paper-key --citation "Author, Title (Year)"
-   ```
-2. **Add shared workspace notation** in root `conventions.toml` so every thread inherits the same base symbols:
-   ```bash
-   autocrank convention add --shared base_field \
-     --symbol '$F$' \
-     --def 'Base number field.'
-   ```
-3. **Create separate threads per sub-problem** so collaborators do not collide on the same files:
-   ```bash
-   autocrank new-thread "Cocycle identities" --slug cocycles --mode hybrid --question "..."
-   autocrank new-thread "Functoriality applications" --slug functoriality --mode hybrid --question "..."
-   ```
-4. **Commit and push** to your math repository's remote:
-   ```bash
-   git add .
-   git commit -m "Initialize autocrank workspace"
-   git remote add origin git@github.com:<org>/my-math-project.git
-   git push -u origin main
-   ```
+You do not need to hand-type dozens of `source add` or `convention add` commands. Right after `init`, open `my-math-project/` in **Claude Code**, **OpenAI Codex**, or **Antigravity** (see [Agents](./agents.md)) — the harness files (`AGENTS.md`, `CLAUDE.md`, skills, and hooks) are already scaffolded.
+
+Give the agent your list of arXiv IDs/URLs (or point it at a local folder of PDFs) plus a paragraph describing the project and desired threads:
+
+> *"Import all PDFs in `~/Downloads/project-papers/` plus arXiv `2412.04241` via `autocrank source add`. Inspect the notation sections of the main papers, draft shared workspace conventions in root `conventions.toml` with `--source-notation` mappings, and create threads for `cocycles` and `functoriality`."*
+
+Review the generated `conventions.toml` and `library/index.toml` in the browser workbench (`autocrank serve`), then commit and push.
+
+### Manual CLI equivalents (for scripting or quick one-offs)
+
+```bash
+# Bulk-import a whole folder of PDFs (deduplicated by SHA-256) or multiple arXiv IDs / URLs at once:
+autocrank source add ./papers/ 2412.04241 https://example.org/notes.pdf
+
+# Add shared workspace notation inherited by every thread (root conventions.toml):
+autocrank convention add --shared base_field --symbol '$F$' --def 'Base number field.'
+
+# Create separate threads per sub-problem so collaborators do not collide on the same files:
+autocrank new-thread "Cocycle identities" --slug cocycles --mode hybrid --question "..."
+autocrank new-thread "Functoriality applications" --slug functoriality --mode hybrid --question "..."
+
+git add .
+git commit -m "Initialize autocrank workspace"
+git remote add origin git@github.com:<org>/my-math-project.git
+git push -u origin main
+```
 
 What goes in Git: `README.md`, `project.toml`, root `conventions.toml`, `flake.nix` / `.envrc` (if using Nix), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `threads/`, `library/index.toml`, `library/excerpts/`, and `.evidence/`.
 
@@ -60,7 +63,7 @@ What stays out of Git (already in `.gitignore`): `.direnv/`, `.autocrank-worktre
 
 ## 2. Joining an existing math repository (collaborator quickstart)
 
-You do **not** clone `ptem/autocrank`. Clone your team's math repository directly.
+Clone your team's math repository directly (not `ptem/autocrank`).
 
 ### Option A: With Nix (Linux / NixOS / macOS)
 
@@ -103,10 +106,12 @@ autocrank serve
 
 ## 3. Daily team workflow & Git hygiene
 
-### Divide by thread and branch
-- Put distinct sub-problems or tracks in separate `threads/<topic>/` directories and link them across threads with `deps = ["other-thread/card"]`.
-- Work on short-lived branches (`sasha/lemma-8-2`, `alex/d4-example`) and open pull requests into `main`.
-- Before handing a settled theorem statement to an agent (or another collaborator) to prove, lock it so nobody silently weakens a hypothesis:
+### Divide by thread; match Git ceremony to team size
+- Put distinct sub-problems or tracks in separate `threads/<topic>/` directories and wire them together via cross-thread `deps = ["other-thread/card"]`.
+- **Small trusted group (2–4 people on separate threads):** you do not need PR ceremony for every lemma. Pull before starting (`git pull --rebase`), run `autocrank check`, and push directly to `main` when editing your own thread. Open a short branch/PR only when changing shared root `conventions.toml`, `library/`, or someone else's thread.
+- **Larger group or stricter review:** work on short-lived branches (`sasha/lemma-8-2`, `alex/d4-example`) and gate merges with the GitHub Actions check below.
+- Let your agent handle the Git mechanics (*"pull latest from `main`, run `autocrank next`, and show me what changed since yesterday"*).
+- Before handing a settled theorem statement to an agent or collaborator to prove, lock it so nobody silently weakens a hypothesis:
   ```bash
   autocrank lock-statement <thread> <card>
   ```
@@ -115,13 +120,23 @@ autocrank serve
 - Receipts are stored **one JSON file per card** (`.evidence/<thread>/<card>.json`), not in one giant file. Two people editing different cards will not hit `.evidence/` merge conflicts.
 - Never hand-edit `.evidence/`. If a pull updates an upstream premise and marks your card `Stale`, simply re-run `autocrank run-check <thread> <card>` and a fresh blind referee pass; `autocrank` overwrites the receipt cleanly.
 
-### Private or unpublished local PDFs
-- `autocrank source fetch` automatically re-downloads **arXiv papers** and **public `https://...pdf` URLs** listed in `library/index.toml`.
-- Because `library/blobs/` is git-ignored, PDFs added from a local file (`autocrank source add ./preprint.pdf`) cannot be fetched automatically by collaborators. Share private PDFs out of band (and drop them into `library/blobs/<id>.pdf`), or save verified verbatim theorem text into `library/excerpts/<id>/`, which **is** committed to Git and visible to everyone.
+### Private or unpublished local PDFs (automated for humans and bots)
+- `autocrank source fetch` automatically re-downloads **arXiv papers** and **public `https://...pdf` URLs** listed in `library/index.toml`, and prints any missing **local-only PDFs** with their source slug, citation, and recorded SHA-256 hash.
+- Do **not** manually rename files into `library/blobs/`. When a collaborator shares a folder or zip of unpublished PDFs (via Drive, Slack, Dropbox, etc.), point `source fetch --from` at that folder (or tell your agent to run it):
+  ```bash
+  autocrank source fetch --from ~/Downloads/team-pdfs
+  ```
+  `autocrank` scans the folder, matches every missing local PDF by **exact SHA-256 hash** regardless of filename, copies (or `--symlink`s) it into `library/blobs/<id>.pdf`, and rebuilds the page text cache automatically.
+- To attach a single PDF to an existing source ID explicitly (for example, a newer revision of a private preprint), run:
+  ```bash
+  autocrank source attach <id> ./updated-preprint.pdf          # verifies SHA-256 matches library/index.toml
+  autocrank source attach <id> ./updated-preprint.pdf --force  # accepts a changed hash and updates index.toml
+  ```
+- Load-bearing verbatim theorems saved under `library/excerpts/<id>/` are plain Markdown committed directly to Git, so collaborators and agents can read and verify cards against them even before attaching the raw PDF.
 
 ### Gate pull requests with GitHub Actions CI (and optional static Crank Board)
 
-Drop this workflow into `.github/workflows/autocrank.yml` inside your **math repository** to run `autocrank check` on every PR (blocking cycles, broken statement locks, missing deps, and malformed frontmatter) and optionally publish an always-current static HTML workbench + Crank Board to GitHub Pages on pushes to `main`:
+Drop this workflow into `.github/workflows/autocrank.yml` inside your **math repository** to run `autocrank check` on every PR (blocking cycles, broken statement locks, missing deps, and malformed frontmatter) and export a browsable static HTML workbench + Crank Board:
 
 ```yaml
 name: autocrank check
