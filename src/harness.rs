@@ -12,7 +12,7 @@ pub struct HarnessWriteReport {
     pub skipped: Vec<PathBuf>,
 }
 
-/// Scaffold repo-native instructions, portable skills (Claude Code + Antigravity),
+/// Scaffold repo-native instructions, portable skills (Claude Code, OpenAI Codex, Antigravity),
 /// and fast deterministic hooks inside an `autocrank` workspace.
 pub fn write_harness_files(
     root: &Path,
@@ -286,9 +286,10 @@ The referee MUST run in a fresh zero-history process or subagent and see ONLY th
 1. Run `autocrank referee precheck <thread> <claim>` to catch mechanical blockers first
    (missing checks, `sorry` markers, unverified excerpts, or broken links).
 2. Choose the strongest isolated execution path:
-   - **Preferred (external CLI/API configured):** check `autocrank doctor`; if a cross-family driver
-     is available, run `autocrank referee run <thread> <claim> --driver <driver>`.
-   - **Harness-native (Claude Code / Antigravity without separate CLI):**
+   - **Preferred (external CLI/API configured):** check `autocrank doctor`; if a separate or cross-family
+     driver is available (e.g. `claude-code`, `codex-cli`, `gemini-cli`), run
+     `autocrank referee run <thread> <claim> --driver <driver>` (this spawns a fresh zero-history subprocess).
+   - **Harness-native (Claude Code / OpenAI Codex / Antigravity without separate CLI):**
      a. Generate the blind prompt packet (automatically strips unhashed `## Notes` and route history,
         and inlines bound check script sources with line numbers plus cross-thread upstream conventions):
         `autocrank prompt referee <thread> <card>`

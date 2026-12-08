@@ -717,6 +717,56 @@ fn render_project_flake(name: &str, tools: &[String]) -> String {
     )
 }
 
+fn render_workspace_readme(name: &str, with_nix: bool) -> String {
+    let nix_block = if with_nix {
+        r#"### With Nix (Linux / NixOS / macOS)
+
+```bash
+direnv allow          # or: nix develop
+autocrank source fetch
+autocrank check
+autocrank serve
+```
+
+### Without Nix (macOS / Linux / WSL)
+"#
+    } else {
+        "### Local setup\n"
+    };
+    format!(
+        r#"# {name}
+
+Mathematics research workspace managed by [autocrank](https://ptem.github.io/autocrank/).
+
+## Quick start (collaborators)
+
+{nix_block}
+```bash
+cargo install --git https://github.com/ptem/autocrank
+autocrank source fetch
+autocrank check
+autocrank serve
+```
+
+Open `http://127.0.0.1:8765` (click **Board** for the full dependency DAG at `/graph`), and run `autocrank next` to see which unblocked cards are ready for work.
+
+## Using with coding agents
+
+Open this repository directly in your agent (keep `autocrank serve` open beside it for live sync):
+
+- **Claude Code:** run `claude` in this folder (`/autocrank-orient`, `/autocrank-decompile`, `/autocrank-referee`; hooks in `.claude/settings.json` run automatically).
+- **OpenAI Codex:** run `codex` (or open this folder in the Codex app); reads `AGENTS.md` and `.agents/skills/` automatically.
+- **Antigravity:** open this folder directly; reads `AGENTS.md`, `.agents/skills/`, and `.agents/hooks.json`.
+
+## Rules
+
+- Do not edit `.evidence/` by hand — receipts and statement locks are written by `autocrank`.
+- Work on short branches and run `autocrank check` before pushing.
+- Full workflow and team docs: [ptem.github.io/autocrank](https://ptem.github.io/autocrank/sharing.html)
+"#
+    )
+}
+
 /// Initialize a clean `autocrank` math research repository with default library options
 /// (no implicit `flake.nix` or `git init` — deterministic for tests and programmatic callers).
 #[cfg(test)]
@@ -835,7 +885,15 @@ pub fn init_workspace_with_options(root: &Path, opts: &InitOptions) -> Result<In
         }
     }
 
-    // Scaffold repo-native instructions, Claude Code + Antigravity skills, and fast hooks.
+    let readme_path = root.join("README.md");
+    if !readme_path.exists() {
+        fs::write(
+            &readme_path,
+            render_workspace_readme(&opts.name, opts.with_nix),
+        )?;
+    }
+
+    // Scaffold repo-native instructions, Claude Code + Codex + Antigravity skills, and fast hooks.
     crate::harness::write_harness_files(root, &opts.name, false)?;
 
     create_thread(
@@ -1823,13 +1881,19 @@ mod tests {
         );
         let flake = fs::read_to_string(d_nix.path().join("flake.nix")).unwrap();
         assert!(flake.contains("\"python\" \"lean4\""));
+        let readme = fs::read_to_string(d_nix.path().join("README.md")).unwrap();
+        assert!(readme.contains("# shimura-lab"));
+        assert!(readme.contains("autocrank source fetch"));
+        assert!(readme.contains("OpenAI Codex"));
+        assert!(readme.contains("direnv allow"));
         let ws = Workspace::load(d_nix.path()).unwrap();
         assert_eq!(ws.config.theme.as_deref(), Some("balmer"));
         assert_eq!(ws.config.runners["lean"], vec!["lean".to_string()]);
 
-        // 2. Non-Nix project skips flake.nix and .envrc; respects existing lakefile.toml
+        // 2. Non-Nix project skips flake.nix and .envrc; respects existing lakefile.toml and README.md
         let d_plain = tempfile::tempdir().unwrap();
         fs::write(d_plain.path().join("lakefile.toml"), "name = \"demo\"\n").unwrap();
+        fs::write(d_plain.path().join("README.md"), "# Custom README\n").unwrap();
         let rep2 = init_workspace_with_options(
             d_plain.path(),
             &InitOptions {
@@ -1846,6 +1910,10 @@ mod tests {
         assert!(!rep2.nix_scaffolded);
         assert!(!d_plain.path().join("flake.nix").exists());
         assert!(!d_plain.path().join(".envrc").exists());
+        assert_eq!(
+            fs::read_to_string(d_plain.path().join("README.md")).unwrap(),
+            "# Custom README\n"
+        );
         let ws2 = Workspace::load(d_plain.path()).unwrap();
         assert_eq!(ws2.config.theme, None);
         assert_eq!(
