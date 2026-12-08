@@ -1,0 +1,341 @@
+use crate::merkle::evaluate_workspace;
+use crate::web::views;
+use crate::web::{AppState, percent_encode_query, verify_mutation};
+use crate::workspace::Workspace;
+use axum::{
+    Form,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use chrono::Utc;
+use serde::Deserialize;
+use std::sync::Arc;
+
+#[derive(Deserialize, Default)]
+pub struct SyncPageQuery {
+    msg: Option<String>,
+    t: Option<String>,
+}
+
+fn sync_redirect_url(thread: Option<&str>, msg: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(t) = thread.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("t={}", percent_encode_query(t)));
+    }
+    if let Some(m) = msg.filter(|s| !s.is_empty()) {
+        parts.push(format!("msg={}", percent_encode_query(m)));
+    }
+    if parts.is_empty() {
+        "/sync".to_string()
+    } else {
+        format!("/sync?{}", parts.join("&"))
+    }
+}
+
+pub async fn sync_page_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SyncPageQuery>,
+) -> Response {
+    let status = crate::sync::get_sync_status(&state.root).await;
+    let mut conflict_views = Vec::new();
+    for c in &status.conflicts {
+        let (ours_text, theirs_text) = if c.path.starts_with('(') {
+            (None, None)
+        } else {
+            match crate::sync::read_conflict_versions(&state.root, &c.path).await {
+                Ok((o, t, _)) => (o, t),
+                Err(_) => (None, None),
+            }
+        };
+        conflict_views.push(views::SyncConflictView {
+            path: c.path.clone(),
+            reason: c.reason.clone(),
+            has_ours: c.has_ours,
+            has_theirs: c.has_theirs,
+            ours_text,
+            theirs_text,
+        });
+    }
+    let loaded_ws = Workspace::load(&state.root).ok();
+    let broken_locks: Vec<String> = loaded_ws
+        .as_ref()
+        .map(|ws| {
+            let eval = evaluate_workspace(ws);
+            let mut out = Vec::new();
+            for (t_slug, tev) in &eval.threads {
+                for (c_id, ev) in &tev.states {
+                    if ev.statement_lock_broken {
+                        out.push(format!("{t_slug}/{c_id}"));
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    let active_thread = loaded_ws.as_ref().and_then(|ws| {
+        q.t.as_deref()
+            .and_then(|slug| ws.threads.get(slug))
+            .or_else(|| ws.threads.values().next())
+    });
+    let (project_name, default_theme) = match loaded_ws.as_ref() {
+        Some(ws) => (
+            ws.config.name.clone(),
+            ws.config.theme.clone().unwrap_or_else(|| "default".into()),
+        ),
+        None => (
+            state
+                .root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "workspace".into()),
+            "default".into(),
+        ),
+    };
+    let last_report = state
+        .last_sync
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let last_probe = state
+        .last_probe
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    const AUTO_CHECK_COOLDOWN_SECS: i64 = 60;
+    let now = Utc::now().timestamp();
+    let fetch_stale = status
+        .last_fetch_unix
+        .map(|ts| now - ts >= AUTO_CHECK_COOLDOWN_SECS)
+        .unwrap_or(true);
+    let probe_stale = last_probe
+        .as_ref()
+        .map(|p| now - p.checked_unix >= AUTO_CHECK_COOLDOWN_SECS)
+        .unwrap_or(true);
+    let auto_check_needed = status.is_git_repo
+        && status.has_origin
+        && !status.in_merge_conflict
+        && fetch_stale
+        && probe_stale;
+
+    Html(views::render_sync_page(
+        loaded_ws.as_ref().zip(active_thread),
+        &project_name,
+        &default_theme,
+        &status,
+        &conflict_views,
+        &broken_locks,
+        last_probe.as_ref(),
+        last_report.as_ref(),
+        q.msg.as_deref(),
+        auto_check_needed,
+        &state.csrf_token,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SyncCheckForm {
+    #[serde(default)]
+    csrf: Option<String>,
+    #[serde(default)]
+    t: Option<String>,
+}
+
+pub async fn sync_check_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SyncCheckForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, form.csrf.as_deref()) {
+        return e.into_response();
+    }
+    let _guard = state.sync_lock.lock().await;
+    let probe = crate::sync::probe_upstream(&state.root).await;
+    *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
+    let is_async = headers
+        .get("x-autocrank-async")
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+    if !is_async {
+        let mut rep_guard = state.last_sync.lock().unwrap_or_else(|e| e.into_inner());
+        if rep_guard.as_ref().is_some_and(|r| r.ok) {
+            *rep_guard = None;
+        }
+    }
+    if is_async {
+        (StatusCode::OK, "ok").into_response()
+    } else {
+        Redirect::to(&sync_redirect_url(form.t.as_deref(), None)).into_response()
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SyncRunForm {
+    csrf: String,
+    #[serde(default)]
+    t: Option<String>,
+    #[serde(default)]
+    pull_only: Option<String>,
+    #[serde(default)]
+    allow_broken_lock: Option<String>,
+}
+
+pub async fn sync_run_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SyncRunForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let _guard = state.sync_lock.lock().await;
+    let opts = crate::sync::SyncOptions {
+        allow_broken_lock: form.allow_broken_lock.is_some(),
+        pull_default_into_branch: true,
+        pull_only: form.pull_only.is_some(),
+        skip_source_fetch: false,
+    };
+    let report = match crate::sync::run_sync(&state.root, &opts).await {
+        Ok(crate::sync::SyncOutcome::Synced {
+            branch,
+            committed_message,
+            pushed,
+            auto_resolved,
+            skipped_files,
+            warnings,
+            changelog,
+        }) => {
+            let st_now = crate::sync::get_sync_status(&state.root).await;
+            let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
+            *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(crate::sync::UpstreamProbe {
+                    ok: true,
+                    transport: tr.clone(),
+                    summary: format!("{tr} ready"),
+                    detail: None,
+                    hint: None,
+                    checked_unix: Utc::now().timestamp(),
+                });
+            views::SyncWebReport {
+                ok: true,
+                headline: format!(
+                    "Synced branch `{branch}` ({}).",
+                    if pushed {
+                        "pushed to origin"
+                    } else {
+                        "local merge only"
+                    }
+                ),
+                committed_message,
+                auto_resolved,
+                warnings,
+                skipped_files,
+                changelog: *changelog,
+            }
+        }
+        Ok(crate::sync::SyncOutcome::Conflicts {
+            branch,
+            auto_resolved,
+            conflicts,
+            skipped_files,
+        }) => {
+            let st_now = crate::sync::get_sync_status(&state.root).await;
+            let tr = st_now.origin_transport.unwrap_or_else(|| "Remote".into());
+            *state.last_probe.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(crate::sync::UpstreamProbe {
+                    ok: true,
+                    transport: tr.clone(),
+                    summary: format!("{tr} ready"),
+                    detail: None,
+                    hint: None,
+                    checked_unix: Utc::now().timestamp(),
+                });
+            views::SyncWebReport {
+                ok: false,
+                headline: format!(
+                    "Sync paused on `{branch}`: {} conflict(s) need resolution below.",
+                    conflicts.len()
+                ),
+                committed_message: None,
+                auto_resolved,
+                warnings: Vec::new(),
+                skipped_files,
+                changelog: crate::sync::SyncChangelog::default(),
+            }
+        }
+        Err(e) => views::SyncWebReport {
+            ok: false,
+            headline: e.to_string(),
+            committed_message: None,
+            auto_resolved: Vec::new(),
+            warnings: Vec::new(),
+            skipped_files: Vec::new(),
+            changelog: crate::sync::SyncChangelog::default(),
+        },
+    };
+    *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+    Redirect::to(&sync_redirect_url(form.t.as_deref(), None)).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SyncResolveForm {
+    csrf: String,
+    #[serde(default)]
+    t: Option<String>,
+    path: String,
+    side: String,
+}
+
+pub async fn sync_resolve_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SyncResolveForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let _guard = state.sync_lock.lock().await;
+    let side = match form.side.trim().to_ascii_lowercase().as_str() {
+        "mine" | "ours" => crate::sync::ConflictSide::Mine,
+        "theirs" | "remote" => crate::sync::ConflictSide::Theirs,
+        _ => return (StatusCode::BAD_REQUEST, "Invalid side").into_response(),
+    };
+    match crate::sync::resolve_sync_conflict(&state.root, form.path.trim(), side).await {
+        Ok(msg) => Redirect::to(&sync_redirect_url(form.t.as_deref(), Some(&msg))).into_response(),
+        Err(e) => Redirect::to(&sync_redirect_url(
+            form.t.as_deref(),
+            Some(&format!("Error: {e}")),
+        ))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SyncAbortForm {
+    csrf: String,
+    #[serde(default)]
+    t: Option<String>,
+}
+
+pub async fn sync_abort_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SyncAbortForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let _guard = state.sync_lock.lock().await;
+    match crate::sync::abort_sync(&state.root).await {
+        Ok(msg) => {
+            *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Redirect::to(&sync_redirect_url(form.t.as_deref(), Some(&msg))).into_response()
+        }
+        Err(e) => Redirect::to(&sync_redirect_url(
+            form.t.as_deref(),
+            Some(&format!("Error: {e}")),
+        ))
+        .into_response(),
+    }
+}

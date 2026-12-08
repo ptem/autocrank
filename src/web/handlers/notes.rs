@@ -1,0 +1,257 @@
+use crate::drivers::load_drivers;
+use crate::manuscript::verify_manuscript;
+use crate::markdown::escape_html;
+use crate::merkle::evaluate_workspace;
+use crate::runners::compile_pdf;
+use crate::web::views;
+use crate::web::{
+    AppState, append_job_line, load_ws, percent_encode_query, register_job, require_thread,
+    serve_pdf_file, verify_mutation,
+};
+use crate::workspace::{Workspace, create_note, is_valid_slug, safe_join};
+use axum::{
+    Form,
+    extract::{Path as AxPath, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use chrono::Utc;
+use serde::Deserialize;
+use std::fs;
+use std::sync::Arc;
+
+#[derive(Deserialize, Default)]
+pub struct NotesQuery {
+    file: Option<String>,
+    msg: Option<String>,
+    job: Option<String>,
+}
+
+pub async fn notes_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+    Query(q): Query<NotesQuery>,
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
+    let ws_eval = evaluate_workspace(&ws);
+    let eval = &ws_eval.threads[&thread];
+    let drivers = load_drivers(&state.root).unwrap_or_default();
+    let html = views::render_notes_workbench(
+        &ws,
+        td,
+        eval,
+        &drivers,
+        q.file.as_deref(),
+        q.msg.as_deref(),
+        q.job.as_deref(),
+        state.mode,
+        &state.csrf_token,
+    );
+    Ok(Html(html).into_response())
+}
+
+/// Serve local PDFs inline for in-browser viewing (strictly confined to thread dir or repo root).
+pub async fn pdf_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, rel)): AxPath<(String, String)>,
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
+    let clean = rel.trim_start_matches('/');
+    let resolved = safe_join(&td.dir, clean)
+        .ok()
+        .filter(|p| p.is_file())
+        .or_else(|| safe_join(&ws.root, clean).ok().filter(|p| p.is_file()));
+
+    let Some(path) = resolved else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "PDF not found (compile the .tex/.typ source first if not yet generated)",
+        )
+            .into_response());
+    };
+    if path.extension().and_then(|e| e.to_str()) != Some("pdf") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only .pdf files are served on this endpoint",
+        )
+            .into_response());
+    }
+    Ok(serve_pdf_file(&path))
+}
+
+#[derive(Deserialize)]
+pub struct NewNoteForm {
+    csrf: String,
+    name: String,
+}
+
+pub async fn new_note_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<NewNoteForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
+    match create_note(&state.root, &thread, form.name.trim()) {
+        Ok((fname, _)) => Redirect::to(&format!(
+            "/t/{thread}/notes?file={}",
+            percent_encode_query(&fname)
+        ))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SaveNoteForm {
+    csrf: String,
+    file: String,
+    raw_text: String,
+}
+
+pub async fn save_note_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<SaveNoteForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
+    let notes_dir = state.root.join("threads").join(&thread).join("notes");
+    let path = match safe_join(&notes_dir, &form.file) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    if let Err(e) = fs::write(&path, form.raw_text.replace("\r\n", "\n")) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Redirect::to(&format!(
+        "/t/{thread}/notes?file={}&msg=Saved",
+        percent_encode_query(&form.file)
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CompilePdfForm {
+    source: String,
+}
+
+pub async fn compile_pdf_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<CompilePdfForm>,
+) -> Result<Response, Response> {
+    verify_mutation(&state, &headers, None).map_err(IntoResponse::into_response)?;
+    let ws = load_ws(&state)?;
+    match compile_pdf(&ws, &thread, &form.source).await {
+        Ok((pdf, _)) => {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("HX-Refresh", HeaderValue::from_static("true"));
+            Ok((
+                hdrs,
+                Html(format!(
+                    r#"<span style="color:var(--success)">Compiled {}. Refreshing preview...</span>"#,
+                    escape_html(pdf.file_name().unwrap_or_default().to_string_lossy().as_ref())
+                )),
+            )
+                .into_response())
+        }
+        Err(e) => Ok(Html(format!(
+            r#"<span style="color:var(--error)">{}</span>"#,
+            escape_html(&e.to_string())
+        ))
+        .into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct VerifyManuscriptForm {
+    csrf: String,
+    file: String,
+    driver: String,
+}
+
+pub async fn verify_manuscript_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<VerifyManuscriptForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let rel_path = format!("notes/{}", form.file.trim_start_matches("notes/"));
+    let job_id = format!("manuscript-{}", Utc::now().timestamp_millis());
+    register_job(&state, job_id.clone());
+
+    let state_bg = state;
+    let thread_bg = thread.clone();
+    let rel_bg = rel_path;
+    let driver_bg = form.driver.clone();
+    let jid_bg = job_id.clone();
+
+    tokio::spawn(async move {
+        let _guard = state_bg.evidence_lock.lock().await;
+        append_job_line(
+            &state_bg,
+            &jid_bg,
+            format!(
+                "Starting standalone whole-manuscript seam audit on `{thread_bg}/{rel_bg}` via `{driver_bg}`..."
+            ),
+        );
+        match Workspace::load(&state_bg.root) {
+            Ok(ws) => match verify_manuscript(&ws, &thread_bg, &rel_bg, &driver_bg, false).await {
+                Ok((pre, rec)) => {
+                    for w in &pre.warnings {
+                        append_job_line(
+                            &state_bg,
+                            &jid_bg,
+                            format!("[precheck:warn:{}] {}", w.code, w.message),
+                        );
+                    }
+                    append_job_line(
+                        &state_bg,
+                        &jid_bg,
+                        format!("Verdict: {} ({})", rec.verdict, rec.reviewer),
+                    );
+                    for m in &rec.must_fix {
+                        append_job_line(&state_bg, &jid_bg, format!("[MUST_FIX] {m}"));
+                    }
+                    for ig in &rec.ignorable {
+                        append_job_line(&state_bg, &jid_bg, format!("[IGNORABLE] {ig}"));
+                    }
+                    if !rec.summary.trim().is_empty() {
+                        append_job_line(
+                            &state_bg,
+                            &jid_bg,
+                            format!("Summary: {}", rec.summary.trim()),
+                        );
+                    }
+                }
+                Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
+            },
+            Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
+        }
+        append_job_line(
+            &state_bg,
+            &jid_bg,
+            "[done] Reload page to see updated receipt.".into(),
+        );
+    });
+
+    let f_enc = percent_encode_query(&form.file);
+    Redirect::to(&format!("/t/{thread}/notes?file={f_enc}&job={job_id}")).into_response()
+}

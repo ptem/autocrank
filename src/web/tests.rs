@@ -1,0 +1,1211 @@
+use super::*;
+use crate::merkle::evaluate_workspace;
+use crate::model::*;
+use crate::workspace::{create_card, init_workspace};
+use axum::body::Body;
+use axum::http::Request;
+use http_body_util::BodyExt;
+use tempfile::tempdir;
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn csrf_and_readonly_boundaries_are_enforced() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+
+    // 1. LocalEdit rejects POST without CSRF token
+    let st = Arc::new(AppState {
+        root: dir.path().canonicalize().unwrap(),
+        mode: AccessMode::LocalEdit,
+        csrf_token: "secret-token-123".into(),
+        allowed_hosts: vec!["127.0.0.1:8765".into()],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st.clone());
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/t/t1/cards/new")
+        .header("host", "127.0.0.1:8765")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("csrf=wrong&slug=c2&title=Claim2"))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Cross-origin POST is rejected even with valid CSRF token
+    let req2 = Request::builder()
+        .method("POST")
+        .uri("/t/t1/cards/new")
+        .header("host", "127.0.0.1:8765")
+        .header("origin", "https://evil.example")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("csrf=secret-token-123&slug=c2&title=Claim2"))
+        .unwrap();
+    let resp2 = app.clone().oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+
+    // 3. ReadOnly mode omits mutating & runs routes completely
+    let ro_st = Arc::new(AppState {
+        root: dir.path().canonicalize().unwrap(),
+        mode: AccessMode::ReadOnly,
+        csrf_token: String::new(),
+        allowed_hosts: vec![],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let ro_app = build_router(ro_st);
+    let req3 = Request::builder()
+        .method("GET")
+        .uri("/t/t1/runs")
+        .body(Body::empty())
+        .unwrap();
+    let resp3 = ro_app.clone().oneshot(req3).await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::NOT_FOUND);
+
+    // Read-only queue renders cleanly and does not link to /runs
+    let req4 = Request::builder()
+        .method("GET")
+        .uri("/t/t1")
+        .body(Body::empty())
+        .unwrap();
+    let resp4 = ro_app.clone().oneshot(req4).await.unwrap();
+    assert_eq!(resp4.status(), StatusCode::OK);
+    let body = resp4.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("Claim 1"));
+    assert!(!html.contains("/runs"));
+
+    // 4. Vendored offline assets & inline PDF route
+    for (uri, expected_ct) in [
+        ("/favicon.svg", "image/svg+xml"),
+        ("/assets/favicon-32.png", "image/png"),
+        ("/apple-touch-icon.png", "image/png"),
+        ("/assets/wordmark.svg", "image/svg+xml"),
+        ("/assets/icon.svg", "image/svg+xml"),
+        ("/assets/htmx.min.js", "application/javascript"),
+        ("/assets/katex.min.js", "application/javascript"),
+        ("/assets/katex.min.css", "text/css"),
+        ("/assets/fonts/KaTeX_Main-Regular.woff2", "font/woff2"),
+    ] {
+        let r = ro_app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "asset failed: {uri}");
+        let ct = r
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ct.contains(expected_ct), "unexpected ct for {uri}: {ct}");
+    }
+
+    fs::write(
+        dir.path().join("threads/t1/notes/sample.pdf"),
+        b"%PDF-1.4\n",
+    )
+    .unwrap();
+    let pdf_resp = ro_app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/pdf/notes/sample.pdf")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pdf_resp.status(), StatusCode::OK);
+    assert_eq!(
+        pdf_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/pdf"
+    );
+    assert_eq!(
+        pdf_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+        "inline"
+    );
+
+    // 5. Async check execution redirects immediately with a job id and persists receipt
+    fs::write(
+        dir.path().join("threads/t1/checks/ok.sh"),
+        "#!/bin/sh\necho ok\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Claim 1\"\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nTrue.\n",
+    )
+    .unwrap();
+    let req5 = Request::builder()
+        .method("POST")
+        .uri("/t/t1/c/c1/run-check")
+        .header("host", "127.0.0.1:8765")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("csrf=secret-token-123&check_id=ok"))
+        .unwrap();
+    let resp5 = app.oneshot(req5).await.unwrap();
+    assert_eq!(resp5.status(), StatusCode::SEE_OTHER);
+    let loc = resp5
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        loc.starts_with("/t/t1/c/c1?job=check-"),
+        "unexpected redirect: {loc}"
+    );
+    // Wait briefly for the spawned check task to persist `.evidence/t1/c1.json`
+    for _ in 0..40 {
+        if dir.path().join(".evidence/t1/c1.json").is_file() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(dir.path().join(".evidence/t1/c1.json").is_file());
+}
+
+#[tokio::test]
+async fn packed_premise_link_and_right_rail_blockers_render() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(
+        dir.path(),
+        "t1",
+        "base-lemma",
+        "Base Lemma",
+        CardKind::Claim,
+    )
+    .unwrap();
+    create_card(
+        dir.path(),
+        "t1",
+        "main-thm",
+        "Main Theorem",
+        CardKind::Claim,
+    )
+    .unwrap();
+
+    let pdf_src = dir.path().join("book.pdf");
+    fs::write(&pdf_src, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
+    crate::library::add_local_pdf(
+        dir.path(),
+        &pdf_src,
+        Some("Author (1990)"),
+        Some("book-1990"),
+        false,
+    )
+    .await
+    .unwrap();
+    let (ex_slug, _) = crate::library::create_excerpt(
+        dir.path(),
+        "book-1990",
+        "Proposition 2",
+        Some("p. 12"),
+        Some(12),
+        ExcerptStatus::OcrUnverified,
+    )
+    .unwrap();
+    assert_eq!(ex_slug, "proposition-2");
+
+    let st = Arc::new(AppState {
+        root: dir.path().canonicalize().unwrap(),
+        mode: AccessMode::LocalEdit,
+        csrf_token: "tok".into(),
+        allowed_hosts: vec!["127.0.0.1:8765".into()],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st);
+
+    // Link upstream claim and library excerpt using unified `packed` selector
+    for packed in ["deps:base-lemma", "sources:book-1990%23proposition-2"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/t/t1/c/main-thm/links")
+            .header("host", "127.0.0.1:8765")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("csrf=tok&op=add&packed={packed}")))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    }
+
+    // Render main-thm workbench and verify blockers + human titles + inline excerpt appear
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/main-thm")
+                .header("host", "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("<h2>Blockers</h2>"));
+    assert!(html.contains(r#"href="/t/t1/c/base-lemma""#));
+    assert!(html.contains("Base Lemma"));
+    assert!(html.contains(r#"href="/library/book-1990/e/proposition-2""#));
+    assert!(html.contains("Read excerpt inline"));
+    assert!(html.contains("Open side-by-side PDF verifier"));
+}
+
+#[tokio::test]
+async fn routes_board_and_deterministic_referee_precheck_work() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+
+    let st = Arc::new(AppState {
+        root: dir.path().canonicalize().unwrap(),
+        mode: AccessMode::LocalEdit,
+        csrf_token: "tok".into(),
+        allowed_hosts: vec!["127.0.0.1:8765".into()],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st);
+
+    // 1. Add a dead_end route via POST and confirm it renders on /t/t1/routes
+    let add_req = Request::builder()
+        .method("POST")
+        .uri("/t/t1/routes/add")
+        .header("host", "127.0.0.1:8765")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(
+            "csrf=tok&title=Direct+sieve&status=dead_end&obstacle=Parity+barrier&claims=c1",
+        ))
+        .unwrap();
+    let add_resp = app.clone().oneshot(add_req).await.unwrap();
+    assert_eq!(add_resp.status(), StatusCode::SEE_OTHER);
+
+    let page_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/routes")
+                .header("host", "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_resp.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        page_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("Direct sieve"));
+    assert!(html.contains("Parity barrier"));
+    assert!(html.contains("+ Log route"));
+    assert!(html.contains("Claim 1"));
+    assert!(!html.contains("Log route or dead end"));
+
+    // 2. Trigger run-referee on placeholder claim c1 with a nonexistent driver:
+    //    deterministic precheck must block BEFORE loading/invoking any driver and write GAP evidence.
+    let ref_req = Request::builder()
+        .method("POST")
+        .uri("/t/t1/c/c1/run-referee")
+        .header("host", "127.0.0.1:8765")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("csrf=tok&driver=nonexistent-driver"))
+        .unwrap();
+    let ref_resp = app.clone().oneshot(ref_req).await.unwrap();
+    assert_eq!(ref_resp.status(), StatusCode::SEE_OTHER);
+
+    let ev_path = dir.path().join(".evidence/t1/c1.json");
+    for _ in 0..40 {
+        if ev_path.is_file() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        ev_path.is_file(),
+        "precheck should have written GAP evidence receipt"
+    );
+    let ev: EvidenceFile = serde_json::from_str(&fs::read_to_string(&ev_path).unwrap()).unwrap();
+    let rec = ev.referee.expect("referee record missing");
+    assert_eq!(rec.verdict, RefereeVerdict::Gap);
+    assert_eq!(rec.reviewer, "precheck:deterministic");
+    assert!(rec.notes.contains("placeholder_proof"));
+
+    // 3. Whole-manuscript seam verification endpoint blocks unfinished .tex before invoking driver
+    fs::write(
+        dir.path().join("threads/t1/notes/paper.tex"),
+        "\\begin{document}\nThis draft has a TODO marker and enough text to pass the length threshold for testing manuscript verification.\n\\end{document}\n",
+    )
+    .unwrap();
+    let ms_req = Request::builder()
+        .method("POST")
+        .uri("/t/t1/manuscript/verify")
+        .header("host", "127.0.0.1:8765")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(
+            "csrf=tok&file=paper.tex&driver=nonexistent-driver",
+        ))
+        .unwrap();
+    let ms_resp = app.clone().oneshot(ms_req).await.unwrap();
+    assert_eq!(ms_resp.status(), StatusCode::SEE_OTHER);
+
+    let ms_ev = crate::manuscript::manuscript_receipt_path(dir.path(), "t1", "notes/paper.tex");
+    for _ in 0..40 {
+        if ms_ev.is_file() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(ms_ev.is_file(), "manuscript precheck should write receipt");
+    let notes_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/notes?file=paper.tex")
+                .header("host", "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes_resp.status(), StatusCode::OK);
+    let nhtml = String::from_utf8(
+        notes_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(nhtml.contains("Manuscript seam audit"));
+    assert!(nhtml.contains("NEEDS_REVISION"));
+    assert!(nhtml.contains("unfinished_marker"));
+}
+
+#[tokio::test]
+async fn offline_contract_and_html_invariants_hold_across_pages() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(
+        dir.path(),
+        "t1",
+        "c1",
+        "Spectral gap claim",
+        CardKind::Claim,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("threads/t1/conventions.toml"),
+        "[symbols.lap]\nsymbol = '$\\mathcal{L}_G$'\ndefinition = 'Normalized Laplacian'\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Spectral gap claim\"\nconventions = [\"lap\"]\n+++\n\n## Statement\n\n$\\lambda_1(\\mathcal{L}_G) > 0$.\n\n## Proof\n\nDirect bound.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("threads/t1/notes/draft.tex"),
+        "\\begin{document}\nUncompiled draft without a PDF file yet.\n\\end{document}\n",
+    )
+    .unwrap();
+    let pdf_src = dir.path().join("book.pdf");
+    fs::write(&pdf_src, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
+    crate::library::add_local_pdf(
+        dir.path(),
+        &pdf_src,
+        Some("Book (1990)"),
+        Some("book-1990"),
+        false,
+    )
+    .await
+    .unwrap();
+    crate::library::create_excerpt(
+        dir.path(),
+        "book-1990",
+        "Theorem 1",
+        Some("1"),
+        Some(1),
+        ExcerptStatus::OcrUnverified,
+    )
+    .unwrap();
+
+    // Embedded CSS must never pull external stylesheets or fonts
+    let css_lower = assets::APP_CSS.to_ascii_lowercase();
+    assert!(
+        !css_lower.contains("http://") && !css_lower.contains("https://"),
+        "assets/app.css must remain 100% offline (no external URLs)"
+    );
+
+    let st = Arc::new(AppState {
+        root: dir.path().canonicalize().unwrap(),
+        mode: AccessMode::LocalEdit,
+        csrf_token: "tok".into(),
+        allowed_hosts: vec!["127.0.0.1:8765".into()],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st);
+
+    let pages = [
+        "/t/t1",
+        "/t/t1/graph",
+        "/graph",
+        "/t/t1/c/c1",
+        "/t/t1/notes",
+        "/t/t1/notes?file=draft.tex",
+        "/t/t1/routes",
+        "/t/t1/ledger",
+        "/t/t1/runs",
+        "/library",
+        "/library/book-1990",
+        "/library/book-1990/e/theorem-1",
+    ];
+
+    for uri in pages {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "page failed: {uri}");
+        let html = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        let lower = html.to_ascii_lowercase();
+
+        // 1. Offline asset contract: zero external <script src="http..."> or <link href="http...">
+        assert!(
+            !lower.contains(r#"<script src="http"#)
+                && !lower.contains(r#"<link rel="stylesheet" href="http"#),
+            "external CDN asset leaked on {uri}"
+        );
+
+        // 2. Valid inline nesting: no <p> inside <summary class="conv-summary">
+        for seg in html.split(r#"class="conv-summary""#).skip(1) {
+            let sum_inner = seg.split("</summary>").next().unwrap_or("");
+            assert!(
+                !sum_inner.contains("<p>"),
+                "invalid <p> inside .conv-summary on {uri}: {sum_inner}"
+            );
+        }
+
+        // 3. Every internal <iframe src="/..."> must resolve to HTTP 200 (never a 404 black void)
+        let mut rest = html.as_str();
+        while let Some(idx) = rest.find("<iframe ") {
+            let tag_end = rest[idx..].find('>').map_or(rest.len(), |e| idx + e);
+            let tag = &rest[idx..tag_end];
+            if let Some(sidx) = tag.find(r#"src=""#) {
+                let after = &tag[sidx + 5..];
+                if let Some(qend) = after.find('"') {
+                    let raw_src = &after[..qend];
+                    let clean_src = raw_src.split('#').next().unwrap_or(raw_src);
+                    if clean_src.starts_with('/') {
+                        let ir = app
+                            .clone()
+                            .oneshot(
+                                Request::builder()
+                                    .uri(clean_src)
+                                    .header("host", "127.0.0.1:8765")
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            ir.status(),
+                            StatusCode::OK,
+                            "broken iframe `{raw_src}` on page `{uri}`"
+                        );
+                    }
+                }
+            }
+            rest = &rest[tag_end..];
+        }
+    }
+}
+
+#[tokio::test]
+async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    let pdf_src = dir.path().join("book.pdf");
+    fs::write(&pdf_src, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
+    crate::library::add_local_pdf(
+        dir.path(),
+        &pdf_src,
+        Some("Book (1990)"),
+        Some("book-1990"),
+        false,
+    )
+    .await
+    .unwrap();
+    crate::library::create_excerpt(
+        dir.path(),
+        "book-1990",
+        "Theorem 1",
+        Some("1"),
+        Some(1),
+        ExcerptStatus::OcrUnverified,
+    )
+    .unwrap();
+
+    let ro_st = Arc::new(AppState {
+        root: dir.path().canonicalize().unwrap(),
+        mode: AccessMode::ReadOnly,
+        csrf_token: String::new(),
+        allowed_hosts: vec![],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let ro_app = build_router(ro_st);
+
+    // 1. Zero `<form method="post"` rendered on any read-only page
+    for uri in [
+        "/t/t1",
+        "/t/t1/c/c1",
+        "/t/t1/notes",
+        "/t/t1/routes",
+        "/t/t1/ledger",
+        "/library",
+        "/library/book-1990",
+        "/library/book-1990/e/theorem-1",
+    ] {
+        let resp = ro_app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "ro page failed: {uri}");
+        let html = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap()
+        .to_ascii_lowercase();
+        assert!(
+            !html.contains(r#"method="post""#),
+            "read-only page `{uri}` unexpectedly rendered a POST form"
+        );
+    }
+
+    // 2. Every mutating route is unregistered (404/405/403) in ReadOnly mode
+    let mutating_posts = [
+        "/threads/new",
+        "/library/add-arxiv",
+        "/library/book-1990/excerpts/new",
+        "/library/book-1990/e/theorem-1/save",
+        "/library/book-1990/e/theorem-1/verify",
+        "/t/t1/cards/new",
+        "/t/t1/notes/new",
+        "/t/t1/routes/add",
+        "/t/t1/routes/update",
+        "/t/t1/conventions/save",
+        "/t/t1/c/c1/save",
+        "/t/t1/c/c1/lifecycle",
+        "/t/t1/c/c1/lock-statement",
+        "/t/t1/c/c1/links",
+        "/t/t1/c/c1/run-check",
+        "/t/t1/c/c1/run-referee",
+        "/t/t1/c/c1/referee",
+        "/t/t1/c/c1/verify",
+        "/t/t1/notes/save",
+        "/t/t1/manuscript/verify",
+        "/t/t1/compile-pdf",
+        "/t/t1/cook",
+    ];
+    for uri in mutating_posts {
+        let resp = ro_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("csrf="))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                resp.status(),
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::FORBIDDEN
+            ),
+            "mutating route `{uri}` was not blocked in ReadOnly mode (got {})",
+            resp.status()
+        );
+    }
+}
+
+#[tokio::test]
+async fn claim_diff_and_workspace_fingerprint_detect_edits() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+
+    let fp1 = workspace_fingerprint(root);
+    let claim_path = root.join("threads/t1/cards/c1.md");
+    let orig = fs::read_to_string(&claim_path).unwrap();
+
+    let st = Arc::new(AppState {
+        root: root.canonicalize().unwrap(),
+        mode: AccessMode::ReadOnly,
+        csrf_token: String::new(),
+        allowed_hosts: vec![],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st);
+
+    // Non-git workspace reports gracefully
+    let r0 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1/diff")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), StatusCode::OK);
+    let b0 =
+        String::from_utf8(r0.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(b0.contains("Not a git repository"));
+
+    // Initialize git, commit, then edit claim -> diff endpoint returns colorized +/- lines and fingerprint changes
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "init"]);
+
+    fs::write(&claim_path, format!("{orig}\nAdded proof clarification.\n")).unwrap();
+    let fp2 = workspace_fingerprint(root);
+    assert_ne!(fp1, fp2);
+
+    let r1 = app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1/diff")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1 =
+        String::from_utf8(r1.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(b1.contains("Uncommitted changes vs HEAD"));
+    assert!(b1.contains("diff-add"));
+    assert!(b1.contains("Added proof clarification."));
+}
+
+#[tokio::test]
+async fn referee_prompt_endpoint_and_driver_aware_actions() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    let claim_path = root.join("threads/t1/cards/c1.md");
+    let orig = fs::read_to_string(&claim_path).unwrap();
+    fs::write(
+        &claim_path,
+        format!("{orig}\nPRIVATE_NOTE_NOT_FOR_REFEREE\n"),
+    )
+    .unwrap();
+
+    let st = Arc::new(AppState {
+        root: root.canonicalize().unwrap(),
+        mode: AccessMode::LocalEdit,
+        csrf_token: "tok".into(),
+        allowed_hosts: vec![],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st);
+
+    // Blind referee prompt endpoint returns text/plain without unhashed Notes
+    let rp = app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1/referee-prompt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rp.status(), StatusCode::OK);
+    let body =
+        String::from_utf8(rp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(body.contains("## Statement"));
+    assert!(body.contains("CRITICAL_ERRORS:"));
+    assert!(!body.contains("PRIVATE_NOTE_NOT_FOR_REFEREE"));
+
+    // Actions box with zero runnable drivers omits dead select dropdown and shows copy button
+    let ws = Workspace::load(root).unwrap();
+    let td = &ws.threads["t1"];
+    let ws_eval = evaluate_workspace(&ws);
+    let mut empty_drivers = crate::drivers::DriversFile {
+        drivers: std::collections::BTreeMap::new(),
+    };
+    empty_drivers.drivers.insert(
+        "missing-cli".into(),
+        crate::drivers::DriverConfig::Cli {
+            cmd: vec!["autocrank-no-such-bin-xyz".into()],
+            stdin_prompt: true,
+        },
+    );
+    let html_none = views::render_claim_workbench(
+        &ws,
+        td,
+        &ws_eval,
+        &empty_drivers,
+        Some("c1"),
+        "all",
+        false,
+        None,
+        None,
+        AccessMode::LocalEdit,
+        "tok",
+    );
+    assert!(html_none.contains("Copy blind referee prompt"));
+    assert!(!html_none.contains("name=\"driver\""));
+    assert!(!html_none.contains("missing-cli"));
+
+    // Actions box with a runnable driver renders the select dropdown with ONLY runnable drivers
+    empty_drivers.drivers.insert(
+        "local-sh".into(),
+        crate::drivers::DriverConfig::Cli {
+            cmd: vec!["sh".into()],
+            stdin_prompt: true,
+        },
+    );
+    let html_some = views::render_claim_workbench(
+        &ws,
+        td,
+        &ws_eval,
+        &empty_drivers,
+        Some("c1"),
+        "all",
+        false,
+        None,
+        None,
+        AccessMode::LocalEdit,
+        "tok",
+    );
+    assert!(html_some.contains("name=\"driver\""));
+    assert!(html_some.contains("local-sh (CLI)"));
+    assert!(!html_some.contains("missing-cli"));
+    assert!(html_some.contains("Copy blind referee prompt"));
+}
+
+#[tokio::test]
+async fn browser_conventions_editor_and_claim_lifecycle_handlers() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+
+    let st = Arc::new(AppState {
+        root: root.canonicalize().unwrap(),
+        mode: AccessMode::LocalEdit,
+        csrf_token: "tok".into(),
+        allowed_hosts: vec![],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st);
+
+    // Save convention via browser POST
+    let r_conv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/conventions/save")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&key=split_field&symbol=%24L%24&definition=Splitting+field&source_notation=D+in+kott5&katex_macro=%5CcL%3D%5Cmathcal%7BL%7D",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_conv.status(), StatusCode::SEE_OTHER);
+
+    // Save shared workspace convention via browser POST
+    let r_shared = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/conventions/save")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&scope=shared&key=g_grp&symbol=%24G%24&definition=Reductive+group",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_shared.status(), StatusCode::SEE_OTHER);
+
+    // Create a definition card via browser POST
+    let r_def = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/cards/new")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&kind=definition&title=Ambient+Setup"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_def.status(), StatusCode::SEE_OTHER);
+
+    // Lock statement via browser POST
+    let r_lock = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/lock-statement")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&op=lock"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_lock.status(), StatusCode::SEE_OTHER);
+
+    // Update claim lifecycle via browser POST
+    let r_lc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/lifecycle")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&lifecycle=parked"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_lc.status(), StatusCode::SEE_OTHER);
+
+    let ws = Workspace::load(root).unwrap();
+    let cv = &ws.threads["t1"].conventions.symbols["split_field"];
+    assert_eq!(cv.symbol, "$L$");
+    assert_eq!(cv.definition, "Splitting field");
+    assert_eq!(cv.source_notation.as_deref(), Some("D in kott5"));
+    assert_eq!(
+        cv.katex_macro.as_ref(),
+        Some(&("\\cL".to_string(), "\\mathcal{L}".to_string()))
+    );
+    assert_eq!(ws.conventions.symbols["g_grp"].symbol, "$G$");
+    assert_eq!(
+        ws.threads["t1"].claims["ambient-setup"].frontmatter.kind,
+        CardKind::Definition
+    );
+    assert!(
+        ws.threads["t1"].evidence["c1"]
+            .locked_statement_hash
+            .is_some()
+    );
+    assert_eq!(
+        ws.threads["t1"].claims["c1"].frontmatter.lifecycle,
+        Lifecycle::Parked
+    );
+}
+
+#[tokio::test]
+async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_headers() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
+
+    let st = Arc::new(AppState {
+        root: root.canonicalize().unwrap(),
+        mode: AccessMode::ReadOnly,
+        csrf_token: String::new(),
+        allowed_hosts: vec!["127.0.0.1:8765".into(), "math.example.com".into()],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: AsyncMutex::new(()),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st);
+
+    // 1. Disallowed Host rejected with 403
+    let bad_host = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1")
+                .header(header::HOST, "evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+    // 2. Allowed --allow-host succeeds and emits CSP + nosniff + SAMEORIGIN + same-origin Referrer-Policy
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library")
+                .header(header::HOST, "math.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("SAMEORIGIN")
+    );
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+    let csp = ok_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("frame-src 'self'"));
+    let lib_html = String::from_utf8(
+        ok_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!lib_html.contains("leansearch.net"));
+    assert!(!lib_html.contains("Find arXiv theorems"));
+
+    // 3. Outbound preview-arxiv proxy route is explicitly blocked (403) in ReadOnly mode
+    let proxy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library/preview-arxiv?id=2412.04241")
+                .header(header::HOST, "math.example.com:443")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxy_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. /sync and /sync/run are omitted at the router boundary in ReadOnly mode
+    let sync_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sync")
+                .header(header::HOST, "math.example.com:443")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_get.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workbench() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "conflict-ui", "t1", VerificationMode::Hybrid).unwrap();
+    let st = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(st);
+
+    // Healthy workspace /sync keeps the full topbar (thread selector + Routes/Conventions/Cook)
+    // with live-reload polling disabled (`if (false && ...)`).
+    let r_healthy = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sync?t=t1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_healthy.status(), StatusCode::OK);
+    let healthy_html = String::from_utf8(
+        r_healthy
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(healthy_html.contains("Routes"));
+    assert!(healthy_html.contains("Conventions"));
+    assert!(healthy_html.contains("Cook"));
+    assert!(healthy_html.contains("Select thread"));
+    assert!(healthy_html.contains("if (false && typeof fetch"));
+
+    // Simulate MERGE_HEAD with corrupted thread.toml (would otherwise HTTP 500 `load_ws`).
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(dir.path().join(".git/MERGE_HEAD"), "0123456789abcdef\n").unwrap();
+    fs::write(
+        dir.path().join("threads/t1/thread.toml"),
+        "<<<<<<< HEAD\ntitle = \"A\"\n=======\ntitle = \"B\"\n>>>>>>> origin/main\n",
+    )
+    .unwrap();
+
+    // Workbench route redirects cleanly to /sync instead of returning plain-text 500!
+    let r_wb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wb.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        r_wb.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/sync")
+    );
+
+    // /sync itself renders HTTP 200 with no /api/version poller!
+    let r_sync = app
+        .oneshot(
+            Request::builder()
+                .uri("/sync")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sync.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        r_sync
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("Sync —"));
+    assert!(!html.contains("/api/version"));
+}

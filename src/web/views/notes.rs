@@ -1,0 +1,365 @@
+use super::shell::{AccessMode, page_shell, render_left_rail};
+use crate::drivers::{DriversFile, runnable_drivers};
+use crate::manuscript::{ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks};
+use crate::markdown::{escape_html, render_markdown_with_math};
+use crate::merkle::{ThreadEvaluation, sha256_file};
+use crate::workspace::{ThreadData, Workspace};
+
+/// Note / Scratch editor inside the exact same 16:9 left-rail shell.
+#[allow(clippy::too_many_arguments)]
+pub fn render_notes_workbench(
+    ws: &Workspace,
+    td: &ThreadData,
+    eval: &ThreadEvaluation,
+    drivers: &DriversFile,
+    selected_file: Option<&str>,
+    flash: Option<&str>,
+    active_job: Option<&str>,
+    mode: AccessMode,
+    csrf_token: &str,
+) -> String {
+    let active_note = selected_file
+        .and_then(|f| td.notes.iter().find(|n| n.slug == f))
+        .or_else(|| td.notes.first());
+    let active_slug = active_note.map(|n| n.slug.as_str());
+    let left_rail = render_left_rail(td, eval, None, active_slug, "all", false, mode, csrf_token);
+    let slug = escape_html(&td.slug);
+
+    let flash_html = flash
+        .map(|m| format!(r#"<div class="alert success">{}</div>"#, escape_html(m)))
+        .unwrap_or_default();
+
+    let job_stream_html = active_job
+        .map(|jid| {
+            format!(
+                r#"<div class="rail-block">
+  <h2>Live job output</h2>
+  <pre id="note-job-log" class="log-out" style="max-height:220px;border:1px solid var(--border);border-radius:4px">Streaming...</pre>
+  <script>
+    (function () {{
+      var pre = document.getElementById("note-job-log");
+      pre.textContent = "";
+      var es = new EventSource("/api/jobs/{jid}/stream");
+      es.onmessage = function (e) {{
+        pre.textContent += e.data + "\n";
+        pre.scrollTop = pre.scrollHeight;
+        if (e.data.indexOf("[done]") === 0) {{ es.close(); }}
+      }};
+      es.onerror = function () {{ es.close(); }};
+    }})();
+  </script>
+</div>"#,
+                jid = escape_html(jid)
+            )
+        })
+        .unwrap_or_default();
+
+    let (title_str, center_main) = if let Some(note) = active_note {
+        let f_esc = escape_html(&note.slug);
+        if note.is_tex {
+            let pdf_rel = format!(
+                "notes/{}",
+                std::path::Path::new(&note.slug)
+                    .with_extension("pdf")
+                    .to_string_lossy()
+            );
+            let pdf_esc = escape_html(&pdf_rel);
+            let compile_btn = if mode.is_read_only() {
+                String::new()
+            } else {
+                format!(
+                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals='{{"source":"notes/{f_esc}"}}' hx-target="#note-pdf-msg">Compile TeX</button>"##
+                )
+            };
+            let editor_col = if mode.is_read_only() {
+                format!(
+                    r#"<div class="ws-editor-col"><pre class="log-out">{}</pre></div>"#,
+                    escape_html(&note.raw_text)
+                )
+            } else {
+                format!(
+                    r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="file" value="{f_esc}" />
+  <div class="col-bar">
+    <span><code>notes/{f_esc}</code></span>
+    <div style="display:flex;gap:6px">{compile_btn}<button type="submit" class="primary">Save .tex</button></div>
+  </div>
+  <textarea name="raw_text" class="code-ed" spellcheck="false">{raw}</textarea>
+</form>"#,
+                    csrf = escape_html(csrf_token),
+                    raw = escape_html(&note.raw_text)
+                )
+            };
+            let pdf_exists = td.dir.join(&pdf_rel).is_file();
+            let pdf_view = if pdf_exists {
+                format!(
+                    r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/t/{slug}/pdf/{pdf_esc}" title="LaTeX PDF preview"></iframe>"#
+                )
+            } else {
+                format!(
+                    r#"<div style="flex:1;display:flex;align-items:center;justify-content:center;padding:32px;background:var(--bg)">
+  <div style="max-width:420px;text-align:center">
+    <div style="font-weight:600;margin-bottom:6px">No compiled PDF yet</div>
+    <div class="small muted">Click <strong>Compile TeX</strong> to build <code>{pdf_esc}</code> (requires <code>pdflatex</code> or <code>typst</code> in PATH, e.g. inside <code>nix develop</code>).</div>
+  </div>
+</div>"#
+                )
+            };
+            (
+                note.slug.clone(),
+                format!(
+                    r#"<div class="split-workspace">
+  {editor_col}
+  <div style="display:flex;flex-direction:column;min-width:0">
+    <div class="col-bar"><span>PDF preview</span><span id="note-pdf-msg" class="small"></span></div>
+    {pdf_view}
+  </div>
+</div>"#
+                ),
+            )
+        } else {
+            let rendered = render_markdown_with_math(&note.raw_text);
+            let body = if mode.is_read_only() {
+                format!(
+                    r#"<div id="split-ws" class="split-workspace" data-view-mode="preview" data-readonly="1">
+  <div class="ws-preview-col"><div class="prose">{rendered}</div></div>
+</div>"#
+                )
+            } else {
+                format!(
+                    r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="split">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="file" value="{f_esc}" />
+  <div class="ws-editor-col">
+    <div class="col-bar"><span><code>notes/{f_esc}</code></span><button type="submit" class="primary">Save</button></div>
+    <textarea name="raw_text" class="code-ed" spellcheck="false"
+      hx-post="/t/{slug}/api/preview-md"
+      hx-trigger="keyup changed delay:250ms"
+      hx-target="#note-preview-body"
+      hx-swap="innerHTML">{raw}</textarea>
+  </div>
+  <div class="ws-preview-col"><div id="note-preview-body" class="prose">{rendered}</div></div>
+</form>"##,
+                    csrf = escape_html(csrf_token),
+                    raw = escape_html(&note.raw_text),
+                )
+            };
+            (note.slug.clone(), body)
+        }
+    } else {
+        (
+            "Notes".to_string(),
+            r#"<div style="padding:28px" class="muted">No notes in this thread yet.</div>"#
+                .to_string(),
+        )
+    };
+
+    let manuscript_block = if let Some(note) =
+        active_note.filter(|n| n.is_tex || n.slug.ends_with(".typ"))
+    {
+        let rel_path = format!("notes/{}", note.slug);
+        let cur_hash = sha256_file(&td.dir.join(&rel_path)).unwrap_or_default();
+        let pre = run_manuscript_prechecks(&note.raw_text);
+        let mut status_html = String::new();
+        if pre.has_blockers() {
+            let blist: String = pre
+                .blockers
+                .iter()
+                .map(|b| {
+                    format!(
+                        "<li><code>{}</code>: {}</li>",
+                        escape_html(&b.code),
+                        escape_html(&b.message)
+                    )
+                })
+                .collect();
+            status_html.push_str(&format!(
+                r#"<div class="alert inline error" style="margin-bottom:8px"><strong>Pre-check blockers:</strong><ul style="margin:4px 0 0 16px;padding:0">{blist}</ul></div>"#
+            ));
+        } else if !pre.warnings.is_empty() {
+            let wlist: String = pre
+                .warnings
+                .iter()
+                .map(|w| format!("<li>{}</li>", escape_html(&w.message)))
+                .collect();
+            status_html.push_str(&format!(
+                r#"<div class="alert inline warning" style="margin-bottom:8px"><strong>Pre-check warnings:</strong><ul style="margin:4px 0 0 16px;padding:0">{wlist}</ul></div>"#
+            ));
+        }
+
+        if let Some(rec) = load_manuscript_receipt(&ws.root, &td.slug, &rel_path) {
+            let fresh = rec.file_hash == cur_hash;
+            let bcls = if !fresh {
+                "warning"
+            } else {
+                match rec.verdict {
+                    ManuscriptVerdict::Pass => "success",
+                    ManuscriptVerdict::NeedsRevision => "warning",
+                    ManuscriptVerdict::Fail => "error",
+                }
+            };
+            let lbl = if fresh {
+                rec.verdict.to_string()
+            } else {
+                format!("Stale ({})", rec.verdict)
+            };
+            status_html.push_str(&format!(
+                r#"<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+  <span class="badge {bcls}">{lbl}</span>
+  <span class="small muted">{rev}</span>
+</div>"#,
+                rev = escape_html(&rec.reviewer)
+            ));
+            if !rec.must_fix.is_empty() {
+                let items: String = rec
+                    .must_fix
+                    .iter()
+                    .map(|m| format!("<li>{}</li>", escape_html(m)))
+                    .collect();
+                status_html.push_str(&format!(
+                    r#"<div class="small" style="color:var(--error);margin-bottom:6px"><strong>Must fix ({})</strong><ul style="margin:3px 0 0 16px;padding:0">{items}</ul></div>"#,
+                    rec.must_fix.len()
+                ));
+            }
+            if !rec.ignorable.is_empty() {
+                let items: String = rec
+                    .ignorable
+                    .iter()
+                    .map(|m| format!("<li>{}</li>", escape_html(m)))
+                    .collect();
+                status_html.push_str(&format!(
+                    r#"<details style="margin-bottom:6px"><summary class="small muted" style="cursor:pointer">Ignorable notes ({})</summary><ul class="small muted" style="margin:4px 0 0 16px;padding:0">{items}</ul></details>"#,
+                    rec.ignorable.len()
+                ));
+            }
+        } else {
+            status_html.push_str(r#"<div class="small muted" style="margin-bottom:8px">No whole-manuscript seam audit yet.</div>"#);
+        }
+
+        let verify_form = if mode.is_read_only() {
+            String::new()
+        } else {
+            let runnable = runnable_drivers(drivers);
+            if runnable.is_empty() {
+                format!(
+                    r#"<div class="small muted" style="margin-top:8px">No runnable CLI or API driver detected. Run <code>autocrank manuscript verify {slug} notes/{f} --driver &lt;driver&gt;</code> or check <code>autocrank doctor</code>.</div>"#,
+                    f = escape_html(&note.slug),
+                )
+            } else {
+                let default_ref = ws.config.default_referee_driver.as_deref().unwrap_or("");
+                let opts: String = runnable
+                    .iter()
+                    .map(|(name, _)| {
+                        let sel = if *name == default_ref {
+                            " selected"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            r#"<option value="{n}"{sel}>{n}</option>"#,
+                            n = escape_html(name)
+                        )
+                    })
+                    .collect();
+                format!(
+                    r#"<form method="post" action="/t/{slug}/manuscript/verify" style="display:flex;gap:6px;margin-top:8px">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="file" value="{f}" />
+  <select name="driver" style="flex:1;min-width:0">{opts}</select>
+  <button type="submit" class="primary">Verify seams</button>
+</form>"#,
+                    csrf = escape_html(csrf_token),
+                    f = escape_html(&note.slug),
+                )
+            }
+        };
+
+        format!(
+            r#"<div class="rail-block">
+  <h2>Manuscript seam audit</h2>
+  <div class="small muted" style="margin-bottom:8px">Standalone whole-document check (no claim-card side context).</div>
+  {status_html}
+  {verify_form}
+</div>"#
+        )
+    } else {
+        String::new()
+    };
+
+    let promote_block = if mode.is_read_only() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="rail-block">
+  <h2>Promote to card</h2>
+  <form method="post" action="/t/{slug}/cards/new" class="form-stack">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select name="kind" aria-label="Card kind">
+      <option value="claim">Claim (theorem / lemma)</option>
+      <option value="definition">Definition (setup / construction)</option>
+      <option value="example">Example (worked case / script)</option>
+    </select>
+    <input type="text" name="title" placeholder="Card title..." required />
+    <button type="submit" class="primary">Create card</button>
+  </form>
+</div>"#,
+            csrf = escape_html(csrf_token)
+        )
+    };
+
+    let note_view_toggle = if active_note.is_some_and(|n| !n.is_tex) && !mode.is_read_only() {
+        r#"<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+  <div class="seg" role="group" aria-label="Editor view mode">
+    <button type="button" data-mode-btn="split" class="active" onclick="setViewMode('split')">Split</button>
+    <button type="button" data-mode-btn="preview" onclick="setViewMode('preview')">Preview</button>
+    <button type="button" data-mode-btn="edit" onclick="setViewMode('edit')">Edit</button>
+  </div>
+</div>"#
+    } else {
+        ""
+    };
+
+    let body_inner = format!(
+        r#"<div class="shell-3col">
+  {left_rail}
+  <section class="center-pane">
+    <button type="button" class="rail-edge rail-edge-left" data-rail-btn="left" onclick="toggleRail('left')" aria-label="Toggle cards sidebar" title="Toggle cards sidebar ([)"><span aria-hidden="true">&#8249;</span></button>
+    <button type="button" class="rail-edge rail-edge-right" data-rail-btn="right" onclick="toggleRail('right')" aria-label="Toggle inspector sidebar" title="Toggle inspector sidebar (])"><span aria-hidden="true">&#8250;</span></button>
+    <div class="center-head">
+      <div>
+        <div class="small muted">Outside Merkle state machine</div>
+        <h1>{title_esc}</h1>
+      </div>
+      {note_view_toggle}
+    </div>
+    <div id="sync-banner" class="sync-banner">
+      <span>Workspace changed on disk while editing.</span>
+      <button type="button" onclick="reloadPreservingScroll()">Reload</button>
+    </div>
+    {flash_html}
+    <div class="center-body">{center_main}</div>
+  </section>
+  <aside class="right-rail">
+    {job_stream_html}
+    {manuscript_block}
+    {promote_block}
+    <div class="rail-block">
+      <h2>About notes</h2>
+      <div class="small muted">Use <code>notes/*.md</code> for scratch thoughts and reading summaries, or <code>notes/*.tex</code> for full LaTeX proofs linked via <code>proof_file</code>.</div>
+    </div>
+  </aside>
+</div>"#,
+        title_esc = escape_html(&title_str)
+    );
+
+    page_shell(
+        ws,
+        td,
+        "workbench",
+        &format!("{} — {}", title_str, td.slug),
+        mode,
+        csrf_token,
+        &body_inner,
+    )
+}
