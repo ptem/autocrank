@@ -57,7 +57,30 @@ pub struct AppState {
     pub allowed_hosts: Vec<String>,
     /// Serializes writes to `.evidence/` across concurrent async checks and web actions.
     pub evidence_lock: AsyncMutex<()>,
+    /// Serializes Git sync operations independently from `.evidence/` check runs.
+    pub sync_lock: AsyncMutex<()>,
     pub jobs: Mutex<JobStore>,
+    pub last_sync: Mutex<Option<views::SyncWebReport>>,
+}
+
+impl AppState {
+    pub fn new(
+        root: PathBuf,
+        mode: AccessMode,
+        csrf_token: String,
+        allowed_hosts: Vec<String>,
+    ) -> Self {
+        Self {
+            root,
+            mode,
+            csrf_token,
+            allowed_hosts,
+            evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
+        }
+    }
 }
 
 fn lock_jobs(state: &AppState) -> std::sync::MutexGuard<'_, JobStore> {
@@ -320,6 +343,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/t/{thread}/api/preview-md", post(preview_md_handler))
             .route("/t/{thread}/cook", post(start_cook_handler))
             .route("/api/jobs/{job_id}/stream", get(stream_job_handler))
+            .route("/sync", get(sync_page_handler))
+            .route("/sync/run", post(sync_run_handler))
+            .route("/sync/resolve", post(sync_resolve_handler))
+            .route("/sync/abort", post(sync_abort_handler))
     };
 
     router
@@ -356,14 +383,12 @@ pub async fn serve(
             allowed_hosts.push(trimmed.to_string());
         }
     }
-    let state = Arc::new(AppState {
-        root: root.canonicalize()?,
+    let state = Arc::new(AppState::new(
+        root.canonicalize()?,
         mode,
         csrf_token,
         allowed_hosts,
-        evidence_lock: AsyncMutex::new(()),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-    });
+    ));
 
     let app = build_router(state);
     println!(
@@ -457,8 +482,13 @@ async fn serve_katex_font(AxPath(name): AxPath<String>) -> Response {
 // ---------- Read routes ----------
 
 fn load_ws(state: &AppState) -> Result<Workspace, Response> {
-    Workspace::load(&state.root)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
+    Workspace::load(&state.root).map_err(|e| {
+        if !state.mode.is_read_only() && state.root.join(".git/MERGE_HEAD").is_file() {
+            Redirect::temporary("/sync").into_response()
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
+    })
 }
 
 fn require_thread<'a>(
@@ -590,6 +620,9 @@ async fn workbench_handler(
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
+        if !state.mode.is_read_only() && state.root.join(".git/MERGE_HEAD").is_file() {
+            return Err(Redirect::temporary("/sync").into_response());
+        }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
     let ws_eval = evaluate_workspace(&ws);
@@ -627,6 +660,9 @@ async fn referee_prompt_handler(
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
+        if !state.mode.is_read_only() && state.root.join(".git/MERGE_HEAD").is_file() {
+            return Err(Redirect::temporary("/sync").into_response());
+        }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
     match compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee) {
@@ -2312,6 +2348,208 @@ async fn update_route_handler(
     }
 }
 
+// ---------- Conflict-safe /sync routes (omitted in --read-only) ----------
+
+#[derive(Deserialize, Default)]
+struct SyncPageQuery {
+    msg: Option<String>,
+}
+
+async fn sync_page_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SyncPageQuery>,
+) -> Response {
+    let status = crate::sync::get_sync_status(&state.root).await;
+    let mut conflict_views = Vec::new();
+    for c in &status.conflicts {
+        let (ours_text, theirs_text) = if c.path.starts_with('(') {
+            (None, None)
+        } else {
+            match crate::sync::read_conflict_versions(&state.root, &c.path).await {
+                Ok((o, t, _)) => (o, t),
+                Err(_) => (None, None),
+            }
+        };
+        conflict_views.push(views::SyncConflictView {
+            path: c.path.clone(),
+            reason: c.reason.clone(),
+            has_ours: c.has_ours,
+            has_theirs: c.has_theirs,
+            ours_text,
+            theirs_text,
+        });
+    }
+    let (project_name, default_theme) = match Workspace::load(&state.root) {
+        Ok(ws) => (
+            ws.config.name,
+            ws.config.theme.unwrap_or_else(|| "default".into()),
+        ),
+        Err(_) => (
+            state
+                .root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "workspace".into()),
+            "default".into(),
+        ),
+    };
+    let last_report = state
+        .last_sync
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    Html(views::render_sync_page(
+        &project_name,
+        &default_theme,
+        &status,
+        &conflict_views,
+        last_report.as_ref(),
+        q.msg.as_deref(),
+        &state.csrf_token,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SyncRunForm {
+    csrf: String,
+    #[serde(default)]
+    pull_only: Option<String>,
+    #[serde(default)]
+    allow_broken_lock: Option<String>,
+}
+
+async fn sync_run_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SyncRunForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let _guard = state.sync_lock.lock().await;
+    let opts = crate::sync::SyncOptions {
+        allow_broken_lock: form.allow_broken_lock.is_some(),
+        pull_default_into_branch: true,
+        pull_only: form.pull_only.is_some(),
+        skip_source_fetch: false,
+    };
+    let report = match crate::sync::run_sync(&state.root, &opts).await {
+        Ok(crate::sync::SyncOutcome::Synced {
+            branch,
+            committed_message,
+            pushed,
+            auto_resolved,
+            skipped_files,
+            warnings,
+            changelog,
+        }) => views::SyncWebReport {
+            ok: true,
+            headline: format!(
+                "Synced branch `{branch}` ({}).",
+                if pushed {
+                    "pushed to origin"
+                } else {
+                    "local merge only"
+                }
+            ),
+            committed_message,
+            auto_resolved,
+            warnings,
+            skipped_files,
+            changelog: *changelog,
+        },
+        Ok(crate::sync::SyncOutcome::Conflicts {
+            branch,
+            auto_resolved,
+            conflicts,
+            skipped_files,
+        }) => views::SyncWebReport {
+            ok: false,
+            headline: format!(
+                "Sync paused on `{branch}`: {} conflict(s) need resolution below.",
+                conflicts.len()
+            ),
+            committed_message: None,
+            auto_resolved,
+            warnings: Vec::new(),
+            skipped_files,
+            changelog: crate::sync::SyncChangelog::default(),
+        },
+        Err(e) => views::SyncWebReport {
+            ok: false,
+            headline: e.to_string(),
+            committed_message: None,
+            auto_resolved: Vec::new(),
+            warnings: Vec::new(),
+            skipped_files: Vec::new(),
+            changelog: crate::sync::SyncChangelog::default(),
+        },
+    };
+    *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+    Redirect::to("/sync").into_response()
+}
+
+#[derive(Deserialize)]
+struct SyncResolveForm {
+    csrf: String,
+    path: String,
+    side: String,
+}
+
+async fn sync_resolve_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SyncResolveForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let _guard = state.sync_lock.lock().await;
+    let side = match form.side.trim().to_ascii_lowercase().as_str() {
+        "mine" | "ours" => crate::sync::ConflictSide::Mine,
+        "theirs" | "remote" => crate::sync::ConflictSide::Theirs,
+        _ => return (StatusCode::BAD_REQUEST, "Invalid side").into_response(),
+    };
+    match crate::sync::resolve_sync_conflict(&state.root, form.path.trim(), side).await {
+        Ok(msg) => {
+            Redirect::to(&format!("/sync?msg={}", percent_encode_query(&msg))).into_response()
+        }
+        Err(e) => Redirect::to(&format!(
+            "/sync?msg={}",
+            percent_encode_query(&format!("Error: {e}"))
+        ))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncAbortForm {
+    csrf: String,
+}
+
+async fn sync_abort_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<SyncAbortForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let _guard = state.sync_lock.lock().await;
+    match crate::sync::abort_sync(&state.root).await {
+        Ok(msg) => {
+            *state.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Redirect::to(&format!("/sync?msg={}", percent_encode_query(&msg))).into_response()
+        }
+        Err(e) => Redirect::to(&format!(
+            "/sync?msg={}",
+            percent_encode_query(&format!("Error: {e}"))
+        ))
+        .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2335,7 +2573,9 @@ mod tests {
             csrf_token: "secret-token-123".into(),
             allowed_hosts: vec!["127.0.0.1:8765".into()],
             evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
         });
         let app = build_router(st.clone());
 
@@ -2368,7 +2608,9 @@ mod tests {
             csrf_token: String::new(),
             allowed_hosts: vec![],
             evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
         });
         let ro_app = build_router(ro_st);
         let req3 = Request::builder()
@@ -2532,7 +2774,9 @@ mod tests {
             csrf_token: "tok".into(),
             allowed_hosts: vec!["127.0.0.1:8765".into()],
             evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -2590,7 +2834,9 @@ mod tests {
             csrf_token: "tok".into(),
             allowed_hosts: vec!["127.0.0.1:8765".into()],
             evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -2778,7 +3024,9 @@ mod tests {
             csrf_token: "tok".into(),
             allowed_hosts: vec!["127.0.0.1:8765".into()],
             evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -2904,7 +3152,9 @@ mod tests {
             csrf_token: String::new(),
             allowed_hosts: vec![],
             evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
         });
         let ro_app = build_router(ro_st);
 
@@ -3007,7 +3257,9 @@ mod tests {
             csrf_token: String::new(),
             allowed_hosts: vec![],
             evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -3085,7 +3337,9 @@ mod tests {
             csrf_token: "tok".into(),
             allowed_hosts: vec![],
             evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -3177,7 +3431,9 @@ mod tests {
             csrf_token: "tok".into(),
             allowed_hosts: vec![],
             evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -3297,7 +3553,9 @@ mod tests {
             csrf_token: String::new(),
             allowed_hosts: vec!["127.0.0.1:8765".into(), "math.example.com".into()],
             evidence_lock: AsyncMutex::new(()),
+            sync_lock: AsyncMutex::new(()),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            last_sync: Mutex::new(None),
         });
         let app = build_router(st);
 
@@ -3382,5 +3640,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(proxy_resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. /sync and /sync/run are omitted at the router boundary in ReadOnly mode
+        let sync_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sync")
+                    .header(header::HOST, "math.example.com:443")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync_get.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workbench() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "conflict-ui", "t1", VerificationMode::Hybrid).unwrap();
+        // Simulate MERGE_HEAD with corrupted thread.toml (would otherwise HTTP 500 `load_ws`).
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".git/MERGE_HEAD"), "0123456789abcdef\n").unwrap();
+        fs::write(
+            dir.path().join("threads/t1/thread.toml"),
+            "<<<<<<< HEAD\ntitle = \"A\"\n=======\ntitle = \"B\"\n>>>>>>> origin/main\n",
+        )
+        .unwrap();
+
+        let st = Arc::new(AppState::new(
+            dir.path().canonicalize().unwrap(),
+            AccessMode::LocalEdit,
+            "tok".into(),
+            vec!["127.0.0.1:8765".into()],
+        ));
+        let app = build_router(st);
+
+        // Workbench route redirects cleanly to /sync instead of returning plain-text 500!
+        let r_wb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_wb.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            r_wb.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/sync")
+        );
+
+        // /sync itself renders HTTP 200 with no /api/version poller!
+        let r_sync = app
+            .oneshot(
+                Request::builder()
+                    .uri("/sync")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sync.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            r_sync
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("Sync —"));
+        assert!(!html.contains("/api/version"));
     }
 }

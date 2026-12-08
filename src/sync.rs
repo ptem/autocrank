@@ -1,0 +1,2001 @@
+use crate::library::{hydrate_arxiv_source, hydrate_url_pdf, load_library};
+use crate::manuscript::ManuscriptVerifyReceipt;
+use crate::merge::{
+    MergeOutcome, StructuredFileKind, classify_structured_path, has_conflict_markers,
+    merge_evidence_3way, merge_manuscript_3way, merge_toml_table_3way,
+    scan_workspace_conflict_markers,
+};
+use crate::merkle::{
+    WorkspaceEvaluation, current_check_file_hashes, evaluate_workspace, sha256_file,
+};
+use crate::model::{EpistemicState, EvidenceFile};
+use crate::workspace::{Workspace, safe_join};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::process::Command;
+
+const MAX_AUTO_STAGE_BYTES: u64 = 5 * 1024 * 1024;
+const GIT_NET_TIMEOUT_SECS: u64 = 30;
+const SYNC_STATE_REL: &str = ".git/autocrank-sync-state.json";
+
+#[derive(Debug, Clone, Default)]
+pub struct SyncOptions {
+    /// Allow syncing despite locally broken statement locks (annotated in the commit message).
+    pub allow_broken_lock: bool,
+    /// When on a non-default feature branch, also merge updates from `origin/<default_branch>`.
+    pub pull_default_into_branch: bool,
+    /// Skip pushing to remote (fetch + merge + hydrate only).
+    pub pull_only: bool,
+    /// Skip remote source hydration after sync.
+    pub skip_source_fetch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncConflict {
+    pub path: String,
+    pub reason: String,
+    pub has_ours: bool,
+    pub has_theirs: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncState {
+    pub branch: String,
+    pub default_branch: String,
+    pub pre_sync_head: Option<String>,
+    pub created_auto_commit: bool,
+    pub target_ref: String,
+    pub allow_broken_lock: bool,
+    pub conflicts: Vec<SyncConflict>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncChangelog {
+    pub added_cards: Vec<String>,
+    pub removed_cards: Vec<String>,
+    pub state_changes: Vec<String>,
+    pub newly_stale: Vec<String>,
+    pub added_conventions: Vec<String>,
+    pub added_sources: Vec<String>,
+    pub hydrated_sources: Vec<String>,
+    pub hydrate_warnings: Vec<String>,
+    pub missing_local_pdfs: Vec<String>,
+}
+
+impl SyncChangelog {
+    pub fn is_empty(&self) -> bool {
+        self.added_cards.is_empty()
+            && self.removed_cards.is_empty()
+            && self.state_changes.is_empty()
+            && self.newly_stale.is_empty()
+            && self.added_conventions.is_empty()
+            && self.added_sources.is_empty()
+            && self.hydrated_sources.is_empty()
+            && self.hydrate_warnings.is_empty()
+            && self.missing_local_pdfs.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncStatus {
+    pub is_git_repo: bool,
+    pub branch: Option<String>,
+    pub default_branch: Option<String>,
+    pub has_origin: bool,
+    pub in_merge_conflict: bool,
+    pub conflicts: Vec<SyncConflict>,
+    pub dirty_paths: Vec<String>,
+    pub skipped_paths: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SyncOutcome {
+    Synced {
+        branch: String,
+        committed_message: Option<String>,
+        pushed: bool,
+        auto_resolved: Vec<String>,
+        skipped_files: Vec<(String, String)>,
+        warnings: Vec<String>,
+        changelog: Box<SyncChangelog>,
+    },
+    Conflicts {
+        branch: String,
+        auto_resolved: Vec<String>,
+        conflicts: Vec<SyncConflict>,
+        skipped_files: Vec<(String, String)>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictSide {
+    Mine,
+    Theirs,
+}
+
+#[derive(Debug, Clone)]
+struct GitOutput {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl GitOutput {
+    fn success(&self) -> bool {
+        self.code == 0
+    }
+}
+
+async fn run_git_raw(root: &Path, args: &[&str], timeout_secs: Option<u64>) -> Result<GitOutput> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let fut = cmd.output();
+    let out = match timeout_secs {
+        Some(secs) => tokio::time::timeout(Duration::from_secs(secs), fut)
+            .await
+            .map_err(|_| anyhow!("git {} timed out after {secs}s", args.join(" ")))?
+            .with_context(|| format!("failed to spawn git {args:?}"))?,
+        None => fut
+            .await
+            .with_context(|| format!("failed to spawn git {args:?}"))?,
+    };
+    Ok(GitOutput {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+    })
+}
+
+async fn run_git_ok(root: &Path, args: &[&str], timeout_secs: Option<u64>) -> Result<String> {
+    let out = run_git_raw(root, args, timeout_secs).await?;
+    if !out.success() {
+        let msg = if out.stderr.trim().is_empty() {
+            out.stdout.trim()
+        } else {
+            out.stderr.trim()
+        };
+        bail!("git {} failed: {msg}", args.join(" "));
+    }
+    Ok(out.stdout)
+}
+
+async fn git_show_opt(root: &Path, spec: &str) -> Option<String> {
+    let out = run_git_raw(root, &["show", spec], None).await.ok()?;
+    if out.success() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+fn sync_state_path(root: &Path) -> PathBuf {
+    root.join(SYNC_STATE_REL)
+}
+
+pub fn load_sync_state(root: &Path) -> Option<SyncState> {
+    let raw = fs::read_to_string(sync_state_path(root)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_sync_state(root: &Path, st: &SyncState) -> Result<()> {
+    let p = sync_state_path(root);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(p, serde_json::to_string_pretty(st)? + "\n")?;
+    Ok(())
+}
+
+fn clear_sync_state(root: &Path) {
+    let _ = fs::remove_file(sync_state_path(root));
+}
+
+/// Inspect a workspace path against the Sync auto-staging allowlist and safety blocklist.
+/// Returns `Ok(())` if safe to auto-stage, or `Err(reason)` if it must be skipped.
+pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Result<(), String> {
+    let norm = rel.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    let parts: Vec<&str> = norm.split('/').collect();
+    let file_name = parts.last().copied().unwrap_or("");
+
+    // 1. Hard blocklist (secrets, local caches, machine configs, build artifacts)
+    if file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name == "drivers.toml"
+        || file_name == ".DS_Store"
+        || file_name == "Thumbs.db"
+        || file_name == "result"
+        || file_name.starts_with("result-")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".tmp")
+        || file_name.ends_with(".pyc")
+        || file_name.ends_with(".aux")
+        || file_name.ends_with(".log")
+        || file_name.ends_with(".fls")
+        || file_name.ends_with(".fdb_latexmk")
+        || file_name.ends_with(".synctex.gz")
+        || file_name.ends_with(".toc")
+        || file_name.ends_with(".bbl")
+        || file_name.ends_with(".blg")
+    {
+        return Err("blocked local/secret/build file".into());
+    }
+    if parts.iter().any(|p| {
+        matches!(
+            *p,
+            ".direnv"
+                | ".autocrank-worktrees"
+                | ".lake"
+                | ".venv"
+                | "__pycache__"
+                | "target"
+                | "node_modules"
+        )
+    }) || norm.starts_with("library/blobs/")
+        || norm.starts_with("library/cache/")
+        || norm.starts_with("site/")
+    {
+        return Err("blocked cache/artifact/export directory".into());
+    }
+
+    // 2. Embedded git repository or out-of-workspace symlink or oversized file check
+    let full = root.join(norm);
+    if full.is_dir() || full.join(".git").exists() {
+        return Err("blocked embedded git directory".into());
+    }
+    if let Ok(meta) = fs::symlink_metadata(&full) {
+        if meta.file_type().is_symlink() {
+            let root_c = root.canonicalize().ok();
+            let target_c = full.canonicalize().ok();
+            if let (Some(rc), Some(tc)) = (root_c, target_c) {
+                if !tc.starts_with(&rc) {
+                    return Err("blocked symlink pointing outside workspace".into());
+                }
+            } else {
+                return Err("blocked dangling symlink".into());
+            }
+        }
+        if meta.is_file() {
+            if meta.len() > MAX_AUTO_STAGE_BYTES {
+                return Err(format!(
+                    "exceeds 5 MB auto-stage limit ({:.1} MB)",
+                    (meta.len() as f64) / (1024.0 * 1024.0)
+                ));
+            }
+            if file_name.to_ascii_lowercase().ends_with(".pdf") {
+                let is_compiled_note =
+                    parts.len() >= 4 && parts[0] == "threads" && parts[2] == "notes";
+                if !is_compiled_note {
+                    return Err(
+                        "raw PDF outside threads/*/notes/ — use `autocrank source add <file>` instead"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Untracked files must fall inside the workspace allowlist so stray personal files never leak.
+    if is_untracked {
+        let allowed = matches!(
+            norm,
+            "project.toml"
+                | "conventions.toml"
+                | "README.md"
+                | "flake.nix"
+                | "flake.lock"
+                | ".envrc"
+                | ".gitignore"
+                | ".gitattributes"
+                | "AGENTS.md"
+                | "CLAUDE.md"
+                | "library/index.toml"
+                | "lakefile.toml"
+                | "lakefile.lean"
+                | "lean-toolchain"
+        ) || norm.starts_with("threads/")
+            || norm.starts_with("library/excerpts/")
+            || norm.starts_with(".evidence/")
+            || norm.starts_with(".claude/")
+            || norm.starts_with(".agents/")
+            || norm.starts_with(".github/");
+        if !allowed {
+            return Err(
+                "untracked file outside workspace paths (stage manually if intended)".into(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct WorkingTreeChanges {
+    stage_add: Vec<String>,
+    stage_rm: Vec<String>,
+    skipped: Vec<(String, String)>,
+}
+
+async fn scan_working_tree(root: &Path) -> Result<WorkingTreeChanges> {
+    let out = run_git_ok(root, &["status", "--porcelain=v1", "-z", "-uall"], None).await?;
+    let mut res = WorkingTreeChanges::default();
+    let entries: Vec<&str> = out.split('\0').filter(|s| !s.is_empty()).collect();
+    let mut i = 0usize;
+    while i < entries.len() {
+        let entry = entries[i];
+        i += 1;
+        if entry.len() < 4 {
+            continue;
+        }
+        let xy = &entry[..2];
+        let path = &entry[3..];
+        // Rename/copy entries have a second NUL-terminated old path right after.
+        if xy.starts_with('R') || xy.starts_with('C') || xy.ends_with('R') || xy.ends_with('C') {
+            i += 1;
+        }
+        let is_untracked = xy == "??";
+        let is_deleted = xy.ends_with('D') || (xy == "D " && !root.join(path).exists());
+        match check_stageable_path(root, path, is_untracked) {
+            Ok(()) => {
+                if is_deleted {
+                    res.stage_rm.push(path.to_string());
+                } else {
+                    res.stage_add.push(path.to_string());
+                }
+            }
+            Err(reason) => res.skipped.push((path.to_string(), reason)),
+        }
+    }
+    res.stage_add.sort();
+    res.stage_add.dedup();
+    res.stage_rm.sort();
+    res.stage_rm.dedup();
+    Ok(res)
+}
+
+async fn unmerged_paths_with_stages(root: &Path) -> Result<BTreeMap<String, (bool, bool, bool)>> {
+    let out = run_git_ok(root, &["ls-files", "-u", "-z"], None).await?;
+    let mut map: BTreeMap<String, (bool, bool, bool)> = BTreeMap::new();
+    for item in out.split('\0').filter(|s| !s.is_empty()) {
+        let Some((meta, path)) = item.split_once('\t') else {
+            continue;
+        };
+        let stage = meta
+            .split_whitespace()
+            .last()
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(0);
+        let entry = map.entry(path.to_string()).or_insert((false, false, false));
+        match stage {
+            1 => entry.0 = true,
+            2 => entry.1 = true,
+            3 => entry.2 = true,
+            _ => {}
+        }
+    }
+    Ok(map)
+}
+
+async fn detect_default_branch(root: &Path, current_branch: &str) -> String {
+    if let Ok(sym) = run_git_ok(
+        root,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+        None,
+    )
+    .await
+        && let Some(name) = sym.trim().strip_prefix("refs/remotes/origin/")
+        && !name.is_empty()
+    {
+        return name.to_string();
+    }
+    for cand in ["main", "master"] {
+        if run_git_raw(
+            root,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/remotes/origin/{cand}"),
+            ],
+            None,
+        )
+        .await
+        .is_ok_and(|o| o.success())
+        {
+            return cand.to_string();
+        }
+    }
+    for cand in ["main", "master"] {
+        if run_git_raw(
+            root,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{cand}"),
+            ],
+            None,
+        )
+        .await
+        .is_ok_and(|o| o.success())
+        {
+            return cand.to_string();
+        }
+    }
+    current_branch.to_string()
+}
+
+async fn ref_exists(root: &Path, full_ref: &str) -> bool {
+    run_git_raw(root, &["show-ref", "--verify", "--quiet", full_ref], None)
+        .await
+        .is_ok_and(|o| o.success())
+}
+
+async fn head_sha(root: &Path) -> Option<String> {
+    let out = run_git_raw(root, &["rev-parse", "--verify", "HEAD"], None)
+        .await
+        .ok()?;
+    if out.success() {
+        Some(out.stdout.trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Inspect current Git + Sync status (strictly read-only; zero network I/O).
+pub async fn get_sync_status(root: &Path) -> SyncStatus {
+    let is_git = run_git_raw(root, &["rev-parse", "--is-inside-work-tree"], None)
+        .await
+        .is_ok_and(|o| o.success() && o.stdout.trim() == "true");
+    if !is_git {
+        return SyncStatus {
+            is_git_repo: false,
+            branch: None,
+            default_branch: None,
+            has_origin: false,
+            in_merge_conflict: false,
+            conflicts: Vec::new(),
+            dirty_paths: Vec::new(),
+            skipped_paths: Vec::new(),
+        };
+    }
+
+    let branch = run_git_raw(root, &["symbolic-ref", "--short", "HEAD"], None)
+        .await
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string());
+    let default_branch = branch
+        .as_deref()
+        .map(|b| b.to_string())
+        .map(|b| async move { detect_default_branch(root, &b).await });
+    let default_branch = match default_branch {
+        Some(fut) => Some(fut.await),
+        None => None,
+    };
+    let has_origin = run_git_raw(root, &["remote", "get-url", "origin"], None)
+        .await
+        .is_ok_and(|o| o.success() && !o.stdout.trim().is_empty());
+
+    let in_merge = root.join(".git/MERGE_HEAD").is_file();
+    let saved = load_sync_state(root);
+    let mut conflicts = Vec::new();
+    if in_merge {
+        let unmerged = unmerged_paths_with_stages(root).await.unwrap_or_default();
+        let saved_reasons: BTreeMap<String, String> = saved
+            .as_ref()
+            .map(|s| {
+                s.conflicts
+                    .iter()
+                    .map(|c| (c.path.clone(), c.reason.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (path, (_, has_ours, has_theirs)) in unmerged {
+            let reason = saved_reasons
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| "concurrent edits to the same lines".into());
+            conflicts.push(SyncConflict {
+                path,
+                reason,
+                has_ours,
+                has_theirs,
+            });
+        }
+        // Also surface any saved semantic conflicts (e.g., lock conflict or clean-merge duplicate TOML key)
+        if let Some(st) = saved {
+            for c in st.conflicts {
+                if !conflicts.iter().any(|x| x.path == c.path) {
+                    conflicts.push(c);
+                }
+            }
+        }
+    }
+
+    let wt = scan_working_tree(root).await.unwrap_or_default();
+    let mut dirty_paths = wt.stage_add;
+    dirty_paths.extend(wt.stage_rm);
+    dirty_paths.sort();
+
+    SyncStatus {
+        is_git_repo: true,
+        branch,
+        default_branch,
+        has_origin,
+        in_merge_conflict: in_merge,
+        conflicts,
+        dirty_paths,
+        skipped_paths: wt.skipped,
+    }
+}
+
+/// Read the `ours` and `theirs` contents for a currently conflicted path (for browser side-by-side UI).
+pub async fn read_conflict_versions(
+    root: &Path,
+    rel_path: &str,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    let _ = safe_join(root, rel_path)?;
+    let ours = git_show_opt(root, &format!(":2:{rel_path}")).await;
+    let theirs = git_show_opt(root, &format!(":3:{rel_path}")).await;
+    let current = fs::read_to_string(root.join(rel_path)).ok();
+    Ok((ours, theirs, current))
+}
+
+/// Resolve one conflicted path by keeping either our side or their side (handles `AA`/`DU`/`UD` cleanly).
+pub async fn resolve_sync_conflict(
+    root: &Path,
+    rel_path: &str,
+    side: ConflictSide,
+) -> Result<String> {
+    if !root.join(".git/MERGE_HEAD").is_file() {
+        bail!("no active sync merge in progress");
+    }
+    let full = safe_join(root, rel_path)?;
+    let stage = match side {
+        ConflictSide::Mine => 2,
+        ConflictSide::Theirs => 3,
+    };
+    let content_opt = git_show_opt(root, &format!(":{stage}:{rel_path}")).await;
+    let action = match content_opt {
+        Some(text) => {
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&full, text)?;
+            run_git_ok(root, &["add", "--", rel_path], None).await?;
+            match side {
+                ConflictSide::Mine => format!("Kept your version of `{rel_path}`"),
+                ConflictSide::Theirs => format!("Kept collaborator version of `{rel_path}`"),
+            }
+        }
+        None => {
+            // Side deleted the file (`DU`/`UD` conflict): remove cleanly instead of crashing `git checkout`.
+            let _ = fs::remove_file(&full);
+            run_git_ok(
+                root,
+                &["rm", "-f", "--ignore-unmatch", "--", rel_path],
+                None,
+            )
+            .await?;
+            match side {
+                ConflictSide::Mine => format!("Kept your deletion of `{rel_path}`"),
+                ConflictSide::Theirs => format!("Accepted collaborator deletion of `{rel_path}`"),
+            }
+        }
+    };
+    if let Some(mut st) = load_sync_state(root) {
+        st.conflicts.retain(|c| c.path != rel_path);
+        let _ = save_sync_state(root, &st);
+    }
+    Ok(action)
+}
+
+/// Safely abort an in-progress sync merge, handling post-merge file touches without exit 128
+/// and cleanly unwinding any auto-commit created by this sync run back into unstaged local edits.
+pub async fn abort_sync(root: &Path) -> Result<String> {
+    let saved = load_sync_state(root);
+    let in_merge = root.join(".git/MERGE_HEAD").is_file();
+    if !in_merge && saved.is_none() {
+        bail!("no active sync merge to abort");
+    }
+
+    if in_merge {
+        let abort_out = run_git_raw(root, &["merge", "--abort"], None).await?;
+        if !abort_out.success() {
+            // `git merge --abort` fails with exit 128 if any auto-resolved or cleanly merged file
+            // was touched during MERGE_HEAD. `git reset --hard HEAD` safely clears MERGE_HEAD back
+            // to our pre-merge commit (which is either pre_sync_head or our local auto-commit).
+            run_git_ok(root, &["reset", "--hard", "HEAD"], None).await?;
+        }
+    }
+
+    let mut msg = "Aborted sync merge and restored your pre-merge state.".to_string();
+    if let Some(st) = saved {
+        if st.created_auto_commit
+            && let Some(ref pre_head) = st.pre_sync_head
+        {
+            // Unwind the synthetic auto-commit back to working tree edits so no dangling commit stays behind.
+            let _ = run_git_ok(root, &["reset", "--mixed", pre_head], None).await;
+            msg = "Aborted sync merge and restored your local uncommitted edits.".to_string();
+        }
+        clear_sync_state(root);
+    }
+    Ok(msg)
+}
+
+fn generate_math_commit_message(
+    changes: &WorkingTreeChanges,
+    broken_lock_override_cards: &[String],
+) -> String {
+    let mut cards: BTreeSet<String> = BTreeSet::new();
+    let mut check_receipts = 0usize;
+    let mut convs = 0usize;
+    let mut sources = 0usize;
+    let mut routes = 0usize;
+    let mut notes = 0usize;
+    let mut scripts = 0usize;
+
+    for p in changes.stage_add.iter().chain(changes.stage_rm.iter()) {
+        if let Some(rest) = p.strip_prefix("threads/") {
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() >= 3 && parts[1] == "cards" && parts[2].ends_with(".md") {
+                let cid = parts[2].trim_end_matches(".md");
+                cards.insert(format!("{}/{cid}", parts[0]));
+            } else if parts.len() == 2 && parts[1] == "conventions.toml" {
+                convs += 1;
+            } else if parts.len() == 2 && parts[1] == "routes.toml" {
+                routes += 1;
+            } else if parts.len() == 2 && parts[1] == "sources.toml" {
+                sources += 1;
+            } else if parts.len() >= 3 && parts[1] == "notes" {
+                notes += 1;
+            } else if parts.len() >= 3 && (parts[1] == "checks" || parts[1] == "formal") {
+                scripts += 1;
+            }
+        } else if p == "conventions.toml" {
+            convs += 1;
+        } else if p == "library/index.toml" || p.starts_with("library/excerpts/") {
+            sources += 1;
+        } else if p.starts_with(".evidence/") && p.ends_with(".json") {
+            check_receipts += 1;
+        }
+    }
+
+    let mut summary_parts = Vec::new();
+    if !cards.is_empty() {
+        let list: Vec<&str> = cards.iter().take(3).map(String::as_str).collect();
+        if cards.len() > 3 {
+            summary_parts.push(format!(
+                "update {} (+{} more cards)",
+                list.join(", "),
+                cards.len() - 3
+            ));
+        } else {
+            summary_parts.push(format!("update {}", list.join(", ")));
+        }
+    }
+    if scripts > 0 {
+        summary_parts.push(format!("{scripts} check/formal file(s)"));
+    }
+    if check_receipts > 0 {
+        summary_parts.push(format!("{check_receipts} receipt(s)"));
+    }
+    if convs > 0 {
+        summary_parts.push("conventions".into());
+    }
+    if sources > 0 {
+        summary_parts.push("library sources/excerpts".into());
+    }
+    if routes > 0 {
+        summary_parts.push("routes".into());
+    }
+    if notes > 0 {
+        summary_parts.push(format!("{notes} note(s)"));
+    }
+
+    let headline = if summary_parts.is_empty() {
+        format!(
+            "sync: update {} workspace file(s)",
+            changes.stage_add.len() + changes.stage_rm.len()
+        )
+    } else {
+        format!("sync: {}", summary_parts.join(", "))
+    };
+
+    if broken_lock_override_cards.is_empty() {
+        headline
+    } else {
+        format!(
+            "{headline}\n\nOverride: --allow-broken-lock acknowledged for: {}",
+            broken_lock_override_cards.join(", ")
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EvalSnapshot {
+    cards: BTreeMap<String, (String, EpistemicState, String)>, // "t/c" -> (hash, state, label)
+    conventions: BTreeSet<String>,
+    sources: BTreeSet<String>,
+}
+
+fn snapshot_workspace(ws: &Workspace, eval: &WorkspaceEvaluation) -> EvalSnapshot {
+    let mut cards = BTreeMap::new();
+    let mut conventions = BTreeSet::new();
+    for k in ws.conventions.symbols.keys() {
+        conventions.insert(format!("shared/{k}"));
+    }
+    for (ts, td) in &ws.threads {
+        for k in td.conventions.symbols.keys() {
+            conventions.insert(format!("{ts}/{k}"));
+        }
+        if let Some(te) = eval.threads.get(ts) {
+            for (cid, st) in &te.states {
+                cards.insert(
+                    format!("{ts}/{cid}"),
+                    (st.merkle_hash.clone(), st.state, st.label.clone()),
+                );
+            }
+        }
+    }
+    let sources = ws.library.index.sources.keys().cloned().collect();
+    EvalSnapshot {
+        cards,
+        conventions,
+        sources,
+    }
+}
+
+fn diff_snapshots(before: &EvalSnapshot, after: &EvalSnapshot) -> SyncChangelog {
+    let mut cl = SyncChangelog::default();
+    for (k, (_, _, lbl)) in &after.cards {
+        if !before.cards.contains_key(k) {
+            cl.added_cards.push(format!("{k} ({lbl})"));
+        }
+    }
+    for k in before.cards.keys() {
+        if !after.cards.contains_key(k) {
+            cl.removed_cards.push(k.clone());
+        }
+    }
+    for (k, (ah, astate, albl)) in &after.cards {
+        if let Some((bh, bstate, blbl)) = before.cards.get(k) {
+            if *astate == EpistemicState::Stale && *bstate != EpistemicState::Stale {
+                cl.newly_stale.push(format!("{k} ({blbl} -> {albl})"));
+            } else if blbl != albl || bh != ah {
+                cl.state_changes.push(format!("{k}: {blbl} -> {albl}"));
+            }
+        }
+    }
+    for k in &after.conventions {
+        if !before.conventions.contains(k) {
+            cl.added_conventions.push(k.clone());
+        }
+    }
+    for s in &after.sources {
+        if !before.sources.contains(s) {
+            cl.added_sources.push(s.clone());
+        }
+    }
+    cl
+}
+
+fn collect_broken_locks(eval: &WorkspaceEvaluation) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (ts, te) in &eval.threads {
+        for (cid, st) in &te.states {
+            if st.statement_lock_broken {
+                out.insert(format!("{ts}/{cid}"));
+            }
+        }
+    }
+    out
+}
+
+/// Evaluate structural errors (parse errors, conflict markers, cycles, dangling refs, broken locks),
+/// separating broken-statement-lock cards so sync can enforce the `--allow-broken-lock` rule cleanly
+/// without allowing unrelated remote broken locks to deadlock other threads.
+fn check_structural_gate(
+    root: &Path,
+    remote_broken_locks: &BTreeSet<String>,
+    allow_broken_lock: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut hard_errors = Vec::new();
+    for cf in scan_workspace_conflict_markers(root) {
+        hard_errors.push(format!("{cf}: unresolved Git conflict markers (`<<<<<<<`)"));
+    }
+    let ws = match Workspace::load(root) {
+        Ok(w) => w,
+        Err(e) => {
+            hard_errors.push(format!("workspace parse failed: {e:#}"));
+            return Ok((hard_errors, Vec::new()));
+        }
+    };
+    let eval = evaluate_workspace(&ws);
+    for d in &ws.parse_errors {
+        hard_errors.push(d.clone());
+    }
+    let mut local_broken_locks = Vec::new();
+    for (ts, te) in &eval.threads {
+        for d in &te.diagnostics {
+            if d.contains("statement lock broken:") {
+                // Handled below via per-card lock inspection so remote pre-existing broken locks
+                // do not virally block unrelated collaborators.
+                continue;
+            }
+            hard_errors.push(d.clone());
+        }
+        for (cid, st) in &te.states {
+            if st.state == EpistemicState::Cycle {
+                hard_errors.push(format!("{ts}/{cid}: dependency cycle"));
+            }
+            if st.statement_lock_broken {
+                let key = format!("{ts}/{cid}");
+                if !remote_broken_locks.contains(&key) {
+                    local_broken_locks.push(key);
+                }
+            }
+        }
+    }
+    local_broken_locks.sort();
+    if !allow_broken_lock && !local_broken_locks.is_empty() {
+        for k in &local_broken_locks {
+            hard_errors.push(format!(
+                "{k}: statement lock broken (revert statement edit, unlock with `autocrank lock-statement --unlock`, or pass `--allow-broken-lock`)"
+            ));
+        }
+    }
+    Ok((hard_errors, local_broken_locks))
+}
+
+/// Determine which cards on a remote ref ALREADY had a broken statement lock by comparing
+/// each card's statement hash against its locked_statement_hash in that ref (zero checkout needed).
+async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
+    let mut broken = BTreeSet::new();
+    let Ok(list) = run_git_ok(
+        root,
+        &["ls-tree", "-r", "--name-only", git_ref, ".evidence"],
+        None,
+    )
+    .await
+    else {
+        return broken;
+    };
+    for p in list.lines() {
+        let Some(rest) = p.strip_prefix(".evidence/") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() != 2 || !parts[1].ends_with(".json") || parts[1].starts_with("manuscript-") {
+            continue;
+        }
+        let thread = parts[0];
+        let card = parts[1].trim_end_matches(".json");
+        let Some(ev_raw) = git_show_opt(root, &format!("{git_ref}:{p}")).await else {
+            continue;
+        };
+        let Ok(ev) = serde_json::from_str::<EvidenceFile>(&ev_raw) else {
+            continue;
+        };
+        let Some(locked_hash) = ev.locked_statement_hash else {
+            continue;
+        };
+        let card_path = format!("threads/{thread}/cards/{card}.md");
+        let Some(card_raw) = git_show_opt(root, &format!("{git_ref}:{card_path}")).await else {
+            continue;
+        };
+        if let Ok(doc) = crate::workspace::parse_claim_file(&card_raw) {
+            let cur_sh = crate::merkle::compute_statement_hash(&doc.statement_section);
+            if cur_sh != locked_hash {
+                broken.insert(format!("{thread}/{card}"));
+            }
+        }
+    }
+    broken
+}
+
+/// Merge `target_ref` into `HEAD` cleanly, running structured TOML mergers on ALL registries touched
+/// by both sides (catching clean Git merges that produce duplicate TOML keys) and post-merge
+/// hash-aware `.evidence/` + `manuscript-*.json` mergers after cards/scripts are resolved.
+async fn merge_target_ref(
+    root: &Path,
+    target_ref: &str,
+    auto_resolved: &mut Vec<String>,
+) -> Result<(bool, Vec<SyncConflict>)> {
+    let ahead_theirs: usize = run_git_ok(
+        root,
+        &["rev-list", "--count", &format!("HEAD..{target_ref}")],
+        None,
+    )
+    .await?
+    .trim()
+    .parse()
+    .unwrap_or(0);
+    if ahead_theirs == 0 {
+        return Ok((false, Vec::new()));
+    }
+
+    let ahead_ours: usize = run_git_ok(
+        root,
+        &["rev-list", "--count", &format!("{target_ref}..HEAD")],
+        None,
+    )
+    .await?
+    .trim()
+    .parse()
+    .unwrap_or(0);
+    if ahead_ours == 0 {
+        // Pure fast-forward!
+        run_git_ok(root, &["merge", "--ff-only", target_ref], None).await?;
+        return Ok((false, Vec::new()));
+    }
+
+    // Verify related histories before merging.
+    let mb_out = run_git_raw(root, &["merge-base", "HEAD", target_ref], None).await?;
+    if !mb_out.success() || mb_out.stdout.trim().is_empty() {
+        bail!(
+            "local repository and `{target_ref}` have unrelated Git histories (if GitHub created an initial README on a brand-new repo, pull/merge that initial commit once before using `autocrank sync`)"
+        );
+    }
+    let merge_base = mb_out.stdout.trim().to_string();
+
+    // Collect every path modified on BOTH sides since merge-base so structured mergers also catch
+    // clean Git merges that create invalid duplicate TOML keys!
+    let ours_changed: BTreeSet<String> = run_git_ok(
+        root,
+        &["diff", "--name-only", &format!("{merge_base}..HEAD")],
+        None,
+    )
+    .await?
+    .lines()
+    .map(str::to_string)
+    .collect();
+    let theirs_changed: BTreeSet<String> = run_git_ok(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            &format!("{merge_base}..{target_ref}"),
+        ],
+        None,
+    )
+    .await?
+    .lines()
+    .map(str::to_string)
+    .collect();
+    let both_changed: BTreeSet<String> = ours_changed
+        .intersection(&theirs_changed)
+        .cloned()
+        .collect();
+
+    // Run 3-way merge without committing yet so we can apply semantic mergers first.
+    let _merge_out =
+        run_git_raw(root, &["merge", "--no-commit", "--no-ff", target_ref], None).await?;
+
+    let unmerged_initial = unmerged_paths_with_stages(root).await?;
+    let mut structured_candidates: BTreeSet<String> = both_changed.clone();
+    for p in unmerged_initial.keys() {
+        structured_candidates.insert(p.clone());
+    }
+
+    let mut remaining_conflicts: Vec<SyncConflict> = Vec::new();
+    let mut deferred_evidence: Vec<(String, StructuredFileKind)> = Vec::new();
+
+    // Phase 1: Resolve structured TOML registries (`conventions.toml`, `library/index.toml`, `routes.toml`, `sources.toml`).
+    for path in &structured_candidates {
+        let Some(kind) = classify_structured_path(path) else {
+            continue;
+        };
+        match kind.toml_table_key() {
+            Some(table_key) => {
+                let base_txt = git_show_opt(root, &format!("{merge_base}:{path}")).await;
+                let ours_txt = git_show_opt(root, &format!("HEAD:{path}")).await;
+                let theirs_txt = git_show_opt(root, &format!("{target_ref}:{path}")).await;
+                let outcome = merge_toml_table_3way(
+                    base_txt.as_deref(),
+                    ours_txt.as_deref(),
+                    theirs_txt.as_deref(),
+                    table_key,
+                )?;
+                let full = safe_join(root, path)?;
+                match outcome {
+                    MergeOutcome::Clean(merged) => {
+                        if let Some(parent) = full.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&full, merged)?;
+                        run_git_ok(root, &["add", "--", path], None).await?;
+                        auto_resolved.push(path.clone());
+                    }
+                    MergeOutcome::Deleted => {
+                        let _ = fs::remove_file(&full);
+                        run_git_ok(root, &["rm", "-f", "--ignore-unmatch", "--", path], None)
+                            .await?;
+                        auto_resolved.push(format!("{path} (deleted)"));
+                    }
+                    MergeOutcome::Conflict { reasons } => {
+                        let has_ours = ours_txt.is_some();
+                        let has_theirs = theirs_txt.is_some();
+                        remaining_conflicts.push(SyncConflict {
+                            path: path.clone(),
+                            reason: reasons.join("; "),
+                            has_ours,
+                            has_theirs,
+                        });
+                    }
+                }
+            }
+            None => {
+                deferred_evidence.push((path.clone(), kind));
+            }
+        }
+    }
+
+    // Phase 2: Collect any non-evidence unmerged conflicts (cards, notes, scripts, project.toml, etc.).
+    let unmerged_after_toml = unmerged_paths_with_stages(root).await?;
+    for (path, (_, has_ours, has_theirs)) in &unmerged_after_toml {
+        if matches!(
+            classify_structured_path(path),
+            Some(StructuredFileKind::CardEvidenceJson | StructuredFileKind::ManuscriptReceiptJson)
+        ) {
+            continue;
+        }
+        if !remaining_conflicts.iter().any(|c| c.path == *path) {
+            remaining_conflicts.push(SyncConflict {
+                path: path.clone(),
+                reason: "concurrent edits to the same lines".into(),
+                has_ours: *has_ours,
+                has_theirs: *has_theirs,
+            });
+        }
+    }
+
+    // If any card/script/TOML conflict remains, pause BEFORE mutating/staging `.evidence/` so
+    // evidence merges run with the true post-resolution Merkle hashes once cards are reconciled!
+    if !remaining_conflicts.is_empty() {
+        return Ok((true, remaining_conflicts));
+    }
+
+    // Phase 3: Now every card, convention, source, and script on disk is cleanly resolved!
+    // Evaluate post-merge Merkle hashes and resolve `.evidence/` + `manuscript-*.json`.
+    resolve_deferred_evidence(
+        root,
+        &merge_base,
+        target_ref,
+        &deferred_evidence,
+        auto_resolved,
+        &mut remaining_conflicts,
+    )
+    .await?;
+
+    Ok((true, remaining_conflicts))
+}
+
+async fn resolve_deferred_evidence(
+    root: &Path,
+    merge_base: &str,
+    target_ref: &str,
+    deferred_evidence: &[(String, StructuredFileKind)],
+    auto_resolved: &mut Vec<String>,
+    remaining_conflicts: &mut Vec<SyncConflict>,
+) -> Result<()> {
+    if deferred_evidence.is_empty() {
+        return Ok(());
+    }
+    let ws_post = Workspace::load(root).ok();
+    let eval_post = ws_post.as_ref().map(evaluate_workspace);
+
+    for (path, kind) in deferred_evidence {
+        let base_txt = git_show_opt(root, &format!("{merge_base}:{path}")).await;
+        let ours_txt = git_show_opt(root, &format!("HEAD:{path}")).await;
+        let theirs_txt = git_show_opt(root, &format!("{target_ref}:{path}")).await;
+        let full = safe_join(root, path)?;
+
+        match kind {
+            StructuredFileKind::CardEvidenceJson => {
+                let parse_ev = |raw: &Option<String>| -> Option<EvidenceFile> {
+                    raw.as_deref()
+                        .and_then(|s| serde_json::from_str::<EvidenceFile>(s).ok())
+                };
+                let b = parse_ev(&base_txt);
+                let o = parse_ev(&ours_txt);
+                let t = parse_ev(&theirs_txt);
+
+                let (cur_merkle, cur_checks) =
+                    extract_card_hashes_for_evidence(path, ws_post.as_ref(), eval_post.as_ref());
+                match merge_evidence_3way(
+                    b.as_ref(),
+                    o.as_ref(),
+                    t.as_ref(),
+                    cur_merkle.as_deref(),
+                    &cur_checks,
+                ) {
+                    MergeOutcome::Clean(merged) => {
+                        if let Some(parent) = full.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&full, serde_json::to_string_pretty(&merged)? + "\n")?;
+                        run_git_ok(root, &["add", "--", path], None).await?;
+                        auto_resolved.push(path.clone());
+                    }
+                    MergeOutcome::Deleted => {
+                        let _ = fs::remove_file(&full);
+                        run_git_ok(root, &["rm", "-f", "--ignore-unmatch", "--", path], None)
+                            .await?;
+                        auto_resolved.push(format!("{path} (deleted)"));
+                    }
+                    MergeOutcome::Conflict { reasons } => {
+                        remaining_conflicts.push(SyncConflict {
+                            path: path.clone(),
+                            reason: reasons.join("; "),
+                            has_ours: ours_txt.is_some(),
+                            has_theirs: theirs_txt.is_some(),
+                        });
+                    }
+                }
+            }
+            StructuredFileKind::ManuscriptReceiptJson => {
+                let parse_ms = |raw: &Option<String>| -> Option<ManuscriptVerifyReceipt> {
+                    raw.as_deref()
+                        .and_then(|s| serde_json::from_str::<ManuscriptVerifyReceipt>(s).ok())
+                };
+                let b = parse_ms(&base_txt);
+                let o = parse_ms(&ours_txt);
+                let t = parse_ms(&theirs_txt);
+
+                let rel_ms = o
+                    .as_ref()
+                    .or(t.as_ref())
+                    .or(b.as_ref())
+                    .map(|r| r.rel_path.as_str());
+                let thread_slug = path
+                    .strip_prefix(".evidence/")
+                    .and_then(|r| r.split('/').next());
+                let cur_file_hash = match (thread_slug, rel_ms) {
+                    (Some(ts), Some(rel)) => safe_join(&root.join("threads").join(ts), rel)
+                        .ok()
+                        .and_then(|p| sha256_file(&p)),
+                    _ => None,
+                };
+                match merge_manuscript_3way(
+                    b.as_ref(),
+                    o.as_ref(),
+                    t.as_ref(),
+                    cur_file_hash.as_deref(),
+                ) {
+                    MergeOutcome::Clean(merged) => {
+                        if let Some(parent) = full.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&full, serde_json::to_string_pretty(&merged)? + "\n")?;
+                        run_git_ok(root, &["add", "--", path], None).await?;
+                        auto_resolved.push(path.clone());
+                    }
+                    MergeOutcome::Deleted => {
+                        let _ = fs::remove_file(&full);
+                        run_git_ok(root, &["rm", "-f", "--ignore-unmatch", "--", path], None)
+                            .await?;
+                        auto_resolved.push(format!("{path} (deleted)"));
+                    }
+                    MergeOutcome::Conflict { reasons } => {
+                        remaining_conflicts.push(SyncConflict {
+                            path: path.clone(),
+                            reason: reasons.join("; "),
+                            has_ours: ours_txt.is_some(),
+                            has_theirs: theirs_txt.is_some(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn extract_card_hashes_for_evidence(
+    ev_path: &str,
+    ws: Option<&Workspace>,
+    eval: Option<&WorkspaceEvaluation>,
+) -> (Option<String>, BTreeMap<String, String>) {
+    let Some(rest) = ev_path.strip_prefix(".evidence/") else {
+        return (None, BTreeMap::new());
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() != 2 || !parts[1].ends_with(".json") {
+        return (None, BTreeMap::new());
+    }
+    let thread = parts[0];
+    let card = parts[1].trim_end_matches(".json");
+    let merkle = eval
+        .and_then(|e| e.card(thread, card))
+        .map(|st| st.merkle_hash.clone());
+    let checks = ws
+        .and_then(|w| {
+            let td = w.threads.get(thread)?;
+            let doc = td.claims.get(card)?;
+            Some(current_check_file_hashes(td, doc))
+        })
+        .unwrap_or_default();
+    (merkle, checks)
+}
+
+async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog) {
+    let lib = load_library(root);
+    for (slug, src) in &lib.index.sources {
+        let missing_pdf = src
+            .pdf_blob
+            .as_ref()
+            .is_none_or(|p| !root.join("library").join(p).is_file());
+        let missing_tex = src
+            .tex_dir
+            .as_ref()
+            .is_some_and(|d| !root.join("library").join(d).is_dir());
+        if !missing_pdf && !missing_tex {
+            continue;
+        }
+        if let Some(ref aid) = src.arxiv_id {
+            match hydrate_arxiv_source(root, slug, src).await {
+                Ok(()) => changelog
+                    .hydrated_sources
+                    .push(format!("{slug} (arXiv:{aid})")),
+                Err(e) => changelog
+                    .hydrate_warnings
+                    .push(format!("could not fetch `{slug}` (arXiv:{aid}): {e}")),
+            }
+        } else if let Some(ref url) = src.url {
+            match hydrate_url_pdf(root, slug, src).await {
+                Ok(warn) => {
+                    changelog.hydrated_sources.push(format!("{slug} ({url})"));
+                    if let Some(w) = warn {
+                        changelog.hydrate_warnings.push(w);
+                    }
+                }
+                Err(e) => changelog
+                    .hydrate_warnings
+                    .push(format!("could not fetch `{slug}` ({url}): {e}")),
+            }
+        } else if missing_pdf {
+            let sha_short = src
+                .sha256
+                .as_deref()
+                .map_or("unknown", |h| &h[..12.min(h.len())]);
+            changelog
+                .missing_local_pdfs
+                .push(format!("{slug} (sha256 {sha_short}) — {}", src.citation));
+        }
+    }
+}
+
+async fn verify_git_prereqs(root: &Path) -> Result<(String, String)> {
+    let in_git = run_git_raw(root, &["rev-parse", "--is-inside-work-tree"], None).await?;
+    if !in_git.success() || in_git.stdout.trim() != "true" {
+        bail!("not a Git repository (run `git init -b main` and add an `origin` remote first)");
+    }
+    let remote = run_git_raw(root, &["remote", "get-url", "origin"], None).await?;
+    if !remote.success() || remote.stdout.trim().is_empty() {
+        bail!("no `origin` remote configured (run `git remote add origin <repo-url>` first)");
+    }
+    let name = run_git_raw(root, &["config", "user.name"], None).await?;
+    let email = run_git_raw(root, &["config", "user.email"], None).await?;
+    if !name.success()
+        || name.stdout.trim().is_empty()
+        || !email.success()
+        || email.stdout.trim().is_empty()
+    {
+        bail!(
+            "Git author identity is not configured. Run:\n  git config --global user.name \"Your Name\"\n  git config --global user.email \"you@example.com\""
+        );
+    }
+    let branch_out = run_git_raw(root, &["symbolic-ref", "--short", "HEAD"], None).await?;
+    if !branch_out.success() || branch_out.stdout.trim().is_empty() {
+        bail!("HEAD is detached — switch to a branch (e.g. `git checkout main`) before syncing");
+    }
+    let branch = branch_out.stdout.trim().to_string();
+    let default_branch = detect_default_branch(root, &branch).await;
+    Ok((branch, default_branch))
+}
+
+/// Execute `autocrank sync`: safe fetch-first, allowlist auto-commit, structured 3-way TOML/evidence
+/// merging, structural gate with scoped `--allow-broken-lock`, push (with 1 race retry), read-only
+/// source hydration, and a mathematician's changelog.
+pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
+    let (branch, _) = verify_git_prereqs(root).await?;
+    let mut auto_resolved: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Case 1: Resuming an in-progress merge conflict (`MERGE_HEAD` exists).
+    if root.join(".git/MERGE_HEAD").is_file() {
+        let saved = load_sync_state(root);
+        let unmerged = unmerged_paths_with_stages(root).await?;
+        let mut still_conflicted = Vec::new();
+        let mut ready_to_stage = Vec::new();
+        let mut deferred_evidence = Vec::new();
+
+        for (path, (_, has_ours, has_theirs)) in &unmerged {
+            if let Some(
+                kind @ (StructuredFileKind::CardEvidenceJson
+                | StructuredFileKind::ManuscriptReceiptJson),
+            ) = classify_structured_path(path)
+            {
+                deferred_evidence.push((path.clone(), kind));
+                continue;
+            }
+            let full = root.join(path);
+            if full.is_file()
+                && let Ok(txt) = fs::read_to_string(&full)
+                && has_conflict_markers(&txt)
+            {
+                still_conflicted.push(SyncConflict {
+                    path: path.clone(),
+                    reason: "still contains unresolved `<<<<<<<` conflict markers".into(),
+                    has_ours: *has_ours,
+                    has_theirs: *has_theirs,
+                });
+            } else {
+                ready_to_stage.push(path.clone());
+            }
+        }
+        if !still_conflicted.is_empty() {
+            return Ok(SyncOutcome::Conflicts {
+                branch,
+                auto_resolved,
+                conflicts: still_conflicted,
+                skipped_files: Vec::new(),
+            });
+        }
+        for p in &ready_to_stage {
+            let full = root.join(p);
+            if full.exists() {
+                run_git_ok(root, &["add", "--", p], None).await?;
+            } else {
+                run_git_ok(root, &["rm", "-f", "--ignore-unmatch", "--", p], None).await?;
+            }
+        }
+
+        // Now resolve any deferred `.evidence/` files using the freshly reconciled card hashes!
+        if !deferred_evidence.is_empty() {
+            let target_ref = saved
+                .as_ref()
+                .map(|s| s.target_ref.as_str())
+                .unwrap_or("MERGE_HEAD");
+            let mb = run_git_raw(root, &["merge-base", "HEAD", "MERGE_HEAD"], None)
+                .await
+                .ok()
+                .filter(|o| o.success())
+                .map(|o| o.stdout.trim().to_string())
+                .unwrap_or_else(|| "HEAD".into());
+            let mut ev_conflicts = Vec::new();
+            resolve_deferred_evidence(
+                root,
+                &mb,
+                target_ref,
+                &deferred_evidence,
+                &mut auto_resolved,
+                &mut ev_conflicts,
+            )
+            .await?;
+            if !ev_conflicts.is_empty() {
+                return Ok(SyncOutcome::Conflicts {
+                    branch,
+                    auto_resolved,
+                    conflicts: ev_conflicts,
+                    skipped_files: Vec::new(),
+                });
+            }
+        }
+
+        let remote_broken = broken_locks_in_ref(root, "MERGE_HEAD").await;
+        let allow_override =
+            opts.allow_broken_lock || saved.as_ref().is_some_and(|s| s.allow_broken_lock);
+        let (hard_errs, override_cards) =
+            check_structural_gate(root, &remote_broken, allow_override)?;
+        if !hard_errs.is_empty() {
+            bail!(
+                "resolved files still have structural errors:\n  - {}",
+                hard_errs.join("\n  - ")
+            );
+        }
+
+        let target_label = saved
+            .as_ref()
+            .map(|s| s.target_ref.clone())
+            .unwrap_or_else(|| "remote".into());
+        let merge_msg = if override_cards.is_empty() {
+            format!("sync: merge {target_label} into {branch}")
+        } else {
+            format!(
+                "sync: merge {target_label} into {branch}\n\nOverride: --allow-broken-lock acknowledged for: {}",
+                override_cards.join(", ")
+            )
+        };
+        run_git_ok(root, &["commit", "-m", &merge_msg], None).await?;
+        clear_sync_state(root);
+
+        let mut pushed = false;
+        if !opts.pull_only {
+            run_git_ok(
+                root,
+                &["push", "-u", "origin", &branch],
+                Some(GIT_NET_TIMEOUT_SECS),
+            )
+            .await?;
+            pushed = true;
+        }
+        let mut changelog = SyncChangelog::default();
+        if !opts.skip_source_fetch {
+            hydrate_new_sources_readonly(root, &mut changelog).await;
+        }
+        return Ok(SyncOutcome::Synced {
+            branch,
+            committed_message: Some(merge_msg),
+            pushed,
+            auto_resolved,
+            skipped_files: Vec::new(),
+            warnings,
+            changelog: Box::new(changelog),
+        });
+    }
+
+    // Case 2: Normal fresh sync run.
+    // 2a. Fetch FIRST before creating any auto-commit so offline/auth errors leave local state untouched!
+    let fetch_out = run_git_raw(
+        root,
+        &["fetch", "origin", "--prune"],
+        Some(GIT_NET_TIMEOUT_SECS),
+    )
+    .await?;
+    if !fetch_out.success() {
+        let err = fetch_out.stderr.trim();
+        bail!(
+            "could not reach `origin` ({err}). Local edits were left untouched on disk — check your network or run `gh auth login` / load your SSH key, then retry `autocrank sync`"
+        );
+    }
+    let default_branch = detect_default_branch(root, &branch).await;
+
+    // 2b. Check remote broken locks so pre-existing remote locks never virally block unrelated threads.
+    let remote_ref_for_locks = format!("refs/remotes/origin/{branch}");
+    let default_remote_ref = format!("refs/remotes/origin/{default_branch}");
+    let mut remote_broken = if ref_exists(root, &remote_ref_for_locks).await {
+        broken_locks_in_ref(root, &format!("origin/{branch}")).await
+    } else if ref_exists(root, &default_remote_ref).await {
+        broken_locks_in_ref(root, &format!("origin/{default_branch}")).await
+    } else {
+        BTreeSet::new()
+    };
+
+    // 2c. Preflight structural check on current working tree BEFORE auto-committing.
+    let (hard_errs, local_broken_override_cards) =
+        check_structural_gate(root, &remote_broken, opts.allow_broken_lock)?;
+    if !hard_errs.is_empty() {
+        bail!(
+            "cannot sync due to structural workspace error(s):\n  - {}",
+            hard_errs.join("\n  - ")
+        );
+    }
+    let ws_before = Workspace::load(root)?;
+    let eval_before = evaluate_workspace(&ws_before);
+    let snap_before = snapshot_workspace(&ws_before, &eval_before);
+
+    // 2d. Auto-stage & auto-commit allowlisted local workspace changes.
+    let pre_sync_head = head_sha(root).await;
+    let wt = scan_working_tree(root).await?;
+    let skipped_files = wt.skipped.clone();
+    let mut committed_message = None;
+    let mut created_auto_commit = false;
+
+    if !wt.stage_add.is_empty() || !wt.stage_rm.is_empty() {
+        if !wt.stage_add.is_empty() {
+            let mut args = vec!["add", "--"];
+            args.extend(wt.stage_add.iter().map(String::as_str));
+            run_git_ok(root, &args, None).await?;
+        }
+        if !wt.stage_rm.is_empty() {
+            let mut args = vec!["rm", "-f", "--ignore-unmatch", "--"];
+            args.extend(wt.stage_rm.iter().map(String::as_str));
+            run_git_ok(root, &args, None).await?;
+        }
+        let msg = generate_math_commit_message(&wt, &local_broken_override_cards);
+        // Only commit if something is actually staged (handles chmod/mtime no-ops).
+        let diff_staged = run_git_raw(root, &["diff", "--cached", "--quiet"], None).await?;
+        if !diff_staged.success() {
+            run_git_ok(root, &["commit", "-m", &msg], None).await?;
+            committed_message = Some(msg);
+            created_auto_commit = true;
+        }
+    }
+
+    if head_sha(root).await.is_none() {
+        bail!("repository has no commits yet and no workspace changes to commit");
+    }
+
+    // 2e. Merge remote updates + push (retry once on push race).
+    let mut pushed = false;
+    for attempt in 0..2 {
+        if attempt == 1 {
+            run_git_ok(
+                root,
+                &["fetch", "origin", "--prune"],
+                Some(GIT_NET_TIMEOUT_SECS),
+            )
+            .await?;
+            if ref_exists(root, &remote_ref_for_locks).await {
+                remote_broken.extend(broken_locks_in_ref(root, &format!("origin/{branch}")).await);
+            }
+        }
+
+        // Build ordered list of remote refs to merge:
+        // - On default branch: merge `origin/<branch>` if it exists.
+        // - On feature branch: merge `origin/<branch>` (if it exists) AND `origin/<default>` (if enabled & exists).
+        let mut merge_targets: Vec<String> = Vec::new();
+        if ref_exists(root, &format!("refs/remotes/origin/{branch}")).await {
+            merge_targets.push(format!("origin/{branch}"));
+        }
+        if branch != default_branch
+            && opts.pull_default_into_branch
+            && ref_exists(root, &format!("refs/remotes/origin/{default_branch}")).await
+        {
+            merge_targets.push(format!("origin/{default_branch}"));
+        }
+
+        for target_ref in &merge_targets {
+            let (created_merge_head, conflicts) =
+                merge_target_ref(root, target_ref, &mut auto_resolved).await?;
+            if !conflicts.is_empty() {
+                save_sync_state(
+                    root,
+                    &SyncState {
+                        branch: branch.clone(),
+                        default_branch: default_branch.clone(),
+                        pre_sync_head: pre_sync_head.clone(),
+                        created_auto_commit,
+                        target_ref: target_ref.clone(),
+                        allow_broken_lock: opts.allow_broken_lock,
+                        conflicts: conflicts.clone(),
+                    },
+                )?;
+                return Ok(SyncOutcome::Conflicts {
+                    branch,
+                    auto_resolved,
+                    conflicts,
+                    skipped_files,
+                });
+            }
+            if created_merge_head && root.join(".git/MERGE_HEAD").is_file() {
+                // Full post-merge structural check BEFORE finalizing the merge commit!
+                let (post_errs, post_override_cards) =
+                    check_structural_gate(root, &remote_broken, opts.allow_broken_lock)?;
+                if !post_errs.is_empty() {
+                    // Leave MERGE_HEAD paused cleanly with actionable state so the user can fix or --abort.
+                    let synth_conflicts: Vec<SyncConflict> = post_errs
+                        .iter()
+                        .map(|e| SyncConflict {
+                            path: "(post-merge check)".into(),
+                            reason: e.clone(),
+                            has_ours: false,
+                            has_theirs: false,
+                        })
+                        .collect();
+                    save_sync_state(
+                        root,
+                        &SyncState {
+                            branch: branch.clone(),
+                            default_branch: default_branch.clone(),
+                            pre_sync_head: pre_sync_head.clone(),
+                            created_auto_commit,
+                            target_ref: target_ref.clone(),
+                            allow_broken_lock: opts.allow_broken_lock,
+                            conflicts: synth_conflicts.clone(),
+                        },
+                    )?;
+                    return Ok(SyncOutcome::Conflicts {
+                        branch,
+                        auto_resolved,
+                        conflicts: synth_conflicts,
+                        skipped_files,
+                    });
+                }
+                let merge_msg = if post_override_cards.is_empty() {
+                    format!("sync: merge {target_ref} into {branch}")
+                } else {
+                    format!(
+                        "sync: merge {target_ref} into {branch}\n\nOverride: --allow-broken-lock acknowledged for: {}",
+                        post_override_cards.join(", ")
+                    )
+                };
+                run_git_ok(root, &["commit", "-m", &merge_msg], None).await?;
+            }
+        }
+
+        if opts.pull_only {
+            break;
+        }
+
+        let push_out = run_git_raw(
+            root,
+            &["push", "-u", "origin", &branch],
+            Some(GIT_NET_TIMEOUT_SECS),
+        )
+        .await?;
+        if push_out.success() {
+            pushed = true;
+            break;
+        }
+        let err_lower = push_out.stderr.to_ascii_lowercase();
+        let is_race = err_lower.contains("non-fast-forward")
+            || err_lower.contains("fetch first")
+            || err_lower.contains("rejected");
+        if attempt == 0 && is_race {
+            continue;
+        }
+        bail!(
+            "git push origin {branch} failed: {}",
+            push_out.stderr.trim()
+        );
+    }
+
+    clear_sync_state(root);
+
+    // 2f. Read-only source hydration (never mutates library/index.toml) + math changelog.
+    let ws_after = Workspace::load(root)?;
+    let eval_after = evaluate_workspace(&ws_after);
+    for bl in collect_broken_locks(&eval_after) {
+        if remote_broken.contains(&bl) {
+            warnings.push(format!(
+                "pre-existing remote broken statement lock on `{bl}` (not blocking your sync)"
+            ));
+        }
+    }
+    let snap_after = snapshot_workspace(&ws_after, &eval_after);
+    let mut changelog = diff_snapshots(&snap_before, &snap_after);
+    if !opts.skip_source_fetch {
+        hydrate_new_sources_readonly(root, &mut changelog).await;
+    }
+
+    Ok(SyncOutcome::Synced {
+        branch,
+        committed_message,
+        pushed,
+        auto_resolved,
+        skipped_files,
+        warnings,
+        changelog: Box::new(changelog),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CardKind, VerificationMode};
+    use crate::workspace::{
+        add_shared_convention, create_card, init_workspace, lock_card_statement,
+    };
+
+    async fn git_sync_test_cmd(dir: &Path, args: &[&str]) {
+        let out = run_git_ok(dir, args, None).await.unwrap();
+        let _ = out;
+    }
+
+    async fn setup_pair_clones() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("origin.git");
+        let alice = root.path().join("alice");
+        let bob = root.path().join("bob");
+        fs::create_dir_all(&bare).unwrap();
+        git_sync_test_cmd(&bare, &["init", "--bare", "-b", "main"]).await;
+
+        init_workspace(&alice, "team-math", "main", VerificationMode::Informal).unwrap();
+        create_card(&alice, "main", "c1", "Base Lemma", CardKind::Claim).unwrap();
+        git_sync_test_cmd(&alice, &["init", "-b", "main"]).await;
+        git_sync_test_cmd(&alice, &["config", "user.name", "Alice"]).await;
+        git_sync_test_cmd(&alice, &["config", "user.email", "alice@example.com"]).await;
+        git_sync_test_cmd(&alice, &["remote", "add", "origin", bare.to_str().unwrap()]).await;
+        git_sync_test_cmd(&alice, &["add", "."]).await;
+        git_sync_test_cmd(&alice, &["commit", "-m", "init"]).await;
+        git_sync_test_cmd(&alice, &["push", "-u", "origin", "main"]).await;
+
+        git_sync_test_cmd(
+            root.path(),
+            &["clone", bare.to_str().unwrap(), bob.to_str().unwrap()],
+        )
+        .await;
+        git_sync_test_cmd(&bob, &["config", "user.name", "Bob"]).await;
+        git_sync_test_cmd(&bob, &["config", "user.email", "bob@example.com"]).await;
+        (root, bare, alice, bob)
+    }
+
+    #[test]
+    fn sync_auto_merges_adjacent_conventions_skips_secrets_and_computes_changelog() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+
+            // Alice adds symbol `alpha` and creates card `alice-lem`
+            add_shared_convention(&alice, "alpha", "$\\alpha$", "Alice symbol.", None, None)
+                .unwrap();
+            create_card(&alice, "main", "alice-lem", "Alice Lemma", CardKind::Claim).unwrap();
+            // Alice also drops a secret `.env`, an unignored `secret.key`, and a stray PDF — Sync MUST skip all of them!
+            fs::write(alice.join(".env"), "OPENAI_API_KEY=sk-secret\n").unwrap();
+            fs::write(alice.join("secret.key"), "PRIVATE KEY\n").unwrap();
+            fs::write(alice.join("big-book.pdf"), b"%PDF-1.4\nbook\n").unwrap();
+
+            let opts = SyncOptions {
+                skip_source_fetch: true,
+                pull_default_into_branch: true,
+                ..Default::default()
+            };
+            let res_a = run_sync(&alice, &opts).await.unwrap();
+            let SyncOutcome::Synced {
+                pushed,
+                skipped_files,
+                ..
+            } = res_a
+            else {
+                panic!("expected clean Alice sync");
+            };
+            assert!(pushed);
+            assert!(skipped_files.iter().any(|(p, _)| p == "secret.key"));
+            assert!(skipped_files.iter().any(|(p, _)| p == "big-book.pdf"));
+
+            // Bob concurrently adds adjacent symbol `beta` and card `bob-lem`
+            add_shared_convention(&bob, "beta", "$\\beta$", "Bob symbol.", None, None).unwrap();
+            create_card(&bob, "main", "bob-lem", "Bob Lemma", CardKind::Claim).unwrap();
+
+            let res_b = run_sync(&bob, &opts).await.unwrap();
+            let SyncOutcome::Synced {
+                pushed,
+                auto_resolved,
+                changelog,
+                ..
+            } = res_b
+            else {
+                panic!("expected clean Bob sync with auto-merged conventions.toml");
+            };
+            assert!(pushed);
+            assert!(auto_resolved.iter().any(|p| p == "conventions.toml"));
+            assert!(
+                changelog
+                    .added_cards
+                    .iter()
+                    .any(|c| c.starts_with("main/alice-lem"))
+            );
+            assert!(
+                changelog
+                    .added_conventions
+                    .iter()
+                    .any(|c| c == "shared/alpha")
+            );
+
+            // Verify both symbols survived cleanly and `.env` was never pushed to origin!
+            let ws_b = Workspace::load(&bob).unwrap();
+            assert!(ws_b.conventions.symbols.contains_key("alpha"));
+            assert!(ws_b.conventions.symbols.contains_key("beta"));
+            assert!(!bob.join(".env").exists());
+            assert!(!bob.join("secret.key").exists());
+            assert!(!bob.join("big-book.pdf").exists());
+        });
+    }
+
+    #[test]
+    fn sync_handles_card_conflict_resolve_and_abort_cleanly() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            let opts = SyncOptions {
+                skip_source_fetch: true,
+                pull_default_into_branch: true,
+                ..Default::default()
+            };
+
+            // Both rewrite the same proof line in `c1.md`
+            let a_c1 = alice.join("threads/main/cards/c1.md");
+            fs::write(
+                &a_c1,
+                fs::read_to_string(&a_c1)
+                    .unwrap()
+                    .replace("Write the proof here", "Alice's cohomology proof"),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            let b_c1 = bob.join("threads/main/cards/c1.md");
+            fs::write(
+                &b_c1,
+                fs::read_to_string(&b_c1)
+                    .unwrap()
+                    .replace("Write the proof here", "Bob's spectral sequence proof"),
+            )
+            .unwrap();
+
+            // 1. Bob hits conflict -> test clean --abort unwinds synthetic auto-commit!
+            let res_conflict = run_sync(&bob, &opts).await.unwrap();
+            let SyncOutcome::Conflicts { conflicts, .. } = res_conflict else {
+                panic!("expected card conflict");
+            };
+            assert!(
+                conflicts
+                    .iter()
+                    .any(|c| c.path == "threads/main/cards/c1.md")
+            );
+            assert!(bob.join(".git/MERGE_HEAD").is_file());
+
+            let (ours_v, theirs_v, _) = read_conflict_versions(&bob, "threads/main/cards/c1.md")
+                .await
+                .unwrap();
+            assert!(ours_v.unwrap().contains("Bob's spectral sequence proof"));
+            assert!(theirs_v.unwrap().contains("Alice's cohomology proof"));
+
+            // Touch a file during MERGE_HEAD and prove abort_sync STILL succeeds without exit 128!
+            fs::write(bob.join("README.md"), "# touched during merge\n").unwrap();
+            abort_sync(&bob).await.unwrap();
+            assert!(!bob.join(".git/MERGE_HEAD").exists());
+            // Bob's local edit to c1.md is preserved cleanly as unstaged work!
+            assert!(
+                fs::read_to_string(&b_c1)
+                    .unwrap()
+                    .contains("Bob's spectral sequence proof")
+            );
+
+            // 2. Re-run sync, resolve keeping mine, and complete sync!
+            let _ = git_sync_test_cmd(&bob, &["checkout", "--", "README.md"]).await;
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Conflicts { .. }
+            ));
+            resolve_sync_conflict(&bob, "threads/main/cards/c1.md", ConflictSide::Mine)
+                .await
+                .unwrap();
+            let res_done = run_sync(&bob, &opts).await.unwrap();
+            assert!(matches!(res_done, SyncOutcome::Synced { pushed: true, .. }));
+            assert!(!bob.join(".git/MERGE_HEAD").exists());
+        });
+    }
+
+    #[test]
+    fn sync_blocks_broken_lock_by_default_and_annotates_override_without_blocking_others() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            let base_opts = SyncOptions {
+                skip_source_fetch: true,
+                pull_default_into_branch: true,
+                ..Default::default()
+            };
+
+            // Alice locks c1 and pushes
+            let ws_a = Workspace::load(&alice).unwrap();
+            lock_card_statement(&ws_a, "main", "c1", false).unwrap();
+            assert!(matches!(
+                run_sync(&alice, &base_opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Alice mutates c1 statement -> default sync MUST fail!
+            let a_c1 = alice.join("threads/main/cards/c1.md");
+            fs::write(
+                &a_c1,
+                fs::read_to_string(&a_c1)
+                    .unwrap()
+                    .replace("## Statement\n", "## Statement\n\nWeakened statement.\n"),
+            )
+            .unwrap();
+            assert!(run_sync(&alice, &base_opts).await.is_err());
+
+            // With --allow-broken-lock -> succeeds and annotates the commit message!
+            let override_opts = SyncOptions {
+                allow_broken_lock: true,
+                skip_source_fetch: true,
+                pull_default_into_branch: true,
+                ..Default::default()
+            };
+            let SyncOutcome::Synced {
+                committed_message,
+                pushed,
+                ..
+            } = run_sync(&alice, &override_opts).await.unwrap()
+            else {
+                panic!("expected override sync to succeed");
+            };
+            assert!(pushed);
+            assert!(committed_message
+                .unwrap()
+                .contains("Override: --allow-broken-lock"));
+
+            // Bob edits unrelated card `c2` and runs normal sync WITHOUT --allow-broken-lock -> MUST NOT be deadlocked!
+            create_card(&bob, "main", "c2", "Bob Unrelated Card", CardKind::Claim).unwrap();
+            let SyncOutcome::Synced {
+                pushed, warnings, ..
+            } = run_sync(&bob, &base_opts).await.unwrap()
+            else {
+                panic!("expected Bob's unrelated sync not to be deadlocked by Alice's remote broken lock");
+            };
+            assert!(pushed);
+            assert!(warnings
+                .iter()
+                .any(|w| w.contains("main/c1") && w.contains("broken statement lock")));
+        });
+    }
+
+    #[test]
+    fn sync_on_shared_feature_branch_merges_origin_branch_and_origin_main() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            let opts = SyncOptions {
+                skip_source_fetch: true,
+                pull_default_into_branch: true,
+                ..Default::default()
+            };
+
+            // Alice creates feature branch `feat` and pushes it
+            git_sync_test_cmd(&alice, &["checkout", "-b", "feat"]).await;
+            create_card(&alice, "main", "f1", "Feat 1", CardKind::Claim).unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced {
+                    branch,
+                    pushed: true,
+                    ..
+                } if branch == "feat"
+            ));
+
+            // Bob checks out `feat`, adds `f2`; meanwhile Alice adds `f3` on `feat` AND pushes `m1` on `main`!
+            git_sync_test_cmd(&bob, &["fetch", "origin"]).await;
+            git_sync_test_cmd(&bob, &["checkout", "-b", "feat", "origin/feat"]).await;
+            create_card(&bob, "main", "f2", "Feat 2", CardKind::Claim).unwrap();
+
+            create_card(&alice, "main", "f3", "Feat 3", CardKind::Claim).unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            git_sync_test_cmd(&alice, &["checkout", "main"]).await;
+            create_card(&alice, "main", "m1", "Main 1", CardKind::Claim).unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Bob syncs on `feat` -> pulls BOTH `origin/feat` (`f3`) AND `origin/main` (`m1`) and pushes `origin/feat`!
+            let SyncOutcome::Synced {
+                branch,
+                pushed,
+                changelog,
+                ..
+            } = run_sync(&bob, &opts).await.unwrap()
+            else {
+                panic!("expected Bob's shared feature branch sync to succeed");
+            };
+            assert_eq!(branch, "feat");
+            assert!(pushed);
+            assert!(
+                changelog
+                    .added_cards
+                    .iter()
+                    .any(|c| c.starts_with("main/f3"))
+            );
+            assert!(
+                changelog
+                    .added_cards
+                    .iter()
+                    .any(|c| c.starts_with("main/m1"))
+            );
+        });
+    }
+}

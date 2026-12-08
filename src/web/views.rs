@@ -119,9 +119,16 @@ pub fn page_shell(
     let cook_nav = if mode.is_read_only() {
         String::new()
     } else {
+        let in_conflict = ws.root.join(".git/MERGE_HEAD").is_file();
+        let sync_badge = if in_conflict {
+            r#" <span class="badge error" style="margin-left:3px;font-size:10px;padding:1px 5px">!</span>"#
+        } else {
+            ""
+        };
         format!(
-            r#"<a href="/t/{slug_esc}/runs" class="{cls}">Cook</a>"#,
-            cls = if active_tab == "runs" { "active" } else { "" }
+            r#"<a href="/t/{slug_esc}/runs" class="{rcls}">Cook</a><a href="/sync" class="{scls}">Sync{sync_badge}</a>"#,
+            rcls = if active_tab == "runs" { "active" } else { "" },
+            scls = if active_tab == "sync" { "active" } else { "" },
         )
     };
 
@@ -4161,5 +4168,417 @@ pub fn render_graph_page(
         mode,
         csrf_token,
         &body_inner,
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncConflictView {
+    pub path: String,
+    pub reason: String,
+    pub has_ours: bool,
+    pub has_theirs: bool,
+    pub ours_text: Option<String>,
+    pub theirs_text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncWebReport {
+    pub ok: bool,
+    pub headline: String,
+    pub committed_message: Option<String>,
+    pub auto_resolved: Vec<String>,
+    pub warnings: Vec<String>,
+    pub skipped_files: Vec<(String, String)>,
+    pub changelog: crate::sync::SyncChangelog,
+}
+
+/// Conflict-safe standalone `/sync` page. Does NOT require `Workspace::load` to succeed so users
+/// can always resolve conflicts (even in `project.toml`, `thread.toml`, or card frontmatter)
+/// without hitting HTTP 500/404, and omits `/api/version` polling so Sync banners never vanish.
+pub fn render_sync_page(
+    project_name: &str,
+    default_theme: &str,
+    status: &crate::sync::SyncStatus,
+    conflict_views: &[SyncConflictView],
+    last_report: Option<&SyncWebReport>,
+    flash: Option<&str>,
+    csrf_token: &str,
+) -> String {
+    let csrf_esc = escape_html(csrf_token);
+    let theme_attr = if default_theme.eq_ignore_ascii_case("balmer") {
+        "balmer"
+    } else {
+        "default"
+    };
+
+    let flash_html = flash
+        .filter(|s| !s.trim().is_empty())
+        .map(|m| {
+            format!(
+                r#"<div class="alert inline" style="margin-bottom:14px">{}</div>"#,
+                escape_html(m)
+            )
+        })
+        .unwrap_or_default();
+
+    let report_html = match last_report {
+        None => String::new(),
+        Some(rep) => {
+            let tone = if rep.ok { "success" } else { "error" };
+            let mut items = String::new();
+            if let Some(ref cm) = rep.committed_message {
+                items.push_str(&format!(
+                    r#"<div class="small muted">Committed: <code>{}</code></div>"#,
+                    escape_html(cm.lines().next().unwrap_or(cm))
+                ));
+            }
+            if !rep.auto_resolved.is_empty() {
+                items.push_str(&format!(
+                    r#"<div class="small muted">Auto-merged bookkeeping files: <code>{}</code></div>"#,
+                    escape_html(&rep.auto_resolved.join(", "))
+                ));
+            }
+            for w in &rep.warnings {
+                items.push_str(&format!(
+                    r#"<div class="small" style="color:var(--warning)">[warn] {}</div>"#,
+                    escape_html(w)
+                ));
+            }
+            let cl = &rep.changelog;
+            if !cl.is_empty() {
+                let mut rows = String::new();
+                for c in &cl.added_cards {
+                    rows.push_str(&format!(
+                        "<li><strong>+ card</strong> {}</li>",
+                        escape_html(c)
+                    ));
+                }
+                for c in &cl.removed_cards {
+                    rows.push_str(&format!(
+                        "<li><strong>- card</strong> {}</li>",
+                        escape_html(c)
+                    ));
+                }
+                for c in &cl.newly_stale {
+                    rows.push_str(&format!(
+                        r#"<li style="color:var(--warning)"><strong>! STALE</strong> {}</li>"#,
+                        escape_html(c)
+                    ));
+                }
+                for c in &cl.state_changes {
+                    rows.push_str(&format!("<li><strong>~</strong> {}</li>", escape_html(c)));
+                }
+                for c in &cl.added_conventions {
+                    rows.push_str(&format!(
+                        "<li><strong>+ convention</strong> <code>{}</code></li>",
+                        escape_html(c)
+                    ));
+                }
+                for s in &cl.added_sources {
+                    rows.push_str(&format!(
+                        "<li><strong>+ source</strong> <code>{}</code></li>",
+                        escape_html(s)
+                    ));
+                }
+                for s in &cl.hydrated_sources {
+                    rows.push_str(&format!(
+                        "<li><strong>fetched</strong> {}</li>",
+                        escape_html(s)
+                    ));
+                }
+                for w in &cl.hydrate_warnings {
+                    rows.push_str(&format!(
+                        r#"<li style="color:var(--warning)">{}</li>"#,
+                        escape_html(w)
+                    ));
+                }
+                for m in &cl.missing_local_pdfs {
+                    rows.push_str(&format!(
+                        "<li><strong>missing local PDF</strong> {} — run <code>autocrank source fetch --from &lt;dir&gt;</code></li>",
+                        escape_html(m)
+                    ));
+                }
+                items.push_str(&format!(
+                    r#"<div style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Incoming math changelog</div><ul class="sync-list">{rows}</ul></div>"#
+                ));
+            }
+            if !rep.skipped_files.is_empty() {
+                let sk: String = rep
+                    .skipped_files
+                    .iter()
+                    .take(10)
+                    .map(|(p, why)| {
+                        format!(
+                            "<li><code>{}</code> — {}</li>",
+                            escape_html(p),
+                            escape_html(why)
+                        )
+                    })
+                    .collect();
+                items.push_str(&format!(
+                    r#"<div style="margin-top:8px"><div class="small muted">Skipped (not auto-staged):</div><ul class="sync-list">{sk}</ul></div>"#
+                ));
+            }
+            format!(
+                r#"<div class="card sync-card sync-report-{tone}" style="margin-bottom:16px">
+  <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+    <span class="badge {tone}">{}</span>
+    <strong>{}</strong>
+  </div>
+  {items}
+</div>"#,
+                if rep.ok { "Synced" } else { "Attention" },
+                escape_html(&rep.headline)
+            )
+        }
+    };
+
+    let main_section = if !status.is_git_repo {
+        r#"<div class="card sync-card">
+  <h2>Git not initialized</h2>
+  <p class="muted">Run <code>git init -b main</code> and <code>git remote add origin &lt;repo-url&gt;</code> in this workspace to enable team sync.</p>
+</div>"#
+            .to_string()
+    } else if status.in_merge_conflict {
+        let mut cards_html = String::new();
+        for c in conflict_views {
+            let p_esc = escape_html(&c.path);
+            let r_esc = escape_html(&c.reason);
+            let clip_lines = |opt: &Option<String>, empty_msg: &str| -> String {
+                match opt {
+                    Some(txt) => {
+                        let lines: Vec<&str> = txt.lines().take(120).collect();
+                        let suffix = if txt.lines().count() > 120 {
+                            "\n... (truncated)"
+                        } else {
+                            ""
+                        };
+                        format!("{}{suffix}", escape_html(&lines.join("\n")))
+                    }
+                    None => escape_html(empty_msg),
+                }
+            };
+            let ours_pre = clip_lines(&c.ours_text, "(deleted in your branch)");
+            let theirs_pre = clip_lines(&c.theirs_text, "(deleted in collaborator branch)");
+            let mine_lbl = if c.has_ours {
+                "Keep mine"
+            } else {
+                "Keep my deletion"
+            };
+            let theirs_lbl = if c.has_theirs {
+                "Keep theirs"
+            } else {
+                "Accept deletion"
+            };
+            let action_btns = if c.path.starts_with('(') {
+                String::new()
+            } else {
+                format!(
+                    r#"<div class="sync-conflict-actions">
+  <form method="post" action="/sync/resolve" style="display:inline">
+    <input type="hidden" name="csrf" value="{csrf_esc}" />
+    <input type="hidden" name="path" value="{p_esc}" />
+    <input type="hidden" name="side" value="mine" />
+    <button type="submit" class="primary">{mine_lbl}</button>
+  </form>
+  <form method="post" action="/sync/resolve" style="display:inline">
+    <input type="hidden" name="csrf" value="{csrf_esc}" />
+    <input type="hidden" name="path" value="{p_esc}" />
+    <input type="hidden" name="side" value="theirs" />
+    <button type="submit">{theirs_lbl}</button>
+  </form>
+</div>"#
+                )
+            };
+            let panes = if c.path.starts_with('(') {
+                String::new()
+            } else {
+                format!(
+                    r#"<div class="sync-diff-grid">
+  <div><div class="small muted" style="margin-bottom:4px">Yours (local)</div><pre class="sync-pre">{ours_pre}</pre></div>
+  <div><div class="small muted" style="margin-bottom:4px">Theirs (remote)</div><pre class="sync-pre">{theirs_pre}</pre></div>
+</div>"#
+                )
+            };
+            cards_html.push_str(&format!(
+                r#"<div class="card sync-card" style="margin-bottom:14px">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px">
+    <div><code>{p_esc}</code> <span class="small muted">&mdash; {r_esc}</span></div>
+    {action_btns}
+  </div>
+  {panes}
+</div>"#
+            ));
+        }
+
+        let finish_note = if conflict_views.is_empty() {
+            r#"<p class="small" style="color:var(--success)">All file conflicts are staged. Click <strong>Finish Sync &amp; Push</strong> to complete the merge.</p>"#
+        } else {
+            r#"<p class="small muted">Choose <strong>Keep mine</strong> / <strong>Keep theirs</strong> below, or ask Claude / Codex to combine both proofs on disk, then click <strong>Finish Sync &amp; Push</strong>.</p>"#
+        };
+        format!(
+            r#"<div class="card sync-card sync-report-error" style="margin-bottom:16px">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+    <div>
+      <span class="badge error">Sync paused</span>
+      <strong style="margin-left:8px">{} conflict(s) on branch <code>{}</code></strong>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <form method="post" action="/sync/run" style="display:inline">
+        <input type="hidden" name="csrf" value="{csrf_esc}" />
+        <button type="submit" class="primary">Finish Sync &amp; Push</button>
+      </form>
+      <form method="post" action="/sync/abort" style="display:inline">
+        <input type="hidden" name="csrf" value="{csrf_esc}" />
+        <button type="submit">Cancel sync</button>
+      </form>
+    </div>
+  </div>
+  {finish_note}
+</div>
+{cards_html}"#,
+            conflict_views.len(),
+            escape_html(status.branch.as_deref().unwrap_or("(detached)"))
+        )
+    } else {
+        let br = escape_html(status.branch.as_deref().unwrap_or("(detached)"));
+        let def_br = escape_html(status.default_branch.as_deref().unwrap_or("main"));
+        let origin_badge = if status.has_origin {
+            r#"<span class="badge success">origin connected</span>"#
+        } else {
+            r#"<span class="badge warning">no origin remote</span>"#
+        };
+        let dirty_html = if status.dirty_paths.is_empty() {
+            r#"<p class="small muted">Working tree has no local changes to commit. Sync will pull any collaborator updates.</p>"#.to_string()
+        } else {
+            let items: String = status
+                .dirty_paths
+                .iter()
+                .take(25)
+                .map(|p| format!("<li><code>{}</code></li>", escape_html(p)))
+                .collect();
+            let more = if status.dirty_paths.len() > 25 {
+                format!(
+                    "<li class=\"muted\">... (+{} more)</li>",
+                    status.dirty_paths.len() - 25
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                r#"<div class="small" style="font-weight:600;margin:10px 0 4px">Local workspace changes ready to sync ({})</div><ul class="sync-list">{items}{more}</ul>"#,
+                status.dirty_paths.len()
+            )
+        };
+        let skipped_html = if status.skipped_paths.is_empty() {
+            String::new()
+        } else {
+            let items: String = status
+                .skipped_paths
+                .iter()
+                .take(12)
+                .map(|(p, why)| {
+                    format!(
+                        "<li><code>{}</code> — {}</li>",
+                        escape_html(p),
+                        escape_html(why)
+                    )
+                })
+                .collect();
+            format!(
+                r#"<div class="small muted" style="margin:10px 0 4px">Skipped (will not be auto-staged):</div><ul class="sync-list">{items}</ul>"#
+            )
+        };
+        let branch_note = if status.branch.as_deref() != status.default_branch.as_deref() {
+            format!(
+                r#"<p class="small muted">Feature branch mode: Sync stays on <code>{br}</code>, pulls updates from <code>origin/{br}</code> and <code>origin/{def_br}</code>, and pushes <code>origin/{br}</code>.</p>"#
+            )
+        } else {
+            format!(
+                r#"<p class="small muted">Sync auto-commits local workspace files, merges collaborator updates (auto-merging <code>.evidence/</code> and TOML registries), hydrates remote papers, and pushes <code>origin/{br}</code>.</p>"#
+            )
+        };
+        format!(
+            r#"<div class="card sync-card">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <h2 style="margin:0">Team Sync</h2>
+      <span class="badge muted">branch: {br}</span>
+      {origin_badge}
+    </div>
+  </div>
+  {branch_note}
+  <form method="post" action="/sync/run" style="margin:12px 0;display:flex;flex-wrap:wrap;align-items:center;gap:14px">
+    <input type="hidden" name="csrf" value="{csrf_esc}" />
+    <button type="submit" class="primary"{dis}>Sync now</button>
+    <label class="small muted" style="display:inline-flex;align-items:center;gap:6px">
+      <input type="checkbox" name="pull_only" value="1" /> Pull only (do not push)
+    </label>
+    <label class="small muted" style="display:inline-flex;align-items:center;gap:6px">
+      <input type="checkbox" name="allow_broken_lock" value="1" /> Allow broken statement locks (note in commit)
+    </label>
+  </form>
+  {dirty_html}
+  {skipped_html}
+</div>"#,
+            dis = if status.has_origin { "" } else { " disabled" }
+        )
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en" data-theme="{theme_attr}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sync — {proj} — autocrank</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/assets/app.css" />
+  <script>
+    (function () {{
+      try {{
+        var saved = localStorage.getItem("autocrank_theme");
+        if (saved === "balmer" || saved === "default") {{
+          document.documentElement.setAttribute("data-theme", saved);
+        }}
+      }} catch (_) {{}}
+    }})();
+    function toggleAutocrankTheme() {{
+      var cur = document.documentElement.getAttribute("data-theme") || "default";
+      var next = cur === "balmer" ? "default" : "balmer";
+      document.documentElement.setAttribute("data-theme", next);
+      try {{ localStorage.setItem("autocrank_theme", next); }} catch (_) {{}}
+    }}
+  </script>
+</head>
+<body>
+  <div class="app-frame">
+    <header class="topbar">
+      <div class="topbar-left">
+        <a href="/" class="brand" aria-label="autocrank"><img src="/assets/wordmark.svg" alt="autocrank" class="brand-logo" /></a>
+        <span class="vsep"></span>
+        <nav class="nav" aria-label="Main navigation">
+          <a href="/">Workbench</a>
+          <a href="/graph">Board</a>
+          <a href="/library">Library</a>
+          <a href="/sync" class="active">Sync</a>
+        </nav>
+      </div>
+      <div class="topbar-right small muted tabular">
+        <span>{proj}</span>
+        <span>&middot;</span>
+        <span>local</span>
+        <button type="button" id="theme-toggle" class="theme-btn" onclick="toggleAutocrankTheme()"><span class="balmer-swatch" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span class="theme-lbl">Theme</span></button>
+      </div>
+    </header>
+    <main class="sync-wrap">
+      {flash_html}
+      {report_html}
+      {main_section}
+    </main>
+  </div>
+</body>
+</html>"#,
+        proj = escape_html(project_name),
     )
 }
