@@ -12,7 +12,9 @@ mod workbench;
 
 pub use cook::render_runs_page;
 pub use graph::{
-    GraphLiveControls, SignoffModalScope, render_graph_page, render_signoff_modal_fragment,
+    GraphLiveControls, SignoffModalScope, render_card_preview_drawer,
+    render_excerpt_preview_drawer, render_graph_page, render_signoff_modal_fragment,
+    render_source_preview_drawer,
 };
 pub use ledger::render_ledger_page;
 pub use library::render_library_page;

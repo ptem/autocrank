@@ -2682,14 +2682,97 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
     assert!(board_html.contains(r#"data-show-sources="0""#));
     assert!(board_html.contains(r#"data-peek-sources="0""#));
     assert!(!board_html.contains(r#"id="cb-refs-btn""#));
+    assert!(board_html.contains(r#"id="cb-canvas-hud""#));
     assert!(board_html.contains(r#"id="cb-sources-btn""#));
-    assert!(board_html.contains(r#"id="cb-signoff-btn""#));
+    assert!(board_html.contains(r#"id="cb-signoff-btn" class="btn-warn""#));
     assert!(board_html.contains(r#"id="cb-signoff-modal""#));
+    assert!(board_html.contains(r#"id="cb-preview-btn" class="cb-footer-chev""#));
+    assert!(!board_html.contains(r#"id="cb-insp-clear""#));
+    assert!(board_html.contains(r#"id="cb-preview-drawer""#));
     assert!(board_html.contains("slot-foot-right mono t-warn"));
     assert!(board_html.contains("1 sgn"));
     assert!(board_html.contains("top-sweep"));
     assert!(board_html.contains("Hold Shift: peek sources"));
     assert!(board_html.contains("Hold Ctrl: peek frontier"));
+
+    // 3b. Read-only Board preview-drawer fragments render for cards, excerpts, and paper stacks
+    let r_card_prev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/main-claim/preview-drawer")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_card_prev.status(), StatusCode::OK);
+    let card_prev_html = String::from_utf8(
+        r_card_prev
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(card_prev_html.contains("cb-preview-math-col"));
+    assert!(card_prev_html.contains("cb-preview-ctx-col"));
+    assert!(card_prev_html.contains("CITED EXCERPTS (1)"));
+    assert!(card_prev_html.contains("data-cb-jump=\"src:"));
+
+    let r_ex_prev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/library/{sid}/e/{ex_slug}/preview-drawer"))
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ex_prev.status(), StatusCode::OK);
+    let ex_prev_html = String::from_utf8(
+        r_ex_prev
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(ex_prev_html.contains("VERBATIM EXCERPT"));
+    assert!(ex_prev_html.contains("USED BY (1)"));
+    assert!(ex_prev_html.contains("data-cb-jump=\"card:t1/main-claim\""));
+
+    let r_src_prev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/library/{sid}/preview-drawer"))
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_src_prev.status(), StatusCode::OK);
+    let src_prev_html = String::from_utf8(
+        r_src_prev
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(src_prev_html.contains("SOURCE EXCERPTS (1)"));
+    assert!(src_prev_html.contains("PAPER STACK"));
 
     // 4. Card & thread sign-off modal endpoints show primary PDF verifier link + secondary Mark verified
     let r_modal = app
@@ -2919,6 +3002,9 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
     assert!(!static_board_html.contains(r#"<dialog id="cb-signoff-modal""#));
     assert!(!static_board_html.contains(r#"<button type="button" id="cb-insp-signoff-btn""#));
     assert!(!static_board_html.contains(r#"<button type="button" id="cb-signoff-all-btn""#));
+    assert!(!static_board_html.contains(r#"<button type="button" id="cb-signoff-btn""#));
+    assert!(!static_board_html.contains(r#"<button type="button" id="cb-preview-btn""#));
+    assert!(!static_board_html.contains(r#"<div id="cb-preview-drawer""#));
 
     // 9. Clean RefereedPass claim has passed_tainted == 0 in WorkspaceProgressStats
     let ws_stats = crate::ledger::WorkspaceProgressStats::compute(&ws_exp, &eval_exp, None, &[]);

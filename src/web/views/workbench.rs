@@ -444,9 +444,29 @@ pub fn render_claim_workbench(
                     r#"Missing excerpt: <a href="{href}">{r}</a>{via_tag}"#,
                     r = escape_html(&ex_ref)
                 )
-            } else {
+            } else if entry.category == TaintCategory::SuspectSource {
                 format!(
-                    r#"Draft excerpt: <a href="/library/{s}/e/{e}">{r}</a>{via_tag}"#,
+                    r#"<strong>Suspect excerpt:</strong> <a href="/library/{s}/e/{e}">{r}</a>{via_tag}"#,
+                    s = escape_html(sid),
+                    e = escape_html(ex),
+                    r = escape_html(&ex_ref)
+                )
+            } else {
+                let kind_lbl = if ws.library.is_excerpt_receipt_stale(sid, ex) {
+                    "Modified excerpt"
+                } else if ws
+                    .library
+                    .excerpts
+                    .get(sid.as_str())
+                    .and_then(|m| m.get(ex.as_str()))
+                    .is_some_and(|d| d.frontmatter.status == ExcerptStatus::OcrUnverified)
+                {
+                    "OCR excerpt"
+                } else {
+                    "Draft excerpt"
+                };
+                format!(
+                    r#"{kind_lbl}: <a href="/library/{s}/e/{e}">{r}</a>{via_tag}"#,
                     s = escape_html(sid),
                     e = escape_html(ex),
                     r = escape_html(&ex_ref)

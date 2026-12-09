@@ -206,6 +206,23 @@ pub async fn workspace_graph_handler(
     Ok(Html(html).into_response())
 }
 
+pub async fn card_preview_drawer_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
+    }
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
+    if !td.claims.contains_key(&claim) {
+        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
+    }
+    let ws_eval = evaluate_workspace(&ws);
+    let html = views::render_card_preview_drawer(&ws, td, &ws_eval, &claim);
+    Ok(Html(html).into_response())
+}
+
 pub async fn card_signoff_modal_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, claim)): AxPath<(String, String)>,

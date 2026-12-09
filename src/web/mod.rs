@@ -303,6 +303,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(workbench::card_signoff_modal_handler),
         )
         .route(
+            "/t/{thread}/c/{claim}/preview-drawer",
+            get(workbench::card_preview_drawer_handler),
+        )
+        .route(
             "/t/{thread}/c/{claim}/diff",
             get(workbench::claim_diff_handler),
         )
@@ -322,8 +326,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/library/{source}", get(library::library_source_handler))
         .route(
+            "/library/{source}/preview-drawer",
+            get(library::source_preview_drawer_handler),
+        )
+        .route(
             "/library/{source}/e/{excerpt}",
             get(library::library_excerpt_handler),
+        )
+        .route(
+            "/library/{source}/e/{excerpt}/preview-drawer",
+            get(library::excerpt_preview_drawer_handler),
         )
         .route("/library/pdf/{source}", get(library::library_pdf_handler))
         .route("/favicon.svg", get(assets::serve_favicon_svg))

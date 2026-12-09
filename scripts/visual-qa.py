@@ -207,6 +207,51 @@ GEOMETRY_JS = r"""
       if (ar.top >= mr.bottom - 1 || ar.right > vw + 1.5) inspWrapped = true;
     }
   }
+  // Check 0px sibling control height drift across primary bars
+  const heightDrifts = [];
+  const barSelectors = [
+    '.cb-toolbar-right',
+    '.cb-insp-actions',
+    '.cb-canvas-hud',
+    '.stats-actions',
+    '.cb-modal-row-actions',
+    '.rr-actions-row',
+    '.ex-toolbar'
+  ];
+  for (const sel of barSelectors) {
+    for (const bar of document.querySelectorAll(sel)) {
+      const br = bar.getBoundingClientRect();
+      if (br.width <= 0 || br.height <= 0) continue;
+      const hs = [];
+      for (const el of bar.querySelectorAll(':scope > button, :scope > .btn, :scope > select, :scope > input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="hidden"]), :scope > .cb-hud-zoom')) {
+        if (el.classList.contains('cb-modal-close') || el.classList.contains('btn-unlink') || el.classList.contains('rr-link-btn')) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        hs.push(Math.round(r.height * 10) / 10);
+      }
+      if (hs.length >= 2) {
+        const diff = Math.max(...hs) - Math.min(...hs);
+        if (diff > 1.2) heightDrifts.push({ bar: sel, heights: hs });
+      }
+    }
+  }
+  // Check side-card height uniformity (86px Workbench, 80px Library source, 66px Library excerpt)
+  const cardDrifts = [];
+  for (const [sel, expected] of [['.scard.ws-card', 86], ['.lib-src-card', 80], ['.lib-ex-card', 66]]) {
+    const els = Array.from(document.querySelectorAll(sel)).filter(el => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    const bad = els.map(el => Math.round(el.getBoundingClientRect().height * 10) / 10).filter(h => Math.abs(h - expected) > 1.5);
+    if (bad.length > 0) cardDrifts.push({ sel, expected, actual: bad.slice(0, 5) });
+  }
+  // Check zero wrapping in 3-slot headers & footers
+  let slotWraps = 0;
+  for (const sl of document.querySelectorAll('.slot-top, .slot-foot')) {
+    const r = sl.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (r.height > 24 || sl.scrollHeight > sl.clientHeight + 3) slotWraps++;
+  }
   return {
     vw,
     vh,
@@ -218,6 +263,9 @@ GEOMETRY_JS = r"""
     inspWrapped,
     centerWidth,
     containerOverflows: overflows,
+    heightDrifts,
+    cardDrifts,
+    slotWraps,
     katexErrors
   };
 })()
@@ -374,10 +422,23 @@ def main() -> int:
                 '+++\ntitle = "Theorem 1.1"\npages = "4-5"\npage_start = 4\nstatus = "ocr_unverified"\ncontext = ["standing-assumptions"]\nconventions = ["smith_toda"]\n+++\n\nLet $p \\ge 5$ be prime and $V(1)$ the Smith-Toda complex. Then $V(1)_* K(ku)$ is a free $P(v_2)$-module on explicitly listed generators.\n\n## Notes\n\nUnhashed notation reminder: hidden from blind referees.\n',
                 encoding="utf-8",
             )
+            for ex_slug, ex_title, ex_pg in [
+                ("lemma-2-1", "Lemma 2.1 (Tate square)", "7"),
+                ("prop-3-4", "Proposition 3.4 (Bockstein)", "11"),
+                ("cor-4-1", "Corollary 4.1 (Adams collapse)", "14"),
+                ("rem-5-2", "Remark 5.2 (Small primes)", "19"),
+            ]:
+                (ws_dir / "library" / "excerpts" / "ausoni-2009" / f"{ex_slug}.md").write_text(
+                    f'+++\ntitle = "{ex_title}"\npages = "{ex_pg}"\npage_start = {ex_pg}\nstatus = "verified"\n+++\n\nVerified statement for {ex_title} ($p \\ge 5$).\n',
+                    encoding="utf-8",
+                )
             esp_path = ws_dir / "threads" / "spectral-gap" / "cards" / "explicit-small-prime-constant.md"
             esp_txt = esp_path.read_text(encoding="utf-8")
             esp_path.write_text(
-                esp_txt.replace('sources = ["draft-preprint"]', 'sources = ["draft-preprint", "ausoni-2009#theorem-1-1"]'),
+                esp_txt.replace(
+                    'sources = ["draft-preprint"]',
+                    'sources = ["draft-preprint", "ausoni-2009#standing-assumptions", "ausoni-2009#theorem-1-1", "ausoni-2009#lemma-2-1", "ausoni-2009#prop-3-4", "ausoni-2009#cor-4-1", "ausoni-2009#rem-5-2"]',
+                ),
                 encoding="utf-8",
             )
             (ws_dir / "drivers.toml").write_text(
@@ -427,9 +488,11 @@ def main() -> int:
             ("workbench", "/t/spectral-gap/c/mixing-time-corollary", None),
             ("workbench-frontier", "/t/spectral-gap?filter=frontier", None),
             ("graph", "/t/spectral-gap/graph", None),
-            ("graph-sources", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn')?.click()"),
-            ("graph-pinned", "/t/spectral-gap/graph", "document.querySelector('.cb-node[data-role=\"card\"] .cb-node-foot')?.click()"),
-            ("graph-signoff-modal", "/t/spectral-gap/graph", "document.getElementById('cb-signoff-btn')?.click(); document.getElementById('cb-signoff-all-btn')?.click()"),
+            ("graph-sources", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn')?.click(); document.getElementById('cb-zoom-fit')?.click()"),
+            ("graph-sources-unfolded", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn')?.click(); document.querySelector('[data-toggle-stack]')?.click(); document.getElementById('cb-zoom-fit')?.click()"),
+            ("graph-pinned", "/t/spectral-gap/graph", "document.getElementById('cb-preview-btn')?.click(); document.querySelector('.cb-node[data-role=\"card\"] .slot-foot')?.click()"),
+            ("graph-preview-drawer", "/t/spectral-gap/graph", "document.querySelector('.cb-node[data-role=\"card\"] .slot-foot')?.click()"),
+            ("graph-signoff-modal", "/t/spectral-gap/graph", "document.getElementById('cb-signoff-btn')?.click()"),
             ("graph-swarm-modal", "/t/spectral-gap/graph", "document.getElementById('cb-swarm-btn')?.click()"),
             ("graph-all", "/graph", None),
             ("routes-popover", "/t/spectral-gap/routes", "document.querySelector('.wide-page details.pop-wrap')?.setAttribute('open', '')"),
@@ -439,6 +502,8 @@ def main() -> int:
             ("stats", "/stats?t=spectral-gap&scope=all", None),
             ("stats-detailed", "/stats?t=spectral-gap&scope=all&detail=full", None),
             ("settings", "/settings?t=spectral-gap&section=local", None),
+            ("settings-custom-hex", "/settings?t=spectral-gap&section=local", "document.querySelector('input[name=\"theme\"][value=\"custom\"]')?.click(); document.getElementById('custom-theme-panel')?.scrollIntoView({block:'center'})"),
+            ("settings-workspace", "/settings?t=spectral-gap&section=workspace", None),
         ]
         viewports = [
             ("1440x900", 1440, 900),
@@ -467,7 +532,7 @@ def main() -> int:
                     time.sleep(0.45)
                     if after_js:
                         cdp.call("Runtime.evaluate", {"expression": after_js})
-                        time.sleep(0.1)
+                        time.sleep(0.32 if name in ("graph-preview-drawer", "graph-signoff-modal") else 0.12)
                     events = cdp.drain_events(0.15)
 
                     net_errors = []
@@ -505,6 +570,12 @@ def main() -> int:
                         page_fail.append(f".center-pane collapsed to {geom['centerWidth']}px")
                     if geom.get("containerOverflows"):
                         page_fail.append(f"container escape: {geom['containerOverflows']}")
+                    if geom.get("heightDrifts"):
+                        page_fail.append(f"control height drift: {geom['heightDrifts']}")
+                    if geom.get("cardDrifts"):
+                        page_fail.append(f"side card height drift: {geom['cardDrifts']}")
+                    if geom.get("slotWraps", 0) > 0:
+                        page_fail.append(f"slot header/footer wrapped ({geom['slotWraps']})")
                     if geom.get("katexErrors"):
                         page_fail.append(f"katex errors: {geom['katexErrors']}")
                     if net_errors:
@@ -519,42 +590,256 @@ def main() -> int:
                             print(f"       -> {f}")
                             failures.append(f"{tag}: {f}")
 
-                    # Capture PNG screenshots for primary pages (all dark + light 1440 workbench/routes)
+                    # Capture PNG screenshots for primary pages (all dark + light 1440 key views)
                     should_snap = (
-                        theme == "dark" and name in ("workbench", "workbench-frontier", "graph", "graph-sources", "graph-pinned", "graph-signoff-modal", "graph-swarm-modal", "routes-popover", "notes-tex", "library-excerpt", "stats", "stats-detailed", "settings") and vp_name in ("1440x900", "960x900")
-                    ) or (theme == "dark" and vp_name == "1120x900" and name in ("workbench-frontier", "graph-pinned", "graph-sources", "library-excerpt", "stats", "stats-detailed")) or (theme == "light" and vp_name == "1440x900" and name in ("workbench-frontier", "graph-sources", "graph-pinned", "graph-signoff-modal", "graph-swarm-modal", "library-excerpt", "stats", "stats-detailed", "settings"))
+                        theme == "dark" and name in ("workbench", "workbench-frontier", "graph", "graph-sources", "graph-sources-unfolded", "graph-pinned", "graph-preview-drawer", "graph-signoff-modal", "graph-swarm-modal", "routes-popover", "notes-tex", "library-excerpt", "stats", "stats-detailed", "settings", "settings-custom-hex", "settings-workspace") and vp_name in ("1440x900", "960x900")
+                    ) or (theme == "dark" and vp_name == "1120x900" and name in ("workbench-frontier", "graph-pinned", "graph-sources", "graph-preview-drawer", "library-excerpt", "stats", "stats-detailed")) or (theme == "light" and vp_name == "1440x900" and name in ("workbench", "workbench-frontier", "graph-sources", "graph-sources-unfolded", "graph-pinned", "graph-preview-drawer", "graph-signoff-modal", "graph-swarm-modal", "library-excerpt", "stats", "stats-detailed", "settings", "settings-custom-hex", "settings-workspace"))
                     if should_snap:
                         shot = cdp.call("Page.captureScreenshot", {"format": "png"})
                         png_path = out_dir / f"{tag}.png"
                         png_path.write_bytes(base64.b64decode(shot["data"]))
                         captured.append(str(png_path))
 
+        # Capture Balmer theme screenshots (dark + light at 1440x900) for Workbench & Board Sources
+        cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+        )
+        for theme in ("dark", "light"):
+            cdp.call(
+                "Emulation.setEmulatedMedia",
+                {"features": [{"name": "prefers-color-scheme", "value": theme}]},
+            )
+            for bname, bpath, bjs in [
+                ("balmer-workbench", "/t/spectral-gap/c/mixing-time-corollary", "document.documentElement.setAttribute('data-theme','balmer')"),
+                ("balmer-graph-sources", "/t/spectral-gap/graph", "document.documentElement.setAttribute('data-theme','balmer'); document.getElementById('cb-sources-btn')?.click(); document.getElementById('cb-zoom-fit')?.click()"),
+            ]:
+                cdp.call("Page.navigate", {"url": f"{base_url}{bpath}"})
+                time.sleep(0.45)
+                cdp.call("Runtime.evaluate", {"expression": bjs})
+                time.sleep(0.12)
+                shot = cdp.call("Page.captureScreenshot", {"format": "png"})
+                png_path = out_dir / f"{bname}-1440x900-{theme}.png"
+                png_path.write_bytes(base64.b64decode(shot["data"]))
+                captured.append(str(png_path))
+
         # Verify zero CSS !important ghost edges on hidden Layer -1 sources when pinning a card,
-        # AND verify Shift-peek fades sources in smoothly!
+        # zero camera jump on Sources/Frontier toggles, default-open empty-state preview drawer persistence,
+        # full-width math column, scrollable 5-card source container with real-time live-bending arrows,
+        # Shift-peek, HUD hotkeys (F/S/Space), and Layer -1 paper stack unfold!
         cdp.call("Page.navigate", {"url": f"{base_url}/t/spectral-gap/graph"})
         time.sleep(0.45)
         ghost_res = cdp.call(
             "Runtime.evaluate",
             {
                 "expression": """(() => {
-                  const card = document.querySelector('.cb-node[data-role="card"] .cb-node-foot');
+                  const stage = document.getElementById('cb-stage');
+                  const noClearBtn = !document.getElementById('cb-insp-clear');
+                  // Drawer starts OPEN by default in empty state
+                  const defaultOpen = document.getElementById('cb-preview-drawer')?.classList.contains('is-open');
+                  const hasEmptyText = (document.getElementById('cb-preview-drawer')?.textContent || '').includes('No node selected.');
+                  // Space closes then re-opens empty drawer
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+                  const closedBySpace = !document.getElementById('cb-preview-drawer')?.classList.contains('is-open');
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+                  const reopenedBySpace = document.getElementById('cb-preview-drawer')?.classList.contains('is-open');
+                  const card = document.querySelector('.cb-node[data-role="card"] .slot-foot');
                   if (card) card.click();
-                  const hiddenSrcEdges = Array.from(document.querySelectorAll('.cb-edge.edge-source:not(.edge-suspect-source)'));
+                  const hiddenSrcEdges = Array.from(document.querySelectorAll('.cb-edge.edge-source:not(.edge-suspect-source)')).filter(el => el.style.display !== 'none');
                   const leaked = hiddenSrcEdges.filter(el => parseFloat(getComputedStyle(el).opacity) > 0.01).length;
                   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
                   const peekAttr = document.getElementById('cb-viewport')?.getAttribute('data-peek-sources');
                   document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', bubbles: true }));
-                  return { total: hiddenSrcEdges.length, leaked, peekAttr };
+                  // Toggle Sources via S hotkey -> must NOT jump camera transform!
+                  const tfBefore = stage ? stage.style.transform : '';
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true }));
+                  const tfAfterSrc = stage ? stage.style.transform : '';
+                  const srcOn = document.getElementById('cb-sources-btn')?.classList.contains('is-on');
+                  const collapsedCount = document.querySelectorAll('.cb-src-stack-collapsed').length;
+                  document.querySelector('[data-toggle-stack]')?.click();
+                  const frame = document.querySelector('.cb-src-group-frame');
+                  const frameCount = document.querySelectorAll('.cb-src-group-frame').length;
+                  const frameH = frame ? parseFloat(frame.style.height) : 9999;
+                  const sc = frame ? frame.querySelector('.cb-src-group-scroll') : null;
+                  const canScroll = !!(sc && sc.scrollHeight > sc.clientHeight + 10);
+                  const firstEdge = document.querySelector('#cb-stack-edges path[data-from^="src:ausoni-2009#"]');
+                  const edgeBefore = firstEdge ? firstEdge.getAttribute('d') : '';
+                  if (sc) {
+                    sc.scrollTop = 90;
+                    sc.dispatchEvent(new Event('scroll'));
+                  }
+                  // Toggle Frontier via F hotkey -> must NOT jump camera transform!
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', bubbles: true }));
+                  const tfAfterFront = stage ? stage.style.transform : '';
+                  const frontierOn = document.getElementById('cb-frontier-btn')?.classList.contains('is-on');
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', bubbles: true }));
+                  // Pin card -> Escape deselects while KEEPING drawer open (empty state)
+                  if (card) card.click();
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                  const stayedOpenOnEsc = document.getElementById('cb-preview-drawer')?.classList.contains('is-open');
+                  if (card) card.click();
+                  return {
+                    noClearBtn, defaultOpen, hasEmptyText, closedBySpace, reopenedBySpace, stayedOpenOnEsc,
+                    camStableSrc: tfBefore === tfAfterSrc,
+                    camStableFront: tfBefore === tfAfterFront,
+                    frameH, canScroll, edgeBefore,
+                    total: hiddenSrcEdges.length, leaked, peekAttr, srcOn, collapsedCount, frameCount, frontierOn
+                  };
                 })()""",
                 "returnByValue": True,
             },
         )
+        time.sleep(0.35)
+        drawer_check = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                  const d = document.getElementById('cb-preview-drawer');
+                  const mc = d?.querySelector('.cb-preview-math-col');
+                  const firstEdge = document.querySelector('#cb-stack-edges path[data-from^="src:ausoni-2009#"]');
+                  return {
+                    hasMathCol: !!mc,
+                    hasCtxCol: !!d?.querySelector('.cb-preview-ctx-col'),
+                    mathFullWidth: mc ? (getComputedStyle(mc).maxWidth === 'none' && mc.getBoundingClientRect().width > window.innerWidth * 0.6) : false,
+                    edgeAfter: firstEdge ? firstEdge.getAttribute('d') : '',
+                    katexErrs: d?.querySelectorAll('.katex-error').length || 0
+                  };
+                })()""",
+                "returnByValue": True,
+            },
+        ).get("result", {}).get("value", {})
         gval = ghost_res.get("result", {}).get("value", {})
-        if gval.get("total", 0) == 0 or gval.get("leaked", 1) != 0 or gval.get("peekAttr") != "1":
-            failures.append(f"board-sources-ghost-and-peek: unexpected {gval!r}")
-            print(f"[FAIL] board-sources-ghost-and-peek       -> {gval!r}")
+        edge_bent = bool(gval.get("edgeBefore")) and gval.get("edgeBefore") != drawer_check.get("edgeAfter")
+        if (
+            not gval.get("noClearBtn")
+            or not gval.get("defaultOpen")
+            or not gval.get("hasEmptyText")
+            or not gval.get("closedBySpace")
+            or not gval.get("reopenedBySpace")
+            or not gval.get("stayedOpenOnEsc")
+            or not gval.get("camStableSrc")
+            or not gval.get("camStableFront")
+            or not gval.get("canScroll")
+            or gval.get("frameH", 9999) > 395
+            or not edge_bent
+            or gval.get("total", 0) == 0
+            or gval.get("leaked", 1) != 0
+            or gval.get("peekAttr") != "1"
+            or not gval.get("srcOn")
+            or gval.get("collapsedCount", 0) < 1
+            or gval.get("frameCount", 0) < 1
+            or not gval.get("frontierOn")
+            or not drawer_check.get("hasMathCol")
+            or not drawer_check.get("hasCtxCol")
+            or not drawer_check.get("mathFullWidth")
+            or drawer_check.get("katexErrs", 1) != 0
+        ):
+            failures.append(f"board-hud-stacks-drawer: unexpected {gval!r} drawer={drawer_check!r} edge_bent={edge_bent}")
+            print(f"[FAIL] board-hud-stacks-drawer            -> {gval!r} drawer={drawer_check!r} edge_bent={edge_bent}")
         else:
-            print(f"[PASS] board-sources-ghost-and-peek       -> {gval['total']} hidden source edges at opacity=0, Shift peek=1")
+            print(f"[PASS] board-hud-stacks-drawer            -> 0 leaked edges, 0 camera jump, default-open full-width drawer, scrollable {gval['frameH']}px stack + live-bending arrows ok")
+
+        # Verify IDE drag-resizable sash + snap-collapse + double-click reset on Workbench via real CDP pointer input
+        cdp.call("Page.navigate", {"url": f"{base_url}/t/spectral-gap/c/mixing-time-corollary"})
+        time.sleep(0.45)
+        sash_box = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                  localStorage.removeItem('autocrank_left_w');
+                  const rail = document.querySelector('.left-rail');
+                  const sash = document.querySelector('[data-sash="left"]');
+                  if (!rail || !sash) return null;
+                  const r = sash.getBoundingClientRect();
+                  return { w0: Math.round(rail.getBoundingClientRect().width), sx: r.left + r.width / 2, sy: r.top + 120 };
+                })()""",
+                "returnByValue": True,
+            },
+        ).get("result", {}).get("value")
+        sash_res = {"ok": False}
+        if sash_box:
+            sx = sash_box["sx"]
+            sy = sash_box["sy"]
+            # Drag right +64px
+            cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 1})
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": sx + 64, "y": sy, "buttons": 1})
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": sx + 64, "y": sy, "button": "left", "buttons": 0, "clickCount": 1})
+            time.sleep(0.08)
+            w_grow = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "Math.round(document.querySelector('.left-rail').getBoundingClientRect().width)", "returnByValue": True},
+            ).get("result", {}).get("value", 0)
+            # Drag far left (<120px) to snap-collapse
+            sx2 = sx + 64
+            cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": sx2, "y": sy, "button": "left", "buttons": 1, "clickCount": 1})
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 40, "y": sy, "buttons": 1})
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": 40, "y": sy, "button": "left", "buttons": 0, "clickCount": 1})
+            time.sleep(0.08)
+            collapsed = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.querySelector('.shell-3col')?.getAttribute('data-hide-left') === '1'", "returnByValue": True},
+            ).get("result", {}).get("value", False)
+            # Double-click sash to restore & reset
+            cdp.call(
+                "Runtime.evaluate",
+                {"expression": "document.querySelector('[data-sash=\"left\"]')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))"},
+            )
+            time.sleep(0.08)
+            after_reset = cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": "({ restored: document.querySelector('.shell-3col')?.getAttribute('data-hide-left') !== '1', wReset: Math.round(document.querySelector('.left-rail').getBoundingClientRect().width) })",
+                    "returnByValue": True,
+                },
+            ).get("result", {}).get("value", {})
+            sash_res = {
+                "ok": True,
+                "w0": sash_box["w0"],
+                "wGrow": w_grow,
+                "collapsed": collapsed,
+                "restored": after_reset.get("restored", False),
+                "wReset": after_reset.get("wReset", 0),
+            }
+        if (
+            not sash_res.get("ok")
+            or sash_res.get("wGrow", 0) <= sash_res.get("w0", 999) + 30
+            or not sash_res.get("collapsed")
+            or not sash_res.get("restored")
+        ):
+            failures.append(f"workbench-sash-drag-collapse: unexpected {sash_res!r}")
+            print(f"[FAIL] workbench-sash-drag-collapse       -> {sash_res!r}")
+        else:
+            print(f"[PASS] workbench-sash-drag-collapse       -> {sash_res['w0']}px -> {sash_res['wGrow']}px -> collapsed -> reset {sash_res['wReset']}px")
+
+        # Verify unified collapsible Library tree status filters (All | Todo | Susp | Clean)
+        cdp.call("Page.navigate", {"url": f"{base_url}/library/ausoni-2009/e/theorem-1-1"})
+        time.sleep(0.45)
+        lib_res = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                  const allCards = document.querySelectorAll('.lib-ex-card').length;
+                  document.querySelector('[data-lib-filter="clean"]')?.click();
+                  const cleanVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
+                  document.querySelector('[data-lib-filter="todo"]')?.click();
+                  const todoVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
+                  document.querySelector('[data-lib-filter="all"]')?.click();
+                  const restoredVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
+                  return { allCards, cleanVis, todoVis, restoredVis };
+                })()""",
+                "returnByValue": True,
+            },
+        ).get("result", {}).get("value", {})
+        if (
+            lib_res.get("allCards", 0) < 2
+            or lib_res.get("cleanVis", 0) < 1
+            or lib_res.get("todoVis", 0) < 1
+            or lib_res.get("restoredVis") != lib_res.get("allCards")
+        ):
+            failures.append(f"library-tree-filters: unexpected {lib_res!r}")
+            print(f"[FAIL] library-tree-filters               -> {lib_res!r}")
+        else:
+            print(f"[PASS] library-tree-filters               -> all={lib_res['allCards']} clean={lib_res['cleanVis']} todo={lib_res['todoVis']}")
 
         # Verify 1-click card title navigation on Crank Board navigates directly to Workbench
         cdp.call("Page.navigate", {"url": f"{base_url}/t/spectral-gap/graph"})

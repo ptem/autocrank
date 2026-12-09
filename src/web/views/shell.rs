@@ -358,7 +358,7 @@ pub fn page_shell(
         sash.addEventListener("pointerdown", function (ev) {{
           if (ev.button !== 0) return;
           ev.preventDefault();
-          sash.setPointerCapture(ev.pointerId);
+          try {{ if (sash.setPointerCapture) sash.setPointerCapture(ev.pointerId); }} catch (_) {{}}
           sash.classList.add("is-active");
           shell.classList.add("is-dragging");
           var attr = sp.side === "right" ? "data-hide-right" : "data-hide-left";
@@ -381,20 +381,21 @@ pub fn page_shell(
               if (tip) tip.textContent = clamped + "px";
             }}
           }}
-          function onUp() {{
+          function onUp(e) {{
+            try {{ if (sash.releasePointerCapture && e && e.pointerId != null) sash.releasePointerCapture(e.pointerId); }} catch (_) {{}}
             sash.classList.remove("is-active");
             shell.classList.remove("is-dragging");
-            sash.removeEventListener("pointermove", onMove);
-            sash.removeEventListener("pointerup", onUp);
-            sash.removeEventListener("pointercancel", onUp);
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
             if (!moved && wasCollapsed) {{
               applyRailState(sp.side, false, true);
               setRailWidth(sp.side, lastW, true);
             }}
           }}
-          sash.addEventListener("pointermove", onMove);
-          sash.addEventListener("pointerup", onUp);
-          sash.addEventListener("pointercancel", onUp);
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onUp);
         }});
         sash.addEventListener("dblclick", function () {{
           lastW = sp.defW;

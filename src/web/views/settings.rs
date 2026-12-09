@@ -544,6 +544,41 @@ pub fn render_settings_page(
                 },
             ));
 
+            // Board inline preview drawer default state (open by default)
+            let cur_prev_open = active_cfg.board_preview_default_open;
+            let mut prev_open_radios = String::new();
+            if scope == SettingsScope::Repo {
+                let inh_lbl = if inherited_for_repo.board_preview_default_open {
+                    "Inherit (Open by default)"
+                } else {
+                    "Inherit (Collapsed)"
+                };
+                prev_open_radios.push_str(&radio_opt(
+                    "board_preview_default_open",
+                    "inherit",
+                    inh_lbl,
+                    cur_prev_open.is_none(),
+                ));
+            }
+            prev_open_radios.push_str(&radio_opt(
+                "board_preview_default_open",
+                "1",
+                "Open by default (Default)",
+                match scope {
+                    SettingsScope::Global => cur_prev_open.unwrap_or(true),
+                    SettingsScope::Repo => cur_prev_open == Some(true),
+                },
+            ));
+            prev_open_radios.push_str(&radio_opt(
+                "board_preview_default_open",
+                "0",
+                "Collapsed",
+                match scope {
+                    SettingsScope::Global => !cur_prev_open.unwrap_or(true),
+                    SettingsScope::Repo => cur_prev_open == Some(false),
+                },
+            ));
+
             let clear_repo_btn = if scope == SettingsScope::Repo && !repo_cfg.is_empty() {
                 format!(
                     r#"<form method="post" action="/settings/local" class="rr-inline-form">
@@ -696,6 +731,11 @@ pub fn render_settings_page(
         <span>Board Layer &minus;1 source grouping</span>
         <div class="settings-radio-group">{grp_radios}</div>
         <span class="small muted">Groups 2+ excerpts from the same paper into a collapsible stack on the Crank Board; suspect excerpts always stay visible.</span>
+      </div>
+      <div class="settings-field">
+        <span>Board inline KaTeX preview</span>
+        <div class="settings-radio-group">{prev_open_radios}</div>
+        <span class="small muted">Keep the bottom preview drawer open by default on the Crank Board (toggle anytime with <code>Space</code> or the footer chevron).</span>
       </div>
     </div>
   </div>

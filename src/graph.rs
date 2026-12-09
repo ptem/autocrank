@@ -286,7 +286,7 @@ pub fn card_slot_telemetry(
     let mut checks_failed = false;
     if let Some(e) = ev {
         for ck in &doc.frontmatter.checks {
-            if let Some(rec) = e.checks.get(&ck.path)
+            if let Some(rec) = e.checks.get(&ck.id)
                 && crate::merkle::is_check_receipt_current_for_state(td, ck, rec, st)
             {
                 if rec.passed {
@@ -1697,5 +1697,53 @@ mod tests {
                 .iter()
                 .any(|e| e.is_cycle && e.severity == EdgeSeverity::Blocker)
         );
+    }
+
+    #[test]
+    fn card_slot_telemetry_reads_check_receipt_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace(dir.path(), "chk-tel", "t1", VerificationMode::Hybrid).unwrap();
+        let td_root = dir.path().join("threads/t1");
+        fs::create_dir_all(td_root.join("checks")).unwrap();
+        fs::write(td_root.join("checks/verify.py"), "assert True\n").unwrap();
+        fs::write(
+            td_root.join("cards/lem-a.md"),
+            "+++\ntitle = \"Lemma A\"\n[[checks]]\nid = \"chk-1\"\nkind = \"falsification\"\npath = \"checks/verify.py\"\n+++\n\n## Statement\n$1=1$.\n\n## Proof\nDone.\n",
+        )
+        .unwrap();
+        let ws = Workspace::load(dir.path()).unwrap();
+        let eval = evaluate_workspace(&ws);
+        let st = &eval.threads["t1"].states["lem-a"];
+        let td = &ws.threads["t1"];
+        let doc = &td.claims["lem-a"];
+        let file_hash = crate::merkle::sha256_file(&td_root.join("checks/verify.py")).unwrap();
+
+        let mut ev = EvidenceFile::default();
+        ev.checks.insert(
+            "chk-1".to_string(),
+            CheckReceipt {
+                check_id: "chk-1".to_string(),
+                kind: CheckKind::Falsification,
+                claim_hash: st.merkle_hash.clone(),
+                file_hash,
+                passed: true,
+                exit_code: 0,
+                ran_at: chrono::Utc::now(),
+                duration_ms: 5,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                lean_axioms: None,
+                lean_signature: None,
+            },
+        );
+        let (foot_left, _, left_err, _) = card_slot_telemetry(td, doc, st, Some(&ev), 0, 0);
+        assert_eq!(foot_left, "1/1 chk");
+        assert!(!left_err);
+
+        ev.checks.get_mut("chk-1").unwrap().passed = false;
+        let (foot_left_fail, _, left_err_fail, _) =
+            card_slot_telemetry(td, doc, st, Some(&ev), 0, 1);
+        assert_eq!(foot_left_fail, "0/1 chk");
+        assert!(left_err_fail);
     }
 }

@@ -295,6 +295,9 @@ pub struct LocalSettingsFile {
     /// When `true` (default), Crank Board Layer -1 collapses 2+ excerpts from the same source into a paper stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_group_sources: Option<bool>,
+    /// When `true` (default), Crank Board opens the inline KaTeX preview drawer by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_preview_default_open: Option<bool>,
 }
 
 impl LocalSettingsFile {
@@ -314,6 +317,7 @@ impl LocalSettingsFile {
             && self.preview_width.is_none()
             && self.show_full_model_slugs.is_none()
             && self.board_group_sources.is_none()
+            && self.board_preview_default_open.is_none()
     }
 }
 
@@ -332,6 +336,7 @@ pub struct EffectiveSettings {
     pub preview_width: PreviewWidth,
     pub show_full_model_slugs: bool,
     pub board_group_sources: bool,
+    pub board_preview_default_open: bool,
 }
 
 pub fn normalize_theme(raw: Option<&str>) -> Option<String> {
@@ -530,6 +535,11 @@ pub fn resolve_effective_settings(
         .or(global.board_group_sources)
         .unwrap_or(true);
 
+    let board_preview_default_open = repo
+        .board_preview_default_open
+        .or(global.board_preview_default_open)
+        .unwrap_or(true);
+
     EffectiveSettings {
         sync_auto_check_secs,
         default_dev_driver,
@@ -543,6 +553,7 @@ pub fn resolve_effective_settings(
         preview_width,
         show_full_model_slugs,
         board_group_sources,
+        board_preview_default_open,
     }
 }
 
@@ -1031,6 +1042,7 @@ mod tests {
             }),
             show_full_model_slugs: Some(true),
             board_group_sources: Some(false),
+            board_preview_default_open: Some(false),
             ..LocalSettingsFile::default()
         };
         let repo = LocalSettingsFile {
@@ -1047,6 +1059,7 @@ mod tests {
         assert_eq!(eff.custom_theme.success, "#4ade80");
         assert!(eff.show_full_model_slugs);
         assert!(!eff.board_group_sources);
+        assert!(!eff.board_preview_default_open);
 
         let def_eff = resolve_effective_settings(
             &ProjectConfig::default(),
@@ -1055,6 +1068,7 @@ mod tests {
         );
         assert!(!def_eff.show_full_model_slugs);
         assert!(def_eff.board_group_sources);
+        assert!(def_eff.board_preview_default_open);
 
         assert_eq!(
             format_model_label("claude-opus-4-6-20260401", false),

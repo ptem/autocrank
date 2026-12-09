@@ -437,3 +437,28 @@ pub async fn library_verify_all_excerpts_handler(
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
+
+pub async fn excerpt_preview_drawer_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((source, excerpt)): AxPath<(String, String)>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
+    }
+    let ws = load_ws(&state)?;
+    let td = require_default_thread(&ws)?;
+    let html = views::render_excerpt_preview_drawer(&ws, &td.slug, &source, &excerpt);
+    Ok(Html(html).into_response())
+}
+
+pub async fn source_preview_drawer_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(source): AxPath<String>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&source) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid source slug").into_response());
+    }
+    let ws = load_ws(&state)?;
+    let html = views::render_source_preview_drawer(&ws, &source);
+    Ok(Html(html).into_response())
+}

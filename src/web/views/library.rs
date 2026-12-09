@@ -529,6 +529,11 @@ pub fn render_library_page(
                 .page_start
                 .map(|p| format!("#page={p}"))
                 .unwrap_or_default();
+            let iframe_frag = ex_doc
+                .frontmatter
+                .page_start
+                .map(|p| format!("#page={p}&navpanes=0"))
+                .unwrap_or_else(|| "#navpanes=0".to_string());
             let pdf_pane = if src.and_then(|s| s.pdf_blob.as_ref()).is_some()
                 && !mode.static_omits_library_pdfs()
             {
@@ -538,7 +543,7 @@ pub fn render_library_page(
     <span>Original PDF {pg}</span>
     <a href="/library/pdf/{sid_esc}{page_frag}" target="_blank">Open PDF in tab</a>
   </div>
-  <iframe class="pdf-frame" style="flex:1;height:100%" src="/library/pdf/{sid_esc}{page_frag}" title="Source PDF"></iframe>
+  <iframe class="pdf-frame" style="flex:1;height:100%" src="/library/pdf/{sid_esc}{iframe_frag}" title="Source PDF"></iframe>
 </div>"#,
                     pg = ex_doc
                         .frontmatter
@@ -776,7 +781,7 @@ pub fn render_library_page(
         };
         let pdf_view = if src.pdf_blob.is_some() && !mode.static_omits_library_pdfs() {
             format!(
-                r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/library/pdf/{sid_esc}" title="Source PDF"></iframe>"#
+                r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/library/pdf/{sid_esc}#navpanes=0" title="Source PDF"></iframe>"#
             )
         } else if mode.static_omits_library_pdfs() {
             let ext = src

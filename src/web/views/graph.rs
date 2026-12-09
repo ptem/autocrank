@@ -481,6 +481,329 @@ fn render_signoff_queue_modal(
     out
 }
 
+/// Read-only 2-column KaTeX preview drawer fragment for a workspace card (`GET /t/{t}/c/{c}/preview-drawer`).
+pub fn render_card_preview_drawer(
+    ws: &Workspace,
+    td: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    card_id: &str,
+) -> String {
+    let Some(doc) = td.claims.get(card_id) else {
+        return r#"<div class="cb-preview-math-col small muted">Card not found.</div>"#.into();
+    };
+    let Some(st) = ws_eval.card(&td.slug, card_id) else {
+        return r#"<div class="cb-preview-math-col small muted">Card state unavailable.</div>"#
+            .into();
+    };
+    let rendered = render_markdown_in_workspace(&doc.body, ws, &td.slug);
+
+    // Right column: active blockers + cited SRC excerpts + upstream/downstream jump buttons
+    let mut ctx_html = String::new();
+    ctx_html.push_str(r#"<div class="cb-prev-sec-lbl mono">ATTENTION &amp; BLOCKERS</div>"#);
+    let mut blockers: Vec<(bool, String)> = Vec::new();
+    if st.statement_lock_broken {
+        blockers.push((true, "Statement lock broken.".into()));
+    }
+    if let Some(r) = td.evidence.get(card_id).and_then(|e| e.referee.as_ref())
+        && st.referee_current
+        && matches!(
+            r.verdict,
+            crate::model::RefereeVerdict::Fail | crate::model::RefereeVerdict::Gap
+        )
+        && let Some(lead) = r.lead_finding(200)
+    {
+        let prefix = if r.is_precheck() {
+            "Pre-check"
+        } else if r.verdict == crate::model::RefereeVerdict::Fail {
+            "Referee FAIL"
+        } else {
+            "Referee GAP"
+        };
+        blockers.push((true, format!("{prefix}: {lead}")));
+    }
+    if st.check_modified_since_referee {
+        blockers.push((
+            false,
+            "Check script modified since last referee pass.".into(),
+        ));
+    }
+    for te in &st.taint_entries {
+        let is_err = matches!(
+            te.category,
+            TaintCategory::Structural | TaintCategory::SuspectSource
+        );
+        if te.message != "statement lock broken" {
+            blockers.push((is_err, te.message.clone()));
+        }
+    }
+    if blockers.is_empty() {
+        ctx_html.push_str(r#"<div class="small t-ok" style="margin-bottom:10px">Clean on current revision.</div>"#);
+    } else {
+        for (is_err, msg) in blockers.iter().take(6) {
+            let cls = if *is_err { "ctx-line err" } else { "ctx-line" };
+            ctx_html.push_str(&format!(r#"<div class="{cls}">{}</div>"#, escape_html(msg)));
+        }
+    }
+
+    // Cited SRC excerpts
+    if !doc.frontmatter.sources.is_empty() {
+        ctx_html.push_str(&format!(
+            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">CITED EXCERPTS ({})</div><div class="cb-prev-chips">"#,
+            doc.frontmatter.sources.len()
+        ));
+        for raw in &doc.frontmatter.sources {
+            let (sid, ex_opt) = parse_source_ref(raw);
+            let dot_tone = if let Some(ex) = ex_opt {
+                if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                    crate::graph::excerpt_status_glyph(&ws.library, sid, ex, ed).tone
+                } else {
+                    "err"
+                }
+            } else {
+                "mute"
+            };
+            ctx_html.push_str(&format!(
+                r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="src:{raw_esc}"><span class="st-dot {dot_tone}"></span><span>{raw_esc}</span></button>"#,
+                raw_esc = escape_html(raw),
+            ));
+        }
+        ctx_html.push_str("</div>");
+    }
+
+    // Direct upstream deps
+    if !doc.frontmatter.deps.is_empty() {
+        ctx_html.push_str(&format!(
+            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">UPSTREAM ({})</div><div class="cb-prev-chips">"#,
+            doc.frontmatter.deps.len()
+        ));
+        for raw_dep in &doc.frontmatter.deps {
+            let (dt, dc) = crate::merkle::parse_card_ref(&td.slug, raw_dep);
+            let tone = ws_eval
+                .card(dt, dc)
+                .map(|s| crate::graph::card_status_glyph(s).tone)
+                .unwrap_or("err");
+            let label = if dt == td.slug {
+                dc.to_string()
+            } else {
+                format!("{dt}/{dc}")
+            };
+            ctx_html.push_str(&format!(
+                r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="card:{dt_e}/{dc_e}"><span class="st-dot {tone}"></span><span>{lbl}</span></button>"#,
+                dt_e = escape_html(dt),
+                dc_e = escape_html(dc),
+                lbl = escape_html(&label),
+            ));
+        }
+        ctx_html.push_str("</div>");
+    }
+
+    // Direct downstream dependents
+    let mut down_cards: Vec<(String, String, &str)> = Vec::new();
+    for (ot, otd) in &ws.threads {
+        for (oc, odoc) in &otd.claims {
+            if odoc.frontmatter.lifecycle != crate::model::Lifecycle::Active {
+                continue;
+            }
+            if odoc.frontmatter.deps.iter().any(|raw| {
+                let (dt, dc) = crate::merkle::parse_card_ref(ot, raw);
+                dt == td.slug && dc == card_id
+            }) {
+                let tone = ws_eval
+                    .card(ot, oc)
+                    .map(|s| crate::graph::card_status_glyph(s).tone)
+                    .unwrap_or("mute");
+                down_cards.push((ot.clone(), oc.clone(), tone));
+            }
+        }
+    }
+    if !down_cards.is_empty() {
+        ctx_html.push_str(&format!(
+            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">DOWNSTREAM ({})</div><div class="cb-prev-chips">"#,
+            down_cards.len()
+        ));
+        for (ot, oc, tone) in &down_cards {
+            let lbl = if ot == &td.slug {
+                oc.clone()
+            } else {
+                format!("{ot}/{oc}")
+            };
+            ctx_html.push_str(&format!(
+                r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="card:{ot_e}/{oc_e}"><span class="st-dot {tone}"></span><span>{lbl_e}</span></button>"#,
+                ot_e = escape_html(ot),
+                oc_e = escape_html(oc),
+                lbl_e = escape_html(&lbl),
+            ));
+        }
+        ctx_html.push_str("</div>");
+    }
+
+    format!(
+        r#"<div class="cb-preview-math-col prose">{rendered}</div>
+<div class="cb-preview-ctx-col">{ctx_html}</div>"#
+    )
+}
+
+/// Read-only KaTeX preview drawer fragment for a library `SRC` excerpt (`GET /library/{s}/e/{e}/preview-drawer`).
+pub fn render_excerpt_preview_drawer(
+    ws: &Workspace,
+    default_thread: &str,
+    source_id: &str,
+    excerpt_slug: &str,
+) -> String {
+    let Some(ex_doc) = ws
+        .library
+        .excerpts
+        .get(source_id)
+        .and_then(|m| m.get(excerpt_slug))
+    else {
+        return r#"<div class="cb-preview-math-col small muted">Excerpt not found.</div>"#.into();
+    };
+    let pg = ex_doc
+        .frontmatter
+        .pages
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| format!(" &middot; p. {}", escape_html(p)))
+        .unwrap_or_default();
+    let rendered = render_markdown_in_workspace(&ex_doc.verbatim_body, ws, default_thread);
+    let notes_html = if ex_doc.notes_section.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:12px">NOTES (UNHASHED)</div><div class="small muted">{}</div>"#,
+            render_markdown_in_workspace(&ex_doc.notes_section, ws, default_thread)
+        )
+    };
+
+    let mut ctx_html = String::new();
+    if ex_doc.frontmatter.suspect {
+        ctx_html.push_str(r#"<div class="ctx-line err" style="margin-bottom:8px">Flagged suspect — downstream frontier paused until human review.</div>"#);
+    } else if ws.library.is_excerpt_receipt_stale(source_id, excerpt_slug) {
+        ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Modified after PDF verification — re-verify against PDF.</div>"#);
+    }
+
+    // Used by cards
+    let mut users: Vec<(String, String)> = Vec::new();
+    for (t, td) in &ws.threads {
+        for (c, cdoc) in &td.claims {
+            if cdoc.frontmatter.lifecycle != crate::model::Lifecycle::Active {
+                continue;
+            }
+            if cdoc.frontmatter.sources.iter().any(|raw| {
+                let (s, e) = parse_source_ref(raw);
+                s == source_id && e == Some(excerpt_slug)
+            }) {
+                users.push((t.clone(), c.clone()));
+            }
+        }
+    }
+    ctx_html.push_str(&format!(
+        r#"<div class="cb-prev-sec-lbl mono">USED BY ({})</div>"#,
+        users.len()
+    ));
+    if users.is_empty() {
+        ctx_html.push_str(r#"<div class="small muted">Not directly cited on active cards.</div>"#);
+    } else {
+        ctx_html.push_str(r#"<div class="cb-prev-chips">"#);
+        for (t, c) in &users {
+            ctx_html.push_str(&format!(
+                r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="card:{t_e}/{c_e}">{t_e}/{c_e}</button>"#,
+                t_e = escape_html(t),
+                c_e = escape_html(c),
+            ));
+        }
+        ctx_html.push_str("</div>");
+    }
+
+    if !ex_doc.frontmatter.context.is_empty() {
+        ctx_html.push_str(r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">CONTEXT EXCERPTS</div><div class="cb-prev-chips">"#);
+        for raw in &ex_doc.frontmatter.context {
+            let (cs, ce) = crate::library::resolve_excerpt_context_ref(source_id, raw);
+            ctx_html.push_str(&format!(
+                r#"<a class="chip-hairline" href="/library/{s}/e/{e}">{s}#{e}</a>"#,
+                s = escape_html(cs),
+                e = escape_html(ce),
+            ));
+        }
+        ctx_html.push_str("</div>");
+    }
+
+    format!(
+        r#"<div class="cb-preview-math-col prose">
+  <div class="cb-prev-sec-lbl mono">VERBATIM EXCERPT{pg}</div>
+  {rendered}
+  {notes_html}
+</div>
+<div class="cb-preview-ctx-col">{ctx_html}</div>"#
+    )
+}
+
+/// Read-only preview drawer fragment for a collapsed Layer -1 paper stack (`GET /library/{s}/preview-drawer`).
+pub fn render_source_preview_drawer(ws: &Workspace, source_id: &str) -> String {
+    let Some(src) = ws.library.index.sources.get(source_id) else {
+        return r#"<div class="cb-preview-math-col small muted">Source not found.</div>"#.into();
+    };
+    let sid_esc = escape_html(source_id);
+    let mut rows = String::new();
+    let mut total = 0usize;
+    let mut ver = 0usize;
+    let mut susp = 0usize;
+    if let Some(ex_map) = ws.library.excerpts.get(source_id) {
+        for (ex_slug, doc) in ex_map {
+            total += 1;
+            if doc.frontmatter.suspect {
+                susp += 1;
+            } else if ws.library.is_excerpt_verified(source_id, ex_slug) {
+                ver += 1;
+            }
+            let glyph = crate::graph::excerpt_status_glyph(&ws.library, source_id, ex_slug, doc);
+            let chip = render_status_chip(glyph.tone, glyph.header_code, false);
+            let pg = doc
+                .frontmatter
+                .pages
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| format!(r#" <span class="mono t-sub">p. {}</span>"#, escape_html(p)))
+                .unwrap_or_default();
+            rows.push_str(&format!(
+                r#"<div class="cb-stack-prev-row">
+  <a href="/library/{sid_esc}/e/{es}"><strong>{t}</strong>{pg}</a>
+  {chip}
+</div>"#,
+                es = escape_html(ex_slug),
+                t = escape_html(&doc.frontmatter.title),
+            ));
+        }
+    }
+    if rows.is_empty() {
+        rows.push_str(
+            r#"<div class="small muted">No excerpts clipped from this source yet.</div>"#,
+        );
+    }
+    let summary = format!(
+        "{ver}/{total} verified{}",
+        if susp > 0 {
+            format!(" · {susp} suspect")
+        } else {
+            String::new()
+        }
+    );
+    format!(
+        r#"<div class="cb-preview-math-col">
+  <div class="cb-prev-sec-lbl mono">SOURCE EXCERPTS ({total}) &middot; {sid_esc}</div>
+  <div class="cb-stack-prev-list">{rows}</div>
+</div>
+<div class="cb-preview-ctx-col">
+  <div class="cb-prev-sec-lbl mono">PAPER STACK</div>
+  <div class="small" style="margin-bottom:6px"><strong>{cit}</strong></div>
+  <div class="small muted">{summary} &middot; {prov}</div>
+  <div class="small muted" style="margin-top:8px">Click the chevron on this stack in Layer &minus;1 to unfold its individual excerpt slips and per-excerpt blast edges.</div>
+</div>"#,
+        cit = escape_html(&src.citation),
+        prov = escape_html(src.provenance.label()),
+    )
+}
+
 /// Optional live controls passed to the Crank Board in local-edit mode.
 pub struct GraphLiveControls<'a> {
     pub drivers: &'a DriversFile,
@@ -507,7 +830,7 @@ pub fn render_graph_page(
         .as_ref()
         .map(|ctx| runnable_drivers(ctx.drivers))
         .unwrap_or_default();
-    let eff_settings = if live_ctx.is_some() {
+    let eff_settings = if !mode.is_static_export() {
         Some(crate::settings::load_effective_settings(ws))
     } else {
         None
@@ -527,6 +850,11 @@ pub fn render_graph_page(
         .as_ref()
         .map(|s| s.board_group_sources)
         .unwrap_or(true);
+    let board_preview_default_open = !mode.is_static_export()
+        && eff_settings
+            .as_ref()
+            .map(|s| s.board_preview_default_open)
+            .unwrap_or(true);
     let cli_dev_drivers: Vec<(&str, &DriverConfig)> = runnable
         .iter()
         .copied()
@@ -608,6 +936,53 @@ pub fn render_graph_page(
     }
 
     // 3. HTML cards & optional Layer -1 source provenance nodes
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BoardNodeMeta<'a> {
+        kind: &'a str,
+        card_kind: Option<&'static str>,
+        card_key: Option<&'a str>,
+        can_referee: bool,
+        thread: &'a str,
+        slug: &'a str,
+        title: &'a str,
+        state: &'a str,
+        tone: &'static str,
+        status_tone: &'a str,
+        quiet_code: &'a str,
+        header_code: &'a str,
+        human_verified: bool,
+        foot_left: &'a str,
+        foot_right: &'a str,
+        source_id: &'a Option<String>,
+        excerpt_slug: &'a Option<String>,
+        source_citation: &'a Option<String>,
+        source_pages: &'a Option<String>,
+        source_blob: &'a Option<String>,
+        cite_count: usize,
+        href: &'a str,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        hash: &'a str,
+        locked: bool,
+        lock_broken: bool,
+        check_modified: bool,
+        unchanged_ref_blocked: bool,
+        is_suspect: bool,
+        needs_proof_work: bool,
+        frontier_rank: Option<usize>,
+        frontier_action: &'a Option<String>,
+        signoff_rank: Option<usize>,
+        direct_signoff: usize,
+        inherited_signoff: usize,
+        blockers: &'a [String],
+        upstream: Vec<String>,
+        downstream: Vec<String>,
+        blast_cards: usize,
+    }
+
     let mut nodes_html = String::new();
     let mut meta_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
 
@@ -617,39 +992,61 @@ pub fn render_graph_page(
         let down_cards = down.iter().filter(|id| id.starts_with("card:")).count();
         let card_key = format!("{}/{}", n.thread, n.slug);
         let can_referee = n.node_kind == "card" && n.card_kind == Some(CardKind::Claim);
-        meta_map.insert(
-            n.id.clone(),
-            serde_json::json!({
-                "kind": n.node_kind,
-                "cardKind": n.card_kind.map(|k| k.label()),
-                "cardKey": if n.node_kind == "card" { Some(&card_key) } else { None },
-                "canReferee": can_referee,
-                "thread": n.thread,
-                "slug": n.slug,
-                "title": n.title,
-                "state": n.state_label,
-                "tone": badge_class(n.tone),
-                "hash": n.short_hash,
-                "locked": n.statement_locked,
-                "lockBroken": n.statement_lock_broken,
-                "checkModified": n.check_modified_since_referee,
-                "unchangedRefBlocked": n.has_unchanged_ref_block,
-                "isSuspect": n.is_suspect,
-                "needsProofWork": n.needs_proof_work,
-                "frontierRank": n.frontier_rank,
-                "frontierAction": n.frontier_action,
-                "signoffRank": n.signoff_rank,
-                "directSignoff": n.direct_signoff_count,
-                "inheritedSignoff": n.inherited_signoff_count,
-                "blockers": n.blockers,
-                "upstream": up,
-                "downstream": down,
-                "blastCards": down_cards,
-            }),
-        );
-
         let nx = n.x + shift_x;
         let ny = n.y + shift_y;
+        let meta = BoardNodeMeta {
+            kind: &n.node_kind,
+            card_kind: n.card_kind.map(|k| k.label()),
+            card_key: if n.node_kind == "card" {
+                Some(card_key.as_str())
+            } else {
+                None
+            },
+            can_referee,
+            thread: &n.thread,
+            slug: &n.slug,
+            title: &n.title,
+            state: &n.state_label,
+            tone: badge_class(n.tone),
+            status_tone: &n.status_tone,
+            quiet_code: &n.quiet_code,
+            header_code: &n.header_code,
+            human_verified: n.human_verified,
+            foot_left: &n.foot_left,
+            foot_right: &n.foot_right,
+            source_id: &n.source_id,
+            excerpt_slug: &n.excerpt_slug,
+            source_citation: &n.source_citation,
+            source_pages: &n.source_pages,
+            source_blob: &n.source_blob,
+            cite_count: n.cite_count,
+            href: &n.href,
+            x: nx,
+            y: ny,
+            w: n.w,
+            h: n.h,
+            hash: &n.short_hash,
+            locked: n.statement_locked,
+            lock_broken: n.statement_lock_broken,
+            check_modified: n.check_modified_since_referee,
+            unchanged_ref_blocked: n.has_unchanged_ref_block,
+            is_suspect: n.is_suspect,
+            needs_proof_work: n.needs_proof_work,
+            frontier_rank: n.frontier_rank,
+            frontier_action: &n.frontier_action,
+            signoff_rank: n.signoff_rank,
+            direct_signoff: n.direct_signoff_count,
+            inherited_signoff: n.inherited_signoff_count,
+            blockers: &n.blockers,
+            upstream: up,
+            downstream: down,
+            blast_cards: down_cards,
+        };
+        meta_map.insert(
+            n.id.clone(),
+            serde_json::to_value(&meta).unwrap_or(serde_json::Value::Null),
+        );
+
         let id_esc = escape_html(&n.id);
         let href_esc = escape_html(&n.href);
         let title_esc = escape_html(&n.title);
@@ -795,13 +1192,30 @@ pub fn render_graph_page(
     } else {
         format!("/t/{slug_esc}/signoff-modal")
     };
+    let source_edges_json: Vec<serde_json::Value> = layout
+        .edges
+        .iter()
+        .filter(|e| e.is_source)
+        .map(|e| {
+            serde_json::json!({
+                "from": e.from,
+                "to": e.to,
+                "severity": e.severity.css_class(),
+                "isSuspect": e.is_suspect_source,
+            })
+        })
+        .collect();
     let payload = serde_json::json!({
         "nodes": meta_map,
+        "sourceEdges": source_edges_json,
+        "shiftX": shift_x,
+        "shiftY": shift_y,
         "liveRef": live_ctx.is_some(),
         "staticExport": mode.is_static_export(),
         "hasRunnableDriver": !runnable.is_empty(),
         "showFullModelSlugs": show_full_slugs,
         "boardGroupSources": board_group_sources,
+        "boardPreviewDefaultOpen": board_preview_default_open,
         "activeReferees": active_refs.unwrap_or(&empty_refs),
         "activeRefDetails": initial_ref_details,
         "swarmRun": live_ctx.as_ref().and_then(|ctx| ctx.swarm_snapshot),
@@ -880,7 +1294,7 @@ pub fn render_graph_page(
         && !cli_dev_drivers.is_empty()
     {
         format!(
-            r#"<button type="button" id="cb-swarm-btn" title="Run parallel isolated cook+referee passes across frontier claims">Swarm ({})</button>"#,
+            r#"<button type="button" id="cb-swarm-btn" class="primary" title="Run parallel isolated cook+referee passes across frontier claims">Swarm ({})</button>"#,
             frontier_claims.len()
         )
     } else {
@@ -1031,25 +1445,33 @@ pub fn render_graph_page(
 
     let scope_thread_cls = if !is_workspace { " active" } else { "" };
     let scope_all_cls = if is_workspace { " active" } else { "" };
-    let signoff_btn = if layout.signoff_count > 0 {
+    let signoff_btn = if layout.signoff_count > 0 && !mode.is_static_export() {
         format!(
-            r#"<button type="button" id="cb-signoff-btn" aria-pressed="false" title="Highlight cards awaiting human excerpt sign-off or suspect source review (V)">Sign-off ({})</button>"#,
+            r#"<button type="button" id="cb-signoff-btn" class="btn-warn" title="Open human sign-off queue (V)"><span class="st-dot warn" aria-hidden="true"></span><span>Sign-off ({})</span></button>"#,
             layout.signoff_count
         )
     } else {
         String::new()
     };
-    let src_btn = if layout.source_count > 0 {
+    let toolbar_sep = if !signoff_btn.is_empty() || !swarm_btn.is_empty() {
+        r#"<div class="vsep" aria-hidden="true"></div>"#
+    } else {
+        ""
+    };
+    let src_hud_btn = if layout.source_count > 0 {
         let lbl = if layout.suspect_source_count > 0 {
             format!(
-                "Sources ({} &middot; {} suspect)",
+                r#"<span class="hk">S</span>ources ({} &middot; {} susp)"#,
                 layout.source_count, layout.suspect_source_count
             )
         } else {
-            format!("Sources ({})", layout.source_count)
+            format!(
+                r#"<span class="hk">S</span>ources ({})"#,
+                layout.source_count
+            )
         };
         format!(
-            r#"<button type="button" id="cb-sources-btn" aria-pressed="false" title="Toggle library SRC excerpts &amp; sources column (S, or hold Shift to peek)">{lbl}</button>"#,
+            r#"<button type="button" id="cb-sources-btn" class="cb-hud-btn" aria-pressed="false" title="Toggle Layer -1 library SRC excerpts (S, or hold Shift to peek)"><span class="hud-led" aria-hidden="true"></span><span>{lbl}</span></button>"#,
         )
     } else {
         String::new()
@@ -1061,18 +1483,25 @@ pub fn render_graph_page(
         }
         s
     };
-    let signoff_all_btn_html = if mode.is_static_export() {
-        String::new()
-    } else {
-        format!(
-            r#"<button type="button" id="cb-signoff-all-btn" class="primary" hidden>Review all {} sign-off roots &rarr;</button>"#,
-            layout.signoff_count
-        )
-    };
     let insp_signoff_btn_html = if mode.is_static_export() {
         ""
     } else {
-        r#"<button type="button" id="cb-insp-signoff-btn" hidden>Review excerpts</button>"#
+        r#"<button type="button" id="cb-insp-signoff-btn" class="btn-warn" hidden>Review excerpts</button>"#
+    };
+    let preview_btn_html = if mode.is_static_export() {
+        ""
+    } else {
+        r#"<button type="button" id="cb-preview-btn" class="cb-footer-chev" aria-expanded="false" aria-label="Toggle inline KaTeX preview (Space)" title="Toggle inline KaTeX preview (Space)"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10L8 6L12 10"/></svg></button>"#
+    };
+    let drawer_sash_html = if mode.is_static_export() {
+        ""
+    } else {
+        r#"<div id="cb-drawer-sash" class="cb-drawer-sash" title="Drag up to resize preview &middot; double-click to toggle"></div>"#
+    };
+    let preview_drawer_html = if mode.is_static_export() {
+        ""
+    } else {
+        r#"<div id="cb-preview-drawer" class="cb-preview-drawer" hidden></div>"#
     };
     let signoff_modal_html = if mode.is_static_export() {
         ""
@@ -1118,16 +1547,9 @@ pub fn render_graph_page(
     <div class="cb-toolbar-right">
       <input type="search" id="cb-find" class="cb-find" list="cb-card-list" placeholder="Jump to card... (/)" aria-label="Jump to card" />
       <datalist id="cb-card-list">{datalist_opts}</datalist>
-      <button type="button" id="cb-frontier-btn" aria-pressed="false" title="Highlight &amp; frame unblocked next-step frontier (F, or hold Ctrl to peek)">Frontier ({fc})</button>
-      {swarm_btn}
+      {toolbar_sep}
       {signoff_btn}
-      {src_btn}
-      <div class="seg" role="group" aria-label="Zoom controls">
-        <button type="button" id="cb-zoom-out" title="Zoom out">&minus;</button>
-        <button type="button" id="cb-zoom-fit" title="Fit board to view (0)">Fit</button>
-        <button type="button" id="cb-zoom-in" title="Zoom in">+</button>
-      </div>
-      <span id="cb-zoom-pct" class="small muted tabular" style="min-width:40px;text-align:right">100%</span>
+      {swarm_btn}
     </div>
   </div>
   <div id="cb-viewport" class="cb-viewport" data-show-sources="0" data-peek-sources="0">
@@ -1136,61 +1558,76 @@ pub fn render_graph_page(
       {lanes_html}
       <svg class="cb-svg" width="{stage_w:.1}" height="{stage_h:.1}" viewBox="0 0 {stage_w:.1} {stage_h:.1}" aria-hidden="true">
         <defs>
-          <marker id="cb-arr-blocker" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" class="cb-arr-blocker" />
+          <marker id="cb-arr-blocker" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-blocker" />
           </marker>
-          <marker id="cb-arr-clean" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" class="cb-arr-clean" />
+          <marker id="cb-arr-clean" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-clean" />
           </marker>
-          <marker id="cb-arr-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" class="cb-arr-warn" />
+          <marker id="cb-arr-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-warn" />
           </marker>
-          <marker id="cb-arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" class="cb-arr-muted" />
+          <marker id="cb-arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-muted" />
           </marker>
         </defs>
-        <g transform="translate({shift_x:.1} {shift_y:.1})">
+        <g id="cb-static-edges" transform="translate({shift_x:.1} {shift_y:.1})">
           {edges_svg}
         </g>
+        <g id="cb-stack-edges"></g>
       </svg>
+      <div id="cb-src-frames" class="cb-src-frames"></div>
       <div class="cb-nodes">{nodes_html}</div>
+    </div>
+    <div id="cb-canvas-hud" class="cb-canvas-hud" role="toolbar" aria-label="Canvas display controls">
+      <button type="button" id="cb-frontier-btn" class="cb-hud-btn" aria-pressed="false" title="Highlight &amp; frame unblocked next-step frontier (F, or hold Ctrl to peek)"><span class="hud-led" aria-hidden="true"></span><span><span class="hk">F</span>rontier ({fc})</span></button>
+      {src_hud_btn}
+      <div class="vsep" style="height:14px" aria-hidden="true"></div>
+      <div class="cb-hud-zoom" role="group" aria-label="Zoom controls">
+        <button type="button" id="cb-zoom-out" title="Zoom out">&minus;</button>
+        <button type="button" id="cb-zoom-fit" title="Fit board to view (0)"><span id="cb-zoom-pct" class="mono">100%</span></button>
+        <button type="button" id="cb-zoom-in" title="Zoom in">+</button>
+      </div>
     </div>
   </div>
   {swarm_drawer_html}
-  <div id="cb-inspector" class="cb-inspector">
-    <div id="cb-insp-legend" class="cb-legend small muted">
-      <div class="cb-legend-items">
-        <span><i class="cb-dot dot-blocker"></i>Blocker / Gap / Broken</span>
-        <span><i class="cb-dot dot-clean"></i>Clean / Verified</span>
-        <span><i class="cb-dot dot-warn"></i>Stale / Tainted</span>
-        <span><i class="cb-dot dot-muted"></i>Untested</span>
-        {live_ref_legend}
-        <span>Dashed = cross-thread</span>
-      </div>
-      <div class="cb-legend-right">
-        {signoff_all_btn_html}
-        <span class="cb-legend-hint">Click title to open &middot; Hold Shift: peek sources &middot; Hold Ctrl: peek frontier</span>
-      </div>
-    </div>
-    <div id="cb-insp-detail" class="cb-insp-detail" hidden>
-      <div class="cb-insp-main">
-        <div class="cb-insp-row-top">
-          <span id="cb-insp-badge" class="badge"></span>
-          <a id="cb-insp-title" class="cb-insp-title" href="#"></a>
+  <div class="cb-footer-wrap">
+    {drawer_sash_html}
+    <div id="cb-inspector" class="cb-inspector">
+      {preview_btn_html}
+      <div id="cb-insp-legend" class="cb-legend small muted">
+        <div class="cb-legend-items">
+          <span><i class="cb-dot dot-blocker"></i>Blocker / Gap / Broken</span>
+          <span><i class="cb-dot dot-clean"></i>Clean / Verified</span>
+          <span><i class="cb-dot dot-warn"></i>Stale / Tainted</span>
+          <span><i class="cb-dot dot-muted"></i>Untested</span>
+          {live_ref_legend}
+          <span>Dashed = cross-thread</span>
         </div>
-        <div class="cb-insp-row-sub">
-          <code id="cb-insp-ref" class="cb-insp-ref muted"></code>
-          <span id="cb-insp-counts" class="cb-insp-counts muted tabular"></span>
-          <span id="cb-insp-blockers" class="cb-insp-blockers"></span>
+        <div class="cb-legend-right">
+          <span class="cb-legend-hint">Click title to open &middot; Space: preview &middot; Hold Shift: peek sources &middot; Hold Ctrl: peek frontier</span>
         </div>
       </div>
-      <div class="cb-insp-actions">
-        {ref_action_html}
-        {insp_signoff_btn_html}
-        <button type="button" id="cb-insp-clear" class="btn-ghost">Clear</button>
-        <a id="cb-insp-open" class="btn btn-nav" href="#">Open card &rarr;</a>
+      <div id="cb-insp-detail" class="cb-insp-detail" hidden>
+        <div class="cb-insp-main">
+          <div class="cb-insp-row-top">
+            <span id="cb-insp-badge" class="badge"></span>
+            <a id="cb-insp-title" class="cb-insp-title" href="#"></a>
+          </div>
+          <div class="cb-insp-row-sub">
+            <code id="cb-insp-ref" class="cb-insp-ref muted"></code>
+            <span id="cb-insp-counts" class="cb-insp-counts muted tabular"></span>
+            <span id="cb-insp-blockers" class="cb-insp-blockers"></span>
+          </div>
+        </div>
+        <div class="cb-insp-actions">
+          {ref_action_html}
+          {insp_signoff_btn_html}
+          <a id="cb-insp-open" class="btn btn-nav" href="#">Open card &rarr;</a>
+        </div>
       </div>
     </div>
+    {preview_drawer_html}
   </div>
   {signoff_modal_html}
   {swarm_modal_html}
@@ -1200,6 +1637,11 @@ pub fn render_graph_page(
   var DATA = {payload_json};
   var vp = document.getElementById("cb-viewport");
   var stage = document.getElementById("cb-stage");
+  var svgEl = stage ? stage.querySelector(".cb-svg") : null;
+  var staticEdgesG = document.getElementById("cb-static-edges");
+  var stackEdgesG = document.getElementById("cb-stack-edges");
+  var srcFramesEl = document.getElementById("cb-src-frames");
+  var nodesWrap = stage ? stage.querySelector(".cb-nodes") : null;
   var zoomPct = document.getElementById("cb-zoom-pct");
   var frontierBtn = document.getElementById("cb-frontier-btn");
   var signoffBtn = document.getElementById("cb-signoff-btn");
@@ -1212,14 +1654,15 @@ pub fn render_graph_page(
   var inspCounts = document.getElementById("cb-insp-counts");
   var inspBlockers = document.getElementById("cb-insp-blockers");
   var inspOpen = document.getElementById("cb-insp-open");
-  var inspClear = document.getElementById("cb-insp-clear");
   var inspRefWrap = document.getElementById("cb-insp-ref-wrap");
   var inspDriver = document.getElementById("cb-insp-driver");
   var inspRefBtn = document.getElementById("cb-insp-ref-btn");
   var inspCopyPrompt = document.getElementById("cb-insp-copy-prompt");
   var inspRefLive = document.getElementById("cb-insp-ref-live");
   var inspSignoffBtn = document.getElementById("cb-insp-signoff-btn");
-  var signoffAllBtn = document.getElementById("cb-signoff-all-btn");
+  var previewBtn = document.getElementById("cb-preview-btn");
+  var previewDrawer = document.getElementById("cb-preview-drawer");
+  var drawerSash = document.getElementById("cb-drawer-sash");
   var signoffModal = document.getElementById("cb-signoff-modal");
   var modalTitle = document.getElementById("cb-modal-title");
   var modalBody = document.getElementById("cb-modal-body");
@@ -1229,35 +1672,105 @@ pub fn render_graph_page(
   var scale = 1, tx = 0, ty = 0;
   var showSources = false;
   var frontierOnly = false;
-  var signoffOnly = false;
   var frontierPeek = false;
   var modalMutated = false;
   var pinnedId = null;
   var hoveredId = null;
+  var previewOpen = false;
+  var previewH = 220;
+  try {{
+    var savedPh = parseInt(localStorage.getItem("autocrank_board_preview_h") || "", 10);
+    if (!isNaN(savedPh) && savedPh >= 120 && savedPh <= 460) previewH = savedPh;
+  }} catch (e) {{}}
+  var previewCache = Object.create(null);
+  var previewLoadedId = null;
   var runningRefs = Object.assign(Object.create(null), DATA.activeReferees || {{}});
   var runningDetails = Object.assign(Object.create(null), DATA.activeRefDetails || {{}});
   var origCardChips = Object.create(null);
   var startingKey = null;
   var pollTimer = null;
   var RESTORE_KEY = "autocrank-board-restore:" + window.location.pathname;
+  var baseStageH = parseFloat(stage.style.height) || 400;
 
   function saveRestoreState() {{
     try {{
       sessionStorage.setItem(RESTORE_KEY, JSON.stringify({{
         pinnedId: pinnedId,
         frontierOnly: frontierOnly,
-        signoffOnly: signoffOnly,
-        showSources: showSources
+        showSources: showSources,
+        previewOpen: previewOpen
       }}));
     }} catch (e) {{}}
   }}
 
-  var nodeEls = Array.from(stage.querySelectorAll(".cb-node"));
-  var edgeEls = Array.from(stage.querySelectorAll(".cb-edge"));
+  var nodeEls = [];
+  var edgeEls = [];
   var nodeById = Object.create(null);
   var cardElByKey = Object.create(null);
-  nodeEls.forEach(function (el) {{
-    nodeById[el.getAttribute("data-id")] = el;
+  var activeStackForChild = Object.create(null);
+  var expandedSources = Object.create(null);
+  var scrollGroupMeta = Object.create(null);
+  var groupScrollTop = Object.create(null);
+  var MAX_VISIBLE_EXCERPTS = 5;
+  var SRC_ITEM_H = 66;
+  var SRC_ITEM_GAP = 6;
+  var SRC_BODY_PAD = 6;
+  var SRC_BAR_H = 24;
+  var SRC_FRAME_W = 232;
+
+  function refreshNodeAndEdgeIndex() {{
+    nodeEls = Array.from(stage.querySelectorAll(".cb-node"));
+    edgeEls = Array.from(stage.querySelectorAll(".cb-edge")).filter(function (el) {{
+      return el.style.display !== "none";
+    }});
+    nodeById = Object.create(null);
+    nodeEls.forEach(function (el) {{
+      var id = el.getAttribute("data-id");
+      if (id) nodeById[id] = el;
+    }});
+  }}
+
+  function bindNodeInteractions(el) {{
+    if (el.getAttribute("data-cb-bound") === "1") return;
+    el.setAttribute("data-cb-bound", "1");
+    var id = el.getAttribute("data-id");
+    el.addEventListener("mouseenter", function () {{
+      if (!pinnedId) {{ hoveredId = id; renderHighlight(); }}
+    }});
+    el.addEventListener("mouseleave", function () {{
+      if (!pinnedId && hoveredId === id) {{ hoveredId = null; renderHighlight(); }}
+    }});
+    el.addEventListener("click", function (ev) {{
+      if (ev.target && ev.target.closest && ev.target.closest("[data-toggle-stack]")) return;
+      ev.stopPropagation();
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.target && ev.target.closest && ev.target.closest("a.cb-card-link")) {{
+        if (ev.shiftKey) {{
+          ev.preventDefault();
+          var href = ev.target.closest("a.cb-card-link").getAttribute("href");
+          if (href) window.location = href;
+        }}
+        return;
+      }}
+      ev.preventDefault();
+      pinnedId = (pinnedId === id) ? null : id;
+      renderHighlight();
+      if (previewOpen) {{
+        if (pinnedId) loadPreviewForNode(pinnedId);
+        else renderEmptyPreview();
+      }}
+    }});
+    el.addEventListener("dblclick", function (ev) {{
+      if (ev.target && ev.target.closest && ev.target.closest("[data-toggle-stack]")) return;
+      ev.stopPropagation();
+      var a = el.querySelector("a.cb-card-link");
+      if (a) window.location = a.getAttribute("href");
+    }});
+  }}
+
+  // Index initial cards
+  Array.from(stage.querySelectorAll(".cb-node")).forEach(function (el) {{
+    bindNodeInteractions(el);
     var ck = el.getAttribute("data-card-key");
     if (ck) {{
       cardElByKey[ck] = el;
@@ -1267,6 +1780,555 @@ pub fn render_graph_page(
       }}
     }}
   }});
+  refreshNodeAndEdgeIndex();
+
+  // ---- Layer -1 Collapsible Paper Stacks ----
+  function escHtml(s) {{
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }}
+  function chevSvg() {{
+    return '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"/></svg>';
+  }}
+  function statusChipHtml(tone, code) {{
+    var cls = tone === "err" ? "t-err" : (tone === "warn" ? "t-warn" : "t-mute");
+    return '<span class="st-chip ' + cls + '"><span class="st-dot ' + tone + '"></span>' + (code ? '<span>' + escHtml(code) + '</span>' : '') + '</span>';
+  }}
+
+  // Collect source groups in vertical layout order
+  var sourceGroups = [];
+  var sourceGroupById = Object.create(null);
+  var sourceNodesOrdered = Object.keys(DATA.nodes)
+    .filter(function (id) {{ return DATA.nodes[id].kind === "source"; }})
+    .sort(function (a, b) {{ return (DATA.nodes[a].y || 0) - (DATA.nodes[b].y || 0); }});
+
+  sourceNodesOrdered.forEach(function (id) {{
+    var info = DATA.nodes[id];
+    var sid = info.sourceId || info.slug;
+    var g = sourceGroupById[sid];
+    if (!g) {{
+      g = {{
+        sid: sid,
+        citation: info.sourceCitation || sid,
+        blob: info.sourceBlob || "SRC",
+        items: [],
+        firstX: info.x || 0,
+        firstY: info.y || 0
+      }};
+      sourceGroupById[sid] = g;
+      sourceGroups.push(g);
+    }}
+    g.items.push(id);
+  }});
+
+  var hasAnyMultiSource = sourceGroups.some(function (g) {{ return g.items.length >= 2; }});
+  if (hasAnyMultiSource) {{
+    sourceGroups.forEach(function (g) {{
+      if (g.items.length >= 2) {{
+        var hasSuspect = g.items.some(function (id) {{ return !!DATA.nodes[id].isSuspect; }});
+        expandedSources[g.sid] = !DATA.boardGroupSources || hasSuspect;
+      }}
+    }});
+  }}
+
+  function summarizeSourceGroup(g) {{
+    var total = g.items.length;
+    var ver = 0, susp = 0, todo = 0;
+    var downMap = Object.create(null);
+    var citeCards = Object.create(null);
+    var directSignoff = 0;
+    g.items.forEach(function (id) {{
+      var inf = DATA.nodes[id];
+      if (inf.isSuspect || inf.statusTone === "err") susp++;
+      else if (inf.statusTone === "ok") ver++;
+      else todo++;
+      (inf.downstream || []).forEach(function (d) {{ downMap[d] = true; }});
+      if (inf.statusTone !== "ok") directSignoff++;
+    }});
+    (DATA.sourceEdges || []).forEach(function (se) {{
+      if (g.items.indexOf(se.from) !== -1) citeCards[se.to] = true;
+    }});
+    var tone = "ok", code = "", stateLabel = "verified", badgeTone = "success";
+    if (susp > 0) {{ tone = "err"; code = susp + " SUSP"; stateLabel = susp + " suspect"; badgeTone = "error"; }}
+    else if (todo > 0) {{ tone = "warn"; code = ver + "/" + total + " VER"; stateLabel = ver + "/" + total + " verified"; badgeTone = "warning"; }}
+    var downList = Object.keys(downMap);
+    var blastCards = downList.filter(function (id) {{ return id.indexOf("card:") === 0; }}).length;
+    return {{
+      total: total, ver: ver, susp: susp, todo: todo,
+      tone: tone, code: code, stateLabel: stateLabel, badgeTone: badgeTone,
+      downstream: downList, blastCards: blastCards,
+      citeCount: Object.keys(citeCards).length,
+      directSignoff: directSignoff
+    }};
+  }}
+
+  function updateScrollGroupEdges(sid) {{
+    var meta = scrollGroupMeta[sid];
+    if (!meta || !meta.scrollEl) return;
+    var sc = meta.scrollEl;
+    var st = sc.scrollTop;
+    groupScrollTop[sid] = st;
+    if (meta.frameEl) {{
+      meta.frameEl.classList.toggle("has-scroll-top", st > 2);
+      meta.frameEl.classList.toggle("has-scroll-bottom", st + sc.clientHeight < sc.scrollHeight - 2);
+    }}
+    var minY = meta.bodyTop + 6;
+    var maxY = meta.bodyBottom - 6;
+    var x1 = meta.frameX + meta.frameW;
+    meta.edgePaths.forEach(function (entry) {{
+      var childEl = meta.childEls[entry.from];
+      var itemTop = childEl ? childEl.offsetTop : (SRC_BODY_PAD + entry.idx * (SRC_ITEM_H + SRC_ITEM_GAP));
+      var rawY = meta.bodyTop + itemTop - st + SRC_ITEM_H * 0.5;
+      var clipped = rawY < meta.bodyTop + 2 || rawY > meta.bodyBottom - 2;
+      var y1 = Math.max(minY, Math.min(maxY, rawY));
+      var x2 = entry.toNode.x;
+      var y2 = entry.toNode.y + entry.toNode.h * 0.5;
+      var dx = Math.max(42, (x2 - x1) * 0.45);
+      var d = "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
+              " C " + (x1 + dx).toFixed(1) + " " + y1.toFixed(1) + ", " +
+              (x2 - dx).toFixed(1) + " " + y2.toFixed(1) + ", " +
+              x2.toFixed(1) + " " + y2.toFixed(1);
+      entry.path.setAttribute("d", d);
+      entry.path.classList.toggle("is-clipped-edge", clipped);
+    }});
+  }}
+
+  function layoutSourceStacks() {{
+    if (!hasAnyMultiSource || !nodesWrap || !srcFramesEl || !stackEdgesG) return;
+
+    // Hide static source edges once; dynamic <g id="cb-stack-edges"> renders all Layer -1 wires
+    if (staticEdgesG) {{
+      Array.from(staticEdgesG.querySelectorAll(".edge-source")).forEach(function (p) {{
+        p.style.display = "none";
+      }});
+    }}
+    // Reparent any excerpt nodes currently inside scroll containers back to nodesWrap before rebuilding
+    Array.from(srcFramesEl.querySelectorAll(".cb-node.cb-source")).forEach(function (el) {{
+      el.classList.remove("is-in-scroll");
+      nodesWrap.appendChild(el);
+    }});
+    // Clear previous synthesized stack nodes, group frames, and stack edges
+    Array.from(nodesWrap.querySelectorAll(".cb-src-stack-collapsed")).forEach(function (el) {{
+      el.remove();
+    }});
+    srcFramesEl.innerHTML = "";
+    stackEdgesG.innerHTML = "";
+    activeStackForChild = Object.create(null);
+    scrollGroupMeta = Object.create(null);
+
+    var baseX = sourceGroups.length ? sourceGroups[0].firstX : 72;
+    var curY = sourceGroups.length ? Math.min(sourceGroups[0].firstY, 92) : 92;
+    var geomById = Object.create(null);
+    var dynEdges = [];
+    var edgeSeen = Object.create(null);
+
+    sourceGroups.forEach(function (g) {{
+      var sum = summarizeSourceGroup(g);
+      var hasMulti = g.items.length >= 2;
+      var expanded = !hasMulti || !!expandedSources[g.sid];
+
+      if (hasMulti && !expanded) {{
+        var stackId = "stack:" + g.sid;
+        var rect = {{ x: baseX, y: curY, w: 224, h: 76 }};
+        geomById[stackId] = rect;
+
+        // Hide individual excerpt nodes while folded & derive live/static-safe source href
+        var stackHref = "";
+        g.items.forEach(function (cid) {{
+          activeStackForChild[cid] = stackId;
+          var childEl = nodeById[cid] || nodesWrap.querySelector('[data-id="' + CSS.escape(cid) + '"]');
+          if (childEl) {{
+            if (!stackHref) {{
+              var ca = childEl.querySelector("a.cb-card-link");
+              var rawH = ca ? (ca.getAttribute("href") || "") : "";
+              if (rawH) {{
+                stackHref = rawH.replace(/\/e\/[^/]+\/index\.html$/, "/index.html").replace(/\/e\/[^/]+$/, "");
+              }}
+            }}
+            childEl.classList.remove("is-in-scroll");
+            childEl.hidden = true;
+          }}
+          if (pinnedId === cid) pinnedId = stackId;
+        }});
+        if (!stackHref) stackHref = "/library/" + encodeURIComponent(g.sid);
+
+        // Register stack metadata in DATA.nodes
+        DATA.nodes[stackId] = {{
+          kind: "stack",
+          sourceId: g.sid,
+          sourceCitation: g.citation,
+          slug: g.sid,
+          title: g.citation,
+          state: sum.stateLabel,
+          tone: sum.badgeTone,
+          statusTone: sum.tone,
+          isSuspect: sum.susp > 0,
+          upstream: [],
+          downstream: sum.downstream,
+          blastCards: sum.blastCards,
+          blockers: sum.susp > 0 ? ["Contains suspect excerpt — unfold stack to inspect."] : [],
+          directSignoff: sum.directSignoff,
+          inheritedSignoff: 0,
+          href: stackHref,
+          x: rect.x, y: rect.y, w: rect.w, h: rect.h
+        }};
+
+        var stackEl = document.createElement("div");
+        stackEl.className = "cb-node cb-source cb-src-stack-collapsed st-" + sum.tone + (sum.susp > 0 ? " is-suspect" : "");
+        stackEl.setAttribute("data-id", stackId);
+        stackEl.setAttribute("data-role", "source");
+        stackEl.setAttribute("data-source-id", g.sid);
+        stackEl.style.left = rect.x.toFixed(1) + "px";
+        stackEl.style.top = rect.y.toFixed(1) + "px";
+        stackEl.style.width = rect.w.toFixed(1) + "px";
+        stackEl.style.height = rect.h.toFixed(1) + "px";
+        stackEl.innerHTML =
+          '<div class="slot-top">' +
+            '<span class="slot-top-left">' +
+              '<button type="button" class="cb-stack-chev" data-toggle-stack="' + escHtml(g.sid) + '" title="Expand ' + sum.total + ' excerpts" aria-label="Expand excerpts">' + chevSvg() + '</button>' +
+              '<span class="c-kind is-src">SRC &middot; ' + escHtml(g.blob) + '</span>' +
+            '</span>' +
+            '<span class="slot-status-wrap">' + statusChipHtml(sum.tone, sum.code) + '</span>' +
+          '</div>' +
+          '<a class="cb-card-link slot-title-1" style="padding-left:19px">' + escHtml(g.citation) + '</a>' +
+          '<div class="slot-foot" style="padding-left:19px">' +
+            '<span class="slot-foot-left mono t-sub">' + sum.total + ' excerpts &middot; click &rsaquo;</span>' +
+            '<span class="slot-foot-right mono t-sub">' + sum.citeCount + (sum.citeCount === 1 ? ' use' : ' uses') + '</span>' +
+          '</div>';
+        var stackLink = stackEl.querySelector("a.cb-card-link");
+        if (stackLink) stackLink.setAttribute("href", stackHref);
+        nodesWrap.appendChild(stackEl);
+        bindNodeInteractions(stackEl);
+
+        // Deduplicated stack edges
+        (DATA.sourceEdges || []).forEach(function (se) {{
+          if (g.items.indexOf(se.from) === -1) return;
+          var key = stackId + "->" + se.to;
+          if (edgeSeen[key]) return;
+          edgeSeen[key] = true;
+          var sev = sum.tone === "err" ? "edge-blocker" : (sum.tone === "warn" ? "edge-warn" : (sum.tone === "ok" ? "edge-clean" : "edge-muted"));
+          dynEdges.push({{ from: stackId, to: se.to, severity: sev, isSuspect: sum.susp > 0, groupSid: null }});
+        }});
+
+        curY += rect.h + 18;
+      }} else if (hasMulti) {{
+        // Expanded paper group frame (scrollable above MAX_VISIBLE_EXCERPTS with live-bending edges)
+        var frameTop = curY;
+        var naturalBodyH = g.items.length * SRC_ITEM_H + Math.max(0, g.items.length - 1) * SRC_ITEM_GAP + SRC_BODY_PAD * 2;
+        var maxBodyH = MAX_VISIBLE_EXCERPTS * SRC_ITEM_H + (MAX_VISIBLE_EXCERPTS - 1) * SRC_ITEM_GAP + SRC_BODY_PAD * 2;
+        var isScrollable = g.items.length > MAX_VISIBLE_EXCERPTS;
+        var bodyH = isScrollable ? maxBodyH : naturalBodyH;
+        var frameH = SRC_BAR_H + bodyH;
+
+        var frameEl = document.createElement("div");
+        frameEl.className = "cb-src-group-frame st-" + sum.tone + (sum.susp > 0 ? " has-suspect" : "") + (isScrollable ? " is-scrollable" : "");
+        frameEl.setAttribute("data-source-id", g.sid);
+        frameEl.style.left = baseX.toFixed(1) + "px";
+        frameEl.style.top = frameTop.toFixed(1) + "px";
+        frameEl.style.width = SRC_FRAME_W.toFixed(1) + "px";
+        frameEl.style.height = frameH.toFixed(1) + "px";
+        frameEl.innerHTML =
+          '<div class="cb-src-group-bar" data-toggle-stack="' + escHtml(g.sid) + '" title="Collapse ' + escHtml(g.citation) + '">' +
+            '<span class="cb-src-group-bar-left">' +
+              '<span class="cb-stack-chev is-open">' + chevSvg() + '</span>' +
+              '<span class="cb-src-group-name">' + escHtml(g.citation) + '</span>' +
+            '</span>' +
+            statusChipHtml(sum.tone, sum.code) +
+          '</div>' +
+          '<div class="cb-src-group-scroll" style="height:' + bodyH.toFixed(1) + 'px"></div>';
+        var scrollEl = frameEl.querySelector(".cb-src-group-scroll");
+        var childEls = Object.create(null);
+        var idxById = Object.create(null);
+        var firstSuspectEl = null;
+
+        g.items.forEach(function (cid, idx) {{
+          idxById[cid] = idx;
+          var childEl = nodeById[cid] || nodesWrap.querySelector('[data-id="' + CSS.escape(cid) + '"]');
+          if (childEl) {{
+            childEl.hidden = false;
+            childEl.classList.add("is-in-scroll");
+            childEl.style.left = "";
+            childEl.style.top = "";
+            childEl.style.width = "";
+            childEl.style.height = "";
+            scrollEl.appendChild(childEl);
+            childEls[cid] = childEl;
+            if (!firstSuspectEl && childEl.classList.contains("is-suspect")) firstSuspectEl = childEl;
+          }}
+          var estY = frameTop + SRC_BAR_H + SRC_BODY_PAD + idx * (SRC_ITEM_H + SRC_ITEM_GAP);
+          geomById[cid] = {{ x: baseX, y: estY, w: SRC_FRAME_W, h: SRC_ITEM_H }};
+          if (DATA.nodes[cid]) {{
+            DATA.nodes[cid].x = baseX;
+            DATA.nodes[cid].y = estY;
+            DATA.nodes[cid].w = SRC_FRAME_W;
+            DATA.nodes[cid].h = SRC_ITEM_H;
+          }}
+        }});
+
+        srcFramesEl.appendChild(frameEl);
+        if (typeof groupScrollTop[g.sid] === "number") {{
+          scrollEl.scrollTop = groupScrollTop[g.sid];
+        }} else if (firstSuspectEl && isScrollable) {{
+          scrollEl.scrollTop = Math.max(0, firstSuspectEl.offsetTop - SRC_BODY_PAD);
+        }}
+
+        var meta = {{
+          sid: g.sid,
+          frameEl: frameEl,
+          scrollEl: scrollEl,
+          frameX: baseX,
+          frameY: frameTop,
+          frameW: SRC_FRAME_W,
+          frameH: frameH,
+          bodyTop: frameTop + SRC_BAR_H,
+          bodyBottom: frameTop + frameH,
+          childEls: childEls,
+          idxById: idxById,
+          edgePaths: []
+        }};
+        scrollGroupMeta[g.sid] = meta;
+
+        var scrollRaf = 0;
+        scrollEl.addEventListener("scroll", function () {{
+          if (scrollRaf) return;
+          scrollRaf = window.requestAnimationFrame(function () {{
+            scrollRaf = 0;
+            updateScrollGroupEdges(g.sid);
+          }});
+        }}, {{ passive: true }});
+
+        if (pinnedId === "stack:" + g.sid) pinnedId = g.items[0] || null;
+
+        (DATA.sourceEdges || []).forEach(function (se) {{
+          if (g.items.indexOf(se.from) === -1) return;
+          dynEdges.push({{
+            from: se.from,
+            to: se.to,
+            severity: se.severity,
+            isSuspect: se.isSuspect,
+            groupSid: g.sid
+          }});
+        }});
+        curY = frameTop + frameH + 14;
+      }} else {{
+        // Single-excerpt source renders directly as a slip
+        var cid = g.items[0];
+        var childEl = nodeById[cid] || nodesWrap.querySelector('[data-id="' + CSS.escape(cid) + '"]');
+        var rect = {{ x: baseX, y: curY, w: 224, h: 68 }};
+        geomById[cid] = rect;
+        if (childEl) {{
+          childEl.classList.remove("is-in-scroll");
+          childEl.hidden = false;
+          childEl.style.left = rect.x.toFixed(1) + "px";
+          childEl.style.top = rect.y.toFixed(1) + "px";
+          childEl.style.width = rect.w.toFixed(1) + "px";
+          childEl.style.height = rect.h.toFixed(1) + "px";
+        }}
+        if (DATA.nodes[cid]) {{
+          DATA.nodes[cid].x = rect.x;
+          DATA.nodes[cid].y = rect.y;
+          DATA.nodes[cid].w = rect.w;
+          DATA.nodes[cid].h = rect.h;
+        }}
+        (DATA.sourceEdges || []).forEach(function (se) {{
+          if (se.from === cid) dynEdges.push({{ from: se.from, to: se.to, severity: se.severity, isSuspect: se.isSuspect, groupSid: null }});
+        }});
+        curY += rect.h + 14;
+      }}
+    }});
+
+    // Render live SVG Bézier curves in stage coordinates
+    var svgNS = "http://www.w3.org/2000/svg";
+    dynEdges.forEach(function (se) {{
+      var a = geomById[se.from];
+      var b = DATA.nodes[se.to];
+      if (!a || !b) return;
+      var x1 = a.x + a.w, y1 = a.y + a.h * 0.5;
+      var x2 = b.x, y2 = b.y + b.h * 0.5;
+      var dx = Math.max(42, (x2 - x1) * 0.45);
+      var d = "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
+              " C " + (x1 + dx).toFixed(1) + " " + y1.toFixed(1) + ", " +
+              (x2 - dx).toFixed(1) + " " + y2.toFixed(1) + ", " +
+              x2.toFixed(1) + " " + y2.toFixed(1);
+      var p = document.createElementNS(svgNS, "path");
+      var cls = "cb-edge " + se.severity + " edge-source" + (se.isSuspect ? " edge-suspect-source" : "");
+      var marker = se.severity === "edge-blocker" ? "url(#cb-arr-blocker)"
+                 : (se.severity === "edge-clean" ? "url(#cb-arr-clean)"
+                 : (se.severity === "edge-warn" ? "url(#cb-arr-warn)" : "url(#cb-arr-muted)"));
+      p.setAttribute("class", cls);
+      p.setAttribute("data-from", se.from);
+      p.setAttribute("data-to", se.to);
+      p.setAttribute("d", d);
+      p.setAttribute("marker-end", marker);
+      stackEdgesG.appendChild(p);
+      if (se.groupSid && scrollGroupMeta[se.groupSid]) {{
+        var gm = scrollGroupMeta[se.groupSid];
+        gm.edgePaths.push({{ path: p, from: se.from, toNode: b, idx: gm.idxById[se.from] || 0 }});
+      }}
+    }});
+
+    // Sync initial curved edge endpoints & top/bottom scroll shadow indicators
+    Object.keys(scrollGroupMeta).forEach(function (sid) {{
+      updateScrollGroupEdges(sid);
+    }});
+
+    // Expand stage height if unfolded stacks exceed base height and sync live allBounds
+    var nextH = Math.max(baseStageH, curY + 96);
+    stage.style.height = nextH.toFixed(1) + "px";
+    if (svgEl) {{
+      var sw = parseFloat(svgEl.getAttribute("width")) || 800;
+      svgEl.setAttribute("height", nextH.toFixed(1));
+      svgEl.setAttribute("viewBox", "0 0 " + sw.toFixed(1) + " " + nextH.toFixed(1));
+    }}
+    if (DATA.allBounds && DATA.cardBounds) {{
+      var minSrcY = sourceGroups.length ? Math.min(sourceGroups[0].firstY, 92) : DATA.cardBounds.minY;
+      DATA.allBounds.minY = Math.min(DATA.cardBounds.minY, minSrcY);
+      DATA.allBounds.maxY = Math.max(DATA.cardBounds.maxY, curY + 24);
+    }}
+
+    // Bind stack toggle buttons
+    stage.querySelectorAll("[data-toggle-stack]").forEach(function (btn) {{
+      if (btn.getAttribute("data-stack-bound") === "1") return;
+      btn.setAttribute("data-stack-bound", "1");
+      btn.addEventListener("click", function (ev) {{
+        ev.stopPropagation();
+        ev.preventDefault();
+        var sid = btn.getAttribute("data-toggle-stack");
+        if (!sid) return;
+        expandedSources[sid] = !expandedSources[sid];
+        layoutSourceStacks();
+        renderHighlight();
+      }});
+    }});
+
+    refreshNodeAndEdgeIndex();
+  }}
+
+  if (hasAnyMultiSource) {{
+    layoutSourceStacks();
+  }}
+
+  // ---- Inline Expandable KaTeX Preview Drawer ----
+  function previewUrlForNode(id, info) {{
+    if (!info) return null;
+    if (info.kind === "card") {{
+      return "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/preview-drawer";
+    }}
+    if (info.kind === "source" && info.sourceId && info.excerptSlug) {{
+      return "/library/" + encodeURIComponent(info.sourceId) + "/e/" + encodeURIComponent(info.excerptSlug) + "/preview-drawer";
+    }}
+    if ((info.kind === "source" || info.kind === "stack") && (info.sourceId || info.slug)) {{
+      return "/library/" + encodeURIComponent(info.sourceId || info.slug) + "/preview-drawer";
+    }}
+    return null;
+  }}
+
+  function renderEmptyPreview() {{
+    if (!previewDrawer) return;
+    previewLoadedId = null;
+    previewDrawer.innerHTML =
+      '<div class="cb-preview-math-col small muted">Select a card, paper stack, or excerpt to preview its statement and proof here.</div>' +
+      '<div class="cb-preview-ctx-col"><div class="cb-prev-sec-lbl mono">ATTENTION &amp; CONTEXT</div><div class="small muted">No node selected.</div></div>';
+  }}
+
+  function setPreviewOpen(open) {{
+    if (!previewDrawer || !previewBtn) return;
+    previewOpen = !!open;
+    previewDrawer.hidden = !previewOpen;
+    previewDrawer.classList.toggle("is-open", previewOpen);
+    previewBtn.setAttribute("aria-expanded", previewOpen ? "true" : "false");
+    previewBtn.classList.toggle("is-on", previewOpen);
+    if (previewOpen) {{
+      previewDrawer.style.height = previewH + "px";
+      if (pinnedId) loadPreviewForNode(pinnedId);
+      else renderEmptyPreview();
+    }}
+  }}
+
+  function loadPreviewForNode(id) {{
+    if (!previewDrawer || !id || !DATA.nodes[id]) return;
+    var url = previewUrlForNode(id, DATA.nodes[id]);
+    if (!url) return;
+    if (previewLoadedId === id && previewCache[id]) return;
+    if (previewCache[id]) {{
+      previewLoadedId = id;
+      previewDrawer.innerHTML = previewCache[id];
+      if (typeof renderAutocrankMath === "function") renderAutocrankMath(previewDrawer);
+      return;
+    }}
+    previewLoadedId = id;
+    previewDrawer.innerHTML = '<div class="cb-preview-math-col small muted">Loading preview&hellip;</div><div class="cb-preview-ctx-col"></div>';
+    fetch(url, {{ cache: "no-store" }})
+      .then(function (r) {{ if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); }})
+      .then(function (html) {{
+        previewCache[id] = html;
+        if (previewLoadedId !== id || !previewOpen) return;
+        previewDrawer.innerHTML = html;
+        if (typeof renderAutocrankMath === "function") renderAutocrankMath(previewDrawer);
+      }})
+      .catch(function () {{
+        if (previewLoadedId !== id) return;
+        previewDrawer.innerHTML = '<div class="cb-preview-math-col small muted">Preview unavailable.</div><div class="cb-preview-ctx-col"></div>';
+      }});
+  }}
+
+  if (previewBtn) {{
+    previewBtn.addEventListener("click", function () {{
+      setPreviewOpen(!previewOpen);
+    }});
+  }}
+
+  if (previewDrawer) {{
+    previewDrawer.addEventListener("click", function (ev) {{
+      var jump = ev.target && ev.target.closest ? ev.target.closest("[data-cb-jump]") : null;
+      if (!jump) return;
+      ev.preventDefault();
+      var targetId = jump.getAttribute("data-cb-jump");
+      if (targetId) focusNode(targetId);
+    }});
+  }}
+
+  if (drawerSash && previewDrawer) {{
+    var dDrag = false, dStartY = 0, dStartH = 0;
+    drawerSash.addEventListener("mousedown", function (ev) {{
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      dDrag = true;
+      dStartY = ev.clientY;
+      dStartH = previewOpen ? previewDrawer.getBoundingClientRect().height : 0;
+      drawerSash.classList.add("is-active");
+      document.body.style.cursor = "row-resize";
+      document.body.style.userSelect = "none";
+      if (!previewOpen) {{
+        setPreviewOpen(true);
+      }}
+    }});
+    window.addEventListener("mousemove", function (ev) {{
+      if (!dDrag) return;
+      var maxH = Math.max(180, Math.min(460, window.innerHeight - 240));
+      var nextH = Math.max(60, Math.min(maxH, dStartH + (dStartY - ev.clientY)));
+      previewDrawer.style.height = nextH + "px";
+      previewH = Math.round(nextH);
+    }});
+    window.addEventListener("mouseup", function () {{
+      if (!dDrag) return;
+      dDrag = false;
+      drawerSash.classList.remove("is-active");
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      if (previewH < 90) {{
+        previewH = 220;
+        setPreviewOpen(false);
+      }} else {{
+        previewH = Math.max(120, previewH);
+        previewDrawer.style.height = previewH + "px";
+        setPreviewOpen(true);
+        try {{ localStorage.setItem("autocrank_board_preview_h", String(previewH)); }} catch (e) {{}}
+      }}
+    }});
+    drawerSash.addEventListener("dblclick", function () {{
+      setPreviewOpen(!previewOpen);
+    }});
+  }}
 
   function syncInspActions(info) {{
     var totalSignoff = info ? ((info.directSignoff || 0) + (info.inheritedSignoff || 0)) : 0;
@@ -1276,7 +2338,6 @@ pub fn render_graph_page(
     if (inspSignoffBtn) {{
       if (hasSignoff) {{
         inspSignoffBtn.hidden = false;
-        inspSignoffBtn.classList.toggle("primary", signoffPrimary);
         if (totalSignoff > 0) {{
           inspSignoffBtn.textContent = (signoffPrimary ? "Review excerpts (" : "Excerpts (") + totalSignoff + ")";
         }} else {{
@@ -1284,11 +2345,7 @@ pub fn render_graph_page(
         }}
       }} else {{
         inspSignoffBtn.hidden = true;
-        inspSignoffBtn.classList.remove("primary");
       }}
-    }}
-    if (inspOpen) {{
-      inspOpen.classList.toggle("primary", !signoffPrimary);
     }}
 
     if (!inspRefWrap || !DATA.liveRef) return;
@@ -1457,42 +2514,43 @@ pub fn render_graph_page(
     fitBounds(b, 1.15);
   }}
 
-  function fitNodeSubset(els, maxScale) {{
-    if (!els || !els.length) {{ fitBoard(); return; }}
-    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    els.forEach(function (el) {{
-      var x = parseFloat(el.style.left) || 0;
-      var y = parseFloat(el.style.top) || 0;
-      var w = parseFloat(el.style.width) || 248;
-      var h = parseFloat(el.style.height) || 92;
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (x + w > maxX) maxX = x + w;
-      if (y + h > maxY) maxY = y + h;
-    }});
-    fitBounds({{ minX: minX - 24, minY: minY - 24, maxX: maxX + 24, maxY: maxY + 24 }}, maxScale || 1.05);
-  }}
-
   function focusNode(id) {{
-    var el = nodeById[id];
-    if (!el) return;
     var info = DATA.nodes[id];
-    if (info && info.kind === "source" && !showSources && sourcesBtn) {{
+    if (!info) return;
+    // Unfold parent paper stack if targeting an excerpt inside a collapsed stack
+    if (info.kind === "source" && activeStackForChild[id] && info.sourceId) {{
+      expandedSources[info.sourceId] = true;
+      layoutSourceStacks();
+    }}
+    if ((info.kind === "source" || info.kind === "stack") && !showSources && sourcesBtn) {{
       showSources = true;
       vp.setAttribute("data-show-sources", "1");
       vp.setAttribute("data-peek-sources", "0");
       sourcesBtn.setAttribute("aria-pressed", "true");
-      sourcesBtn.classList.add("primary");
+      sourcesBtn.classList.add("is-on");
     }}
+    var el = nodeById[id];
+    if (!el) return;
     pinnedId = id;
     frontierOnly = false;
-    signoffOnly = false;
-    if (frontierBtn) {{ frontierBtn.setAttribute("aria-pressed", "false"); frontierBtn.classList.remove("primary"); }}
-    if (signoffBtn) {{ signoffBtn.setAttribute("aria-pressed", "false"); signoffBtn.classList.remove("primary"); }}
+    if (frontierBtn) {{ frontierBtn.setAttribute("aria-pressed", "false"); frontierBtn.classList.remove("is-on"); }}
     renderHighlight();
+    if (previewOpen) loadPreviewForNode(id);
     var r = vp.getBoundingClientRect();
-    var x = (parseFloat(el.style.left) || 0) + (parseFloat(el.style.width) || 248) * 0.5;
-    var y = (parseFloat(el.style.top) || 0) + (parseFloat(el.style.height) || 92) * 0.5;
+    var x = 0, y = 0;
+    if (el.classList.contains("is-in-scroll") && info.sourceId && scrollGroupMeta[info.sourceId]) {{
+      var gm = scrollGroupMeta[info.sourceId];
+      var sc = gm.scrollEl;
+      if (sc && sc.scrollHeight > sc.clientHeight) {{
+        sc.scrollTop = Math.max(0, el.offsetTop - (sc.clientHeight - SRC_ITEM_H) * 0.5);
+        updateScrollGroupEdges(info.sourceId);
+      }}
+      x = gm.frameX + gm.frameW * 0.5;
+      y = gm.bodyTop + el.offsetTop - (sc ? sc.scrollTop : 0) + SRC_ITEM_H * 0.5;
+    }} else {{
+      x = (parseFloat(el.style.left) || 0) + (parseFloat(el.style.width) || 248) * 0.5;
+      y = (parseFloat(el.style.top) || 0) + (parseFloat(el.style.height) || 92) * 0.5;
+    }}
     scale = Math.max(scale, 0.92);
     tx = r.width * 0.5 - x * scale;
     ty = r.height * 0.5 - y * scale;
@@ -1509,17 +2567,14 @@ pub fn render_graph_page(
   }}
 
   function renderHighlight() {{
-    if (signoffAllBtn) {{
-      signoffAllBtn.hidden = !signoffOnly;
-    }}
     if (frontierPeek) {{
       nodeEls.forEach(function (el) {{
         var isF = el.classList.contains("is-frontier");
-        el.classList.remove("is-selected", "cone-up", "cone-down");
+        el.classList.remove("is-selected", "cone-up", "cone-down", "cone-direct", "cone-trans");
         el.classList.toggle("is-dim", !isF);
       }});
       edgeEls.forEach(function (el) {{
-        el.classList.remove("is-lit");
+        el.classList.remove("is-lit", "is-direct", "is-trans");
         el.classList.add("is-dim");
       }});
       return;
@@ -1529,17 +2584,32 @@ pub fn render_graph_page(
       var info = DATA.nodes[activeId];
       var upSet = Object.create(null);
       var downSet = Object.create(null);
-      info.upstream.forEach(function (x) {{ upSet[x] = true; }});
-      info.downstream.forEach(function (x) {{ downSet[x] = true; }});
+      var directSet = Object.create(null);
+      (info.upstream || []).forEach(function (x) {{
+        upSet[x] = true;
+        if (activeStackForChild[x]) upSet[activeStackForChild[x]] = true;
+      }});
+      (info.downstream || []).forEach(function (x) {{
+        downSet[x] = true;
+      }});
+      edgeEls.forEach(function (el) {{
+        var f = el.getAttribute("data-from");
+        var t = el.getAttribute("data-to");
+        if (f === activeId) directSet[t] = true;
+        if (t === activeId) directSet[f] = true;
+      }});
 
       nodeEls.forEach(function (el) {{
         var id = el.getAttribute("data-id");
         var isSel = id === activeId;
         var isUp = !!upSet[id];
         var isDown = !!downSet[id];
+        var inCone = !isSel && (isUp || isDown);
         el.classList.toggle("is-selected", isSel);
         el.classList.toggle("cone-up", isUp);
         el.classList.toggle("cone-down", isDown);
+        el.classList.toggle("cone-direct", inCone && !!directSet[id]);
+        el.classList.toggle("cone-trans", inCone && !directSet[id]);
         el.classList.toggle("is-dim", !(isSel || isUp || isDown));
       }});
       edgeEls.forEach(function (el) {{
@@ -1548,7 +2618,10 @@ pub fn render_graph_page(
         var inUp = (upSet[f] || f === activeId) && (upSet[t] || t === activeId) && (t === activeId || upSet[t]);
         var inDown = (downSet[f] || f === activeId) && (downSet[t] || t === activeId) && (f === activeId || downSet[f]);
         var lit = inUp || inDown;
+        var isDirect = lit && (f === activeId || t === activeId);
         el.classList.toggle("is-lit", lit);
+        el.classList.toggle("is-direct", isDirect);
+        el.classList.toggle("is-trans", lit && !isDirect);
         el.classList.toggle("is-dim", !lit);
       }});
 
@@ -1559,7 +2632,7 @@ pub fn render_graph_page(
       inspTitle.textContent = info.title;
       inspTitle.setAttribute("title", info.title);
       inspRef.textContent = info.kind === "card" ? (info.thread + "/" + info.slug + " · " + info.hash) : info.slug;
-      inspCounts.textContent = "Upstream: " + info.upstream.length + " · Blast radius: " + info.blastCards + (info.blastCards === 1 ? " card" : " cards");
+      inspCounts.textContent = "Upstream: " + (info.upstream ? info.upstream.length : 0) + " · Blast radius: " + info.blastCards + (info.blastCards === 1 ? " card" : " cards");
       if (info.blockers && info.blockers.length > 0) {{
         inspBlockers.className = "cb-insp-blockers cb-insp-err";
         var firstB = info.blockers[0] || "";
@@ -1582,35 +2655,21 @@ pub fn render_graph_page(
         inspBlockers.textContent = "No active blockers.";
       }}
       inspBlockers.setAttribute("title", inspBlockers.textContent);
-      var linkEl = nodeById[activeId] && nodeById[activeId].querySelector("a.cb-card-link");
-      if (linkEl) {{
-        var href = linkEl.getAttribute("href");
+      var href = info.href || (nodeById[activeId] && nodeById[activeId].querySelector("a.cb-card-link") && nodeById[activeId].querySelector("a.cb-card-link").getAttribute("href"));
+      if (href) {{
         inspTitle.setAttribute("href", href);
         inspOpen.setAttribute("href", href);
-        inspOpen.textContent = info.kind === "source" ? "Open source →" : "Open card →";
+        inspOpen.textContent = info.kind === "card" ? "Open card →" : "Open source →";
       }}
       syncInspActions(info);
     }} else if (frontierOnly) {{
       nodeEls.forEach(function (el) {{
         var isF = el.classList.contains("is-frontier");
-        el.classList.remove("is-selected", "cone-up", "cone-down");
+        el.classList.remove("is-selected", "cone-up", "cone-down", "cone-direct", "cone-trans");
         el.classList.toggle("is-dim", !isF);
       }});
       edgeEls.forEach(function (el) {{
-        el.classList.remove("is-lit");
-        el.classList.add("is-dim");
-      }});
-      inspLegend.hidden = false;
-      inspDetail.hidden = true;
-      syncInspActions(null);
-    }} else if (signoffOnly) {{
-      nodeEls.forEach(function (el) {{
-        var isS = el.classList.contains("is-signoff");
-        el.classList.remove("is-selected", "cone-up", "cone-down");
-        el.classList.toggle("is-dim", !isS);
-      }});
-      edgeEls.forEach(function (el) {{
-        el.classList.remove("is-lit");
+        el.classList.remove("is-lit", "is-direct", "is-trans");
         el.classList.add("is-dim");
       }});
       inspLegend.hidden = false;
@@ -1618,10 +2677,10 @@ pub fn render_graph_page(
       syncInspActions(null);
     }} else {{
       nodeEls.forEach(function (el) {{
-        el.classList.remove("is-selected", "cone-up", "cone-down", "is-dim");
+        el.classList.remove("is-selected", "cone-up", "cone-down", "cone-direct", "cone-trans", "is-dim");
       }});
       edgeEls.forEach(function (el) {{
-        el.classList.remove("is-lit", "is-dim");
+        el.classList.remove("is-lit", "is-direct", "is-trans", "is-dim");
       }});
       inspLegend.hidden = false;
       inspDetail.hidden = true;
@@ -1736,41 +2795,11 @@ pub fn render_graph_page(
     }}
   }}
 
-  nodeEls.forEach(function (el) {{
-    var id = el.getAttribute("data-id");
-    el.addEventListener("mouseenter", function () {{
-      if (!pinnedId) {{ hoveredId = id; renderHighlight(); }}
-    }});
-    el.addEventListener("mouseleave", function () {{
-      if (!pinnedId && hoveredId === id) {{ hoveredId = null; renderHighlight(); }}
-    }});
-    el.addEventListener("click", function (ev) {{
-      ev.stopPropagation();
-      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-      if (ev.target && ev.target.closest && ev.target.closest("a.cb-card-link")) {{
-        if (ev.shiftKey) {{
-          ev.preventDefault();
-          var href = ev.target.closest("a.cb-card-link").getAttribute("href");
-          if (href) window.location = href;
-        }}
-        return;
-      }}
-      ev.preventDefault();
-      pinnedId = (pinnedId === id) ? null : id;
-      renderHighlight();
-    }});
-    el.addEventListener("dblclick", function (ev) {{
-      ev.stopPropagation();
-      var a = el.querySelector("a.cb-card-link");
-      if (a) window.location = a.getAttribute("href");
-    }});
-  }});
-
   // Pan on drag
   var dragging = false, startX = 0, startY = 0, origTx = 0, origTy = 0, moved = false;
   vp.addEventListener("mousedown", function (ev) {{
     if (ev.button !== 0) return;
-    if (ev.target.closest && ev.target.closest(".cb-node")) return;
+    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame"))) return;
     dragging = true; moved = false;
     startX = ev.clientX; startY = ev.clientY;
     origTx = tx; origTy = ty;
@@ -1788,14 +2817,23 @@ pub fn render_graph_page(
     dragging = false;
     vp.classList.remove("is-panning");
   }});
-  vp.addEventListener("click", function () {{
-    if (!moved && pinnedId) {{ pinnedId = null; hoveredId = null; renderHighlight(); }}
+  vp.addEventListener("click", function (ev) {{
+    if (ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame"))) return;
+    if (!moved && pinnedId) {{
+      pinnedId = null;
+      hoveredId = null;
+      if (previewOpen) renderEmptyPreview();
+      renderHighlight();
+    }}
   }});
   vp.addEventListener("dblclick", function (ev) {{
-    if (ev.target.closest && ev.target.closest(".cb-node")) return;
+    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame"))) return;
     fitBoard();
   }});
   vp.addEventListener("wheel", function (ev) {{
+    if (ev.target.closest && ev.target.closest(".cb-canvas-hud")) return;
+    var scrollBox = ev.target.closest && ev.target.closest(".cb-src-group-scroll");
+    if (scrollBox && scrollBox.scrollHeight > scrollBox.clientHeight + 1) return;
     ev.preventDefault();
     var r = vp.getBoundingClientRect();
     var factor = ev.deltaY < 0 ? 1.12 : 0.89;
@@ -1808,7 +2846,6 @@ pub fn render_graph_page(
   if (zIn) zIn.addEventListener("click", function () {{ var r = vp.getBoundingClientRect(); zoomAt(1.2, r.width * 0.5, r.height * 0.5); }});
   if (zOut) zOut.addEventListener("click", function () {{ var r = vp.getBoundingClientRect(); zoomAt(0.82, r.width * 0.5, r.height * 0.5); }});
   if (zFit) zFit.addEventListener("click", fitBoard);
-  if (inspClear) inspClear.addEventListener("click", function () {{ pinnedId = null; hoveredId = null; renderHighlight(); }});
   if (inspRefBtn && inspDriver) {{
     inspRefBtn.addEventListener("click", function () {{
       var activeId = pinnedId || hoveredId;
@@ -1875,44 +2912,16 @@ pub fn render_graph_page(
       openSignoffModal(url, "Human sign-off — " + info.title);
     }});
   }}
-  if (signoffAllBtn) {{
-    signoffAllBtn.addEventListener("click", function () {{
-      openSignoffModal(DATA.signoffScopeUrl, "Human sign-off queue");
-    }});
-  }}
   if (frontierBtn) frontierBtn.addEventListener("click", function () {{
     frontierOnly = !frontierOnly;
-    if (frontierOnly) {{
-      signoffOnly = false;
-      if (signoffBtn) {{ signoffBtn.setAttribute("aria-pressed", "false"); signoffBtn.classList.remove("primary"); }}
-    }}
     pinnedId = null;
+    if (previewOpen) renderEmptyPreview();
     frontierBtn.setAttribute("aria-pressed", frontierOnly ? "true" : "false");
-    frontierBtn.classList.toggle("primary", frontierOnly);
+    frontierBtn.classList.toggle("is-on", frontierOnly);
     renderHighlight();
-    if (frontierOnly) {{
-      var fEls = nodeEls.filter(function (el) {{ return el.classList.contains("is-frontier"); }});
-      if (fEls.length) fitNodeSubset(fEls, 1.0);
-    }} else {{
-      fitBoard();
-    }}
   }});
   if (signoffBtn) signoffBtn.addEventListener("click", function () {{
-    signoffOnly = !signoffOnly;
-    if (signoffOnly) {{
-      frontierOnly = false;
-      if (frontierBtn) {{ frontierBtn.setAttribute("aria-pressed", "false"); frontierBtn.classList.remove("primary"); }}
-    }}
-    pinnedId = null;
-    signoffBtn.setAttribute("aria-pressed", signoffOnly ? "true" : "false");
-    signoffBtn.classList.toggle("primary", signoffOnly);
-    renderHighlight();
-    if (signoffOnly) {{
-      var sEls = nodeEls.filter(function (el) {{ return el.classList.contains("is-signoff"); }});
-      if (sEls.length) fitNodeSubset(sEls, 1.0);
-    }} else {{
-      fitBoard();
-    }}
+    openSignoffModal(DATA.signoffScopeUrl, "Human sign-off queue");
   }});
   var findInput = document.getElementById("cb-find");
   if (findInput) {{
@@ -1950,8 +2959,7 @@ pub fn render_graph_page(
     vp.setAttribute("data-show-sources", showSources ? "1" : "0");
     vp.setAttribute("data-peek-sources", "0");
     sourcesBtn.setAttribute("aria-pressed", showSources ? "true" : "false");
-    sourcesBtn.classList.toggle("primary", showSources);
-    fitBoard();
+    sourcesBtn.classList.toggle("is-on", showSources);
   }});
 
   function clearModifierPeeks() {{
@@ -1982,8 +2990,22 @@ pub fn render_graph_page(
       renderHighlight();
     }}
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    if (ev.key === "Escape" && pinnedId) {{ pinnedId = null; hoveredId = null; renderHighlight(); }}
-    else if (ev.key === "0") {{ fitBoard(); }}
+    if (ev.key === " " && !(ev.target && /BUTTON|A/.test(ev.target.tagName))) {{
+      if (previewBtn) {{
+        ev.preventDefault();
+        if (!pinnedId && hoveredId) {{ pinnedId = hoveredId; renderHighlight(); }}
+        setPreviewOpen(!previewOpen);
+      }}
+    }} else if (ev.key === "Escape") {{
+      if (pinnedId) {{
+        pinnedId = null;
+        hoveredId = null;
+        if (previewOpen) renderEmptyPreview();
+        renderHighlight();
+      }} else if (previewOpen) {{
+        setPreviewOpen(false);
+      }}
+    }} else if (ev.key === "0") {{ fitBoard(); }}
     else if (ev.key === "/") {{ if (findInput) {{ ev.preventDefault(); findInput.focus(); findInput.select(); }} }}
     else if (ev.key === "f" || ev.key === "F") {{ if (frontierBtn) frontierBtn.click(); }}
     else if (ev.key === "v" || ev.key === "V") {{ if (signoffBtn) signoffBtn.click(); }}
@@ -1999,7 +3021,7 @@ pub fn render_graph_page(
   }});
   window.addEventListener("blur", clearModifierPeeks);
 
-  fitBoard();
+  var restoredPreviewPref = null;
   try {{
     var rawRestore = sessionStorage.getItem(RESTORE_KEY);
     if (rawRestore) {{
@@ -2009,8 +3031,7 @@ pub fn render_graph_page(
         showSources = true;
         vp.setAttribute("data-show-sources", "1");
         sourcesBtn.setAttribute("aria-pressed", "true");
-        sourcesBtn.classList.add("primary");
-        fitBoard();
+        sourcesBtn.classList.add("is-on");
       }}
       if (st && st.pinnedId && DATA.nodes[st.pinnedId]) {{
         pinnedId = st.pinnedId;
@@ -2018,16 +3039,18 @@ pub fn render_graph_page(
       }} else if (st && st.frontierOnly && frontierBtn) {{
         frontierOnly = true;
         frontierBtn.setAttribute("aria-pressed", "true");
-        frontierBtn.classList.add("primary");
+        frontierBtn.classList.add("is-on");
         renderHighlight();
-      }} else if (st && st.signoffOnly && signoffBtn) {{
-        signoffOnly = true;
-        signoffBtn.setAttribute("aria-pressed", "true");
-        signoffBtn.classList.add("primary");
-        renderHighlight();
+      }}
+      if (st && typeof st.previewOpen === "boolean") {{
+        restoredPreviewPref = st.previewOpen;
       }}
     }}
   }} catch (e) {{}}
+  if (restoredPreviewPref === true || (restoredPreviewPref === null && DATA.boardPreviewDefaultOpen)) {{
+    setPreviewOpen(true);
+  }}
+  fitBoard();
   // ---- Single-wave Swarm the Frontier UI controller ----
   var swarmBtn = document.getElementById("cb-swarm-btn");
   var swarmModal = document.getElementById("cb-swarm-modal");
