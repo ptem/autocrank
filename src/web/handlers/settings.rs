@@ -1,9 +1,9 @@
 use crate::drivers::DriverConfig;
 use crate::model::{EffortLevel, VerificationMode};
 use crate::settings::{
-    ColorScheme, EditorDefault, LocalSettingsFile, PreviewWidth, SettingsScope, normalize_theme,
-    parse_command_vec, remove_driver_in_scope, save_local_settings, save_project_config,
-    save_thread_config, upsert_driver_in_scope,
+    ColorScheme, CustomThemeColors, EditorDefault, LocalSettingsFile, PreviewWidth, SettingsScope,
+    normalize_hex_color, normalize_theme, parse_command_vec, remove_driver_in_scope,
+    save_local_settings, save_project_config, save_thread_config, upsert_driver_in_scope,
 };
 use crate::web::views;
 use crate::web::{
@@ -101,11 +101,25 @@ pub struct SaveLocalSettingsForm {
     #[serde(default)]
     pub theme: String,
     #[serde(default)]
+    pub custom_live: String,
+    #[serde(default)]
+    pub custom_success: String,
+    #[serde(default)]
+    pub custom_warning: String,
+    #[serde(default)]
+    pub custom_error: String,
+    #[serde(default)]
+    pub custom_brand: String,
+    #[serde(default)]
     pub color_scheme: String,
     #[serde(default)]
     pub editor_default: String,
     #[serde(default)]
     pub preview_width: String,
+    #[serde(default)]
+    pub show_full_model_slugs: String,
+    #[serde(default)]
+    pub board_group_sources: String,
 }
 
 pub async fn save_local_settings_handler(
@@ -164,6 +178,48 @@ pub async fn save_local_settings_handler(
             "" | "inherit" => None,
             raw => normalize_theme(Some(raw)),
         };
+        let parse_opt_hex = |label: &str, raw: &str| -> Result<Option<String>, String> {
+            let t = raw.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            normalize_hex_color(t)
+                .map(Some)
+                .ok_or_else(|| format!("Invalid {label} hex color `{t}` (use #rrggbb)."))
+        };
+        let custom_theme = if theme.as_deref() == Some("custom")
+            || !form.custom_live.trim().is_empty()
+            || !form.custom_success.trim().is_empty()
+            || !form.custom_warning.trim().is_empty()
+            || !form.custom_error.trim().is_empty()
+            || !form.custom_brand.trim().is_empty()
+        {
+            let parsed = (|| -> Result<CustomThemeColors, String> {
+                Ok(CustomThemeColors {
+                    live: parse_opt_hex("live/accent", &form.custom_live)?,
+                    success: parse_opt_hex("clean/verified", &form.custom_success)?,
+                    warning: parse_opt_hex("attention/warning", &form.custom_warning)?,
+                    error: parse_opt_hex("error/suspect", &form.custom_error)?,
+                    brand: parse_opt_hex("brand mark", &form.custom_brand)?,
+                })
+            })();
+            match parsed {
+                Ok(c) if c.is_empty() => None,
+                Ok(c) => Some(c),
+                Err(msg) => {
+                    return Redirect::to(&settings_redirect(
+                        Some(&form.thread),
+                        "local",
+                        Some(scope.as_str()),
+                        None,
+                        Some(&msg),
+                    ))
+                    .into_response();
+                }
+            }
+        } else {
+            None
+        };
         let color_scheme = match form.color_scheme.trim() {
             "" | "inherit" => None,
             raw => ColorScheme::parse(raw),
@@ -176,6 +232,18 @@ pub async fn save_local_settings_handler(
             "" | "inherit" => None,
             raw => PreviewWidth::parse(raw),
         };
+        let show_full_model_slugs = match form.show_full_model_slugs.trim() {
+            "" | "inherit" => None,
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        };
+        let board_group_sources = match form.board_group_sources.trim() {
+            "" | "inherit" => None,
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        };
         LocalSettingsFile {
             sync_auto_check_secs,
             default_dev_driver,
@@ -183,9 +251,12 @@ pub async fn save_local_settings_handler(
             default_dev_effort,
             default_referee_effort,
             theme,
+            custom_theme,
             color_scheme,
             editor_default,
             preview_width,
+            show_full_model_slugs,
+            board_group_sources,
         }
     };
 

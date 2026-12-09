@@ -12,8 +12,8 @@ use crate::prechecks::run_referee_prechecks;
 use crate::runners::run_bound_check;
 use crate::web::views;
 use crate::web::{
-    AppState, append_job_line, load_ws, register_job, require_default_thread, require_thread,
-    snapshot_active_referees, verify_mutation,
+    ActiveJobInfo, AppState, append_job_line, load_ws, register_job, require_default_thread,
+    require_thread, snapshot_active_referee_details, snapshot_active_referees, verify_mutation,
 };
 use crate::workspace::{
     Workspace, create_card_from_title, create_thread, is_valid_slug, lock_card_statement,
@@ -46,7 +46,7 @@ impl Drop for ActiveRefGuard {
             .active_referees
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if guard.get(&self.key).map(String::as_str) == Some(self.job_id.as_str()) {
+        if guard.get(&self.key).map(|j| j.job_id.as_str()) == Some(self.job_id.as_str()) {
             guard.remove(&self.key);
         }
     }
@@ -120,15 +120,25 @@ pub async fn thread_graph_handler(
     } else {
         Some(snapshot_active_referees(&state))
     };
+    let active_details = if state.mode.is_read_only() {
+        None
+    } else {
+        Some(snapshot_active_referee_details(&state))
+    };
     let swarm_snap = if state.mode.is_read_only() {
         None
     } else {
         state.swarm.snapshot()
     };
-    let live = match (drivers.as_ref(), active_refs.as_ref()) {
-        (Some(d), Some(r)) => Some(views::GraphLiveControls {
+    let live = match (
+        drivers.as_ref(),
+        active_refs.as_ref(),
+        active_details.as_ref(),
+    ) {
+        (Some(d), Some(r), Some(det)) => Some(views::GraphLiveControls {
             drivers: d,
             active_referees: r,
+            active_details: det,
             swarm_snapshot: swarm_snap.as_ref(),
         }),
         _ => None,
@@ -161,15 +171,25 @@ pub async fn workspace_graph_handler(
     } else {
         Some(snapshot_active_referees(&state))
     };
+    let active_details = if state.mode.is_read_only() {
+        None
+    } else {
+        Some(snapshot_active_referee_details(&state))
+    };
     let swarm_snap = if state.mode.is_read_only() {
         None
     } else {
         state.swarm.snapshot()
     };
-    let live = match (drivers.as_ref(), active_refs.as_ref()) {
-        (Some(d), Some(r)) => Some(views::GraphLiveControls {
+    let live = match (
+        drivers.as_ref(),
+        active_refs.as_ref(),
+        active_details.as_ref(),
+    ) {
+        (Some(d), Some(r), Some(det)) => Some(views::GraphLiveControls {
             drivers: d,
             active_referees: r,
+            active_details: det,
             swarm_snapshot: swarm_snap.as_ref(),
         }),
         _ => None,
@@ -249,7 +269,27 @@ pub async fn workspace_signoff_modal_handler(
 
 pub async fn referee_status_handler(State(state): State<Arc<AppState>>) -> Response {
     let running = snapshot_active_referees(&state);
-    let body = serde_json::json!({ "running": running }).to_string();
+    let raw_details = snapshot_active_referee_details(&state);
+    let show_full = Workspace::load(&state.root)
+        .map(|ws| crate::settings::load_effective_settings(&ws).show_full_model_slugs)
+        .unwrap_or(false);
+    let details: std::collections::BTreeMap<String, serde_json::Value> = raw_details
+        .into_iter()
+        .map(|(k, info)| {
+            let short_lbl = crate::settings::format_model_label(&info.model_raw, show_full);
+            (
+                k,
+                serde_json::json!({
+                    "job_id": info.job_id,
+                    "stage_code": info.stage_code,
+                    "label": short_lbl,
+                    "full_label": info.model_raw,
+                    "started_ms": info.started_ms,
+                }),
+            )
+        })
+        .collect();
+    let body = serde_json::json!({ "running": running, "details": details }).to_string();
     (
         [
             (header::CONTENT_TYPE, "application/json"),
@@ -549,15 +589,46 @@ pub async fn run_referee_handler(
     let card_key = format!("{thread}/{claim}");
     let seq = REF_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
     let new_job_id = format!("ref-{}-{seq}", Utc::now().timestamp_millis());
+    let model_override = form.model.trim();
+    let model_raw = if !model_override.is_empty() {
+        model_override.to_string()
+    } else if !driver_name.is_empty() {
+        driver_name.clone()
+    } else {
+        "referee".to_string()
+    };
+    let next_pass_num = Workspace::load(&state.root)
+        .ok()
+        .and_then(|ws| {
+            let ws_eval = evaluate_workspace(&ws);
+            let st = ws_eval.card(&thread, &claim)?;
+            let td = ws.threads.get(&thread)?;
+            let ev = td.evidence.get(&claim)?;
+            let n = ev
+                .all_referee_passes()
+                .into_iter()
+                .filter(|p| st.matches_receipt_hash(&p.claim_hash))
+                .count();
+            Some(n + 1)
+        })
+        .unwrap_or(1);
+    let stage_code = if next_pass_num > 1 {
+        format!("REF {next_pass_num}")
+    } else {
+        "REF".to_string()
+    };
     let existing_job = {
         let mut active = state
             .active_referees
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = active.get(&card_key) {
-            Some(existing.clone())
+            Some(existing.job_id.clone())
         } else {
-            active.insert(card_key.clone(), new_job_id.clone());
+            active.insert(
+                card_key.clone(),
+                ActiveJobInfo::new(new_job_id.clone(), stage_code, model_raw),
+            );
             None
         }
     };

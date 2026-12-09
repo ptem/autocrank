@@ -1,4 +1,6 @@
-use super::shell::{AccessMode, badge_class, page_shell, render_left_rail};
+use super::shell::{
+    AccessMode, badge_class, card_kind_code, page_shell, render_left_rail, render_status_chip,
+};
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::library::parse_source_ref;
 use crate::markdown::{escape_html, render_markdown_in_workspace};
@@ -63,7 +65,9 @@ pub fn render_claim_workbench(
                 escape_html(&td.config.tools.join(", "))
             },
         );
-        let body_inner = format!(r#"<div class="shell-3col">{left_rail}{empty_center}</div>"#);
+        let body_inner = format!(
+            r#"<div class="shell-3col">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{empty_center}</div>"#
+        );
         return page_shell(ws, td, "workbench", &td.slug, mode, csrf_token, &body_inner);
     };
 
@@ -169,26 +173,49 @@ pub fn render_claim_workbench(
         String::new()
     };
 
-    let taint_badge = if st.taints.is_empty() {
+    let glyph = crate::graph::card_status_glyph(st);
+    let head_kind_code = card_kind_code(doc.frontmatter.kind);
+    let head_status_chip = render_status_chip(glyph.tone, glyph.header_code, glyph.human_verified);
+    let direct_uses = crate::graph::count_direct_card_uses(ws, &td.slug, cid_raw);
+    let (tele_left, tele_right, _, tele_right_tone) = crate::graph::card_slot_telemetry(
+        td,
+        doc,
+        st,
+        ev,
+        direct_uses,
+        usize::from(st.statement_lock_broken)
+            + usize::from(
+                st.has_failed_check
+                    || matches!(
+                        st.state,
+                        EpistemicState::Falsified
+                            | EpistemicState::RefereeGap
+                            | EpistemicState::Cycle
+                    ),
+            ),
+    );
+    let head_lock_meta = if st.statement_lock_broken {
+        r#"<span class="meta-sep">|</span><span class="mono t-err" style="font-weight:600">LOCK! broken</span>"#
+    } else if st.statement_locked {
+        r#"<span class="meta-sep">|</span><span class="mono t-sub">Statement locked</span>"#
+    } else {
+        ""
+    };
+    let head_taint_meta = if st.taints.is_empty() {
         String::new()
     } else {
         format!(
-            r#"<span class="badge warning">Tainted: {}</span>"#,
+            r#"<span class="meta-sep">|</span><span class="mono t-warn">Tainted: {}</span>"#,
             st.taints.len()
         )
     };
-    let head_kind_badge = doc
-        .frontmatter
-        .kind
-        .short_badge()
-        .map(|b| format!(r#"<span class="kind-pill">{b}</span>"#))
-        .unwrap_or_default();
-    let head_lock_badge = if st.statement_lock_broken {
-        r#"<span class="badge error">Lock broken</span>"#
-    } else if st.statement_locked {
-        r#"<span class="badge muted">Statement locked</span>"#
+    let head_tele_right = if tele_right.is_empty() {
+        String::new()
     } else {
-        ""
+        format!(
+            r#" &middot; <span class="{tele_right_tone}">{}</span>"#,
+            escape_html(&tele_right)
+        )
     };
 
     let view_toggle = if mode.is_static_export() {
@@ -256,20 +283,21 @@ pub fn render_claim_workbench(
 
     let center_pane = format!(
         r#"<section class="center-pane">
-  <button type="button" class="rail-edge rail-edge-left" data-rail-btn="left" onclick="toggleRail('left')" aria-label="Toggle cards sidebar" title="Toggle cards sidebar ([)"><span aria-hidden="true">&#8249;</span></button>
-  <button type="button" class="rail-edge rail-edge-right" data-rail-btn="right" onclick="toggleRail('right')" aria-label="Toggle inspector sidebar" title="Toggle inspector sidebar (])"><span aria-hidden="true">&#8250;</span></button>
-  <div class="center-head">
-    <div style="min-width:0">
-      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:2px">
-        {head_kind_badge}
-        <span class="badge {bcls}">{label}</span>
-        {head_lock_badge}
-        {taint_badge}
-        <span class="small muted tabular"><code class="copy-slug" title="Click to copy {slug}/{cid}" onclick="copyAutocrankRef(this, '{slug}/{cid}')">{slug}/{cid}</code> &middot; <code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
-      </div>
+  <div class="center-head st-{hdr_tone}">
+    <div class="center-head-row">
       <h1>{title}</h1>
+      {view_toggle}
     </div>
-    {view_toggle}
+    <div class="center-meta-strip">
+      <span class="c-kind">{head_kind_code}</span>
+      <span class="meta-sep">|</span>
+      <span title="{label}">{head_status_chip}</span>
+      <span class="meta-sep">|</span>
+      <span class="mono t-mute">{tele_left_esc}{head_tele_right}</span>
+      <span class="meta-sep">|</span>
+      <span class="mono t-sub"><code class="copy-slug" title="Click to copy {slug}/{cid}" onclick="copyAutocrankRef(this, '{slug}/{cid}')">{slug}/{cid}</code> &middot; <code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
+      {head_taint_meta}{head_lock_meta}
+    </div>
   </div>
   <div id="sync-banner" class="sync-banner">
     <span>Workspace changed on disk while editing.</span>
@@ -281,8 +309,9 @@ pub fn render_claim_workbench(
   {pdf_drawer}
   <div class="center-body">{split_area}</div>
 </section>"#,
-        bcls = badge_class(st.tone),
+        hdr_tone = glyph.tone,
         label = escape_html(&st.label),
+        tele_left_esc = escape_html(&tele_left),
         short_hash = escape_html(&st.short_hash),
         lc = doc.frontmatter.lifecycle,
         pf_meta = doc
@@ -1602,8 +1631,9 @@ pub fn render_claim_workbench(
         nu = downstream_count,
     );
 
-    let body_inner =
-        format!(r#"<div class="shell-3col">{left_rail}{center_pane}{right_rail}</div>"#);
+    let body_inner = format!(
+        r#"<div class="shell-3col">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{center_pane}<div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div>{right_rail}</div>"#
+    );
     page_shell(
         ws,
         td,

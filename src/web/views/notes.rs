@@ -334,15 +334,18 @@ pub fn render_notes_workbench(
     let body_inner = format!(
         r#"<div class="shell-3col">
   {left_rail}
+  <div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>
   <section class="center-pane">
-    <button type="button" class="rail-edge rail-edge-left" data-rail-btn="left" onclick="toggleRail('left')" aria-label="Toggle cards sidebar" title="Toggle cards sidebar ([)"><span aria-hidden="true">&#8249;</span></button>
-    <button type="button" class="rail-edge rail-edge-right" data-rail-btn="right" onclick="toggleRail('right')" aria-label="Toggle inspector sidebar" title="Toggle inspector sidebar (])"><span aria-hidden="true">&#8250;</span></button>
     <div class="center-head">
-      <div>
-        <div class="small muted">Outside Merkle state machine</div>
+      <div class="center-head-row">
         <h1>{title_esc}</h1>
+        {note_view_toggle}
       </div>
-      {note_view_toggle}
+      <div class="center-meta-strip">
+        <span class="c-kind">NOTE</span>
+        <span class="meta-sep">|</span>
+        <span class="small muted">Outside Merkle state machine</span>
+      </div>
     </div>
     <div id="sync-banner" class="sync-banner">
       <span>Workspace changed on disk while editing.</span>
@@ -351,6 +354,7 @@ pub fn render_notes_workbench(
     {flash_html}
     <div class="center-body">{center_main}</div>
   </section>
+  <div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize notes sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div>
   <aside class="right-rail rr-pad">
     {job_stream_html}
     {manuscript_block}

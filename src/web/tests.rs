@@ -1322,7 +1322,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
                 .header(header::ORIGIN, "http://127.0.0.1:8765")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(
-                    "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=balmer&color_scheme=dark&editor_default=preview&preview_width=full",
+                    "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=custom&custom_live=%2322d3ee&custom_error=%23ef4444&color_scheme=dark&editor_default=preview&preview_width=full&show_full_model_slugs=1&board_group_sources=0",
                 ))
                 .unwrap(),
         )
@@ -1330,6 +1330,88 @@ async fn settings_routes_and_right_rail_tabs_work() {
         .unwrap();
     assert_eq!(r_local.status(), StatusCode::SEE_OTHER);
     assert!(root.join(".autocrank/local.toml").is_file());
+    let local_saved = crate::settings::load_repo_settings(root);
+    assert_eq!(local_saved.theme.as_deref(), Some("custom"));
+    assert_eq!(local_saved.show_full_model_slugs, Some(true));
+    assert_eq!(local_saved.board_group_sources, Some(false));
+    assert_eq!(
+        local_saved
+            .custom_theme
+            .as_ref()
+            .and_then(|c| c.live.as_deref()),
+        Some("#22d3ee")
+    );
+    // Workbench renders custom hex style block safely
+    let wb_custom = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wb_custom.status(), StatusCode::OK);
+    let wb_custom_html = String::from_utf8(
+        wb_custom
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(wb_custom_html.contains(r#"data-theme="custom""#));
+    assert!(wb_custom_html.contains(r#"<style id="autocrank-custom-theme">"#));
+    assert!(wb_custom_html.contains("--live: #22d3ee;"));
+
+    // Reject invalid CSS injection attempts in hex fields
+    let r_bad_hex = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/local")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&thread=t1&scope=repo&theme=custom&custom_live=red%3Bbackground%3Aurl(x)",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_hex.status(), StatusCode::SEE_OTHER);
+    let bad_loc = r_bad_hex
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(bad_loc.contains("err=Invalid"));
+
+    // Restore balmer override for the rest of this test
+    let r_balmer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/local")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&thread=t1&scope=repo&sync_auto_check_secs=0&theme=balmer&color_scheme=dark&editor_default=preview&preview_width=full",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_balmer.status(), StatusCode::SEE_OTHER);
 
     // 3. Save workspace runner and thread mode
     let r_run = app
@@ -2603,7 +2685,9 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
     assert!(board_html.contains(r#"id="cb-sources-btn""#));
     assert!(board_html.contains(r#"id="cb-signoff-btn""#));
     assert!(board_html.contains(r#"id="cb-signoff-modal""#));
-    assert!(board_html.contains("cb-signoff-ct"));
+    assert!(board_html.contains("slot-foot-right mono t-warn"));
+    assert!(board_html.contains("1 sgn"));
+    assert!(board_html.contains("top-sweep"));
     assert!(board_html.contains("Hold Shift: peek sources"));
     assert!(board_html.contains("Hold Ctrl: peek frontier"));
 

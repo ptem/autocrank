@@ -9,15 +9,383 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const CARD_W: f64 = 248.0;
 pub const CARD_H: f64 = 92.0;
-pub const SRC_W: f64 = 212.0;
-pub const SRC_H: f64 = 58.0;
+pub const SRC_W: f64 = 224.0;
+pub const SRC_H: f64 = 68.0;
 const COL_STEP: f64 = 332.0;
 const ROW_STEP: f64 = 114.0;
 const LANE_PAD_X: f64 = 22.0;
 const LANE_PAD_TOP: f64 = 40.0;
 const LANE_PAD_BOT: f64 = 22.0;
 const LANE_GAP: f64 = 32.0;
-const SRC_X: f64 = -294.0;
+const SRC_X: f64 = -304.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardStatusGlyph {
+    /// `"ok" | "warn" | "err" | "mute"`
+    pub tone: &'static str,
+    /// Quiet-when-clean card code (`""` on clean, `"✓"` on human-verified, mono code on attention/error).
+    pub quiet_code: &'static str,
+    /// Full mono instrument code for open headers & footers.
+    pub header_code: &'static str,
+    pub human_verified: bool,
+}
+
+pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
+    if st.statement_lock_broken {
+        return CardStatusGlyph {
+            tone: "err",
+            quiet_code: "LOCK!",
+            header_code: "LOCK!",
+            human_verified: false,
+        };
+    }
+    if st.state == EpistemicState::Cycle {
+        return CardStatusGlyph {
+            tone: "err",
+            quiet_code: "CYCLE",
+            header_code: "CYCLE",
+            human_verified: false,
+        };
+    }
+    if st.state == EpistemicState::Falsified || st.has_failed_check {
+        return CardStatusGlyph {
+            tone: "err",
+            quiet_code: "FAIL",
+            header_code: "FAIL",
+            human_verified: false,
+        };
+    }
+    if st.state == EpistemicState::RefereeGap {
+        return CardStatusGlyph {
+            tone: "err",
+            quiet_code: "GAP",
+            header_code: "GAP",
+            human_verified: false,
+        };
+    }
+    if st.has_suspect_taint() {
+        return CardStatusGlyph {
+            tone: "err",
+            quiet_code: "SUSP",
+            header_code: "SUSP",
+            human_verified: false,
+        };
+    }
+    if st.state == EpistemicState::Stale || st.check_modified_since_referee {
+        return CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "STALE",
+            header_code: "STALE",
+            human_verified: false,
+        };
+    }
+    match st.state {
+        EpistemicState::HumanVerified => {
+            if st.taints.is_empty() {
+                CardStatusGlyph {
+                    tone: "ok",
+                    quiet_code: "✓",
+                    header_code: "VER",
+                    human_verified: true,
+                }
+            } else if (st.direct_human_signoff_count() + st.inherited_human_signoff_count()) > 0
+                && !st.has_blocking_taint()
+            {
+                CardStatusGlyph {
+                    tone: "warn",
+                    quiet_code: "SGN",
+                    header_code: "SGN",
+                    human_verified: false,
+                }
+            } else {
+                CardStatusGlyph {
+                    tone: "warn",
+                    quiet_code: "TAINT",
+                    header_code: "TAINT",
+                    human_verified: false,
+                }
+            }
+        }
+        EpistemicState::FormalProved => {
+            if st.taints.is_empty() {
+                CardStatusGlyph {
+                    tone: "ok",
+                    quiet_code: "",
+                    header_code: "FORMAL",
+                    human_verified: false,
+                }
+            } else {
+                CardStatusGlyph {
+                    tone: "warn",
+                    quiet_code: "TAINT",
+                    header_code: "TAINT",
+                    human_verified: false,
+                }
+            }
+        }
+        EpistemicState::RefereedPass => {
+            if st.taints.is_empty() {
+                CardStatusGlyph {
+                    tone: "ok",
+                    quiet_code: "",
+                    header_code: "PASS",
+                    human_verified: false,
+                }
+            } else if (st.direct_human_signoff_count() + st.inherited_human_signoff_count()) > 0
+                && !st.has_blocking_taint()
+            {
+                CardStatusGlyph {
+                    tone: "warn",
+                    quiet_code: "SGN",
+                    header_code: "SGN",
+                    human_verified: false,
+                }
+            } else {
+                CardStatusGlyph {
+                    tone: "warn",
+                    quiet_code: "TAINT",
+                    header_code: "TAINT",
+                    human_verified: false,
+                }
+            }
+        }
+        EpistemicState::NeedsReferee => CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "UNREF",
+            header_code: "UNREF",
+            human_verified: false,
+        },
+        EpistemicState::Definition => {
+            if st.taints.is_empty() {
+                CardStatusGlyph {
+                    tone: "ok",
+                    quiet_code: "",
+                    header_code: "OK",
+                    human_verified: false,
+                }
+            } else {
+                CardStatusGlyph {
+                    tone: "warn",
+                    quiet_code: "TAINT",
+                    header_code: "TAINT",
+                    human_verified: false,
+                }
+            }
+        }
+        EpistemicState::Example => {
+            if !st.taints.is_empty() {
+                CardStatusGlyph {
+                    tone: "warn",
+                    quiet_code: "TAINT",
+                    header_code: "TAINT",
+                    human_verified: false,
+                }
+            } else if st.label.contains("checked") {
+                CardStatusGlyph {
+                    tone: "ok",
+                    quiet_code: "",
+                    header_code: "OK",
+                    human_verified: false,
+                }
+            } else {
+                CardStatusGlyph {
+                    tone: "mute",
+                    quiet_code: "UNCK",
+                    header_code: "UNCK",
+                    human_verified: false,
+                }
+            }
+        }
+        EpistemicState::Untested => CardStatusGlyph {
+            tone: "mute",
+            quiet_code: "DRAFT",
+            header_code: "DRAFT",
+            human_verified: false,
+        },
+        EpistemicState::RefereeGap
+        | EpistemicState::Falsified
+        | EpistemicState::Stale
+        | EpistemicState::Cycle => unreachable!(),
+    }
+}
+
+pub fn excerpt_status_glyph(
+    lib: &crate::library::LibraryData,
+    sid: &str,
+    ex: &str,
+    ex_doc: &ExcerptDoc,
+) -> CardStatusGlyph {
+    if ex_doc.frontmatter.suspect {
+        CardStatusGlyph {
+            tone: "err",
+            quiet_code: "SUSP",
+            header_code: "SUSP",
+            human_verified: false,
+        }
+    } else if lib.is_excerpt_receipt_stale(sid, ex) {
+        CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "MOD",
+            header_code: "MOD",
+            human_verified: false,
+        }
+    } else if lib.is_excerpt_verified(sid, ex) {
+        CardStatusGlyph {
+            tone: "ok",
+            quiet_code: "",
+            header_code: "VER",
+            human_verified: false,
+        }
+    } else if ex_doc.frontmatter.status == ExcerptStatus::OcrUnverified {
+        CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "OCR",
+            header_code: "OCR",
+            human_verified: false,
+        }
+    } else {
+        CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "DRAFT",
+            header_code: "DRAFT",
+            human_verified: false,
+        }
+    }
+}
+
+/// Counts active workspace cards that directly depend on `thread/card`.
+pub fn count_direct_card_uses(ws: &Workspace, target_thread: &str, target_card: &str) -> usize {
+    let mut uses = 0usize;
+    for (t_slug, td) in &ws.threads {
+        for doc in td.claims.values() {
+            if doc.frontmatter.lifecycle != Lifecycle::Active {
+                continue;
+            }
+            if doc.frontmatter.deps.iter().any(|raw| {
+                let (dt, dc) = parse_card_ref(t_slug, raw);
+                dt == target_thread && dc == target_card
+            }) {
+                uses += 1;
+            }
+        }
+    }
+    uses
+}
+
+/// Computes compact bottom-slot telemetry (`left`, `right`, `left_is_err`, `right_tone`) for a workspace card.
+pub fn card_slot_telemetry(
+    td: &crate::workspace::ThreadData,
+    doc: &ClaimDoc,
+    st: &DerivedClaimState,
+    ev: Option<&EvidenceFile>,
+    direct_uses: usize,
+    blocker_count: usize,
+) -> (String, String, bool, &'static str) {
+    let checks_total = doc.frontmatter.checks.len();
+    let mut checks_passing = 0usize;
+    let mut checks_failed = false;
+    if let Some(e) = ev {
+        for ck in &doc.frontmatter.checks {
+            if let Some(rec) = e.checks.get(&ck.path)
+                && crate::merkle::is_check_receipt_current_for_state(td, ck, rec, st)
+            {
+                if rec.passed {
+                    checks_passing += 1;
+                } else {
+                    checks_failed = true;
+                }
+            }
+        }
+    }
+    let pass_count = ev
+        .map(|e| {
+            e.all_referee_passes()
+                .into_iter()
+                .filter(|p| {
+                    st.matches_receipt_hash(&p.claim_hash) && p.verdict == RefereeVerdict::Pass
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let dep_count = doc.frontmatter.deps.len();
+    let src_count = doc.frontmatter.sources.len();
+
+    let foot_left = match doc.frontmatter.kind {
+        CardKind::Definition => {
+            let u = if direct_uses == 1 {
+                "1 use".to_string()
+            } else {
+                format!("{direct_uses} uses")
+            };
+            if src_count > 0 {
+                format!("{u} · {src_count} src")
+            } else {
+                u
+            }
+        }
+        CardKind::Example => {
+            let mut parts = Vec::new();
+            if checks_total > 0 {
+                parts.push(format!("{checks_passing}/{checks_total} chk"));
+            } else {
+                parts.push("no checks".to_string());
+            }
+            if direct_uses > 0 {
+                parts.push(if direct_uses == 1 {
+                    "1 use".to_string()
+                } else {
+                    format!("{direct_uses} uses")
+                });
+            } else if src_count > 0 {
+                parts.push(format!("{src_count} src"));
+            }
+            parts.join(" · ")
+        }
+        CardKind::Claim => {
+            let mut parts = Vec::new();
+            if checks_total > 0 {
+                parts.push(format!("{checks_passing}/{checks_total} chk"));
+            }
+            if pass_count > 0 {
+                parts.push(if pass_count == 1 {
+                    "1 pass".to_string()
+                } else {
+                    format!("{pass_count} passes")
+                });
+            } else if dep_count > 0 {
+                parts.push(if dep_count == 1 {
+                    "1 dep".to_string()
+                } else {
+                    format!("{dep_count} deps")
+                });
+            } else if src_count > 0 {
+                parts.push(format!("{src_count} src"));
+            } else if checks_total == 0 {
+                parts.push("no checks".to_string());
+            }
+            parts.join(" · ")
+        }
+    };
+
+    let direct_sgn = st.direct_human_signoff_count();
+    let inh_sgn = st.inherited_human_signoff_count();
+    let (foot_right, foot_right_tone) = if blocker_count > 0 {
+        (format!("{blocker_count} blk"), "t-err")
+    } else if direct_sgn > 0 {
+        (format!("{direct_sgn} sgn"), "t-warn")
+    } else if inh_sgn > 0 {
+        (format!("{inh_sgn} inh"), "t-sub")
+    } else {
+        (String::new(), "t-sub")
+    };
+
+    (
+        foot_left,
+        foot_right,
+        checks_failed || st.has_failed_check,
+        foot_right_tone,
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphScope<'a> {
@@ -79,6 +447,22 @@ pub struct GraphNode {
     pub inherited_signoff_count: usize,
     /// Structural / proof / suspect blockers ONLY (excludes passive human sign-off excerpts & caveats).
     pub blockers: Vec<String>,
+    /// Unified status grammar fields (`"ok" | "warn" | "err" | "mute"`, quiet code, header code).
+    pub status_tone: String,
+    pub quiet_code: String,
+    pub header_code: String,
+    pub human_verified: bool,
+    pub foot_left: String,
+    pub foot_left_err: bool,
+    pub foot_right: String,
+    pub foot_right_tone: String,
+    /// Layer -1 source grouping metadata (populated on `"source"` nodes).
+    pub source_id: Option<String>,
+    pub excerpt_slug: Option<String>,
+    pub source_citation: Option<String>,
+    pub source_pages: Option<String>,
+    pub source_blob: Option<String>,
+    pub cite_count: usize,
     pub layer: i32,
     pub x: f64,
     pub y: f64,
@@ -616,6 +1000,16 @@ pub fn build_dag_layout(
         let signoff_rank = signoff_map.get(k).copied();
 
         let id = card_node_id(&k.thread, &k.card);
+        let glyph = card_status_glyph(st);
+        let direct_uses = count_direct_card_uses(ws, &k.thread, &k.card);
+        let (foot_left, foot_right, foot_left_err, foot_right_tone) = card_slot_telemetry(
+            td,
+            doc,
+            st,
+            td.evidence.get(&k.card),
+            direct_uses,
+            blockers.len(),
+        );
         node_index.insert(id.clone(), nodes.len());
         nodes.push(GraphNode {
             id,
@@ -641,6 +1035,20 @@ pub fn build_dag_layout(
             direct_signoff_count,
             inherited_signoff_count,
             blockers,
+            status_tone: glyph.tone.to_string(),
+            quiet_code: glyph.quiet_code.to_string(),
+            header_code: glyph.header_code.to_string(),
+            human_verified: glyph.human_verified,
+            foot_left,
+            foot_left_err,
+            foot_right,
+            foot_right_tone: foot_right_tone.to_string(),
+            source_id: None,
+            excerpt_slug: None,
+            source_citation: None,
+            source_pages: None,
+            source_blob: None,
+            cite_count: direct_uses,
             layer: layer_of.get(k).copied().unwrap_or(0),
             x,
             y,
@@ -823,13 +1231,89 @@ pub fn build_dag_layout(
         };
 
         let nid = source_node_id(&raw_ref);
+        let cite_count = citers.len();
+        let src_entry = ws.library.index.sources.get(sid);
+        let source_citation = src_entry
+            .map(|s| s.citation.clone())
+            .or_else(|| {
+                ws.threads
+                    .get(first_thread)
+                    .and_then(|td| td.sources.sources.get(sid))
+                    .map(|s| s.citation.clone())
+            })
+            .unwrap_or_else(|| sid.to_string());
+        let source_blob = src_entry.map(|s| {
+            if s.tex_dir.is_some() {
+                "TeX".to_string()
+            } else if s.pdf_blob.is_some() {
+                "PDF".to_string()
+            } else {
+                "REF".to_string()
+            }
+        });
+        let (src_glyph, source_pages, display_title) = if let Some(ex) = ex_opt {
+            if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                let g = excerpt_status_glyph(&ws.library, sid, ex, ex_doc);
+                let pg = ex_doc
+                    .frontmatter
+                    .pages
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| format!("p. {p}"));
+                (g, pg, ex_doc.frontmatter.title.clone())
+            } else {
+                (
+                    CardStatusGlyph {
+                        tone: "err",
+                        quiet_code: "MISS",
+                        header_code: "MISS",
+                        human_verified: false,
+                    },
+                    None,
+                    title.clone(),
+                )
+            }
+        } else {
+            let g = match tone {
+                BadgeTone::Error => CardStatusGlyph {
+                    tone: "err",
+                    quiet_code: "MISS",
+                    header_code: "MISS",
+                    human_verified: false,
+                },
+                BadgeTone::Warning => CardStatusGlyph {
+                    tone: "warn",
+                    quiet_code: "SRC",
+                    header_code: "SRC",
+                    human_verified: false,
+                },
+                _ => CardStatusGlyph {
+                    tone: "ok",
+                    quiet_code: "",
+                    header_code: "OK",
+                    human_verified: false,
+                },
+            };
+            (g, None, title.clone())
+        };
+        let src_foot_left = if is_suspect {
+            "blocks frontier".to_string()
+        } else {
+            sid.to_string()
+        };
+        let src_foot_right = if cite_count == 1 {
+            "1 use".to_string()
+        } else {
+            format!("{cite_count} uses")
+        };
+
         node_index.insert(nid.clone(), nodes.len());
         nodes.push(GraphNode {
             id: nid.clone(),
             node_kind: "source".into(),
             thread: String::new(),
             slug: raw_ref.clone(),
-            title,
+            title: display_title,
             card_kind: None,
             state_label,
             tone,
@@ -848,6 +1332,24 @@ pub fn build_dag_layout(
             direct_signoff_count: 0,
             inherited_signoff_count: 0,
             blockers,
+            status_tone: src_glyph.tone.to_string(),
+            quiet_code: src_glyph.quiet_code.to_string(),
+            header_code: src_glyph.header_code.to_string(),
+            human_verified: false,
+            foot_left: src_foot_left,
+            foot_left_err: is_suspect || src_glyph.tone == "err",
+            foot_right: src_foot_right,
+            foot_right_tone: if is_suspect || src_glyph.tone == "err" {
+                "t-err".to_string()
+            } else {
+                "t-sub".to_string()
+            },
+            source_id: Some(sid.to_string()),
+            excerpt_slug: ex_opt.map(str::to_string),
+            source_citation: Some(source_citation),
+            source_pages,
+            source_blob,
+            cite_count,
             layer: -1,
             x: SRC_X,
             y,

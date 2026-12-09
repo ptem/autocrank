@@ -40,6 +40,41 @@ pub fn badge_class(tone: BadgeTone) -> &'static str {
     }
 }
 
+pub fn card_kind_code(kind: CardKind) -> &'static str {
+    match kind {
+        CardKind::Claim => "CLAIM",
+        CardKind::Definition => "DEF",
+        CardKind::Example => "EX",
+    }
+}
+
+/// Renders the unified Quiet-when-clean + Mono Instrument Code status chip (`●`, `● ✓`, `● STALE`, `● GAP`, ...).
+pub fn render_status_chip(tone: &str, code: &str, human_verified: bool) -> String {
+    let txt_cls = match tone {
+        "err" => "t-err",
+        "warn" => "t-warn",
+        "live" => "t-live",
+        "ok" if human_verified => "t-ok",
+        _ => "t-mute",
+    };
+    let code_html = if code.is_empty() {
+        String::new()
+    } else {
+        format!("<span>{}</span>", escape_html(code))
+    };
+    format!(
+        r#"<span class="st-chip {txt_cls}"><span class="st-dot {tone}"></span>{code_html}</span>"#
+    )
+}
+
+/// Renders the Option A live running chip (`10px` spinner arc + mono stage code e.g. `REF 2`, `COOK 2/3`).
+pub fn render_live_chip(stage_code: &str) -> String {
+    format!(
+        r#"<span class="st-chip t-live cb-ref-light is-on"><svg class="spin-arc" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="var(--live)" stroke-width="2" stroke-linecap="round"/></svg><span class="live-stage">{code}</span></span>"#,
+        code = escape_html(stage_code),
+    )
+}
+
 fn katex_macros_json(ws: &Workspace, td: &ThreadData) -> String {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     for (cv, _, _) in ws.effective_conventions(&td.slug).values() {
@@ -158,19 +193,26 @@ pub fn page_shell(
     };
 
     let macros_json = katex_macros_json(ws, active_thread);
-    let (initial_theme, color_scheme, editor_default, preview_width) = if mode.is_read_only() {
-        let th = crate::settings::normalize_theme(ws.config.theme.as_deref())
-            .unwrap_or_else(|| "default".to_string());
-        (th, "system", "auto", "wide")
-    } else {
-        let eff = crate::settings::load_effective_settings(ws);
-        (
-            eff.theme,
-            eff.color_scheme.as_str(),
-            eff.editor_default.as_str(),
-            eff.preview_width.as_str(),
-        )
-    };
+    let (initial_theme, custom_theme_style, color_scheme, editor_default, preview_width) =
+        if mode.is_read_only() {
+            let th = crate::settings::normalize_theme(ws.config.theme.as_deref())
+                .unwrap_or_else(|| "default".to_string());
+            (th, String::new(), "system", "auto", "wide")
+        } else {
+            let eff = crate::settings::load_effective_settings(ws);
+            let style = if eff.theme == "custom" {
+                eff.custom_theme.to_inline_css()
+            } else {
+                String::new()
+            };
+            (
+                eff.theme,
+                style,
+                eff.color_scheme.as_str(),
+                eff.editor_default.as_str(),
+                eff.preview_width.as_str(),
+            )
+        };
     let wordmark_svg = inline_wordmark_svg();
     let stats_nav = if mode.is_read_only() {
         String::new()
@@ -205,6 +247,7 @@ pub fn page_shell(
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <link rel="stylesheet" href="/assets/katex.min.css" />
   <link rel="stylesheet" href="/assets/app.css" />
+  {custom_theme_style}
   <script src="/assets/htmx.min.js" defer></script>
   <script src="/assets/katex.min.js" defer></script>
   <script src="/assets/auto-render.min.js" defer></script>
@@ -249,17 +292,116 @@ pub fn page_shell(
       setViewMode(window.innerWidth >= 1720 ? "split" : "preview", false);
     }}
     function applyRailState(side, hidden, persist) {{
-      var shell = document.querySelector(".shell-3col");
+      var isLib = side === "lib";
+      var shell = document.querySelector(isLib ? ".shell-lib" : ".shell-3col");
       if (!shell) return;
-      var attr = side === "left" ? "data-hide-left" : "data-hide-right";
+      var attr = side === "right" ? "data-hide-right" : "data-hide-left";
       if (hidden) shell.setAttribute(attr, "1");
       else shell.removeAttribute(attr);
-      document.querySelectorAll("[data-rail-btn='" + side + "']").forEach(function (b) {{
-        b.setAttribute("aria-expanded", hidden ? "false" : "true");
-      }});
+      var sash = shell.querySelector('.sash[data-sash="' + side + '"]');
+      if (sash) {{
+        sash.classList.toggle("is-collapsed", !!hidden);
+        sash.setAttribute("aria-expanded", hidden ? "false" : "true");
+      }}
       if (persist) {{
         try {{ localStorage.setItem("autocrank_hide_" + side, hidden ? "1" : "0"); }} catch (_) {{}}
       }}
+    }}
+    function setRailWidth(side, px, persist) {{
+      var isLib = side === "lib";
+      var shell = document.querySelector(isLib ? ".shell-lib" : ".shell-3col");
+      if (!shell) return;
+      var rail = side === "right"
+        ? shell.querySelector(":scope > .right-rail")
+        : shell.querySelector(":scope > .left-rail");
+      if (!rail) return;
+      rail.style.width = px + "px";
+      if (persist) {{
+        try {{ localStorage.setItem("autocrank_" + side + "_w", String(px)); }} catch (_) {{}}
+      }}
+    }}
+    function initDragSashes() {{
+      var specs = [
+        {{ shellSel: ".shell-3col", side: "left",  defW: 272, minW: 196, maxW: 440, dir: 1 }},
+        {{ shellSel: ".shell-3col", side: "right", defW: 336, minW: 220, maxW: 480, dir: -1 }},
+        {{ shellSel: ".shell-lib",  side: "lib",   defW: 296, minW: 210, maxW: 440, dir: 1 }}
+      ];
+      specs.forEach(function (sp) {{
+        var shell = document.querySelector(sp.shellSel);
+        if (!shell) return;
+        var sash = shell.querySelector('.sash[data-sash="' + sp.side + '"]');
+        var rail = sp.side === "right"
+          ? shell.querySelector(":scope > .right-rail")
+          : shell.querySelector(":scope > .left-rail");
+        if (!sash || !rail) return;
+        var tip = sash.querySelector(".sash-tip");
+        var lastW = sp.defW;
+        try {{
+          var saved = parseInt(localStorage.getItem("autocrank_" + sp.side + "_w") || "", 10);
+          if (!isNaN(saved) && saved >= sp.minW && saved <= sp.maxW) {{
+            lastW = saved;
+            setRailWidth(sp.side, saved, false);
+          }} else if (window.innerWidth <= 1200 && sp.side === "right") {{
+            lastW = 304;
+            setRailWidth(sp.side, 304, false);
+          }} else {{
+            setRailWidth(sp.side, sp.defW, false);
+          }}
+        }} catch (_) {{
+          setRailWidth(sp.side, sp.defW, false);
+        }}
+        if (sp.side === "lib") {{
+          try {{
+            applyRailState("lib", localStorage.getItem("autocrank_hide_lib") === "1", false);
+          }} catch (_) {{}}
+        }}
+        sash.addEventListener("pointerdown", function (ev) {{
+          if (ev.button !== 0) return;
+          ev.preventDefault();
+          sash.setPointerCapture(ev.pointerId);
+          sash.classList.add("is-active");
+          shell.classList.add("is-dragging");
+          var attr = sp.side === "right" ? "data-hide-right" : "data-hide-left";
+          var wasCollapsed = shell.hasAttribute(attr);
+          var startX = ev.clientX;
+          var startW = wasCollapsed ? 0 : rail.getBoundingClientRect().width;
+          var moved = false;
+          function onMove(e) {{
+            var dx = (e.clientX - startX) * sp.dir;
+            if (Math.abs(dx) > 3) moved = true;
+            var rawW = startW + dx;
+            if (rawW < 120) {{
+              applyRailState(sp.side, true, true);
+              if (tip) tip.textContent = "collapsed";
+            }} else {{
+              var clamped = Math.max(sp.minW, Math.min(sp.maxW, Math.round(rawW)));
+              lastW = clamped;
+              applyRailState(sp.side, false, true);
+              setRailWidth(sp.side, clamped, true);
+              if (tip) tip.textContent = clamped + "px";
+            }}
+          }}
+          function onUp() {{
+            sash.classList.remove("is-active");
+            shell.classList.remove("is-dragging");
+            sash.removeEventListener("pointermove", onMove);
+            sash.removeEventListener("pointerup", onUp);
+            sash.removeEventListener("pointercancel", onUp);
+            if (!moved && wasCollapsed) {{
+              applyRailState(sp.side, false, true);
+              setRailWidth(sp.side, lastW, true);
+            }}
+          }}
+          sash.addEventListener("pointermove", onMove);
+          sash.addEventListener("pointerup", onUp);
+          sash.addEventListener("pointercancel", onUp);
+        }});
+        sash.addEventListener("dblclick", function () {{
+          lastW = sp.defW;
+          applyRailState(sp.side, false, true);
+          setRailWidth(sp.side, sp.defW, true);
+        }});
+      }});
     }}
     function setRightRailTab(tab, persist) {{
       var bar = document.querySelector(".rr-tabs");
@@ -292,7 +434,7 @@ pub fn page_shell(
       try {{
         var saved = sessionStorage.getItem("autocrank_rr_tab");
         if (saved && document.querySelector(".rr-panel[data-rr-panel='" + saved + "']")) {{
-          if (!((cardKind === "definition" || cardKind === "reference") && saved === "audit" && defTab !== "audit")) {{
+          if (!(cardKind === "definition" && saved === "audit" && defTab !== "audit")) {{
             chosen = saved;
           }}
         }}
@@ -300,11 +442,12 @@ pub fn page_shell(
       setRightRailTab(chosen, false);
     }}
     function toggleRail(side) {{
-      var shell = document.querySelector(".shell-3col");
+      var isLib = side === "lib";
+      var shell = document.querySelector(isLib ? ".shell-lib" : ".shell-3col");
       if (!shell) return;
-      var attr = side === "left" ? "data-hide-left" : "data-hide-right";
+      var attr = side === "right" ? "data-hide-right" : "data-hide-left";
       var nextHidden = !shell.hasAttribute(attr);
-      applyRailState(side, nextHidden, window.innerWidth > 1200);
+      applyRailState(side, nextHidden, window.innerWidth > 1200 || isLib);
     }}
     function copyAutocrankRef(el, text) {{
       if (!navigator.clipboard || !navigator.clipboard.writeText) return;
@@ -407,12 +550,16 @@ pub fn page_shell(
         if (document.querySelector(".shell-3col")) {{
           e.preventDefault();
           toggleRail(e.key === "[" ? "left" : "right");
+        }} else if (e.key === "[" && document.querySelector(".shell-lib")) {{
+          e.preventDefault();
+          toggleRail("lib");
         }}
       }}
     }});
     document.addEventListener("DOMContentLoaded", function () {{
       renderAutocrankMath(document.body);
       initRightRailTabs();
+      initDragSashes();
       var isHalfScreen = window.innerWidth <= 1200 && window.innerWidth > 820;
       var shell = document.querySelector(".shell-3col");
       if (shell) {{
@@ -635,15 +782,21 @@ pub(super) fn render_left_rail(
             .collect()
     };
 
+    // Precompute frontier rank map so active frontier rank shows consistently in All view too
+    let frontier_rank_map: BTreeMap<String, usize> = frontier_items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.card.clone(), i + 1))
+        .collect();
+
     let mut claim_items = String::new();
-    for (id, frontier_rank) in &ordered_ids {
+    for (id, explicit_rank) in &ordered_ids {
         let Some(doc) = td.claims.get(id) else {
             continue;
         };
         let st = &eval.states[id];
         let is_act = active_claim == Some(id.as_str());
         let act_cls = if is_act { " active" } else { "" };
-        let ref_cls = "";
         let claim_href = if mode.is_static_export() {
             format!("/t/{slug}/c/{cid}", cid = escape_html(id))
         } else {
@@ -653,34 +806,71 @@ pub(super) fn render_left_rail(
                 f = escape_html(filter)
             )
         };
+        let frontier_rank = explicit_rank.or_else(|| frontier_rank_map.get(id).copied());
         let rank_tag = frontier_rank
             .map(|r| format!(r#"<span class="rail-frontier-rank">#{r}</span>"#))
             .unwrap_or_default();
-        let kind_tag = doc
-            .frontmatter
-            .kind
-            .short_badge()
-            .map(|b| format!(r#"<span class="kind-pill">{b}</span>"#))
-            .unwrap_or_default();
+        let kind_lbl = card_kind_code(doc.frontmatter.kind);
         let lock_tag = if st.statement_lock_broken {
-            r#"<span class="lock-pill broken" title="Statement lock broken">LOCK!</span>"#
+            r#"<span class="c-lock is-err" title="Statement lock broken" aria-label="Statement lock broken">&#x1F513;</span>"#
         } else if st.statement_locked {
-            r#"<span class="lock-pill" title="Statement locked">LOCK</span>"#
+            r#"<span class="c-lock" title="Statement locked" aria-label="Statement locked">&#x1F512;</span>"#
         } else {
             ""
         };
+        let glyph = crate::graph::card_status_glyph(st);
+        let blocker_ct = usize::from(st.statement_lock_broken)
+            + usize::from(
+                st.has_failed_check
+                    || matches!(
+                        st.state,
+                        EpistemicState::Falsified
+                            | EpistemicState::RefereeGap
+                            | EpistemicState::Cycle
+                    ),
+            )
+            + st.taint_entries
+                .iter()
+                .filter(|te| {
+                    matches!(
+                        te.category,
+                        TaintCategory::Structural | TaintCategory::SuspectSource
+                    ) && te.message != "statement lock broken"
+                })
+                .count();
+        let direct_uses = crate::graph::count_direct_card_uses(ws, &td.slug, id);
+        let (foot_left, foot_right, foot_left_err, foot_right_tone) =
+            crate::graph::card_slot_telemetry(
+                td,
+                doc,
+                st,
+                td.evidence.get(id),
+                direct_uses,
+                blocker_ct,
+            );
+        let status_html = render_status_chip(glyph.tone, glyph.quiet_code, glyph.human_verified);
+        let card_key_esc = escape_html(&format!("{}/{id}", td.slug));
+        let fl_cls = if foot_left_err { "t-err" } else { "t-sub" };
+
         claim_items.push_str(&format!(
-            r#"<a href="{claim_href}" class="rail-item{act_cls}{ref_cls}">
-  <div class="rail-item-title">{rank_tag}{kind_tag}{title}</div>
-  <div class="rail-item-meta">
-    <span class="badge {bcls}">{label}</span>
-    <span class="muted tabular">{lock_tag}<code>{hash}</code></span>
+            r#"<a href="{claim_href}" class="scard ws-card st-{st_tone}{act_cls}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{fl_esc}" data-foot-right="{fr_esc}" data-foot-right-tone="{fr_tone}" title="{title_esc} — {state_lbl}">
+  <div class="top-sweep" aria-hidden="true"></div>
+  <div class="slot-top">
+    <span class="slot-top-left"><span class="c-kind">{kind_lbl}</span>{rank_tag}{lock_tag}</span>
+    <span class="slot-status-wrap">{status_html}</span>
+  </div>
+  <div class="slot-title-2">{title_esc}</div>
+  <div class="slot-foot">
+    <span class="slot-foot-left mono {fl_cls}">{fl_esc}</span>
+    <span class="slot-foot-right mono {fr_tone}">{fr_esc}</span>
   </div>
 </a>"#,
-            title = escape_html(&doc.frontmatter.title),
-            bcls = badge_class(st.tone),
-            label = escape_html(&st.label),
-            hash = escape_html(&st.short_hash),
+            st_tone = glyph.tone,
+            fl_esc = escape_html(&foot_left),
+            fr_esc = escape_html(&foot_right),
+            fr_tone = foot_right_tone,
+            title_esc = escape_html(&doc.frontmatter.title),
+            state_lbl = escape_html(&st.label),
         ));
     }
     if claim_items.is_empty() {
@@ -770,11 +960,92 @@ pub(super) fn render_left_rail(
         )
     };
 
+    let live_rail_script = if mode.is_read_only() {
+        String::new()
+    } else {
+        r#"<script>
+(function () {
+  var cards = Array.from(document.querySelectorAll('.left-rail a.scard[data-card-key]'));
+  if (!cards.length || typeof fetch !== 'function') return;
+  var origStatus = Object.create(null);
+  cards.forEach(function (el) {
+    var sw = el.querySelector('.slot-status-wrap');
+    origStatus[el.getAttribute('data-card-key')] = sw ? sw.innerHTML : '';
+  });
+  var activeDetails = Object.create(null);
+  function fmtElapsed(ms) {
+    var s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    return s < 60 ? (s + 's') : (Math.floor(s / 60) + 'm ' + (s % 60) + 's');
+  }
+  function spinHtml(code) {
+    return '<span class="st-chip t-live cb-ref-light is-on"><svg class="spin-arc" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="var(--live)" stroke-width="2" stroke-linecap="round"/></svg><span class="live-stage">' + code + '</span></span>';
+  }
+  function paintLive() {
+    cards.forEach(function (el) {
+      var ck = el.getAttribute('data-card-key');
+      var info = activeDetails[ck];
+      var sw = el.querySelector('.slot-status-wrap');
+      var fl = el.querySelector('.slot-foot-left');
+      var fr = el.querySelector('.slot-foot-right');
+      var stTone = el.getAttribute('data-static-tone') || 'st-mute';
+      if (info) {
+        el.classList.remove('st-ok', 'st-warn', 'st-err', 'st-mute');
+        el.classList.add('st-live', 'is-ref-running');
+        if (sw) sw.innerHTML = spinHtml(info.stage_code || 'REF');
+        if (fl) {
+          fl.textContent = info.label || 'referee';
+          fl.title = info.full_label || info.label || '';
+          fl.className = 'slot-foot-left mono t-sub';
+        }
+        if (fr) {
+          fr.textContent = info.started_ms ? fmtElapsed(info.started_ms) : 'live';
+          fr.className = 'slot-foot-right mono t-live';
+        }
+      } else if (el.classList.contains('st-live')) {
+        el.classList.remove('st-live', 'is-ref-running');
+        el.classList.add(stTone);
+        if (sw) sw.innerHTML = origStatus[ck] || '';
+        if (fl) {
+          fl.textContent = el.getAttribute('data-foot-left') || '';
+          fl.removeAttribute('title');
+        }
+        if (fr) {
+          fr.textContent = el.getAttribute('data-foot-right') || '';
+          fr.className = 'slot-foot-right mono ' + (el.getAttribute('data-foot-right-tone') || 't-sub');
+        }
+      }
+    });
+  }
+  function poll() {
+    if (document.hidden) return;
+    fetch('/api/referee-status', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        if (!j) return;
+        activeDetails = Object.create(null);
+        var det = j.details || {};
+        var run = j.running || {};
+        Object.keys(run).forEach(function (k) {
+          activeDetails[k] = det[k] || { job_id: run[k], stage_code: 'REF', label: 'referee', started_ms: Date.now() };
+        });
+        paintLive();
+      })
+      .catch(function () {});
+  }
+  poll();
+  setInterval(poll, 3500);
+  setInterval(function () {
+    if (Object.keys(activeDetails).length) paintLive();
+  }, 1000);
+})();
+</script>"#.to_string()
+    };
+
     format!(
         r#"<aside class="left-rail">
   <div class="rail-section">
     <div class="rail-head">
-      <span>Cards</span>
+      <span>Cards ({card_cnt})</span>
       {rail_head_right}
     </div>
     {rail_filters}
@@ -786,6 +1057,8 @@ pub(super) fn render_left_rail(
     <div class="rail-list">{note_items}</div>
     {new_note_form}
   </div>
-</aside>"#
+  {live_rail_script}
+</aside>"#,
+        card_cnt = ordered_ids.len(),
     )
 }

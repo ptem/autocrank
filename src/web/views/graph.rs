@@ -1,4 +1,6 @@
-use super::shell::{AccessMode, badge_class, page_shell};
+use super::shell::{
+    AccessMode, badge_class, card_kind_code, page_shell, render_live_chip, render_status_chip,
+};
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::graph::{GraphScope, build_dag_layout};
 use crate::library::parse_source_ref;
@@ -62,7 +64,7 @@ fn render_excerpt_signoff_row(
         let body_html = render_markdown_in_workspace(&ex_doc.body, ws, thread_slug);
         let verify_btn = if !mode.is_read_only() && !is_verified {
             format!(
-                r#"<button type="button" class="cb-modal-verify-btn" data-cb-verify-url="/library/{s}/e/{e}/verify">Mark verified</button>"#,
+                r#"<button type="button" class="primary cb-modal-verify-btn" data-cb-verify-url="/library/{s}/e/{e}/verify">Mark verified</button>"#,
                 s = escape_html(sid),
                 e = escape_html(ex),
             )
@@ -78,7 +80,7 @@ fn render_excerpt_signoff_row(
       {via_html}
     </div>
     <div class="cb-modal-row-actions">
-      <a class="btn primary" href="/library/{s}/e/{e}" target="_blank" rel="noopener">Open PDF verifier &#8599;</a>
+      <a class="btn btn-nav" href="/library/{s}/e/{e}" target="_blank" rel="noopener">Open PDF verifier &#8599;</a>
       {verify_btn}
     </div>
   </div>
@@ -483,6 +485,7 @@ fn render_signoff_queue_modal(
 pub struct GraphLiveControls<'a> {
     pub drivers: &'a DriversFile,
     pub active_referees: &'a BTreeMap<String, String>,
+    pub active_details: &'a BTreeMap<String, crate::web::ActiveJobInfo>,
     pub swarm_snapshot: Option<&'a crate::swarm::SwarmRunSnapshot>,
 }
 
@@ -516,6 +519,14 @@ pub fn render_graph_page(
         .as_ref()
         .and_then(|s| s.default_dev_driver.clone());
     let active_refs = live_ctx.as_ref().map(|ctx| ctx.active_referees);
+    let active_details = live_ctx.as_ref().map(|ctx| ctx.active_details);
+    let show_full_slugs = eff_settings
+        .as_ref()
+        .is_some_and(|s| s.show_full_model_slugs);
+    let board_group_sources = eff_settings
+        .as_ref()
+        .map(|s| s.board_group_sources)
+        .unwrap_or(true);
     let cli_dev_drivers: Vec<(&str, &DriverConfig)> = runnable
         .iter()
         .copied()
@@ -642,24 +653,42 @@ pub fn render_graph_page(
         let id_esc = escape_html(&n.id);
         let href_esc = escape_html(&n.href);
         let title_esc = escape_html(&n.title);
-        let bcls = badge_class(n.tone);
 
         if n.node_kind == "source" {
             let sus_cls = if n.is_suspect { " is-suspect" } else { "" };
+            let st_tone = n.status_tone.as_str();
+            let pages_html = n
+                .source_pages
+                .as_deref()
+                .map(|p| format!(r#"<span class="mono slot-sub">{}</span>"#, escape_html(p)))
+                .unwrap_or_default();
+            let chip_html = render_status_chip(st_tone, &n.quiet_code, false);
+            let fl_cls = if n.foot_left_err { "t-err" } else { "t-sub" };
+            let sid_attr = n.source_id.as_deref().map(escape_html).unwrap_or_default();
             nodes_html.push_str(&format!(
-                r#"<div class="cb-node cb-source tone-{bcls}{sus_cls}" data-id="{id_esc}" data-role="source" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
-  <div class="cb-node-top">
-    <span class="scope-pill">SRC</span>
-    <span class="badge {bcls}">{st}</span>
+                r#"<div class="cb-node cb-source st-{st_tone}{sus_cls}" data-id="{id_esc}" data-role="source" data-source-id="{sid_attr}" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
+  <div class="slot-top">
+    <span class="slot-top-left"><span class="c-kind is-src">SRC</span>{pages_html}</span>
+    <span class="slot-status-wrap">{chip_html}</span>
   </div>
-  <a class="cb-card-link cb-src-title" href="{href_esc}">{title_esc}</a>
+  <a class="cb-card-link slot-title-1" href="{href_esc}">{title_esc}</a>
+  <div class="slot-foot">
+    <span class="slot-foot-left mono {fl_cls}">{fl}</span>
+    <span class="slot-foot-right mono {fr_tone}">{fr}</span>
+  </div>
 </div>"#,
                 w = n.w,
                 h = n.h,
-                st = escape_html(&n.state_label),
+                fl = escape_html(&n.foot_left),
+                fr = escape_html(&n.foot_right),
+                fr_tone = escape_html(&n.foot_right_tone),
             ));
         } else {
-            let mut ncls = format!("cb-node cb-card tone-{bcls}");
+            let is_ref_running = active_refs.is_some_and(|m| m.contains_key(&card_key));
+            let live_det = active_details.and_then(|m| m.get(&card_key));
+            let st_tone = n.status_tone.as_str();
+            let active_tone = if is_ref_running { "live" } else { st_tone };
+            let mut ncls = format!("cb-node cb-card st-{active_tone}");
             if n.is_external {
                 ncls.push_str(" is-external");
             }
@@ -672,19 +701,14 @@ pub fn render_graph_page(
             if n.statement_lock_broken {
                 ncls.push_str(" is-lock-broken");
             }
-            let is_ref_running = active_refs.is_some_and(|m| m.contains_key(&card_key));
             if is_ref_running {
                 ncls.push_str(" is-ref-running");
             }
             let card_key_esc = escape_html(&card_key);
-            let kind_pill = n
-                .card_kind
-                .and_then(|k| k.short_badge())
-                .map(|b| format!(r#"<span class="kind-pill">{b}</span>"#))
-                .unwrap_or_default();
-            let thread_pill = if n.is_external {
+            let kind_lbl = n.card_kind.map(card_kind_code).unwrap_or("CLAIM");
+            let thread_prefix = if n.is_external {
                 format!(
-                    r#"<span class="scope-pill">{}/</span>"#,
+                    r#"<span class="mono slot-sub">{}/</span>"#,
                     escape_html(&n.thread)
                 )
             } else {
@@ -692,65 +716,80 @@ pub fn render_graph_page(
             };
             let frontier_pill = n
                 .frontier_rank
-                .map(|r| format!(r#"<span class="cb-frontier-pill">NEXT #{r}</span>"#))
+                .map(|r| format!(r#"<span class="c-rank">#{r}</span>"#))
                 .unwrap_or_default();
-            let lock_pill = if n.statement_lock_broken {
-                r#"<span class="lock-pill broken" title="Statement lock broken">LOCK!</span>"#
+            let lock_icon = if n.statement_lock_broken {
+                r#"<span class="c-lock is-err" title="Statement lock broken">&#x1F513;</span>"#
             } else if n.statement_locked {
-                r#"<span class="lock-pill" title="Statement locked">LOCK</span>"#
+                r#"<span class="c-lock" title="Statement locked">&#x1F512;</span>"#
             } else {
                 ""
             };
-            let blocker_pill = if !n.blockers.is_empty() {
-                let b_word = if n.blockers.len() == 1 {
-                    "blocker"
-                } else {
-                    "blockers"
-                };
-                format!(
-                    r#"<span class="cb-blocker-ct">{} {b_word}</span>"#,
-                    n.blockers.len()
-                )
-            } else if n.direct_signoff_count > 0 {
-                let s_word = if n.direct_signoff_count == 1 {
-                    "sign-off"
-                } else {
-                    "sign-offs"
-                };
-                format!(
-                    r#"<span class="cb-signoff-ct">{} {s_word}</span>"#,
-                    n.direct_signoff_count
-                )
-            } else if n.inherited_signoff_count > 0 {
-                format!(
-                    r#"<span class="cb-signoff-inh">{} inherited</span>"#,
-                    n.inherited_signoff_count
-                )
+            let chip_html = if is_ref_running {
+                let stage = live_det.map_or("REF", |d| d.stage_code.as_str());
+                render_live_chip(stage)
             } else {
-                String::new()
+                render_status_chip(st_tone, &n.quiet_code, n.human_verified)
+            };
+            let (fl_text, fl_title, fl_cls, fr_text, fr_tone) = if is_ref_running {
+                let raw_m = live_det.map_or("referee", |d| d.model_raw.as_str());
+                let lbl = crate::settings::format_model_label(raw_m, show_full_slugs);
+                (lbl, raw_m.to_string(), "t-sub", "0s".to_string(), "t-live")
+            } else {
+                (
+                    n.foot_left.clone(),
+                    n.foot_left.clone(),
+                    if n.foot_left_err { "t-err" } else { "t-sub" },
+                    n.foot_right.clone(),
+                    n.foot_right_tone.as_str(),
+                )
             };
 
             nodes_html.push_str(&format!(
-                r#"<div class="{ncls}" data-id="{id_esc}" data-card-key="{card_key_esc}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
-  <div class="cb-node-top">
-    <div class="cb-node-tags">{thread_pill}{kind_pill}{frontier_pill}<span class="cb-swarm-pill" hidden></span></div>
-    <span class="cb-node-hash tabular"><span class="cb-ref-light" title="Referee running" aria-label="Referee running"></span>{lock_pill}{hash}</span>
+                r#"<div class="{ncls}" data-id="{id_esc}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{s_fl}" data-foot-left-err="{s_fl_err}" data-foot-right="{s_fr}" data-foot-right-tone="{s_fr_tone}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
+  <div class="top-sweep" aria-hidden="true"></div>
+  <div class="slot-top">
+    <span class="slot-top-left">{thread_prefix}<span class="c-kind">{kind_lbl}</span>{frontier_pill}{lock_icon}</span>
+    <span class="slot-status-wrap">{chip_html}</span>
   </div>
-  <a class="cb-card-link cb-card-title" href="{href_esc}">{title_esc}</a>
-  <div class="cb-node-foot">
-    <span class="badge {bcls}">{st}</span>
-    {blocker_pill}
+  <a class="cb-card-link slot-title-2" href="{href_esc}">{title_esc}</a>
+  <div class="slot-foot">
+    <span class="slot-foot-left mono {fl_cls}" title="{fl_title_esc}">{fl_esc}</span>
+    <span class="slot-foot-right mono {fr_tone}">{fr_esc}</span>
   </div>
 </div>"#,
                 w = n.w,
                 h = n.h,
-                hash = escape_html(&n.short_hash),
-                st = escape_html(&n.state_label),
+                s_fl = escape_html(&n.foot_left),
+                s_fl_err = if n.foot_left_err { "1" } else { "0" },
+                s_fr = escape_html(&n.foot_right),
+                s_fr_tone = escape_html(&n.foot_right_tone),
+                fl_title_esc = escape_html(&fl_title),
+                fl_esc = escape_html(&fl_text),
+                fr_esc = escape_html(&fr_text),
             ));
         }
     }
 
     let empty_refs: BTreeMap<String, String> = BTreeMap::new();
+    let initial_ref_details: BTreeMap<String, serde_json::Value> = active_details
+        .map(|m| {
+            m.iter()
+                .map(|(k, info)| {
+                    (
+                        k.clone(),
+                        serde_json::json!({
+                            "job_id": info.job_id,
+                            "stage_code": info.stage_code,
+                            "label": crate::settings::format_model_label(&info.model_raw, show_full_slugs),
+                            "full_label": info.model_raw,
+                            "started_ms": info.started_ms,
+                        }),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let signoff_scope_url = if is_workspace {
         "/signoff-modal".to_string()
     } else {
@@ -761,7 +800,10 @@ pub fn render_graph_page(
         "liveRef": live_ctx.is_some(),
         "staticExport": mode.is_static_export(),
         "hasRunnableDriver": !runnable.is_empty(),
+        "showFullModelSlugs": show_full_slugs,
+        "boardGroupSources": board_group_sources,
         "activeReferees": active_refs.unwrap_or(&empty_refs),
+        "activeRefDetails": initial_ref_details,
         "swarmRun": live_ctx.as_ref().and_then(|ctx| ctx.swarm_snapshot),
         "csrf": if live_ctx.is_some() { csrf_token } else { "" },
         "signoffScopeUrl": signoff_scope_url,
@@ -963,7 +1005,7 @@ pub fn render_graph_page(
       <div id="cb-swarm-chips" class="cb-swarm-chips"></div>
     </div>
     <div class="cb-swarm-bar-right">
-      <button type="button" id="cb-swarm-cancel-run" hidden>Cancel swarm</button>
+      <button type="button" id="cb-swarm-cancel-run" class="btn-danger" hidden>Cancel swarm</button>
       <button type="button" id="cb-swarm-refresh-btn" hidden>Refresh board</button>
       <button type="button" id="cb-swarm-dismiss-btn" hidden>Dismiss</button>
     </div>
@@ -1145,8 +1187,8 @@ pub fn render_graph_page(
       <div class="cb-insp-actions">
         {ref_action_html}
         {insp_signoff_btn_html}
-        <button type="button" id="cb-insp-clear">Clear</button>
-        <a id="cb-insp-open" class="btn primary" href="#">Open card &rarr;</a>
+        <button type="button" id="cb-insp-clear" class="btn-ghost">Clear</button>
+        <a id="cb-insp-open" class="btn btn-nav" href="#">Open card &rarr;</a>
       </div>
     </div>
   </div>
@@ -1193,6 +1235,8 @@ pub fn render_graph_page(
   var pinnedId = null;
   var hoveredId = null;
   var runningRefs = Object.assign(Object.create(null), DATA.activeReferees || {{}});
+  var runningDetails = Object.assign(Object.create(null), DATA.activeRefDetails || {{}});
+  var origCardChips = Object.create(null);
   var startingKey = null;
   var pollTimer = null;
   var RESTORE_KEY = "autocrank-board-restore:" + window.location.pathname;
@@ -1215,7 +1259,13 @@ pub fn render_graph_page(
   nodeEls.forEach(function (el) {{
     nodeById[el.getAttribute("data-id")] = el;
     var ck = el.getAttribute("data-card-key");
-    if (ck) cardElByKey[ck] = el;
+    if (ck) {{
+      cardElByKey[ck] = el;
+      var sw = el.querySelector(".slot-status-wrap");
+      if (sw && !el.classList.contains("is-ref-running")) {{
+        origCardChips[ck] = sw.innerHTML;
+      }}
+    }}
   }});
 
   function syncInspActions(info) {{
@@ -1278,13 +1328,80 @@ pub fn render_graph_page(
     }}
   }}
 
+  function fmtLiveElapsed(ms) {{
+    var s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    return s < 60 ? (s + "s") : (Math.floor(s / 60) + "m " + (s % 60) + "s");
+  }}
+  function makeLiveChipHtml(stageCode) {{
+    return '<span class="st-chip t-live cb-ref-light is-on"><svg class="spin-arc" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="var(--live)" stroke-width="2" stroke-linecap="round"/></svg><span class="live-stage">' + stageCode + '</span></span>';
+  }}
+
   function syncRefLights() {{
+    var swarmByKey = Object.create(null);
+    if (swarmRun && swarmRun.cards) {{
+      swarmRun.cards.forEach(function (c) {{
+        if (isSwarmPhaseActive(c.phase)) swarmByKey[c.key] = c;
+      }});
+    }}
     Object.keys(cardElByKey).forEach(function (ck) {{
-      cardElByKey[ck].classList.toggle("is-ref-running", !!runningRefs[ck]);
+      var el = cardElByKey[ck];
+      var swCard = swarmByKey[ck];
+      var refJid = runningRefs[ck];
+      var det = runningDetails[ck];
+      var sw = el.querySelector(".slot-status-wrap");
+      var fl = el.querySelector(".slot-foot-left");
+      var fr = el.querySelector(".slot-foot-right");
+      var staticTone = el.getAttribute("data-static-tone") || "st-mute";
+
+      if (swCard) {{
+        var stage = swCard.phase === "developing"
+          ? ("COOK " + (swCard.step || 1) + "/" + (swCard.max_steps || 1))
+          : (swCard.phase === "checking" ? "CHK" : (swCard.phase === "refereeing" ? "REF" : (swCard.phase === "landing" ? "LAND" : "QUEUE")));
+        el.classList.remove("st-ok", "st-warn", "st-err", "st-mute");
+        el.classList.add("st-live", "is-ref-running", "is-swarm-active");
+        if (sw) sw.innerHTML = makeLiveChipHtml(stage);
+        if (fl) {{
+          fl.textContent = (swarmRun && swarmRun.dev_driver) ? swarmRun.dev_driver : "swarm";
+          fl.className = "slot-foot-left mono t-sub";
+        }}
+        if (fr) {{
+          fr.textContent = swCard.phase === "queued" ? "queued" : "live";
+          fr.className = "slot-foot-right mono t-live";
+        }}
+      }} else if (refJid) {{
+        el.classList.remove("st-ok", "st-warn", "st-err", "st-mute", "is-swarm-active");
+        el.classList.add("st-live", "is-ref-running");
+        if (sw) sw.innerHTML = makeLiveChipHtml((det && det.stage_code) || "REF");
+        if (fl) {{
+          fl.textContent = (det && det.label) || "referee";
+          fl.title = (det && (det.full_label || det.label)) || "";
+          fl.className = "slot-foot-left mono t-sub";
+        }}
+        if (fr) {{
+          fr.textContent = (det && det.started_ms) ? fmtLiveElapsed(det.started_ms) : "live";
+          fr.className = "slot-foot-right mono t-live";
+        }}
+      }} else {{
+        el.classList.remove("st-live", "is-ref-running", "is-swarm-active");
+        el.classList.add(staticTone);
+        if (sw && origCardChips[ck]) sw.innerHTML = origCardChips[ck];
+        if (fl) {{
+          fl.textContent = el.getAttribute("data-foot-left") || "";
+          fl.className = "slot-foot-left mono " + (el.getAttribute("data-foot-left-err") === "1" ? "t-err" : "t-sub");
+        }}
+        if (fr) {{
+          fr.textContent = el.getAttribute("data-foot-right") || "";
+          fr.className = "slot-foot-right mono " + (el.getAttribute("data-foot-right-tone") || "t-sub");
+        }}
+      }}
     }});
     var activeId = pinnedId || hoveredId;
     syncInspActions(activeId ? DATA.nodes[activeId] : null);
   }}
+
+  setInterval(function () {{
+    if (Object.keys(runningRefs).length > 0) syncRefLights();
+  }}, 1000);
 
   function scheduleRefPoll() {{
     if (!DATA.liveRef) return;
@@ -1306,6 +1423,7 @@ pub fn render_graph_page(
           if (!next[ck]) finishedAny = true;
         }});
         runningRefs = Object.assign(Object.create(null), next);
+        runningDetails = Object.assign(Object.create(null), data.details || {{}});
         if (finishedAny) {{
           saveRestoreState();
           window.location.reload();
@@ -2072,6 +2190,7 @@ pub fn render_graph_page(
       if (swarmLandBtn) swarmLandBtn.hidden = !selectedCardObj.can_land;
       if (swarmDiscardBtn) swarmDiscardBtn.hidden = !selectedCardObj.can_discard;
     }}
+    syncRefLights();
   }}
 
   function scheduleSwarmPoll() {{

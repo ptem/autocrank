@@ -1,7 +1,9 @@
-use super::shell::{AccessMode, page_shell};
-use crate::library::{SearchHit, TheoremSearchHit};
+use super::shell::{AccessMode, page_shell, render_status_chip};
+use crate::graph::excerpt_status_glyph;
+use crate::library::{SearchHit, TheoremSearchHit, parse_source_ref};
 use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
 use crate::workspace::{ThreadData, Workspace};
+use std::collections::BTreeMap;
 
 /// Full-bleed 16:9 Library & Side-by-Side Excerpt Verifier.
 #[allow(clippy::too_many_arguments)]
@@ -24,149 +26,377 @@ pub fn render_library_page(
     let q_val = search_query.unwrap_or("");
     let thm_val = thm_query.unwrap_or("");
 
-    let mut src_items = String::new();
+    // Precompute reverse citation counts across active cards for every source & excerpt
+    let mut ex_use_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut src_use_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for td in ws.threads.values() {
+        for cdoc in td.claims.values() {
+            if cdoc.frontmatter.lifecycle != crate::model::Lifecycle::Active {
+                continue;
+            }
+            for raw in &cdoc.frontmatter.sources {
+                let (s, e) = parse_source_ref(raw);
+                *src_use_counts.entry(s.to_string()).or_default() += 1;
+                if let Some(ex) = e {
+                    *ex_use_counts
+                        .entry((s.to_string(), ex.to_string()))
+                        .or_default() += 1;
+                }
+            }
+        }
+    }
+
+    let mut total_excerpts = 0usize;
+    let mut tree_groups = String::new();
+    let chev_svg = r#"<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"/></svg>"#;
+
     for (sid, src) in &lib.index.sources {
-        let is_act = selected_source == Some(sid.as_str());
-        let act_cls = if is_act { " active" } else { "" };
-        let bcls = if src.provenance.is_tainted() {
-            "warning"
-        } else {
-            "muted"
-        };
-        let ex_count = lib.excerpts.get(sid).map_or(0, |m| m.len());
-        src_items.push_str(&format!(
-            r#"<a href="/library/{s}" class="rail-item{act_cls}">
-  <div class="rail-item-title">{cit}</div>
-  <div class="rail-item-meta">
-    <span class="badge {bcls}">{prov}</span>
-    <span class="muted tabular">{ex_count} ex</span>
-  </div>
-</a>"#,
-            s = escape_html(sid),
-            cit = escape_html(&src.citation),
-            prov = src.provenance.label(),
-        ));
-    }
-    if src_items.is_empty() {
-        src_items.push_str(
-            r#"<div class="small muted" style="padding:4px">No sources registered yet. Add an arXiv ID below or run <code>autocrank source add ./book.pdf</code>.</div>"#,
-        );
-    }
-
-    let add_arxiv_form = if mode.is_read_only() {
-        String::new()
-    } else {
-        format!(
-            r#"<form method="post" action="/library/add-arxiv" class="quick-add">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="text" name="arxiv_id" placeholder="arXiv ID or https://...pdf" required />
-  <button type="submit">+</button>
-</form>"#
-        )
-    };
-
-    let mut ex_section = String::new();
-    if let Some(sid) = selected_source.filter(|s| lib.index.sources.contains_key(*s)) {
         let sid_esc = escape_html(sid);
-        let mut ex_items = String::new();
-        if let Some(ex_map) = lib.excerpts.get(sid) {
-            for (ex_slug, doc) in ex_map {
-                let is_act = selected_excerpt == Some(ex_slug.as_str());
-                let act_cls = if is_act { " active" } else { "" };
-                let (bcls, st_lbl) = if doc.frontmatter.suspect {
-                    ("error", "suspect")
-                } else if lib.is_excerpt_receipt_stale(sid, ex_slug) {
-                    ("warning", "modified")
+        let ex_map = lib.excerpts.get(sid);
+        let ex_total = ex_map.map_or(0, |m| m.len());
+        total_excerpts += ex_total;
+
+        let mut ver_ct = 0usize;
+        let mut susp_ct = 0usize;
+        let mut todo_ct = 0usize;
+        let mut child_html = String::new();
+
+        if let Some(map) = ex_map {
+            for (ex_slug, doc) in map {
+                let glyph = excerpt_status_glyph(lib, sid, ex_slug, doc);
+                let bucket = if doc.frontmatter.suspect {
+                    susp_ct += 1;
+                    "suspect"
                 } else if lib.is_excerpt_verified(sid, ex_slug) {
-                    ("success", "verified")
+                    ver_ct += 1;
+                    "clean"
                 } else {
-                    ("warning", doc.frontmatter.status.label())
+                    todo_ct += 1;
+                    "todo"
                 };
-                ex_items.push_str(&format!(
-                    r#"<a href="/library/{sid_esc}/e/{es}" class="rail-item{act_cls}">
-  <div class="rail-item-title">{t}</div>
-  <div class="rail-item-meta">
-    <span class="badge {bcls}">{st_lbl}</span>
-    <span class="muted">{pg}</span>
+                let is_act = selected_source == Some(sid.as_str())
+                    && selected_excerpt == Some(ex_slug.as_str());
+                let act_cls = if is_act { " active" } else { "" };
+                let uses = ex_use_counts
+                    .get(&(sid.clone(), ex_slug.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let uses_lbl = if uses == 1 {
+                    "1 use".to_string()
+                } else {
+                    format!("{uses} uses")
+                };
+                let pg_html = doc
+                    .frontmatter
+                    .pages
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| {
+                        format!(
+                            r#"<span class="mono slot-sub">p. {}</span>"#,
+                            escape_html(p)
+                        )
+                    })
+                    .unwrap_or_default();
+                let ctx_hint = if !doc.frontmatter.context.is_empty() {
+                    format!("+{} ctx", doc.frontmatter.context.len())
+                } else {
+                    src.provenance.label().replace('_', " ")
+                };
+                let chip = render_status_chip(glyph.tone, glyph.quiet_code, false);
+                let uses_tone = if glyph.tone == "err" {
+                    "t-err"
+                } else {
+                    "t-sub"
+                };
+
+                child_html.push_str(&format!(
+                    r#"<a href="/library/{sid_esc}/e/{es}" class="lib-ex-card st-{tone}{act_cls}" data-lib-ex="1" data-bucket="{bucket}" title="{t_esc}">
+  <div class="slot-top">
+    <span class="slot-top-left"><span class="c-kind is-src">SRC</span>{pg_html}</span>
+    <span class="slot-status-wrap">{chip}</span>
+  </div>
+  <div class="slot-title-1">{t_esc}</div>
+  <div class="slot-foot">
+    <span class="slot-foot-left mono t-sub">{ctx_esc}</span>
+    <span class="slot-foot-right mono {uses_tone}">{uses_lbl}</span>
   </div>
 </a>"#,
                     es = escape_html(ex_slug),
-                    t = escape_html(&doc.frontmatter.title),
-                    pg = doc
-                        .frontmatter
-                        .pages
-                        .as_deref()
-                        .map(|p| format!("p. {}", escape_html(p)))
-                        .unwrap_or_default(),
+                    tone = glyph.tone,
+                    t_esc = escape_html(&doc.frontmatter.title),
+                    ctx_esc = escape_html(&ctx_hint),
                 ));
             }
         }
-        if ex_items.is_empty() {
-            ex_items
-                .push_str(r#"<div class="small muted" style="padding:4px">No excerpts yet.</div>"#);
-        }
-        let add_ex_form = if mode.is_read_only() {
+
+        let add_ex_inline = if mode.is_read_only() {
             String::new()
         } else {
             format!(
-                r#"<form method="post" action="/library/{sid_esc}/excerpts/new" class="form-stack" style="margin-top:8px">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="text" name="title" placeholder="New excerpt (e.g. Theorem 18.7)" required />
-  <div style="display:flex;gap:6px">
-    <input type="number" name="page_start" min="1" placeholder="PDF page #" style="flex:1" />
-    <button type="submit" class="primary">Add</button>
-  </div>
-</form>"#
+                r#"<details class="lib-add-ex">
+  <summary class="lib-add-ex-btn">+ New excerpt</summary>
+  <form method="post" action="/library/{sid_esc}/excerpts/new" class="form-stack lib-add-ex-form">
+    <input type="hidden" name="csrf" value="{csrf_esc}" />
+    <input type="text" name="title" class="ctrl-sm" placeholder="e.g. Theorem 18.7" required />
+    <div style="display:flex;gap:6px">
+      <input type="number" name="page_start" min="1" class="ctrl-sm" placeholder="PDF page #" style="flex:1" />
+      <button type="submit" class="primary ctrl-sm">Add</button>
+    </div>
+  </form>
+</details>"#
             )
         };
-        ex_section = format!(
-            r#"<div class="rail-section" style="border-bottom:0">
-  <div class="rail-head"><span>Excerpts ({sid_esc})</span></div>
-  <div class="rail-list">{ex_items}</div>
-  {add_ex_form}
-</div>"#
+
+        let (src_tone, src_code) = if susp_ct > 0 {
+            ("err", format!("{susp_ct} SUSP"))
+        } else if todo_ct > 0 {
+            ("warn", format!("{ver_ct}/{ex_total} VER"))
+        } else if ex_total > 0 {
+            ("ok", String::new())
+        } else if src.provenance.is_tainted() {
+            ("warn", "0 EX".to_string())
+        } else {
+            ("mute", "0 EX".to_string())
+        };
+        let src_chip = render_status_chip(src_tone, &src_code, false);
+        let blob_lbl = if src.tex_dir.is_some() {
+            "TeX"
+        } else if src.pdf_blob.is_some() {
+            "PDF"
+        } else {
+            "REF"
+        };
+        let prov_short = src.provenance.label().replace('_', " ");
+        let is_src_act = selected_source == Some(sid.as_str()) && selected_excerpt.is_none();
+        let src_act_cls = if is_src_act { " active" } else { "" };
+        let start_open =
+            selected_source == Some(sid.as_str()) || susp_ct > 0 || lib.index.sources.len() <= 3;
+        let open_cls = if start_open { "" } else { " is-closed" };
+        let chev_cls = if start_open { " is-open" } else { "" };
+        let cites = src_use_counts.get(sid).copied().unwrap_or(0);
+        let foot_left = if cites > 0 {
+            format!(
+                "{ex_total} ex · {cites} {}",
+                if cites == 1 { "cite" } else { "cites" }
+            )
+        } else {
+            format!("{ex_total} ex")
+        };
+        let foot_right = if ex_total > 0 {
+            format!("{ver_ct}/{ex_total} ver")
+        } else {
+            String::new()
+        };
+
+        tree_groups.push_str(&format!(
+            r#"<div class="lib-src-group" data-lib-group="{sid_esc}" data-has-todo="{ht}" data-has-suspect="{hs}" data-has-clean="{hc}">
+  <div class="lib-src-card st-{src_tone}{src_act_cls}">
+    <div class="slot-top">
+      <span class="slot-top-left">
+        <button type="button" class="chev-btn{chev_cls}" data-lib-toggle="{sid_esc}" aria-label="Toggle excerpts for {sid_esc}" aria-expanded="{exp}">{chev_svg}</button>
+        <span class="c-kind is-src">{blob_lbl}</span>
+        <span class="mono slot-sub truncate">{prov_esc}</span>
+      </span>
+      <span class="slot-status-wrap">{src_chip}</span>
+    </div>
+    <a href="/library/{sid_esc}" class="slot-title-2 lib-src-link" title="{cit_esc}">{cit_esc}</a>
+    <div class="slot-foot lib-src-foot">
+      <span class="slot-foot-left mono t-sub">{foot_left}</span>
+      <span class="slot-foot-right mono t-sub">{foot_right}</span>
+    </div>
+  </div>
+  <div class="ex-children{open_cls}" data-lib-children="{sid_esc}">{child_html}{add_ex_inline}</div>
+</div>"#,
+            ht = usize::from(todo_ct > 0),
+            hs = usize::from(susp_ct > 0),
+            hc = usize::from(ver_ct > 0),
+            exp = if start_open { "true" } else { "false" },
+            prov_esc = escape_html(&prov_short),
+            cit_esc = escape_html(&src.citation),
+        ));
+    }
+    if tree_groups.is_empty() {
+        tree_groups.push_str(
+            r#"<div class="small muted" style="padding:10px 6px">No sources registered yet. Add an arXiv ID below or run <code>autocrank source add ./book.pdf</code>.</div>"#,
         );
     }
 
-    let search_sections = if mode.is_static_export() {
+    let add_arxiv_footer = if mode.is_read_only() {
         String::new()
     } else {
-        let thm_section = if mode.is_read_only() {
-            String::new()
-        } else {
-            format!(
-                r#"
-  <div class="rail-section">
-    <div class="rail-head"><span>Find arXiv theorems (free)</span></div>
-    <form method="get" action="/library" class="quick-add" style="margin-top:0">
-      <input type="text" name="thm" value="{tv}" placeholder="Statement (via leansearch.net)..." />
-      <button type="submit">Find</button>
-    </form>
-  </div>"#,
-                tv = escape_html(thm_val),
-            )
-        };
         format!(
-            r#"  <div class="rail-section">
-    <div class="rail-head"><span>Local search (offline)</span></div>
-    <form method="get" action="/library" class="quick-add" style="margin-top:0">
-      <input type="text" name="q" value="{qv}" placeholder="Search excerpts, .tex, PDFs..." />
-      <button type="submit">Go</button>
-    </form>
-  </div>{thm_section}"#,
-            qv = escape_html(q_val),
+            r#"<div class="lib-bottom-add">
+  <form method="post" action="/library/add-arxiv" class="quick-add" style="margin-top:0">
+    <input type="hidden" name="csrf" value="{csrf_esc}" />
+    <input type="text" name="arxiv_id" placeholder="Add arXiv ID or PDF URL..." required />
+    <button type="submit" class="ctrl-sm" style="width:28px;padding:0" title="Import source">+</button>
+  </form>
+</div>"#
         )
     };
 
-    let left_rail = format!(
-        r#"<aside class="left-rail">
-{search_sections}
-  <div class="rail-section">
-    <div class="rail-head"><span>Library sources ({cnt})</span></div>
-    <div class="rail-list">{src_items}</div>
-    {add_arxiv_form}
+    let search_box = if mode.is_static_export() {
+        String::new()
+    } else {
+        let is_arxiv = !thm_val.trim().is_empty() && !mode.is_read_only();
+        let active_name = if is_arxiv { "thm" } else { "q" };
+        let active_val = if is_arxiv { thm_val } else { q_val };
+        let active_ph = if is_arxiv {
+            "Search arXiv theorems (leansearch)..."
+        } else {
+            "Search excerpts, .tex, PDFs..."
+        };
+        let arxiv_btn = if mode.is_read_only() {
+            String::new()
+        } else {
+            format!(
+                r#"<button type="button" class="{cls}" data-lib-search-mode="arxiv">arXiv</button>"#,
+                cls = if is_arxiv { "active" } else { "" }
+            )
+        };
+        format!(
+            r#"<div class="lib-search-box">
+  <div class="lib-search-head">
+    <div class="seg lib-search-seg" aria-label="Library search mode">
+      <button type="button" class="{loc_cls}" data-lib-search-mode="local">Local</button>
+      {arxiv_btn}
+    </div>
   </div>
-  {ex_section}
+  <form method="get" action="/library" class="quick-add" style="margin-top:6px" id="lib-search-form">
+    <input type="text" id="lib-search-input" name="{active_name}" value="{av}" placeholder="{active_ph}" />
+    <button type="submit" class="ctrl-sm">Go</button>
+  </form>
+</div>"#,
+            loc_cls = if is_arxiv { "" } else { "active" },
+            av = escape_html(active_val),
+        )
+    };
+
+    let lib_tree_script = r#"<script>
+(function () {
+  var tree = document.getElementById("lib-tree");
+  var emptyMsg = document.getElementById("lib-filter-empty");
+  var filterBtns = Array.from(document.querySelectorAll("[data-lib-filter]"));
+  var curFilter = "all";
+  var OPEN_KEY = "autocrank_lib_open";
+  function readOpenMap() {
+    try { return JSON.parse(sessionStorage.getItem(OPEN_KEY) || "{}") || {}; } catch (_) { return {}; }
+  }
+  function saveOpenMap(m) {
+    try { sessionStorage.setItem(OPEN_KEY, JSON.stringify(m)); } catch (_) {}
+  }
+  function setGroupOpen(sid, open, persist) {
+    var ch = document.querySelector('[data-lib-children="' + sid + '"]');
+    var btn = document.querySelector('[data-lib-toggle="' + sid + '"]');
+    if (ch) ch.classList.toggle("is-closed", !open);
+    if (btn) {
+      btn.classList.toggle("is-open", open);
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+    if (persist) {
+      var m = readOpenMap();
+      m[sid] = open;
+      saveOpenMap(m);
+    }
+  }
+  // Restore persisted open/collapsed state except for actively selected or suspect groups
+  var savedMap = readOpenMap();
+  document.querySelectorAll("[data-lib-group]").forEach(function (g) {
+    var sid = g.getAttribute("data-lib-group");
+    var hasAct = !!g.querySelector(".active");
+    if (!hasAct && typeof savedMap[sid] === "boolean") {
+      setGroupOpen(sid, savedMap[sid], false);
+    }
+  });
+  document.querySelectorAll("[data-lib-toggle]").forEach(function (btn) {
+    btn.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var sid = btn.getAttribute("data-lib-toggle");
+      var isOpen = btn.classList.contains("is-open");
+      setGroupOpen(sid, !isOpen, true);
+    });
+  });
+  function applyLibFilter(f) {
+    curFilter = f;
+    filterBtns.forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-lib-filter") === f);
+    });
+    if (!tree) return;
+    var visibleGroups = 0;
+    tree.querySelectorAll("[data-lib-group]").forEach(function (g) {
+      var sid = g.getAttribute("data-lib-group");
+      var exs = Array.from(g.querySelectorAll("[data-lib-ex]"));
+      if (f === "all") {
+        g.hidden = false;
+        exs.forEach(function (e) { e.hidden = false; });
+        visibleGroups++;
+        return;
+      }
+      var matched = 0;
+      exs.forEach(function (e) {
+        var ok = e.getAttribute("data-bucket") === f;
+        e.hidden = !ok;
+        if (ok) matched++;
+      });
+      g.hidden = matched === 0;
+      if (matched > 0) {
+        visibleGroups++;
+        setGroupOpen(sid, true, false);
+      }
+    });
+    if (emptyMsg) emptyMsg.hidden = visibleGroups > 0;
+  }
+  filterBtns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      applyLibFilter(b.getAttribute("data-lib-filter") || "all");
+    });
+  });
+  // Switch Local <-> arXiv search mode cleanly
+  var searchInp = document.getElementById("lib-search-input");
+  document.querySelectorAll("[data-lib-search-mode]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var m = btn.getAttribute("data-lib-search-mode");
+      document.querySelectorAll("[data-lib-search-mode]").forEach(function (x) {
+        x.classList.toggle("active", x === btn);
+      });
+      if (searchInp) {
+        if (m === "arxiv") {
+          searchInp.name = "thm";
+          searchInp.placeholder = "Search arXiv theorems (leansearch)...";
+        } else {
+          searchInp.name = "q";
+          searchInp.placeholder = "Search excerpts, .tex, PDFs...";
+        }
+        searchInp.focus();
+      }
+    });
+  });
+})();
+</script>"#;
+
+    let left_rail = format!(
+        r#"<aside class="left-rail lib-rail">
+  {search_box}
+  <div class="lib-filter-box">
+    <div class="rail-head" style="margin-bottom:6px">
+      <span>Library ({cnt} &middot; {total_excerpts} ex)</span>
+      <span class="mono slot-sub">Grouped</span>
+    </div>
+    <div class="rail-filters" style="margin-bottom:0" role="group" aria-label="Filter library excerpts">
+      <button type="button" class="active" data-lib-filter="all">All</button>
+      <button type="button" data-lib-filter="todo">Todo</button>
+      <button type="button" data-lib-filter="suspect">Susp</button>
+      <button type="button" data-lib-filter="clean">Clean</button>
+    </div>
+  </div>
+  <div class="lib-tree-scroll" id="lib-tree">
+    {tree_groups}
+    <div id="lib-filter-empty" class="small muted" style="padding:14px 6px;text-align:center" hidden>No matching excerpts.</div>
+  </div>
+  {add_arxiv_footer}
+  {lib_tree_script}
 </aside>"#,
         cnt = lib.index.sources.len(),
     );
@@ -356,9 +586,9 @@ pub fn render_library_page(
                 String::new()
             } else {
                 let (next_val, btn_lbl, btn_cls) = if is_suspect {
-                    ("0", "Clear suspect", "secondary")
+                    ("0", "Clear suspect", "btn-danger is-on")
                 } else {
-                    ("1", "Flag as suspect", "secondary")
+                    ("1", "Flag as suspect", "btn-danger")
                 };
                 format!(
                     r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/suspect" style="display:inline">
@@ -379,7 +609,7 @@ pub fn render_library_page(
                     });
                     if cites_direct {
                         used_by_links.push(format!(
-                            r#"<a class="badge muted" href="/t/{t}/c/{c}" title="{title}"><code>{t}/{c}</code></a>"#,
+                            r#"<a class="chip-hairline" href="/t/{t}/c/{c}" title="{title}">{t}/{c}</a>"#,
                             t = escape_html(t_slug),
                             c = escape_html(c_id),
                             title = escape_html(&cdoc.frontmatter.title),
@@ -403,7 +633,7 @@ pub fn render_library_page(
                     .map(|raw| {
                         let (csid, cex) = crate::library::resolve_excerpt_context_ref(sid, raw);
                         format!(
-                            r#"<a class="badge muted" href="/library/{s}/e/{e}"><code>{s}#{e}</code></a>"#,
+                            r#"<a class="chip-hairline" href="/library/{s}/e/{e}">{s}#{e}</a>"#,
                             s = escape_html(csid),
                             e = escape_html(cex),
                         )
@@ -428,13 +658,13 @@ pub fn render_library_page(
                                 .map(|s| format!(" &larr; {}", escape_html(s.trim())))
                                 .unwrap_or_default();
                             format!(
-                                r#"<span class="badge muted" title="{}"><code>{}</code>{sn}</span>"#,
+                                r#"<span class="chip-hairline" title="{}">{}{sn}</span>"#,
                                 escape_html(&cv.definition),
                                 escape_html(ck),
                             )
                         } else {
                             format!(
-                                r#"<span class="badge error"><code>{}</code> (missing shared)</span>"#,
+                                r#"<span class="chip-hairline is-err">{} (missing shared)</span>"#,
                                 escape_html(ck)
                             )
                         }
@@ -481,44 +711,56 @@ pub fn render_library_page(
                 )
             };
 
-            let (st_cls, st_lbl) = if is_stale_rec {
-                ("warning", "modified after verify")
-            } else if is_verified {
-                ("success", "verified")
-            } else {
-                ("warning", ex_doc.frontmatter.status.label())
-            };
+            let ex_glyph = excerpt_status_glyph(lib, sid, ex_slug, ex_doc);
+            let ex_chip = render_status_chip(ex_glyph.tone, ex_glyph.header_code, false);
             let method_title = lib
                 .excerpt_receipts
                 .get(sid)
                 .and_then(|m| m.get(ex_slug))
                 .map(|rec| format!(r#" title="Verification receipt: {}""#, rec.method.label()))
                 .unwrap_or_default();
-            let suspect_badge = if is_suspect {
-                r#"<span class="badge error">suspect &middot; pauses frontier</span>"#
+            let suspect_note = if is_suspect {
+                r#"<span class="meta-sep">|</span><span class="mono t-err">pauses frontier</span>"#
+            } else if is_stale_rec {
+                r#"<span class="meta-sep">|</span><span class="mono t-warn">modified after verify</span>"#
             } else {
                 ""
             };
+            let pg_meta = ex_doc
+                .frontmatter
+                .pages
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| {
+                    format!(
+                        r#"<span class="meta-sep">|</span><span class="mono t-sub">p. {}</span>"#,
+                        escape_html(p)
+                    )
+                })
+                .unwrap_or_default();
 
             format!(
                 r#"<section class="center-pane">
-  <div class="center-head lib-head">
+  <div class="center-head lib-head lib-head-rule st-{tone}">
     <img class="lib-babel-head-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
-    <div style="position:relative;z-index:1">
-      <div style="display:flex;gap:8px;align-items:center;margin-bottom:2px;flex-wrap:wrap">
-        <span class="badge {st_cls}"{method_title}>{st_lbl}</span>
-        {suspect_badge}
-        <span class="small muted"><code>{sid_esc}#{ex_esc}</code></span>
+    <div style="position:relative;z-index:1;min-width:0;flex:1">
+      <div class="lib-breadcrumb mono">
+        <a href="/library">Library</a><span>/</span><a href="/library/{sid_esc}">{sid_esc}</a><span>/</span><span class="lib-bc-cur">{ex_esc}</span>
       </div>
-      <h1>{title}</h1>
+      <div class="lib-title-line">
+        <h1>{title}</h1>
+        <span{method_title}>{ex_chip}</span>
+        {pg_meta}{suspect_note}
+      </div>
     </div>
-    <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center">{suspect_btn}{verify_btn}</div>
+    <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center;flex-shrink:0">{suspect_btn}{verify_btn}</div>
   </div>
   {flash_html}
   <div class="center-body">
     <div class="split-workspace">{left_col}{pdf_pane}</div>
   </div>
 </section>"#,
+                tone = ex_glyph.tone,
                 title = escape_html(&ex_doc.frontmatter.title),
             )
         } else {
@@ -587,14 +829,25 @@ pub fn render_library_page(
         } else {
             String::new()
         };
+        let src_has_suspect = lib
+            .excerpts
+            .get(sid)
+            .is_some_and(|m| m.values().any(|d| d.frontmatter.suspect));
+        let src_head_tone = if src_has_suspect {
+            "err"
+        } else if unverified_count > 0 || src.provenance.is_tainted() {
+            "warn"
+        } else {
+            "ok"
+        };
         format!(
             r#"<section class="center-pane">
-  <div class="center-head lib-head">
+  <div class="center-head lib-head lib-head-rule st-{src_head_tone}">
     <img class="lib-babel-head-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
-    <div style="position:relative;z-index:1">
-      <div style="display:flex;gap:8px;align-items:center;margin-bottom:2px">
-        <span class="badge {bcls}">{prov}</span>
-        <span class="small muted"><code>{sid_esc}</code>{tex_tag}{url_link}</span>
+    <div style="position:relative;z-index:1;min-width:0;flex:1">
+      <div class="lib-breadcrumb mono">
+        <a href="/library">Library</a><span>/</span><span class="lib-bc-cur">{sid_esc}</span>
+        <span class="meta-sep">|</span><span class="badge {bcls}">{prov}</span>{tex_tag}{url_link}
       </div>
       <h1>{cit}</h1>
       <div class="small muted" style="margin-top:2px">{note}</div>
@@ -626,7 +879,9 @@ pub fn render_library_page(
 </section>"#.to_string()
     };
 
-    let body_inner = format!(r#"<div class="shell-lib">{left_rail}{main_html}</div>"#);
+    let body_inner = format!(
+        r#"<div class="shell-lib">{left_rail}<div class="sash" data-sash="lib" role="separator" aria-orientation="vertical" aria-label="Resize library sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{main_html}</div>"#
+    );
     page_shell(
         ws,
         active_thread,

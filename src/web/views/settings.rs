@@ -3,9 +3,9 @@ use crate::markdown::escape_html;
 use crate::model::{EffortLevel, VerificationMode};
 use crate::settings::{
     ColorScheme, DEFAULT_SYNC_AUTO_CHECK_SECS, EditorDefault, LocalSettingsFile, PreviewWidth,
-    SettingsScope, format_command_vec, inspect_drivers, inspect_env_tools, inspect_flake_nix,
-    load_global_settings, load_repo_settings, normalize_theme, repo_settings_path,
-    resolve_effective_settings, user_settings_path,
+    SettingsScope, format_command_vec, format_model_label, inspect_drivers, inspect_env_tools,
+    inspect_flake_nix, load_global_settings, load_repo_settings, normalize_theme,
+    repo_settings_path, resolve_effective_settings, user_settings_path,
 };
 use crate::workspace::{ThreadData, Workspace};
 
@@ -21,10 +21,10 @@ fn fmt_interval(secs: u64) -> String {
 }
 
 fn fmt_theme(t: &str) -> &'static str {
-    if t == "balmer" {
-        "Hydrogen Balmer"
-    } else {
-        "Default"
+    match t {
+        "balmer" => "Hydrogen Balmer",
+        "custom" => "Custom (Hex)",
+        _ => "Default",
     }
 }
 
@@ -277,7 +277,7 @@ pub fn render_settings_page(
                 ref_effort_inherited,
             );
 
-            // Theme radio group
+            // Theme radio group + custom multi-hue hex palette
             let cur_theme = normalize_theme(active_cfg.theme.as_deref());
             let ws_theme = normalize_theme(ws.config.theme.as_deref())
                 .unwrap_or_else(|| "default".to_string());
@@ -288,8 +288,14 @@ pub fn render_settings_page(
                 SettingsScope::Global => format!("Workspace default ({})", fmt_theme(&ws_theme)),
             };
             let theme_radios = format!(
-                "{}{}{}",
+                "{}{}{}{}",
                 radio_opt("theme", "inherit", &inherit_theme_lbl, cur_theme.is_none()),
+                radio_opt(
+                    "theme",
+                    "default",
+                    "Default",
+                    cur_theme.as_deref() == Some("default")
+                ),
                 radio_opt(
                     "theme",
                     "balmer",
@@ -298,9 +304,87 @@ pub fn render_settings_page(
                 ),
                 radio_opt(
                     "theme",
-                    "default",
-                    "Default",
-                    cur_theme.as_deref() == Some("default")
+                    "custom",
+                    "Custom (Hex)",
+                    cur_theme.as_deref() == Some("custom")
+                ),
+            );
+            let active_custom = active_cfg.custom_theme.clone().unwrap_or_default();
+            let resolved_custom = active_custom
+                .merged_over(&inherited_for_repo.custom_theme.clone().into_colors())
+                .resolved();
+            let custom_panel_style =
+                if cur_theme.as_deref() == Some("custom") || !active_custom.is_empty() {
+                    ""
+                } else {
+                    r#" style="display:none""#
+                };
+            let hex_row = |field: &str,
+                           label: &str,
+                           saved: Option<&str>,
+                           fallback: &str|
+             -> String {
+                let val_txt = saved.unwrap_or("");
+                let picker_val = saved.unwrap_or(fallback);
+                format!(
+                    r#"<div class="settings-hex-item">
+  <span class="settings-hex-lbl">{label}</span>
+  <div class="settings-hex-pair">
+    <input type="color" class="settings-hex-swatch" value="{pv}" data-hex-swatch="{field}" aria-label="{label} color picker" />
+    <input type="text" name="{field}" value="{vt}" placeholder="{fb}" maxlength="7" class="settings-hex-input" data-hex-input="{field}" spellcheck="false" />
+  </div>
+</div>"#,
+                    pv = escape_html(picker_val),
+                    vt = escape_html(val_txt),
+                    fb = escape_html(fallback),
+                )
+            };
+            let custom_theme_panel = format!(
+                r#"<div id="settings-custom-theme" class="settings-custom-theme"{custom_panel_style}>
+  <div class="settings-custom-head">
+    <span class="small muted">Stored as <code>#rrggbb</code> hex in <code>[custom_theme]</code>. Leave blank to keep default for a hue.</span>
+    <div class="settings-custom-presets">
+      <button type="button" class="ctrl-sm" onclick="applyCustomThemePreset('default')">Default hues</button>
+      <button type="button" class="ctrl-sm" onclick="applyCustomThemePreset('balmer')">Balmer hues</button>
+    </div>
+  </div>
+  <div class="settings-hex-grid">
+    {r_live}
+    {r_ok}
+    {r_warn}
+    {r_err}
+    {r_brand}
+  </div>
+</div>"#,
+                r_live = hex_row(
+                    "custom_live",
+                    "Live / Accent",
+                    active_custom.live.as_deref(),
+                    &resolved_custom.live
+                ),
+                r_ok = hex_row(
+                    "custom_success",
+                    "Clean / Verified",
+                    active_custom.success.as_deref(),
+                    &resolved_custom.success
+                ),
+                r_warn = hex_row(
+                    "custom_warning",
+                    "Attention / Stale",
+                    active_custom.warning.as_deref(),
+                    &resolved_custom.warning
+                ),
+                r_err = hex_row(
+                    "custom_error",
+                    "Error / Suspect",
+                    active_custom.error.as_deref(),
+                    &resolved_custom.error
+                ),
+                r_brand = hex_row(
+                    "custom_brand",
+                    "Brand mark",
+                    active_custom.brand.as_deref(),
+                    &resolved_custom.brand
                 ),
             );
 
@@ -390,6 +474,76 @@ pub fn render_settings_page(
                 ));
             }
 
+            // Runner model labels radio group (short names by default)
+            let cur_slugs = active_cfg.show_full_model_slugs;
+            let mut slug_radios = String::new();
+            if scope == SettingsScope::Repo {
+                let inh_lbl = if inherited_for_repo.show_full_model_slugs {
+                    "Inherit (Full slugs)"
+                } else {
+                    "Inherit (Short names)"
+                };
+                slug_radios.push_str(&radio_opt(
+                    "show_full_model_slugs",
+                    "inherit",
+                    inh_lbl,
+                    cur_slugs.is_none(),
+                ));
+            }
+            slug_radios.push_str(&radio_opt(
+                "show_full_model_slugs",
+                "0",
+                "Short names (Default)",
+                match scope {
+                    SettingsScope::Global => !cur_slugs.unwrap_or(false),
+                    SettingsScope::Repo => cur_slugs == Some(false),
+                },
+            ));
+            slug_radios.push_str(&radio_opt(
+                "show_full_model_slugs",
+                "1",
+                "Full model slugs",
+                match scope {
+                    SettingsScope::Global => cur_slugs.unwrap_or(false),
+                    SettingsScope::Repo => cur_slugs == Some(true),
+                },
+            ));
+
+            // Board Layer -1 source grouping radio group (collapsible stacks by default)
+            let cur_grp = active_cfg.board_group_sources;
+            let mut grp_radios = String::new();
+            if scope == SettingsScope::Repo {
+                let inh_lbl = if inherited_for_repo.board_group_sources {
+                    "Inherit (Collapsible stacks)"
+                } else {
+                    "Inherit (Always expanded)"
+                };
+                grp_radios.push_str(&radio_opt(
+                    "board_group_sources",
+                    "inherit",
+                    inh_lbl,
+                    cur_grp.is_none(),
+                ));
+            }
+            grp_radios.push_str(&radio_opt(
+                "board_group_sources",
+                "1",
+                "Collapsible stacks (Default)",
+                match scope {
+                    SettingsScope::Global => cur_grp.unwrap_or(true),
+                    SettingsScope::Repo => cur_grp == Some(true),
+                },
+            ));
+            grp_radios.push_str(&radio_opt(
+                "board_group_sources",
+                "0",
+                "Always expanded",
+                match scope {
+                    SettingsScope::Global => !cur_grp.unwrap_or(true),
+                    SettingsScope::Repo => cur_grp == Some(false),
+                },
+            ));
+
             let clear_repo_btn = if scope == SettingsScope::Repo && !repo_cfg.is_empty() {
                 format!(
                     r#"<form method="post" action="/settings/local" class="rr-inline-form">
@@ -449,13 +603,15 @@ pub fn render_settings_page(
                 })
                 .collect();
 
+            let slug_ex_a = format_model_label("claude-opus-4-6-20260401", false);
+            let slug_ex_b = format_model_label("gpt-5.4-high-reasoning-2026", false);
             let drv_target_file = match scope {
                 SettingsScope::Global => "~/.config/autocrank/drivers.toml",
                 SettingsScope::Repo => "drivers.toml (gitignored)",
             };
 
             format!(
-                r#"<div class="settings-head">
+                r##"<div class="settings-head">
   <div>
     <h1>This machine</h1>
     <p>{scope_desc}</p>
@@ -517,6 +673,7 @@ pub fn render_settings_page(
       <div class="settings-field">
         <span>Theme</span>
         <div class="settings-radio-group">{theme_radios}</div>
+        {custom_theme_panel}
       </div>
       <div class="settings-field">
         <span>Color scheme</span>
@@ -529,6 +686,16 @@ pub fn render_settings_page(
       <div class="settings-field">
         <span>Preview text width</span>
         <div class="settings-radio-group">{pw_radios}</div>
+      </div>
+      <div class="settings-field">
+        <span>Runner model labels</span>
+        <div class="settings-radio-group">{slug_radios}</div>
+        <span class="small muted">Compact names (<code>{slug_ex_a}</code>, <code>{slug_ex_b}</code>) on cards/runners by default; full dated slugs stay in hover tooltips and <code>/stats</code>.</span>
+      </div>
+      <div class="settings-field">
+        <span>Board Layer &minus;1 source grouping</span>
+        <div class="settings-radio-group">{grp_radios}</div>
+        <span class="small muted">Groups 2+ excerpts from the same paper into a collapsible stack on the Crank Board; suspect excerpts always stay visible.</span>
       </div>
     </div>
   </div>
@@ -603,7 +770,42 @@ pub fn render_settings_page(
       el.style.display = show ? "" : "none";
     }});
   }}
-</script>"#
+  function applyCustomThemePreset(kind) {{
+    var presets = {{
+      default: {{ custom_live: "#60a5fa", custom_success: "#4ade80", custom_warning: "#fbbf24", custom_error: "#f87171", custom_brand: "#e85d26" }},
+      balmer:  {{ custom_live: "#00efff", custom_success: "#00efff", custom_warning: "#c88cff", custom_error: "#ff5c5c", custom_brand: "#00efff" }}
+    }};
+    var p = presets[kind];
+    if (!p) return;
+    Object.keys(p).forEach(function (k) {{
+      var inp = document.querySelector('[data-hex-input="' + k + '"]');
+      var sw = document.querySelector('[data-hex-swatch="' + k + '"]');
+      if (inp) inp.value = p[k];
+      if (sw) sw.value = p[k];
+    }});
+  }}
+  (function () {{
+    var panel = document.getElementById("settings-custom-theme");
+    if (panel) {{
+      document.querySelectorAll('input[name="theme"]').forEach(function (r) {{
+        r.addEventListener("change", function () {{
+          panel.style.display = (r.value === "custom" && r.checked) ? "" : "none";
+        }});
+      }});
+      document.querySelectorAll("[data-hex-swatch]").forEach(function (sw) {{
+        var key = sw.getAttribute("data-hex-swatch");
+        var inp = document.querySelector('[data-hex-input="' + key + '"]');
+        sw.addEventListener("input", function () {{ if (inp) inp.value = sw.value; }});
+        if (inp) {{
+          inp.addEventListener("input", function () {{
+            var v = inp.value.trim();
+            if (/^#[0-9a-fA-F]{{6}}$/.test(v)) sw.value = v;
+          }});
+        }}
+      }});
+    }}
+  }})();
+</script>"##
             )
         }
         "workspace" => {

@@ -809,7 +809,7 @@ pub fn render_stats_page(
         </div>
       </div>
       <div class="stats-actions">
-        <button type="button" class="primary" title="Copy full Markdown report including advanced metrics" onclick="copyStatsPayload(this, 'stats-md-payload', true)">Copy Markdown</button>
+        <button type="button" title="Copy full Markdown report including advanced metrics" onclick="copyStatsPayload(this, 'stats-md-payload', true)">Copy Markdown</button>
         <button type="button" title="Copy full JSON snapshot including advanced metrics" onclick="copyStatsPayload(this, 'stats-json-payload', false)">Copy JSON</button>
       </div>
     </div>

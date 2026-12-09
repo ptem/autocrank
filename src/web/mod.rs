@@ -28,6 +28,40 @@ const MAX_JOBS_RETAINED: usize = 50;
 type JobRecord = (Vec<String>, broadcast::Sender<String>);
 type JobStore = (VecDeque<String>, HashMap<String, JobRecord>);
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ActiveJobInfo {
+    pub job_id: String,
+    /// Mono stage code (e.g. `"REF"`, `"REF 2"`, `"CHK"`).
+    pub stage_code: String,
+    /// Raw driver or model identifier (formatted short vs full at view time).
+    pub model_raw: String,
+    /// Unix epoch milliseconds when the job started.
+    pub started_ms: i64,
+}
+
+impl ActiveJobInfo {
+    pub fn new(job_id: String, stage_code: String, model_raw: String) -> Self {
+        Self {
+            job_id,
+            stage_code,
+            model_raw,
+            started_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+}
+
+impl From<String> for ActiveJobInfo {
+    fn from(job_id: String) -> Self {
+        Self::new(job_id, "REF".to_string(), "referee".to_string())
+    }
+}
+
+impl From<&str> for ActiveJobInfo {
+    fn from(job_id: &str) -> Self {
+        Self::from(job_id.to_string())
+    }
+}
+
 pub struct AppState {
     pub root: PathBuf,
     pub mode: AccessMode,
@@ -38,8 +72,8 @@ pub struct AppState {
     /// Serializes Git sync and Swarm landing operations independently from `.evidence/` check runs.
     pub sync_lock: Arc<AsyncMutex<()>>,
     pub jobs: Mutex<JobStore>,
-    /// Active background referee passes (`"thread/card" -> job_id`) for live Board indicators.
-    pub active_referees: Mutex<HashMap<String, String>>,
+    /// Active background referee passes (`"thread/card" -> ActiveJobInfo`) for live Board/Workbench sweeps.
+    pub active_referees: Mutex<HashMap<String, ActiveJobInfo>>,
     /// Single-wave "Swarm the Frontier" runtime state.
     pub swarm: Arc<crate::swarm::SwarmManager>,
     pub last_sync: Mutex<Option<views::SyncWebReport>>,
@@ -70,6 +104,17 @@ impl AppState {
 }
 
 pub(crate) fn snapshot_active_referees(state: &AppState) -> BTreeMap<String, String> {
+    let guard = state
+        .active_referees
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .map(|(k, v)| (k.clone(), v.job_id.clone()))
+        .collect()
+}
+
+pub(crate) fn snapshot_active_referee_details(state: &AppState) -> BTreeMap<String, ActiveJobInfo> {
     let guard = state
         .active_referees
         .lock()

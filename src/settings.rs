@@ -115,6 +115,154 @@ impl SettingsScope {
     }
 }
 
+/// User-defined multi-hue hex palette stored under `[custom_theme]` in settings.toml / local.toml.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomThemeColors {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCustomTheme {
+    pub live: String,
+    pub success: String,
+    pub warning: String,
+    pub error: String,
+    pub brand: String,
+}
+
+impl Default for ResolvedCustomTheme {
+    fn default() -> Self {
+        Self {
+            live: "#60a5fa".to_string(),
+            success: "#4ade80".to_string(),
+            warning: "#fbbf24".to_string(),
+            error: "#f87171".to_string(),
+            brand: "#e85d26".to_string(),
+        }
+    }
+}
+
+impl ResolvedCustomTheme {
+    pub fn into_colors(self) -> CustomThemeColors {
+        CustomThemeColors {
+            live: Some(self.live),
+            success: Some(self.success),
+            warning: Some(self.warning),
+            error: Some(self.error),
+            brand: Some(self.brand),
+        }
+    }
+
+    /// Emits a strictly validated CSS override block for `:root[data-theme="custom"]`.
+    /// All fields are normalized `#rrggbb` ASCII hex strings.
+    pub fn to_inline_css(&self) -> String {
+        format!(
+            r#"<style id="autocrank-custom-theme">
+:root[data-theme="custom"] {{
+  --live: {live};
+  --live-bg: color-mix(in srgb, {live} 13%, transparent);
+  --primary: {live};
+  --link: {live};
+  --primary-tint: color-mix(in srgb, {live} 16%, transparent);
+  --active-row: color-mix(in srgb, {live} 12%, transparent);
+  --success: {ok};
+  --success-bg: color-mix(in srgb, {ok} 14%, transparent);
+  --warning: {warn};
+  --warning-bg: color-mix(in srgb, {warn} 15%, transparent);
+  --error: {err};
+  --error-bg: color-mix(in srgb, {err} 14%, transparent);
+  --error-border: color-mix(in srgb, {err} 72%, transparent);
+  --brand-accent: {brand};
+}}
+</style>"#,
+            live = self.live,
+            ok = self.success,
+            warn = self.warning,
+            err = self.error,
+            brand = self.brand,
+        )
+    }
+}
+
+/// Strictly validates and normalizes a CSS hex color (`#rgb`, `#rrggbb`, or bare `rrggbb`) to `#rrggbb`.
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => Some(format!("#{}", hex.to_ascii_lowercase())),
+        3 => {
+            let mut out = String::with_capacity(7);
+            out.push('#');
+            for ch in hex.chars() {
+                let lc = ch.to_ascii_lowercase();
+                out.push(lc);
+                out.push(lc);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+impl CustomThemeColors {
+    pub fn normalized(&self) -> Self {
+        Self {
+            live: self.live.as_deref().and_then(normalize_hex_color),
+            success: self.success.as_deref().and_then(normalize_hex_color),
+            warning: self.warning.as_deref().and_then(normalize_hex_color),
+            error: self.error.as_deref().and_then(normalize_hex_color),
+            brand: self.brand.as_deref().and_then(normalize_hex_color),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.live.is_none()
+            && self.success.is_none()
+            && self.warning.is_none()
+            && self.error.is_none()
+            && self.brand.is_none()
+    }
+
+    pub fn merged_over(&self, base: &Self) -> Self {
+        let a = self.normalized();
+        let b = base.normalized();
+        Self {
+            live: a.live.or(b.live),
+            success: a.success.or(b.success),
+            warning: a.warning.or(b.warning),
+            error: a.error.or(b.error),
+            brand: a.brand.or(b.brand),
+        }
+    }
+
+    pub fn resolved(&self) -> ResolvedCustomTheme {
+        let n = self.normalized();
+        let d = ResolvedCustomTheme::default();
+        ResolvedCustomTheme {
+            live: n.live.unwrap_or(d.live),
+            success: n.success.unwrap_or(d.success),
+            warning: n.warning.unwrap_or(d.warning),
+            error: n.error.unwrap_or(d.error),
+            brand: n.brand.unwrap_or(d.brand),
+        }
+    }
+}
+
 /// Optional local overrides stored in `~/.config/autocrank/settings.toml` (global)
 /// or gitignored `<repo>/.autocrank/local.toml` (per-repo).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,15 +278,23 @@ pub struct LocalSettingsFile {
     pub default_dev_effort: Option<EffortLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_referee_effort: Option<EffortLevel>,
-    /// UI theme override: `"default"` | `"balmer"`.
+    /// UI theme override: `"default"` | `"balmer"` | `"custom"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_theme: Option<CustomThemeColors>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_scheme: Option<ColorScheme>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor_default: Option<EditorDefault>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_width: Option<PreviewWidth>,
+    /// When `false` (default), runner badges display compact model/driver names (full slugs stay in tooltips and `/stats`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_full_model_slugs: Option<bool>,
+    /// When `true` (default), Crank Board Layer -1 collapses 2+ excerpts from the same source into a paper stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_group_sources: Option<bool>,
 }
 
 impl LocalSettingsFile {
@@ -149,9 +305,15 @@ impl LocalSettingsFile {
             && self.default_dev_effort.is_none()
             && self.default_referee_effort.is_none()
             && self.theme.is_none()
+            && self
+                .custom_theme
+                .as_ref()
+                .is_none_or(CustomThemeColors::is_empty)
             && self.color_scheme.is_none()
             && self.editor_default.is_none()
             && self.preview_width.is_none()
+            && self.show_full_model_slugs.is_none()
+            && self.board_group_sources.is_none()
     }
 }
 
@@ -164,17 +326,85 @@ pub struct EffectiveSettings {
     pub default_dev_effort: EffortLevel,
     pub default_referee_effort: EffortLevel,
     pub theme: String,
+    pub custom_theme: ResolvedCustomTheme,
     pub color_scheme: ColorScheme,
     pub editor_default: EditorDefault,
     pub preview_width: PreviewWidth,
+    pub show_full_model_slugs: bool,
+    pub board_group_sources: bool,
 }
 
 pub fn normalize_theme(raw: Option<&str>) -> Option<String> {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("balmer") => Some("balmer".to_string()),
+        Some("custom") => Some("custom".to_string()),
         Some("default") => Some("default".to_string()),
         _ => None,
     }
+}
+
+/// Formats a runner driver/model identifier for dense card/toolbar surfaces.
+/// Full slugs stay intact when `show_full` is enabled (and in tooltips + `/stats`).
+pub fn format_model_label(raw: &str, show_full: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || show_full {
+        return trimmed.to_string();
+    }
+    // Strip leading provider prefix like `anthropic/` or `openai/`
+    let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let lower = tail.to_ascii_lowercase();
+
+    // Anthropic Claude family: `claude-opus-4-6-20260401` -> `opus-4.6`, `claude-3-7-sonnet-20250219` -> `sonnet-3.7`
+    if let Some(rest) = lower.strip_prefix("claude-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if let Some(family_idx) = parts
+            .iter()
+            .position(|p| matches!(*p, "opus" | "sonnet" | "haiku"))
+        {
+            let family = parts[family_idx];
+            let nums: Vec<&str> = parts
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| {
+                    *i != family_idx
+                        && !p.is_empty()
+                        && p.len() <= 2
+                        && p.chars().all(|c| c.is_ascii_digit())
+                })
+                .map(|(_, p)| *p)
+                .take(2)
+                .collect();
+            if nums.len() == 2 {
+                return format!("{family}-{}.{}", nums[0], nums[1]);
+            } else if nums.len() == 1 {
+                return format!("{family}-{}", nums[0]);
+            }
+            return family.to_string();
+        }
+    }
+
+    // OpenAI / Codex / Gemini / generic dated slugs: drop trailing `-YYYYMMDD`, `-YYYY`, `-preview-*`, `-high-reasoning-*`
+    let mut parts: Vec<&str> = tail.split('-').collect();
+    while parts.len() > 2 {
+        let last = parts.last().copied().unwrap_or("");
+        let is_date =
+            (last.len() == 8 || last.len() == 4) && last.chars().all(|c| c.is_ascii_digit());
+        let is_short_date =
+            last.len() == 2 && last.chars().all(|c| c.is_ascii_digit()) && parts.len() >= 3 && {
+                let prev = parts[parts.len() - 2];
+                prev.len() == 2 && prev.chars().all(|c| c.is_ascii_digit())
+            };
+        let is_noise = matches!(
+            last.to_ascii_lowercase().as_str(),
+            "latest" | "preview" | "reasoning" | "high" | "medium" | "low"
+        );
+        if is_date || is_short_date || is_noise {
+            parts.pop();
+        } else {
+            break;
+        }
+    }
+    parts.join("-")
 }
 
 pub fn user_settings_path() -> Option<PathBuf> {
@@ -282,6 +512,24 @@ pub fn resolve_effective_settings(
         .or(global.preview_width)
         .unwrap_or(PreviewWidth::Wide);
 
+    let custom_theme = repo
+        .custom_theme
+        .as_ref()
+        .cloned()
+        .unwrap_or_default()
+        .merged_over(&global.custom_theme.as_ref().cloned().unwrap_or_default())
+        .resolved();
+
+    let show_full_model_slugs = repo
+        .show_full_model_slugs
+        .or(global.show_full_model_slugs)
+        .unwrap_or(false);
+
+    let board_group_sources = repo
+        .board_group_sources
+        .or(global.board_group_sources)
+        .unwrap_or(true);
+
     EffectiveSettings {
         sync_auto_check_secs,
         default_dev_driver,
@@ -289,9 +537,12 @@ pub fn resolve_effective_settings(
         default_dev_effort,
         default_referee_effort,
         theme,
+        custom_theme,
         color_scheme,
         editor_default,
         preview_width,
+        show_full_model_slugs,
+        board_group_sources,
     }
 }
 
@@ -760,5 +1011,63 @@ mod tests {
         assert_eq!(format_command_vec(&v), r#"gemini -p """#);
         assert!(parse_command_vec("   ").is_err());
         assert!(parse_command_vec(r#"foo "unclosed"#).is_err());
+    }
+
+    #[test]
+    fn custom_hex_theme_validation_precedence_and_model_shortener() {
+        assert_eq!(normalize_hex_color("#ABC"), Some("#aabbcc".to_string()));
+        assert_eq!(normalize_hex_color("00EFFF"), Some("#00efff".to_string()));
+        assert_eq!(normalize_hex_color("#123456"), Some("#123456".to_string()));
+        assert_eq!(normalize_hex_color("red; background:url(x)"), None);
+        assert_eq!(normalize_hex_color("#12345"), None);
+        assert_eq!(normalize_theme(Some("custom")), Some("custom".to_string()));
+
+        let global = LocalSettingsFile {
+            theme: Some("custom".into()),
+            custom_theme: Some(CustomThemeColors {
+                live: Some("#00efff".into()),
+                error: Some("#ff4444".into()),
+                ..CustomThemeColors::default()
+            }),
+            show_full_model_slugs: Some(true),
+            board_group_sources: Some(false),
+            ..LocalSettingsFile::default()
+        };
+        let repo = LocalSettingsFile {
+            custom_theme: Some(CustomThemeColors {
+                live: Some("#2563eb".into()),
+                ..CustomThemeColors::default()
+            }),
+            ..LocalSettingsFile::default()
+        };
+        let eff = resolve_effective_settings(&ProjectConfig::default(), &global, &repo);
+        assert_eq!(eff.theme, "custom");
+        assert_eq!(eff.custom_theme.live, "#2563eb");
+        assert_eq!(eff.custom_theme.error, "#ff4444");
+        assert_eq!(eff.custom_theme.success, "#4ade80");
+        assert!(eff.show_full_model_slugs);
+        assert!(!eff.board_group_sources);
+
+        let def_eff = resolve_effective_settings(
+            &ProjectConfig::default(),
+            &LocalSettingsFile::default(),
+            &LocalSettingsFile::default(),
+        );
+        assert!(!def_eff.show_full_model_slugs);
+        assert!(def_eff.board_group_sources);
+
+        assert_eq!(
+            format_model_label("claude-opus-4-6-20260401", false),
+            "opus-4.6"
+        );
+        assert_eq!(
+            format_model_label("claude-opus-4-6-20260401", true),
+            "claude-opus-4-6-20260401"
+        );
+        assert_eq!(
+            format_model_label("gpt-5.4-high-reasoning-2026", false),
+            "gpt-5.4"
+        );
+        assert_eq!(format_model_label("agy-cli", false), "agy-cli");
     }
 }
