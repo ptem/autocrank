@@ -54,6 +54,7 @@ pub async fn notes_handler(
 pub async fn pdf_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, rel)): AxPath<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
@@ -77,7 +78,7 @@ pub async fn pdf_handler(
         )
             .into_response());
     }
-    Ok(serve_pdf_file(&path))
+    Ok(serve_pdf_file(&path, &headers, false))
 }
 
 #[derive(Deserialize)]

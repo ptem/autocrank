@@ -8,7 +8,10 @@ use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::merkle::{evaluate_workspace, restamp_legacy_receipts};
 use crate::model::{ExcerptStatus, ExcerptVerifyMethod};
 use crate::web::views;
-use crate::web::{AppState, load_ws, require_default_thread, serve_pdf_file, verify_mutation};
+use crate::web::{
+    AppState, html_partial_vary, is_partial_request, json_partial_vary, load_ws,
+    require_default_thread, serve_pdf_file, verify_mutation,
+};
 use crate::workspace::{is_valid_slug, safe_join};
 use axum::{
     Form,
@@ -30,6 +33,7 @@ pub struct LibraryQuery {
 pub async fn library_index_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<LibraryQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
     let td = require_default_thread(&ws)?;
@@ -55,7 +59,24 @@ pub async fn library_index_handler(
     } else {
         None
     };
-    Ok(Html(views::render_library_page(
+    if is_partial_request(&headers) {
+        let partial = views::render_library_partial(
+            &ws,
+            td,
+            first_src,
+            None,
+            q.q.as_deref(),
+            &hits,
+            thm_query,
+            &thm_hits,
+            thm_err.as_deref(),
+            q.msg.as_deref(),
+            state.mode,
+            &state.csrf_token,
+        );
+        return Ok(json_partial_vary(partial));
+    }
+    Ok(html_partial_vary(views::render_library_page(
         &ws,
         td,
         first_src,
@@ -68,8 +89,7 @@ pub async fn library_index_handler(
         q.msg.as_deref(),
         state.mode,
         &state.csrf_token,
-    ))
-    .into_response())
+    )))
 }
 
 #[derive(Deserialize)]
@@ -123,10 +143,28 @@ pub async fn library_source_handler(
     State(state): State<Arc<AppState>>,
     AxPath(source): AxPath<String>,
     Query(q): Query<LibraryQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
     let td = require_default_thread(&ws)?;
-    Ok(Html(views::render_library_page(
+    if is_partial_request(&headers) {
+        let partial = views::render_library_partial(
+            &ws,
+            td,
+            Some(&source),
+            None,
+            None,
+            &[],
+            None,
+            &[],
+            None,
+            q.msg.as_deref(),
+            state.mode,
+            &state.csrf_token,
+        );
+        return Ok(json_partial_vary(partial));
+    }
+    Ok(html_partial_vary(views::render_library_page(
         &ws,
         td,
         Some(&source),
@@ -139,18 +177,35 @@ pub async fn library_source_handler(
         q.msg.as_deref(),
         state.mode,
         &state.csrf_token,
-    ))
-    .into_response())
+    )))
 }
 
 pub async fn library_excerpt_handler(
     State(state): State<Arc<AppState>>,
     AxPath((source, excerpt)): AxPath<(String, String)>,
     Query(q): Query<LibraryQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
     let td = require_default_thread(&ws)?;
-    Ok(Html(views::render_library_page(
+    if is_partial_request(&headers) {
+        let partial = views::render_library_partial(
+            &ws,
+            td,
+            Some(&source),
+            Some(&excerpt),
+            None,
+            &[],
+            None,
+            &[],
+            None,
+            q.msg.as_deref(),
+            state.mode,
+            &state.csrf_token,
+        );
+        return Ok(json_partial_vary(partial));
+    }
+    Ok(html_partial_vary(views::render_library_page(
         &ws,
         td,
         Some(&source),
@@ -163,13 +218,13 @@ pub async fn library_excerpt_handler(
         q.msg.as_deref(),
         state.mode,
         &state.csrf_token,
-    ))
-    .into_response())
+    )))
 }
 
 pub async fn library_pdf_handler(
     State(state): State<Arc<AppState>>,
     AxPath(source): AxPath<String>,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
     if !is_valid_slug(&source) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source id").into_response());
@@ -189,7 +244,7 @@ pub async fn library_pdf_handler(
         Ok(p) if p.is_file() => p,
         _ => return Err((StatusCode::NOT_FOUND, "PDF blob missing on disk").into_response()),
     };
-    Ok(serve_pdf_file(&path))
+    Ok(serve_pdf_file(&path, &headers, true))
 }
 
 #[derive(Deserialize)]

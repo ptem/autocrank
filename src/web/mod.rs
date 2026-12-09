@@ -573,7 +573,84 @@ fn require_default_thread(ws: &Workspace) -> Result<&crate::workspace::ThreadDat
         .ok_or_else(|| (StatusCode::NOT_FOUND, "No threads initialized").into_response())
 }
 
-fn serve_pdf_file(path: &std::path::Path) -> Response {
+pub(super) fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        let t = s.trim();
+        t.strip_prefix("W/").unwrap_or(t)
+    }
+    let target = norm(etag);
+    if_none_match
+        .split(',')
+        .any(|part| part.trim() == "*" || norm(part) == target)
+}
+
+pub(super) fn is_partial_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-autocrank-partial")
+        .and_then(|v| v.to_str().ok())
+        == Some("1")
+}
+
+pub(super) fn html_partial_vary(html: String) -> Response {
+    (
+        [
+            (
+                header::VARY,
+                HeaderValue::from_static("X-Autocrank-Partial"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        axum::response::Html(html),
+    )
+        .into_response()
+}
+
+pub(super) fn json_partial_vary<T: serde::Serialize>(payload: T) -> Response {
+    (
+        [
+            (
+                header::VARY,
+                HeaderValue::from_static("X-Autocrank-Partial"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        axum::Json(payload),
+    )
+        .into_response()
+}
+
+fn serve_pdf_file(
+    path: &std::path::Path,
+    req_headers: &HeaderMap,
+    immutable_blob: bool,
+) -> Response {
+    let cache_ctrl = if immutable_blob {
+        HeaderValue::from_static("private, max-age=3600")
+    } else {
+        HeaderValue::from_static("private, no-cache")
+    };
+    let etag = fs::metadata(path).ok().map(|md| {
+        let (secs, nanos) = md
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        format!("W/\"{}-{}-{}\"", md.len(), secs, nanos)
+    });
+    if let Some(ref tag) = etag
+        && req_headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|inm| etag_matches(inm, tag))
+    {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::CACHE_CONTROL, cache_ctrl);
+        if let Ok(v) = HeaderValue::from_str(tag) {
+            hdrs.insert(header::ETAG, v);
+        }
+        return (StatusCode::NOT_MODIFIED, hdrs).into_response();
+    }
     match fs::read(path) {
         Ok(bytes) => {
             let mut hdrs = HeaderMap::new();
@@ -585,6 +662,12 @@ fn serve_pdf_file(path: &std::path::Path) -> Response {
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_static("inline"),
             );
+            hdrs.insert(header::CACHE_CONTROL, cache_ctrl);
+            if let Some(ref tag) = etag
+                && let Ok(v) = HeaderValue::from_str(tag)
+            {
+                hdrs.insert(header::ETAG, v);
+            }
             (hdrs, bytes).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),

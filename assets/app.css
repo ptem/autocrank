@@ -3152,7 +3152,78 @@ tbody tr:last-child td { border-bottom: 0; }
   height: 580px;
   border: 0;
   display: block;
-  background: var(--surface);
+  background: var(--bg);
+}
+
+/* Unified Library main pane with persistent zero-flash PDF stage */
+.lib-body-grid {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  overflow: hidden;
+}
+#lib-pane[data-lib-mode="source"] .lib-body-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+#lib-pane[data-lib-mode="source"] #lib-left-slot,
+#lib-pane[data-lib-mode="source"] #lib-pdf-bar {
+  display: none;
+}
+#lib-pane[data-lib-mode="other"] .lib-body-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+#lib-pane[data-lib-mode="other"] #lib-pdf-slot {
+  display: none;
+}
+#lib-left-slot {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+#lib-pane[data-lib-mode="other"] #lib-left-slot {
+  overflow-y: auto;
+}
+#lib-left-slot > .ws-editor-col,
+#lib-left-slot > .ws-preview-col {
+  flex: 1 1 auto;
+}
+#lib-pdf-slot {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.pdf-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  background: var(--bg);
+  overflow: hidden;
+}
+.pdf-stage > .pdf-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  transition: opacity 90ms ease-out;
+}
+.pdf-stage > .pdf-frame.is-incoming {
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+.pdf-stage > .pdf-frame.is-active {
+  opacity: 1;
+  pointer-events: auto;
+  z-index: 1;
 }
 
 pre.log-out {
@@ -5110,6 +5181,8 @@ html[data-theme="balmer"] .sync-dot.err   { background: #ff0000; }
   .settings-tool-item:nth-child(odd) { padding-right: 0; }
   .settings-tool-item:nth-child(even) { padding-left: 0; border-left: 0; }
   .split-workspace { grid-template-columns: 1fr; grid-template-rows: auto; overflow: visible; }
+  .lib-body-grid { grid-template-columns: 1fr; grid-template-rows: auto; overflow: visible; }
+  .pdf-stage { min-height: 520px; }
   .ws-editor-col { border-right: 0; border-bottom: 1px solid var(--border); min-height: 360px; }
   textarea.code-ed { min-height: 320px; }
   .cook-grid { grid-template-columns: 1fr; }

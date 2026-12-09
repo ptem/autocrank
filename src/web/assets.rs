@@ -1,8 +1,9 @@
 use axum::{
     extract::Path as AxPath,
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use std::sync::OnceLock;
 
 pub const APP_CSS: &str = include_str!("../../assets/app.css");
 pub const FAVICON_SVG: &[u8] = include_bytes!("../../assets/brand/favicon.svg");
@@ -109,63 +110,148 @@ pub fn katex_font(name: &str) -> Option<&'static [u8]> {
 
 // ---------- Static vendored assets ----------
 
-pub(super) async fn serve_app_css() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], APP_CSS)
+const VENDOR_CACHE: &str = "public, max-age=86400";
+
+fn app_css_etag() -> &'static str {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    ETAG.get_or_init(|| {
+        let h = crate::merkle::sha256_bytes(APP_CSS.as_bytes());
+        format!("\"{}\"", &h[..16])
+    })
+}
+
+pub(super) async fn serve_app_css(headers: HeaderMap) -> Response {
+    let etag = app_css_etag();
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, no-cache"),
+    );
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        hdrs.insert(header::ETAG, v);
+    }
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|inm| super::etag_matches(inm, etag))
+    {
+        return (StatusCode::NOT_MODIFIED, hdrs).into_response();
+    }
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/css; charset=utf-8"),
+    );
+    (hdrs, APP_CSS).into_response()
 }
 pub(super) async fn serve_favicon_svg() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON_SVG)
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
+        FAVICON_SVG,
+    )
 }
 pub(super) async fn serve_favicon_png() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/png")], FAVICON_PNG)
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
+        FAVICON_PNG,
+    )
 }
 pub(super) async fn serve_apple_touch_icon() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/png")], APPLE_TOUCH_ICON)
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
+        APPLE_TOUCH_ICON,
+    )
 }
 pub(super) async fn serve_wordmark_svg() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/svg+xml")], WORDMARK_SVG)
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
+        WORDMARK_SVG,
+    )
 }
 pub(super) async fn serve_icon_svg() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/svg+xml")], ICON_SVG)
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
+        ICON_SVG,
+    )
 }
 pub(super) async fn serve_babel_jpg() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/jpeg")], BABEL_JPG)
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
+        BABEL_JPG,
+    )
 }
 pub(super) async fn serve_htmx() -> impl IntoResponse {
     (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
         HTMX_JS,
     )
 }
 pub(super) async fn serve_katex_js() -> impl IntoResponse {
     (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
         KATEX_JS,
     )
 }
 pub(super) async fn serve_katex_css() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
         KATEX_CSS,
     )
 }
 pub(super) async fn serve_katex_autorender() -> impl IntoResponse {
     (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
         KATEX_AUTORENDER_JS,
     )
 }
 pub(super) async fn serve_katex_font(AxPath(name): AxPath<String>) -> Response {
     match katex_font(&name) {
-        Some(bytes) => ([(header::CONTENT_TYPE, "font/woff2")], bytes).into_response(),
+        Some(bytes) => (
+            [
+                (header::CONTENT_TYPE, "font/woff2"),
+                (header::CACHE_CONTROL, VENDOR_CACHE),
+            ],
+            bytes,
+        )
+            .into_response(),
         None => (StatusCode::NOT_FOUND, "font not found").into_response(),
     }
 }

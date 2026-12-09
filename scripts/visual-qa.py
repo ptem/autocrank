@@ -841,6 +841,148 @@ def main() -> int:
         else:
             print(f"[PASS] library-tree-filters               -> all={lib_res['allCards']} clean={lib_res['cleanVis']} todo={lib_res['todoVis']}")
 
+        # Verify zero-reload Library excerpt + source switching, persistent PDF iframe, and popstate Back
+        cdp.call("Page.navigate", {"url": f"{base_url}/library/ausoni-2009/e/theorem-1-1"})
+        time.sleep(0.45)
+        cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                  window.__navToken = 'lib-alive-1';
+                  const f = document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active');
+                  if (f) f.__origFrame = true;
+                  document.querySelector('.lib-ex-card[data-lib-source="ausoni-2009"][data-lib-excerpt="standing-assumptions"]')?.click();
+                })()"""
+            },
+        )
+        time.sleep(0.45)
+        lib_nav1 = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """({
+                  token: window.__navToken,
+                  path: location.pathname,
+                  mode: document.getElementById('lib-pane')?.getAttribute('data-lib-mode'),
+                  h1: document.querySelector('#lib-head-slot h1')?.textContent || '',
+                  katex: document.querySelectorAll('#lib-left-slot .katex').length,
+                  activeEx: document.querySelector('.lib-ex-card.active')?.getAttribute('data-lib-excerpt'),
+                  activeFrames: document.querySelectorAll('#lib-pdf-stage iframe.pdf-frame.is-active').length,
+                  totalFrames: document.querySelectorAll('#lib-pdf-stage iframe.pdf-frame').length
+                })""",
+                "returnByValue": True,
+            },
+        ).get("result", {}).get("value", {})
+        # Click source breadcrumb -> full source PDF mode should reuse the already-mounted same-PDF iframe!
+        cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                  const f = document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active');
+                  if (f) f.__beforeSource = true;
+                  document.querySelector('#lib-head-slot .lib-breadcrumb a[href="/library/ausoni-2009"]')?.click();
+                })()"""
+            },
+        )
+        time.sleep(0.35)
+        lib_nav2 = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """({
+                  token: window.__navToken,
+                  path: location.pathname,
+                  mode: document.getElementById('lib-pane')?.getAttribute('data-lib-mode'),
+                  sameIframe: !!(document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active')?.__beforeSource)
+                })""",
+                "returnByValue": True,
+            },
+        ).get("result", {}).get("value", {})
+        # Browser Back -> restores excerpt with zero full page reload
+        cdp.call("Runtime.evaluate", {"expression": "history.back()"})
+        time.sleep(0.35)
+        lib_back = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": "({ token: window.__navToken, path: location.pathname, mode: document.getElementById('lib-pane')?.getAttribute('data-lib-mode') })",
+                "returnByValue": True,
+            },
+        ).get("result", {}).get("value", {})
+        if (
+            lib_nav1.get("token") != "lib-alive-1"
+            or lib_nav1.get("path") != "/library/ausoni-2009/e/standing-assumptions"
+            or lib_nav1.get("activeEx") != "standing-assumptions"
+            or lib_nav1.get("katex", 0) < 1
+            or lib_nav1.get("activeFrames") != 1
+            or lib_nav1.get("totalFrames") != 1
+            or lib_nav2.get("token") != "lib-alive-1"
+            or lib_nav2.get("mode") != "source"
+            or not lib_nav2.get("sameIframe")
+            or lib_back.get("token") != "lib-alive-1"
+            or lib_back.get("path") != "/library/ausoni-2009/e/standing-assumptions"
+        ):
+            failures.append(f"library-zero-reload-nav: nav1={lib_nav1!r} nav2={lib_nav2!r} back={lib_back!r}")
+            print(f"[FAIL] library-zero-reload-nav            -> nav1={lib_nav1!r} nav2={lib_nav2!r} back={lib_back!r}")
+        else:
+            print(f"[PASS] library-zero-reload-nav            -> 0 reloads, same-PDF iframe preserved, popstate ok")
+
+        # Verify zero-reload Workbench card switching (left rail + wiki-link/Premises + right-rail sash width + Back)
+        cdp.call("Page.navigate", {"url": f"{base_url}/t/spectral-gap/c/mixing-time-corollary"})
+        time.sleep(0.45)
+        cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                  window.__navToken = 'wb-alive-1';
+                  setRailWidth('right', 368, false);
+                  document.querySelector('.left-rail a.scard[data-card-key="spectral-gap/cheeger-inequality"]')?.click();
+                })()"""
+            },
+        )
+        time.sleep(0.35)
+        wb_nav1 = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """({
+                  token: window.__navToken,
+                  path: location.pathname,
+                  h1: document.querySelector('#wb-center h1')?.textContent || '',
+                  katex: document.querySelectorAll('#wb-center .katex').length,
+                  activeKey: document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key'),
+                  rightW: Math.round(document.getElementById('wb-right')?.getBoundingClientRect().width || 0)
+                })""",
+                "returnByValue": True,
+            },
+        ).get("result", {}).get("value", {})
+        # Click back via history.back() -> restores mixing-time-corollary with zero reload
+        cdp.call("Runtime.evaluate", {"expression": "history.back()"})
+        time.sleep(0.35)
+        wb_back = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """({
+                  token: window.__navToken,
+                  path: location.pathname,
+                  activeKey: document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key'),
+                  rightW: Math.round(document.getElementById('wb-right')?.getBoundingClientRect().width || 0)
+                })""",
+                "returnByValue": True,
+            },
+        ).get("result", {}).get("value", {})
+        if (
+            wb_nav1.get("token") != "wb-alive-1"
+            or wb_nav1.get("path") != "/t/spectral-gap/c/cheeger-inequality"
+            or wb_nav1.get("activeKey") != "spectral-gap/cheeger-inequality"
+            or wb_nav1.get("katex", 0) < 1
+            or abs(wb_nav1.get("rightW", 0) - 368) > 2
+            or wb_back.get("token") != "wb-alive-1"
+            or wb_back.get("path") != "/t/spectral-gap/c/mixing-time-corollary"
+            or wb_back.get("activeKey") != "spectral-gap/mixing-time-corollary"
+            or abs(wb_back.get("rightW", 0) - 368) > 2
+        ):
+            failures.append(f"workbench-zero-reload-nav: nav1={wb_nav1!r} back={wb_back!r}")
+            print(f"[FAIL] workbench-zero-reload-nav          -> nav1={wb_nav1!r} back={wb_back!r}")
+        else:
+            print(f"[PASS] workbench-zero-reload-nav          -> 0 reloads, right rail {wb_nav1['rightW']}px preserved, popstate ok")
+
         # Verify 1-click card title navigation on Crank Board navigates directly to Workbench
         cdp.call("Page.navigate", {"url": f"{base_url}/t/spectral-gap/graph"})
         time.sleep(0.45)

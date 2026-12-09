@@ -12,8 +12,9 @@ use crate::prechecks::run_referee_prechecks;
 use crate::runners::run_bound_check;
 use crate::web::views;
 use crate::web::{
-    ActiveJobInfo, AppState, append_job_line, load_ws, register_job, require_default_thread,
-    require_thread, snapshot_active_referee_details, snapshot_active_referees, verify_mutation,
+    ActiveJobInfo, AppState, append_job_line, html_partial_vary, is_partial_request,
+    json_partial_vary, load_ws, register_job, require_default_thread, require_thread,
+    snapshot_active_referee_details, snapshot_active_referees, verify_mutation,
 };
 use crate::workspace::{
     Workspace, create_card_from_title, create_thread, is_valid_slug, lock_card_statement,
@@ -71,6 +72,7 @@ pub async fn thread_workbench_handler(
     State(state): State<Arc<AppState>>,
     AxPath(thread): AxPath<String>,
     Query(q): Query<QueueQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
@@ -87,6 +89,23 @@ pub async fn thread_workbench_handler(
     };
     let first_claim = frontier_first.as_deref().or_else(|| td.default_card_id());
 
+    if is_partial_request(&headers)
+        && let Some(cid) = first_claim.filter(|id| td.claims.contains_key(*id))
+    {
+        let panes = views::render_claim_panes(
+            &ws,
+            td,
+            &ws_eval,
+            &drivers,
+            cid,
+            None,
+            None,
+            state.mode,
+            &state.csrf_token,
+        );
+        return Ok(json_partial_vary(panes));
+    }
+
     let html = views::render_claim_workbench(
         &ws,
         td,
@@ -100,7 +119,7 @@ pub async fn thread_workbench_handler(
         state.mode,
         &state.csrf_token,
     );
-    Ok(Html(html).into_response())
+    Ok(html_partial_vary(html))
 }
 
 pub async fn thread_graph_handler(
@@ -321,6 +340,7 @@ pub async fn workbench_handler(
     State(state): State<Arc<AppState>>,
     AxPath((thread, claim)): AxPath<(String, String)>,
     Query(q): Query<FlashQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
@@ -332,6 +352,20 @@ pub async fn workbench_handler(
     }
     let ws_eval = evaluate_workspace(&ws);
     let drivers = load_drivers(&state.root).unwrap_or_default();
+    if is_partial_request(&headers) && q.job.is_none() {
+        let panes = views::render_claim_panes(
+            &ws,
+            td,
+            &ws_eval,
+            &drivers,
+            &claim,
+            q.msg.as_deref(),
+            None,
+            state.mode,
+            &state.csrf_token,
+        );
+        return Ok(json_partial_vary(panes));
+    }
     let html = views::render_claim_workbench(
         &ws,
         td,
@@ -345,7 +379,7 @@ pub async fn workbench_handler(
         state.mode,
         &state.csrf_token,
     );
-    Ok(Html(html).into_response())
+    Ok(html_partial_vary(html))
 }
 
 pub async fn referee_prompt_handler(

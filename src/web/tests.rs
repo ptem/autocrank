@@ -3197,3 +3197,257 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
         .unwrap();
     assert_eq!(r_ro_start.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn partial_navigation_and_http_caching_work_across_workbench_and_library() {
+    let dir = tempfile::tempdir().unwrap();
+    init_workspace(dir.path(), "softnav", "t1", VerificationMode::Hybrid).unwrap();
+    let t1 = dir.path().join("threads/t1/cards");
+    fs::write(
+        t1.join("lem-a.md"),
+        "+++\ntitle = \"Lemma A\"\n+++\n\n## Statement\n$a = 1$.\n\n## Proof\nDone.\n",
+    )
+    .unwrap();
+    fs::write(
+        t1.join("lem-b.md"),
+        "+++\ntitle = \"Lemma B\"\ndeps = [\"lem-a\"]\n+++\n\n## Statement\n$b = 2$.\n\n## Proof\nBy [[lem-a]].\n",
+    )
+    .unwrap();
+
+    // Add a real minimal PDF source + two excerpts
+    let blobs = dir.path().join("library/blobs");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::write(blobs.join("paper.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+    fs::write(
+        dir.path().join("library/index.toml"),
+        "[sources.paper]\ncitation = \"Paper (2025)\"\nprovenance = \"local_pdf\"\npdf_blob = \"blobs/paper.pdf\"\n",
+    )
+    .unwrap();
+    let ex_dir = dir.path().join("library/excerpts/paper");
+    fs::create_dir_all(&ex_dir).unwrap();
+    fs::write(
+        ex_dir.join("thm-1.md"),
+        "+++\ntitle = \"Theorem 1\"\npages = \"4\"\npage_start = 4\nstatus = \"verified\"\n+++\n\nLet $x > 0$.\n",
+    )
+    .unwrap();
+    fs::write(
+        ex_dir.join("thm-2.md"),
+        "+++\ntitle = \"Theorem 2\"\npages = \"7\"\npage_start = 7\nstatus = \"draft\"\n+++\n\nThen $x^2 > 0$.\n",
+    )
+    .unwrap();
+
+    let state = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
+    let app = build_router(state);
+
+    // 1. Vendored asset gets max-age cache; app.css gets ETag + 304 Not Modified
+    let r_htmx = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/htmx.min.js")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_htmx.status(), StatusCode::OK);
+    assert!(
+        r_htmx
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("max-age=86400")
+    );
+
+    let r_css = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/app.css")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_css.status(), StatusCode::OK);
+    let css_etag = r_css
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let r_css_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/app.css")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::IF_NONE_MATCH, &css_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_css_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 2. Library PDF blob gets private max-age + ETag + 304 Not Modified
+    let r_pdf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library/pdf/paper")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pdf.status(), StatusCode::OK);
+    let pdf_etag = r_pdf
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        r_pdf
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("max-age=3600")
+    );
+    let r_pdf_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library/pdf/paper")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::IF_NONE_MATCH, &pdf_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pdf_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 3. Workbench normal HTML sets Vary + no-store; partial header returns JSON panes
+    let r_wb_html = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/lem-b")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wb_html.status(), StatusCode::OK);
+    assert_eq!(
+        r_wb_html.headers().get(header::VARY).unwrap(),
+        "X-Autocrank-Partial"
+    );
+    assert_eq!(
+        r_wb_html.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let wb_html = String::from_utf8(
+        r_wb_html
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(wb_html.contains(r#"id="wb-center""#));
+    assert!(wb_html.contains(r#"id="wb-right""#));
+
+    let r_wb_part = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/lem-b")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("x-autocrank-partial", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wb_part.status(), StatusCode::OK);
+    assert_eq!(
+        r_wb_part.headers().get(header::VARY).unwrap(),
+        "X-Autocrank-Partial"
+    );
+    let wb_json: serde_json::Value =
+        serde_json::from_slice(&r_wb_part.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(wb_json["thread"], "t1");
+    assert_eq!(wb_json["card_id"], "lem-b");
+    assert!(wb_json["center_html"].as_str().unwrap().contains("Lemma B"));
+    assert!(wb_json["right_html"].as_str().unwrap().contains("lem-a"));
+
+    // 4. Library partial header returns typed JSON with PDF metadata & mode
+    let r_lib_part = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library/paper/e/thm-1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("x-autocrank-partial", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_lib_part.status(), StatusCode::OK);
+    assert_eq!(
+        r_lib_part.headers().get(header::VARY).unwrap(),
+        "X-Autocrank-Partial"
+    );
+    let lib_json: serde_json::Value =
+        serde_json::from_slice(&r_lib_part.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(lib_json["mode"], "excerpt");
+    assert_eq!(lib_json["active_source"], "paper");
+    assert_eq!(lib_json["active_excerpt"], "thm-1");
+    assert_eq!(lib_json["pdf_source"], "paper");
+    assert_eq!(lib_json["pdf_page"], 4);
+    assert_eq!(
+        lib_json["pdf_iframe_url"],
+        "/library/pdf/paper#page=4&navpanes=0&pagemode=none"
+    );
+
+    let r_src_part = app
+        .oneshot(
+            Request::builder()
+                .uri("/library/paper")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("x-autocrank-partial", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_src_part.status(), StatusCode::OK);
+    let src_json: serde_json::Value =
+        serde_json::from_slice(&r_src_part.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(src_json["mode"], "source");
+    assert_eq!(src_json["pdf_source"], "paper");
+    assert!(src_json["pdf_page"].is_null());
+}

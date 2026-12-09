@@ -11,66 +11,30 @@ use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{ThreadData, Workspace};
 
-/// Full 16:9 three-column card workbench (direct actions in right rail, workspace-wide Merkle DAG).
+#[derive(serde::Serialize)]
+pub struct ClaimPanes {
+    pub title: String,
+    pub thread: String,
+    pub card_id: String,
+    pub center_html: String,
+    pub right_html: String,
+}
+
+/// Renders only the inner HTML for `#wb-center` and `#wb-right` so full SSR and
+/// in-place partial card swaps share one single rendering path.
 #[allow(clippy::too_many_arguments)]
-pub fn render_claim_workbench(
+pub fn render_claim_panes(
     ws: &Workspace,
     td: &ThreadData,
     ws_eval: &WorkspaceEvaluation,
     drivers: &DriversFile,
-    claim_id: Option<&str>,
-    filter: &str,
-    show_inactive: bool,
+    cid_raw: &str,
     flash: Option<&str>,
     active_job_id: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
-) -> String {
+) -> ClaimPanes {
     let eval = &ws_eval.threads[&td.slug];
-    let left_rail = render_left_rail(
-        ws,
-        td,
-        ws_eval,
-        claim_id,
-        None,
-        filter,
-        show_inactive,
-        mode,
-        csrf_token,
-    );
-
-    let Some(cid_raw) = claim_id.filter(|id| td.claims.contains_key(*id)) else {
-        let slug = escape_html(&td.slug);
-        let empty_center = format!(
-            r#"<section class="center-pane" style="padding:36px 28px">
-  <div class="prose" style="margin:0 auto">
-    <h1 style="margin:0 0 8px">{title}</h1>
-    <p class="muted">{q}</p>
-    <p>No active cards in this thread yet. Add a card from the left rail or run <code>autocrank new-card {slug} "Your card title"</code>.</p>
-  </div>
-</section>
-<aside class="right-rail rr-pad">
-  <div class="rail-block">
-    <h2>Thread info</h2>
-    <div class="small muted">Mode: <code>{m}</code></div>
-    <div class="small muted" style="margin-top:4px">Tools: {tools}</div>
-  </div>
-</aside>"#,
-            title = escape_html(&td.config.title),
-            q = escape_html(&td.config.question),
-            m = td.config.mode,
-            tools = if td.config.tools.is_empty() {
-                "none".into()
-            } else {
-                escape_html(&td.config.tools.join(", "))
-            },
-        );
-        let body_inner = format!(
-            r#"<div class="shell-3col">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{empty_center}</div>"#
-        );
-        return page_shell(ws, td, "workbench", &td.slug, mode, csrf_token, &body_inner);
-    };
-
     let doc = &td.claims[cid_raw];
     let st = &eval.states[cid_raw];
     let ev = td.evidence.get(cid_raw);
@@ -106,6 +70,7 @@ pub fn render_claim_workbench(
     var pre = document.getElementById("job-live-log");
     var st = document.getElementById("job-live-status");
     var es = new EventSource("/api/jobs/{jid_esc}/stream");
+    window.__autocrankJobES = es;
     es.onmessage = function (e) {{
       pre.textContent += e.data + "\n";
       pre.scrollTop = pre.scrollHeight;
@@ -166,7 +131,7 @@ pub fn render_claim_workbench(
     <a class="btn" href="/t/{slug}/pdf/{prel_esc}" target="_blank">Open raw PDF</a>
     <span id="pdf-compile-msg" class="small muted"></span>
   </div>
-  <iframe class="pdf-frame" src="/t/{slug}/pdf/{prel_esc}" title="PDF preview"></iframe>
+  <iframe class="pdf-frame" src="/t/{slug}/pdf/{prel_esc}#navpanes=0&amp;pagemode=none" title="PDF preview"></iframe>
 </details>"#
         )
     } else {
@@ -281,9 +246,8 @@ pub fn render_claim_workbench(
         )
     };
 
-    let center_pane = format!(
-        r#"<section class="center-pane">
-  <div class="center-head st-{hdr_tone}">
+    let center_html = format!(
+        r#"  <div class="center-head st-{hdr_tone}">
     <div class="center-head-row">
       <h1>{title}</h1>
       {view_toggle}
@@ -307,8 +271,7 @@ pub fn render_claim_workbench(
   {flash_html}
   {job_stream_html}
   {pdf_drawer}
-  <div class="center-body">{split_area}</div>
-</section>"#,
+  <div class="center-body">{split_area}</div>"#,
         hdr_tone = glyph.tone,
         label = escape_html(&st.label),
         tele_left_esc = escape_html(&tele_left),
@@ -1590,9 +1553,8 @@ pub fn render_claim_workbench(
         String::new()
     };
 
-    let right_rail = format!(
-        r#"<aside class="right-rail">
-  {blockers_block}
+    let right_html = format!(
+        r#"  {blockers_block}
   {actions_block}
   <div class="rr-tabs" role="tablist" aria-label="Card inspector" data-default-tab="{default_tab}" data-card-kind="{kind}">
     <button type="button" role="tab" class="rr-tab{audit_active}" data-rr-tab="audit" aria-selected="{audit_sel}" onclick="setRightRailTab('audit')">Audit{audit_count_html}{audit_dot}</button>
@@ -1632,8 +1594,7 @@ pub fn render_claim_workbench(
       </div>
       {link_conv_section}
     </div>
-  </div>
-</aside>"#,
+  </div>"#,
         kind = doc.frontmatter.kind,
         audit_sel = if default_tab == "audit" {
             "true"
@@ -1651,14 +1612,96 @@ pub fn render_claim_workbench(
         nu = downstream_count,
     );
 
+    ClaimPanes {
+        title: format!("{} — {} — autocrank", doc.frontmatter.title, td.slug),
+        thread: td.slug.clone(),
+        card_id: cid_raw.to_string(),
+        center_html,
+        right_html,
+    }
+}
+
+/// Full 16:9 three-column card workbench (direct actions in right rail, workspace-wide Merkle DAG).
+#[allow(clippy::too_many_arguments)]
+pub fn render_claim_workbench(
+    ws: &Workspace,
+    td: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    drivers: &DriversFile,
+    claim_id: Option<&str>,
+    filter: &str,
+    show_inactive: bool,
+    flash: Option<&str>,
+    active_job_id: Option<&str>,
+    mode: AccessMode,
+    csrf_token: &str,
+) -> String {
+    let left_rail = render_left_rail(
+        ws,
+        td,
+        ws_eval,
+        claim_id,
+        None,
+        filter,
+        show_inactive,
+        mode,
+        csrf_token,
+    );
+
+    let Some(cid_raw) = claim_id.filter(|id| td.claims.contains_key(*id)) else {
+        let slug = escape_html(&td.slug);
+        let empty_center = format!(
+            r#"<section class="center-pane" style="padding:36px 28px">
+  <div class="prose" style="margin:0 auto">
+    <h1 style="margin:0 0 8px">{title}</h1>
+    <p class="muted">{q}</p>
+    <p>No active cards in this thread yet. Add a card from the left rail or run <code>autocrank new-card {slug} "Your card title"</code>.</p>
+  </div>
+</section>
+<aside class="right-rail rr-pad">
+  <div class="rail-block">
+    <h2>Thread info</h2>
+    <div class="small muted">Mode: <code>{m}</code></div>
+    <div class="small muted" style="margin-top:4px">Tools: {tools}</div>
+  </div>
+</aside>"#,
+            title = escape_html(&td.config.title),
+            q = escape_html(&td.config.question),
+            m = td.config.mode,
+            tools = if td.config.tools.is_empty() {
+                "none".into()
+            } else {
+                escape_html(&td.config.tools.join(", "))
+            },
+        );
+        let body_inner = format!(
+            r#"<div class="shell-3col">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{empty_center}</div>"#
+        );
+        return page_shell(ws, td, "workbench", &td.slug, mode, csrf_token, &body_inner);
+    };
+
+    let panes = render_claim_panes(
+        ws,
+        td,
+        ws_eval,
+        drivers,
+        cid_raw,
+        flash,
+        active_job_id,
+        mode,
+        csrf_token,
+    );
+    let slug_esc = escape_html(&td.slug);
     let body_inner = format!(
-        r#"<div class="shell-3col">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{center_pane}<div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div>{right_rail}</div>"#
+        r#"<div class="shell-3col" data-wb-thread="{slug_esc}">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div><section class="center-pane" id="wb-center">{center}</section><div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div><aside class="right-rail" id="wb-right">{right}</aside></div>"#,
+        center = panes.center_html,
+        right = panes.right_html,
     );
     page_shell(
         ws,
         td,
         "workbench",
-        &format!("{} — {}", doc.frontmatter.title, td.slug),
+        &format!("{} — {}", td.claims[cid_raw].frontmatter.title, td.slug),
         mode,
         csrf_token,
         &body_inner,

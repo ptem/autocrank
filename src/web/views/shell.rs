@@ -97,6 +97,345 @@ pub(super) fn inline_wordmark_svg() -> String {
     without_defs.replacen("<svg ", r#"<svg class="brand-logo" "#, 1)
 }
 
+const SOFT_NAV_SCRIPT: &str = r##"
+    (function () {
+      var navSeq = 0;
+      var navCtrl = null;
+      var pdfSwapSeq = 0;
+
+      function isStaticOrFile() {
+        return !document.body
+          || document.body.hasAttribute("data-static-export")
+          || location.protocol === "file:"
+          || typeof fetch !== "function"
+          || !window.history
+          || typeof window.history.pushState !== "function";
+      }
+
+      function matchWorkbenchCard(url) {
+        var wbCenter = document.getElementById("wb-center");
+        var wbRight = document.getElementById("wb-right");
+        var shell = document.querySelector(".shell-3col[data-wb-thread]");
+        if (!wbCenter || !wbRight || !shell) return false;
+        if (url.searchParams.has("job")) return false;
+        var curThread = shell.getAttribute("data-wb-thread") || "";
+        var m = url.pathname.match(/^\/t\/([^/]+)\/c\/([^/]+)$/);
+        if (!m) return false;
+        try {
+          return decodeURIComponent(m[1]) === curThread;
+        } catch (_) {
+          return m[1] === curThread;
+        }
+      }
+
+      function matchLibraryRoute(url) {
+        if (!document.getElementById("lib-pane")) return false;
+        var p = url.pathname;
+        if (p === "/library") return true;
+        if (p.indexOf("/library/pdf/") === 0 || p.indexOf("/library/preview-arxiv") === 0) {
+          return false;
+        }
+        return /^\/library\/[^/]+(?:\/e\/[^/]+)?$/.test(p);
+      }
+
+      function syncLibraryPdf(data) {
+        var bar = document.getElementById("lib-pdf-bar");
+        var barTitle = document.getElementById("lib-pdf-title");
+        var openLink = document.getElementById("lib-pdf-open");
+        var stage = document.getElementById("lib-pdf-stage");
+        var emptyBox = document.getElementById("lib-pdf-empty");
+        if (!stage) return;
+
+        var nextUrl = data.pdf_iframe_url || "";
+        if (!nextUrl) {
+          if (bar) bar.hidden = true;
+          stage.hidden = true;
+          if (data.mode !== "other") {
+            stage.innerHTML = "";
+            stage.setAttribute("data-pdf-source", "");
+            stage.setAttribute("data-pdf-page", "");
+            stage.setAttribute("data-pdf-url", "");
+          }
+          if (emptyBox) {
+            emptyBox.innerHTML = data.pdf_empty_html || "";
+            emptyBox.hidden = false;
+          }
+          return;
+        }
+
+        if (emptyBox) emptyBox.hidden = true;
+        stage.hidden = false;
+        if (bar) bar.hidden = data.mode !== "excerpt";
+        if (barTitle) barTitle.textContent = data.pdf_bar_title || "Original PDF";
+        if (openLink) {
+          openLink.href = data.pdf_tab_url || "#";
+          openLink.hidden = !data.pdf_tab_url;
+        }
+
+        var curSource = stage.getAttribute("data-pdf-source") || "";
+        var curUrl = stage.getAttribute("data-pdf-url") || "";
+        var nextSource = data.pdf_source || "";
+        var nextPage = data.pdf_page != null ? String(data.pdf_page) : "";
+        var curFrame = stage.querySelector("iframe.pdf-frame.is-active");
+
+        if (curFrame && (curUrl === nextUrl || (curSource === nextSource && nextPage === ""))) {
+          return;
+        }
+
+        stage.querySelectorAll("iframe.pdf-frame.is-incoming").forEach(function (f) {
+          f.remove();
+        });
+        stage.setAttribute("data-pdf-source", nextSource);
+        stage.setAttribute("data-pdf-page", nextPage);
+        stage.setAttribute("data-pdf-url", nextUrl);
+
+        var nextFrame = document.createElement("iframe");
+        nextFrame.className = curFrame ? "pdf-frame is-incoming" : "pdf-frame is-active";
+        nextFrame.title = "Source PDF";
+        nextFrame.src = nextUrl;
+
+        if (!curFrame) {
+          stage.innerHTML = "";
+          stage.appendChild(nextFrame);
+          return;
+        }
+
+        var token = ++pdfSwapSeq;
+        var done = false;
+        function promote() {
+          if (done) return;
+          done = true;
+          if (token !== pdfSwapSeq) {
+            nextFrame.remove();
+            return;
+          }
+          nextFrame.classList.remove("is-incoming");
+          nextFrame.classList.add("is-active");
+          setTimeout(function () {
+            if (token !== pdfSwapSeq) return;
+            stage.querySelectorAll("iframe.pdf-frame").forEach(function (f) {
+              if (f !== nextFrame) f.remove();
+            });
+          }, 120);
+        }
+        nextFrame.addEventListener("load", function () {
+          setTimeout(promote, 70);
+        });
+        setTimeout(promote, 2500);
+        stage.appendChild(nextFrame);
+      }
+
+      function applyWorkbenchPartial(data, targetUrl, opts) {
+        var wbCenter = document.getElementById("wb-center");
+        var wbRight = document.getElementById("wb-right");
+        if (!wbCenter || !wbRight) {
+          location.assign(targetUrl);
+          return;
+        }
+        var preserveScroll = !!(opts && opts.preserveScroll);
+        var prevWs = document.getElementById("split-ws");
+        var prevViewMode = prevWs ? prevWs.getAttribute("data-view-mode") : null;
+        var prevP = preserveScroll ? document.querySelector(".ws-preview-col") : null;
+        var prevR = preserveScroll ? (document.querySelector(".rr-body") || document.querySelector(".right-rail")) : null;
+        var prevPreviewTop = prevP ? prevP.scrollTop : 0;
+        var prevRightTop = prevR ? prevR.scrollTop : 0;
+
+        wbCenter.innerHTML = data.center_html || "";
+        wbRight.innerHTML = data.right_html || "";
+        window.AUTOCRANK_DIRTY = false;
+        if (data.title) document.title = data.title;
+
+        if (window.htmx && typeof window.htmx.process === "function") {
+          window.htmx.process(wbCenter);
+          window.htmx.process(wbRight);
+        }
+        renderAutocrankMath(wbCenter);
+        renderAutocrankMath(wbRight);
+
+        if (window.AUTOCRANK_MANUAL_MODE && prevViewMode && prevViewMode !== "diff") {
+          setViewMode(prevViewMode, true);
+        } else {
+          applyResponsiveViewMode();
+        }
+        initRightRailTabs();
+
+        var key = (data.thread || "") + "/" + (data.card_id || "");
+        var rail = document.querySelector(".shell-3col > .left-rail");
+        if (rail) {
+          rail.querySelectorAll("a.scard.active, a.rail-item.active").forEach(function (el) {
+            el.classList.remove("active");
+          });
+          var activeCard = null;
+          rail.querySelectorAll("a.scard[data-card-key]").forEach(function (el) {
+            if (el.getAttribute("data-card-key") === key) activeCard = el;
+          });
+          if (activeCard) {
+            activeCard.classList.add("active");
+            if (!preserveScroll) {
+              try { activeCard.scrollIntoView({ block: "nearest" }); } catch (_) {}
+            }
+          }
+        }
+
+        var nextP = document.querySelector(".ws-preview-col");
+        var nextR = document.querySelector(".rr-body") || document.querySelector(".right-rail");
+        if (nextP) nextP.scrollTop = preserveScroll ? prevPreviewTop : 0;
+        if (nextR) nextR.scrollTop = preserveScroll ? prevRightTop : 0;
+
+        if (opts && opts.push) {
+          history.pushState({ autocrankSoft: "wb" }, "", targetUrl);
+        }
+        if (opts && opts.hash) {
+          var anchor = document.getElementById(opts.hash.slice(1));
+          if (anchor) {
+            try { anchor.scrollIntoView({ block: "start" }); } catch (_) {}
+          }
+        }
+      }
+
+      function applyLibraryPartial(data, targetUrl, opts) {
+        var pane = document.getElementById("lib-pane");
+        var headSlot = document.getElementById("lib-head-slot");
+        var leftSlot = document.getElementById("lib-left-slot");
+        if (!pane || !headSlot || !leftSlot) {
+          location.assign(targetUrl);
+          return;
+        }
+        var preserveScroll = !!(opts && opts.preserveScroll);
+        var prevExPrev = preserveScroll ? document.getElementById("ex-preview") : null;
+        var prevExScroll = prevExPrev ? prevExPrev.scrollTop : 0;
+        var prevLeftScroll = preserveScroll ? leftSlot.scrollTop : 0;
+
+        pane.setAttribute("data-lib-mode", data.mode || "other");
+        headSlot.innerHTML = data.head_html || "";
+        leftSlot.innerHTML = data.left_html || "";
+        window.AUTOCRANK_DIRTY = false;
+        if (data.title) document.title = data.title;
+
+        if (window.htmx && typeof window.htmx.process === "function") {
+          window.htmx.process(headSlot);
+          window.htmx.process(leftSlot);
+        }
+        renderAutocrankMath(headSlot);
+        renderAutocrankMath(leftSlot);
+        syncLibraryPdf(data);
+
+        if (typeof window.autocrankSetLibActive === "function") {
+          window.autocrankSetLibActive(data.active_source || null, data.active_excerpt || null);
+        }
+
+        var nextExPrev = document.getElementById("ex-preview");
+        if (nextExPrev) nextExPrev.scrollTop = preserveScroll ? prevExScroll : 0;
+        leftSlot.scrollTop = preserveScroll ? prevLeftScroll : 0;
+
+        if (opts && opts.push) {
+          history.pushState({ autocrankSoft: "lib" }, "", targetUrl);
+        }
+      }
+
+      function softNavigate(kind, urlObj, opts) {
+        var targetUrl = urlObj.pathname + urlObj.search + (urlObj.hash || "");
+        var seq = ++navSeq;
+        if (navCtrl) {
+          try { navCtrl.abort(); } catch (_) {}
+        }
+        navCtrl = typeof AbortController === "function" ? new AbortController() : null;
+        if (window.__autocrankJobES) {
+          try { window.__autocrankJobES.close(); } catch (_) {}
+          window.__autocrankJobES = null;
+        }
+
+        fetch(urlObj.pathname + urlObj.search, {
+          headers: { "X-Autocrank-Partial": "1", "Accept": "application/json" },
+          cache: "no-store",
+          signal: navCtrl ? navCtrl.signal : undefined
+        })
+          .then(function (resp) {
+            var ct = resp.headers.get("content-type") || "";
+            if (!resp.ok || ct.indexOf("application/json") === -1) {
+              throw new Error("non-partial response");
+            }
+            return resp.json();
+          })
+          .then(function (data) {
+            if (seq !== navSeq) return;
+            var merged = {
+              push: !!(opts && opts.push),
+              preserveScroll: !!(opts && opts.preserveScroll),
+              hash: urlObj.hash || ""
+            };
+            if (kind === "wb") applyWorkbenchPartial(data, targetUrl, merged);
+            else applyLibraryPartial(data, targetUrl, merged);
+          })
+          .catch(function (err) {
+            if (err && err.name === "AbortError") return;
+            if (seq !== navSeq) return;
+            if (!(opts && opts.preserveScroll)) {
+              location.assign(urlObj.href);
+            }
+          });
+      }
+
+      window.autocrankSoftRefreshLibrary = function () {
+        if (isStaticOrFile() || !document.getElementById("lib-pane")) return false;
+        try {
+          var u = new URL(location.href);
+          if (!matchLibraryRoute(u)) return false;
+          softNavigate("lib", u, { push: false, preserveScroll: true });
+          return true;
+        } catch (_) {
+          return false;
+        }
+      };
+
+      document.addEventListener("click", function (ev) {
+        if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
+          return;
+        }
+        if (isStaticOrFile()) return;
+        var a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+        if (!a) return;
+        if ((a.target && a.target !== "_self") || a.hasAttribute("download") || a.hasAttribute("data-no-soft-nav")) {
+          return;
+        }
+        var url;
+        try { url = new URL(a.href, location.href); } catch (_) { return; }
+        if (url.origin !== location.origin) return;
+
+        var kind = null;
+        if (matchWorkbenchCard(url)) kind = "wb";
+        else if (matchLibraryRoute(url)) kind = "lib";
+        if (!kind) return;
+
+        ev.preventDefault();
+        if (url.pathname + url.search === location.pathname + location.search) {
+          if (url.hash) {
+            var el = document.getElementById(url.hash.slice(1));
+            if (el) { try { el.scrollIntoView({ block: "start" }); } catch (_) {} }
+          }
+          return;
+        }
+        if (window.AUTOCRANK_DIRTY && !window.confirm("You have unsaved edits. Discard them and switch views?")) {
+          return;
+        }
+        softNavigate(kind, url, { push: true, preserveScroll: false });
+      });
+
+      window.addEventListener("popstate", function () {
+        if (isStaticOrFile()) return;
+        var url;
+        try { url = new URL(location.href); } catch (_) { return; }
+        if (matchWorkbenchCard(url)) {
+          softNavigate("wb", url, { push: false, preserveScroll: false });
+        } else if (matchLibraryRoute(url)) {
+          softNavigate("lib", url, { push: false, preserveScroll: false });
+        } else {
+          location.reload();
+        }
+      });
+    })();
+"##;
+
 pub fn page_shell(
     ws: &Workspace,
     active_thread: &ThreadData,
@@ -630,6 +969,9 @@ pub fn page_shell(
                   var b = document.getElementById("sync-banner");
                   if (b) b.classList.add("visible");
                 }} else {{
+                  if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {{
+                    return;
+                  }}
                   if (pollTimer) clearInterval(pollTimer);
                   reloadPreservingScroll();
                 }}
@@ -645,9 +987,10 @@ pub fn page_shell(
       }}
     }});
     document.addEventListener("htmx:afterSwap", function (e) {{ renderAutocrankMath(e.detail && e.detail.target); }});
+    {soft_nav_script}
   </script>
 </head>
-<body{hx_headers}>
+<body{hx_headers}{static_attr}>
   <div class="app-frame">
     <header class="topbar">
       <div class="topbar-left">
@@ -680,7 +1023,13 @@ pub fn page_shell(
 </html>"#,
         title = escape_html(title),
         macros_json = macros_json,
+        soft_nav_script = SOFT_NAV_SCRIPT,
         hx_headers = hx_headers,
+        static_attr = if mode.is_static_export() {
+            r#" data-static-export="1""#
+        } else {
+            ""
+        },
         slug_esc = slug_esc,
         thread_opts = thread_opts,
         wb_cls = if active_tab == "workbench" {

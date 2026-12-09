@@ -104,7 +104,7 @@ pub fn render_notes_workbench(
             let pdf_exists = td.dir.join(&pdf_rel).is_file();
             let pdf_view = if pdf_exists {
                 format!(
-                    r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/t/{slug}/pdf/{pdf_esc}" title="LaTeX PDF preview"></iframe>"#
+                    r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/t/{slug}/pdf/{pdf_esc}#navpanes=0&amp;pagemode=none" title="LaTeX PDF preview"></iframe>"#
                 )
             } else {
                 format!(
