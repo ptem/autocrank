@@ -1,0 +1,23 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 1420,
+  "num_turns": 1,
+  "result": "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: OK\nCHECK_AUDIT: NA\nEXCERPT_COVERAGE: OK\nCRITICAL_ERRORS: None\nGAPS: None\nUNUSED_HYPOTHESES: None\nSUMMARY: Verified all proof steps and assumptions cleanly.\n```",
+  "session_id": "00000000-0000-0000-0000-000000000001",
+  "usage": {
+    "input_tokens": 1850,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 92
+  },
+  "modelUsage": {
+    "claude-sonnet-4-6": {
+      "inputTokens": 1850,
+      "outputTokens": 92,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0
+    }
+  }
+}

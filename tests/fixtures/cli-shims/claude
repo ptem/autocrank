@@ -1,0 +1,121 @@
+#!/bin/sh
+# Deterministic POSIX demo shim for `claude` (Claude Code CLI).
+# Used by offline `cargo test` E2E suites and `scripts/visual-qa.py`.
+set -eu
+
+SELF_PATH="$0"
+if [ -L "$SELF_PATH" ] && command -v readlink >/dev/null 2>&1; then
+  RESOLVED="$(readlink -f "$SELF_PATH" 2>/dev/null || readlink "$SELF_PATH" || printf '%s' "$SELF_PATH")"
+  case "$RESOLVED" in
+    /*) SELF_PATH="$RESOLVED" ;;
+    *) SELF_PATH="$(dirname "$SELF_PATH")/$RESOLVED" ;;
+  esac
+fi
+SHIM_DIR="$(CDPATH= cd -- "$(dirname "$SELF_PATH")" && pwd)"
+CASSETTE_DIR="${AUTOCRANK_CASSETTE_DIR:-$SHIM_DIR/../cli-cassettes}"
+SCENARIO="${AUTOCRANK_SHIM_SCENARIO:-ok}"
+
+if [ "${1:-}" = "--version" ]; then
+  printf '2.1.332 (Claude Code demo-shim)\n'
+  exit 0
+fi
+
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  if [ "$SCENARIO" = "auth_logged_out" ]; then
+    printf '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}\n'
+    exit 0
+  fi
+  cat "$CASSETTE_DIR/claude-auth-logged-in.json"
+  exit 0
+fi
+
+HAS_PRINT=0
+HAS_VERBOSE=0
+OUTPUT_FMT="text"
+RAW_ARGV="$*"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p|--print)
+      HAS_PRINT=1
+      shift
+      ;;
+    --verbose)
+      HAS_VERBOSE=1
+      shift
+      ;;
+    --output-format)
+      OUTPUT_FMT="${2:-}"
+      shift 2
+      ;;
+    --output-format=*)
+      OUTPUT_FMT="${1#--output-format=}"
+      shift
+      ;;
+    --tools|--setting-sources|--system-prompt|--model|--effort|--mcp-config)
+      shift 2
+      ;;
+    --strict-mcp-config|--disable-slash-commands|--no-session-persistence|--dangerously-skip-permissions)
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+if [ "$HAS_PRINT" -ne 1 ]; then
+  printf 'Error: demo claude shim requires -p / --print for non-interactive mode\n' >&2
+  exit 1
+fi
+
+if [ "$OUTPUT_FMT" = "stream-json" ] && [ "$HAS_VERBOSE" -ne 1 ]; then
+  printf 'Error: When using --print, --output-format=stream-json requires --verbose\n' >&2
+  exit 1
+fi
+
+# Drain stdin (required by piped subprocesses) and optionally record invocation details.
+STDIN_CONTENT="$(cat)"
+if [ -n "${AUTOCRANK_SHIM_LOG:-}" ]; then
+  {
+    printf 'CLI=claude\n'
+    printf 'ARGV=%s\n' "$RAW_ARGV"
+    printf 'OUTPUT_FORMAT=%s\n' "$OUTPUT_FMT"
+    printf 'DISABLE_PROMPT_CACHING=%s\n' "${DISABLE_PROMPT_CACHING:-}"
+    printf 'AUTOCRANK_COOK_WORKER=%s\n' "${AUTOCRANK_COOK_WORKER:-}"
+    printf 'STDIN_NONEMPTY=%s\n' "$([ -n "$STDIN_CONTENT" ] && printf 1 || printf 0)"
+    printf -- '---\n'
+  } >> "$AUTOCRANK_SHIM_LOG"
+fi
+
+case "$SCENARIO" in
+  quota)
+    printf 'Error: 429 rate_limit_error: quota exceeded, retry after 90 seconds\n' >&2
+    exit 1
+    ;;
+  auth)
+    printf 'Not logged in · Please run /login\n' >&2
+    exit 1
+    ;;
+  error_json)
+    printf '{"type":"result","subtype":"error","is_error":true,"result":"API Error: 429 rate_limit_error"}\n'
+    exit 0
+    ;;
+  malformed)
+    printf 'unstructured response without verdict block\n'
+    exit 0
+    ;;
+  hang)
+    printf '{"type":"system","subtype":"init","model":"claude-sonnet-4-6","session_id":"hang-test"}\n'
+    sleep 30
+    exit 0
+    ;;
+  ok|*)
+    if [ "$OUTPUT_FMT" = "stream-json" ]; then
+      cat "$CASSETTE_DIR/claude-dev.ndjson"
+    else
+      cat "$CASSETTE_DIR/claude-referee.json"
+    fi
+    exit 0
+    ;;
+esac

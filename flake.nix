@@ -101,31 +101,41 @@
         };
       });
 
-      devShells = forAllSystems (system: pkgs: {
-        default = pkgs.mkShell {
-          packages = [
-            pkgs.cargo
-            pkgs.rustc
-            pkgs.rustfmt
-            pkgs.clippy
-            pkgs.git
-          ];
-        };
-        qa = pkgs.mkShell {
-          packages = [
-            pkgs.cargo
-            pkgs.rustc
-            pkgs.rustfmt
-            pkgs.clippy
-            pkgs.git
-            pkgs.python3
-            pkgs.poppler-utils
-          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.chromium ];
-          shellHook = ''
-            echo "autocrank QA shell ready (run ./scripts/check.sh or python3 ./scripts/visual-qa.py)"
-          '';
-        };
-      });
+      devShells = forAllSystems (system: pkgs:
+        let
+          isLinux = pkgs.stdenv.hostPlatform.isLinux;
+          mkDevShell =
+            if isLinux then
+              pkgs.mkShell.override { stdenv = pkgs.stdenvAdapters.useMoldLinker pkgs.stdenv; }
+            else
+              pkgs.mkShell;
+          linuxDevPkgs = pkgs.lib.optionals isLinux [ pkgs.mold ];
+        in
+        {
+          default = mkDevShell {
+            packages = [
+              pkgs.cargo
+              pkgs.rustc
+              pkgs.rustfmt
+              pkgs.clippy
+              pkgs.git
+            ] ++ linuxDevPkgs;
+          };
+          qa = mkDevShell {
+            packages = [
+              pkgs.cargo
+              pkgs.rustc
+              pkgs.rustfmt
+              pkgs.clippy
+              pkgs.git
+              pkgs.python3
+              pkgs.poppler-utils
+            ] ++ linuxDevPkgs ++ pkgs.lib.optionals isLinux [ pkgs.chromium ];
+            shellHook = ''
+              echo "autocrank QA shell ready (run ./scripts/check.sh [--fast] or python3 ./scripts/visual-qa.py [--fast])"
+            '';
+          };
+        });
 
       templates = {
         python = {

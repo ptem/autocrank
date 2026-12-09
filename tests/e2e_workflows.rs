@@ -1373,3 +1373,139 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
         "harness should have committed real evidence on cook branch:\n{tree_files}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn e2e_cli_shims_claude_and_agy_referee_workflows() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = run_ac(
+        root,
+        &[
+            "init",
+            "--name",
+            "shim-demo",
+            "--thread",
+            "main",
+            root.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    fs::write(
+        root.join("threads/main/cards/c1.md"),
+        "+++\ntitle = \"Demo claim\"\nlifecycle = \"active\"\ndeps = []\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ gives $n^2 \\ge n$.\n",
+    )
+    .unwrap();
+
+    let shim_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("cli-shims");
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![shim_dir];
+    path_entries.extend(std::env::split_paths(&orig_path));
+    let shim_path = std::env::join_paths(path_entries).unwrap();
+    let shim_log = root.join("shim.log");
+
+    // 1. Run `autocrank referee run` via `claude-code` demo shim
+    let claude_out = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args([
+            "referee",
+            "run",
+            "main",
+            "c1",
+            "--driver",
+            "claude-code",
+            "--model",
+            "sonnet",
+            "--effort",
+            "high",
+        ])
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".xdg"))
+        .env("PATH", &shim_path)
+        .env("AUTOCRANK_SHIM_LOG", &shim_log)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("AUTOCRANK_SHIM_SCENARIO")
+        .output()
+        .expect("failed to run autocrank referee via claude-code shim");
+    assert!(
+        claude_out.status.success(),
+        "claude-code shim referee run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&claude_out.stdout),
+        String::from_utf8_lossy(&claude_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&claude_out.stdout).contains("PASS"),
+        "expected PASS verdict from claude-code shim: {}",
+        String::from_utf8_lossy(&claude_out.stdout)
+    );
+
+    // 2. Run `autocrank referee run` via `agy-cli` demo shim with baked-effort model slug
+    let agy_out = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args([
+            "referee",
+            "run",
+            "main",
+            "c1",
+            "--driver",
+            "agy-cli",
+            "--model",
+            "gemini-3.1-pro-high",
+            "--effort",
+            "high",
+        ])
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".xdg"))
+        .env("PATH", &shim_path)
+        .env("AUTOCRANK_SHIM_LOG", &shim_log)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("AUTOCRANK_SHIM_SCENARIO")
+        .output()
+        .expect("failed to run autocrank referee via agy-cli shim");
+    assert!(
+        agy_out.status.success(),
+        "agy-cli shim referee run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&agy_out.stdout),
+        String::from_utf8_lossy(&agy_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&agy_out.stdout).contains("PASS"),
+        "expected PASS verdict from agy-cli shim: {}",
+        String::from_utf8_lossy(&agy_out.stdout)
+    );
+
+    // 3. Verify shim log captured exact wire/flag contracts & evidence/ledger receipts exist
+    let log_txt = fs::read_to_string(&shim_log).unwrap();
+    assert!(log_txt.contains("CLI=claude\n"));
+    assert!(log_txt.contains("DISABLE_PROMPT_CACHING=1\n"));
+    assert!(log_txt.contains("CLI=agy\n"));
+    assert!(log_txt.contains("INPUT_FORMAT=stream-json\n"));
+    assert!(log_txt.contains("OUTPUT_FORMAT=stream-json\n"));
+    assert!(log_txt.contains("MODEL=gemini-3.1-pro-high\nHAS_EFFORT=0\n"));
+    assert!(log_txt.contains("STDIN_NDJSON_OK=1\n"));
+
+    let ev_txt = fs::read_to_string(root.join(".evidence/main/c1.json")).unwrap();
+    assert!(
+        ev_txt.contains("\"verdict\": \"PASS\""),
+        "expected PASS verdict in evidence:\n{ev_txt}"
+    );
+    let ledger_runs: Vec<_> = fs::read_dir(root.join(".ledger/runs"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        ledger_runs.len() >= 2,
+        "expected >=2 run ledger entries from claude-code + agy-cli referee runs, found {}",
+        ledger_runs.len()
+    );
+}

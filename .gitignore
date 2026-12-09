@@ -6,3 +6,5 @@
 .agents/
 __pycache__/
 *.pyc
+.direnv/
+.envrc.local

@@ -1,0 +1,6 @@
+{"event":"init","conversation_id":"00000000-0000-0000-0000-000000000004","init":{"model":"gemini-3.1-pro-high","cwd":"/workspace"}}
+{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"threads/main/cards/claim.md"}}}}
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.05,"tool_info":{"name":"read_file","output":"ok"}}}
+{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"OK"}}
+{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"\n","duration_seconds":1.1,"usage":{"input_tokens":980,"cache_read_tokens":3200,"output_tokens":140}}}
+{"event":"result","result":{"conversation_id":"00000000-0000-0000-0000-000000000004","status":"SUCCESS","duration_seconds":1.3,"num_turns":1,"response":"OK","usage":{"input_tokens":980,"cache_read_tokens":3200,"output_tokens":140,"thinking_tokens":90}}}

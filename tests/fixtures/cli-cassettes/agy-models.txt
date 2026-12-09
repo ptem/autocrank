@@ -1,0 +1,7 @@
+Available models:
+gemini-3.1-pro-high	Gemini 3.1 Pro (High)
+gemini-3.1-pro-low	Gemini 3.1 Pro (Low)
+gemini-3-flash	Gemini 3 Flash
+claude-opus-4-6-thinking	Claude Opus 4.6 (Thinking)
+claude-sonnet-4-6	Claude Sonnet 4.6
+gpt-oss-120b-medium	GPT-OSS 120B (Medium)

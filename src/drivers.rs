@@ -136,6 +136,14 @@ pub fn agy_model_has_baked_effort(model: &str) -> bool {
         .any(|suf| low.ends_with(suf))
 }
 
+/// Returns `true` when `agy` rejects a separate `--effort` flag for `model` — either because
+/// the slug already bakes its effort tier (`*-low`, `*-high`, `*-xhigh`, etc.) or because the
+/// model family (`*-flash`, `*orchestrator*`) does not expose a configurable `--effort` knob.
+pub fn agy_model_disallows_effort_flag(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    agy_model_has_baked_effort(&low) || low.ends_with("-flash") || low.contains("orchestrator")
+}
+
 fn insert_before_trailing_dash(args: &mut Vec<String>, extra: &[String]) {
     if args.last().is_some_and(|a| a == "-") {
         let pos = args.len() - 1;
@@ -350,7 +358,7 @@ pub fn prepare_cli_invocation(
                 .or_else(|| cli_flag_value(&args, "--model"));
             if let Some(e) = opts.effort
                 && !has_cli_flag(&args, "--effort")
-                && !effective_model.is_some_and(agy_model_has_baked_effort)
+                && !effective_model.is_some_and(agy_model_disallows_effort_flag)
             {
                 args.push("--effort".into());
                 args.push(e.as_str().into());
@@ -1920,6 +1928,9 @@ pub async fn invoke_driver_with_options(
 
 /// Like `invoke_driver_with_options`, while streaming compact live CLI progress/stderr lines
 /// into `log_tx` and honoring `cancel_rx` to terminate an in-flight child process immediately.
+#[cfg(test)]
+static LAST_TEST_RAW_STDOUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 pub async fn invoke_driver_with_options_streaming(
     driver: &DriverConfig,
     prompt: &str,
@@ -2088,6 +2099,10 @@ pub async fn invoke_driver_with_options_streaming(
                 });
             }
             let raw_stdout = stdout_task.await.unwrap_or_default();
+            #[cfg(test)]
+            if let Ok(mut slot) = LAST_TEST_RAW_STDOUT.lock() {
+                *slot = Some(raw_stdout.clone());
+            }
             let raw_stderr = stderr_task.await.unwrap_or_default();
 
             if !status.success() {
@@ -2771,6 +2786,8 @@ pub fn classify_driver_error(raw: &str) -> ProviderFailureSummary {
         || low.contains("too many requests")
         || low.contains("overloaded_error")
         || low.contains("capacity exhausted")
+        || low.contains("exhausted your capacity")
+        || low.contains("quota will reset")
     {
         ProviderFailureKind::QuotaExceeded
     } else if low.contains("401")
@@ -2790,6 +2807,8 @@ pub fn classify_driver_error(raw: &str) -> ProviderFailureSummary {
         || low.contains("model not found")
         || low.contains("unknown model")
         || low.contains("invalid model")
+        || low.contains("invalid model selection")
+        || low.contains("--effort is not supported")
         || low.contains("unsupported model")
         || (low.contains("model") && low.contains("does not exist"))
     {
@@ -2904,7 +2923,8 @@ pub async fn probe_claude_cli_auth(bin: &str) -> Option<ClaudeAuthStatus> {
 pub fn parse_agy_models_output(raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for line in raw.lines() {
+    for raw_line in raw.lines() {
+        let line = raw_line.rsplit('\r').next().unwrap_or(raw_line);
         let trimmed = line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with("Fetching ")
@@ -3159,7 +3179,7 @@ pub async fn probe_driver_catalog(
                                                 parsed.len()
                                             );
                                             for (id, label) in parsed {
-                                                let baked = agy_model_has_baked_effort(&id);
+                                                let baked = agy_model_disallows_effort_flag(&id);
                                                 let tier_note = describe_agy_model_tier(&id);
                                                 models.push(DriverModelInfo {
                                                     id,
@@ -4494,6 +4514,888 @@ mod tests {
             !prep.args.contains(&"--effort".to_string()),
             "must not pass --effort when agy model slug already bakes tier: {:?}",
             prep.args
+        );
+    }
+
+    fn fixtures_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+    }
+
+    #[cfg(unix)]
+    fn make_scenario_shim_wrapper(
+        dir: &Path,
+        cli_name: &str,
+        real_shim: &Path,
+        scenario: &str,
+        log_path: Option<&Path>,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = dir.join(cli_name);
+        let log_export = match log_path {
+            Some(p) => format!("export AUTOCRANK_SHIM_LOG=\"{}\"\n", p.display()),
+            None => String::new(),
+        };
+        let body = format!(
+            "#!/bin/sh\nexport AUTOCRANK_SHIM_SCENARIO=\"{scenario}\"\n{log_export}exec \"{}\" \"$@\"\n",
+            real_shim.display()
+        );
+        std::fs::write(&wrapper, body).unwrap();
+        let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, perms).unwrap();
+        wrapper
+    }
+
+    #[test]
+    fn cassettes_replay_claude_and_agy_wire_traces() {
+        let dir = fixtures_dir().join("cli-cassettes");
+
+        // 1. claude auth status --json
+        let claude_auth_raw =
+            std::fs::read_to_string(dir.join("claude-auth-logged-in.json")).unwrap();
+        let claude_auth = parse_claude_auth_status_json(&claude_auth_raw).unwrap();
+        assert!(claude_auth.logged_in);
+        assert!(!claude_auth.auth_method.is_empty());
+
+        // 2. agy models
+        let agy_models_raw = std::fs::read_to_string(dir.join("agy-models.txt")).unwrap();
+        let agy_models = parse_agy_models_output(&agy_models_raw);
+        assert!(
+            agy_models.len() >= 3,
+            "expected >=3 models in agy-models.txt cassette, got {:?}",
+            agy_models
+        );
+        assert!(
+            agy_models
+                .iter()
+                .any(|(id, _)| agy_model_has_baked_effort(id)),
+            "expected at least one baked-effort slug in agy-models.txt"
+        );
+
+        // 3. claude referee JSON cassette
+        let claude_ref_raw = std::fs::read_to_string(dir.join("claude-referee.json")).unwrap();
+        let claude_ref = parse_cli_json_output(&claude_ref_raw).unwrap();
+        let (verdict, _) = parse_referee_output(&claude_ref.text).unwrap();
+        assert_eq!(verdict, RefereeVerdict::Pass);
+        let cr_usage = claude_ref
+            .usage
+            .expect("claude-referee.json should carry token usage");
+        assert!(cr_usage.input_tokens + cr_usage.cache_read_tokens > 0);
+        assert!(cr_usage.output_tokens > 0);
+
+        // 4. claude dev stream-json NDJSON cassette
+        let claude_dev_raw = std::fs::read_to_string(dir.join("claude-dev.ndjson")).unwrap();
+        let claude_dev = parse_cli_json_output(&claude_dev_raw).unwrap();
+        assert!(!claude_dev.text.trim().is_empty());
+        let cd_usage = claude_dev
+            .usage
+            .expect("claude-dev.ndjson should carry token usage");
+        assert!(cd_usage.input_tokens + cd_usage.cache_read_tokens > 0);
+        assert!(cd_usage.output_tokens > 0);
+        let mut sc = StreamSummarizer::default();
+        let claude_logs: Vec<String> = claude_dev_raw
+            .lines()
+            .flat_map(|ln| sc.summarize_stdout_line("claude", ln))
+            .collect();
+        assert!(
+            claude_logs.iter().any(|l| l.starts_with("[claude] init")),
+            "expected init line in claude-dev summary: {claude_logs:?}"
+        );
+        assert!(
+            claude_logs.iter().any(|l| l.starts_with("[claude] result")),
+            "expected result line in claude-dev summary: {claude_logs:?}"
+        );
+
+        // 5. agy referee stream-json NDJSON cassette
+        let agy_ref_raw = std::fs::read_to_string(dir.join("agy-referee.ndjson")).unwrap();
+        let agy_ref = parse_cli_json_output(&agy_ref_raw).unwrap();
+        let (agy_verdict, _) = parse_referee_output(&agy_ref.text).unwrap();
+        assert_eq!(agy_verdict, RefereeVerdict::Pass);
+        let ar_usage = agy_ref
+            .usage
+            .expect("agy-referee.ndjson should carry token usage");
+        assert!(ar_usage.input_tokens + ar_usage.cache_read_tokens > 0);
+        assert!(ar_usage.output_tokens > 0);
+        let mut sa_ref = StreamSummarizer::default();
+        let agy_ref_logs: Vec<String> = agy_ref_raw
+            .lines()
+            .flat_map(|ln| sa_ref.summarize_stdout_line("agy", ln))
+            .collect();
+        assert!(
+            agy_ref_logs.iter().any(|l| l.starts_with("[agy] init")),
+            "expected init line in agy-referee summary: {agy_ref_logs:?}"
+        );
+        assert!(
+            agy_ref_logs
+                .iter()
+                .any(|l| l.starts_with("[agy] result SUCCESS")),
+            "expected result SUCCESS in agy-referee summary: {agy_ref_logs:?}"
+        );
+
+        // 6. agy dev stream-json NDJSON cassette
+        let agy_dev_raw = std::fs::read_to_string(dir.join("agy-dev.ndjson")).unwrap();
+        let agy_dev = parse_cli_json_output(&agy_dev_raw).unwrap();
+        assert!(!agy_dev.text.trim().is_empty());
+        let ad_usage = agy_dev
+            .usage
+            .expect("agy-dev.ndjson should carry token usage");
+        assert!(ad_usage.input_tokens + ad_usage.cache_read_tokens > 0);
+        assert!(ad_usage.output_tokens > 0);
+        let mut sa_dev = StreamSummarizer::default();
+        let agy_dev_logs: Vec<String> = agy_dev_raw
+            .lines()
+            .flat_map(|ln| sa_dev.summarize_stdout_line("agy", ln))
+            .collect();
+        assert!(
+            agy_dev_logs.iter().any(|l| l.starts_with("[agy] init")),
+            "expected init line in agy-dev summary: {agy_dev_logs:?}"
+        );
+        assert!(
+            agy_dev_logs
+                .iter()
+                .any(|l| l.starts_with("[agy] result SUCCESS")),
+            "expected result SUCCESS in agy-dev summary: {agy_dev_logs:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shims_execute_claude_and_agy_streaming_errors_and_cancel() {
+        let shim_dir = fixtures_dir().join("cli-shims");
+        let claude_shim = shim_dir.join("claude");
+        let agy_shim = shim_dir.join("agy");
+        let tmp = tempfile::tempdir().unwrap();
+        let log_file = tmp.path().join("shim.log");
+
+        // 1. claude referee + dev through POSIX shim (enforces -p, --verbose on stream-json, etc.)
+        let claude_ok_dir = tmp.path().join("claude-ok");
+        std::fs::create_dir_all(&claude_ok_dir).unwrap();
+        let claude_ok = make_scenario_shim_wrapper(
+            &claude_ok_dir,
+            "claude",
+            &claude_shim,
+            "ok",
+            Some(&log_file),
+        );
+        let claude_cfg = DriverConfig::Cli {
+            cmd: vec![claude_ok.to_string_lossy().to_string(), "-p".into()],
+            stdin_prompt: true,
+        };
+        let ref_opts = InvokeOptions {
+            role: DriverRole::Referee,
+            model: Some("sonnet".into()),
+            effort: Some(EffortLevel::High),
+            no_session_persistence: true,
+            cook_worker: false,
+        };
+        let claude_ref_inv = invoke_driver_with_options_streaming(
+            &claude_cfg,
+            "audit this claim",
+            tmp.path(),
+            &ref_opts,
+            None,
+            None,
+        )
+        .await
+        .expect("claude shim referee invocation must succeed");
+        let (v, _) = parse_referee_output(&claude_ref_inv.text).unwrap();
+        assert_eq!(v, RefereeVerdict::Pass);
+        assert_eq!(claude_ref_inv.requests.len(), 1);
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(64);
+        let dev_opts = InvokeOptions {
+            role: DriverRole::Dev,
+            model: Some("sonnet".into()),
+            effort: Some(EffortLevel::Medium),
+            no_session_persistence: false,
+            cook_worker: true,
+        };
+        let claude_dev_inv = invoke_driver_with_options_streaming(
+            &claude_cfg,
+            "develop proof",
+            tmp.path(),
+            &dev_opts,
+            Some(&tx),
+            None,
+        )
+        .await
+        .expect("claude shim dev invocation must succeed");
+        assert!(!claude_dev_inv.text.trim().is_empty());
+        let mut dev_logs = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            dev_logs.push(line);
+        }
+        assert!(
+            dev_logs.iter().any(|l| l.starts_with("[claude] init")),
+            "expected live claude stream logs: {dev_logs:?}"
+        );
+
+        // 2. agy referee (with baked-effort slug guard!) + dev through POSIX shim
+        let agy_ok_dir = tmp.path().join("agy-ok");
+        std::fs::create_dir_all(&agy_ok_dir).unwrap();
+        let agy_ok =
+            make_scenario_shim_wrapper(&agy_ok_dir, "agy", &agy_shim, "ok", Some(&log_file));
+        let agy_cfg = DriverConfig::Cli {
+            cmd: vec![
+                agy_ok.to_string_lossy().to_string(),
+                "--input-format".into(),
+                "stream-json".into(),
+                "--output-format".into(),
+                "stream-json".into(),
+            ],
+            stdin_prompt: true,
+        };
+        let agy_ref_opts = InvokeOptions {
+            role: DriverRole::Referee,
+            model: Some("gemini-3.1-pro-high".into()),
+            effort: Some(EffortLevel::High),
+            no_session_persistence: true,
+            cook_worker: false,
+        };
+        let agy_ref_inv = invoke_driver_with_options_streaming(
+            &agy_cfg,
+            "audit this claim",
+            tmp.path(),
+            &agy_ref_opts,
+            None,
+            None,
+        )
+        .await
+        .expect("agy shim referee with baked-effort slug must succeed");
+        let (av, _) = parse_referee_output(&agy_ref_inv.text).unwrap();
+        assert_eq!(av, RefereeVerdict::Pass);
+
+        let (atx, mut arx) = tokio::sync::broadcast::channel::<String>(64);
+        let agy_dev_opts = InvokeOptions {
+            role: DriverRole::Dev,
+            model: Some("claude-sonnet-4-6".into()),
+            effort: Some(EffortLevel::Medium),
+            no_session_persistence: false,
+            cook_worker: true,
+        };
+        let agy_dev_inv = invoke_driver_with_options_streaming(
+            &agy_cfg,
+            "develop proof",
+            tmp.path(),
+            &agy_dev_opts,
+            Some(&atx),
+            None,
+        )
+        .await
+        .expect("agy shim dev invocation must succeed");
+        assert!(!agy_dev_inv.text.trim().is_empty());
+        let mut agy_logs = Vec::new();
+        while let Ok(line) = arx.try_recv() {
+            agy_logs.push(line);
+        }
+        assert!(
+            agy_logs.iter().any(|l| l.starts_with("[agy] init")),
+            "expected live agy stream logs: {agy_logs:?}"
+        );
+
+        let log_txt = std::fs::read_to_string(&log_file).unwrap();
+        assert!(log_txt.contains("DISABLE_PROMPT_CACHING=1"));
+        assert!(log_txt.contains("AUTOCRANK_COOK_WORKER=1"));
+        assert!(log_txt.contains("STDIN_NDJSON_OK=1"));
+        assert!(log_txt.contains("MODEL=gemini-3.1-pro-high\nHAS_EFFORT=0"));
+
+        // 3. Quota / JSON error classification through shims
+        let agy_quota_dir = tmp.path().join("agy-quota");
+        std::fs::create_dir_all(&agy_quota_dir).unwrap();
+        let agy_quota = make_scenario_shim_wrapper(&agy_quota_dir, "agy", &agy_shim, "quota", None);
+        let quota_err = invoke_driver_with_options_streaming(
+            &DriverConfig::Cli {
+                cmd: vec![agy_quota.to_string_lossy().to_string()],
+                stdin_prompt: true,
+            },
+            "test",
+            tmp.path(),
+            &agy_dev_opts,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let classified = classify_driver_error(&format!("{quota_err:#}"));
+        assert_eq!(classified.kind, ProviderFailureKind::QuotaExceeded);
+
+        let claude_err_dir = tmp.path().join("claude-err-json");
+        std::fs::create_dir_all(&claude_err_dir).unwrap();
+        let claude_err =
+            make_scenario_shim_wrapper(&claude_err_dir, "claude", &claude_shim, "error_json", None);
+        let json_err = invoke_driver_with_options_streaming(
+            &DriverConfig::Cli {
+                cmd: vec![claude_err.to_string_lossy().to_string(), "-p".into()],
+                stdin_prompt: true,
+            },
+            "test",
+            tmp.path(),
+            &ref_opts,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{json_err:#}").contains("rate_limit_error"),
+            "expected JSON error payload to surface: {json_err:#}"
+        );
+
+        // 4. Hang + cancel kills shim promptly
+        let agy_hang_dir = tmp.path().join("agy-hang");
+        std::fs::create_dir_all(&agy_hang_dir).unwrap();
+        let agy_hang = make_scenario_shim_wrapper(&agy_hang_dir, "agy", &agy_shim, "hang", None);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cancel_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let t0 = Instant::now();
+        let hang_err = invoke_driver_with_options_streaming(
+            &DriverConfig::Cli {
+                cmd: vec![agy_hang.to_string_lossy().to_string()],
+                stdin_prompt: true,
+            },
+            "test",
+            tmp.path(),
+            &agy_dev_opts,
+            None,
+            Some(cancel_rx),
+        )
+        .await
+        .unwrap_err();
+        let _ = cancel_handle.await;
+        assert!(
+            format!("{hang_err:#}")
+                .to_ascii_lowercase()
+                .contains("cancel"),
+            "expected cancel error: {hang_err:#}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "hung shim should be killed immediately on cancel (took {:?})",
+            t0.elapsed()
+        );
+
+        // 5. probe_driver_catalog resolves both shims cleanly with models & auth
+        let mut drivers = DriversFile {
+            drivers: BTreeMap::new(),
+        };
+        drivers.drivers.insert("claude-code".into(), claude_cfg);
+        drivers.drivers.insert("agy-cli".into(), agy_cfg);
+        let catalog = probe_driver_catalog(tmp.path(), &drivers, &BTreeMap::new()).await;
+        let c_entry = catalog.iter().find(|e| e.name == "claude-code").unwrap();
+        assert!(
+            c_entry.auth_ok,
+            "claude shim catalog auth_ok failed: {c_entry:?}"
+        );
+        assert!(c_entry.auth_status.contains("Logged in"));
+        assert!(!c_entry.models.is_empty());
+
+        let a_entry = catalog.iter().find(|e| e.name == "agy-cli").unwrap();
+        assert!(
+            a_entry.auth_ok,
+            "agy shim catalog auth_ok failed: {a_entry:?}"
+        );
+        assert!(
+            a_entry.models.len() >= 3,
+            "expected live models from agy shim: {a_entry:?}"
+        );
+    }
+
+    fn selected_contract_drivers() -> (bool, bool, bool) {
+        match std::env::var("AUTOCRANK_CONTRACT_DRIVERS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let items: Vec<String> = raw
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let want_claude = items.iter().any(|s| s == "claude" || s == "claude-code");
+                let want_agy = items.iter().any(|s| s == "agy" || s == "agy-cli");
+                (want_claude, want_agy, true)
+            }
+            _ => (true, true, false),
+        }
+    }
+
+    fn emitted_flags_for(cfg: &DriverConfig, role: DriverRole, model: &str) -> Vec<String> {
+        let DriverConfig::Cli { cmd, stdin_prompt } = cfg else {
+            panic!("expected Cli driver");
+        };
+        let opts = InvokeOptions {
+            role,
+            model: Some(model.into()),
+            effort: Some(EffortLevel::Medium),
+            no_session_persistence: role == DriverRole::Referee,
+            cook_worker: role == DriverRole::Dev,
+        };
+        let prep = prepare_cli_invocation(cmd, *stdin_prompt, &opts, false).unwrap();
+        prep.args
+            .into_iter()
+            .filter(|a| a.starts_with('-') && a != "-")
+            .collect()
+    }
+
+    fn redact_json_value(v: &mut serde_json::Value, scrub_paths: &[String]) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map.iter_mut() {
+                    if matches!(
+                        k.as_str(),
+                        "session_id" | "conversation_id" | "uuid" | "request_id" | "message_id"
+                    ) && val.is_string()
+                    {
+                        *val = serde_json::Value::String(
+                            "00000000-0000-0000-0000-000000000000".into(),
+                        );
+                    } else if k == "cwd" && val.is_string() {
+                        *val = serde_json::Value::String("/workspace".into());
+                    } else {
+                        redact_json_value(val, scrub_paths);
+                    }
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    redact_json_value(item, scrub_paths);
+                }
+            }
+            serde_json::Value::String(s) => {
+                for p in scrub_paths {
+                    if !p.is_empty() && s.contains(p.as_str()) {
+                        *s = s.replace(p.as_str(), "/workspace");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn redact_wire_trace(raw: &str, pretty_single: bool, scrub_paths: &[String]) -> String {
+        let trimmed = raw.trim();
+        if pretty_single && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            redact_json_value(&mut v, scrub_paths);
+            return format!("{}\n", serde_json::to_string_pretty(&v).unwrap());
+        }
+        let mut out = String::new();
+        for line in trimmed.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(t) {
+                redact_json_value(&mut v, scrub_paths);
+                out.push_str(&serde_json::to_string(&v).unwrap());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Tier 2 (0 tokens): verify every flag emitted by `prepare_cli_invocation` exists in the
+    /// real installed `claude --help` / `agy --help`, and verify `claude auth status --json`
+    /// and `agy models` parse cleanly with autocrank's real parsers.
+    #[ignore]
+    #[tokio::test]
+    async fn live_cli_contract_zero_token() {
+        let (want_claude, want_agy, explicit) = selected_contract_drivers();
+        let def = DriversFile::default();
+        let record = std::env::var("AUTOCRANK_RECORD_CASSETTES").as_deref() == Ok("1");
+        let cassette_dir = fixtures_dir().join("cli-cassettes");
+        let mut checked = 0usize;
+
+        if want_claude {
+            let cfg = &def.drivers["claude-code"];
+            if is_driver_runnable(cfg) {
+                let ver = Command::new("claude")
+                    .arg("--version")
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(ver.status.success(), "claude --version failed");
+                let help = Command::new("claude").arg("--help").output().await.unwrap();
+                assert!(help.status.success(), "claude --help failed");
+                let help_txt = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&help.stdout),
+                    String::from_utf8_lossy(&help.stderr)
+                );
+                let mut flags = emitted_flags_for(cfg, DriverRole::Referee, "sonnet");
+                flags.extend(emitted_flags_for(cfg, DriverRole::Dev, "sonnet"));
+                flags.sort();
+                flags.dedup();
+                for flag in &flags {
+                    assert!(
+                        help_txt.contains(flag.as_str()),
+                        "claude --help is missing emitted flag `{flag}` (version: {})",
+                        String::from_utf8_lossy(&ver.stdout).trim()
+                    );
+                }
+
+                let auth_out = Command::new("claude")
+                    .args(["auth", "status", "--json"])
+                    .stdin(Stdio::null())
+                    .output()
+                    .await
+                    .unwrap();
+                let auth_raw = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&auth_out.stdout),
+                    String::from_utf8_lossy(&auth_out.stderr)
+                );
+                let st = parse_claude_auth_status_json(&auth_raw).unwrap_or_else(|| {
+                    panic!("failed to parse `claude auth status --json` output:\n{auth_raw}")
+                });
+                if record && st.logged_in {
+                    let scrub: Vec<String> = std::env::var("HOME").into_iter().collect();
+                    let redacted = redact_wire_trace(&auth_raw, true, &scrub);
+                    std::fs::write(cassette_dir.join("claude-auth-logged-in.json"), redacted)
+                        .unwrap();
+                }
+                eprintln!(
+                    "[PASS] claude zero-token contract ({}, {} flags verified, logged_in={}, method={})",
+                    String::from_utf8_lossy(&ver.stdout).trim(),
+                    flags.len(),
+                    st.logged_in,
+                    st.auth_method
+                );
+                checked += 1;
+            } else if explicit {
+                panic!("`claude` binary not found on PATH");
+            } else {
+                eprintln!("[SKIP] claude not found on PATH");
+            }
+        }
+
+        if want_agy {
+            let cfg = &def.drivers["agy-cli"];
+            if is_driver_runnable(cfg) {
+                let ver = Command::new("agy").arg("--version").output().await.unwrap();
+                assert!(ver.status.success(), "agy --version failed");
+                let help = Command::new("agy").arg("--help").output().await.unwrap();
+                assert!(help.status.success(), "agy --help failed");
+                let help_txt = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&help.stdout),
+                    String::from_utf8_lossy(&help.stderr)
+                );
+                let mut flags = emitted_flags_for(cfg, DriverRole::Referee, "claude-sonnet-4-6");
+                flags.extend(emitted_flags_for(cfg, DriverRole::Dev, "claude-sonnet-4-6"));
+                flags.sort();
+                flags.dedup();
+                for flag in &flags {
+                    assert!(
+                        help_txt.contains(flag.as_str()),
+                        "agy --help is missing emitted flag `{flag}` (version: {})",
+                        String::from_utf8_lossy(&ver.stdout).trim()
+                    );
+                }
+
+                let models_out = Command::new("agy")
+                    .arg("models")
+                    .stdin(Stdio::null())
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(
+                    models_out.status.success(),
+                    "`agy models` failed (exit {:?}):\n{}",
+                    models_out.status.code(),
+                    String::from_utf8_lossy(&models_out.stderr)
+                );
+                let models_raw = String::from_utf8_lossy(&models_out.stdout).to_string();
+                let parsed_models = parse_agy_models_output(&models_raw);
+                assert!(
+                    !parsed_models.is_empty(),
+                    "`agy models` returned 0 parseable models:\n{models_raw}"
+                );
+                if record {
+                    std::fs::write(cassette_dir.join("agy-models.txt"), &models_raw).unwrap();
+                }
+                eprintln!(
+                    "[PASS] agy zero-token contract ({}, {} flags verified, {} live models parsed)",
+                    String::from_utf8_lossy(&ver.stdout).trim(),
+                    flags.len(),
+                    parsed_models.len()
+                );
+                checked += 1;
+            } else if explicit {
+                panic!("`agy` binary not found on PATH");
+            } else {
+                eprintln!("[SKIP] agy not found on PATH");
+            }
+        }
+
+        assert!(
+            checked > 0,
+            "neither `claude` nor `agy` was found on PATH to verify"
+        );
+    }
+
+    /// Tier 3 (opt-in ~50-100 tokens): run a minimal 1-turn canary through autocrank's real
+    /// streaming driver invoker against installed `claude` / `agy`, and optionally record
+    /// redacted golden cassettes into `tests/fixtures/cli-cassettes/` (`AUTOCRANK_RECORD_CASSETTES=1`).
+    #[ignore]
+    #[tokio::test]
+    async fn live_cli_canary_one_turn() {
+        assert_eq!(
+            std::env::var("AUTOCRANK_LIVE_CLI_TEST").as_deref(),
+            Ok("1"),
+            "Set AUTOCRANK_LIVE_CLI_TEST=1 (or run ./scripts/cli-contract-check.sh --live) to spend ~50-100 tokens on the live CLI canary."
+        );
+        let (want_claude, want_agy, explicit) = selected_contract_drivers();
+        let record = std::env::var("AUTOCRANK_RECORD_CASSETTES").as_deref() == Ok("1");
+        let cassette_dir = fixtures_dir().join("cli-cassettes");
+        let def = DriversFile::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut scrub_paths = vec![tmp.path().to_string_lossy().to_string()];
+        if let Ok(home) = std::env::var("HOME") {
+            scrub_paths.push(home);
+        }
+
+        let referee_prompt = "Do not use any tools. Reply with ONLY this exact fenced block:\n\
+            ```autocrank-verdict\n\
+            VERDICT: PASS\n\
+            PROOF_AUDIT: OK\n\
+            CHECK_AUDIT: NA\n\
+            EXCERPT_COVERAGE: OK\n\
+            CRITICAL_ERRORS: None\n\
+            GAPS: None\n\
+            UNUSED_HYPOTHESES: None\n\
+            SUMMARY: Live canary check passed.\n\
+            ```";
+        let dev_prompt = "Do not use any tools or edit any files. Reply with exactly: OK";
+        let mut ran = 0usize;
+
+        if want_claude {
+            let cfg = &def.drivers["claude-code"];
+            let anthropic_key =
+                std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+            let authed = is_driver_runnable(cfg)
+                && (anthropic_key
+                    || probe_claude_cli_auth("claude")
+                        .await
+                        .is_some_and(|s| s.logged_in));
+            if authed {
+                let model = std::env::var("AUTOCRANK_LIVE_CLAUDE_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "haiku".into());
+
+                let ref_opts = InvokeOptions {
+                    role: DriverRole::Referee,
+                    model: Some(model.clone()),
+                    effort: Some(EffortLevel::Low),
+                    no_session_persistence: true,
+                    cook_worker: false,
+                };
+                let ref_inv = invoke_driver_with_options_streaming(
+                    cfg,
+                    referee_prompt,
+                    tmp.path(),
+                    &ref_opts,
+                    None,
+                    None,
+                )
+                .await
+                .expect("live claude referee canary failed");
+                let (v, _) = parse_referee_output(&ref_inv.text).unwrap_or_else(|e| {
+                    panic!(
+                        "live claude referee output failed verdict parse: {e}\n{}",
+                        ref_inv.text
+                    )
+                });
+                assert_eq!(v, RefereeVerdict::Pass);
+                assert!(
+                    !ref_inv.requests.is_empty(),
+                    "live claude referee canary returned no token usage"
+                );
+                if record && let Some(raw) = LAST_TEST_RAW_STDOUT.lock().unwrap().take() {
+                    let redacted = redact_wire_trace(&raw, true, &scrub_paths);
+                    std::fs::write(cassette_dir.join("claude-referee.json"), redacted).unwrap();
+                }
+
+                let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(128);
+                let dev_opts = InvokeOptions {
+                    role: DriverRole::Dev,
+                    model: Some(model.clone()),
+                    effort: Some(EffortLevel::Low),
+                    no_session_persistence: false,
+                    cook_worker: true,
+                };
+                let dev_inv = invoke_driver_with_options_streaming(
+                    cfg,
+                    dev_prompt,
+                    tmp.path(),
+                    &dev_opts,
+                    Some(&tx),
+                    None,
+                )
+                .await
+                .expect("live claude dev canary failed");
+                assert!(
+                    dev_inv.text.to_ascii_uppercase().contains("OK"),
+                    "live claude dev canary unexpected reply: {:?}",
+                    dev_inv.text
+                );
+                let mut logs = Vec::new();
+                while let Ok(l) = rx.try_recv() {
+                    logs.push(l);
+                }
+                assert!(
+                    !logs.is_empty(),
+                    "live claude dev canary produced no StreamSummarizer log lines"
+                );
+                if record && let Some(raw) = LAST_TEST_RAW_STDOUT.lock().unwrap().take() {
+                    let redacted = redact_wire_trace(&raw, false, &scrub_paths);
+                    std::fs::write(cassette_dir.join("claude-dev.ndjson"), redacted).unwrap();
+                }
+                eprintln!(
+                    "[PASS] claude live 1-turn canary (model={}, ref_ms={}, dev_ms={}, logs={})",
+                    model,
+                    ref_inv.wall_ms,
+                    dev_inv.wall_ms,
+                    logs.len()
+                );
+                ran += 1;
+            } else if explicit {
+                panic!("`claude` is not installed or not logged in (run `claude auth login`)");
+            } else {
+                eprintln!("[SKIP] claude live canary (not installed or not logged in)");
+            }
+        }
+
+        if want_agy {
+            let cfg = &def.drivers["agy-cli"];
+            if is_driver_runnable(cfg) {
+                let model = match std::env::var("AUTOCRANK_LIVE_AGY_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(m) => m,
+                    None => {
+                        let out = Command::new("agy")
+                            .arg("models")
+                            .stdin(Stdio::null())
+                            .output()
+                            .await
+                            .unwrap();
+                        let parsed = parse_agy_models_output(&String::from_utf8_lossy(&out.stdout));
+                        parsed
+                            .iter()
+                            .find(|(id, _)| id.ends_with("-flash"))
+                            .or_else(|| {
+                                parsed.iter().find(|(id, _)| {
+                                    id.contains("hydrogen-low")
+                                        || id.contains("carbon-low")
+                                        || id.ends_with("-low")
+                                })
+                            })
+                            .or_else(|| parsed.first())
+                            .map(|(id, _)| id.clone())
+                            .unwrap_or_else(|| "gemini-3-flash".into())
+                    }
+                };
+
+                let (rtx, mut rrx) = tokio::sync::broadcast::channel::<String>(128);
+                let ref_opts = InvokeOptions {
+                    role: DriverRole::Referee,
+                    model: Some(model.clone()),
+                    effort: Some(EffortLevel::Low),
+                    no_session_persistence: true,
+                    cook_worker: false,
+                };
+                let ref_inv = invoke_driver_with_options_streaming(
+                    cfg,
+                    referee_prompt,
+                    tmp.path(),
+                    &ref_opts,
+                    Some(&rtx),
+                    None,
+                )
+                .await
+                .expect("live agy referee canary failed");
+                let (v, _) = parse_referee_output(&ref_inv.text).unwrap_or_else(|e| {
+                    panic!(
+                        "live agy referee output failed verdict parse: {e}\n{}",
+                        ref_inv.text
+                    )
+                });
+                assert_eq!(v, RefereeVerdict::Pass);
+                assert!(
+                    !ref_inv.requests.is_empty(),
+                    "live agy referee canary returned no token usage"
+                );
+                let mut ref_logs = Vec::new();
+                while let Ok(l) = rrx.try_recv() {
+                    ref_logs.push(l);
+                }
+                assert!(
+                    !ref_logs.is_empty(),
+                    "live agy referee canary produced no StreamSummarizer log lines"
+                );
+                if record && let Some(raw) = LAST_TEST_RAW_STDOUT.lock().unwrap().take() {
+                    let redacted = redact_wire_trace(&raw, false, &scrub_paths);
+                    std::fs::write(cassette_dir.join("agy-referee.ndjson"), redacted).unwrap();
+                }
+
+                let (dtx, mut drx) = tokio::sync::broadcast::channel::<String>(128);
+                let dev_opts = InvokeOptions {
+                    role: DriverRole::Dev,
+                    model: Some(model.clone()),
+                    effort: Some(EffortLevel::Low),
+                    no_session_persistence: false,
+                    cook_worker: true,
+                };
+                let dev_inv = invoke_driver_with_options_streaming(
+                    cfg,
+                    dev_prompt,
+                    tmp.path(),
+                    &dev_opts,
+                    Some(&dtx),
+                    None,
+                )
+                .await
+                .expect("live agy dev canary failed");
+                assert!(
+                    dev_inv.text.to_ascii_uppercase().contains("OK"),
+                    "live agy dev canary unexpected reply: {:?}",
+                    dev_inv.text
+                );
+                let mut dev_logs = Vec::new();
+                while let Ok(l) = drx.try_recv() {
+                    dev_logs.push(l);
+                }
+                assert!(
+                    !dev_logs.is_empty(),
+                    "live agy dev canary produced no StreamSummarizer log lines"
+                );
+                if record && let Some(raw) = LAST_TEST_RAW_STDOUT.lock().unwrap().take() {
+                    let redacted = redact_wire_trace(&raw, false, &scrub_paths);
+                    std::fs::write(cassette_dir.join("agy-dev.ndjson"), redacted).unwrap();
+                }
+                eprintln!(
+                    "[PASS] agy live 1-turn canary (model={}, ref_ms={}, dev_ms={}, logs={}/{})",
+                    model,
+                    ref_inv.wall_ms,
+                    dev_inv.wall_ms,
+                    ref_logs.len(),
+                    dev_logs.len()
+                );
+                ran += 1;
+            } else if explicit {
+                panic!("`agy` binary not found on PATH");
+            } else {
+                eprintln!("[SKIP] agy live canary (binary not found on PATH)");
+            }
+        }
+
+        assert!(
+            ran > 0,
+            "no live CLI canary ran (neither `claude` nor `agy` was runnable/authenticated)"
         );
     }
 }

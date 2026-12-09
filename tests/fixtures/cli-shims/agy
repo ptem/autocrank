@@ -1,0 +1,166 @@
+#!/bin/sh
+# Deterministic POSIX demo shim for `agy` (Antigravity CLI).
+# Used by offline `cargo test` E2E suites and `scripts/visual-qa.py`.
+set -eu
+
+SELF_PATH="$0"
+if [ -L "$SELF_PATH" ] && command -v readlink >/dev/null 2>&1; then
+  RESOLVED="$(readlink -f "$SELF_PATH" 2>/dev/null || readlink "$SELF_PATH" || printf '%s' "$SELF_PATH")"
+  case "$RESOLVED" in
+    /*) SELF_PATH="$RESOLVED" ;;
+    *) SELF_PATH="$(dirname "$SELF_PATH")/$RESOLVED" ;;
+  esac
+fi
+SHIM_DIR="$(CDPATH= cd -- "$(dirname "$SELF_PATH")" && pwd)"
+CASSETTE_DIR="${AUTOCRANK_CASSETTE_DIR:-$SHIM_DIR/../cli-cassettes}"
+SCENARIO="${AUTOCRANK_SHIM_SCENARIO:-ok}"
+
+if [ "${1:-}" = "--version" ]; then
+  printf '1.5.21-demo-shim\n'
+  exit 0
+fi
+
+if [ "${1:-}" = "models" ]; then
+  if [ "$SCENARIO" = "models_fail" ]; then
+    printf 'Error: failed to fetch models: unauthenticated\n' >&2
+    exit 1
+  fi
+  cat "$CASSETTE_DIR/agy-models.txt"
+  exit 0
+fi
+
+INPUT_FMT="text"
+OUTPUT_FMT="text"
+MODEL=""
+HAS_EFFORT=0
+IS_DEV=0
+RAW_ARGV="$*"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p|--print|--prompt)
+      if [ $# -lt 2 ]; then
+        printf 'flag needs an argument: %s\n' "$1" >&2
+        exit 2
+      fi
+      shift 2
+      ;;
+    --input-format)
+      INPUT_FMT="${2:-}"
+      shift 2
+      ;;
+    --input-format=*)
+      INPUT_FMT="${1#--input-format=}"
+      shift
+      ;;
+    --output-format)
+      OUTPUT_FMT="${2:-}"
+      shift 2
+      ;;
+    --output-format=*)
+      OUTPUT_FMT="${1#--output-format=}"
+      shift
+      ;;
+    --model)
+      MODEL="${2:-}"
+      shift 2
+      ;;
+    --model=*)
+      MODEL="${1#--model=}"
+      shift
+      ;;
+    --effort)
+      HAS_EFFORT=1
+      shift 2
+      ;;
+    --effort=*)
+      HAS_EFFORT=1
+      shift
+      ;;
+    --dangerously-skip-permissions)
+      IS_DEV=1
+      shift
+      ;;
+    --disable-slash-commands)
+      shift
+      ;;
+    --mode|--agent|--project|--add-dir|--settings|--json-schema)
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+if [ "$INPUT_FMT" = "stream-json" ] && [ "$OUTPUT_FMT" != "stream-json" ]; then
+  printf 'Error: --input-format stream-json requires --output-format stream-json\n' >&2
+  exit 1
+fi
+
+# Mirror real agy guard: baked-effort, flash, and orchestrator slugs reject explicit --effort.
+if [ "$HAS_EFFORT" -eq 1 ] && [ -n "$MODEL" ]; then
+  case "$MODEL" in
+    *-low|*-medium|*-high|*-xhigh|*-max|*-flash|*orchestrator*)
+      printf 'error: invalid model selection (--model "%s" --effort ...): --effort is not supported for model "%s"\n' "$MODEL" "$MODEL" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+STDIN_CONTENT="$(cat)"
+if [ "$INPUT_FMT" = "stream-json" ]; then
+  case "$STDIN_CONTENT" in
+    *'{"event":"user"'*|*'"event":"user"'*) ;;
+    *)
+      printf 'Error: invalid stream-json stdin (expected {"event":"user",...})\n' >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [ -n "${AUTOCRANK_SHIM_LOG:-}" ]; then
+  {
+    printf 'CLI=agy\n'
+    printf 'ARGV=%s\n' "$RAW_ARGV"
+    printf 'INPUT_FORMAT=%s\n' "$INPUT_FMT"
+    printf 'OUTPUT_FORMAT=%s\n' "$OUTPUT_FMT"
+    printf 'MODEL=%s\n' "$MODEL"
+    printf 'HAS_EFFORT=%s\n' "$HAS_EFFORT"
+    printf 'AUTOCRANK_COOK_WORKER=%s\n' "${AUTOCRANK_COOK_WORKER:-}"
+    printf 'STDIN_NDJSON_OK=1\n'
+    printf -- '---\n'
+  } >> "$AUTOCRANK_SHIM_LOG"
+fi
+
+case "$SCENARIO" in
+  quota)
+    printf 'You have exhausted your capacity on this model. Your quota will reset after 2h15m.\n' >&2
+    exit 1
+    ;;
+  auth)
+    printf 'Error: unauthenticated: please sign in\n' >&2
+    exit 1
+    ;;
+  error_json)
+    printf '{"event":"result","result":{"status":"ERROR","error":"model capacity exhausted"}}\n'
+    exit 0
+    ;;
+  malformed)
+    printf '{"event":"result","result":{"status":"SUCCESS","response":"plain response with no verdict"}}\n'
+    exit 0
+    ;;
+  hang)
+    printf '{"event":"init","conversation_id":"hang-test","init":{"model":"gemini-3.1-pro-high","cwd":"/workspace"}}\n'
+    sleep 30
+    exit 0
+    ;;
+  ok|*)
+    if [ "$IS_DEV" -eq 1 ]; then
+      cat "$CASSETTE_DIR/agy-dev.ndjson"
+    else
+      cat "$CASSETTE_DIR/agy-referee.ndjson"
+    fi
+    exit 0
+    ;;
+esac
