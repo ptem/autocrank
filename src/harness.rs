@@ -1,5 +1,5 @@
 use crate::merkle::evaluate_workspace;
-use crate::model::EpistemicState;
+use crate::model::{CardKind, EpistemicState, ExcerptStatus, LibraryIndex};
 use crate::workspace::Workspace;
 use anyhow::Result;
 use serde_json::Value;
@@ -31,6 +31,10 @@ pub fn write_harness_files(
             skill_orient_md(),
         ),
         (
+            ".claude/skills/autocrank-ingest/SKILL.md",
+            skill_ingest_md(),
+        ),
+        (
             ".claude/skills/autocrank-decompile/SKILL.md",
             skill_decompile_md(),
         ),
@@ -42,6 +46,10 @@ pub fn write_harness_files(
         (
             ".agents/skills/autocrank-orient/SKILL.md",
             skill_orient_md(),
+        ),
+        (
+            ".agents/skills/autocrank-ingest/SKILL.md",
+            skill_ingest_md(),
         ),
         (
             ".agents/skills/autocrank-decompile/SKILL.md",
@@ -75,7 +83,8 @@ pub fn default_claude_md() -> String {
 
 Repo skills in `.claude/skills/`:
 - `/autocrank-orient` — cheap orientation dump, active blockers, and next-step recommendation
-- `/autocrank-decompile` — visual PDF page decompilation into conventions, excerpts, atomic cards, and Lean 4/Python checks
+- `/autocrank-ingest` — literature ingest (default for background papers): register PDF/arXiv, shared conventions, verbatim `SRC` excerpts with `context`/`conventions`/`## Notes`, optional `EX` sanity checks, zero `claim` cards
+- `/autocrank-decompile` — decompile with proof audit (dedicated thread for 3+ audited lemmas): atomic prose-titled `claim` cards, `DEF` setups, and Lean 4/Python falsification checks
 - `/autocrank-referee` — blind fresh-context adversarial proof audit and Merkle-bound verdict recording
 "#
     .to_string()
@@ -100,13 +109,13 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 - **Directory map:**
   - `project.toml` — project config, runners, optional `theme = "balmer"`
   - `conventions.toml` — optional workspace-wide shared notation inherited by all threads
-  - `threads/<thread>/cards/*.md` — atomic cards (`kind = "claim" | "definition" | "example" | "reference"`; `## Statement`/`## Definition`/`## Example` + `## Proof` hashed; `## Notes` unhashed)
+  - `threads/<thread>/cards/*.md` — atomic cards (`kind = "claim" | "definition" | "example"`; `## Statement`/`## Definition`/`## Example` + `## Proof` hashed; `## Notes` unhashed)
   - `threads/<thread>/conventions.toml` — thread-local notation additions or overrides, KaTeX macros, and `source_notation` mappings
   - `threads/<thread>/routes.toml` — active strategies and logged dead ends
   - `threads/<thread>/checks/` & `formal/` — Python/Sage/PARI/Lean 4 checks bound in card frontmatter
   - `threads/<thread>/notes/` — `scratch.md` and full `.tex`/`.typ` manuscripts
-  - `library/index.toml` & `library/excerpts/` — registered papers and verified theorem excerpts
-  - `.evidence/` — CLI-owned JSON receipts and statement locks (read-only for agents)
+  - `library/index.toml` & `library/excerpts/<source>/*.md` — registered papers and unified `SRC` theorem excerpts (`verbatim` statement + optional `context`, root `conventions`, unhashed `## Notes`, `suspect`)
+  - `.evidence/` — CLI-owned JSON receipts (card checks/referee/sign-off + `.evidence/_excerpts/` content-bound excerpt verification receipts; read-only for agents)
 - **Live browser sync:** The user may already have `autocrank serve` open beside you. Your file edits
   and CLI receipt updates sync to the browser automatically; do not start another server unless asked.
 
@@ -124,13 +133,15 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 4. **Respect statement locks:** if a card is statement-locked (`LOCKED`), do NOT alter `## Statement`
    (or `## Definition`) without explicit user approval and `autocrank lock-statement --unlock`.
    Breaking a lock fails `autocrank check` and blocks verification.
-5. **Two-stage funnel, card kinds, and clean titles:** keep rough brainstorming and hunches in
-   `threads/<thread>/notes/scratch.md` or a card's unhashed `## Notes` section. Promote to `cards/`
-   via `autocrank new-card <thread> "<title>" [--kind claim|definition|example|reference]` once concrete:
-   - `claim` (default) — theorems, lemmas, propositions **this project proves** (requires checks + blind referee).
+5. **Two-stage funnel, three card kinds, and unified `SRC` excerpts:** keep rough brainstorming in
+   `threads/<thread>/notes/scratch.md` or unhashed `## Notes`. Promote to `cards/` via
+   `autocrank new-card <thread> "<title>" [--kind claim|definition|example]` once concrete:
+   - `claim` (default) — theorems, lemmas, propositions **this project proves or audits** (requires checks + blind referee).
    - `definition` — multi-paragraph setups/constructions hashed into downstream `deps` (no proof/referee required).
-   - `example` — worked examples, toy models, or computational experiments with bound scripts.
-   - `reference` — adopted external theorems/lemmas **taken as given from cited literature** (hashed into downstream `deps` so referees check hypothesis matching, never enters `Needs referee` or `autocrank next`). Use `autocrank suspect <thread> <card>` if you later question a reference — never mutate external theorems into project `claim` cards unless you are explicitly proving/formalizing them yourself.
+   - `example` — worked examples, toy models, or computational sanity checks (including numerical surveys of external theorems).
+   **External literature taken as fact belongs once in `library/excerpts/<source>/<slug>.md` (`SRC`), never duplicated into `claim` cards.**
+   Cite `SRC` excerpts directly via `sources = ["<source>#<slug>"]`. Attach `context = [...]` (prerequisite excerpts in `library/`), workspace-root `conventions = [...]` (with `source_notation`), and unhashed `## Notes` on the excerpt. If you later suspect an error in a published result, flag it via `autocrank source suspect <source> <slug>` (pauses downstream Frontier/Swarm; clearing `--clear` is human-only).
+   **When asked to "import a paper":** default to `/autocrank-ingest` (zero `claim` cards) or ask one question first: *"Take these results as adopted facts (`/autocrank-ingest`) or audit their proofs (`/autocrank-decompile`)?"*
    Keep card titles in clean prose (put dense formulas and heavy TeX inside `## Statement`, not the title).
 6. **Preserve working intuition before ending a chat:** `## Statement`/`## Definition`/`## Example`,
    `## Proof`, and `proof_file` are Merkle-hashed; `## Notes` is excluded. Before closing a long chat,
@@ -145,7 +156,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    `autocrank source render-page <source> <pages> --dpi 180` and read the PNGs visually rather than
    trusting `pdftotext`. Capture load-bearing statements with a single-quoted heredoc so TeX backslashes
    are never shell-escaped: `autocrank source add-excerpt <source> "<title>" --pages "..." --stdin <<'EOF'`.
-   **Excerpt verification is human-only:** leave newly transcribed excerpts in `draft`/`ocr_unverified` status and pause for the repository owner to verify them in an interactive terminal (`autocrank source verify-excerpt`) or `autocrank serve`. Never run `source verify-excerpt` or flip `status = "verified"` yourself.
+   **Human-only gates:** `autocrank source verify-excerpt`, `autocrank source suspect --clear`, and `autocrank verify` are human-only (interactive TTY or `autocrank serve`). Leave newly transcribed excerpts in `draft`/`ocr_unverified` status (unless an exact `OpenedTex` theorem environment match auto-verifies them) and never flip `status = "verified"` or clear `suspect` yourself.
 9. **Separate check scopes & Lean axiom hygiene:** tag scripts in card frontmatter as `falsification`
    (actively tries to break the claim on small/boundary/non-abelian cases with non-trivial actions),
    `sanity` (auxiliary check or example computation), or `formal_proof` (Lean 4 target; forbid
@@ -164,11 +175,14 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 
 Portable skills are installed in both `.claude/skills/` (Claude Code) and `.agents/skills/` (OpenAI Codex & Antigravity):
 
-- **`autocrank-orient`** (`/autocrank-orient`): Run `autocrank check` and `autocrank context <thread>`,
+- **`autocrank-orient`** (`/autocrank-orient`): Run `autocrank check`, `autocrank next`, and `autocrank context <thread>`,
   surface active blockers and open `?` questions, and recommend the next claim or action.
-- **`autocrank-decompile`** (`/autocrank-decompile`): Paper Decompilation mode — ingest a PDF/arXiv paper,
-  render dense pages visually, build a refactored `conventions.toml` Rosetta stone with `--source-notation`,
-  save verbatim excerpts via `--stdin`, split into atomic prose-titled cards, and bind Lean 4 + Python checks.
+- **`autocrank-ingest`** (`/autocrank-ingest`): **Literature Ingest (default for background papers)** —
+  register PDF/arXiv source, add workspace-root shared `conventions.toml` (`--source-notation`) + `DEF` cards,
+  capture verbatim `SRC` excerpts with `--context`, `--conv`, and unhashed `## Notes`, plus optional `EX` sanity checks (**zero `claim` cards**).
+- **`autocrank-decompile`** (`/autocrank-decompile`): **Decompile with Audit** — when checking/formalizing a paper's own proofs
+  line-by-line; create a **dedicated thread** whenever auditing 3+ lemmas/theorems from a single paper, split audited proofs
+  into atomic prose-titled `claim` cards, and bind Lean 4 + Python falsification checks.
 - **`autocrank-referee`** (`/autocrank-referee`): Blind Adversarial Referee — run prechecks, invoke a fresh
   zero-history reviewer (`autocrank referee run` or `autocrank prompt referee` in a fresh read-only subagent),
   and record the verdict via `autocrank referee record`.
@@ -213,16 +227,75 @@ Stay read-only during orientation unless the user asks for an edit.
 "#
 }
 
+pub fn skill_ingest_md() -> &'static str {
+    r#"---
+name: autocrank-ingest
+description: "Ingest a background mathematics paper as adopted literature (default for papers taken as fact): register the PDF or arXiv source, map shared conventions with source_notation, capture verbatim SRC excerpts with context and unhashed notes, and optionally add EX computational sanity checks without creating claim cards."
+---
+
+# Literature Ingest (`autocrank`)
+
+Use this skill whenever a paper's results are **taken as fact** to support your own research
+(zero proof re-auditing, zero `Needs referee` clutter on the Crank Board).
+If the user explicitly wants to re-prove or audit the paper's proofs line-by-line, use `/autocrank-decompile` instead.
+
+## Steps
+
+0. **Shell check:** If `flake.nix` and `nix` are present and `autocrank` or `pdftoppm` are not on `PATH`,
+   run commands inside the project shell (`direnv exec . autocrank ...` if `.direnv/` + `direnv` exist, else
+   `nix develop --command ...`). On non-Nix machines, run natively.
+1. **Register the source:**
+   - Run `autocrank source add <arxiv-id|https://...pdf|local.pdf> --id <slug> --citation "..."`.
+   - For PDFs without arXiv `.tex`, render target pages to PNG (`autocrank source render-page <slug> <pages> --dpi 180`)
+     and read them visually instead of trusting `pdftotext`.
+2. **Map shared notation & ambient setups:**
+   - Add reusable notation to workspace-root `conventions.toml` with `--source-notation` as the Rosetta Stone:
+     `autocrank convention add --shared <key> --symbol '$...$' --def '...' --source-notation '<paper symbol and section>'`
+   - Only if the paper introduces a multi-paragraph ambient construction needed across cards, create a `DEF` card:
+     `autocrank new-card <thread> "<clean prose title>" --kind definition`
+3. **Capture verbatim `SRC` excerpts (`library/excerpts/<slug>/*.md`):**
+   - Extract each cited theorem/proposition/lemma verbatim via single-quoted heredoc (`--stdin`), linking standing-assumption
+     excerpts with `--context` and root shared symbols with `--conv`:
+     ```bash
+     autocrank source add-excerpt <slug> "<Theorem/Prop title>" --pages "2" --context "<standing-notation-slug>" --conv "<shared-key>" --stdin <<'EOF'
+     Exact verbatim statement from the paper.
+
+     ## Notes
+
+     Notation bridge or usage reminder (unhashed; hidden from blind referees).
+     EOF
+     ```
+   - Exact theorem-environment matches on `OpenedTex` papers auto-verify with a content-hashed receipt; all other excerpts
+     stay `draft` / `ocr_unverified` for human PDF sign-off (`autocrank serve` or interactive terminal). Never self-verify!
+4. **Optional computational sanity survey (`EX`):**
+   - If helpful, add a `kind = "example"` card (`autocrank new-card <thread> "<title>" --kind example`) citing the `SRC`
+     excerpts (`sources = ["<slug>#<ex>"]`) with a runnable Python/Sage `sanity` script to verify small numerical cases.
+5. **Do NOT create `claim` cards for adopted background theorems:**
+   - Cite `sources = ["<slug>#<ex>"]` directly from your own new `claim` cards.
+   - If you later doubt a published result, flag it with `autocrank source suspect <slug> <ex>` (pauses downstream Frontier/Swarm)
+     and offer to audit it in a dedicated thread via `/autocrank-decompile`.
+"#
+}
+
 pub fn skill_decompile_md() -> &'static str {
     r#"---
 name: autocrank-decompile
-description: "Decompile a dense mathematics paper (PDF or arXiv source) into autocrank conventions with source_notation mappings, verbatim excerpts, atomic prose-titled claim cards, and runnable Lean 4 or Python falsification checks."
+description: "Decompile and audit a mathematics paper's own proofs line-by-line (PDF or arXiv source) in a dedicated thread with shared conventions, verbatim SRC excerpts, atomic prose-titled claim cards, and runnable Lean 4 or Python falsification checks."
 ---
 
-# Paper Decompilation (`autocrank`)
+# Paper Decompilation with Audit (`autocrank`)
 
-Use this skill when unpacking a dense theorem/lemma chain from a PDF or arXiv paper into
-atomic, Merkle-tracked claim cards with refactored notation and machine-checked evidence.
+Use this skill ONLY when explicitly auditing, re-proving, or formalizing a paper's own proofs
+(catching hidden assumptions, errata, or formalizing into Lean 4).
+If the user just wants to cite the paper's theorems as background facts, use `/autocrank-ingest` instead!
+
+## Dedicated-thread rule (important!)
+
+- **Auditing 1–2 isolated lemmas:** keeping them in the active thread is fine.
+- **Auditing 3+ lemmas/theorems from a single paper (or a full section/paper):** ALWAYS recommend and create
+  a **dedicated audit thread** first (`autocrank new-thread "<Paper short title> audit" --slug <slug>`).
+  Put shared notation in workspace-root `conventions.toml` (`--shared`) so your main research thread can depend on
+  audited cards cleanly via cross-thread `deps = ["<audit-thread>/<card>"]` without cluttering its Crank Board.
 
 ## Steps
 
@@ -235,29 +308,24 @@ atomic, Merkle-tracked claim cards with refactored notation and machine-checked 
      `autocrank source render-page <slug> <page-or-range> --dpi 180`
    - Visually inspect the rendered PNGs directly. Never trust `pdftotext` alone for subscripts, accents, or commutative diagrams.
 2. **Build the notation Rosetta stone (`conventions.toml`):**
-   - If the paper's notation is overloaded or hard to read, introduce clean canonical symbols in `conventions.toml`
-     and record the paper's original symbol via `--source-notation`:
-     `autocrank convention add <thread> <key> --symbol '$...$' --def '...' --source-notation '<paper symbol and section>'`
+   - Put cross-thread symbols in workspace-root `conventions.toml` (`autocrank convention add --shared ... --source-notation '...'`);
+     put audit-local notation in `threads/<audit-thread>/conventions.toml`.
    - Keep definitions crisp and verify KaTeX syntax (avoid invalid brace-less superscripts like `\,^{(x)}`; use `\,{}^{(x)}`).
-3. **Capture verbatim load-bearing excerpts:**
+3. **Capture verbatim `SRC` excerpts for every cited/audited statement:**
    - Always use `--stdin` with a single-quoted heredoc so TeX escapes (`\beta`, `\tau`, `\rho`) are never mangled:
      ```bash
-     autocrank source add-excerpt <slug> "<Section & lemma title>" --pages "77-83" --stdin <<'EOF'
+     autocrank source add-excerpt <slug> "<Section & lemma title>" --pages "77-83" --context "<prereq-slug>" --conv "<shared-key>" --stdin <<'EOF'
      ...
      EOF
      ```
-   - Leave new or edited excerpts in `draft` / `ocr_unverified` status and pause for the repository owner to confirm them against the source PDF (via `autocrank serve` or an interactive terminal). Never run `autocrank source verify-excerpt` or set `status = "verified"` yourself.
-4. **Split into atomic, prose-titled cards (choose Reference Import vs Decompile to Audit):**
-   - **Reference import (default when adopting published/background literature to build new results on top of):**
-     - `autocrank new-card <thread> "<clean prose title>" --kind definition` for adopted setups/objects
-     - `autocrank new-card <thread> "<clean prose title>" --kind reference` for adopted external theorems/lemmas taken as given (no `## Proof`, never enters `Needs referee` or `autocrank next`, zero referee token burn)
-     - Only create `kind = "claim"` cards for the **new** lemmas/theorems this project is proving.
-   - **Decompile to audit (when explicitly auditing, verifying, or formalizing a paper's own proofs line by line):**
-     - `autocrank new-card <thread> "<clean prose title>" --kind definition` for setups/constructions
-     - `autocrank new-card <thread> "<clean prose title>"` (default `claim`) for theorems/lemmas you are auditing/proving
-     - `autocrank new-card <thread> "<clean prose title>" --kind example` for worked computations/toy models
+   - Earlier sections you trust without auditing stay **ONLY as `SRC` excerpts** (cite via `sources = ["<slug>#<ex>"]`).
+   - Never run `autocrank source verify-excerpt` or set `status = "verified"` yourself.
+4. **Split ONLY the audited proofs into atomic, prose-titled cards:**
+   - `autocrank new-card <thread> "<clean prose title>" --kind definition` for setups/constructions
+   - `autocrank new-card <thread> "<clean prose title>"` (default `claim`) for each lemma/theorem whose proof you are auditing
+   - `autocrank new-card <thread> "<clean prose title>" --kind example` for worked computations/toy models
    - Keep titles readable in plain prose (no raw ASCII TeX clutter in titles); put exact formulas in `## Statement` / `## Definition` / `## Example` and `## Proof`.
-   - Wire local or cross-thread dependencies (`other-thread/card`), excerpts, and conventions using `autocrank link <thread> <card> --dep ... --source <slug>#<excerpt> --conv ...`.
+   - Wire dependencies, excerpts, and conventions using `autocrank link <thread> <card> --dep ... --source <slug>#<excerpt> --conv ...`.
    - Lock fixed theorem statements against silent drift with `autocrank lock-statement <thread> <card>`.
 5. **Bind computational falsification and/or formal Lean 4 checks:**
    - Write a fast Python script under `threads/<thread>/checks/` (`kind = "falsification"`) that tests the exact formula on
@@ -266,8 +334,9 @@ atomic, Merkle-tracked claim cards with refactored notation and machine-checked 
      `kind = "formal_proof"`) with zero `sorry`/`admit`/custom axioms.
    - Run `autocrank run-check <thread> <claim>` and `autocrank check` to record receipts and verify DAG integrity.
 6. **Log paper errata explicitly:**
-   - If a formula in the printed paper has a typo or silent re-indexing, prove the discrepancy via counterexample or Lean witness
-     and document the exact page/line discrepancy in the claim's `## Notes` (unhashed) and `routes.toml` if relevant.
+   - If a formula in the printed paper has a typo or silent re-indexing, prove the discrepancy via counterexample or Lean witness,
+     flag the `SRC` excerpt (`autocrank source suspect <slug> <ex>`), and document the exact page/line discrepancy in `## Notes`
+     and `routes.toml`.
 "#
 }
 
@@ -465,7 +534,76 @@ fn is_excerpt_path(rel: &Path) -> bool {
         && matches!(comps.next(), Some(Component::Normal(b)) if b == "excerpts")
 }
 
-fn text_sets_verified_status(text: &str) -> bool {
+fn is_library_index_path(rel: &Path) -> bool {
+    let mut comps = rel.components();
+    matches!(comps.next(), Some(Component::Normal(a)) if a == "library")
+        && matches!(comps.next(), Some(Component::Normal(b)) if b == "index.toml")
+        && comps.next().is_none()
+}
+
+fn is_card_path(rel: &Path) -> bool {
+    let comps: Vec<_> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    comps.len() == 4 && comps[0] == "threads" && comps[2] == "cards" && comps[3].ends_with(".md")
+}
+
+/// Simulate applying a Claude `Write` / `Edit` / `MultiEdit` payload onto `existing_disk`
+/// so we can inspect the real resulting TOML frontmatter (catching Unicode escapes, multiline
+/// TOML strings, and surgical `"draft" -> "verified"` replacements!).
+fn simulate_claude_edit(v: &Value, existing_disk: Option<&str>) -> Option<String> {
+    let ti = v.get("tool_input")?;
+    if let Some(content) = ti.get("content").and_then(|x| x.as_str()) {
+        return Some(content.to_string());
+    }
+    let mut text = existing_disk?.to_string();
+    if let (Some(old_s), Some(new_s)) = (
+        ti.get("old_string").and_then(|x| x.as_str()),
+        ti.get("new_string").and_then(|x| x.as_str()),
+    ) {
+        let replace_all = ti
+            .get("replace_all")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        if replace_all {
+            text = text.replace(old_s, new_s);
+        } else {
+            text = text.replacen(old_s, new_s, 1);
+        }
+        return Some(text);
+    }
+    if let Some(edits) = ti.get("edits").and_then(|x| x.as_array()) {
+        for e in edits {
+            if let (Some(old_s), Some(new_s)) = (
+                e.get("old_string").and_then(|x| x.as_str()),
+                e.get("new_string").and_then(|x| x.as_str()),
+            ) {
+                let replace_all = e
+                    .get("replace_all")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                if replace_all {
+                    text = text.replace(old_s, new_s);
+                } else {
+                    text = text.replacen(old_s, new_s, 1);
+                }
+            }
+        }
+        return Some(text);
+    }
+    None
+}
+
+fn text_sets_verified_status_raw(text: &str) -> bool {
+    if let Ok(doc) = crate::library::parse_excerpt_doc(text)
+        && doc.frontmatter.status == ExcerptStatus::Verified
+    {
+        return true;
+    }
     text.lines().any(|line| {
         if let Some((lhs, rhs)) = line.split_once('=') {
             let key = lhs.trim();
@@ -482,28 +620,142 @@ fn text_sets_verified_status(text: &str) -> bool {
     })
 }
 
-fn edit_payload_sets_verified_status(v: &Value) -> bool {
+fn check_pre_excerpt_edit_violation(v: &Value, abs_target: &Path) -> Option<String> {
+    let existing = fs::read_to_string(abs_target).ok();
+    let before_doc = existing
+        .as_deref()
+        .and_then(|raw| crate::library::parse_excerpt_doc(raw).ok());
+    if let Some(simulated) = simulate_claude_edit(v, existing.as_deref()) {
+        if let Ok(after_doc) = crate::library::parse_excerpt_doc(&simulated) {
+            if before_doc.as_ref().is_some_and(|b| b.frontmatter.suspect)
+                && !after_doc.frontmatter.suspect
+            {
+                return Some(
+                    "Blocked by autocrank hook: clearing `suspect = true` on a library excerpt is human-only (`autocrank source suspect --clear` in an interactive terminal or `autocrank serve`).\n".to_string(),
+                );
+            }
+            if before_doc
+                .as_ref()
+                .is_some_and(|b| b.frontmatter.status == ExcerptStatus::Verified)
+                && after_doc.frontmatter.status == ExcerptStatus::Verified
+                && let Some(ref bdoc) = before_doc
+                && crate::library::excerpt_body_hash(&bdoc.verbatim_body)
+                    != crate::library::excerpt_body_hash(&after_doc.verbatim_body)
+            {
+                return Some(
+                    "Blocked by autocrank hook: do not edit the verbatim statement of an already-verified excerpt while leaving `status = \"verified\"`. Demote to `status = \"draft\"` for human re-verification (or put working remarks under `## Notes`).\n".to_string(),
+                );
+            }
+            let was_verified = before_doc
+                .as_ref()
+                .is_some_and(|b| b.frontmatter.status == ExcerptStatus::Verified);
+            if after_doc.frontmatter.status == ExcerptStatus::Verified && !was_verified {
+                return Some(
+                    "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`; leave the excerpt as `draft`/`ocr_unverified` and pause for the repository owner.\n".to_string(),
+                );
+            }
+            return None;
+        }
+        if text_sets_verified_status_raw(&simulated) {
+            return Some(
+                "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`.\n".to_string(),
+            );
+        }
+    }
+    // Fallback check on payload fragments when existing file isn't available yet
     if let Some(ti) = v.get("tool_input") {
         for key in ["content", "new_string"] {
             if ti
                 .get(key)
                 .and_then(|x| x.as_str())
-                .is_some_and(text_sets_verified_status)
+                .is_some_and(text_sets_verified_status_raw)
             {
-                return true;
+                return Some(
+                    "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`.\n".to_string(),
+                );
             }
         }
         if let Some(edits) = ti.get("edits").and_then(|x| x.as_array())
             && edits.iter().any(|e| {
                 e.get("new_string")
                     .and_then(|x| x.as_str())
-                    .is_some_and(text_sets_verified_status)
+                    .is_some_and(text_sets_verified_status_raw)
             })
         {
-            return true;
+            return Some(
+                "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`.\n".to_string(),
+            );
         }
     }
-    false
+    None
+}
+
+fn check_pre_index_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
+    let existing = fs::read_to_string(abs_target).ok()?;
+    let old_idx: LibraryIndex = toml::from_str(&existing).ok()?;
+    let simulated = simulate_claude_edit(v, Some(&existing))?;
+    let new_idx: LibraryIndex = toml::from_str(&simulated).ok()?;
+    for (sid, old_src) in &old_idx.sources {
+        if let Some(new_src) = new_idx.sources.get(sid)
+            && old_src.provenance.is_tainted()
+            && !new_src.provenance.is_tainted()
+        {
+            return Some(format!(
+                "Blocked by autocrank hook: do not upgrade `{sid}` provenance from `{}` to `{}` by editing `library/index.toml`. Use `autocrank source add` / `attach`.\n",
+                old_src.provenance.label(),
+                new_src.provenance.label()
+            ));
+        }
+    }
+    None
+}
+
+fn check_pre_card_kind_violation(v: &Value, abs_target: &Path) -> Option<String> {
+    let existing = fs::read_to_string(abs_target).ok()?;
+    let (old_fm, _) = crate::workspace::split_frontmatter(&existing).ok()?;
+    let simulated = simulate_claude_edit(v, Some(&existing))?;
+    if let Ok((new_fm, _)) = crate::workspace::split_frontmatter(&simulated)
+        && old_fm.kind == CardKind::Claim
+        && new_fm.kind != CardKind::Claim
+    {
+        return Some(format!(
+            "Blocked by autocrank hook: do not downgrade existing `claim` card `{}` to `kind = \"{}\"` (ask the user or archive/supersede it explicitly).\n",
+            old_fm.title,
+            new_fm.kind.label()
+        ));
+    }
+    None
+}
+
+fn check_post_excerpt_integrity(ws_root: &Path, rel: &Path) -> Option<String> {
+    if !is_excerpt_path(rel) {
+        return None;
+    }
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let rest = rel_str.strip_prefix("library/excerpts/")?;
+    let (src_id, fname) = rest.split_once('/')?;
+    let ex_slug = fname.strip_suffix(".md")?;
+    let lib = crate::library::load_library(ws_root);
+    let doc = lib.excerpts.get(src_id)?.get(ex_slug)?;
+    if doc.frontmatter.status == ExcerptStatus::Verified {
+        if lib.is_excerpt_receipt_stale(src_id, ex_slug) {
+            return Some(format!(
+                "ERROR (autocrank hook): `{rel_str}` has `status = \"verified\"`, but its verbatim text no longer matches `.evidence/_excerpts/{src_id}/{ex_slug}.json`. Demote to `draft` for human re-verification or move remarks under `## Notes`."
+            ));
+        }
+        let has_receipt = lib
+            .excerpt_receipts
+            .get(src_id)
+            .is_some_and(|m| m.contains_key(ex_slug));
+        if !has_receipt
+            && !crate::library::excerpt_matches_source_tex(ws_root, src_id, &doc.verbatim_body)
+        {
+            return Some(format!(
+                "ERROR (autocrank hook): `{rel_str}` was written with `status = \"verified\"` without a human verification receipt in `.evidence/_excerpts/`. Excerpt verification is human-only: set `status = \"draft\"` or `\"ocr_unverified\"` instead."
+            ));
+        }
+    }
+    None
 }
 
 fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
@@ -512,6 +764,20 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
         return Some(
             "Blocked by autocrank hook: `autocrank source verify-excerpt` is human-only. Leave new excerpts as `draft` or `ocr_unverified` and pause for the repository owner to verify them against the source PDF.\n",
         );
+    }
+    if low.contains("autocrank") && low.contains("suspect") && low.contains("--clear") {
+        return Some(
+            "Blocked by autocrank hook: `autocrank source suspect --clear` is human-only. Leave suspect flags for the repository owner to clear in an interactive terminal or `autocrank serve`.\n",
+        );
+    }
+    // Block `autocrank verify <thread> <claim>` (human-only sign-off), while allowing `manuscript verify`.
+    let tokens: Vec<&str> = low.split_whitespace().collect();
+    for win in tokens.windows(2) {
+        if (win[0] == "autocrank" || win[0].ends_with("/autocrank")) && win[1] == "verify" {
+            return Some(
+                "Blocked by autocrank hook: `autocrank verify` (human sign-off) is human-only. Run `autocrank referee run` for blind auditing and leave human sign-off to the repository owner.\n",
+            );
+        }
     }
     if low.contains("library/excerpts") && low.contains("verified") {
         return Some(
@@ -668,11 +934,29 @@ pub fn evaluate_hook(
                     stdout: String::new(),
                     stderr: "Blocked by autocrank hook: never edit `.evidence/` directly. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n".to_string(),
                 }
-            } else if is_excerpt_path(&rel) && edit_payload_sets_verified_status(&parsed) {
+            } else if is_excerpt_path(&rel)
+                && let Some(err) = check_pre_excerpt_edit_violation(&parsed, &abs_target)
+            {
                 HookOutcome {
                     exit_code: 2,
                     stdout: String::new(),
-                    stderr: "Blocked by autocrank hook: excerpt verification is human-only. Do not set `status = \"verified\"` in `library/excerpts/`; leave the excerpt as `draft`/`ocr_unverified` and pause for the repository owner.\n".to_string(),
+                    stderr: err,
+                }
+            } else if is_library_index_path(&rel)
+                && let Some(err) = check_pre_index_provenance_violation(&parsed, &abs_target)
+            {
+                HookOutcome {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: err,
+                }
+            } else if is_card_path(&rel)
+                && let Some(err) = check_pre_card_kind_violation(&parsed, &abs_target)
+            {
+                HookOutcome {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: err,
                 }
             } else {
                 ok_noop(event)
@@ -682,7 +966,10 @@ pub fn evaluate_hook(
             if !is_checked_workspace_path(&rel) {
                 return ok_noop(event);
             }
-            let errs = collect_check_errors(&ws_root, &rel);
+            let mut errs = collect_check_errors(&ws_root, &rel);
+            if let Some(ex_err) = check_post_excerpt_integrity(&ws_root, &rel) {
+                errs.insert(0, ex_err);
+            }
             if errs.is_empty() {
                 ok_noop(event)
             } else {
@@ -714,7 +1001,10 @@ pub fn evaluate_hook(
             if !is_checked_workspace_path(&rel) {
                 return ok_noop(event);
             }
-            let errs = collect_check_errors(&ws_root, &rel);
+            let mut errs = collect_check_errors(&ws_root, &rel);
+            if let Some(ex_err) = check_post_excerpt_integrity(&ws_root, &rel) {
+                errs.insert(0, ex_err);
+            }
             if errs.is_empty() {
                 ok_noop(event)
             } else {
@@ -755,10 +1045,12 @@ mod tests {
             "CLAUDE.md",
             ".claude/settings.json",
             ".claude/skills/autocrank-orient/SKILL.md",
+            ".claude/skills/autocrank-ingest/SKILL.md",
             ".claude/skills/autocrank-decompile/SKILL.md",
             ".claude/skills/autocrank-referee/SKILL.md",
             ".agents/hooks.json",
             ".agents/skills/autocrank-orient/SKILL.md",
+            ".agents/skills/autocrank-ingest/SKILL.md",
             ".agents/skills/autocrank-decompile/SKILL.md",
             ".agents/skills/autocrank-referee/SKILL.md",
         ] {
@@ -789,9 +1081,11 @@ mod tests {
         // Every SKILL.md has valid single-line YAML frontmatter (`name:` + quoted `description:`)
         for rel in [
             ".claude/skills/autocrank-orient/SKILL.md",
+            ".claude/skills/autocrank-ingest/SKILL.md",
             ".claude/skills/autocrank-decompile/SKILL.md",
             ".claude/skills/autocrank-referee/SKILL.md",
             ".agents/skills/autocrank-orient/SKILL.md",
+            ".agents/skills/autocrank-ingest/SKILL.md",
             ".agents/skills/autocrank-decompile/SKILL.md",
             ".agents/skills/autocrank-referee/SKILL.md",
         ] {
@@ -813,18 +1107,18 @@ mod tests {
         fs::write(dir.path().join("AGENTS.md"), "custom instructions\n").unwrap();
         let rep1 = write_harness_files(dir.path(), "demo-proj", false).unwrap();
         assert!(rep1.written.is_empty());
-        assert_eq!(rep1.skipped.len(), 10);
+        assert_eq!(rep1.skipped.len(), 12);
         assert_eq!(
             fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(),
             "custom instructions\n"
         );
 
         let rep2 = write_harness_files(dir.path(), "demo-proj", true).unwrap();
-        assert_eq!(rep2.written.len(), 10);
+        assert_eq!(rep2.written.len(), 12);
         assert!(
             fs::read_to_string(dir.path().join("AGENTS.md"))
                 .unwrap()
-                .contains("Paper Decompilation")
+                .contains("Literature Ingest")
         );
     }
 
@@ -963,5 +1257,141 @@ mod tests {
         .to_string();
         let r_brok = evaluate_hook(EditHookEvent::ClaudePreBash, &bash_read_ok, root);
         assert_eq!(r_brok.exit_code, 0);
+
+        // 7. ClaudePreBash blocks `autocrank verify` and `autocrank source suspect --clear` (allows `manuscript verify` & flagging suspect)
+        let bash_card_verify = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "command": "autocrank verify main c1 --note ok" }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePreBash, &bash_card_verify, root).exit_code,
+            2
+        );
+        let bash_ms_verify = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "command": "autocrank manuscript verify main notes/paper.tex" }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePreBash, &bash_ms_verify, root).exit_code,
+            0
+        );
+        let bash_suspect_clear = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "command": "autocrank source suspect kott5 lem-1 --clear" }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePreBash, &bash_suspect_clear, root).exit_code,
+            2
+        );
+        let bash_suspect_flag = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "command": "autocrank source suspect kott5 lem-1" }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePreBash, &bash_suspect_flag, root).exit_code,
+            0
+        );
+
+        // 8. ClaudePre catches surgical "draft" -> "verified", unicode escapes, suspect clearing,
+        //    post-verification body tamper, provenance laundering, and claim -> definition downgrade!
+        fs::create_dir_all(root.join("library/excerpts/kott5")).unwrap();
+        let ex_file = root.join("library/excerpts/kott5/lem-1.md");
+        fs::write(
+            &ex_file,
+            "+++\ntitle = \"Lem 1\"\nstatus = \"draft\"\nsuspect = true\n+++\n\nStatement A.\n",
+        )
+        .unwrap();
+        let surgical_verify = serde_json::json!({
+            "cwd": root,
+            "tool_input": {
+                "file_path": ex_file,
+                "old_string": "\"draft\"",
+                "new_string": "\"ver\\u0069fied\""
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePre, &surgical_verify, root).exit_code,
+            2
+        );
+        let clear_suspect_edit = serde_json::json!({
+            "cwd": root,
+            "tool_input": {
+                "file_path": ex_file,
+                "old_string": "suspect = true",
+                "new_string": "suspect = false"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePre, &clear_suspect_edit, root).exit_code,
+            2
+        );
+
+        // AgyPost catches forged on-disk `status = "verified"` without receipt!
+        fs::write(
+            &ex_file,
+            "+++\ntitle = \"Lem 1\"\nstatus = \"verified\"\n+++\n\nStatement A.\n",
+        )
+        .unwrap();
+        let agy_forged_ex = serde_json::json!({
+            "cwd": root,
+            "toolCall": { "name": "edit_file", "args": { "Path": ex_file } }
+        })
+        .to_string();
+        let r_agy_ex = evaluate_hook(EditHookEvent::AgyPost, &agy_forged_ex, root);
+        let agy_ex_json: Value = serde_json::from_str(&r_agy_ex.stdout).unwrap();
+        assert!(
+            agy_ex_json["overwriteResult"]
+                .as_str()
+                .unwrap()
+                .contains("human-only")
+        );
+
+        // ClaudePre blocks downgrading an existing `claim` card into `definition`
+        let c1_file = root.join("threads/main/cards/c1.md");
+        fs::write(
+            &c1_file,
+            "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nX.\n\n## Proof\n\nY.\n",
+        )
+        .unwrap();
+        let downgrade_edit = serde_json::json!({
+            "cwd": root,
+            "tool_input": {
+                "file_path": c1_file,
+                "old_string": "title = \"Claim 1\"",
+                "new_string": "title = \"Claim 1\"\nkind = \"definition\""
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePre, &downgrade_edit, root).exit_code,
+            2
+        );
+
+        // ClaudePre blocks laundering provenance in `library/index.toml`
+        let idx_file = root.join("library/index.toml");
+        fs::write(
+            &idx_file,
+            "[sources.kott5]\ncitation = \"Kottwitz\"\nprovenance = \"scanned_pdf\"\n",
+        )
+        .unwrap();
+        let launder_prov = serde_json::json!({
+            "cwd": root,
+            "tool_input": {
+                "file_path": idx_file,
+                "old_string": "provenance = \"scanned_pdf\"",
+                "new_string": "provenance = \"local_pdf\""
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePre, &launder_prov, root).exit_code,
+            2
+        );
     }
 }
