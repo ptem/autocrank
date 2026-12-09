@@ -6,7 +6,7 @@
 
 Everything lives in plain Markdown, TOML, and code files inside a normal Git repo. There is no hosted backend, no database, and no Node runtime. The tool builds as one Rust binary and bundles HTMX and KaTeX offline.
 
-![autocrank workbench in Balmer dark mode showing a Kottwitz cohomology card, Lean 4 and Python checks, statement lock, and upstream blockers](./images/workbench-balmer-dark.png)
+![autocrank workbench in dark mode showing a Kottwitz cohomology card, Lean 4 and Python checks, statement lock, and upstream blockers](./images/workbench-balmer-dark.png)
 
 ## The mental model in 60 seconds
 

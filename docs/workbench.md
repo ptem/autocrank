@@ -84,7 +84,7 @@ Click **Stats** next to **Settings** in the top-right corner (`/stats`, local mo
 - **Driver & token ledger:** raw token totals (`Input`, `Cache write`, `Cache read` with `% of prompt`, `Output`), run/request counts, `p50`/average wall time, and a per-`(Task, Model, Effort)` breakdown from gitignored `.ledger/runs/`, plus a collapsible **Recent runs** log below the share frame.
 - **One-click copy:** **Copy Markdown** and **Copy JSON** always include the full advanced breakdown (check counts by `formal_proof` / `falsification` / `sanity`, multi-pass referee depth, waived gaps, conventions/routes/library provenance, latency percentiles, and per-card hotspots) ready for GitHub, Discord, or notes.
 
-![Stats pane in Balmer dark mode showing All threads vs This thread scope toggle, Summary vs Detailed toggle, Copy Markdown and Copy JSON buttons, epistemic progress KPIs, and per-model token ledger breakdown](./images/stats-share.png)
+![Stats pane in dark mode showing All threads vs This thread scope toggle, Summary vs Detailed toggle, Copy Markdown and Copy JSON buttons, epistemic progress KPIs, and per-model token ledger breakdown](./images/stats-share.png)
 
 ## Settings & Themes (`/settings`)
 
@@ -95,11 +95,12 @@ Click **Settings** in the top-right corner to configure preferences without hand
 - **Active thread (`thread.toml`):** thread title, research question, verification mode, and per-thread runner overrides.
 - **Environment & Nix:** read-only diagnostics of detected CLIs, math runners, PDF tools, and `flake.nix` tool keys.
 
-![Settings page in Balmer dark mode showing Global vs This repo local overrides, driver defaults, dev and referee reasoning effort controls, theme, color scheme, and preview text width](./images/settings-local.png)
+![Settings page in dark mode showing Global vs This repo local overrides, driver defaults, dev and referee reasoning effort controls, unattended worker permissions, theme, color scheme, and preview text width](./images/settings-local.png)
 
-`autocrank` ships with two themes, both supporting `System`, `Dark`, and `Light` color schemes:
+`autocrank` ships with two built-in themes plus a custom hex palette, all supporting `System`, `Dark`, and `Light` color schemes:
 
 - **`Default`** — neutral slate and paper tones.
 - **`Balmer`** — high-contrast obsidian/quartz optical bench built around the four visible Hydrogen Balmer emission lines (`H-α 656.3nm #ff0000`, `H-β 486.1nm #00efff`, `H-γ 434.1nm #2800ff`, `H-δ 410.1nm #7d00db`), with a `2px` first-order diffraction hairline across the top edge.
+- **`Custom (Hex)`** — pick your own primary, secondary, and semantic accent hex codes in `/settings`.
 
 ![Workbench in Balmer light mode on quartz white with wide KaTeX preview, Audit right rail, Lean 4 and Python checks, and high-contrast blue, cyan, and violet spectral accents](./images/workbench-balmer-light.png)

@@ -108,7 +108,7 @@ autocrank serve
 
 Collaborators do **not** need to memorize `git add`, `git pull`, `git rebase`, or `git push`. After one-time GitHub login (`gh auth login` or SSH key), open the **Sync** tab (`/sync`) in the browser workbench and click **Sync now** — or run `autocrank sync` in the terminal — before starting work and after finishing a card or check.
 
-![Team Sync page in Balmer dark mode after clicking Sync now, showing the flush status bar, clickable math changelog with new cards, Stale transitions, referee pass upgrades, missing local PDF fetch button, and Local vs. Upstream split panes](./images/sync-changelog.png)
+![Team Sync page in dark mode after clicking Sync now, showing the flush status bar, clickable math changelog with new cards, Stale transitions, referee pass upgrades, missing local PDF fetch button, and Local vs. Upstream split panes](./images/sync-changelog.png)
 
 ### Reading the `/sync` page
 
