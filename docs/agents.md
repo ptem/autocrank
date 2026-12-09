@@ -141,7 +141,7 @@ stdin_prompt = true
 
 [drivers.agy-cli]
 kind = "cli"
-cmd = ["agy", "-p"]
+cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json"]
 stdin_prompt = true
 
 [drivers.gemini-cli]
@@ -176,13 +176,68 @@ model = "qwen2.5:32b"
 max_tokens = 4096
 ```
 
-Unattended `cook` runs inside an isolated git worktree under `.autocrank-worktrees/`, enforces a per-step timeout, uses the pre-packed scoped `fix` prompt on `RefereeGap` (passing `--strict-mcp-config` on `claude-code` dev runs while keeping core tools and prompt caching enabled), runs bound checks plus a locked-down fresh-context referee after every step, blocks both `.evidence/` tampering and excerpt self-verification, warns on out-of-scope stray files, and stops early if consecutive steps make no progress:
+Unattended `cook` and Board **Swarm** run inside isolated git worktrees under `.autocrank-worktrees/`, enforce a per-step timeout, use the pre-packed scoped `fix` prompt on `RefereeGap`, run bound checks plus a locked-down fresh-context referee after every step, block both `.evidence/` tampering and excerpt self-verification, keep out-of-scope stray files unstaged, and stop early if consecutive steps make no progress:
 
 ```bash
 autocrank cook --thread main --max-steps 4 \
   --dev-driver claude-code --dev-effort high \
   --referee-driver codex-cli --referee-effort high
 ```
+
+### CLI permissions, what each mode needs, and how to manage them
+
+Different `autocrank` operations need very different levels of CLI access:
+
+| Operation | Needs file writes or shell? | Opt-in required? | What `autocrank` passes |
+| --- | --- | --- | --- |
+| **Interactive chat** (`next`, `context`, `run-check`, `link`, etc.) | Handled by your own CLI session | No | Nothing — your normal interactive CLI permissions apply. |
+| **Blind referee** (`referee run`, Board **Run referee**, `cook`/`swarm` referee step) | **No** (read-only audit) | No | `claude`: `-p --tools "" --strict-mcp-config --disable-slash-commands --setting-sources "" --output-format json --no-session-persistence` + `DISABLE_PROMPT_CACHING=1`<br>`codex`: `--sandbox read-only`<br>`agy`: `--input-format stream-json --output-format stream-json --disable-slash-commands`<br>`gemini`: `--output-format json` |
+| **Unattended Dev worker** (`autocrank cook`, Board **Swarm** dev/fix step) | **Yes** (edits cards/checks and runs verification scripts headless) | **Yes** (local opt-in; off by default) | See table below. |
+
+Headless Dev workers have no interactive terminal to answer approval prompts — without an explicit permission flag, non-interactive CLIs either deny `Edit`/`Write`/`Bash` or stay read-only. When you opt in for a workspace, `autocrank` injects the permission flag for the chosen built-in CLI:
+
+| Driver | Auto-injected Dev flag | What it allows | Isolation boundary |
+| --- | --- | --- | --- |
+| `claude-code` | `claude --dangerously-skip-permissions` (plus `-p --strict-mcp-config --output-format stream-json --verbose`) | File edits and shell commands (`python3`, `lean`, `sage`, `gp`, `autocrank run-check`) without interactive prompts | Isolated git worktree protects your main branch and `.evidence/`, **not** the host filesystem or network. Runs shell commands as your local OS user. |
+| `agy-cli` | `agy --dangerously-skip-permissions` (plus `--input-format stream-json --output-format stream-json`) | File edits and shell commands without interactive prompts | Isolated git worktree only; shell commands run as your local OS user. |
+| `codex-cli` | `codex --sandbox workspace-write` | File edits and commands inside the worktree | OS-enforced workspace-write sandbox (Landlock/Seatbelt) plus isolated git worktree. |
+| `gemini-cli` | `gemini --approval-mode yolo` | File edits and shell commands without interactive prompts | Isolated git worktree only (unless you also configure `--sandbox` in `drivers.toml`). |
+
+#### Your options for managing permissions
+
+1. **Per-workspace first-time opt-in (default):** Unattended Dev permissions start **off** (`allow_unattended_workers = false`). The first time you run Swarm or Cook in a repository, `autocrank` shows the exact flag for the selected driver and asks you to opt in:
+   - **Web UI (Swarm modal / Cook page):** check the inline consent box; submitting saves `allow_unattended_workers = true` to gitignored `.autocrank/local.toml`.
+   - **CLI (`autocrank cook`):** answer `[y/N]` once on an interactive terminal, or pass `--allow-unattended` once in non-interactive shells.
+   - Consent is **never** read from committed `project.toml`, so cloning someone else's repository cannot pre-enable unattended shell execution on your machine.
+2. **Global opt-in or per-repo revoke in `/settings`:** Open `/settings?section=local` and use **Unattended Cook / Swarm worker permissions**:
+   - Under **Global (`~/.config`)** (`~/.config/autocrank/settings.toml`), switch to **Allow automatically** if you want all workspaces on this machine opted in.
+   - Under **This repo (`.autocrank`)** (`.autocrank/local.toml`), allow a single repo or set **Require opt-in** to override a global opt-in and block unattended workers for an untrusted repo.
+3. **Narrower custom permissions in `drivers.toml`:** If you do not want `--dangerously-skip-permissions` or `--approval-mode yolo`, configure your own permission flags in `~/.config/autocrank/drivers.toml` or gitignored repo `drivers.toml`. When `autocrank` sees an explicit permission flag on a driver (`--permission-mode`, `--allowedTools`/`--allowed-tools`, `--mode`, `--sandbox`/`-s`, `--approval-mode`, `--yolo`/`-y`), it leaves your flags intact, does **not** inject its default flag, and does not prompt for the default override:
+
+```toml
+# Example: restrict Claude Code workers to file tools + specific math runners
+[drivers.claude-code]
+kind = "cli"
+cmd = [
+  "claude", "-p",
+  "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(python3 *),Bash(lean *),Bash(autocrank *)"
+]
+stdin_prompt = true
+
+# Example: run Antigravity workers in a specific execution mode
+[drivers.agy-cli]
+kind = "cli"
+cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "accept-edits"]
+stdin_prompt = true
+
+# Example: add OS sandboxing alongside Gemini headless approvals
+[drivers.gemini-cli]
+kind = "cli"
+cmd = ["gemini", "-p", "", "--approval-mode", "yolo", "--sandbox"]
+stdin_prompt = true
+```
+
+4. **Skip unattended workers completely:** You never have to enable `allow_unattended_workers` to use `autocrank`. Running `autocrank next`, `autocrank context`, `autocrank run-check`, and `autocrank referee run` (CLI or Web **Run referee**) works with zero unattended write/shell permissions.
 
 Every driver invocation (`referee run`, web referee, `cook`, `manuscript verify`) writes a compact JSON record under gitignored `.ledger/runs/` containing raw per-request token counts (`input`, `cache_write`, `cache_read`, `output`), latency, model, effort, and outcome. Inspect totals grouped by `(task_type, model, effort)` anytime:
 

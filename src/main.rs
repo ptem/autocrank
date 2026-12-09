@@ -286,6 +286,9 @@ enum Commands {
         /// Reasoning effort for referee steps: low | medium | high | max
         #[arg(long)]
         referee_effort: Option<String>,
+        /// Grant one-time workspace consent for unattended worker tool permissions (saved to .autocrank/local.toml)
+        #[arg(long)]
+        allow_unattended: bool,
     },
     /// Manage repo-wide reference library, arXiv TeX/PDF fetches, excerpts, and search
     Source {
@@ -1705,6 +1708,7 @@ async fn main() -> Result<()> {
             referee_model,
             dev_effort,
             referee_effort,
+            allow_unattended,
         } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
@@ -1715,6 +1719,41 @@ async fn main() -> Result<()> {
             let ref_d = referee_driver
                 .or(eff.default_referee_driver)
                 .unwrap_or_else(|| "claude-code".into());
+            let drivers = load_drivers(&root)?;
+            if let Some(dev_cfg) = drivers.drivers.get(&dev)
+                && let Some(flag_desc) =
+                    crate::drivers::dev_driver_unattended_flag_description(dev_cfg)
+                && !eff.allow_unattended_workers
+            {
+                if allow_unattended {
+                    let saved = crate::settings::grant_repo_unattended_workers(&root)?;
+                    eprintln!(
+                        "Enabled unattended worker permissions (`{flag_desc}`) in {}",
+                        saved.display()
+                    );
+                } else if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                    eprint!(
+                        "Unattended cook passes `{flag_desc}` inside an isolated git worktree so the agent can edit cards and run checks without prompts.\nAllow unattended worker permissions for this workspace and save to .autocrank/local.toml? [y/N] "
+                    );
+                    let _ = std::io::stderr().flush();
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    let ans = answer.trim().to_ascii_lowercase();
+                    if ans == "y" || ans == "yes" {
+                        let saved = crate::settings::grant_repo_unattended_workers(&root)?;
+                        eprintln!(
+                            "Saved unattended worker consent in {} (change anytime in /settings).",
+                            saved.display()
+                        );
+                    } else {
+                        bail!("Aborted: unattended worker permissions were not granted.");
+                    }
+                } else {
+                    bail!(
+                        "Unattended worker permissions are not enabled for this workspace (`{flag_desc}`). Pass `--allow-unattended` once to opt in and save to .autocrank/local.toml, or enable it in /settings."
+                    );
+                }
+            }
             let dev_eff = match dev_effort.as_deref() {
                 Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
                     anyhow!(

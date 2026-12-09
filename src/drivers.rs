@@ -155,6 +155,62 @@ fn insert_before_trailing_dash(args: &mut Vec<String>, extra: &[String]) {
     }
 }
 
+/// Returns a concise description of the non-interactive permission flag `autocrank` will inject
+/// for `cfg` in `DriverRole::Dev` mode, or `None` when the driver does not receive an auto-injected
+/// permission flag (HTTP APIs, generic/custom scripts, or CLIs where the user already pinned
+/// explicit permission flags in `drivers.toml`).
+pub fn dev_driver_unattended_flag_description(cfg: &DriverConfig) -> Option<&'static str> {
+    let DriverConfig::Cli { cmd, .. } = cfg else {
+        return None;
+    };
+    let (bin, base_args) = cmd.split_first()?;
+    let args: Vec<String> = base_args.to_vec();
+    match detect_cli_family(bin) {
+        "claude" => {
+            if has_cli_flag(&args, "--dangerously-skip-permissions")
+                || has_cli_flag(&args, "--permission-mode")
+                || has_cli_flag(&args, "--allowedTools")
+                || has_cli_flag(&args, "--allowed-tools")
+            {
+                None
+            } else {
+                Some("claude --dangerously-skip-permissions")
+            }
+        }
+        "agy" => {
+            if has_cli_flag(&args, "--dangerously-skip-permissions")
+                || has_cli_flag(&args, "--mode")
+            {
+                None
+            } else {
+                Some("agy --dangerously-skip-permissions")
+            }
+        }
+        "codex" => {
+            if has_cli_flag(&args, "--sandbox")
+                || has_cli_flag(&args, "-s")
+                || has_cli_flag(&args, "--full-auto")
+                || has_cli_flag(&args, "--dangerously-bypass-approvals-and-sandbox")
+            {
+                None
+            } else {
+                Some("codex --sandbox workspace-write")
+            }
+        }
+        "gemini" => {
+            if has_cli_flag(&args, "--approval-mode")
+                || has_cli_flag(&args, "--yolo")
+                || has_cli_flag(&args, "-y")
+            {
+                None
+            } else {
+                Some("gemini --approval-mode yolo")
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Build the exact CLI argv, environment overrides, warnings, and policy flags for a driver call.
 /// Keeps Claude Code referees locked down (zero tools, strict MCP, no setting sources, short
 /// system prompt, JSON output, `DISABLE_PROMPT_CACHING=1`) while keeping dev/fixer sessions
@@ -225,9 +281,20 @@ pub fn prepare_cli_invocation(
                     policy_flags.push("locked_down_referee".into());
                 }
                 DriverRole::Dev => {
+                    if !has_cli_flag(&args, "-p") && !has_cli_flag(&args, "--print") {
+                        args.push("-p".into());
+                    }
                     if !has_cli_flag(&args, "--strict-mcp-config") {
                         args.push("--strict-mcp-config".into());
                         policy_flags.push("strict_mcp".into());
+                    }
+                    if !has_cli_flag(&args, "--dangerously-skip-permissions")
+                        && !has_cli_flag(&args, "--permission-mode")
+                        && !has_cli_flag(&args, "--allowedTools")
+                        && !has_cli_flag(&args, "--allowed-tools")
+                    {
+                        args.push("--dangerously-skip-permissions".into());
+                        policy_flags.push("dangerously_skip_permissions".into());
                     }
                     if !has_cli_flag(&args, "--output-format") {
                         args.push("--output-format".into());
@@ -260,6 +327,17 @@ pub fn prepare_cli_invocation(
             {
                 insert_before_trailing_dash(&mut args, &["--sandbox".into(), "read-only".into()]);
                 policy_flags.push("sandbox_read_only".into());
+            } else if opts.role == DriverRole::Dev
+                && !has_cli_flag(&args, "--sandbox")
+                && !has_cli_flag(&args, "-s")
+                && !has_cli_flag(&args, "--full-auto")
+                && !has_cli_flag(&args, "--dangerously-bypass-approvals-and-sandbox")
+            {
+                insert_before_trailing_dash(
+                    &mut args,
+                    &["--sandbox".into(), "workspace-write".into()],
+                );
+                policy_flags.push("sandbox_workspace_write".into());
             }
             if let Some(ref m) = opts.model
                 && !m.trim().is_empty()
@@ -295,6 +373,14 @@ pub fn prepare_cli_invocation(
                 args.push("--output-format".into());
                 args.push("json".into());
                 policy_flags.push("json_output".into());
+            } else if opts.role == DriverRole::Dev
+                && !has_cli_flag(&args, "--approval-mode")
+                && !has_cli_flag(&args, "--yolo")
+                && !has_cli_flag(&args, "-y")
+            {
+                args.push("--approval-mode".into());
+                args.push("yolo".into());
+                policy_flags.push("approval_mode_yolo".into());
             }
         }
         "agy" => {
@@ -2992,6 +3078,8 @@ pub struct DriverCatalogEntry {
     pub default_model: Option<String>,
     pub supports_effort: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattended_flag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_cooldown: Option<String>,
     pub models: Vec<DriverModelInfo>,
 }
@@ -3133,6 +3221,8 @@ pub async fn probe_driver_catalog(
                 .get(&(name.clone(), "*".into()))
                 .or_else(|| cooldowns_c.get(&(name.clone(), String::new())))
                 .cloned();
+            let unattended_flag =
+                dev_driver_unattended_flag_description(&cfg).map(|s| s.to_string());
             match cfg {
                 DriverConfig::Cli { cmd, .. } => {
                     let bin = cmd.first().cloned().unwrap_or_default();
@@ -3363,6 +3453,7 @@ pub async fn probe_driver_catalog(
                         billing_note,
                         default_model: configured_model,
                         supports_effort,
+                        unattended_flag,
                         default_cooldown,
                         models,
                     }
@@ -3445,6 +3536,7 @@ pub async fn probe_driver_catalog(
                         billing_note,
                         default_model: Some(model),
                         supports_effort: base_url.contains("api.openai.com"),
+                        unattended_flag: None,
                         default_cooldown,
                         models,
                     }
@@ -3499,6 +3591,7 @@ pub async fn probe_driver_catalog(
                         billing_note: Some("Metered Anthropic API".into()),
                         default_model: Some(model),
                         supports_effort: true,
+                        unattended_flag: None,
                         default_cooldown,
                         models,
                     }
@@ -4273,6 +4366,12 @@ mod tests {
         let prep = prepare_cli_invocation(&cmd, true, &opts, false).unwrap();
         assert!(
             prep.args
+                .contains(&"--dangerously-skip-permissions".to_string()),
+            "claude Dev workers must receive --dangerously-skip-permissions so non-interactive Edit/Write/Bash are allowed: {:?}",
+            prep.args
+        );
+        assert!(
+            prep.args
                 .windows(2)
                 .any(|w| w == ["--output-format", "stream-json"])
         );
@@ -4280,6 +4379,90 @@ mod tests {
         assert!(
             prep.env_overrides
                 .contains(&(COOK_WORKER_ENV.to_string(), "1".to_string()))
+        );
+
+        // Respect explicit user permission flags without injecting a duplicate flag
+        let custom_perm_cmd = vec![
+            "claude".into(),
+            "-p".into(),
+            "--permission-mode".into(),
+            "acceptEdits".into(),
+        ];
+        let prep_custom = prepare_cli_invocation(&custom_perm_cmd, true, &opts, false).unwrap();
+        assert!(
+            !prep_custom
+                .args
+                .contains(&"--dangerously-skip-permissions".to_string())
+        );
+
+        // Codex and Gemini Dev modes also unlock non-interactive workspace edits/checks
+        let codex_dev = prepare_cli_invocation(
+            &["codex".into(), "exec".into(), "-".into()],
+            true,
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(codex_dev.args.last().map(String::as_str), Some("-"));
+        assert!(
+            codex_dev
+                .args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "workspace-write"]),
+            "codex Dev should pass --sandbox workspace-write before `-`: {:?}",
+            codex_dev.args
+        );
+        let gemini_dev = prepare_cli_invocation(
+            &["gemini".into(), "-p".into(), String::new()],
+            true,
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert!(
+            gemini_dev
+                .args
+                .windows(2)
+                .any(|w| w == ["--approval-mode", "yolo"]),
+            "gemini Dev should pass --approval-mode yolo: {:?}",
+            gemini_dev.args
+        );
+
+        // Consent helper identifies auto-injected Dev permission flags and respects explicit overrides
+        let def = DriversFile::default();
+        assert_eq!(
+            dev_driver_unattended_flag_description(&def.drivers["claude-code"]),
+            Some("claude --dangerously-skip-permissions")
+        );
+        assert_eq!(
+            dev_driver_unattended_flag_description(&def.drivers["agy-cli"]),
+            Some("agy --dangerously-skip-permissions")
+        );
+        assert_eq!(
+            dev_driver_unattended_flag_description(&def.drivers["codex-cli"]),
+            Some("codex --sandbox workspace-write")
+        );
+        assert_eq!(
+            dev_driver_unattended_flag_description(&def.drivers["gemini-cli"]),
+            Some("gemini --approval-mode yolo")
+        );
+        assert_eq!(
+            dev_driver_unattended_flag_description(&def.drivers["openai-api"]),
+            None
+        );
+        assert_eq!(
+            dev_driver_unattended_flag_description(&DriverConfig::Cli {
+                cmd: custom_perm_cmd,
+                stdin_prompt: true,
+            }),
+            None
+        );
+        assert_eq!(
+            dev_driver_unattended_flag_description(&DriverConfig::Cli {
+                cmd: vec!["/bin/sh".into(), "worker.sh".into()],
+                stdin_prompt: true,
+            }),
+            None
         );
 
         // Claude multi-line stream-json parsing falls back to init model when modelUsage is absent

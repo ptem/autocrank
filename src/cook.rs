@@ -581,8 +581,17 @@ pub async fn run_cook_with_hooks(
         );
     }
 
-    // Preflight bound check runners before spawning worktrees or spending LLM tokens
+    // Preflight unattended worker consent and bound check runners before spawning worktrees
     if let Ok(ws_pre) = Workspace::load(ws_root) {
+        if let Some(flag_desc) = crate::drivers::dev_driver_unattended_flag_description(&dev_drv) {
+            let eff = crate::settings::load_effective_settings(&ws_pre);
+            if !eff.allow_unattended_workers {
+                bail!(
+                    "unattended worker permissions are not enabled for this workspace (driver `{}` requires `{flag_desc}` inside isolated worktrees). Re-run with `--allow-unattended`, check the consent box in the Swarm/Cook UI, or enable it in /settings.",
+                    opts.dev_driver
+                );
+            }
+        }
         let pre_targets: Vec<(String, String)> = if let Some(ref cid) = opts.claim {
             vec![(opts.thread.clone(), cid.clone())]
         } else {
@@ -604,6 +613,21 @@ pub async fn run_cook_with_hooks(
                 })
                 .collect();
             bail!("environment preflight failed: {}", details.join(" | "));
+        }
+        let git_pre = crate::swarm::inspect_git_preflight(&ws_pre, &pre_targets).await;
+        if !git_pre.blockers.is_empty() {
+            let details: Vec<String> = git_pre
+                .blockers
+                .iter()
+                .map(|b| match b.fix_hint {
+                    Some(ref h) => format!("{} {h}", b.message),
+                    None => b.message.clone(),
+                })
+                .collect();
+            bail!("git preflight failed: {}", details.join(" | "));
+        }
+        for w in &git_pre.warnings {
+            emit(&log_tx, format!("[cook] [note] {}", w.message));
         }
     }
 

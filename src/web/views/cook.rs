@@ -1,5 +1,7 @@
 use super::shell::{AccessMode, page_shell};
-use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
+use crate::drivers::{
+    DriverConfig, DriversFile, dev_driver_unattended_flag_description, runnable_drivers,
+};
 use crate::markdown::escape_html;
 use crate::model::Lifecycle;
 use crate::workspace::{ThreadData, Workspace};
@@ -44,8 +46,11 @@ pub fn render_runs_page(
         };
         match cfg {
             DriverConfig::Cli { .. } => {
+                let flag_attr = dev_driver_unattended_flag_description(cfg)
+                    .map(|f| format!(r#" data-unattended-flag="{}""#, escape_html(f)))
+                    .unwrap_or_default();
                 cli_opts.push_str(&format!(
-                    r#"<option value="{ne}"{dev_sel}>{ne} (official CLI)</option>"#
+                    r#"<option value="{ne}"{flag_attr}{dev_sel}>{ne} (official CLI)</option>"#
                 ));
                 ref_opts.push_str(&format!(
                     r#"<option value="{ne}"{ref_sel}>{ne} (official CLI)</option>"#
@@ -76,6 +81,41 @@ pub fn render_runs_page(
 </div>"#
             .to_string()
     } else {
+        let consent_block = if eff.allow_unattended_workers {
+            String::new()
+        } else {
+            r#"<div id="cook-consent-box" class="cb-worker-consent" hidden>
+            <label class="cb-worker-consent-label">
+              <input type="checkbox" id="cook-consent-chk" name="allow_unattended" value="1" />
+              <span>Allow unattended worker edits &amp; shell checks in isolated git worktrees for this workspace</span>
+            </label>
+            <div id="cook-consent-detail" class="cb-worker-consent-detail"></div>
+          </div>
+          <script>
+            (function () {
+              var sel = document.getElementById("cook-dev-driver");
+              var box = document.getElementById("cook-consent-box");
+              var chk = document.getElementById("cook-consent-chk");
+              var det = document.getElementById("cook-consent-detail");
+              var btn = document.getElementById("cook-submit-btn");
+              function sync() {
+                if (!sel || !box) return;
+                var opt = sel.options[sel.selectedIndex];
+                var flag = opt ? (opt.getAttribute("data-unattended-flag") || "") : "";
+                var need = Boolean(flag);
+                box.hidden = !need;
+                if (need && det) {
+                  det.textContent = "Passes `" + flag + "`. Saved locally in .autocrank/local.toml (not committed); revoke anytime in Settings.";
+                }
+                if (btn) btn.disabled = need && !(chk && chk.checked);
+              }
+              if (sel) sel.addEventListener("change", sync);
+              if (chk) chk.addEventListener("change", sync);
+              sync();
+            })();
+          </script>"#
+                .to_string()
+        };
         format!(
             r#"<form method="post" action="/t/{slug}/cook" class="form-stack">
           <input type="hidden" name="csrf" value="{csrf}" />
@@ -89,12 +129,13 @@ pub fn render_runs_page(
             <input type="number" name="timeout_mins" min="1" max="60" value="20" />
           </label>
           <label>Develop / falsify driver (official CLI)
-            <select name="dev_driver">{cli_opts}</select>
+            <select name="dev_driver" id="cook-dev-driver">{cli_opts}</select>
           </label>
           <label>Referee driver (fresh context; CLI, API, or local Ollama)
             <select name="referee_driver">{ref_opts}</select>
           </label>
-          <button type="submit" class="primary">Start bounded cook run</button>
+          {consent_block}
+          <button type="submit" id="cook-submit-btn" class="primary">Start bounded cook run</button>
         </form>"#,
             csrf = escape_html(csrf_token)
         )

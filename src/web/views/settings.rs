@@ -579,6 +579,47 @@ pub fn render_settings_page(
                 },
             ));
 
+            // Unattended Dev worker tool permissions (opt-in, never stored in project.toml)
+            let cur_unattended = active_cfg.allow_unattended_workers;
+            let mut unattended_radios = String::new();
+            if scope == SettingsScope::Repo {
+                let inh_lbl = if inherited_for_repo.allow_unattended_workers {
+                    "Inherit (Allowed globally)"
+                } else {
+                    "Inherit (Ask first time)"
+                };
+                unattended_radios.push_str(&radio_opt(
+                    "allow_unattended_workers",
+                    "inherit",
+                    inh_lbl,
+                    cur_unattended.is_none(),
+                ));
+            }
+            unattended_radios.push_str(&radio_opt(
+                "allow_unattended_workers",
+                "0",
+                match scope {
+                    SettingsScope::Global => "Ask first time (Default)",
+                    SettingsScope::Repo => "Require opt-in",
+                },
+                match scope {
+                    SettingsScope::Global => !cur_unattended.unwrap_or(false),
+                    SettingsScope::Repo => cur_unattended == Some(false),
+                },
+            ));
+            unattended_radios.push_str(&radio_opt(
+                "allow_unattended_workers",
+                "1",
+                match scope {
+                    SettingsScope::Global => "Allow automatically",
+                    SettingsScope::Repo => "Allowed for this repo",
+                },
+                match scope {
+                    SettingsScope::Global => cur_unattended.unwrap_or(false),
+                    SettingsScope::Repo => cur_unattended == Some(true),
+                },
+            ));
+
             let clear_repo_btn = if scope == SettingsScope::Repo && !repo_cfg.is_empty() {
                 format!(
                     r#"<form method="post" action="/settings/local" class="rr-inline-form">
@@ -695,6 +736,11 @@ pub fn render_settings_page(
       <div class="settings-field">
         <span>Default blind referee effort</span>
         <div class="settings-radio-group">{ref_effort_radios}</div>
+      </div>
+      <div class="settings-field">
+        <span>Unattended Cook / Swarm worker permissions</span>
+        <div class="settings-radio-group">{unattended_radios}</div>
+        <span class="small muted">Allows headless Dev workers in isolated git worktrees to pass non-interactive permission flags (<code>claude</code>/<code>agy --dangerously-skip-permissions</code> &middot; <code>codex --sandbox workspace-write</code> &middot; <code>gemini --approval-mode yolo</code>). Stored locally only &mdash; never committed to <code>project.toml</code>.</span>
       </div>
     </div>
   </div>

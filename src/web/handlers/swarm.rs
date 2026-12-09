@@ -1,7 +1,10 @@
 use crate::drivers::{apply_cooldowns_to_catalog, load_drivers, probe_driver_catalog};
 use crate::merkle::{compute_next_frontier, evaluate_workspace};
 use crate::model::{CardKind, EffortLevel};
-use crate::swarm::{SwarmConfig, SwarmTarget, inspect_targets_env_preflight};
+use crate::swarm::{
+    SwarmConfig, SwarmTarget, commit_workspace_changes_for_swarm, inspect_git_preflight,
+    inspect_targets_env_preflight,
+};
 use crate::web::{AppState, verify_mutation};
 use crate::workspace::{Workspace, is_valid_slug};
 use axum::{
@@ -38,6 +41,8 @@ pub struct StartSwarmRequest {
     pub concurrency: Option<usize>,
     #[serde(default)]
     pub auto_land: Option<bool>,
+    #[serde(default)]
+    pub allow_unattended: bool,
 }
 
 pub async fn start_swarm_handler(
@@ -49,13 +54,43 @@ pub async fn start_swarm_handler(
         return e.into_response();
     }
 
-    let (def_dev_effort, def_ref_effort) = match crate::workspace::Workspace::load(&state.root) {
-        Ok(ws) => {
-            let eff = crate::settings::load_effective_settings(&ws);
-            (eff.default_dev_effort, eff.default_referee_effort)
+    let (def_dev_effort, def_ref_effort, mut allow_unattended_workers) =
+        match crate::workspace::Workspace::load(&state.root) {
+            Ok(ws) => {
+                let eff = crate::settings::load_effective_settings(&ws);
+                (
+                    eff.default_dev_effort,
+                    eff.default_referee_effort,
+                    eff.allow_unattended_workers,
+                )
+            }
+            Err(_) => (EffortLevel::High, EffortLevel::High, false),
+        };
+    if !allow_unattended_workers && req.allow_unattended {
+        if let Err(e) = crate::settings::grant_repo_unattended_workers(&state.root) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(
+                    serde_json::json!({ "error": format!("failed saving worker consent: {e:#}") }),
+                ),
+            )
+                .into_response();
         }
-        Err(_) => (EffortLevel::High, EffortLevel::High),
-    };
+        allow_unattended_workers = true;
+    }
+    if !allow_unattended_workers
+        && let Ok(drivers_cfg) = load_drivers(&state.root)
+        && let Some(dev_cfg) = drivers_cfg.drivers.get(&req.dev_driver)
+        && let Some(flag_desc) = crate::drivers::dev_driver_unattended_flag_description(dev_cfg)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unattended worker permissions have not been granted for this workspace (`{flag_desc}`). Check the consent box in the Swarm dialog or enable it in Settings.")
+            })),
+        )
+            .into_response();
+    }
     let dev_effort = req
         .dev_effort
         .as_deref()
@@ -135,6 +170,7 @@ pub async fn swarm_preflight_handler(
         .map(|f| (f.thread, f.card))
         .collect();
     let env = inspect_targets_env_preflight(&ws, &frontier_targets);
+    let git = inspect_git_preflight(&ws, &frontier_targets).await;
 
     let cooldowns = state.swarm.active_cooldowns_map();
     let cached_drivers = if !force_refresh {
@@ -155,10 +191,13 @@ pub async fn swarm_preflight_handler(
         probed
     };
 
+    let eff = crate::settings::load_effective_settings(&ws);
     let body = serde_json::json!({
         "env": env,
+        "git": git,
         "drivers": drivers,
         "has_cooldowns": !cooldowns.is_empty(),
+        "allow_unattended_workers": eff.allow_unattended_workers,
     })
     .to_string();
     (
@@ -180,6 +219,23 @@ pub async fn swarm_clear_cooldowns_handler(
     }
     state.swarm.clear_cooldowns();
     (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+pub async fn swarm_commit_workspace_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, None) {
+        return e.into_response();
+    }
+    match commit_workspace_changes_for_swarm(&state.root, &state.sync_lock, &state.swarm).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn swarm_cancel_handler(

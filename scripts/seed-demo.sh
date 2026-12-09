@@ -192,4 +192,13 @@ Combining Lemma~\ref{lem:cheeger} with Proposition~\ref{prop:small-primes}, the 
 EOF
 
 "$BIN" --root "$TARGET" check >/dev/null
+if command -v git >/dev/null 2>&1; then
+  if [[ ! -d "$TARGET/.git" ]]; then
+    git -C "$TARGET" init -b main >/dev/null 2>&1
+  fi
+  git -C "$TARGET" config user.name "autocrank-demo"
+  git -C "$TARGET" config user.email "demo@autocrank.local"
+  git -C "$TARGET" add -A
+  git -C "$TARGET" commit -q -m "init: seed demo workspace"
+fi
 echo "Seeded QA workspace at $TARGET"

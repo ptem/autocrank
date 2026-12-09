@@ -367,13 +367,15 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
 }
 
 #[derive(Debug, Default)]
-struct WorkingTreeChanges {
-    stage_add: Vec<String>,
-    stage_rm: Vec<String>,
-    skipped: Vec<(String, String)>,
+pub(crate) struct WorkingTreeChanges {
+    pub(crate) stage_add: Vec<String>,
+    pub(crate) stage_rm: Vec<String>,
+    pub(crate) skipped: Vec<(String, String)>,
+    pub(crate) skipped_tracked: Vec<(String, String)>,
+    pub(crate) staged_blocked: Vec<(String, String)>,
 }
 
-async fn scan_working_tree(root: &Path) -> Result<WorkingTreeChanges> {
+pub(crate) async fn scan_working_tree(root: &Path) -> Result<WorkingTreeChanges> {
     let out = run_git_ok(root, &["status", "--porcelain=v1", "-z", "-uall"], None).await?;
     let mut res = WorkingTreeChanges::default();
     let entries: Vec<&str> = out.split('\0').filter(|s| !s.is_empty()).collect();
@@ -387,10 +389,17 @@ async fn scan_working_tree(root: &Path) -> Result<WorkingTreeChanges> {
         let xy = &entry[..2];
         let path = &entry[3..];
         // Rename/copy entries have a second NUL-terminated old path right after.
-        if xy.starts_with('R') || xy.starts_with('C') || xy.ends_with('R') || xy.ends_with('C') {
+        let mut rename_old: Option<&str> = None;
+        if (xy.starts_with('R') || xy.starts_with('C') || xy.ends_with('R') || xy.ends_with('C'))
+            && i < entries.len()
+        {
+            if xy.starts_with('R') || xy.ends_with('R') {
+                rename_old = Some(entries[i]);
+            }
             i += 1;
         }
         let is_untracked = xy == "??";
+        let is_staged = !xy.starts_with(' ') && !xy.starts_with('?');
         let is_deleted = xy.ends_with('D') || (xy == "D " && !root.join(path).exists());
         match check_stageable_path(root, path, is_untracked) {
             Ok(()) => {
@@ -399,8 +408,21 @@ async fn scan_working_tree(root: &Path) -> Result<WorkingTreeChanges> {
                 } else {
                     res.stage_add.push(path.to_string());
                 }
+                if let Some(old_p) = rename_old
+                    && !root.join(old_p).exists()
+                {
+                    res.stage_rm.push(old_p.to_string());
+                }
             }
-            Err(reason) => res.skipped.push((path.to_string(), reason)),
+            Err(reason) => {
+                if !is_untracked {
+                    res.skipped_tracked.push((path.to_string(), reason.clone()));
+                }
+                if is_staged {
+                    res.staged_blocked.push((path.to_string(), reason.clone()));
+                }
+                res.skipped.push((path.to_string(), reason));
+            }
         }
     }
     res.stage_add.sort();
@@ -1114,7 +1136,7 @@ pub async fn abort_sync(root: &Path) -> Result<String> {
     Ok(msg)
 }
 
-fn generate_math_commit_message(
+pub(crate) fn generate_math_commit_message(
     changes: &WorkingTreeChanges,
     broken_lock_override_cards: &[String],
 ) -> String {
@@ -1286,7 +1308,7 @@ fn collect_broken_locks(eval: &WorkspaceEvaluation) -> BTreeSet<String> {
 /// Evaluate structural errors (parse errors, conflict markers, cycles, dangling refs, broken locks),
 /// separating broken-statement-lock cards so sync can enforce the `--allow-broken-lock` rule cleanly
 /// without allowing unrelated remote broken locks to deadlock other threads.
-fn check_structural_gate(
+pub(crate) fn check_structural_gate(
     root: &Path,
     remote_broken_locks: &BTreeSet<String>,
     allow_broken_lock: bool,

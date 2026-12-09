@@ -3,12 +3,14 @@ use crate::drivers::{
     DriverConfig, ProviderFailureKind, ProviderFailureSummary, classify_driver_error,
     format_duration_human, is_driver_runnable, load_drivers, probe_claude_cli_auth,
 };
-use crate::library::excerpt_body_hash;
+use crate::library::{excerpt_body_hash, parse_source_ref};
 use crate::merge::{
     MergeOutcome, StructuredFileKind, classify_structured_path, merge_evidence_3way,
     merge_excerpt_receipt_3way, merge_toml_table_3way,
 };
-use crate::merkle::{compute_next_frontier, current_check_file_hashes, evaluate_workspace};
+use crate::merkle::{
+    compute_next_frontier, current_check_file_hashes, evaluate_workspace, parse_card_ref,
+};
 use crate::model::{CardKind, CheckKind, EffortLevel, EvidenceFile, ExcerptVerifyReceipt};
 use crate::workspace::{Workspace, find_executable, is_valid_slug, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
@@ -474,6 +476,611 @@ pub fn inspect_targets_env_preflight(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct GitPreflightReport {
+    pub is_git_repo: bool,
+    pub has_head: bool,
+    pub in_git_operation: Option<String>,
+    pub identity_configured: bool,
+    pub stageable_paths: Vec<String>,
+    pub target_dirty_paths: Vec<String>,
+    pub target_dirty_cards: Vec<String>,
+    pub skipped_tracked: Vec<(String, String)>,
+    pub staged_blocked: Vec<(String, String)>,
+    pub untracked_ignored_count: usize,
+    pub can_one_click_commit: bool,
+    pub blockers: Vec<PreflightIssue>,
+    pub auto_land_blockers: Vec<PreflightIssue>,
+    pub warnings: Vec<PreflightIssue>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommitWorkspaceOutcome {
+    pub committed: bool,
+    pub commit_sha: Option<String>,
+    pub commit_message: Option<String>,
+    pub files_committed: Vec<String>,
+    pub skipped_tracked: Vec<(String, String)>,
+}
+
+fn norm_rel_path(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn summarize_paths(paths: &[String], max_show: usize) -> String {
+    if paths.len() <= max_show {
+        paths.join(", ")
+    } else {
+        format!(
+            "{} (+{} more)",
+            paths[..max_show].join(", "),
+            paths.len() - max_show
+        )
+    }
+}
+
+async fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+    let out = run_git_raw(root, &["rev-parse", "--git-dir"]).await.ok()?;
+    if !out.success() {
+        return None;
+    }
+    let raw = out.stdout.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(root.join(p))
+    }
+}
+
+fn detect_in_progress_git_op(git_dir: &Path) -> Option<String> {
+    if git_dir.join("MERGE_HEAD").is_file() {
+        return Some("merge".into());
+    }
+    if git_dir.join("REBASE_HEAD").is_file()
+        || git_dir.join("rebase-merge").is_dir()
+        || git_dir.join("rebase-apply").is_dir()
+    {
+        return Some("rebase".into());
+    }
+    if git_dir.join("CHERRY_PICK_HEAD").is_file() {
+        return Some("cherry-pick".into());
+    }
+    if git_dir.join("REVERT_HEAD").is_file() {
+        return Some("revert".into());
+    }
+    if git_dir.join("BISECT_LOG").is_file() {
+        return Some("bisect".into());
+    }
+    None
+}
+
+async fn git_identity_configured(root: &Path) -> bool {
+    let name_ok = run_git_raw(root, &["config", "user.name"])
+        .await
+        .is_ok_and(|o| o.success() && !o.stdout.trim().is_empty());
+    let email_ok = run_git_raw(root, &["config", "user.email"])
+        .await
+        .is_ok_and(|o| o.success() && !o.stdout.trim().is_empty());
+    name_ok && email_ok
+}
+
+fn collect_target_relevant_paths(ws: &Workspace, th_slug: &str, card_id: &str) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for global in [
+        "project.toml",
+        "conventions.toml",
+        "library/index.toml",
+        "lakefile.toml",
+        "lakefile.lean",
+        "lean-toolchain",
+    ] {
+        paths.insert(global.to_string());
+    }
+
+    let mut visited_cards: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut queue: Vec<(String, String)> = vec![(th_slug.to_string(), card_id.to_string())];
+    let mut visited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
+
+    while let Some((t, c)) = queue.pop() {
+        if !visited_cards.insert((t.clone(), c.clone())) {
+            continue;
+        }
+        paths.insert(format!("threads/{t}/thread.toml"));
+        paths.insert(format!("threads/{t}/conventions.toml"));
+        paths.insert(format!("threads/{t}/sources.toml"));
+        paths.insert(format!("threads/{t}/routes.toml"));
+        paths.insert(format!("threads/{t}/cards/{c}.md"));
+        paths.insert(format!(".evidence/{t}/{c}.json"));
+
+        let Some(doc) = ws.card(&t, &c) else {
+            continue;
+        };
+        if let Some(ref pf) = doc.frontmatter.proof_file {
+            paths.insert(norm_rel_path(&format!("threads/{t}/{pf}")));
+        }
+        for spec in &doc.frontmatter.checks {
+            paths.insert(norm_rel_path(&format!("threads/{t}/{}", spec.path)));
+        }
+        let mut ex_queue: Vec<(String, String)> = Vec::new();
+        for raw_src in &doc.frontmatter.sources {
+            let (src_id, ex_opt) = parse_source_ref(raw_src);
+            if let Some(ex_slug) = ex_opt {
+                ex_queue.push((src_id.to_string(), ex_slug.to_string()));
+            }
+        }
+        while let Some((src_id, ex_slug)) = ex_queue.pop() {
+            if !visited_excerpts.insert((src_id.clone(), ex_slug.clone())) {
+                continue;
+            }
+            paths.insert(format!("library/excerpts/{src_id}/{ex_slug}.md"));
+            paths.insert(format!(".evidence/_excerpts/{src_id}/{ex_slug}.json"));
+            if let Some(ex_doc) = ws
+                .library
+                .excerpts
+                .get(&src_id)
+                .and_then(|m| m.get(&ex_slug))
+            {
+                for ctx in &ex_doc.frontmatter.context {
+                    let (cs, ce) = parse_source_ref(ctx);
+                    let target_ex = ce.unwrap_or(ctx.as_str());
+                    let target_src = if ce.is_some() { cs } else { src_id.as_str() };
+                    ex_queue.push((target_src.to_string(), target_ex.to_string()));
+                }
+            }
+        }
+        for raw_dep in &doc.frontmatter.deps {
+            let (dt, dc) = parse_card_ref(&t, raw_dep);
+            queue.push((dt.to_string(), dc.to_string()));
+        }
+    }
+
+    paths
+}
+
+/// Async Git readiness preflight for Swarm and Cook worktrees.
+/// Kept separate from `inspect_targets_env_preflight` so server startup stays quiet and non-blocking.
+pub async fn inspect_git_preflight(
+    ws: &Workspace,
+    targets: &[(String, String)],
+) -> GitPreflightReport {
+    let mut blockers = Vec::new();
+    let mut auto_land_blockers = Vec::new();
+    let mut warnings = Vec::new();
+
+    let Some(git_dir) = resolve_git_dir(&ws.root).await else {
+        blockers.push(PreflightIssue {
+            code: "missing_git_repo".into(),
+            message: "This workspace is not a Git repository (Swarm/Cook require Git worktrees)."
+                .into(),
+            fix_hint: Some(
+                "Run `git init -b main && git add -A && git commit -m init` in the workspace root."
+                    .into(),
+            ),
+            cards: Vec::new(),
+        });
+        return GitPreflightReport {
+            is_git_repo: false,
+            has_head: false,
+            in_git_operation: None,
+            identity_configured: false,
+            stageable_paths: Vec::new(),
+            target_dirty_paths: Vec::new(),
+            target_dirty_cards: Vec::new(),
+            skipped_tracked: Vec::new(),
+            staged_blocked: Vec::new(),
+            untracked_ignored_count: 0,
+            can_one_click_commit: false,
+            blockers,
+            auto_land_blockers,
+            warnings,
+        };
+    };
+
+    if let Some(op) = detect_in_progress_git_op(&git_dir) {
+        blockers.push(PreflightIssue {
+            code: "git_operation_in_progress".into(),
+            message: format!("A Git {op} is currently in progress in this workspace."),
+            fix_hint: Some(format!(
+                "Finish or abort the active {op} (or open the Sync tab) before launching Swarm or committing."
+            )),
+            cards: Vec::new(),
+        });
+        return GitPreflightReport {
+            is_git_repo: true,
+            has_head: run_git_raw(&ws.root, &["rev-parse", "--verify", "HEAD"])
+                .await
+                .is_ok_and(|o| o.success()),
+            in_git_operation: Some(op),
+            identity_configured: git_identity_configured(&ws.root).await,
+            stageable_paths: Vec::new(),
+            target_dirty_paths: Vec::new(),
+            target_dirty_cards: Vec::new(),
+            skipped_tracked: Vec::new(),
+            staged_blocked: Vec::new(),
+            untracked_ignored_count: 0,
+            can_one_click_commit: false,
+            blockers,
+            auto_land_blockers,
+            warnings,
+        };
+    }
+
+    let has_head = run_git_raw(&ws.root, &["rev-parse", "--verify", "HEAD"])
+        .await
+        .is_ok_and(|o| o.success());
+    let identity_configured = git_identity_configured(&ws.root).await;
+
+    let wt = match crate::sync::scan_working_tree(&ws.root).await {
+        Ok(w) => w,
+        Err(e) => {
+            blockers.push(PreflightIssue {
+                code: "git_status_failed".into(),
+                message: format!("Failed to inspect Git working tree: {e}"),
+                fix_hint: Some("Check `git status` in the workspace root.".into()),
+                cards: Vec::new(),
+            });
+            return GitPreflightReport {
+                is_git_repo: true,
+                has_head,
+                in_git_operation: None,
+                identity_configured,
+                stageable_paths: Vec::new(),
+                target_dirty_paths: Vec::new(),
+                target_dirty_cards: Vec::new(),
+                skipped_tracked: Vec::new(),
+                staged_blocked: Vec::new(),
+                untracked_ignored_count: 0,
+                can_one_click_commit: false,
+                blockers,
+                auto_land_blockers,
+                warnings,
+            };
+        }
+    };
+
+    let mut stageable_set: BTreeSet<String> = BTreeSet::new();
+    for p in &wt.stage_add {
+        stageable_set.insert(norm_rel_path(p));
+    }
+    for p in &wt.stage_rm {
+        stageable_set.insert(norm_rel_path(p));
+    }
+    let stageable_paths: Vec<String> = stageable_set.into_iter().collect();
+    let skipped_tracked = wt.skipped_tracked;
+    let staged_blocked = wt.staged_blocked;
+    let untracked_ignored_count = wt.skipped.len().saturating_sub(skipped_tracked.len());
+
+    let can_one_click_commit =
+        identity_configured && staged_blocked.is_empty() && !stageable_paths.is_empty();
+
+    if !staged_blocked.is_empty() {
+        let names: Vec<String> = staged_blocked
+            .iter()
+            .map(|(p, r)| format!("`{p}` ({r})"))
+            .collect();
+        let reset_paths: Vec<&str> = staged_blocked.iter().map(|(p, _)| p.as_str()).collect();
+        blockers.push(PreflightIssue {
+            code: "git_staged_blocked".into(),
+            message: format!(
+                "Blocked file(s) are staged in the Git index: {}.",
+                names.join(", ")
+            ),
+            fix_hint: Some(format!(
+                "Unstage them with `git reset HEAD -- {}` before committing or launching.",
+                reset_paths.join(" ")
+            )),
+            cards: Vec::new(),
+        });
+    }
+
+    if !skipped_tracked.is_empty() {
+        let names: Vec<String> = skipped_tracked
+            .iter()
+            .map(|(p, r)| format!("`{p}` ({r})"))
+            .collect();
+        blockers.push(PreflightIssue {
+            code: "git_skipped_tracked".into(),
+            message: format!(
+                "Modified tracked file(s) excluded from auto-commit: {}.",
+                names.join(", ")
+            ),
+            fix_hint: Some(
+                "Commit, revert, or untrack these files manually in Git before launching.".into(),
+            ),
+            cards: Vec::new(),
+        });
+    }
+
+    let mut target_dirty_paths: Vec<String> = Vec::new();
+    let mut target_dirty_cards: Vec<String> = Vec::new();
+
+    if !has_head {
+        let hint = if can_one_click_commit {
+            format!(
+                "Click 'Commit workspace changes' to create the initial commit ({} file(s)), or run `git add -A && git commit -m init`.",
+                stageable_paths.len()
+            )
+        } else if !identity_configured {
+            "Configure Git identity (`git config --global user.name \"Your Name\"` and `user.email`), then create an initial commit.".into()
+        } else {
+            "Run `git add -A && git commit -m init` in the workspace root.".into()
+        };
+        blockers.push(PreflightIssue {
+            code: "git_no_commits".into(),
+            message: "Git repository has no commits yet (worktrees require at least one commit)."
+                .into(),
+            fix_hint: Some(hint),
+            cards: Vec::new(),
+        });
+    } else {
+        let mut all_dirty: BTreeSet<String> = stageable_paths.iter().cloned().collect();
+        for (p, _) in &skipped_tracked {
+            all_dirty.insert(norm_rel_path(p));
+        }
+
+        let mut target_dirty_set: BTreeSet<String> = BTreeSet::new();
+        let mut affected_cards_set: BTreeSet<String> = BTreeSet::new();
+        for (th_slug, card_id) in targets {
+            let rel_set = collect_target_relevant_paths(ws, th_slug, card_id);
+            let mut card_hit = false;
+            for dp in &all_dirty {
+                if rel_set.contains(dp) {
+                    target_dirty_set.insert(dp.clone());
+                    card_hit = true;
+                }
+            }
+            if card_hit {
+                affected_cards_set.insert(format!("{th_slug}/{card_id}"));
+            }
+        }
+        target_dirty_paths = target_dirty_set.iter().cloned().collect();
+        target_dirty_cards = affected_cards_set.into_iter().collect();
+
+        if !target_dirty_paths.is_empty() {
+            let hint = if can_one_click_commit {
+                format!(
+                    "Click 'Commit workspace changes' to commit {} workspace file(s), or commit manually in Git.",
+                    stageable_paths.len()
+                )
+            } else if !identity_configured {
+                "Configure Git identity (`git config --global user.name \"Your Name\"` and `user.email`), then commit your changes.".into()
+            } else {
+                "Commit or stash your uncommitted changes before launching.".into()
+            };
+            blockers.push(PreflightIssue {
+                code: "git_uncommitted_targets".into(),
+                message: format!(
+                    "Uncommitted changes affect selected target(s) ({}): isolated worktrees branch from HEAD and would miss them.",
+                    summarize_paths(&target_dirty_paths, 3)
+                ),
+                fix_hint: Some(hint),
+                cards: target_dirty_cards.clone(),
+            });
+        }
+
+        if !stageable_paths.is_empty() {
+            let autoland_hint = if can_one_click_commit {
+                format!(
+                    "Click 'Commit workspace changes' ({} file(s)), commit manually, or uncheck Auto-land.",
+                    stageable_paths.len()
+                )
+            } else if !identity_configured {
+                "Configure Git identity and commit manually, or uncheck Auto-land.".into()
+            } else {
+                "Commit or stash changes manually, or uncheck Auto-land.".into()
+            };
+            auto_land_blockers.push(PreflightIssue {
+                code: "git_uncommitted_autoland".into(),
+                message: format!(
+                    "Uncommitted workspace changes ({}) will block auto-landing into main.",
+                    summarize_paths(&stageable_paths, 3)
+                ),
+                fix_hint: Some(autoland_hint),
+                cards: Vec::new(),
+            });
+
+            let other_dirty: Vec<String> = stageable_paths
+                .iter()
+                .filter(|p| !target_dirty_set.contains(*p))
+                .cloned()
+                .collect();
+            if !other_dirty.is_empty() {
+                warnings.push(PreflightIssue {
+                    code: "git_uncommitted_other".into(),
+                    message: format!(
+                        "Working tree has {} unrelated uncommitted workspace file(s) ({}); isolated worktrees run from HEAD.",
+                        other_dirty.len(),
+                        summarize_paths(&other_dirty, 3)
+                    ),
+                    fix_hint: Some(
+                        "Commit workspace changes if you want worktrees to include them.".into(),
+                    ),
+                    cards: Vec::new(),
+                });
+            }
+        }
+    }
+
+    GitPreflightReport {
+        is_git_repo: true,
+        has_head,
+        in_git_operation: None,
+        identity_configured,
+        stageable_paths,
+        target_dirty_paths,
+        target_dirty_cards,
+        skipped_tracked,
+        staged_blocked,
+        untracked_ignored_count,
+        can_one_click_commit,
+        blockers,
+        auto_land_blockers,
+        warnings,
+    }
+}
+
+/// Safely commit allowlisted workspace changes (never sweeping pre-staged blocked files,
+/// never finalizing an in-progress merge, and enforcing structural + identity checks).
+pub async fn commit_workspace_changes_for_swarm(
+    ws_root: &Path,
+    sync_lock: &AsyncMutex<()>,
+    swarm: &SwarmManager,
+) -> Result<CommitWorkspaceOutcome> {
+    let _guard = sync_lock.lock().await;
+
+    if let Some(snap) = swarm.snapshot()
+        && snap.active
+    {
+        bail!(
+            "Cannot commit workspace changes while swarm wave `{}` is running.",
+            snap.id
+        );
+    }
+
+    let Some(git_dir) = resolve_git_dir(ws_root).await else {
+        bail!("This workspace is not a Git repository.");
+    };
+    if let Some(op) = detect_in_progress_git_op(&git_dir) {
+        bail!("A Git {op} is currently in progress; finish or abort it before committing.");
+    }
+    if !git_identity_configured(ws_root).await {
+        bail!(
+            "Git author identity is not configured. Run:\n  git config --global user.name \"Your Name\"\n  git config --global user.email \"you@example.com\""
+        );
+    }
+
+    let (hard_errs, _) = crate::sync::check_structural_gate(ws_root, &BTreeSet::new(), false)?;
+    if !hard_errs.is_empty() {
+        bail!(
+            "Cannot commit due to workspace structural error(s):\n  - {}",
+            hard_errs.join("\n  - ")
+        );
+    }
+
+    let wt = crate::sync::scan_working_tree(ws_root).await?;
+    if !wt.staged_blocked.is_empty() {
+        let names: Vec<String> = wt
+            .staged_blocked
+            .iter()
+            .map(|(p, r)| format!("`{p}` ({r})"))
+            .collect();
+        bail!(
+            "Blocked file(s) are staged in the Git index: {}. Unstage them with `git reset HEAD -- ...` first.",
+            names.join(", ")
+        );
+    }
+
+    if wt.stage_add.is_empty() && wt.stage_rm.is_empty() {
+        return Ok(CommitWorkspaceOutcome {
+            committed: false,
+            commit_sha: None,
+            commit_message: None,
+            files_committed: Vec::new(),
+            skipped_tracked: wt.skipped_tracked,
+        });
+    }
+
+    let has_head = run_git_raw(ws_root, &["rev-parse", "--verify", "HEAD"])
+        .await
+        .is_ok_and(|o| o.success());
+
+    if !wt.stage_add.is_empty() {
+        let mut add_args = vec!["add", "--"];
+        add_args.extend(wt.stage_add.iter().map(String::as_str));
+        let out = run_git_raw(ws_root, &add_args).await?;
+        if !out.success() {
+            bail!("git add failed: {}", out.stderr.trim());
+        }
+    }
+    if !wt.stage_rm.is_empty() {
+        let mut rm_args = vec!["rm", "-f", "--ignore-unmatch", "--"];
+        rm_args.extend(wt.stage_rm.iter().map(String::as_str));
+        let out = run_git_raw(ws_root, &rm_args).await?;
+        if !out.success() {
+            bail!("git rm failed: {}", out.stderr.trim());
+        }
+    }
+
+    let raw_msg = crate::sync::generate_math_commit_message(&wt, &[]);
+    let msg = if !has_head {
+        raw_msg
+            .strip_prefix("sync: ")
+            .map(|rest| format!("init: {rest}"))
+            .unwrap_or_else(|| "init: initial autocrank workspace".into())
+    } else {
+        raw_msg
+            .strip_prefix("sync: ")
+            .map(|rest| format!("workspace: {rest}"))
+            .unwrap_or(raw_msg)
+    };
+
+    let mut all_paths: Vec<String> = wt
+        .stage_add
+        .iter()
+        .chain(wt.stage_rm.iter())
+        .cloned()
+        .collect();
+    all_paths.sort();
+    all_paths.dedup();
+
+    let commit_out = if has_head {
+        // `--only -- <paths>` guarantees pre-staged files outside the allowlist are never swept in.
+        let mut cargs = vec!["commit", "-m", msg.as_str(), "--only", "--"];
+        cargs.extend(all_paths.iter().map(String::as_str));
+        run_git_raw(ws_root, &cargs).await?
+    } else {
+        run_git_raw(ws_root, &["commit", "-m", msg.as_str()]).await?
+    };
+
+    if !commit_out.success() {
+        let combined = format!("{}\n{}", commit_out.stdout, commit_out.stderr);
+        if combined.to_ascii_lowercase().contains("nothing to commit") {
+            return Ok(CommitWorkspaceOutcome {
+                committed: false,
+                commit_sha: None,
+                commit_message: None,
+                files_committed: Vec::new(),
+                skipped_tracked: wt.skipped_tracked,
+            });
+        }
+        let detail = if commit_out.stderr.trim().is_empty() {
+            commit_out.stdout.trim()
+        } else {
+            commit_out.stderr.trim()
+        };
+        bail!("git commit failed: {detail}");
+    }
+
+    let sha = run_git_raw(ws_root, &["rev-parse", "--short", "HEAD"])
+        .await
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string());
+
+    Ok(CommitWorkspaceOutcome {
+        committed: true,
+        commit_sha: sha,
+        commit_message: Some(msg),
+        files_committed: all_paths,
+        skipped_tracked: wt.skipped_tracked,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct ProviderCooldown {
     kind: ProviderFailureKind,
@@ -787,14 +1394,17 @@ impl SwarmManager {
             );
         }
 
-        // Verify git repo with HEAD
-        let head_out = run_git_raw(&ws_root, &["rev-parse", "--verify", "HEAD"]).await?;
-        if !head_out.success() {
-            bail!("Swarm requires a git repository with at least one commit.");
-        }
-
-        // Load workspace and validate every target is an unblocked Claim on the current frontier
+        // Load workspace, verify unattended worker consent, and validate frontier targets
         let ws = Workspace::load(&ws_root)?;
+        if let Some(flag_desc) = crate::drivers::dev_driver_unattended_flag_description(dev_drv) {
+            let eff = crate::settings::load_effective_settings(&ws);
+            if !eff.allow_unattended_workers {
+                bail!(
+                    "Unattended worker permissions are not enabled for this workspace (driver `{}` requires `{flag_desc}` inside isolated worktrees). Check the consent box in the Swarm modal or enable it in Settings.",
+                    cfg.dev_driver
+                );
+            }
+        }
         let ws_eval = evaluate_workspace(&ws);
         let frontier = compute_next_frontier(&ws, &ws_eval, None);
         let frontier_set: BTreeSet<(String, String)> = frontier
@@ -854,6 +1464,29 @@ impl SwarmManager {
                 })
                 .collect();
             bail!("Environment preflight failed: {}", details.join(" | "));
+        }
+
+        // Async Git preflight (worktrees branch from HEAD, and auto-land requires a clean workspace)
+        let git_pre = inspect_git_preflight(&ws, &target_pairs).await;
+        let mut git_blockers: Vec<&PreflightIssue> = git_pre.blockers.iter().collect();
+        if cfg.auto_land {
+            for b in &git_pre.auto_land_blockers {
+                if !git_blockers.iter().any(|e| {
+                    e.code == "git_uncommitted_targets" && b.code == "git_uncommitted_autoland"
+                }) {
+                    git_blockers.push(b);
+                }
+            }
+        }
+        if !git_blockers.is_empty() {
+            let details: Vec<String> = git_blockers
+                .iter()
+                .map(|b| match b.fix_hint {
+                    Some(ref h) => format!("{} {h}", b.message),
+                    None => b.message.clone(),
+                })
+                .collect();
+            bail!("Git preflight failed: {}", details.join(" | "));
         }
 
         let concurrency = cfg.concurrency.clamp(1, 4);
@@ -1399,11 +2032,12 @@ pub async fn land_branch_into_workspace(
     branch: &str,
     worktree: Option<&Path>,
 ) -> Result<LandResult> {
-    let status = run_git_raw(ws_root, &["status", "--porcelain"]).await?;
-    if !status.success() {
-        bail!("git status failed: {}", status.stderr.trim());
-    }
-    if !status.stdout.trim().is_empty() {
+    let wt = crate::sync::scan_working_tree(ws_root).await?;
+    if !wt.stage_add.is_empty()
+        || !wt.stage_rm.is_empty()
+        || !wt.skipped_tracked.is_empty()
+        || !wt.staged_blocked.is_empty()
+    {
         return Ok(LandResult::Conflict(
             "Main working tree has uncommitted changes; commit or stash before landing.".into(),
         ));
@@ -1900,10 +2534,19 @@ Reflexivity of equality holds directly for every natural number $n$.
 "#,
         )
         .unwrap();
-        let dev_script = r#"#!/bin/sh
+        let gate_file = root.join(".test-gate");
+        let dev_script = format!(
+            r#"#!/bin/sh
 cat >/dev/null
+i=0
+while [ ! -f "{}" ] && [ "$i" -lt 100 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
 printf "\nChecked reflexivity.\n" >> "threads/t1/cards/leaf-a.md"
-"#;
+"#,
+            gate_file.display()
+        );
         let ref_script = r#"#!/bin/sh
 cat >/dev/null
 cat <<'EOF'
@@ -1919,16 +2562,16 @@ SUMMARY: Complete.
 ```
 EOF
 "#;
-        write_mock_drivers(root, dev_script, ref_script);
+        write_mock_drivers(root, &dev_script, ref_script);
         fs::write(
             root.join(".gitignore"),
-            "mock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
+            "mock_dev.sh\nmock_ref.sh\n.test-gate\n.autocrank-worktrees/\n",
         )
         .unwrap();
         git_init_commit(root).await;
 
-        // Dirty an unrelated file on main so auto-land refuses to touch the working tree
-        fs::write(root.join("notes-dirty.txt"), "local edits\n").unwrap();
+        // An out-of-allowlist untracked scratch file at repo root must NOT block launch or landing
+        fs::write(root.join("notes-dirty.txt"), "harmless root scratch\n").unwrap();
 
         let mgr = Arc::new(SwarmManager::new());
         let sync_lock = Arc::new(AsyncMutex::new(()));
@@ -1957,6 +2600,14 @@ EOF
             .unwrap();
         let run_id = snap.id.clone();
 
+        // While the worker is running, dirty an allowlisted workspace file on main so auto-land refuses
+        fs::write(
+            root.join("threads/t1/notes/in-flight-edit.md"),
+            "concurrent user note\n",
+        )
+        .unwrap();
+        fs::write(&gate_file, "go\n").unwrap();
+
         for _ in 0..200 {
             if let Some(s) = mgr.snapshot()
                 && !s.active
@@ -1971,14 +2622,15 @@ EOF
         assert!(after_dirty.cards[0].can_land);
         assert!(after_dirty.cards[0].branch.is_some());
 
-        // Remove dirty file and trigger one-click manual land
-        fs::remove_file(root.join("notes-dirty.txt")).unwrap();
+        // Remove workspace edit (keeping harmless notes-dirty.txt!) and trigger one-click manual land
+        fs::remove_file(root.join("threads/t1/notes/in-flight-edit.md")).unwrap();
         let landed = mgr
             .land_card(root, &sync_lock, &run_id, "t1", "leaf-a")
             .await
             .unwrap();
         assert_eq!(landed.cards[0].phase, SwarmCardPhase::Landed);
         assert!(landed.cards[0].branch.is_none());
+        assert!(root.join("notes-dirty.txt").is_file());
     }
 
     #[tokio::test]
@@ -2252,5 +2904,218 @@ EOF
 
         mgr.clear_cooldowns();
         assert!(mgr.matching_cooldown("mock-429", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn git_preflight_and_one_click_commit_enforce_safety_and_unblock_swarm() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "git-pf", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "card-a", "Card A", CardKind::Claim).unwrap();
+        create_card(root, "t1", "card-b", "Card B", CardKind::Claim).unwrap();
+        let dev_script = "#!/bin/sh\ncat >/dev/null\nexit 0\n";
+        write_mock_drivers(root, dev_script, dev_script);
+        fs::write(
+            root.join(".gitignore"),
+            "mock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\ndrivers.toml\n",
+        )
+        .unwrap();
+
+        let mgr = Arc::new(SwarmManager::new());
+        let sync_lock = Arc::new(AsyncMutex::new(()));
+
+        // 1. Non-git workspace blocks cleanly
+        let ws0 = Workspace::load(root).unwrap();
+        let pf_nogit = inspect_git_preflight(&ws0, &[("t1".into(), "card-a".into())]).await;
+        assert!(!pf_nogit.is_git_repo);
+        assert!(!pf_nogit.can_one_click_commit);
+        assert!(
+            pf_nogit
+                .blockers
+                .iter()
+                .any(|b| b.code == "missing_git_repo")
+        );
+
+        // 2. Unborn HEAD (git init without commit) -> blocks with git_no_commits, 1-click creates init commit
+        run_git_raw(root, &["init", "-b", "main"]).await.unwrap();
+        run_git_raw(root, &["config", "user.name", "Test"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["config", "user.email", "t@example.com"])
+            .await
+            .unwrap();
+        let pf_unborn = inspect_git_preflight(&ws0, &[("t1".into(), "card-a".into())]).await;
+        assert!(pf_unborn.is_git_repo);
+        assert!(!pf_unborn.has_head);
+        assert!(pf_unborn.can_one_click_commit);
+        assert!(
+            pf_unborn
+                .blockers
+                .iter()
+                .any(|b| b.code == "git_no_commits")
+        );
+
+        let init_res = commit_workspace_changes_for_swarm(root, &sync_lock, &mgr)
+            .await
+            .unwrap();
+        assert!(init_res.committed);
+        assert!(init_res.commit_sha.is_some());
+
+        // 3. Brand-new uncommitted card-c blocks target even with auto_land=false
+        create_card(root, "t1", "card-c", "Card C", CardKind::Claim).unwrap();
+        let ws1 = Workspace::load(root).unwrap();
+        let pf_new = inspect_git_preflight(
+            &ws1,
+            &[
+                ("t1".into(), "card-a".into()),
+                ("t1".into(), "card-c".into()),
+            ],
+        )
+        .await;
+        assert!(pf_new.has_head);
+        assert!(pf_new.can_one_click_commit);
+        assert_eq!(pf_new.target_dirty_cards, vec!["t1/card-c".to_string()]);
+        assert!(
+            pf_new
+                .blockers
+                .iter()
+                .any(|b| b.code == "git_uncommitted_targets")
+        );
+
+        let err_target = mgr
+            .start_wave(
+                root.to_path_buf(),
+                Arc::clone(&sync_lock),
+                SwarmConfig {
+                    targets: vec![SwarmTarget {
+                        thread: "t1".into(),
+                        card: "card-c".into(),
+                    }],
+                    dev_driver: "mock-dev".into(),
+                    referee_driver: "mock-ref".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    max_steps_per_card: 1,
+                    step_timeout_secs: 30,
+                    concurrency: 1,
+                    auto_land: false,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_target.contains("Uncommitted changes affect selected target"),
+            "unexpected err: {err_target}"
+        );
+
+        // Unrelated card-a with auto_land=true is blocked by auto_land_blockers; with auto_land=false has warning only
+        let pf_a = inspect_git_preflight(&ws1, &[("t1".into(), "card-a".into())]).await;
+        assert!(pf_a.blockers.is_empty());
+        assert_eq!(pf_a.auto_land_blockers.len(), 1);
+        assert_eq!(pf_a.warnings.len(), 1);
+
+        let err_al = mgr
+            .start_wave(
+                root.to_path_buf(),
+                Arc::clone(&sync_lock),
+                SwarmConfig {
+                    targets: vec![SwarmTarget {
+                        thread: "t1".into(),
+                        card: "card-a".into(),
+                    }],
+                    dev_driver: "mock-dev".into(),
+                    referee_driver: "mock-ref".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    max_steps_per_card: 1,
+                    step_timeout_secs: 30,
+                    concurrency: 1,
+                    auto_land: true,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_al.contains("auto-landing"),
+            "unexpected auto_land err: {err_al}"
+        );
+
+        // 4. Pre-staged blocked secret (.env) refuses commit and is NEVER swept into HEAD
+        fs::write(root.join(".env"), "API_KEY=secret\n").unwrap();
+        run_git_raw(root, &["add", "-f", ".env"]).await.unwrap();
+        let pf_env = inspect_git_preflight(&ws1, &[("t1".into(), "card-c".into())]).await;
+        assert!(!pf_env.can_one_click_commit);
+        assert!(
+            pf_env
+                .blockers
+                .iter()
+                .any(|b| b.code == "git_staged_blocked")
+        );
+        assert!(
+            commit_workspace_changes_for_swarm(root, &sync_lock, &mgr)
+                .await
+                .is_err()
+        );
+        run_git_raw(root, &["reset", "HEAD", "--", ".env"])
+            .await
+            .unwrap();
+        fs::remove_file(root.join(".env")).unwrap();
+
+        // 5. Active MERGE_HEAD refuses 1-click commit & preflight
+        let head_sha = run_git_raw(root, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout;
+        fs::write(root.join(".git/MERGE_HEAD"), head_sha).unwrap();
+        let pf_merge = inspect_git_preflight(&ws1, &[("t1".into(), "card-c".into())]).await;
+        assert_eq!(pf_merge.in_git_operation.as_deref(), Some("merge"));
+        assert!(!pf_merge.can_one_click_commit);
+        assert!(
+            commit_workspace_changes_for_swarm(root, &sync_lock, &mgr)
+                .await
+                .is_err()
+        );
+        fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+
+        // 6. Clean 1-click commit commits card-c and leaves preflight spotless
+        let c_res = commit_workspace_changes_for_swarm(root, &sync_lock, &mgr)
+            .await
+            .unwrap();
+        assert!(c_res.committed);
+        assert!(
+            c_res
+                .files_committed
+                .iter()
+                .any(|p| p == "threads/t1/cards/card-c.md")
+        );
+        let pf_clean = inspect_git_preflight(&ws1, &[("t1".into(), "card-c".into())]).await;
+        assert!(pf_clean.blockers.is_empty());
+        assert!(pf_clean.auto_land_blockers.is_empty());
+        assert!(!pf_clean.can_one_click_commit);
+
+        // 7. Modified tracked >5 MB file surfaces as git_skipped_tracked with can_one_click_commit=false
+        let big = root.join("threads/t1/notes/big.bin");
+        fs::write(&big, "small\n").unwrap();
+        run_git_raw(root, &["add", "threads/t1/notes/big.bin"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["commit", "-m", "track big"])
+            .await
+            .unwrap();
+        fs::write(&big, vec![b'x'; 5 * 1024 * 1024 + 64]).unwrap();
+        let pf_big = inspect_git_preflight(&ws1, &[("t1".into(), "card-c".into())]).await;
+        assert!(
+            pf_big
+                .blockers
+                .iter()
+                .any(|b| b.code == "git_skipped_tracked")
+        );
+        assert!(!pf_big.can_one_click_commit);
     }
 }

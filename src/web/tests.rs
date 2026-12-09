@@ -3149,6 +3149,7 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     assert!(board_html.contains(r#"id="cb-swarm-preflight""#));
     assert!(board_html.contains(r#"id="cb-swarm-dev-model""#));
     assert!(board_html.contains(r#"id="cb-swarm-ref-model""#));
+    assert!(board_html.contains(r#"id="cb-swarm-commit-ws""#));
     assert!(board_html.contains(r#"id="cb-swarm-drawer""#));
     assert!(
         board_html.contains(r#"document.querySelector("dialog[open]")"#),
@@ -3172,7 +3173,89 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     let pf_json: serde_json::Value =
         serde_json::from_slice(&r_pf.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(pf_json.get("env").is_some());
+    assert!(pf_json.get("git").is_some());
+    assert_eq!(pf_json["git"]["is_git_repo"], true);
+    assert_eq!(pf_json["git"]["has_head"], true);
+    assert_eq!(pf_json["git"]["blockers"].as_array().unwrap().len(), 0);
     assert!(pf_json.get("drivers").and_then(|d| d.as_array()).is_some());
+
+    // Create an uncommitted card -> preflight flags git_uncommitted_targets + can_one_click_commit
+    crate::workspace::create_card(root, "t1", "uncomm-c", "Uncommitted C", CardKind::Claim)
+        .unwrap();
+    let r_pf_dirty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/swarm/preflight")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pf_dirty: serde_json::Value =
+        serde_json::from_slice(&r_pf_dirty.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(pf_dirty["git"]["can_one_click_commit"], true);
+    assert!(
+        pf_dirty["git"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["code"] == "git_uncommitted_targets")
+    );
+
+    // POST /api/swarm/commit-workspace enforces CSRF (403 without header)
+    let r_cw_nocsrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/commit-workspace")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cw_nocsrf.status(), StatusCode::FORBIDDEN);
+
+    // With valid CSRF, POST /api/swarm/commit-workspace commits uncomm-c and clears preflight blockers
+    let r_cw_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/commit-workspace")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cw_ok.status(), StatusCode::OK);
+    let cw_json: serde_json::Value =
+        serde_json::from_slice(&r_cw_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(cw_json["committed"], true);
+    let r_pf_clean = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/swarm/preflight")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pf_clean: serde_json::Value =
+        serde_json::from_slice(&r_pf_clean.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(pf_clean["git"]["can_one_click_commit"], false);
+    assert_eq!(pf_clean["git"]["blockers"].as_array().unwrap().len(), 0);
 
     // POST /api/swarm/cooldowns/clear enforces CSRF
     let r_cd_nocsrf = app
@@ -3303,6 +3386,7 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     assert_eq!(r_ro_pf.status(), StatusCode::NOT_FOUND);
 
     let r_ro_start = app_ro
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -3315,6 +3399,19 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
         .await
         .unwrap();
     assert_eq!(r_ro_start.status(), StatusCode::NOT_FOUND);
+
+    let r_ro_commit = app_ro
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/commit-workspace")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ro_commit.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -3592,4 +3689,156 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     assert_eq!(src_json["mode"], "source");
     assert_eq!(src_json["pdf_source"], "paper");
     assert!(src_json["pdf_page"].is_null());
+}
+
+#[tokio::test]
+async fn unattended_worker_consent_gates_swarm_cook_and_persists_in_repo_settings() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "consent-test", "t1", VerificationMode::Informal).unwrap();
+    crate::workspace::create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    // Point `claude-code` at our POSIX demo shim so it is runnable offline
+    let claude_shim =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cli-shims/claude");
+    fs::write(
+        root.join("drivers.toml"),
+        format!(
+            "[drivers.claude-code]\nkind = \"cli\"\ncmd = [\"{}\", \"-p\"]\nstdin_prompt = true\n",
+            claude_shim.display()
+        ),
+    )
+    .unwrap();
+
+    let canon = root.canonicalize().unwrap();
+    let st = Arc::new(AppState::new(
+        canon.clone(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(st);
+
+    // 1. Preflight exposes `allow_unattended_workers: false` and exact driver `unattended_flag`
+    let r_pf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/swarm/preflight")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pf.status(), StatusCode::OK);
+    let pf_json: serde_json::Value =
+        serde_json::from_slice(&r_pf.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pf_json["allow_unattended_workers"], false);
+    let claude_entry = pf_json["drivers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "claude-code")
+        .unwrap();
+    assert_eq!(
+        claude_entry["unattended_flag"],
+        "claude --dangerously-skip-permissions"
+    );
+
+    // 2. POST /api/swarm/start without `allow_unattended: true` -> 400
+    let r_sw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/start")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/json")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::from(
+                    r#"{"targets":[{"thread":"t1","card":"c1"}],"dev_driver":"claude-code","referee_driver":"claude-code"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sw.status(), StatusCode::BAD_REQUEST);
+    let sw_txt = String::from_utf8(
+        r_sw.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        sw_txt.contains("claude --dangerously-skip-permissions"),
+        "expected exact permission flag in Swarm 400 error: {sw_txt}"
+    );
+
+    // 3. POST /t/t1/cook without `allow_unattended=1` -> 400
+    let r_cook = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/cook")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&claim=c1&max_steps=1&timeout_mins=5&dev_driver=claude-code&referee_driver=claude-code",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cook.status(), StatusCode::BAD_REQUEST);
+    let cook_txt = String::from_utf8(
+        r_cook
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        cook_txt.contains("claude --dangerously-skip-permissions"),
+        "expected exact permission flag in Cook 400 error: {cook_txt}"
+    );
+
+    // 4. Enabling via /settings/local (scope=repo) persists to .autocrank/local.toml and flips preflight
+    let r_save = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/local")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&thread=t1&scope=repo&allow_unattended_workers=1",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_save.status(), StatusCode::SEE_OTHER);
+    assert!(crate::settings::load_repo_settings(&canon).allow_unattended_workers == Some(true));
+
+    let r_pf2 = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/swarm/preflight")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pf_json2: serde_json::Value =
+        serde_json::from_slice(&r_pf2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pf_json2["allow_unattended_workers"], true);
 }

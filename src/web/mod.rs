@@ -454,6 +454,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 "/api/swarm/cooldowns/clear",
                 post(swarm::swarm_clear_cooldowns_handler),
             )
+            .route(
+                "/api/swarm/commit-workspace",
+                post(swarm::swarm_commit_workspace_handler),
+            )
             .route("/api/swarm/dismiss", post(swarm::swarm_dismiss_handler))
             .route("/api/swarm/{id}/cancel", post(swarm::swarm_cancel_handler))
             .route(

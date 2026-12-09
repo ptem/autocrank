@@ -1508,4 +1508,93 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
         "expected >=2 run ledger entries from claude-code + agy-cli referee runs, found {}",
         ledger_runs.len()
     );
+
+    // 4. `autocrank cook` against `claude-code` requires explicit one-time `--allow-unattended`
+    // in non-TTY mode, then persists consent in `.autocrank/local.toml` and runs both shims.
+    fs::write(
+        root.join("threads/main/cards/c2.md"),
+        "+++\ntitle = \"Demo claim 2\"\nlifecycle = \"active\"\ndeps = []\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ gives $n^2 \\ge n$.\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "add demo claims"]);
+    let cook_blocked = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args([
+            "cook",
+            "--thread",
+            "main",
+            "--claim",
+            "c2",
+            "--max-steps",
+            "1",
+            "--dev-driver",
+            "claude-code",
+            "--referee-driver",
+            "agy-cli",
+        ])
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".xdg"))
+        .env("PATH", &shim_path)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("AUTOCRANK_SHIM_SCENARIO")
+        .output()
+        .expect("failed to run autocrank cook without consent");
+    assert!(
+        !cook_blocked.status.success(),
+        "cook with claude-code should fail cleanly before unattended consent is granted"
+    );
+    let blocked_err = String::from_utf8_lossy(&cook_blocked.stderr);
+    assert!(
+        blocked_err.contains("--allow-unattended")
+            && blocked_err.contains("claude --dangerously-skip-permissions"),
+        "expected clear consent error mentioning --allow-unattended and flag:\n{blocked_err}"
+    );
+    assert!(
+        !root.join(".autocrank/local.toml").exists(),
+        "refused cook run must not write .autocrank/local.toml"
+    );
+
+    let cook_allowed = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args([
+            "cook",
+            "--thread",
+            "main",
+            "--claim",
+            "c2",
+            "--max-steps",
+            "1",
+            "--dev-driver",
+            "claude-code",
+            "--referee-driver",
+            "agy-cli",
+            "--allow-unattended",
+        ])
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".xdg"))
+        .env("PATH", &shim_path)
+        .env("AUTOCRANK_SHIM_LOG", &shim_log)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("AUTOCRANK_SHIM_SCENARIO")
+        .output()
+        .expect("failed to run autocrank cook with --allow-unattended");
+    assert!(
+        cook_allowed.status.success(),
+        "cook with --allow-unattended failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cook_allowed.stdout),
+        String::from_utf8_lossy(&cook_allowed.stderr)
+    );
+    let local_toml = fs::read_to_string(root.join(".autocrank/local.toml")).unwrap();
+    assert!(
+        local_toml.contains("allow_unattended_workers = true"),
+        "expected persisted consent in .autocrank/local.toml:\n{local_toml}"
+    );
+    let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert!(
+        exclude.lines().any(|l| l.trim() == ".autocrank/"),
+        "expected .autocrank/ in .git/info/exclude:\n{exclude}"
+    );
 }

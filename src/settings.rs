@@ -298,6 +298,12 @@ pub struct LocalSettingsFile {
     /// When `true` (default), Crank Board opens the inline KaTeX preview drawer by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_preview_default_open: Option<bool>,
+    /// When `true`, allows unattended Cook/Swarm Dev workers to pass non-interactive permission
+    /// flags (e.g. `claude --dangerously-skip-permissions`, `agy --dangerously-skip-permissions`,
+    /// `codex --sandbox workspace-write`, `gemini --approval-mode yolo`) inside isolated worktrees.
+    /// Stored strictly in local/global settings (never in committed `project.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_unattended_workers: Option<bool>,
 }
 
 impl LocalSettingsFile {
@@ -318,6 +324,7 @@ impl LocalSettingsFile {
             && self.show_full_model_slugs.is_none()
             && self.board_group_sources.is_none()
             && self.board_preview_default_open.is_none()
+            && self.allow_unattended_workers.is_none()
     }
 }
 
@@ -337,6 +344,7 @@ pub struct EffectiveSettings {
     pub show_full_model_slugs: bool,
     pub board_group_sources: bool,
     pub board_preview_default_open: bool,
+    pub allow_unattended_workers: bool,
 }
 
 pub fn normalize_theme(raw: Option<&str>) -> Option<String> {
@@ -540,6 +548,12 @@ pub fn resolve_effective_settings(
         .or(global.board_preview_default_open)
         .unwrap_or(true);
 
+    // Strictly local/global opt-in (never inherited from committed `project.toml`).
+    let allow_unattended_workers = repo
+        .allow_unattended_workers
+        .or(global.allow_unattended_workers)
+        .unwrap_or(false);
+
     EffectiveSettings {
         sync_auto_check_secs,
         default_dev_driver,
@@ -554,6 +568,7 @@ pub fn resolve_effective_settings(
         show_full_model_slugs,
         board_group_sources,
         board_preview_default_open,
+        allow_unattended_workers,
     }
 }
 
@@ -599,6 +614,14 @@ pub fn save_local_settings(
     };
     save_local_settings_to_path(&path, cfg)?;
     Ok(path)
+}
+
+/// Persists `allow_unattended_workers = true` in gitignored `<repo>/.autocrank/local.toml`,
+/// preserving any existing repository-local overrides.
+pub fn grant_repo_unattended_workers(ws_root: &Path) -> Result<PathBuf> {
+    let mut cfg = load_repo_settings(ws_root);
+    cfg.allow_unattended_workers = Some(true);
+    save_local_settings(ws_root, SettingsScope::Repo, &cfg)
 }
 
 pub fn save_local_settings_to_path(path: &Path, cfg: &LocalSettingsFile) -> Result<()> {
@@ -1083,5 +1106,58 @@ mod tests {
             "gpt-5.4"
         );
         assert_eq!(format_model_label("agy-cli", false), "agy-cli");
+    }
+
+    #[test]
+    fn unattended_worker_consent_is_local_only_and_preserves_other_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+
+        // Default is false; global=true can be revoked per-repo with repo=false.
+        let def = resolve_effective_settings(
+            &ProjectConfig::default(),
+            &LocalSettingsFile::default(),
+            &LocalSettingsFile::default(),
+        );
+        assert!(!def.allow_unattended_workers);
+
+        let global_on = LocalSettingsFile {
+            allow_unattended_workers: Some(true),
+            ..LocalSettingsFile::default()
+        };
+        let repo_off = LocalSettingsFile {
+            allow_unattended_workers: Some(false),
+            ..LocalSettingsFile::default()
+        };
+        assert!(
+            resolve_effective_settings(
+                &ProjectConfig::default(),
+                &global_on,
+                &LocalSettingsFile::default(),
+            )
+            .allow_unattended_workers
+        );
+        assert!(
+            !resolve_effective_settings(&ProjectConfig::default(), &global_on, &repo_off)
+                .allow_unattended_workers
+        );
+
+        // Saving repo consent preserves existing local overrides and git-excludes `.autocrank/`.
+        save_local_settings(
+            root,
+            SettingsScope::Repo,
+            &LocalSettingsFile {
+                theme: Some("balmer".into()),
+                ..LocalSettingsFile::default()
+            },
+        )
+        .unwrap();
+        grant_repo_unattended_workers(root).unwrap();
+        let loaded = load_repo_settings(root);
+        assert_eq!(loaded.allow_unattended_workers, Some(true));
+        assert_eq!(loaded.theme.as_deref(), Some("balmer"));
+        let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert!(exclude.lines().any(|l| l.trim() == ".autocrank/"));
     }
 }

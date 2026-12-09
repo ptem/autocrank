@@ -122,6 +122,8 @@ pub struct SaveLocalSettingsForm {
     pub board_group_sources: String,
     #[serde(default)]
     pub board_preview_default_open: String,
+    #[serde(default)]
+    pub allow_unattended_workers: String,
 }
 
 pub async fn save_local_settings_handler(
@@ -252,6 +254,12 @@ pub async fn save_local_settings_handler(
             "0" | "false" => Some(false),
             _ => None,
         };
+        let allow_unattended_workers = match form.allow_unattended_workers.trim() {
+            "" | "inherit" => None,
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        };
         LocalSettingsFile {
             sync_auto_check_secs,
             default_dev_driver,
@@ -266,6 +274,7 @@ pub async fn save_local_settings_handler(
             show_full_model_slugs,
             board_group_sources,
             board_preview_default_open,
+            allow_unattended_workers,
         }
     };
 

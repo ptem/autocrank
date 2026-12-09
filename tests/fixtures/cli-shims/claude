@@ -31,6 +31,7 @@ fi
 
 HAS_PRINT=0
 HAS_VERBOSE=0
+HAS_DEV_PERMS=0
 OUTPUT_FMT="text"
 RAW_ARGV="$*"
 
@@ -52,10 +53,22 @@ while [ $# -gt 0 ]; do
       OUTPUT_FMT="${1#--output-format=}"
       shift
       ;;
+    --dangerously-skip-permissions)
+      HAS_DEV_PERMS=1
+      shift
+      ;;
+    --permission-mode|--allowedTools|--allowed-tools)
+      HAS_DEV_PERMS=1
+      shift 2
+      ;;
+    --permission-mode=*|--allowedTools=*|--allowed-tools=*)
+      HAS_DEV_PERMS=1
+      shift
+      ;;
     --tools|--setting-sources|--system-prompt|--model|--effort|--mcp-config)
       shift 2
       ;;
-    --strict-mcp-config|--disable-slash-commands|--no-session-persistence|--dangerously-skip-permissions)
+    --strict-mcp-config|--disable-slash-commands|--no-session-persistence)
       shift
       ;;
     *)
@@ -71,6 +84,11 @@ fi
 
 if [ "$OUTPUT_FMT" = "stream-json" ] && [ "$HAS_VERBOSE" -ne 1 ]; then
   printf 'Error: When using --print, --output-format=stream-json requires --verbose\n' >&2
+  exit 1
+fi
+
+if [ "$OUTPUT_FMT" = "stream-json" ] && [ "$HAS_DEV_PERMS" -ne 1 ]; then
+  printf 'Error: non-interactive claude Dev worker missing permission flag (--dangerously-skip-permissions / --permission-mode / --allowedTools)\n' >&2
   exit 1
 fi
 

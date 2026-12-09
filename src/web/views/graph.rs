@@ -1386,6 +1386,7 @@ pub fn render_graph_page(
       <div class="cb-swarm-preflight-head">
         <span id="cb-swarm-preflight-status" class="cb-swarm-preflight-status">Checking environment &amp; models&hellip;</span>
         <div class="cb-swarm-preflight-acts">
+          <button type="button" id="cb-swarm-commit-ws" class="btn-link small" hidden>Commit workspace changes</button>
           <button type="button" id="cb-swarm-clear-cd" class="btn-link small" hidden>Clear cooldowns</button>
           <button type="button" id="cb-swarm-recheck" class="btn-link small">Re-check</button>
         </div>
@@ -1429,6 +1430,13 @@ pub fn render_graph_page(
       </label>
     </div>
     <label class="sync-opt small"><input type="checkbox" id="cb-swarm-autoland" checked /><span>Auto-land clean referee passes into main branch</span></label>
+    <div id="cb-swarm-consent" class="cb-worker-consent" hidden>
+      <label class="cb-worker-consent-label">
+        <input type="checkbox" id="cb-swarm-consent-chk" />
+        <span>Allow unattended worker edits &amp; shell checks in isolated git worktrees for this workspace</span>
+      </label>
+      <div id="cb-swarm-consent-detail" class="cb-worker-consent-detail"></div>
+    </div>
     <div id="cb-swarm-err" class="alert error inline" hidden></div>
     <div class="cb-swarm-form-actions">
       <button type="button" id="cb-swarm-cancel-modal">Cancel</button>
@@ -3119,6 +3127,11 @@ pub fn render_graph_page(
   var swarmPreflightList = document.getElementById("cb-swarm-preflight-list");
   var swarmRecheckBtn = document.getElementById("cb-swarm-recheck");
   var swarmClearCdBtn = document.getElementById("cb-swarm-clear-cd");
+  var swarmCommitWsBtn = document.getElementById("cb-swarm-commit-ws");
+  var swarmAutoLandCb = document.getElementById("cb-swarm-autoland");
+  var swarmConsentBox = document.getElementById("cb-swarm-consent");
+  var swarmConsentChk = document.getElementById("cb-swarm-consent-chk");
+  var swarmConsentDetail = document.getElementById("cb-swarm-consent-detail");
   var swarmDevSel = document.getElementById("cb-swarm-dev");
   var swarmRefSel = document.getElementById("cb-swarm-ref");
   var swarmDevModelSel = document.getElementById("cb-swarm-dev-model");
@@ -3486,6 +3499,38 @@ pub fn render_graph_page(
       warnings.push(w);
     }});
 
+    var git = swarmPreflightData.git || null;
+    var autoLandOn = !swarmAutoLandCb || !!swarmAutoLandCb.checked;
+    if (git) {{
+      var hasTargetDirtyBlocker = false;
+      (git.blockers || []).forEach(function (b) {{
+        var applies = !b.cards || !b.cards.length || b.cards.some(function (ck) {{ return !!selectedKeys[ck]; }});
+        if (applies) {{
+          if (b.code === "git_uncommitted_targets") hasTargetDirtyBlocker = true;
+          blockers.push(b);
+        }}
+      }});
+      if (autoLandOn) {{
+        (git.auto_land_blockers || []).forEach(function (b) {{
+          if (hasTargetDirtyBlocker && b.code === "git_uncommitted_autoland") return;
+          blockers.push(b);
+        }});
+      }} else {{
+        (git.warnings || []).forEach(function (w) {{
+          warnings.push(w);
+        }});
+      }}
+    }}
+
+    if (swarmCommitWsBtn) {{
+      var canCommit = !!(git && git.can_one_click_commit);
+      swarmCommitWsBtn.hidden = !canCommit;
+      if (canCommit && !swarmCommitWsBtn.disabled) {{
+        var nFiles = (git.stageable_paths || []).length;
+        swarmCommitWsBtn.textContent = "Commit workspace (" + nFiles + ")";
+      }}
+    }}
+
     var devBlockers = renderRoleModelMeta("dev");
     var refBlockers = renderRoleModelMeta("ref");
     devBlockers.concat(refBlockers).forEach(function (msg) {{
@@ -3538,8 +3583,19 @@ pub fn render_graph_page(
       swarmPreflightList.appendChild(el);
     }});
 
+    var devEntry = swarmDevSel ? findSwarmDriver(swarmDevSel.value) : null;
+    var unattendedFlag = (devEntry && devEntry.unattended_flag) ? devEntry.unattended_flag : "";
+    var needsConsent = Boolean(unattendedFlag && !swarmPreflightData.allow_unattended_workers);
+    if (swarmConsentBox) {{
+      swarmConsentBox.hidden = !needsConsent;
+      if (needsConsent && swarmConsentDetail) {{
+        swarmConsentDetail.textContent = "Passes `" + unattendedFlag + "`. Saved locally in .autocrank/local.toml (not committed); revoke anytime in Settings.";
+      }}
+    }}
+
     if (swarmLaunchBtn) {{
-      swarmLaunchBtn.disabled = blockers.length > 0 || !Object.keys(selectedKeys).length;
+      var consentMissing = needsConsent && !(swarmConsentChk && swarmConsentChk.checked);
+      swarmLaunchBtn.disabled = blockers.length > 0 || !Object.keys(selectedKeys).length || consentMissing;
     }}
   }}
 
@@ -3571,6 +3627,8 @@ pub fn render_graph_page(
   if (swarmBtn && swarmModal) {{
     swarmBtn.addEventListener("click", function () {{
       if (swarmErr) swarmErr.hidden = true;
+      if (swarmConsentChk) swarmConsentChk.checked = false;
+      if (swarmConsentBox) swarmConsentBox.hidden = true;
       if (typeof swarmModal.showModal === "function") swarmModal.showModal();
       loadSwarmPreflight(false);
     }});
@@ -3591,6 +3649,44 @@ pub fn render_graph_page(
           .then(function () {{ loadSwarmPreflight(true); }})
           .catch(function () {{ loadSwarmPreflight(true); }});
       }});
+    }}
+    if (swarmCommitWsBtn) {{
+      swarmCommitWsBtn.addEventListener("click", function () {{
+        if (swarmErr) swarmErr.hidden = true;
+        swarmCommitWsBtn.disabled = true;
+        swarmCommitWsBtn.textContent = "Committing…";
+        fetch("/api/swarm/commit-workspace", {{
+          method: "POST",
+          headers: {{ "X-Autocrank-Csrf": DATA.csrf }}
+        }})
+          .then(function (r) {{
+            return r.json().then(function (body) {{ return {{ ok: r.ok, body: body }}; }});
+          }})
+          .then(function (res) {{
+            swarmCommitWsBtn.disabled = false;
+            if (!res.ok) {{
+              if (swarmErr) {{
+                swarmErr.textContent = (res.body && res.body.error) || "Failed to commit workspace changes.";
+                swarmErr.hidden = false;
+              }}
+            }}
+            loadSwarmPreflight(false);
+          }})
+          .catch(function (err) {{
+            swarmCommitWsBtn.disabled = false;
+            if (swarmErr) {{
+              swarmErr.textContent = "Network error committing workspace: " + err;
+              swarmErr.hidden = false;
+            }}
+            loadSwarmPreflight(false);
+          }});
+      }});
+    }}
+    if (swarmAutoLandCb) {{
+      swarmAutoLandCb.addEventListener("change", evaluateSwarmPreflightUI);
+    }}
+    if (swarmConsentChk) {{
+      swarmConsentChk.addEventListener("change", evaluateSwarmPreflightUI);
     }}
     if (swarmDevSel) {{
       swarmDevSel.addEventListener("change", function () {{
@@ -3661,7 +3757,8 @@ pub fn render_graph_page(
         referee_effort: swarmRefEffSel.value,
         max_steps: parseInt(document.getElementById("cb-swarm-steps").value, 10) || 3,
         concurrency: parseInt(document.getElementById("cb-swarm-conc").value, 10) || 3,
-        auto_land: !!document.getElementById("cb-swarm-autoland").checked
+        auto_land: !!document.getElementById("cb-swarm-autoland").checked,
+        allow_unattended: !!(swarmConsentChk && swarmConsentBox && !swarmConsentBox.hidden && swarmConsentChk.checked)
       }};
       fetch("/api/swarm/start", {{
         method: "POST",

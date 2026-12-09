@@ -51,6 +51,8 @@ pub struct StartCookForm {
     timeout_mins: u64,
     dev_driver: String,
     referee_driver: String,
+    #[serde(default)]
+    allow_unattended: Option<String>,
 }
 
 pub async fn start_cook_handler(
@@ -65,19 +67,51 @@ pub async fn start_cook_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
+    let (dev_effort, referee_effort, mut allow_unattended_workers) =
+        match crate::workspace::Workspace::load(&state.root) {
+            Ok(ws) => {
+                let eff = crate::settings::load_effective_settings(&ws);
+                (
+                    eff.default_dev_effort,
+                    eff.default_referee_effort,
+                    eff.allow_unattended_workers,
+                )
+            }
+            Err(_) => (
+                crate::model::EffortLevel::High,
+                crate::model::EffortLevel::High,
+                false,
+            ),
+        };
+    let consent_checked = matches!(
+        form.allow_unattended.as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    );
+    if !allow_unattended_workers && consent_checked {
+        if let Err(e) = crate::settings::grant_repo_unattended_workers(&state.root) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed saving worker consent: {e:#}"),
+            )
+                .into_response();
+        }
+        allow_unattended_workers = true;
+    }
+    if !allow_unattended_workers
+        && let Ok(drivers_cfg) = load_drivers(&state.root)
+        && let Some(dev_cfg) = drivers_cfg.drivers.get(&form.dev_driver)
+        && let Some(flag_desc) = crate::drivers::dev_driver_unattended_flag_description(dev_cfg)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Unattended worker permissions have not been granted for this workspace (`{flag_desc}`). Check the consent box on the Cook page or enable it in /settings."
+            ),
+        )
+            .into_response();
+    }
     let job_id = format!("cook-{}", Utc::now().timestamp_millis());
     let tx = register_job(&state, job_id.clone());
-
-    let (dev_effort, referee_effort) = match crate::workspace::Workspace::load(&state.root) {
-        Ok(ws) => {
-            let eff = crate::settings::load_effective_settings(&ws);
-            (eff.default_dev_effort, eff.default_referee_effort)
-        }
-        Err(_) => (
-            crate::model::EffortLevel::High,
-            crate::model::EffortLevel::High,
-        ),
-    };
 
     let opts = CookOptions {
         thread: thread.clone(),
