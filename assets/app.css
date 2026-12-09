@@ -333,6 +333,169 @@ html[data-theme="balmer"] .topbar::before {
 .brand-logo .ink { fill: currentColor; }
 .brand-logo .accent-stroke { stroke: var(--brand-accent); }
 .brand-logo .accent-fill { fill: var(--brand-accent); }
+.brand-logo .brand-o-rotor { transform-origin: 64px 64px; }
+
+/* Flywheel crank (1.3s general busy/navigation loader) + calm swarm churn (4.0s + diagonal cell wave) */
+@keyframes autocrank-crank-flywheel {
+  0%   { transform: rotate(0deg); }
+  10%  { transform: rotate(6.4deg); }
+  20%  { transform: rotate(24.0deg); }
+  30%  { transform: rotate(60.0deg); }
+  40%  { transform: rotate(114.4deg); }
+  50%  { transform: rotate(180.0deg); }
+  60%  { transform: rotate(245.6deg); }
+  70%  { transform: rotate(300.0deg); }
+  80%  { transform: rotate(336.0deg); }
+  90%  { transform: rotate(353.6deg); }
+  100% { transform: rotate(360deg); }
+}
+@keyframes autocrank-crank-calm {
+  0%   { transform: rotate(0deg); }
+  10%  { transform: rotate(9deg); }
+  25%  { transform: rotate(48deg); }
+  50%  { transform: rotate(180deg); }
+  75%  { transform: rotate(312deg); }
+  90%  { transform: rotate(351deg); }
+  100% { transform: rotate(360deg); }
+}
+@keyframes autocrank-cell-wave {
+  0%, 100% { opacity: 0.36; }
+  35%      { opacity: 1; }
+  70%      { opacity: 0.36; }
+}
+@keyframes autocrank-strip-trace {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(420%); }
+}
+
+html.is-busy .brand-logo .brand-o-rotor {
+  animation-name: autocrank-crank-flywheel;
+  animation-duration: var(--crank-dur, 1.3s);
+  animation-timing-function: linear;
+  animation-delay: var(--crank-delay, 0ms);
+  animation-iteration-count: var(--crank-iters, infinite);
+}
+
+.swarm-icon {
+  display: block;
+  flex-shrink: 0;
+  color: var(--fg);
+}
+.swarm-icon .ink { fill: currentColor; }
+.swarm-icon .accent-stroke { stroke: var(--tone, var(--live)); }
+.swarm-icon .accent-fill { fill: var(--tone, var(--live)); }
+.swarm-icon .swarm-rotor { transform-origin: 64px 64px; }
+
+.is-churning .swarm-icon .swarm-rotor {
+  animation: autocrank-crank-calm 4.0s linear infinite;
+}
+.is-churning .swarm-icon .sc0 { animation: autocrank-cell-wave 2.4s ease-in-out infinite 0.0s; }
+.is-churning .swarm-icon .sc1 { animation: autocrank-cell-wave 2.4s ease-in-out infinite 0.3s; }
+.is-churning .swarm-icon .sc2 { animation: autocrank-cell-wave 2.4s ease-in-out infinite 0.6s; }
+.is-churning .swarm-icon .sc3 { animation: autocrank-cell-wave 2.4s ease-in-out infinite 0.9s; }
+
+/* Option A: Full-width semantic frontier-swarm strip directly below .topbar */
+.swarm-strip {
+  --tone: var(--live);
+  --tone-bg: var(--live-bg);
+  position: relative;
+  flex: 0 0 auto;
+  overflow: hidden;
+  min-height: 36px;
+  padding: 4px 18px 4px 15px;
+  background: color-mix(in srgb, var(--tone-bg) 55%, var(--surface));
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--tone);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.swarm-strip[hidden],
+.swarm-strip [hidden] {
+  display: none;
+}
+.swarm-strip.tone-live    { --tone: var(--live);    --tone-bg: var(--live-bg); }
+.swarm-strip.tone-success { --tone: var(--success); --tone-bg: var(--success-bg); }
+.swarm-strip.tone-warning { --tone: var(--warning); --tone-bg: var(--warning-bg); }
+.swarm-strip.tone-error   { --tone: var(--error);   --tone-bg: var(--error-bg); }
+.swarm-strip.tone-muted   { --tone: var(--muted);   --tone-bg: var(--muted-bg); }
+
+.swarm-strip.is-churning::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 1.5px;
+  width: 24%;
+  background: var(--tone);
+  opacity: 0.85;
+  pointer-events: none;
+  animation: autocrank-strip-trace 4.0s ease-in-out infinite;
+}
+.swarm-strip:not(.is-churning)::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background: var(--tone);
+  opacity: 0.45;
+  pointer-events: none;
+}
+.swarm-strip-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.swarm-strip-icon {
+  width: 22px;
+  height: 22px;
+}
+.swarm-strip-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.swarm-strip.tone-success .swarm-strip-title { color: var(--success); }
+.swarm-strip.tone-warning .swarm-strip-title { color: var(--warning); }
+.swarm-strip.tone-error .swarm-strip-title   { color: var(--error); }
+.swarm-strip-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.swarm-strip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.swarm-strip-btn {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+  border-radius: var(--radius);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.is-busy .brand-logo .brand-o-rotor,
+  .is-churning .swarm-icon .swarm-rotor,
+  .is-churning .swarm-icon .sc0,
+  .is-churning .swarm-icon .sc1,
+  .is-churning .swarm-icon .sc2,
+  .is-churning .swarm-icon .sc3,
+  .swarm-strip.is-churning::after {
+    animation: none;
+    opacity: 1;
+  }
+}
 
 html[data-theme="balmer"] img.brand-logo {
   filter: hue-rotate(167deg) saturate(1.25);
@@ -3559,6 +3722,8 @@ html[data-theme="balmer"][data-color-scheme="dark"] .cb-viewport {
   flex-direction: column;
   justify-content: space-between;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
   transition: opacity 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out;
 }
 .cb-node[hidden] {
@@ -3870,10 +4035,48 @@ html[data-theme="balmer"][data-color-scheme="dark"] .cb-viewport {
   opacity: 0.19;
 }
 
-.cb-card-link:hover {
+.slot-top-right {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  flex-shrink: 0;
+}
+.cb-open-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 0;
+  height: 16px;
+  margin-left: 0;
+  overflow: hidden;
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--muted);
+  text-decoration: none;
+  opacity: 0;
+  pointer-events: none;
+  transition: width 110ms ease-out, margin-left 110ms ease-out, opacity 110ms ease-out, color 110ms ease-out, background-color 110ms ease-out;
+}
+.cb-node:not(.is-dim):hover .cb-open-link,
+.cb-node.is-selected .cb-open-link,
+.cb-open-link:focus-visible {
+  width: 16px;
+  margin-left: 4px;
+  opacity: 1;
+  pointer-events: auto;
+}
+.cb-open-link:hover,
+.cb-open-link:focus-visible {
   color: var(--link);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  background: var(--primary-tint);
+  text-decoration: none;
+}
+.cb-node.is-dim .cb-open-link {
+  width: 0;
+  margin-left: 0;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .cb-node-top,
@@ -4645,6 +4848,14 @@ button:disabled,
   opacity: 0.42;
   cursor: not-allowed;
 }
+#cb-swarm-btn:disabled {
+  background: var(--muted-bg);
+  border-color: var(--border);
+  color: var(--muted);
+  opacity: 0.78;
+  box-shadow: none;
+  cursor: not-allowed;
+}
 .cb-swarm-preflight-head {
   display: flex;
   align-items: center;
@@ -4769,6 +4980,25 @@ button:disabled,
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
+}
+.cb-swarm-bar-icon {
+  --tone: var(--live);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+.cb-swarm-bar-icon.tone-live    { --tone: var(--live); }
+.cb-swarm-bar-icon.tone-success { --tone: var(--success); }
+.cb-swarm-bar-icon.tone-warning { --tone: var(--warning); }
+.cb-swarm-bar-icon.tone-error   { --tone: var(--error); }
+.cb-swarm-bar-icon.tone-muted   { --tone: var(--muted); }
+.cb-swarm-bar-icon[hidden] { display: none; }
+.cb-swarm-bar-icon .swarm-icon {
+  width: 18px;
+  height: 18px;
 }
 .cb-swarm-chips {
   display: flex;

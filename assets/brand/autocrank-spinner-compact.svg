@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="autocrank compact loading spinner">
+  <defs>
+    <style>
+      .ink { fill: #18181B; }
+      @media (prefers-color-scheme: dark) {
+        .ink { fill: #F4F4F5; }
+      }
+      @keyframes crank-flywheel {
+        0%   { transform: rotate(0deg); }
+        10%  { transform: rotate(6.4deg); }
+        20%  { transform: rotate(24.0deg); }
+        30%  { transform: rotate(60.0deg); }
+        40%  { transform: rotate(114.4deg); }
+        50%  { transform: rotate(180.0deg); }
+        60%  { transform: rotate(245.6deg); }
+        70%  { transform: rotate(300.0deg); }
+        80%  { transform: rotate(336.0deg); }
+        90%  { transform: rotate(353.6deg); }
+        100% { transform: rotate(360deg); }
+      }
+      .crank-ring {
+        transform-origin: 64px 64px;
+        animation: crank-flywheel 1.3s linear infinite;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .crank-ring { animation: none; }
+      }
+    </style>
+  </defs>
+
+  <!-- Compact (2,1) flywheel spinner tuned for 16px-28px inline loaders -->
+  <g class="crank-ring">
+    <path
+      d="M 67.28 110.89 A 47 47 0 1 1 109.60 75.37"
+      fill="none"
+      stroke="#E85D26"
+      stroke-width="11.5"
+      stroke-linecap="round"
+    />
+    <path
+      d="M 103.5 91.5 L 124.2 74.4 L 97.6 67.2 Z"
+      fill="#E85D26"
+      stroke="#E85D26"
+      stroke-width="2.2"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <g class="ink" fill="#18181B">
+    <rect x="39.0" y="39.0" width="18" height="18" rx="4.0" />
+    <rect x="39.0" y="66.0" width="18" height="18" rx="4.0" />
+  </g>
+  <rect x="66.0" y="39.0" width="18" height="18" rx="4.0" fill="#E85D26" />
+</svg>

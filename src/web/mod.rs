@@ -343,6 +343,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/assets/favicon-32.png", get(assets::serve_favicon_png))
         .route("/assets/wordmark.svg", get(assets::serve_wordmark_svg))
         .route("/assets/icon.svg", get(assets::serve_icon_svg))
+        .route("/assets/spinner.svg", get(assets::serve_spinner_svg))
+        .route(
+            "/assets/spinner-compact.svg",
+            get(assets::serve_spinner_compact_svg),
+        )
+        .route("/assets/swarm-icon.svg", get(assets::serve_swarm_icon_svg))
         .route("/assets/babel.jpg", get(assets::serve_babel_jpg))
         .route("/assets/app.css", get(assets::serve_app_css))
         .route("/assets/htmx.min.js", get(assets::serve_htmx))

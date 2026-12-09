@@ -15,8 +15,10 @@
 
   <!-- Compact 3-block (2,1) Ferrers loop tuned for small navbar/header heights -->
   <g transform="translate(142.02, 27.12) scale(0.43006)">
-    <path class="accent-stroke" d="M 67.28 110.89 A 47 47 0 1 1 109.60 75.37" fill="none" stroke="#E85D26" stroke-width="12.2" stroke-linecap="round" />
-    <path class="accent-fill accent-stroke" d="M 105.4 89.6 L 122.8 74.6 L 99.4 68.2 Z" fill="#E85D26" stroke="#E85D26" stroke-width="2.2" stroke-linejoin="round" />
+    <g class="brand-o-rotor">
+      <path class="accent-stroke" d="M 67.28 110.89 A 47 47 0 1 1 109.60 75.37" fill="none" stroke="#E85D26" stroke-width="12.2" stroke-linecap="round" />
+      <path class="accent-fill accent-stroke" d="M 105.4 89.6 L 122.8 74.6 L 99.4 68.2 Z" fill="#E85D26" stroke="#E85D26" stroke-width="2.2" stroke-linejoin="round" />
+    </g>
     <g class="ink" fill="#18181B">
       <rect x="41.5" y="41.5" width="19.5" height="19.5" rx="4.5" />
       <rect x="41.5" y="66.0" width="19.5" height="19.5" rx="4.5" />

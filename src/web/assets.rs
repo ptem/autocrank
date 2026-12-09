@@ -13,6 +13,10 @@ pub const WORDMARK_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-wor
 pub const WORDMARK_SVG_STR: &str =
     include_str!("../../assets/brand/autocrank-wordmark-compact.svg");
 pub const ICON_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-icon.svg");
+pub const SPINNER_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-spinner.svg");
+pub const SPINNER_COMPACT_SVG: &[u8] =
+    include_bytes!("../../assets/brand/autocrank-spinner-compact.svg");
+pub const SWARM_ICON_SVG: &[u8] = include_bytes!("../../assets/brand/autocrank-swarm-icon.svg");
 pub const BABEL_JPG: &[u8] = include_bytes!("../../assets/brand/babel.jpg");
 pub const HTMX_JS: &[u8] = include_bytes!("../../assets/vendor/htmx.min.js");
 pub const KATEX_JS: &[u8] = include_bytes!("../../assets/vendor/katex.min.js");
@@ -186,6 +190,33 @@ pub(super) async fn serve_icon_svg() -> impl IntoResponse {
             (header::CACHE_CONTROL, VENDOR_CACHE),
         ],
         ICON_SVG,
+    )
+}
+pub(super) async fn serve_spinner_svg() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
+        SPINNER_SVG,
+    )
+}
+pub(super) async fn serve_spinner_compact_svg() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
+        SPINNER_COMPACT_SVG,
+    )
+}
+pub(super) async fn serve_swarm_icon_svg() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, VENDOR_CACHE),
+        ],
+        SWARM_ICON_SVG,
     )
 }
 pub(super) async fn serve_babel_jpg() -> impl IntoResponse {

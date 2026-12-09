@@ -1075,9 +1075,9 @@ pub fn render_graph_page(
                 r#"<div class="cb-node cb-source st-{st_tone}{sus_cls}" data-id="{id_esc}" data-role="source" data-source-id="{sid_attr}" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
   <div class="slot-top">
     <span class="slot-top-left"><span class="c-kind is-src">SRC</span>{pages_html}</span>
-    <span class="slot-status-wrap">{chip_html}</span>
+    <span class="slot-top-right"><span class="slot-status-wrap">{chip_html}</span><a class="cb-open-link" href="{href_esc}" draggable="false" title="Open in Library" aria-label="Open source">&#8599;</a></span>
   </div>
-  <a class="cb-card-link slot-title-1" href="{href_esc}">{title_esc}</a>
+  <div class="cb-card-title slot-title-1">{title_esc}</div>
   <div class="slot-foot">
     <span class="slot-foot-left mono {fl_cls}">{fl}</span>
     <span class="slot-foot-right mono {fr_tone}">{fr}</span>
@@ -1156,9 +1156,9 @@ pub fn render_graph_page(
   <div class="top-sweep" aria-hidden="true"></div>
   <div class="slot-top">
     <span class="slot-top-left">{thread_prefix}<span class="c-kind">{kind_lbl}</span>{frontier_pill}{lock_icon}</span>
-    <span class="slot-status-wrap">{chip_html}</span>
+    <span class="slot-top-right"><span class="slot-status-wrap">{chip_html}</span><a class="cb-open-link" href="{href_esc}" draggable="false" title="Open in Workbench" aria-label="Open card">&#8599;</a></span>
   </div>
-  <a class="cb-card-link slot-title-2" href="{href_esc}">{title_esc}</a>
+  <div class="cb-card-title slot-title-2">{title_esc}</div>
   <div class="slot-foot">
     <span class="slot-foot-left mono {fl_cls}" title="{fl_title_esc}">{fl_esc}</span>
     <span class="slot-foot-right mono {fr_tone}">{fr_esc}</span>
@@ -1298,13 +1298,25 @@ pub fn render_graph_page(
         .collect();
     frontier_claims.sort_by_key(|n| n.frontier_rank.unwrap_or(usize::MAX));
 
+    let swarm_active_now = live_ctx
+        .as_ref()
+        .and_then(|ctx| ctx.swarm_snapshot)
+        .is_some_and(|s| s.active);
     let swarm_btn = if live_ctx.is_some()
         && !frontier_claims.is_empty()
         && !cli_dev_drivers.is_empty()
     {
+        let idle_lbl = format!("Swarm ({})", frontier_claims.len());
+        let (dis_attr, lbl) = if swarm_active_now {
+            (" disabled", "Swarming…".to_string())
+        } else {
+            ("", idle_lbl.clone())
+        };
         format!(
-            r#"<button type="button" id="cb-swarm-btn" class="primary" title="Run parallel isolated cook+referee passes across frontier claims">Swarm ({})</button>"#,
-            frontier_claims.len()
+            r#"<button type="button" id="cb-swarm-btn" class="primary" data-idle-label="{idle}" title="Run parallel isolated cook+referee passes across frontier claims"{dis}>{lbl}</button>"#,
+            idle = escape_html(&idle_lbl),
+            dis = dis_attr,
+            lbl = escape_html(&lbl),
         )
     } else {
         String::new()
@@ -1454,13 +1466,9 @@ pub fn render_graph_page(
         r#"<div id="cb-swarm-drawer" class="cb-swarm-drawer" hidden>
   <div class="cb-swarm-bar">
     <div class="cb-swarm-bar-left">
-      <span id="cb-swarm-status-lbl" class="cb-swarm-status-lbl">Swarm</span>
+      <span id="cb-swarm-bar-icon" class="cb-swarm-bar-icon" aria-hidden="true" hidden><svg class="swarm-icon" viewBox="0 0 128 128"><g class="swarm-rotor"><path class="accent-stroke" d="M 67.28 110.89 A 47 47 0 1 1 109.60 75.37" fill="none" stroke-width="11.5" stroke-linecap="round"/><path class="accent-fill accent-stroke" d="M 103.5 91.5 L 124.2 74.4 L 97.6 67.2 Z" stroke-width="2.2" stroke-linejoin="round"/></g><rect class="ink sc0" x="39" y="39" width="18" height="18" rx="4"/><rect class="ink sc2" x="39" y="66" width="18" height="18" rx="4"/><rect class="accent-fill sc1" x="66" y="39" width="18" height="18" rx="4"/></svg></span>
+      <span id="cb-swarm-status-lbl" class="cb-swarm-status-lbl">Swarm logs</span>
       <div id="cb-swarm-chips" class="cb-swarm-chips"></div>
-    </div>
-    <div class="cb-swarm-bar-right">
-      <button type="button" id="cb-swarm-cancel-run" class="btn-danger" hidden>Cancel swarm</button>
-      <button type="button" id="cb-swarm-refresh-btn" hidden>Refresh board</button>
-      <button type="button" id="cb-swarm-dismiss-btn" hidden>Dismiss</button>
     </div>
   </div>
   <div id="cb-swarm-log-pane" class="cb-swarm-log-pane" hidden>
@@ -1644,7 +1652,7 @@ pub fn render_graph_page(
           <span>Dashed = cross-thread</span>
         </div>
         <div class="cb-legend-right">
-          <span class="cb-legend-hint">Click title to open &middot; Space: preview &middot; Hold Shift: peek sources &middot; Hold Ctrl: peek frontier</span>
+          <span class="cb-legend-hint">Click card to inspect &middot; Double-click or &#8599; to open &middot; Space: preview &middot; Hold Shift: peek sources &middot; Hold Ctrl: peek frontier</span>
         </div>
       </div>
       <div id="cb-insp-detail" class="cb-insp-detail" hidden>
@@ -1782,15 +1790,28 @@ pub fn render_graph_page(
     el.addEventListener("click", function (ev) {{
       if (ev.target && ev.target.closest && ev.target.closest("[data-toggle-stack]")) return;
       ev.stopPropagation();
-      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-      if (ev.target && ev.target.closest && ev.target.closest("a.cb-card-link")) {{
-        if (ev.shiftKey) {{
+      if (ev.target && ev.target.closest && ev.target.closest("a.cb-open-link")) {{
+        if (ev.shiftKey && !ev.metaKey && !ev.ctrlKey) {{
           ev.preventDefault();
-          var href = ev.target.closest("a.cb-card-link").getAttribute("href");
-          if (href) window.location = href;
+          var openHref = ev.target.closest("a.cb-open-link").getAttribute("href");
+          if (openHref) {{
+            if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+            window.location = openHref;
+          }}
+        }} else if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.button === 0) {{
+          if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
         }}
         return;
       }}
+      if (ev.metaKey || ev.ctrlKey) {{
+        var metaLink = el.querySelector("a.cb-open-link");
+        if (metaLink && metaLink.getAttribute("href")) {{
+          ev.preventDefault();
+          window.open(metaLink.getAttribute("href"), "_blank", "noopener");
+        }}
+        return;
+      }}
+      if (ev.altKey) return;
       ev.preventDefault();
       pinnedId = (pinnedId === id) ? null : id;
       renderHighlight();
@@ -1801,9 +1822,13 @@ pub fn render_graph_page(
     }});
     el.addEventListener("dblclick", function (ev) {{
       if (ev.target && ev.target.closest && ev.target.closest("[data-toggle-stack]")) return;
+      if (ev.target && ev.target.closest && ev.target.closest("a.cb-open-link")) return;
       ev.stopPropagation();
-      var a = el.querySelector("a.cb-card-link");
-      if (a) window.location = a.getAttribute("href");
+      var a = el.querySelector("a.cb-open-link");
+      if (a && a.getAttribute("href")) {{
+        if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+        window.location = a.getAttribute("href");
+      }}
     }});
   }}
 
@@ -1977,7 +2002,7 @@ pub fn render_graph_page(
           var childEl = nodeById[cid] || nodesWrap.querySelector('[data-id="' + CSS.escape(cid) + '"]');
           if (childEl) {{
             if (!stackHref) {{
-              var ca = childEl.querySelector("a.cb-card-link");
+              var ca = childEl.querySelector("a.cb-open-link");
               var rawH = ca ? (ca.getAttribute("href") || "") : "";
               if (rawH) {{
                 stackHref = rawH.replace(/\/e\/[^/]+\/index\.html$/, "/index.html").replace(/\/e\/[^/]+$/, "");
@@ -2026,14 +2051,17 @@ pub fn render_graph_page(
               '<button type="button" class="cb-stack-chev" data-toggle-stack="' + escHtml(g.sid) + '" title="Expand ' + sum.total + ' excerpts" aria-label="Expand excerpts">' + chevSvg() + '</button>' +
               '<span class="c-kind is-src">SRC &middot; ' + escHtml(g.blob) + '</span>' +
             '</span>' +
-            '<span class="slot-status-wrap">' + statusChipHtml(sum.tone, sum.code) + '</span>' +
+            '<span class="slot-top-right">' +
+              '<span class="slot-status-wrap">' + statusChipHtml(sum.tone, sum.code) + '</span>' +
+              '<a class="cb-open-link" draggable="false" title="Open in Library" aria-label="Open source">&#8599;</a>' +
+            '</span>' +
           '</div>' +
-          '<a class="cb-card-link slot-title-1" style="padding-left:19px">' + escHtml(g.citation) + '</a>' +
+          '<div class="cb-card-title slot-title-1" style="padding-left:19px">' + escHtml(g.citation) + '</div>' +
           '<div class="slot-foot" style="padding-left:19px">' +
             '<span class="slot-foot-left mono t-sub">' + sum.total + ' excerpts &middot; click &rsaquo;</span>' +
             '<span class="slot-foot-right mono t-sub">' + sum.citeCount + (sum.citeCount === 1 ? ' use' : ' uses') + '</span>' +
           '</div>';
-        var stackLink = stackEl.querySelector("a.cb-card-link");
+        var stackLink = stackEl.querySelector("a.cb-open-link");
         if (stackLink) stackLink.setAttribute("href", stackHref);
         nodesWrap.appendChild(stackEl);
         bindNodeInteractions(stackEl);
@@ -2697,7 +2725,7 @@ pub fn render_graph_page(
         inspBlockers.textContent = "No active blockers.";
       }}
       inspBlockers.setAttribute("title", inspBlockers.textContent);
-      var href = info.href || (nodeById[activeId] && nodeById[activeId].querySelector("a.cb-card-link") && nodeById[activeId].querySelector("a.cb-card-link").getAttribute("href"));
+      var href = info.href || (nodeById[activeId] && nodeById[activeId].querySelector("a.cb-open-link") && nodeById[activeId].querySelector("a.cb-open-link").getAttribute("href"));
       if (href) {{
         inspTitle.setAttribute("href", href);
         inspOpen.setAttribute("href", href);
@@ -3059,6 +3087,15 @@ pub fn render_graph_page(
         if (!pinnedId && hoveredId) {{ pinnedId = hoveredId; renderHighlight(); }}
         setPreviewOpen(!previewOpen);
       }}
+    }} else if (ev.key === "Enter" && pinnedId && !(ev.target && /BUTTON|A/.test(ev.target.tagName))) {{
+      var pinnedEl = nodeById[pinnedId];
+      var openA = pinnedEl && pinnedEl.querySelector("a.cb-open-link");
+      var dest = (openA && openA.getAttribute("href")) || (DATA.nodes[pinnedId] && DATA.nodes[pinnedId].href);
+      if (dest) {{
+        ev.preventDefault();
+        if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+        window.location = dest;
+      }}
     }} else if (ev.key === "Escape") {{
       if (pinnedId) {{
         pinnedId = null;
@@ -3145,11 +3182,9 @@ pub fn render_graph_page(
   var swarmPreflightData = null;
   var swarmPreflightLoading = false;
   var swarmDrawer = document.getElementById("cb-swarm-drawer");
+  var swarmBarIcon = document.getElementById("cb-swarm-bar-icon");
   var swarmStatusLbl = document.getElementById("cb-swarm-status-lbl");
   var swarmChips = document.getElementById("cb-swarm-chips");
-  var swarmCancelRunBtn = document.getElementById("cb-swarm-cancel-run");
-  var swarmRefreshBtn = document.getElementById("cb-swarm-refresh-btn");
-  var swarmDismissBtn = document.getElementById("cb-swarm-dismiss-btn");
   var swarmLogPane = document.getElementById("cb-swarm-log-pane");
   var swarmLogCard = document.getElementById("cb-swarm-log-card");
   var swarmLogSummary = document.getElementById("cb-swarm-log-summary");
@@ -3234,19 +3269,24 @@ pub fn render_graph_page(
     if (!swarmDrawer) return;
     if (!run || !run.cards || !run.cards.length) {{
       swarmDrawer.hidden = true;
+      if (swarmBarIcon) swarmBarIcon.hidden = true;
+      if (swarmBtn) {{
+        swarmBtn.disabled = false;
+        var idleLblEmpty = swarmBtn.getAttribute("data-idle-label");
+        if (idleLblEmpty) swarmBtn.textContent = idleLblEmpty;
+      }}
+      if (typeof window.autocrankSyncSwarmIndicator === "function") {{
+        window.autocrankSyncSwarmIndicator(null);
+      }}
       closeSwarmStream();
       return;
     }}
     swarmDrawer.hidden = false;
 
-    var doneCt = 0, landedCt = 0, gapCt = 0;
     var selectedCardObj = null;
     if (swarmChips) swarmChips.innerHTML = "";
     run.cards.forEach(function (c) {{
       var active = isSwarmPhaseActive(c.phase);
-      if (!active) doneCt++;
-      if (c.phase === "landed") landedCt++;
-      if (c.phase === "gap" || c.phase === "conflict") gapCt++;
       if (c.key === swarmSelectedKey) selectedCardObj = c;
 
       var tone = swarmPhaseTone(c.phase);
@@ -3275,21 +3315,29 @@ pub fn render_graph_page(
       }}
     }});
 
+    var swarmInfo = typeof window.autocrankClassifySwarm === "function"
+      ? window.autocrankClassifySwarm(run)
+      : null;
     if (swarmStatusLbl) {{
-      if (run.active) {{
-        swarmStatusLbl.textContent = "Swarm active · " + doneCt + "/" + run.cards.length + " done";
+      swarmStatusLbl.textContent = "Swarm logs";
+    }}
+    if (swarmBarIcon) {{
+      if (swarmInfo) {{
+        swarmBarIcon.hidden = false;
+        swarmBarIcon.className = "cb-swarm-bar-icon tone-" + swarmInfo.tone + (swarmInfo.churning ? " is-churning" : "");
       }} else {{
-        var parts = [];
-        if (landedCt > 0) parts.push(landedCt + " landed");
-        if (gapCt > 0) parts.push(gapCt + " need attention");
-        if (!parts.length) parts.push(doneCt + "/" + run.cards.length + " finished");
-        swarmStatusLbl.textContent = "Swarm finished · " + parts.join(", ");
+        swarmBarIcon.hidden = true;
+        swarmBarIcon.className = "cb-swarm-bar-icon";
       }}
     }}
-    if (swarmCancelRunBtn) swarmCancelRunBtn.hidden = !run.active;
-    if (swarmRefreshBtn) swarmRefreshBtn.hidden = run.active;
-    if (swarmDismissBtn) swarmDismissBtn.hidden = run.active;
-    if (swarmBtn) swarmBtn.disabled = !!run.active;
+    if (swarmBtn) {{
+      swarmBtn.disabled = !!run.active;
+      var idleLbl = swarmBtn.getAttribute("data-idle-label");
+      if (idleLbl) swarmBtn.textContent = run.active ? "Swarming…" : idleLbl;
+    }}
+    if (typeof window.autocrankSyncSwarmIndicator === "function") {{
+      window.autocrankSyncSwarmIndicator(run);
+    }}
 
     if (selectedCardObj && swarmLogPane && !swarmLogPane.hidden) {{
       if (swarmLogSummary) {{
@@ -3792,42 +3840,14 @@ pub fn render_graph_page(
         }});
     }});
   }}
-  if (swarmCancelRunBtn) {{
-    swarmCancelRunBtn.addEventListener("click", function () {{
-      if (!swarmRun) return;
-      swarmCancelRunBtn.disabled = true;
-      fetch("/api/swarm/" + encodeURIComponent(swarmRun.id) + "/cancel", {{
-        method: "POST",
-        headers: {{ "X-Autocrank-Csrf": DATA.csrf }}
-      }})
-        .then(function (r) {{ return r.ok ? r.json() : null; }})
-        .then(function (next) {{
-          swarmCancelRunBtn.disabled = false;
-          if (next) renderSwarmState(next);
-        }})
-        .catch(function () {{ swarmCancelRunBtn.disabled = false; }});
-    }});
-  }}
-  if (swarmRefreshBtn) {{
-    swarmRefreshBtn.addEventListener("click", function () {{
-      saveRestoreState();
-      window.location.reload();
-    }});
-  }}
-  if (swarmDismissBtn) {{
-    swarmDismissBtn.addEventListener("click", function () {{
-      fetch("/api/swarm/dismiss", {{
-        method: "POST",
-        headers: {{ "X-Autocrank-Csrf": DATA.csrf }}
-      }})
-        .then(function () {{
-          swarmSelectedKey = null;
-          if (swarmLogPane) swarmLogPane.hidden = true;
-          renderSwarmState(null);
-        }})
-        .catch(function () {{}});
-    }});
-  }}
+  window.autocrankBoardSaveRestore = saveRestoreState;
+  window.autocrankBoardOnSwarmUpdate = function (next) {{
+    if (!next) {{
+      swarmSelectedKey = null;
+      if (swarmLogPane) swarmLogPane.hidden = true;
+    }}
+    renderSwarmState(next);
+  }};
   if (swarmLogClose && swarmLogPane) {{
     swarmLogClose.addEventListener("click", function () {{
       swarmLogPane.hidden = true;
@@ -3851,6 +3871,7 @@ pub fn render_graph_page(
           if (res.ok) {{
             renderSwarmState(res.body);
             saveRestoreState();
+            if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
             window.location.reload();
           }} else if (res.body && res.body.run) {{
             renderSwarmState(res.body.run);

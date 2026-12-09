@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="autocrank swarming frontier indicator">
+  <defs>
+    <style>
+      .ink { fill: #18181B; }
+      @media (prefers-color-scheme: dark) {
+        .ink { fill: #F4F4F5; }
+      }
+      @keyframes crank-calm {
+        0%   { transform: rotate(0deg); }
+        10%  { transform: rotate(9deg); }
+        25%  { transform: rotate(48deg); }
+        50%  { transform: rotate(180deg); }
+        75%  { transform: rotate(312deg); }
+        90%  { transform: rotate(351deg); }
+        100% { transform: rotate(360deg); }
+      }
+      @keyframes cell-wave {
+        0%, 100% { opacity: 0.38; }
+        35%      { opacity: 1.0; }
+        70%      { opacity: 0.38; }
+      }
+      .crank-ring {
+        transform-origin: 64px 64px;
+        animation: crank-calm 4.0s linear infinite;
+      }
+      .c0 { animation: cell-wave 2.4s ease-in-out infinite 0.0s; }
+      .c1 { animation: cell-wave 2.4s ease-in-out infinite 0.3s; }
+      .c2 { animation: cell-wave 2.4s ease-in-out infinite 0.6s; }
+      .c3 { animation: cell-wave 2.4s ease-in-out infinite 0.9s; }
+      @media (prefers-reduced-motion: reduce) {
+        .crank-ring, .c0, .c1, .c2, .c3 { animation: none; opacity: 1; }
+      }
+    </style>
+    <mask id="autocrank-swarm-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
+      <rect width="128" height="128" fill="#FFFFFF" />
+      <circle cx="65.5" cy="65.5" r="3.4" fill="#000000" />
+      <circle cx="83.0" cy="48.0" r="2.8" fill="#000000" />
+    </mask>
+  </defs>
+
+  <g class="crank-ring">
+    <path
+      d="M 67.28 110.89 A 47 47 0 1 1 109.60 75.37"
+      fill="none"
+      stroke="#E85D26"
+      stroke-width="8.2"
+      stroke-linecap="round"
+    />
+    <path
+      d="M 106.8 87.2 L 120.2 74.2 L 101.6 69.6 Z"
+      fill="#E85D26"
+      stroke="#E85D26"
+      stroke-width="2"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <g mask="url(#autocrank-swarm-mask)">
+    <rect class="ink c0" x="41.0" y="41.0" width="14" height="14" rx="3.2" fill="#18181B" />
+    <rect class="ink c1" x="58.5" y="41.0" width="14" height="14" rx="3.2" fill="#18181B" />
+    <rect class="ink c1" x="41.0" y="58.5" width="14" height="14" rx="3.2" fill="#18181B" />
+    <rect class="ink c2" x="58.5" y="58.5" width="14" height="14" rx="3.2" fill="#18181B" />
+    <rect class="ink c3" x="41.0" y="76.0" width="14" height="14" rx="3.2" fill="#18181B" />
+    <rect class="c2" x="76.0" y="41.0" width="14" height="14" rx="3.2" fill="#E85D26" />
+  </g>
+</svg>

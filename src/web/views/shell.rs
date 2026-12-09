@@ -229,6 +229,7 @@ const SOFT_NAV_SCRIPT: &str = r##"
         var wbCenter = document.getElementById("wb-center");
         var wbRight = document.getElementById("wb-right");
         if (!wbCenter || !wbRight) {
+          if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
           location.assign(targetUrl);
           return;
         }
@@ -298,6 +299,7 @@ const SOFT_NAV_SCRIPT: &str = r##"
         var headSlot = document.getElementById("lib-head-slot");
         var leftSlot = document.getElementById("lib-left-slot");
         if (!pane || !headSlot || !leftSlot) {
+          if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
           location.assign(targetUrl);
           return;
         }
@@ -345,6 +347,18 @@ const SOFT_NAV_SCRIPT: &str = r##"
           window.__autocrankJobES = null;
         }
 
+        var didStartBusy = false;
+        if (typeof window.autocrankBusyStart === "function") {
+          window.autocrankBusyStart();
+          didStartBusy = true;
+        }
+        function endBusy() {
+          if (didStartBusy) {
+            didStartBusy = false;
+            if (typeof window.autocrankBusyEnd === "function") window.autocrankBusyEnd();
+          }
+        }
+
         fetch(urlObj.pathname + urlObj.search, {
           headers: { "X-Autocrank-Partial": "1", "Accept": "application/json" },
           cache: "no-store",
@@ -358,6 +372,7 @@ const SOFT_NAV_SCRIPT: &str = r##"
             return resp.json();
           })
           .then(function (data) {
+            endBusy();
             if (seq !== navSeq) return;
             var merged = {
               push: !!(opts && opts.push),
@@ -368,9 +383,11 @@ const SOFT_NAV_SCRIPT: &str = r##"
             else applyLibraryPartial(data, targetUrl, merged);
           })
           .catch(function (err) {
+            endBusy();
             if (err && err.name === "AbortError") return;
             if (seq !== navSeq) return;
             if (!(opts && opts.preserveScroll)) {
+              if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
               location.assign(urlObj.href);
             }
           });
@@ -392,20 +409,27 @@ const SOFT_NAV_SCRIPT: &str = r##"
         if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
           return;
         }
-        if (isStaticOrFile()) return;
         var a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
         if (!a) return;
-        if ((a.target && a.target !== "_self") || a.hasAttribute("download") || a.hasAttribute("data-no-soft-nav")) {
+        if ((a.target && a.target !== "_self") || a.hasAttribute("download")) {
           return;
         }
         var url;
         try { url = new URL(a.href, location.href); } catch (_) { return; }
         if (url.origin !== location.origin) return;
 
+        var allowSoft = !isStaticOrFile() && !a.hasAttribute("data-no-soft-nav");
         var kind = null;
-        if (matchWorkbenchCard(url)) kind = "wb";
-        else if (matchLibraryRoute(url)) kind = "lib";
-        if (!kind) return;
+        if (allowSoft) {
+          if (matchWorkbenchCard(url)) kind = "wb";
+          else if (matchLibraryRoute(url)) kind = "lib";
+        }
+        if (!kind) {
+          if (url.pathname + url.search !== location.pathname + location.search && typeof window.autocrankBusyNav === "function") {
+            window.autocrankBusyNav();
+          }
+          return;
+        }
 
         ev.preventDefault();
         if (url.pathname + url.search === location.pathname + location.search) {
@@ -430,6 +454,7 @@ const SOFT_NAV_SCRIPT: &str = r##"
         } else if (matchLibraryRoute(url)) {
           softNavigate("lib", url, { push: false, preserveScroll: false });
         } else {
+          if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
           location.reload();
         }
       });
@@ -876,7 +901,10 @@ pub fn page_shell(
           e.preventDefault();
           window.AUTOCRANK_DIRTY = false;
           if (typeof form.requestSubmit === "function") form.requestSubmit();
-          else form.submit();
+          else {{
+            if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+            form.submit();
+          }}
         }}
         return;
       }}
@@ -930,7 +958,10 @@ pub fn page_shell(
           if (f) {{
             f.dataset.confirmed = "1";
             if (typeof f.requestSubmit === "function") f.requestSubmit();
-            else f.submit();
+            else {{
+              if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+              f.submit();
+            }}
           }}
         }});
         dlg.addEventListener("click", function (ev) {{
@@ -1000,7 +1031,431 @@ pub fn page_shell(
           if (document.visibilityState === "visible") checkWorkspaceVersion();
         }});
       }}
+      if ({swarm_poll_enabled} && typeof fetch === "function" && location.protocol !== "file:" && !document.getElementById("cb-swarm-drawer")) {{
+        var stripSwarmTimer = null;
+        function pollGlobalSwarm() {{
+          if (document.visibilityState === "hidden") {{
+            stripSwarmTimer = setTimeout(pollGlobalSwarm, 6000);
+            return;
+          }}
+          fetch("/api/swarm/status", {{ cache: "no-store" }})
+            .then(function (r) {{ return r.ok ? r.json() : null; }})
+            .then(function (data) {{
+              var run = data && data.run ? data.run : null;
+              window.autocrankSyncSwarmIndicator(run);
+              stripSwarmTimer = setTimeout(pollGlobalSwarm, (run && run.active) ? 3000 : 10000);
+            }})
+            .catch(function () {{
+              stripSwarmTimer = setTimeout(pollGlobalSwarm, 10000);
+            }});
+        }}
+        pollGlobalSwarm();
+        document.addEventListener("visibilitychange", function () {{
+          if (document.visibilityState === "visible") {{
+            if (stripSwarmTimer) clearTimeout(stripSwarmTimer);
+            pollGlobalSwarm();
+          }}
+        }});
+      }}
+      var stripCancel = document.getElementById("swarm-strip-cancel");
+      if (stripCancel) {{
+        stripCancel.addEventListener("click", function () {{
+          var run = window.__autocrankLastSwarmRun;
+          if (!run || !run.id) return;
+          stripCancel.disabled = true;
+          fetch("/api/swarm/" + encodeURIComponent(run.id) + "/cancel", {{
+            method: "POST",
+            headers: {{ "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }}
+          }})
+            .then(function (r) {{ return r.ok ? r.json() : null; }})
+            .then(function (next) {{
+              stripCancel.disabled = false;
+              if (next) {{
+                if (typeof window.autocrankBoardOnSwarmUpdate === "function") {{
+                  window.autocrankBoardOnSwarmUpdate(next);
+                }} else {{
+                  window.autocrankSyncSwarmIndicator(next);
+                }}
+              }}
+            }})
+            .catch(function () {{ stripCancel.disabled = false; }});
+        }});
+      }}
+      var stripRefresh = document.getElementById("swarm-strip-refresh");
+      if (stripRefresh) {{
+        stripRefresh.addEventListener("click", function () {{
+          if (typeof window.autocrankBoardSaveRestore === "function") {{
+            window.autocrankBoardSaveRestore();
+          }}
+          if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+          window.location.reload();
+        }});
+      }}
+      var stripDismiss = document.getElementById("swarm-strip-dismiss");
+      if (stripDismiss) {{
+        stripDismiss.addEventListener("click", function () {{
+          stripDismiss.disabled = true;
+          fetch("/api/swarm/dismiss", {{
+            method: "POST",
+            headers: {{ "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }}
+          }})
+            .then(function () {{
+              stripDismiss.disabled = false;
+              if (typeof window.autocrankBoardOnSwarmUpdate === "function") {{
+                window.autocrankBoardOnSwarmUpdate(null);
+              }} else {{
+                window.autocrankSyncSwarmIndicator(null);
+              }}
+            }})
+            .catch(function () {{ stripDismiss.disabled = false; }});
+        }});
+      }}
     }});
+    window.AUTOCRANK_CSRF = {csrf_json};
+    (function () {{
+      var BUSY_CYCLE_MS = 1300;
+      var NAV_CYCLE_MS = 650;
+      var DELAY_MS = 250;
+      var NAV_KEY = "autocrank_crank_nav";
+      var root = document.documentElement;
+      var busyCount = 0;
+      var busyTimer = null;
+      var finishTimer = null;
+      var isFinishing = false;
+      var activeCycleMs = BUSY_CYCLE_MS;
+      var spinOrigin = 0;
+      var boundRotor = null;
+
+      function reducedMotion() {{
+        return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+      }}
+
+      function getRotor() {{
+        return document.querySelector(".brand-logo .brand-o-rotor");
+      }}
+
+      function clearFinishTimer() {{
+        if (finishTimer) {{
+          clearTimeout(finishTimer);
+          finishTimer = null;
+        }}
+      }}
+
+      function clearSpinVisuals() {{
+        clearFinishTimer();
+        isFinishing = false;
+        activeCycleMs = BUSY_CYCLE_MS;
+        spinOrigin = 0;
+        root.classList.remove("is-busy");
+        root.style.removeProperty("--crank-dur");
+        root.style.removeProperty("--crank-delay");
+        root.style.removeProperty("--crank-iters");
+      }}
+
+      function resetAll() {{
+        busyCount = 0;
+        if (busyTimer) {{
+          clearTimeout(busyTimer);
+          busyTimer = null;
+        }}
+        clearSpinVisuals();
+      }}
+
+      function onRotorEnd(ev) {{
+        if (ev && ev.animationName && ev.animationName !== "autocrank-crank-flywheel") return;
+        if (!isFinishing) return;
+        clearSpinVisuals();
+      }}
+
+      function bindRotorEnd() {{
+        var r = getRotor();
+        if (!r || r === boundRotor) return r;
+        if (boundRotor) boundRotor.removeEventListener("animationend", onRotorEnd);
+        boundRotor = r;
+        boundRotor.addEventListener("animationend", onRotorEnd);
+        return boundRotor;
+      }}
+
+      function scheduleFinishFallback(ms) {{
+        clearFinishTimer();
+        finishTimer = setTimeout(function () {{
+          finishTimer = null;
+          if (isFinishing) clearSpinVisuals();
+        }}, Math.max(80, ms) + 250);
+      }}
+
+      function getLivePhaseMs() {{
+        var r = getRotor();
+        if (r && typeof r.getAnimations === "function") {{
+          try {{
+            var anims = r.getAnimations();
+            for (var i = 0; i < anims.length; i++) {{
+              if (anims[i].animationName === "autocrank-crank-flywheel" && anims[i].effect) {{
+                var timing = anims[i].effect.getComputedTiming();
+                if (timing && typeof timing.progress === "number" && !isNaN(timing.progress)) {{
+                  return {{
+                    iter: Math.floor(timing.currentIteration || 0),
+                    phaseMs: Math.round(timing.progress * activeCycleMs),
+                    progress: timing.progress
+                  }};
+                }}
+              }}
+            }}
+          }} catch (_) {{}}
+        }}
+        if (spinOrigin > 0) {{
+          var elapsed = Math.max(0, Date.now() - spinOrigin);
+          var phaseMs = elapsed % activeCycleMs;
+          return {{
+            iter: Math.floor(elapsed / activeCycleMs),
+            phaseMs: phaseMs,
+            progress: phaseMs / activeCycleMs
+          }};
+        }}
+        return null;
+      }}
+
+      function engageInfiniteSpin() {{
+        if (reducedMotion()) return;
+        clearFinishTimer();
+        if (root.classList.contains("is-busy")) {{
+          isFinishing = false;
+          root.style.removeProperty("--crank-iters");
+          if (!spinOrigin) spinOrigin = Date.now();
+          bindRotorEnd();
+          return;
+        }}
+        isFinishing = false;
+        activeCycleMs = BUSY_CYCLE_MS;
+        spinOrigin = Date.now();
+        root.style.removeProperty("--crank-dur");
+        root.style.removeProperty("--crank-delay");
+        root.style.removeProperty("--crank-iters");
+        root.classList.add("is-busy");
+        bindRotorEnd();
+      }}
+
+      function finishCurrentTurn() {{
+        if (!root.classList.contains("is-busy")) return;
+        if (reducedMotion()) {{
+          clearSpinVisuals();
+          return;
+        }}
+        var r = bindRotorEnd();
+        var live = getLivePhaseMs();
+        if (!r || !live) {{
+          clearSpinVisuals();
+          return;
+        }}
+        isFinishing = true;
+        root.style.setProperty("--crank-iters", String(live.iter + 1));
+        scheduleFinishFallback(Math.max(0, activeCycleMs - live.phaseMs));
+      }}
+
+      // Synchronous cross-page handoff before first paint so full-page navigations
+      // smoothly complete at least one crisp revolution without snapping back to 0deg.
+      try {{
+        var rawNav = sessionStorage.getItem(NAV_KEY);
+        if (rawNav) {{
+          sessionStorage.removeItem(NAV_KEY);
+          if (!reducedMotion()) {{
+            var parsed = JSON.parse(rawNav);
+            var now = Date.now();
+            var t0 = parsed && typeof parsed.t === "number" ? parsed.t : NaN;
+            var navAt = parsed && typeof parsed.navAt === "number" ? parsed.navAt : t0;
+            var cMs = parsed && typeof parsed.cycle === "number" && parsed.cycle > 0 && parsed.cycle <= 3000
+              ? parsed.cycle
+              : NAV_CYCLE_MS;
+            var elapsed = now - t0;
+            if (!isNaN(t0) && elapsed >= 0 && elapsed < 30000) {{
+              var phase = elapsed % cMs;
+              var sinceNav = Math.max(0, now - navAt);
+              var rem = cMs - phase;
+              var iters = (sinceNav + rem < Math.round(cMs * 0.7)) ? 2 : 1;
+              activeCycleMs = cMs;
+              spinOrigin = now - phase;
+              isFinishing = true;
+              root.style.setProperty("--crank-dur", cMs + "ms");
+              root.style.setProperty("--crank-delay", "-" + phase + "ms");
+              root.style.setProperty("--crank-iters", String(iters));
+              root.classList.add("is-busy");
+              scheduleFinishFallback((iters * cMs) - phase);
+            }}
+          }}
+        }}
+      }} catch (_) {{}}
+
+      document.addEventListener("DOMContentLoaded", function () {{
+        var r = bindRotorEnd();
+        if (isFinishing && r && typeof r.getAnimations === "function") {{
+          try {{
+            var anims = r.getAnimations();
+            for (var i = 0; i < anims.length; i++) {{
+              if (anims[i].animationName === "autocrank-crank-flywheel" && anims[i].playState === "finished") {{
+                clearSpinVisuals();
+                break;
+              }}
+            }}
+          }} catch (_) {{}}
+        }}
+      }});
+
+      window.autocrankBusyNav = function () {{
+        if (reducedMotion()) return;
+        var now = Date.now();
+        var live = root.classList.contains("is-busy") ? getLivePhaseMs() : null;
+        var phaseInNav = live ? Math.round(live.progress * NAV_CYCLE_MS) : 0;
+        var origin = now - phaseInNav;
+        try {{
+          sessionStorage.setItem(NAV_KEY, JSON.stringify({{ t: origin, navAt: now, cycle: NAV_CYCLE_MS }}));
+        }} catch (_) {{}}
+        if (busyTimer) {{
+          clearTimeout(busyTimer);
+          busyTimer = null;
+        }}
+        clearFinishTimer();
+        isFinishing = false;
+        if (root.classList.contains("is-busy") && activeCycleMs === NAV_CYCLE_MS) {{
+          spinOrigin = origin;
+          root.style.removeProperty("--crank-iters");
+          bindRotorEnd();
+        }} else {{
+          activeCycleMs = NAV_CYCLE_MS;
+          spinOrigin = origin;
+          root.style.setProperty("--crank-dur", NAV_CYCLE_MS + "ms");
+          if (phaseInNav > 0) root.style.setProperty("--crank-delay", "-" + phaseInNav + "ms");
+          else root.style.removeProperty("--crank-delay");
+          root.style.removeProperty("--crank-iters");
+          root.classList.add("is-busy");
+          bindRotorEnd();
+        }}
+      }};
+
+      window.autocrankBusyStart = function () {{
+        busyCount++;
+        if (reducedMotion()) return;
+        if (busyTimer || (root.classList.contains("is-busy") && !isFinishing)) return;
+        busyTimer = setTimeout(function () {{
+          busyTimer = null;
+          if (busyCount > 0) engageInfiniteSpin();
+        }}, DELAY_MS);
+      }};
+
+      window.autocrankBusyEnd = function () {{
+        if (busyCount > 0) busyCount--;
+        if (busyCount === 0) {{
+          if (busyTimer) {{
+            clearTimeout(busyTimer);
+            busyTimer = null;
+          }}
+          if (root.classList.contains("is-busy") && !isFinishing) {{
+            finishCurrentTurn();
+          }}
+        }}
+      }};
+
+      window.addEventListener("pageshow", function (ev) {{
+        if (ev && ev.persisted) {{
+          try {{ sessionStorage.removeItem(NAV_KEY); }} catch (_) {{}}
+          resetAll();
+        }}
+      }});
+      document.addEventListener("htmx:beforeRequest", function () {{ window.autocrankBusyStart(); }});
+      document.addEventListener("htmx:afterRequest", function () {{ window.autocrankBusyEnd(); }});
+      document.addEventListener("submit", function (ev) {{
+        if (!ev.defaultPrevented && ev.target && ev.target.tagName === "FORM") {{
+          if (ev.target.target && ev.target.target !== "_self") return;
+          window.autocrankBusyNav();
+        }}
+      }});
+    }})();
+    window.autocrankClassifySwarm = function (run) {{
+      if (!run || !Array.isArray(run.cards) || !run.cards.length) return null;
+      var cards = run.cards;
+      var activeCt = 0, doneCt = 0, landedCt = 0, passedCt = 0;
+      var gapCt = 0, conflictCt = 0, falsifiedCt = 0, failedCt = 0, cancelledCt = 0;
+      for (var i = 0; i < cards.length; i++) {{
+        var p = cards[i] && cards[i].phase;
+        if (p === "queued" || p === "falsifying" || p === "developing" || p === "checking" || p === "refereeing") {{
+          activeCt++;
+        }} else {{
+          doneCt++;
+          if (p === "landed") landedCt++;
+          else if (p === "passed") passedCt++;
+          else if (p === "gap") gapCt++;
+          else if (p === "conflict") conflictCt++;
+          else if (p === "falsified") falsifiedCt++;
+          else if (p === "failed") failedCt++;
+          else if (p === "cancelled") cancelledCt++;
+        }}
+      }}
+      if (run.active) {{
+        var liveParts = [activeCt + " active", doneCt + "/" + cards.length + " done"];
+        if (run.dev_driver) liveParts.push(run.dev_driver);
+        return {{
+          tone: "live",
+          churning: true,
+          title: "Swarming frontier",
+          meta: liveParts.join(" · ")
+        }};
+      }}
+      var okCt = landedCt + passedCt;
+      if (okCt === cards.length) {{
+        var okMeta = landedCt === cards.length
+          ? (landedCt + "/" + cards.length + " landed")
+          : (passedCt === cards.length
+              ? (passedCt + "/" + cards.length + " passed")
+              : (landedCt + " landed · " + passedCt + " passed"));
+        return {{ tone: "success", churning: false, title: "Swarm complete", meta: okMeta }};
+      }}
+      var summary = [];
+      if (landedCt > 0) summary.push(landedCt + " landed");
+      if (passedCt > 0) summary.push(passedCt + " passed");
+      if (falsifiedCt > 0) summary.push(falsifiedCt + " falsified");
+      if (failedCt > 0) summary.push(failedCt + " failed");
+      if (gapCt > 0) summary.push(gapCt + " gap");
+      if (conflictCt > 0) summary.push(conflictCt + " conflict");
+      if (cancelledCt > 0 && cancelledCt < cards.length) summary.push(cancelledCt + " cancelled");
+      if (failedCt > 0 || falsifiedCt > 0) {{
+        return {{ tone: "error", churning: false, title: "Swarm failed", meta: summary.join(" · ") }};
+      }}
+      if (gapCt > 0 || conflictCt > 0) {{
+        return {{ tone: "warning", churning: false, title: "Swarm finished · needs attention", meta: summary.join(" · ") }};
+      }}
+      return {{
+        tone: "muted",
+        churning: false,
+        title: "Swarm cancelled",
+        meta: okCt + "/" + cards.length + " completed"
+      }};
+    }};
+    window.autocrankSyncSwarmIndicator = function (run) {{
+      window.__autocrankLastSwarmRun = run || null;
+      var strip = document.getElementById("swarm-strip");
+      if (!strip) return;
+      var info = window.autocrankClassifySwarm(run);
+      if (!info) {{
+        strip.hidden = true;
+        strip.className = "swarm-strip";
+        return;
+      }}
+      strip.className = "swarm-strip tone-" + info.tone + (info.churning ? " is-churning" : "");
+      var titleEl = document.getElementById("swarm-strip-title");
+      var metaEl = document.getElementById("swarm-strip-meta");
+      if (titleEl) titleEl.textContent = info.title;
+      if (metaEl) metaEl.textContent = info.meta;
+
+      var onBoard = !!document.getElementById("cb-swarm-drawer");
+      var cancelBtn = document.getElementById("swarm-strip-cancel");
+      var openBtn = document.getElementById("swarm-strip-open");
+      var refreshBtn = document.getElementById("swarm-strip-refresh");
+      var dismissBtn = document.getElementById("swarm-strip-dismiss");
+      if (cancelBtn) cancelBtn.hidden = !info.churning;
+      if (openBtn) openBtn.hidden = onBoard;
+      if (refreshBtn) refreshBtn.hidden = info.churning || !onBoard || info.tone === "muted";
+      if (dismissBtn) dismissBtn.hidden = info.churning;
+      strip.hidden = false;
+    }};
     document.addEventListener("htmx:afterSwap", function (e) {{ renderAutocrankMath(e.detail && e.detail.target); }});
     {soft_nav_script}
   </script>
@@ -1011,7 +1466,7 @@ pub fn page_shell(
       <div class="topbar-left">
         <a href="/t/{slug_esc}" class="brand" aria-label="autocrank">{wordmark_svg}</a>
         <span class="vsep"></span>
-        <select aria-label="Select thread" onchange="window.location='/t/' + encodeURIComponent(this.value)">
+        <select aria-label="Select thread" onchange="if(window.autocrankBusyNav)window.autocrankBusyNav();window.location='/t/' + encodeURIComponent(this.value)">
           {thread_opts}
         </select>
         {new_thread_pop}
@@ -1031,6 +1486,7 @@ pub fn page_shell(
       </div>
     </header>
     {ro_strip}
+    {swarm_strip}
     {body_inner}
   </div>
   {unlink_dialog}
@@ -1069,6 +1525,18 @@ pub fn page_shell(
             } else {
                 "true"
             },
+        swarm_poll_enabled = if mode.is_read_only() { "false" } else { "true" },
+        csrf_json = serde_json::to_string(csrf_token)
+            .unwrap_or_else(|_| "\"\"".into())
+            .replace("</", "<\\/"),
+        swarm_strip = if mode.is_read_only() {
+            String::new()
+        } else {
+            format!(
+                r##"<div id="swarm-strip" class="swarm-strip" role="status" aria-live="polite" hidden><div class="swarm-strip-left"><svg class="swarm-icon swarm-strip-icon" viewBox="0 0 128 128" aria-hidden="true"><defs><mask id="m-swarm-strip" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><rect width="128" height="128" fill="#FFFFFF"/><circle cx="65.5" cy="65.5" r="3.4" fill="#000000"/><circle cx="83.0" cy="48.0" r="2.8" fill="#000000"/></mask></defs><g class="swarm-rotor"><path class="accent-stroke" d="M 67.28 110.89 A 47 47 0 1 1 109.60 75.37" fill="none" stroke-width="8.6" stroke-linecap="round"/><path class="accent-fill accent-stroke" d="M 106.8 87.2 L 120.2 74.2 L 101.6 69.6 Z" stroke-width="2" stroke-linejoin="round"/></g><g mask="url(#m-swarm-strip)"><rect class="ink sc0" x="41.0" y="41.0" width="14" height="14" rx="3.2"/><rect class="ink sc1" x="58.5" y="41.0" width="14" height="14" rx="3.2"/><rect class="ink sc1" x="41.0" y="58.5" width="14" height="14" rx="3.2"/><rect class="ink sc2" x="58.5" y="58.5" width="14" height="14" rx="3.2"/><rect class="ink sc3" x="41.0" y="76.0" width="14" height="14" rx="3.2"/><rect class="accent-fill sc2" x="76.0" y="41.0" width="14" height="14" rx="3.2"/></g></svg><span id="swarm-strip-title" class="swarm-strip-title"></span><span id="swarm-strip-meta" class="swarm-strip-meta tabular"></span></div><div class="swarm-strip-actions"><a id="swarm-strip-open" class="btn swarm-strip-btn" href="/t/{slug_esc}/graph" hidden>Open board</a><button type="button" id="swarm-strip-cancel" class="btn-danger swarm-strip-btn" hidden>Cancel</button><button type="button" id="swarm-strip-refresh" class="btn swarm-strip-btn" hidden>Refresh board</button><button type="button" id="swarm-strip-dismiss" class="btn swarm-strip-btn" hidden>Dismiss</button></div></div>"##,
+                slug_esc = slug_esc,
+            )
+        },
         mode_label = match mode {
             AccessMode::StaticExport { .. } => "static bundle",
             AccessMode::ReadOnly => "read-only",

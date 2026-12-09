@@ -466,8 +466,8 @@ def main() -> int:
         ("graph", "/t/spectral-gap/graph", None, None),
         ("graph-sources", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn')?.click(); document.getElementById('cb-zoom-fit')?.click()", None),
         ("graph-sources-unfolded", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn')?.click(); document.querySelector('[data-toggle-stack]')?.click(); document.getElementById('cb-zoom-fit')?.click()", None),
-        ("graph-pinned", "/t/spectral-gap/graph", "document.getElementById('cb-preview-btn')?.click(); document.querySelector('.cb-node[data-role=\"card\"] .slot-foot')?.click()", None),
-        ("graph-preview-drawer", "/t/spectral-gap/graph", "document.querySelector('.cb-node[data-role=\"card\"] .slot-foot')?.click()", "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col')"),
+        ("graph-pinned", "/t/spectral-gap/graph", "document.getElementById('cb-preview-btn')?.click(); document.querySelector('.cb-node[data-role=\"card\"] .cb-card-title')?.click()", None),
+        ("graph-preview-drawer", "/t/spectral-gap/graph", "document.querySelector('.cb-node[data-role=\"card\"] .cb-card-title')?.click()", "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col')"),
         ("graph-signoff-modal", "/t/spectral-gap/graph", "document.getElementById('cb-signoff-btn')?.click()", "document.querySelector('#cb-signoff-modal[open] .cb-modal-row') || (document.querySelector('#cb-signoff-modal[open] .cb-modal-empty') && !(document.getElementById('cb-modal-body')?.textContent || '').includes('Loading'))"),
         ("graph-swarm-modal", "/t/spectral-gap/graph", "document.getElementById('cb-swarm-btn')?.click()", "document.querySelector('#cb-swarm-modal[open]') && !(document.getElementById('cb-swarm-preflight-status')?.textContent || '').includes('Checking')"),
         ("graph-all", "/graph", None, None),
@@ -1224,12 +1224,32 @@ def main() -> int:
             else:
                 print(f"[PASS] workbench-zero-reload-nav          -> 0 reloads, right rail {wb_nav1['rightW']}px preserved, popstate ok")
 
-            # Verify 1-click card title navigation on Crank Board navigates directly to Workbench
+            # Verify clicking card center/title (including dimmed cards) selects without navigating,
+            # while clicking the corner open link (`a.cb-open-link`) navigates directly to Workbench
             navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph")
+            sel_res = cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": """(() => {
+                      const cards = Array.from(document.querySelectorAll('.cb-node[data-role="card"]'));
+                      if (cards.length < 2) return { ok: false, count: cards.length };
+                      const t0 = cards[0].querySelector('.cb-card-title');
+                      const t1 = cards[1].querySelector('.cb-card-title');
+                      if (t0) t0.click();
+                      const firstSel = cards[0].classList.contains('is-selected');
+                      const pathAfter1 = window.location.pathname;
+                      if (t1) t1.click();
+                      const secondSel = cards[1].classList.contains('is-selected') && !cards[0].classList.contains('is-selected');
+                      const pathAfter2 = window.location.pathname;
+                      return { ok: true, firstSel, secondSel, pathAfter1, pathAfter2 };
+                    })()""",
+                    "returnByValue": True,
+                },
+            ).get("result", {}).get("value", {})
             cdp.events.clear()
             cdp.call(
                 "Runtime.evaluate",
-                {"expression": "document.querySelector('.cb-node[data-role=\"card\"] a.cb-card-link')?.click()"},
+                {"expression": "document.querySelector('.cb-node[data-role=\"card\"].is-selected a.cb-open-link')?.click()"},
             )
             cdp.wait_for_event("Page.loadEventFired", timeout=5.0)
             wait_raf_settled(cdp, frames=1)
@@ -1238,11 +1258,18 @@ def main() -> int:
                 {"expression": "window.location.pathname", "returnByValue": True},
             )
             nav_path = nav_res.get("result", {}).get("value", "")
-            if not nav_path.startswith("/t/spectral-gap/c/"):
-                failures.append(f"board-title-1click: expected /t/spectral-gap/c/*, stayed on {nav_path!r}")
-                print(f"[FAIL] board-title-1click -> stayed on {nav_path!r}")
+            if (
+                not sel_res.get("ok")
+                or not sel_res.get("firstSel")
+                or not sel_res.get("secondSel")
+                or sel_res.get("pathAfter1") != "/t/spectral-gap/graph"
+                or sel_res.get("pathAfter2") != "/t/spectral-gap/graph"
+                or not nav_path.startswith("/t/spectral-gap/c/")
+            ):
+                failures.append(f"board-select-and-open: sel={sel_res!r} nav={nav_path!r}")
+                print(f"[FAIL] board-select-and-open              -> sel={sel_res!r} nav={nav_path!r}")
             else:
-                print(f"[PASS] board-title-1click                 -> {nav_path}")
+                print(f"[PASS] board-select-and-open              -> title clicks select cleanly, corner link opens {nav_path}")
 
         cdp.close()
         elapsed = time.monotonic() - t_start

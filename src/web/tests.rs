@@ -95,6 +95,9 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         ("/apple-touch-icon.png", "image/png"),
         ("/assets/wordmark.svg", "image/svg+xml"),
         ("/assets/icon.svg", "image/svg+xml"),
+        ("/assets/spinner.svg", "image/svg+xml"),
+        ("/assets/spinner-compact.svg", "image/svg+xml"),
+        ("/assets/swarm-icon.svg", "image/svg+xml"),
         ("/assets/htmx.min.js", "application/javascript"),
         ("/assets/katex.min.js", "application/javascript"),
         ("/assets/katex.min.css", "text/css"),
@@ -1637,7 +1640,7 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
     assert!(board_html.contains(r#"id="cb-insp-ref-wrap""#));
     assert!(board_html.contains(r#"<a id="cb-insp-title" class="cb-insp-title""#));
     assert!(board_html.contains(r#""liveRef":true"#));
-    assert!(board_html.contains("Click title to open"));
+    assert!(board_html.contains("Click card to inspect"));
 
     // Duplicate async POST while active returns existing job id without spawning a second run
     let r_dup = app
