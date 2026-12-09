@@ -118,8 +118,16 @@ pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
     let fm_str = fm_lines.concat();
     let body = norm[consumed..].to_string();
 
-    let fm: ClaimFrontmatter =
-        toml::from_str(&fm_str).with_context(|| "invalid TOML frontmatter")?;
+    let fm: ClaimFrontmatter = toml::from_str(&fm_str).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("reference") {
+            anyhow!(
+                "invalid TOML frontmatter: `kind = \"reference\"` was removed in favor of unified `SRC` excerpts under `library/excerpts/<source>/<slug>.md` (cite them via `sources = [\"source#slug\"]`, or use `kind = \"definition\"` / `kind = \"claim\"`): {e}"
+            )
+        } else {
+            anyhow!("invalid TOML frontmatter: {e}")
+        }
+    })?;
     Ok((fm, body))
 }
 
@@ -947,7 +955,7 @@ pub fn create_thread(
     question: &str,
     mode: VerificationMode,
 ) -> Result<()> {
-    if !is_valid_slug(slug) {
+    if !is_valid_slug(slug) || slug == "_excerpts" {
         bail!("invalid thread slug `{slug}`");
     }
     let tdir = root.join("threads").join(slug);
@@ -1425,7 +1433,10 @@ pub fn lock_card_statement(
         ws.save_evidence(thread, card_id, &ev)?;
         Ok(None)
     } else {
-        let sh = crate::merkle::compute_statement_hash(&doc.statement_section);
+        let sh = crate::merkle::compute_card_statement_hash(
+            doc.frontmatter.kind,
+            &doc.statement_section,
+        );
         ev.locked_statement_hash = Some(sh.clone());
         ws.save_evidence(thread, card_id, &ev)?;
         Ok(Some(sh))
@@ -1593,12 +1604,27 @@ pub fn render_thread_context(
                 let (sid, ex_opt) = crate::library::parse_source_ref(raw_ref);
                 if let Some(ex) = ex_opt {
                     if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                        let status_tag = if ws.library.is_excerpt_receipt_stale(sid, ex) {
+                            "modified_after_verify"
+                        } else {
+                            ed.frontmatter.status.label()
+                        };
+                        let suspect_tag = if ed.frontmatter.suspect {
+                            " | SUSPECT"
+                        } else {
+                            ""
+                        };
                         out.push_str(&format!(
-                            "- `{raw_ref}` [{}] — {}:\n  {}\n",
-                            ed.frontmatter.status.label(),
+                            "- `{raw_ref}` [{status_tag}{suspect_tag}] — {}:\n  {}\n",
                             ed.frontmatter.title,
-                            ed.body.trim().replace('\n', "\n  ")
+                            ed.verbatim_body.trim().replace('\n', "\n  ")
                         ));
+                        if !ed.notes_section.trim().is_empty() {
+                            out.push_str(&format!(
+                                "  Notes (unhashed): {}\n",
+                                ed.notes_section.trim().replace('\n', "\n  ")
+                            ));
+                        }
                     } else {
                         out.push_str(&format!("- `{raw_ref}` [MISSING EXCERPT]\n"));
                     }

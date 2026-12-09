@@ -100,7 +100,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 - **Directory map:**
   - `project.toml` — project config, runners, optional `theme = "balmer"`
   - `conventions.toml` — optional workspace-wide shared notation inherited by all threads
-  - `threads/<thread>/cards/*.md` — atomic cards (`kind = "claim" | "definition" | "example"`; `## Statement`/`## Definition`/`## Example` + `## Proof` hashed; `## Notes` unhashed)
+  - `threads/<thread>/cards/*.md` — atomic cards (`kind = "claim" | "definition" | "example" | "reference"`; `## Statement`/`## Definition`/`## Example` + `## Proof` hashed; `## Notes` unhashed)
   - `threads/<thread>/conventions.toml` — thread-local notation additions or overrides, KaTeX macros, and `source_notation` mappings
   - `threads/<thread>/routes.toml` — active strategies and logged dead ends
   - `threads/<thread>/checks/` & `formal/` — Python/Sage/PARI/Lean 4 checks bound in card frontmatter
@@ -126,10 +126,11 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    Breaking a lock fails `autocrank check` and blocks verification.
 5. **Two-stage funnel, card kinds, and clean titles:** keep rough brainstorming and hunches in
    `threads/<thread>/notes/scratch.md` or a card's unhashed `## Notes` section. Promote to `cards/`
-   via `autocrank new-card <thread> "<title>" [--kind claim|definition|example]` once concrete:
-   - `claim` (default) — theorems, lemmas, propositions requiring checks + blind referee.
+   via `autocrank new-card <thread> "<title>" [--kind claim|definition|example|reference]` once concrete:
+   - `claim` (default) — theorems, lemmas, propositions **this project proves** (requires checks + blind referee).
    - `definition` — multi-paragraph setups/constructions hashed into downstream `deps` (no proof/referee required).
    - `example` — worked examples, toy models, or computational experiments with bound scripts.
+   - `reference` — adopted external theorems/lemmas **taken as given from cited literature** (hashed into downstream `deps` so referees check hypothesis matching, never enters `Needs referee` or `autocrank next`). Use `autocrank suspect <thread> <card>` if you later question a reference — never mutate external theorems into project `claim` cards unless you are explicitly proving/formalizing them yourself.
    Keep card titles in clean prose (put dense formulas and heavy TeX inside `## Statement`, not the title).
 6. **Preserve working intuition before ending a chat:** `## Statement`/`## Definition`/`## Example`,
    `## Proof`, and `proof_file` are Merkle-hashed; `## Notes` is excluded. Before closing a long chat,
@@ -246,10 +247,14 @@ atomic, Merkle-tracked claim cards with refactored notation and machine-checked 
      EOF
      ```
    - Leave new or edited excerpts in `draft` / `ocr_unverified` status and pause for the repository owner to confirm them against the source PDF (via `autocrank serve` or an interactive terminal). Never run `autocrank source verify-excerpt` or set `status = "verified"` yourself.
-4. **Split into atomic, prose-titled cards:**
-   - Create one card per logical definition, lemma, or worked example:
-     - `autocrank new-card <thread> "<clean prose title>" --kind definition` for multi-paragraph setups/constructions
-     - `autocrank new-card <thread> "<clean prose title>"` (default `claim`) for theorems/lemmas
+4. **Split into atomic, prose-titled cards (choose Reference Import vs Decompile to Audit):**
+   - **Reference import (default when adopting published/background literature to build new results on top of):**
+     - `autocrank new-card <thread> "<clean prose title>" --kind definition` for adopted setups/objects
+     - `autocrank new-card <thread> "<clean prose title>" --kind reference` for adopted external theorems/lemmas taken as given (no `## Proof`, never enters `Needs referee` or `autocrank next`, zero referee token burn)
+     - Only create `kind = "claim"` cards for the **new** lemmas/theorems this project is proving.
+   - **Decompile to audit (when explicitly auditing, verifying, or formalizing a paper's own proofs line by line):**
+     - `autocrank new-card <thread> "<clean prose title>" --kind definition` for setups/constructions
+     - `autocrank new-card <thread> "<clean prose title>"` (default `claim`) for theorems/lemmas you are auditing/proving
      - `autocrank new-card <thread> "<clean prose title>" --kind example` for worked computations/toy models
    - Keep titles readable in plain prose (no raw ASCII TeX clutter in titles); put exact formulas in `## Statement` / `## Definition` / `## Example` and `## Proof`.
    - Wire local or cross-thread dependencies (`other-thread/card`), excerpts, and conventions using `autocrank link <thread> <card> --dep ... --source <slug>#<excerpt> --conv ...`.

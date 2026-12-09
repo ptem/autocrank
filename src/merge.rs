@@ -1,5 +1,8 @@
 use crate::manuscript::{ManuscriptVerdict, ManuscriptVerifyReceipt};
-use crate::model::{CheckReceipt, EvidenceFile, HumanSignoff, RefereeRecord, RefereeVerdict};
+use crate::model::{
+    CheckReceipt, EvidenceFile, ExcerptVerifyMethod, ExcerptVerifyReceipt, HumanSignoff,
+    RefereeRecord, RefereeVerdict,
+};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -104,6 +107,8 @@ pub enum StructuredFileKind {
     CardEvidenceJson,
     /// `.evidence/<t>/manuscript-<slug>.json` (`ManuscriptVerifyReceipt`)
     ManuscriptReceiptJson,
+    /// `.evidence/_excerpts/<source>/<slug>.json` (`ExcerptVerifyReceipt`)
+    ExcerptReceiptJson,
 }
 
 pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
@@ -127,6 +132,9 @@ pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
     }
     if let Some(rest) = p.strip_prefix(".evidence/") {
         let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 3 && parts[0] == "_excerpts" && parts[2].ends_with(".json") {
+            return Some(StructuredFileKind::ExcerptReceiptJson);
+        }
         if parts.len() == 2 && parts[1].ends_with(".json") {
             if parts[1].starts_with("manuscript-") {
                 return Some(StructuredFileKind::ManuscriptReceiptJson);
@@ -143,7 +151,7 @@ impl StructuredFileKind {
             Self::ConventionsToml => Some("symbols"),
             Self::SourcesToml => Some("sources"),
             Self::RoutesToml => Some("routes"),
-            Self::CardEvidenceJson | Self::ManuscriptReceiptJson => None,
+            Self::CardEvidenceJson | Self::ManuscriptReceiptJson | Self::ExcerptReceiptJson => None,
         }
     }
 }
@@ -349,14 +357,23 @@ fn manuscript_severity(v: ManuscriptVerdict) -> u8 {
     }
 }
 
+fn hash_matches_current(
+    hash: &str,
+    current_merkle_hash: Option<&str>,
+    legacy_merkle_hash: Option<&str>,
+) -> bool {
+    current_merkle_hash == Some(hash) || legacy_merkle_hash == Some(hash)
+}
+
 fn pick_check_receipt(
     o: &CheckReceipt,
     t: &CheckReceipt,
     current_merkle_hash: Option<&str>,
+    legacy_merkle_hash: Option<&str>,
     current_file_hash: Option<&str>,
 ) -> CheckReceipt {
     let is_current = |r: &CheckReceipt| -> bool {
-        current_merkle_hash.is_some_and(|h| r.claim_hash == h)
+        hash_matches_current(&r.claim_hash, current_merkle_hash, legacy_merkle_hash)
             && current_file_hash.is_some_and(|fh| r.file_hash == fh)
     };
     let oc = is_current(o);
@@ -367,9 +384,10 @@ fn pick_check_receipt(
     if tc && !oc {
         return t.clone();
     }
-    // On equal currency (especially both matching post-merge (merkle_hash, file_hash)),
+    // On equal currency (especially both matching post-merge (merkle_hash/legacy, file_hash)),
     // conservative merge: a failing check NEVER gets overwritten by a passing check.
-    if o.claim_hash == t.claim_hash && o.file_hash == t.file_hash && o.passed != t.passed {
+    let same_rev = o.claim_hash == t.claim_hash || (oc && tc);
+    if same_rev && o.file_hash == t.file_hash && o.passed != t.passed {
         return if !o.passed { o.clone() } else { t.clone() };
     }
     if t.ran_at > o.ran_at {
@@ -383,6 +401,7 @@ fn merge_referee_passes(
     o: &EvidenceFile,
     t: &EvidenceFile,
     current_merkle_hash: Option<&str>,
+    legacy_merkle_hash: Option<&str>,
 ) -> (Option<RefereeRecord>, Vec<RefereeRecord>) {
     let mut all: Vec<RefereeRecord> = o
         .all_referee_passes()
@@ -394,18 +413,21 @@ fn merge_referee_passes(
         return (None, Vec::new());
     }
 
-    let target_hash = if let Some(cur) = current_merkle_hash
-        && all.iter().any(|p| p.claim_hash == cur)
-    {
-        cur.to_string()
+    let any_current = all
+        .iter()
+        .any(|p| hash_matches_current(&p.claim_hash, current_merkle_hash, legacy_merkle_hash));
+    if any_current {
+        all.retain(|p| {
+            hash_matches_current(&p.claim_hash, current_merkle_hash, legacy_merkle_hash)
+        });
     } else {
-        all.iter()
+        let target_hash = all
+            .iter()
             .max_by_key(|p| p.recorded_at)
             .map(|p| p.claim_hash.clone())
-            .unwrap_or_default()
-    };
-
-    all.retain(|p| p.claim_hash == target_hash);
+            .unwrap_or_default();
+        all.retain(|p| p.claim_hash == target_hash);
+    }
     if all.iter().any(|p| !p.is_precheck()) {
         all.retain(|p| !p.is_precheck());
     }
@@ -440,9 +462,10 @@ fn pick_human_signoff(
     o: &HumanSignoff,
     t: &HumanSignoff,
     current_merkle_hash: Option<&str>,
+    legacy_merkle_hash: Option<&str>,
 ) -> HumanSignoff {
-    let oc = current_merkle_hash.is_some_and(|h| o.claim_hash == h);
-    let tc = current_merkle_hash.is_some_and(|h| t.claim_hash == h);
+    let oc = hash_matches_current(&o.claim_hash, current_merkle_hash, legacy_merkle_hash);
+    let tc = hash_matches_current(&t.claim_hash, current_merkle_hash, legacy_merkle_hash);
     if oc && !tc {
         return o.clone();
     }
@@ -457,13 +480,14 @@ fn pick_human_signoff(
 }
 
 /// Hash-aware, epistemically conservative 3-way merger for `.evidence/<thread>/<card>.json`.
-/// Must run AFTER card and check-script merges so `current_merkle_hash` and `current_check_hashes`
-/// reflect the post-merge workspace state.
+/// Must run AFTER card and check-script merges so `current_merkle_hash`, `legacy_merkle_hash`,
+/// and `current_check_hashes` reflect the post-merge workspace state.
 pub fn merge_evidence_3way(
     base: Option<&EvidenceFile>,
     ours: Option<&EvidenceFile>,
     theirs: Option<&EvidenceFile>,
     current_merkle_hash: Option<&str>,
+    legacy_merkle_hash: Option<&str>,
     current_check_hashes: &BTreeMap<String, String>,
 ) -> MergeOutcome<EvidenceFile> {
     if ours.is_none() && theirs.is_none() {
@@ -527,7 +551,7 @@ pub fn merge_evidence_3way(
             let cur_fh = current_check_hashes.get(cid).map(String::as_str);
             merged_checks.insert(
                 cid.clone(),
-                pick_check_receipt(or, tr, current_merkle_hash, cur_fh),
+                pick_check_receipt(or, tr, current_merkle_hash, legacy_merkle_hash, cur_fh),
             );
         } else if let Some(r) = ov.or(tv) {
             merged_checks.insert(cid.clone(), r.clone());
@@ -543,7 +567,7 @@ pub fn merge_evidence_3way(
         } else if referee_eq(t.referee.as_ref(), b.referee.as_ref()) && referee_passes_eq(t, b) {
             (o.referee.clone(), o.referee_passes.clone())
         } else {
-            merge_referee_passes(o, t, current_merkle_hash)
+            merge_referee_passes(o, t, current_merkle_hash, legacy_merkle_hash)
         };
 
     // 3. Merge `human_signoff`.
@@ -554,7 +578,12 @@ pub fn merge_evidence_3way(
     } else if signoff_eq(t.human_signoff.as_ref(), b.human_signoff.as_ref()) {
         o.human_signoff.clone()
     } else if let (Some(oh), Some(th)) = (&o.human_signoff, &t.human_signoff) {
-        Some(pick_human_signoff(oh, th, current_merkle_hash))
+        Some(pick_human_signoff(
+            oh,
+            th,
+            current_merkle_hash,
+            legacy_merkle_hash,
+        ))
     } else {
         o.human_signoff.clone().or_else(|| t.human_signoff.clone())
     };
@@ -650,6 +679,73 @@ pub fn merge_manuscript_3way(
         if ts > os {
             return MergeOutcome::Clean(t.clone());
         }
+    }
+    if t.verified_at > o.verified_at {
+        MergeOutcome::Clean(t.clone())
+    } else {
+        MergeOutcome::Clean(o.clone())
+    }
+}
+
+fn excerpt_receipt_eq(a: Option<&ExcerptVerifyReceipt>, b: Option<&ExcerptVerifyReceipt>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.source_id == y.source_id
+                && x.excerpt_slug == y.excerpt_slug
+                && x.body_hash == y.body_hash
+                && x.method == y.method
+                && x.verified_at == y.verified_at
+        }
+        _ => false,
+    }
+}
+
+/// Hash-aware 3-way merger for `.evidence/_excerpts/<source>/<slug>.json`.
+pub fn merge_excerpt_receipt_3way(
+    base: Option<&ExcerptVerifyReceipt>,
+    ours: Option<&ExcerptVerifyReceipt>,
+    theirs: Option<&ExcerptVerifyReceipt>,
+    current_body_hash: Option<&str>,
+) -> MergeOutcome<ExcerptVerifyReceipt> {
+    if excerpt_receipt_eq(ours, theirs) {
+        return match ours {
+            Some(v) => MergeOutcome::Clean(v.clone()),
+            None => MergeOutcome::Deleted,
+        };
+    }
+    if excerpt_receipt_eq(ours, base) {
+        return match theirs {
+            Some(v) => MergeOutcome::Clean(v.clone()),
+            None => MergeOutcome::Deleted,
+        };
+    }
+    if excerpt_receipt_eq(theirs, base) {
+        return match ours {
+            Some(v) => MergeOutcome::Clean(v.clone()),
+            None => MergeOutcome::Deleted,
+        };
+    }
+    let (Some(o), Some(t)) = (ours, theirs) else {
+        return match ours.or(theirs) {
+            Some(v) => MergeOutcome::Clean(v.clone()),
+            None => MergeOutcome::Deleted,
+        };
+    };
+    let oc = current_body_hash.is_some_and(|h| o.body_hash == h);
+    let tc = current_body_hash.is_some_and(|h| t.body_hash == h);
+    if oc && !tc {
+        return MergeOutcome::Clean(o.clone());
+    }
+    if tc && !oc {
+        return MergeOutcome::Clean(t.clone());
+    }
+    if oc && tc && o.method != t.method {
+        return if o.method == ExcerptVerifyMethod::HumanVerified {
+            MergeOutcome::Clean(o.clone())
+        } else {
+            MergeOutcome::Clean(t.clone())
+        };
     }
     if t.verified_at > o.verified_at {
         MergeOutcome::Clean(t.clone())
@@ -754,9 +850,14 @@ mod tests {
             check_file_hashes: cur_files.clone(),
         });
 
-        let MergeOutcome::Clean(merged) =
-            merge_evidence_3way(None, Some(&ours), Some(&theirs), Some("H1"), &cur_files)
-        else {
+        let MergeOutcome::Clean(merged) = merge_evidence_3way(
+            None,
+            Some(&ours),
+            Some(&theirs),
+            Some("H1"),
+            None,
+            &cur_files,
+        ) else {
             panic!("expected clean evidence merge");
         };
         // Current (H1, F1) failing check MUST beat newer stale (H1, F0) passing check!
@@ -769,6 +870,38 @@ mod tests {
         );
         assert_eq!(merged.referee_passes.len(), 2);
 
+        // Legacy hash + canonical hash conservative merge: FAIL under legacy_merkle_hash
+        // MUST NOT be erased by a PASS under canonical merkle_hash!
+        let legacy_fail = EvidenceFile {
+            referee: Some(RefereeRecord {
+                verdict: RefereeVerdict::Fail,
+                claim_hash: "H1_LEGACY".into(),
+                reviewer: "r-legacy".into(),
+                driver: None,
+                model: None,
+                effort: None,
+                notes: "Fatal counterexample".into(),
+                recorded_at: Utc::now(),
+                check_file_hashes: cur_files.clone(),
+            }),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(merged_leg) = merge_evidence_3way(
+            None,
+            Some(&ours),
+            Some(&legacy_fail),
+            Some("H1"),
+            Some("H1_LEGACY"),
+            &cur_files,
+        ) else {
+            panic!("expected clean legacy+canonical merge");
+        };
+        assert_eq!(
+            merged_leg.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Fail
+        );
+        assert_eq!(merged_leg.referee_passes.len(), 2);
+
         // Conflicting statement locks MUST return Conflict!
         let mut lock_a = EvidenceFile {
             locked_statement_hash: Some("S1".into()),
@@ -779,7 +912,14 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            merge_evidence_3way(None, Some(&lock_a), Some(&lock_b), Some("H1"), &cur_files),
+            merge_evidence_3way(
+                None,
+                Some(&lock_a),
+                Some(&lock_b),
+                Some("H1"),
+                None,
+                &cur_files
+            ),
             MergeOutcome::Conflict { .. }
         ));
         // One side locking while other untouched succeeds cleanly.
@@ -789,6 +929,7 @@ mod tests {
             Some(&lock_a),
             Some(&EvidenceFile::default()),
             Some("H1"),
+            None,
             &cur_files,
         ) else {
             panic!("expected single-side lock to merge cleanly");
@@ -853,6 +994,10 @@ mod tests {
         assert_eq!(
             classify_structured_path(".evidence/main/lemma-1.json"),
             Some(StructuredFileKind::CardEvidenceJson)
+        );
+        assert_eq!(
+            classify_structured_path(".evidence/_excerpts/zanello/prop-2-2.json"),
+            Some(StructuredFileKind::ExcerptReceiptJson)
         );
         assert_eq!(classify_structured_path("threads/main/cards/c1.md"), None);
     }

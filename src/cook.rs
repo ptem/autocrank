@@ -10,9 +10,34 @@ use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::process::Command;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::time::{Duration, timeout};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CookPhase {
+    Falsifying,
+    Developing,
+    Checking,
+    Refereeing,
+    Passed,
+    Gap,
+    Falsified,
+    Stopped,
+}
+
+#[derive(Debug, Clone)]
+pub struct CookOutcome {
+    pub branch: String,
+    pub worktree: PathBuf,
+    pub final_phase: CookPhase,
+    pub steps_run: usize,
+    pub summary: String,
+}
+
+pub type CookPhaseCallback = Arc<dyn Fn(CookPhase, usize, &str) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct CookOptions {
@@ -52,65 +77,121 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Ensure an unattended agent subprocess never modified `.evidence/` (either uncommitted OR via git commit).
-async fn verify_no_evidence_tampering(worktree: &Path, before_sha: &str) -> Result<()> {
-    let uncommitted = run_git(worktree, &["status", "--porcelain", "--", ".evidence"]).await?;
-    let committed = run_git(
-        worktree,
-        &["diff", "--name-only", before_sha, "--", ".evidence"],
-    )
-    .await?;
-    if !uncommitted.is_empty() || !committed.is_empty() {
-        let _ = run_git(worktree, &["checkout", before_sha, "--", ".evidence"]).await;
+async fn run_git_raw_stdout(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .await
+        .with_context(|| format!("failed to spawn git {args:?}"))?;
+    if !out.status.success() {
         bail!(
-            "agent attempted to modify CLI-owned `.evidence/` directory (reverted and halted):\nuncommitted:\n{uncommitted}\ncommitted:\n{committed}"
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+async fn touched_paths_under(worktree: &Path, before_sha: &str, scope: &str) -> Vec<String> {
+    let uncommitted =
+        run_git_raw_stdout(worktree, &["status", "--porcelain", "-uall", "--", scope])
+            .await
+            .unwrap_or_default();
+    let committed = run_git_raw_stdout(worktree, &["diff", "--name-only", before_sha, "--", scope])
+        .await
+        .unwrap_or_default();
+    let mut touched = std::collections::BTreeSet::new();
+    for line in uncommitted.lines() {
+        if line.len() > 3 {
+            let path = line[3..].trim();
+            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
+            if !path.is_empty() {
+                touched.insert(path.to_string());
+            }
+        }
+    }
+    for line in committed.lines() {
+        let p = line.trim().trim_matches('"');
+        if !p.is_empty() {
+            touched.insert(p.to_string());
+        }
+    }
+    touched.into_iter().collect()
+}
+
+async fn revert_rel_path(worktree: &Path, before_sha: &str, rel: &str) {
+    if run_git(worktree, &["checkout", before_sha, "--", rel])
+        .await
+        .is_err()
+    {
+        let _ = tokio::fs::remove_file(worktree.join(rel)).await;
+    }
+}
+
+/// Ensure an unattended agent subprocess never modified CLI-owned `.evidence/` directly.
+/// Allows ONLY fresh `OpenedTexExact` excerpt receipts written by `autocrank source add-excerpt`
+/// whose corresponding excerpt verbatim body actually matches the fetched `.tex` environment.
+async fn verify_no_evidence_tampering(worktree: &Path, before_sha: &str) -> Result<()> {
+    let touched = touched_paths_under(worktree, before_sha, ".evidence").await;
+    let mut forbidden = Vec::new();
+    for rel in touched {
+        let allowed_tex_receipt = if let Some(rest) = rel.strip_prefix(".evidence/_excerpts/")
+            && let Some((src_id, fname)) = rest.split_once('/')
+            && let Some(ex_slug) = fname.strip_suffix(".json")
+        {
+            let before_existed = run_git(
+                worktree,
+                &["cat-file", "-e", &format!("{before_sha}:{rel}")],
+            )
+            .await
+            .is_ok();
+            if before_existed {
+                false
+            } else if let Ok(raw_rec) = tokio::fs::read_to_string(worktree.join(&rel)).await
+                && let Ok(rec) = serde_json::from_str::<ExcerptVerifyReceipt>(&raw_rec)
+                && rec.method == ExcerptVerifyMethod::OpenedTexExact
+                && rec.source_id == src_id
+                && rec.excerpt_slug == ex_slug
+                && let Ok(ex_raw) = tokio::fs::read_to_string(
+                    worktree.join(format!("library/excerpts/{src_id}/{ex_slug}.md")),
+                )
+                .await
+                && let Ok(ex_doc) = crate::library::parse_excerpt_doc(&ex_raw)
+            {
+                rec.body_hash == crate::library::excerpt_body_hash(&ex_doc.verbatim_body)
+                    && crate::library::excerpt_matches_source_tex(
+                        worktree,
+                        src_id,
+                        &ex_doc.verbatim_body,
+                    )
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !allowed_tex_receipt {
+            revert_rel_path(worktree, before_sha, &rel).await;
+            forbidden.push(rel);
+        }
+    }
+    if !forbidden.is_empty() {
+        bail!(
+            "agent attempted to modify CLI-owned `.evidence/` file(s) (reverted and halted): {}",
+            forbidden.join(", ")
         );
     }
     Ok(())
 }
 
-fn text_has_verified_excerpt_status(raw: &str) -> bool {
-    raw.lines().any(|line| {
-        if let Some((lhs, rhs)) = line.split_once('=') {
-            let k = lhs.trim();
-            let v = rhs
-                .split('#')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches(|c: char| matches!(c, '"' | '\''));
-            k.eq_ignore_ascii_case("status") && v.eq_ignore_ascii_case("verified")
-        } else {
-            false
-        }
-    })
-}
-
-/// Ensure an unattended agent subprocess never marked a `library/excerpts/*.md` file `status = "verified"`.
+/// Ensure an unattended agent subprocess never:
+/// - forged `status = "verified"` (checked via real TOML parser, exempting exact `OpenedTex` matches),
+/// - tampered with `verbatim_body` on an already-verified excerpt, or
+/// - cleared `suspect = true` on any excerpt.
 async fn verify_no_excerpt_self_verification(worktree: &Path, before_sha: &str) -> Result<()> {
-    let uncommitted = run_git(
-        worktree,
-        &["status", "--porcelain", "--", "library/excerpts"],
-    )
-    .await
-    .unwrap_or_default();
-    let committed = run_git(
-        worktree,
-        &["diff", "--name-only", before_sha, "--", "library/excerpts"],
-    )
-    .await
-    .unwrap_or_default();
-    let mut touched = std::collections::BTreeSet::new();
-    for line in uncommitted.lines() {
-        if line.len() > 3 {
-            touched.insert(line[3..].trim().to_string());
-        }
-    }
-    for line in committed.lines() {
-        if !line.trim().is_empty() {
-            touched.insert(line.trim().to_string());
-        }
-    }
+    let touched = touched_paths_under(worktree, before_sha, "library/excerpts").await;
     for rel in touched {
         if !rel.ends_with(".md") {
             continue;
@@ -119,18 +200,125 @@ async fn verify_no_excerpt_self_verification(worktree: &Path, before_sha: &str) 
         let Ok(now_text) = tokio::fs::read_to_string(&abs).await else {
             continue;
         };
-        if !text_has_verified_excerpt_status(&now_text) {
+        let Ok(now_doc) = crate::library::parse_excerpt_doc(&now_text) else {
             continue;
-        }
-        let before_verified = run_git(worktree, &["show", &format!("{before_sha}:{rel}")])
+        };
+        let before_doc = run_git_raw_stdout(worktree, &["show", &format!("{before_sha}:{rel}")])
             .await
             .ok()
-            .is_some_and(|old| text_has_verified_excerpt_status(&old));
-        if !before_verified {
-            let _ = run_git(worktree, &["checkout", before_sha, "--", &rel]).await;
+            .and_then(|old| crate::library::parse_excerpt_doc(&old).ok());
+
+        if let Some(ref prev) = before_doc {
+            if prev.frontmatter.suspect && !now_doc.frontmatter.suspect {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!(
+                    "agent attempted to clear `suspect = true` on excerpt `{rel}` (human-only gate; reverted and halted)"
+                );
+            }
+            if prev.frontmatter.status == ExcerptStatus::Verified
+                && now_doc.frontmatter.status == ExcerptStatus::Verified
+                && crate::library::excerpt_body_hash(&prev.verbatim_body)
+                    != crate::library::excerpt_body_hash(&now_doc.verbatim_body)
+            {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!(
+                    "agent modified verbatim text of already-verified excerpt `{rel}` while keeping `status = \"verified\"` (reverted and halted)"
+                );
+            }
+        }
+
+        let before_verified = before_doc
+            .as_ref()
+            .is_some_and(|d| d.frontmatter.status == ExcerptStatus::Verified);
+        if now_doc.frontmatter.status == ExcerptStatus::Verified && !before_verified {
+            let valid_opened_tex = rel
+                .strip_prefix("library/excerpts/")
+                .and_then(|r| r.strip_suffix(".md"))
+                .and_then(|r| r.split_once('/'))
+                .is_some_and(|(src_id, ex_slug)| {
+                    let rec_path =
+                        worktree.join(format!(".evidence/_excerpts/{src_id}/{ex_slug}.json"));
+                    let rec_ok = std::fs::read_to_string(&rec_path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<ExcerptVerifyReceipt>(&s).ok())
+                        .is_some_and(|r| {
+                            r.method == ExcerptVerifyMethod::OpenedTexExact
+                                && r.body_hash
+                                    == crate::library::excerpt_body_hash(&now_doc.verbatim_body)
+                        });
+                    rec_ok
+                        && crate::library::excerpt_matches_source_tex(
+                            worktree,
+                            src_id,
+                            &now_doc.verbatim_body,
+                        )
+                });
+            if !valid_opened_tex {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!(
+                    "agent attempted to mark excerpt `{rel}` as `status = \"verified\"` without an exact `OpenedTex` theorem match (human-only gate; reverted and halted)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensure an unattended agent subprocess never mutates `kind` on an existing card
+/// (e.g. downgrading a `claim` to `definition` or `example` to bypass refereeing)
+/// and never launders a pre-existing source's `provenance` in `library/index.toml`.
+async fn verify_no_role_or_provenance_tampering(worktree: &Path, before_sha: &str) -> Result<()> {
+    let touched_cards = touched_paths_under(worktree, before_sha, "threads").await;
+    for rel in touched_cards {
+        if !rel.contains("/cards/") || !rel.ends_with(".md") {
+            continue;
+        }
+        let Ok(old_raw) =
+            run_git_raw_stdout(worktree, &["show", &format!("{before_sha}:{rel}")]).await
+        else {
+            continue;
+        };
+        let Ok(now_raw) = tokio::fs::read_to_string(worktree.join(&rel)).await else {
+            continue;
+        };
+        if let (Ok((old_fm, _)), Ok((now_fm, _))) = (
+            crate::workspace::split_frontmatter(&old_raw),
+            crate::workspace::split_frontmatter(&now_raw),
+        ) && old_fm.kind != now_fm.kind
+        {
+            revert_rel_path(worktree, before_sha, &rel).await;
             bail!(
-                "agent attempted to mark excerpt `{rel}` as `status = \"verified\"` (human-only gate; reverted and halted)"
+                "agent attempted to change card `{rel}` kind from `{}` to `{}` (reverted and halted)",
+                old_fm.kind.label(),
+                now_fm.kind.label()
             );
+        }
+    }
+
+    if let Ok(old_idx_raw) = run_git_raw_stdout(
+        worktree,
+        &["show", &format!("{before_sha}:library/index.toml")],
+    )
+    .await
+        && let Ok(now_idx_raw) =
+            tokio::fs::read_to_string(worktree.join("library/index.toml")).await
+        && let (Ok(old_idx), Ok(now_idx)) = (
+            toml::from_str::<LibraryIndex>(&old_idx_raw),
+            toml::from_str::<LibraryIndex>(&now_idx_raw),
+        )
+    {
+        for (sid, old_src) in &old_idx.sources {
+            if let Some(now_src) = now_idx.sources.get(sid)
+                && old_src.provenance.is_tainted()
+                && !now_src.provenance.is_tainted()
+            {
+                revert_rel_path(worktree, before_sha, "library/index.toml").await;
+                bail!(
+                    "agent attempted to upgrade library source `{sid}` provenance from `{}` to `{}` in `library/index.toml` (reverted and halted)",
+                    old_src.provenance.label(),
+                    now_src.provenance.label()
+                );
+            }
         }
     }
     Ok(())
@@ -178,9 +366,15 @@ pub fn detect_out_of_scope_files(
 }
 
 async fn list_porcelain_paths(worktree: &Path) -> Vec<String> {
-    let raw = run_git(worktree, &["status", "--porcelain"])
-        .await
-        .unwrap_or_default();
+    let out = Command::new("git")
+        .args(["status", "--porcelain", "-uall"])
+        .current_dir(worktree)
+        .output()
+        .await;
+    let raw = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        _ => String::new(),
+    };
     raw.lines()
         .filter_map(|line| {
             if line.len() <= 3 {
@@ -204,6 +398,29 @@ pub async fn run_cook(
     opts: CookOptions,
     log_tx: Option<broadcast::Sender<String>>,
 ) -> Result<String> {
+    let outcome = run_cook_with_hooks(ws_root, opts, None, log_tx, None, None).await?;
+    Ok(outcome.branch)
+}
+
+fn is_cancelled(cancel_rx: &Option<watch::Receiver<bool>>) -> bool {
+    cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+fn notify_phase(cb: &Option<CookPhaseCallback>, phase: CookPhase, step: usize, msg: &str) {
+    if let Some(f) = cb {
+        f(phase, step, msg);
+    }
+}
+
+/// Like `run_cook`, with optional custom branch name, structured phase callbacks, and cancellation.
+pub async fn run_cook_with_hooks(
+    ws_root: &Path,
+    opts: CookOptions,
+    branch_override: Option<String>,
+    log_tx: Option<broadcast::Sender<String>>,
+    phase_cb: Option<CookPhaseCallback>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<CookOutcome> {
     if opts.max_steps == 0 || opts.max_steps > 20 {
         bail!("max_steps must be between 1 and 20");
     }
@@ -236,10 +453,11 @@ pub async fn run_cook(
         Utc::now().format("%Y%m%d-%H%M%S-%3f"),
         std::process::id()
     );
-    let branch = format!("cook/{}/{}", opts.thread, ts);
+    let branch = branch_override.unwrap_or_else(|| format!("cook/{}/{}", opts.thread, ts));
+    let wt_slug = branch.replace('/', "-");
     let wt_base = ws_root.join(".autocrank-worktrees");
     tokio::fs::create_dir_all(&wt_base).await?;
-    let wt_dir: PathBuf = wt_base.join(format!("{}-{}", opts.thread, ts));
+    let wt_dir: PathBuf = wt_base.join(format!("{wt_slug}-{ts}"));
 
     let wt_dir_str = wt_dir
         .to_str()
@@ -271,8 +489,19 @@ pub async fn run_cook(
 
     let step_dur = Duration::from_secs(opts.step_timeout_secs.max(30));
     let mut last_stagnation_key: Option<(String, String, String)> = None;
+    let mut final_phase = CookPhase::Stopped;
+    let mut summary = String::new();
+    let mut steps_run = 0usize;
 
     for step in 1..=opts.max_steps {
+        if is_cancelled(&cancel_rx) {
+            emit(&log_tx, "[cook] cancelled before step start.".into());
+            final_phase = CookPhase::Stopped;
+            summary = "Cancelled".into();
+            break;
+        }
+        steps_run = step;
+
         let ws = Workspace::load(&wt_dir)?;
         let thread = ws
             .threads
@@ -283,8 +512,23 @@ pub async fn run_cook(
 
         let target_claim = match &opts.claim {
             Some(c) => {
-                if !thread.claims.contains_key(c) {
+                let Some(doc) = thread.claims.get(c) else {
                     bail!("card `{}/{}` not found", opts.thread, c);
+                };
+                if doc.frontmatter.kind != CardKind::Claim {
+                    bail!(
+                        "card `{}/{}` has `kind = \"{}\"` — `cook` only runs on `claim` cards",
+                        opts.thread,
+                        c,
+                        doc.frontmatter.kind.label()
+                    );
+                }
+                if eval.states[c].has_suspect_taint() {
+                    bail!(
+                        "card `{}/{}` depends on a `suspect` source excerpt — clear or resolve it before running `cook`",
+                        opts.thread,
+                        c
+                    );
                 }
                 c.clone()
             }
@@ -303,6 +547,8 @@ pub async fn run_cook(
                                 "[cook] step {step}: no unblocked active claims need attention; stopping cleanly."
                             ),
                         );
+                        final_phase = CookPhase::Passed;
+                        summary = "No unblocked claims remaining".into();
                         break;
                     }
                 }
@@ -310,6 +556,26 @@ pub async fn run_cook(
         };
 
         let cur_state = eval.states[&target_claim].state;
+        if opts.claim.is_some()
+            && matches!(
+                cur_state,
+                EpistemicState::RefereedPass
+                    | EpistemicState::FormalProved
+                    | EpistemicState::HumanVerified
+            )
+            && !eval.states[&target_claim].has_structural_taint()
+        {
+            emit(
+                &log_tx,
+                format!(
+                    "[cook] target `{target_claim}` already in {cur_state:?}; stopping cleanly."
+                ),
+            );
+            final_phase = CookPhase::Passed;
+            summary = "Already refereed".into();
+            break;
+        }
+
         emit(
             &log_tx,
             format!(
@@ -324,6 +590,12 @@ pub async fn run_cook(
 
         // 1. If untested, run falsification-first step!
         if cur_state == EpistemicState::Untested {
+            notify_phase(
+                &phase_cb,
+                CookPhase::Falsifying,
+                step,
+                &format!("Falsifying ({})", opts.dev_driver),
+            );
             emit(
                 &log_tx,
                 format!("[cook] invoking falsify ({}) ...", opts.dev_driver),
@@ -348,6 +620,7 @@ pub async fn run_cook(
             }
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
+            verify_no_role_or_provenance_tampering(&wt_dir, &before_sha).await?;
             let after_falsify_hash = Workspace::load(&wt_dir).ok().and_then(|w| {
                 evaluate_workspace(&w)
                     .card(&opts.thread, &target_claim)
@@ -402,6 +675,7 @@ pub async fn run_cook(
             .await;
 
             // Execute any falsification checks immediately
+            notify_phase(&phase_cb, CookPhase::Checking, step, "Running bound checks");
             let ws_after = Workspace::load(&wt_dir)?;
             let checks = ws_after.threads[&opts.thread].claims[&target_claim]
                 .frontmatter
@@ -442,7 +716,13 @@ pub async fn run_cook(
                             ch.id
                         ),
                     );
-                    return Ok(branch);
+                    return Ok(CookOutcome {
+                        branch,
+                        worktree: wt_dir,
+                        final_phase: CookPhase::Falsified,
+                        steps_run,
+                        summary: format!("Falsification check `{}` failed", ch.id),
+                    });
                 }
             }
             let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
@@ -456,6 +736,13 @@ pub async fn run_cook(
             )
             .await;
             continue;
+        }
+
+        if is_cancelled(&cancel_rx) {
+            emit(&log_tx, "[cook] cancelled before develop step.".into());
+            final_phase = CookPhase::Stopped;
+            summary = "Cancelled".into();
+            break;
         }
 
         // 2. Scoped fix (if RefereeGap) or develop step (if Stale)
@@ -474,6 +761,12 @@ pub async fn run_cook(
             } else {
                 "develop"
             };
+            notify_phase(
+                &phase_cb,
+                CookPhase::Developing,
+                step,
+                &format!("Developing ({role_lbl}, {})", opts.dev_driver),
+            );
             emit(
                 &log_tx,
                 format!("[cook] invoking {role_lbl} ({}) ...", opts.dev_driver),
@@ -497,6 +790,7 @@ pub async fn run_cook(
             }
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
+            verify_no_role_or_provenance_tampering(&wt_dir, &before_sha).await?;
             let after_dev_hash = Workspace::load(&wt_dir).ok().and_then(|w| {
                 evaluate_workspace(&w)
                     .card(&opts.thread, &target_claim)
@@ -564,12 +858,22 @@ pub async fn run_cook(
                             &after_hash[..7.min(after_hash.len())]
                         ),
                     );
+                    final_phase = CookPhase::Gap;
+                    summary = "Stagnation: hash unchanged after fix step".into();
                     break;
                 }
             }
         }
 
+        if is_cancelled(&cancel_rx) {
+            emit(&log_tx, "[cook] cancelled before bound checks.".into());
+            final_phase = CookPhase::Stopped;
+            summary = "Cancelled".into();
+            break;
+        }
+
         // 3. Deterministic gate: re-run all bound checks on current Merkle hash
+        notify_phase(&phase_cb, CookPhase::Checking, step, "Running bound checks");
         let ws_gate = Workspace::load(&wt_dir)?;
         let checks = ws_gate.threads[&opts.thread].claims[&target_claim]
             .frontmatter
@@ -603,7 +907,13 @@ pub async fn run_cook(
                     ],
                 )
                 .await;
-                return Ok(branch);
+                return Ok(CookOutcome {
+                    branch,
+                    worktree: wt_dir,
+                    final_phase: CookPhase::Falsified,
+                    steps_run,
+                    summary: format!("Falsification check `{}` failed", ch.id),
+                });
             }
         }
 
@@ -639,17 +949,20 @@ pub async fn run_cook(
                 .get(&target_claim)
                 .cloned()
                 .unwrap_or_default();
-            ev.record_referee_pass(RefereeRecord {
-                verdict: RefereeVerdict::Gap,
-                claim_hash,
-                reviewer: "precheck:deterministic".into(),
-                driver: None,
-                model: None,
-                effort: None,
-                notes,
-                recorded_at: Utc::now(),
-                check_file_hashes: ref_check_hashes,
-            });
+            ev.record_referee_pass_with_legacy(
+                RefereeRecord {
+                    verdict: RefereeVerdict::Gap,
+                    claim_hash,
+                    reviewer: "precheck:deterministic".into(),
+                    driver: None,
+                    model: None,
+                    effort: None,
+                    notes,
+                    recorded_at: Utc::now(),
+                    check_file_hashes: ref_check_hashes,
+                },
+                ref_eval.states[&target_claim].legacy_merkle_hash.as_deref(),
+            );
             ws_ref.save_evidence(&opts.thread, &target_claim, &ev)?;
             let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
             let _ = run_git(
@@ -661,6 +974,8 @@ pub async fn run_cook(
                 ],
             )
             .await;
+            final_phase = CookPhase::Gap;
+            summary = format!("Pre-check blocked ({} blocker(s))", pre.blockers.len());
             let stag_key = (
                 target_claim.clone(),
                 ev.referee
@@ -683,7 +998,20 @@ pub async fn run_cook(
             continue;
         }
 
+        if is_cancelled(&cancel_rx) {
+            emit(&log_tx, "[cook] cancelled before referee pass.".into());
+            final_phase = CookPhase::Stopped;
+            summary = "Cancelled".into();
+            break;
+        }
+
         // 5. Mandatory fresh-context adversarial referee pass
+        notify_phase(
+            &phase_cb,
+            CookPhase::Refereeing,
+            step,
+            &format!("Refereeing ({})", opts.referee_driver),
+        );
         emit(
             &log_tx,
             format!(
@@ -733,17 +1061,20 @@ pub async fn run_cook(
             .get(&target_claim)
             .cloned()
             .unwrap_or_default();
-        ev.record_referee_pass(RefereeRecord {
-            verdict,
-            claim_hash,
-            reviewer: format!("driver:{}", opts.referee_driver),
-            driver: Some(opts.referee_driver.clone()),
-            model: ref_inv.model.clone().or_else(|| opts.referee_model.clone()),
-            effort: Some(opts.referee_effort.as_str().to_string()),
-            notes: notes.clone(),
-            recorded_at: Utc::now(),
-            check_file_hashes: ref_check_hashes,
-        });
+        ev.record_referee_pass_with_legacy(
+            RefereeRecord {
+                verdict,
+                claim_hash,
+                reviewer: format!("driver:{}", opts.referee_driver),
+                driver: Some(opts.referee_driver.clone()),
+                model: ref_inv.model.clone().or_else(|| opts.referee_model.clone()),
+                effort: Some(opts.referee_effort.as_str().to_string()),
+                notes: notes.clone(),
+                recorded_at: Utc::now(),
+                check_file_hashes: ref_check_hashes,
+            },
+            ref_eval.states[&target_claim].legacy_merkle_hash.as_deref(),
+        );
         ws_ref.save_evidence(&opts.thread, &target_claim, &ev)?;
         let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
         let _ = run_git(
@@ -765,16 +1096,25 @@ pub async fn run_cook(
                 &log_tx,
                 format!("[cook] HALT: referee returned FAIL on `{target_claim}`."),
             );
+            final_phase = CookPhase::Falsified;
+            summary = "Referee returned FAIL".into();
             break;
         }
-        if verdict == RefereeVerdict::Pass && opts.claim.is_some() {
-            emit(
-                &log_tx,
-                format!(
-                    "[cook] target claim `{target_claim}` reached RefereedPass; stopping cleanly."
-                ),
-            );
-            break;
+        if verdict == RefereeVerdict::Pass {
+            final_phase = CookPhase::Passed;
+            summary = "Referee PASS".into();
+            if opts.claim.is_some() {
+                emit(
+                    &log_tx,
+                    format!(
+                        "[cook] target claim `{target_claim}` reached RefereedPass; stopping cleanly."
+                    ),
+                );
+                break;
+            }
+        } else {
+            final_phase = CookPhase::Gap;
+            summary = "Referee GAP".into();
         }
         let stag_key = (
             target_claim.clone(),
@@ -804,7 +1144,13 @@ pub async fn run_cook(
             wt_dir.display()
         ),
     );
-    Ok(branch)
+    Ok(CookOutcome {
+        branch,
+        worktree: wt_dir,
+        final_phase,
+        steps_run,
+        summary,
+    })
 }
 
 #[cfg(test)]

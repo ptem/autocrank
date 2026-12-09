@@ -361,6 +361,29 @@ def main() -> int:
             ]
             for run in demo_runs:
                 (ledger_dir / f"{run['run_id']}.json").write_text(json.dumps(run, indent=2), encoding="utf-8")
+            # Seed shared convention, context excerpt, and mock CLI driver so Board Sources (Shift-peek), Sign-off, Library excerpt meta strip, and Swarm modals are tested visually
+            (ws_dir / "conventions.toml").write_text(
+                '[symbols.smith_toda]\nsymbol = "$V(1)$"\ndefinition = "Mod-(p, v_1) Smith-Toda complex for prime p >= 5."\nsource_notation = "V(1) in Ausoni 2009 §1"\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "library" / "excerpts" / "ausoni-2009" / "standing-assumptions.md").write_text(
+                '+++\ntitle = "Standing Assumptions (§1)"\npages = "2"\npage_start = 2\nstatus = "verified"\nconventions = ["smith_toda"]\n+++\n\nThroughout the paper, $p \\ge 5$ is a fixed prime and $ku$ denotes connective complex $K$-theory.\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "library" / "excerpts" / "ausoni-2009" / "theorem-1-1.md").write_text(
+                '+++\ntitle = "Theorem 1.1"\npages = "4-5"\npage_start = 4\nstatus = "ocr_unverified"\ncontext = ["standing-assumptions"]\nconventions = ["smith_toda"]\n+++\n\nLet $p \\ge 5$ be prime and $V(1)$ the Smith-Toda complex. Then $V(1)_* K(ku)$ is a free $P(v_2)$-module on explicitly listed generators.\n\n## Notes\n\nUnhashed notation reminder: hidden from blind referees.\n',
+                encoding="utf-8",
+            )
+            esp_path = ws_dir / "threads" / "spectral-gap" / "cards" / "explicit-small-prime-constant.md"
+            esp_txt = esp_path.read_text(encoding="utf-8")
+            esp_path.write_text(
+                esp_txt.replace('sources = ["draft-preprint"]', 'sources = ["draft-preprint", "ausoni-2009#theorem-1-1"]'),
+                encoding="utf-8",
+            )
+            (ws_dir / "drivers.toml").write_text(
+                '[drivers.demo-cli]\nkind = "cli"\ncmd = ["/bin/true"]\nstdin_prompt = true\n',
+                encoding="utf-8",
+            )
             ac_bin = os.environ.get("AUTOCRANK_BIN", str(repo_root / "target" / "debug" / "autocrank"))
             srv_env = os.environ.copy()
             srv_env["XDG_CONFIG_HOME"] = str(tmp_dir / "xdg-config")
@@ -404,7 +427,10 @@ def main() -> int:
             ("workbench", "/t/spectral-gap/c/mixing-time-corollary", None),
             ("workbench-frontier", "/t/spectral-gap?filter=frontier", None),
             ("graph", "/t/spectral-gap/graph", None),
+            ("graph-sources", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn')?.click()"),
             ("graph-pinned", "/t/spectral-gap/graph", "document.querySelector('.cb-node[data-role=\"card\"] .cb-node-foot')?.click()"),
+            ("graph-signoff-modal", "/t/spectral-gap/graph", "document.getElementById('cb-signoff-btn')?.click(); document.getElementById('cb-signoff-all-btn')?.click()"),
+            ("graph-swarm-modal", "/t/spectral-gap/graph", "document.getElementById('cb-swarm-btn')?.click()"),
             ("graph-all", "/graph", None),
             ("routes-popover", "/t/spectral-gap/routes", "document.querySelector('.wide-page details.pop-wrap')?.setAttribute('open', '')"),
             ("notes-tex", "/t/spectral-gap/notes?file=spectral-gap-draft.tex", None),
@@ -495,13 +521,40 @@ def main() -> int:
 
                     # Capture PNG screenshots for primary pages (all dark + light 1440 workbench/routes)
                     should_snap = (
-                        theme == "dark" and name in ("workbench", "workbench-frontier", "graph", "graph-pinned", "routes-popover", "notes-tex", "library-excerpt", "stats", "stats-detailed", "settings") and vp_name in ("1440x900", "960x900")
-                    ) or (theme == "dark" and vp_name == "1120x900" and name in ("workbench-frontier", "graph-pinned", "stats", "stats-detailed")) or (theme == "light" and vp_name == "1440x900" and name in ("workbench-frontier", "graph-pinned", "stats", "stats-detailed", "settings"))
+                        theme == "dark" and name in ("workbench", "workbench-frontier", "graph", "graph-sources", "graph-pinned", "graph-signoff-modal", "graph-swarm-modal", "routes-popover", "notes-tex", "library-excerpt", "stats", "stats-detailed", "settings") and vp_name in ("1440x900", "960x900")
+                    ) or (theme == "dark" and vp_name == "1120x900" and name in ("workbench-frontier", "graph-pinned", "graph-sources", "library-excerpt", "stats", "stats-detailed")) or (theme == "light" and vp_name == "1440x900" and name in ("workbench-frontier", "graph-sources", "graph-pinned", "graph-signoff-modal", "graph-swarm-modal", "library-excerpt", "stats", "stats-detailed", "settings"))
                     if should_snap:
                         shot = cdp.call("Page.captureScreenshot", {"format": "png"})
                         png_path = out_dir / f"{tag}.png"
                         png_path.write_bytes(base64.b64decode(shot["data"]))
                         captured.append(str(png_path))
+
+        # Verify zero CSS !important ghost edges on hidden Layer -1 sources when pinning a card,
+        # AND verify Shift-peek fades sources in smoothly!
+        cdp.call("Page.navigate", {"url": f"{base_url}/t/spectral-gap/graph"})
+        time.sleep(0.45)
+        ghost_res = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                  const card = document.querySelector('.cb-node[data-role="card"] .cb-node-foot');
+                  if (card) card.click();
+                  const hiddenSrcEdges = Array.from(document.querySelectorAll('.cb-edge.edge-source:not(.edge-suspect-source)'));
+                  const leaked = hiddenSrcEdges.filter(el => parseFloat(getComputedStyle(el).opacity) > 0.01).length;
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
+                  const peekAttr = document.getElementById('cb-viewport')?.getAttribute('data-peek-sources');
+                  document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', bubbles: true }));
+                  return { total: hiddenSrcEdges.length, leaked, peekAttr };
+                })()""",
+                "returnByValue": True,
+            },
+        )
+        gval = ghost_res.get("result", {}).get("value", {})
+        if gval.get("total", 0) == 0 or gval.get("leaked", 1) != 0 or gval.get("peekAttr") != "1":
+            failures.append(f"board-sources-ghost-and-peek: unexpected {gval!r}")
+            print(f"[FAIL] board-sources-ghost-and-peek       -> {gval!r}")
+        else:
+            print(f"[PASS] board-sources-ghost-and-peek       -> {gval['total']} hidden source edges at opacity=0, Shift peek=1")
 
         # Verify 1-click card title navigation on Crank Board navigates directly to Workbench
         cdp.call("Page.navigate", {"url": f"{base_url}/t/spectral-gap/graph"})

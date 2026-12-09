@@ -148,14 +148,49 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
     )
     .unwrap();
 
-    // 2. Unverified excerpt + scanned_pdf must taint status; verifying excerpt clears both taints
+    // 2. Unverified excerpt from ScannedPdf emits a single excerpt HumanSignoff taint (no duplicate
+    //    `scanned_pdf source:` double-count); verifying the excerpt clears it cleanly.
     let st_tainted = run_ac(root, &["status"]);
     assert!(st_tainted.status.success());
     let st_tainted_out = String::from_utf8_lossy(&st_tainted.stdout);
     assert!(st_tainted_out.contains("ocr_unverified excerpt: book-scan#theorem-1"));
-    assert!(st_tainted_out.contains("scanned_pdf source: book-scan"));
+    assert!(
+        !st_tainted_out.contains("scanned_pdf source: book-scan"),
+        "pinned scanned_pdf excerpt must not double-count source taint, got:\n{st_tainted_out}"
+    );
 
-    // Non-TTY CLI invocation (and agent shells) must be rejected by the human-only verify-excerpt gate.
+    // Non-TTY CLI invocation (and agent shells) must be rejected by the human-only gates
+    // (`source verify-excerpt`, `source suspect --clear`, and `verify`).
+    let verify_card_non_tty = run_ac(root, &["verify", "main", "gap-bound", "--note", "ok"]);
+    assert!(
+        !verify_card_non_tty.status.success(),
+        "non-TTY `autocrank verify` must be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&verify_card_non_tty.stderr).contains("interactive terminal"),
+        "expected TTY rejection on verify, got: {}",
+        String::from_utf8_lossy(&verify_card_non_tty.stderr)
+    );
+
+    // Flagging suspect succeeds non-interactively; clearing suspect requires a human interactive TTY!
+    assert!(
+        run_ac(root, &["source", "suspect", "book-scan", "theorem-1"])
+            .status
+            .success()
+    );
+    let clear_sus_non_tty = run_ac(
+        root,
+        &["source", "suspect", "book-scan", "theorem-1", "--clear"],
+    );
+    assert!(
+        !clear_sus_non_tty.status.success(),
+        "non-TTY `source suspect --clear` must be rejected"
+    );
+    // Clear back via file write for rest of test (simulating human interactive clear)
+    let ex_path = root.join("library/excerpts/book-scan/theorem-1.md");
+    let ex_sus_raw = fs::read_to_string(&ex_path).unwrap();
+    fs::write(&ex_path, ex_sus_raw.replace("suspect = true\n", "")).unwrap();
+
     let verify_ex_non_tty = run_ac(
         root,
         &["source", "verify-excerpt", "book-scan", "theorem-1"],
@@ -184,14 +219,23 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
         String::from_utf8_lossy(&verify_ex_agent.stderr)
     );
 
-    // Owner marks the excerpt verified (via interactive UI/TTY); verify that both taints clear.
-    let ex_path = root.join("library/excerpts/book-scan/theorem-1.md");
+    // Owner marks the excerpt verified (via interactive UI/TTY); migrate-hashes backfills `.evidence/_excerpts/` receipt.
     let ex_raw = fs::read_to_string(&ex_path).unwrap();
     fs::write(
         &ex_path,
         ex_raw.replace("status = \"ocr_unverified\"", "status = \"verified\""),
     )
     .unwrap();
+    let mig = run_ac(root, &["migrate-hashes"]);
+    assert!(
+        mig.status.success(),
+        "migrate-hashes failed: {}",
+        String::from_utf8_lossy(&mig.stderr)
+    );
+    assert!(
+        root.join(".evidence/_excerpts/book-scan/theorem-1.json")
+            .is_file()
+    );
 
     let st_clean = run_ac(root, &["status"]);
     let st_clean_out = String::from_utf8_lossy(&st_clean.stdout);

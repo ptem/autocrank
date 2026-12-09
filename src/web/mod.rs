@@ -35,11 +35,13 @@ pub struct AppState {
     pub allowed_hosts: Vec<String>,
     /// Serializes writes to `.evidence/` across concurrent async checks and web actions.
     pub evidence_lock: AsyncMutex<()>,
-    /// Serializes Git sync operations independently from `.evidence/` check runs.
-    pub sync_lock: AsyncMutex<()>,
+    /// Serializes Git sync and Swarm landing operations independently from `.evidence/` check runs.
+    pub sync_lock: Arc<AsyncMutex<()>>,
     pub jobs: Mutex<JobStore>,
     /// Active background referee passes (`"thread/card" -> job_id`) for live Board indicators.
     pub active_referees: Mutex<HashMap<String, String>>,
+    /// Single-wave "Swarm the Frontier" runtime state.
+    pub swarm: Arc<crate::swarm::SwarmManager>,
     pub last_sync: Mutex<Option<views::SyncWebReport>>,
     pub last_probe: Mutex<Option<crate::sync::UpstreamProbe>>,
 }
@@ -57,9 +59,10 @@ impl AppState {
             csrf_token,
             allowed_hosts,
             evidence_lock: AsyncMutex::new(()),
-            sync_lock: AsyncMutex::new(()),
+            sync_lock: Arc::new(AsyncMutex::new(())),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             active_referees: Mutex::new(HashMap::new()),
+            swarm: Arc::new(crate::swarm::SwarmManager::new()),
             last_sync: Mutex::new(None),
             last_probe: Mutex::new(None),
         }
@@ -234,14 +237,26 @@ fn verify_mutation(
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    use handlers::{cook, ledger, library, notes, routes, settings, stats, sync, workbench};
+    use handlers::{cook, ledger, library, notes, routes, settings, stats, swarm, sync, workbench};
 
     let read_routes = Router::new()
         .route("/", get(workbench::index_redirect))
         .route("/graph", get(workbench::workspace_graph_handler))
+        .route(
+            "/signoff-modal",
+            get(workbench::workspace_signoff_modal_handler),
+        )
         .route("/t/{thread}", get(workbench::thread_workbench_handler))
         .route("/t/{thread}/graph", get(workbench::thread_graph_handler))
+        .route(
+            "/t/{thread}/signoff-modal",
+            get(workbench::thread_signoff_modal_handler),
+        )
         .route("/t/{thread}/c/{claim}", get(workbench::workbench_handler))
+        .route(
+            "/t/{thread}/c/{claim}/signoff-modal",
+            get(workbench::card_signoff_modal_handler),
+        )
         .route(
             "/t/{thread}/c/{claim}/diff",
             get(workbench::claim_diff_handler),
@@ -296,12 +311,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 post(library::library_new_excerpt_handler),
             )
             .route(
+                "/library/{source}/excerpts/verify-all",
+                post(library::library_verify_all_excerpts_handler),
+            )
+            .route(
                 "/library/{source}/e/{excerpt}/save",
                 post(library::library_save_excerpt_handler),
             )
             .route(
                 "/library/{source}/e/{excerpt}/verify",
                 post(library::library_verify_excerpt_handler),
+            )
+            .route(
+                "/library/{source}/e/{excerpt}/suspect",
+                post(library::library_suspect_excerpt_handler),
             )
             .route("/t/{thread}/runs", get(cook::runs_handler))
             .route("/t/{thread}/cards/new", post(workbench::new_claim_handler))
@@ -366,6 +389,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route(
                 "/api/referee-status",
                 get(workbench::referee_status_handler),
+            )
+            .route("/api/swarm/start", post(swarm::start_swarm_handler))
+            .route("/api/swarm/status", get(swarm::swarm_status_handler))
+            .route("/api/swarm/dismiss", post(swarm::swarm_dismiss_handler))
+            .route("/api/swarm/{id}/cancel", post(swarm::swarm_cancel_handler))
+            .route(
+                "/api/swarm/{id}/stream/{thread}/{card}",
+                get(swarm::swarm_stream_handler),
+            )
+            .route(
+                "/api/swarm/{id}/land/{thread}/{card}",
+                post(swarm::swarm_land_handler),
+            )
+            .route(
+                "/api/swarm/{id}/discard/{thread}/{card}",
+                post(swarm::swarm_discard_handler),
             )
             .route("/sync", get(sync::sync_page_handler))
             .route("/sync/check", post(sync::sync_check_handler))

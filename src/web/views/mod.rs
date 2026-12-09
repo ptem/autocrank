@@ -11,7 +11,9 @@ mod sync;
 mod workbench;
 
 pub use cook::render_runs_page;
-pub use graph::{GraphLiveControls, render_graph_page};
+pub use graph::{
+    GraphLiveControls, SignoffModalScope, render_graph_page, render_signoff_modal_fragment,
+};
 pub use ledger::render_ledger_page;
 pub use library::render_library_page;
 pub use notes::render_notes_workbench;

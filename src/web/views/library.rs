@@ -1,7 +1,6 @@
 use super::shell::{AccessMode, page_shell};
 use crate::library::{SearchHit, TheoremSearchHit};
 use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
-use crate::model::ExcerptStatus;
 use crate::workspace::{ThreadData, Workspace};
 
 /// Full-bleed 16:9 Library & Side-by-Side Excerpt Verifier.
@@ -74,22 +73,25 @@ pub fn render_library_page(
             for (ex_slug, doc) in ex_map {
                 let is_act = selected_excerpt == Some(ex_slug.as_str());
                 let act_cls = if is_act { " active" } else { "" };
-                let bcls = if doc.frontmatter.status == ExcerptStatus::Verified {
-                    "success"
+                let (bcls, st_lbl) = if doc.frontmatter.suspect {
+                    ("error", "suspect")
+                } else if lib.is_excerpt_receipt_stale(sid, ex_slug) {
+                    ("warning", "modified")
+                } else if lib.is_excerpt_verified(sid, ex_slug) {
+                    ("success", "verified")
                 } else {
-                    "warning"
+                    ("warning", doc.frontmatter.status.label())
                 };
                 ex_items.push_str(&format!(
                     r#"<a href="/library/{sid_esc}/e/{es}" class="rail-item{act_cls}">
   <div class="rail-item-title">{t}</div>
   <div class="rail-item-meta">
-    <span class="badge {bcls}">{st}</span>
+    <span class="badge {bcls}">{st_lbl}</span>
     <span class="muted">{pg}</span>
   </div>
 </a>"#,
                     es = escape_html(ex_slug),
                     t = escape_html(&doc.frontmatter.title),
-                    st = doc.frontmatter.status.label(),
                     pg = doc
                         .frontmatter
                         .pages
@@ -337,9 +339,10 @@ pub fn render_library_page(
                 r#"<div style="padding:24px" class="muted">No local PDF blob cached for this source. Run <code>autocrank source fetch</code> or add a local PDF.</div>"#.to_string()
             };
 
-            let verify_btn = if mode.is_read_only()
-                || ex_doc.frontmatter.status == ExcerptStatus::Verified
-            {
+            let is_verified = lib.is_excerpt_verified(sid, ex_slug);
+            let is_stale_rec = lib.is_excerpt_receipt_stale(sid, ex_slug);
+            let is_suspect = ex_doc.frontmatter.suspect;
+            let verify_btn = if mode.is_read_only() || is_verified {
                 String::new()
             } else {
                 format!(
@@ -349,14 +352,115 @@ pub fn render_library_page(
 </form>"#
                 )
             };
+            let suspect_btn = if mode.is_read_only() {
+                String::new()
+            } else {
+                let (next_val, btn_lbl, btn_cls) = if is_suspect {
+                    ("0", "Clear suspect", "secondary")
+                } else {
+                    ("1", "Flag as suspect", "secondary")
+                };
+                format!(
+                    r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/suspect" style="display:inline">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="suspect" value="{next_val}" />
+  <button type="submit" class="{btn_cls}">{btn_lbl}</button>
+</form>"#
+                )
+            };
+
+            // Build `Used by` reverse card list + linked `context` excerpts + shared `conventions` chips
+            let mut used_by_links: Vec<String> = Vec::new();
+            for (t_slug, td) in &ws.threads {
+                for (c_id, cdoc) in &td.claims {
+                    let cites_direct = cdoc.frontmatter.sources.iter().any(|raw| {
+                        let (s, e) = crate::library::parse_source_ref(raw);
+                        s == sid && e == Some(ex_slug)
+                    });
+                    if cites_direct {
+                        used_by_links.push(format!(
+                            r#"<a class="badge muted" href="/t/{t}/c/{c}" title="{title}"><code>{t}/{c}</code></a>"#,
+                            t = escape_html(t_slug),
+                            c = escape_html(c_id),
+                            title = escape_html(&cdoc.frontmatter.title),
+                        ));
+                    }
+                }
+            }
+            let mut meta_rows = String::new();
+            if !used_by_links.is_empty() {
+                meta_rows.push_str(&format!(
+                    r#"<div class="ex-meta-row"><span class="ex-meta-label">Used by ({n})</span><div class="ex-meta-chips">{links}</div></div>"#,
+                    n = used_by_links.len(),
+                    links = used_by_links.join(" "),
+                ));
+            }
+            if !ex_doc.frontmatter.context.is_empty() {
+                let ctx_chips: Vec<String> = ex_doc
+                    .frontmatter
+                    .context
+                    .iter()
+                    .map(|raw| {
+                        let (csid, cex) = crate::library::resolve_excerpt_context_ref(sid, raw);
+                        format!(
+                            r#"<a class="badge muted" href="/library/{s}/e/{e}"><code>{s}#{e}</code></a>"#,
+                            s = escape_html(csid),
+                            e = escape_html(cex),
+                        )
+                    })
+                    .collect();
+                meta_rows.push_str(&format!(
+                    r#"<div class="ex-meta-row"><span class="ex-meta-label">Context</span><div class="ex-meta-chips">{}</div></div>"#,
+                    ctx_chips.join(" ")
+                ));
+            }
+            if !ex_doc.frontmatter.conventions.is_empty() {
+                let conv_chips: Vec<String> = ex_doc
+                    .frontmatter
+                    .conventions
+                    .iter()
+                    .map(|ck| {
+                        if let Some(cv) = ws.conventions.symbols.get(ck) {
+                            let sn = cv
+                                .source_notation
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| format!(" &larr; {}", escape_html(s.trim())))
+                                .unwrap_or_default();
+                            format!(
+                                r#"<span class="badge muted" title="{}"><code>{}</code>{sn}</span>"#,
+                                escape_html(&cv.definition),
+                                escape_html(ck),
+                            )
+                        } else {
+                            format!(
+                                r#"<span class="badge error"><code>{}</code> (missing shared)</span>"#,
+                                escape_html(ck)
+                            )
+                        }
+                    })
+                    .collect();
+                meta_rows.push_str(&format!(
+                    r#"<div class="ex-meta-row"><span class="ex-meta-label">Shared convs</span><div class="ex-meta-chips">{}</div></div>"#,
+                    conv_chips.join(" ")
+                ));
+            }
+            let meta_strip = if meta_rows.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="ex-meta-strip">{meta_rows}</div>"#)
+            };
 
             let rendered = render_markdown_in_workspace(&ex_doc.body, ws, &active_thread.slug);
             let left_col = if mode.is_read_only() {
-                format!(r#"<div class="ws-preview-col"><div class="prose">{rendered}</div></div>"#)
+                format!(
+                    r#"<div class="ws-preview-col">{meta_strip}<div class="prose">{rendered}</div></div>"#
+                )
             } else {
                 format!(
                     r##"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/save" class="ws-editor-col" style="min-height:0">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
+  {meta_strip}
   <div class="col-bar">
     <span>Cite as <code>{sid_esc}#{ex_esc}</code></span>
     <button type="submit" class="primary">Save</button>
@@ -366,7 +470,10 @@ pub fn render_library_page(
     hx-trigger="keyup changed delay:250ms"
     hx-target="#ex-preview"
     hx-swap="innerHTML">{raw}</textarea>
-  <div class="col-bar" style="border-top:1px solid var(--border)"><span>Live KaTeX preview</span></div>
+  <div class="col-bar" style="border-top:1px solid var(--border)">
+    <span>Live KaTeX preview</span>
+    <span class="small muted"><code>## Notes</code> unhashed &amp; hidden from referees</span>
+  </div>
   <div id="ex-preview" class="ws-preview-col prose" style="flex:1;overflow-y:auto">{rendered}</div>
 </form>"##,
                     tslug = escape_html(&active_thread.slug),
@@ -374,10 +481,23 @@ pub fn render_library_page(
                 )
             };
 
-            let st_cls = if ex_doc.frontmatter.status == ExcerptStatus::Verified {
-                "success"
+            let (st_cls, st_lbl) = if is_stale_rec {
+                ("warning", "modified after verify")
+            } else if is_verified {
+                ("success", "verified")
             } else {
-                "warning"
+                ("warning", ex_doc.frontmatter.status.label())
+            };
+            let method_title = lib
+                .excerpt_receipts
+                .get(sid)
+                .and_then(|m| m.get(ex_slug))
+                .map(|rec| format!(r#" title="Verification receipt: {}""#, rec.method.label()))
+                .unwrap_or_default();
+            let suspect_badge = if is_suspect {
+                r#"<span class="badge error">suspect &middot; pauses frontier</span>"#
+            } else {
+                ""
             };
 
             format!(
@@ -385,20 +505,20 @@ pub fn render_library_page(
   <div class="center-head lib-head">
     <img class="lib-babel-head-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
     <div style="position:relative;z-index:1">
-      <div style="display:flex;gap:8px;align-items:center;margin-bottom:2px">
-        <span class="badge {st_cls}">{st_lbl}</span>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:2px;flex-wrap:wrap">
+        <span class="badge {st_cls}"{method_title}>{st_lbl}</span>
+        {suspect_badge}
         <span class="small muted"><code>{sid_esc}#{ex_esc}</code></span>
       </div>
       <h1>{title}</h1>
     </div>
-    <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center">{verify_btn}</div>
+    <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center">{suspect_btn}{verify_btn}</div>
   </div>
   {flash_html}
   <div class="center-body">
     <div class="split-workspace">{left_col}{pdf_pane}</div>
   </div>
 </section>"#,
-                st_lbl = ex_doc.frontmatter.status.label(),
                 title = escape_html(&ex_doc.frontmatter.title),
             )
         } else {
@@ -449,6 +569,24 @@ pub fn render_library_page(
                 )
             })
             .unwrap_or_default();
+        let unverified_count = lib.excerpts.get(sid).map_or(0, |m| {
+            m.keys()
+                .filter(|slug| !lib.is_excerpt_verified(sid, slug))
+                .count()
+        });
+        let verify_all_btn = if !mode.is_read_only() && unverified_count > 0 {
+            format!(
+                r#"<div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center">
+  <form method="post" action="/library/{sid_esc}/excerpts/verify-all" style="display:inline"
+        onsubmit="return confirm('Mark all {unverified_count} unverified excerpt(s) on {sid_esc} as human-verified? Existing card receipts will stay valid.')">
+    <input type="hidden" name="csrf" value="{csrf_esc}" />
+    <button type="submit" class="primary">Verify all draft excerpts ({unverified_count})</button>
+  </form>
+</div>"#
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"<section class="center-pane">
   <div class="center-head lib-head">
@@ -461,6 +599,7 @@ pub fn render_library_page(
       <h1>{cit}</h1>
       <div class="small muted" style="margin-top:2px">{note}</div>
     </div>
+    {verify_all_btn}
   </div>
   {flash_html}
   <div class="center-body">{pdf_view}</div>

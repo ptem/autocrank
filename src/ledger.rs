@@ -1,9 +1,7 @@
 use crate::drivers::{DriverInvocation, TokenUsage};
 use crate::library::parse_source_ref;
 use crate::merkle::WorkspaceEvaluation;
-use crate::model::{
-    CardKind, CheckKind, EpistemicState, ExcerptStatus, Lifecycle, RouteStatus, VerificationMode,
-};
+use crate::model::{CardKind, CheckKind, EpistemicState, Lifecycle, RouteStatus, VerificationMode};
 use crate::workspace::Workspace;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -358,6 +356,7 @@ pub struct WorkspaceProgressStats {
     pub sources_count: usize,
     pub excerpts_verified: usize,
     pub excerpts_unverified: usize,
+    pub excerpts_suspect: usize,
     pub per_thread: Vec<ThreadProgressRow>,
 }
 
@@ -470,7 +469,7 @@ impl WorkspaceProgressStats {
                                 | EpistemicState::HumanVerified
                                 | EpistemicState::FormalProved
                         );
-                        if is_passed_state && !st.is_clean_green {
+                        if is_passed_state && (!st.taints.is_empty() || st.has_failed_check) {
                             s.passed_tainted += 1;
                             tr.passed_tainted += 1;
                         }
@@ -495,7 +494,9 @@ impl WorkspaceProgressStats {
                             let cur_passes = ev
                                 .all_referee_passes()
                                 .into_iter()
-                                .filter(|p| p.claim_hash == st.merkle_hash && !p.is_precheck())
+                                .filter(|p| {
+                                    st.matches_receipt_hash(&p.claim_hash) && !p.is_precheck()
+                                })
                                 .count();
                             s.total_current_referee_passes += cur_passes;
                             if cur_passes >= 2 {
@@ -511,11 +512,8 @@ impl WorkspaceProgressStats {
                             .and_then(|e| e.checks.get(&ch.id))
                             .is_some_and(|rec| {
                                 rec.passed
-                                    && crate::merkle::is_check_receipt_current(
-                                        td,
-                                        ch,
-                                        rec,
-                                        &st.merkle_hash,
+                                    && crate::merkle::is_check_receipt_current_for_state(
+                                        td, ch, rec, st,
                                     )
                             });
                         if passed {
@@ -551,9 +549,12 @@ impl WorkspaceProgressStats {
         // Library provenance counts: whole library for all-threads scope, referenced entries for thread scope.
         if thread_filter.is_none() {
             s.sources_count = ws.library.index.sources.len();
-            for ex_map in ws.library.excerpts.values() {
-                for ex in ex_map.values() {
-                    if ex.frontmatter.status == ExcerptStatus::Verified {
+            for (src_id, ex_map) in &ws.library.excerpts {
+                for (ex_slug, ex) in ex_map {
+                    if ex.frontmatter.suspect {
+                        s.excerpts_suspect += 1;
+                    }
+                    if ws.library.is_excerpt_verified(src_id, ex_slug) {
                         s.excerpts_verified += 1;
                     } else {
                         s.excerpts_unverified += 1;
@@ -567,7 +568,10 @@ impl WorkspaceProgressStats {
                 .count();
             for (src_id, ex_slug) in &referenced_excerpts {
                 if let Some(ex) = ws.library.excerpts.get(src_id).and_then(|m| m.get(ex_slug)) {
-                    if ex.frontmatter.status == ExcerptStatus::Verified {
+                    if ex.frontmatter.suspect {
+                        s.excerpts_suspect += 1;
+                    }
+                    if ws.library.is_excerpt_verified(src_id, ex_slug) {
                         s.excerpts_verified += 1;
                     } else {
                         s.excerpts_unverified += 1;
@@ -898,8 +902,13 @@ pub fn render_stats_markdown(
     } else {
         0.0
     };
+    let suspect_note = if ws_stats.excerpts_suspect > 0 {
+        format!(", {} suspect SRC excerpt(s)", ws_stats.excerpts_suspect)
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "- **Workspace:** {} active cards ({} claims, {} defs, {} examples) — **{} / {}** ({clean_pct:.0}%) claims clean green, {} passed (tainted), {} gap, {} falsified/broken, {} pending verification\n",
+        "- **Workspace:** {} active cards ({} claims, {} defs, {} examples{suspect_note}) — **{} / {}** ({clean_pct:.0}%) claims clean green, {} passed (tainted), {} gap, {} falsified/broken, {} pending verification\n",
         ws_stats.active_cards,
         ws_stats.claims,
         ws_stats.definitions,

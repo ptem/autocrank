@@ -1,4 +1,4 @@
-use crate::library::parse_source_ref;
+use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace, safe_join};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// Canonicalize whitespace so minor line-wrap edits don't churn hashes,
 /// while preserving every mathematical token and line-level structure.
-fn canonicalize_text(s: &str) -> String {
+pub(crate) fn canonicalize_text(s: &str) -> String {
     s.replace("\r\n", "\n")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -26,11 +26,27 @@ pub fn sha256_file(path: &Path) -> Option<String> {
     fs::read(path).ok().map(|b| sha256_bytes(&b))
 }
 
-/// Canonical SHA-256 of a card's mathematical statement (`## Statement` / `## Definition` / `## Example`),
+/// Canonical SHA-256 of a `claim` card's mathematical statement (`## Statement`),
 /// used by `autocrank lock-statement` to detect unauthorized statement drift.
 pub fn compute_statement_hash(statement: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"autocrank-statement-v1\n");
+    hasher.update(canonicalize_text(statement).as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Kind-bound statement hash for `lock-statement`.
+/// Keeps `CardKind::Claim` byte-for-byte identical to `compute_statement_hash` for backward
+/// compatibility with existing locked claims while ensuring any `kind` flip (`claim ↔ definition`,
+/// `claim ↔ example`, `definition ↔ example`) breaks an active statement lock.
+pub fn compute_card_statement_hash(kind: CardKind, statement: &str) -> String {
+    if kind == CardKind::Claim {
+        return compute_statement_hash(statement);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"autocrank-statement-v1\nKIND:");
+    hasher.update(kind.label().as_bytes());
+    hasher.update(b"\n");
     hasher.update(canonicalize_text(statement).as_bytes());
     hex::encode(hasher.finalize())
 }
@@ -111,27 +127,48 @@ impl WorkspaceEvaluation {
 /// Evaluate the complete workspace-wide Merkle DAG and derived epistemic states across all threads.
 /// Supports local (`lemma`) and cross-thread (`other-thread/lemma`) dependencies, two-tier conventions
 /// (thread-local overriding optional workspace-root `conventions.toml`), `CardKind` (`claim`, `definition`,
-/// `example`), statement locks, and post-referee check script modification warnings.
+/// `example`), unified `SRC` library excerpts (`context`, shared `conventions`, unhashed `## Notes`,
+/// `suspect`), statement locks, non-destructive excerpt verification with legacy hash compatibility,
+/// typed taint categories, and post-referee check script modification warnings.
 pub fn evaluate_workspace(ws: &Workspace) -> WorkspaceEvaluation {
     let mut hashes: BTreeMap<CardKey, String> = BTreeMap::new();
+    let mut legacy_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
     let mut cycles: BTreeSet<CardKey> = BTreeSet::new();
 
-    // 1. Compute Merkle hashes across every card in every thread.
+    // 1. Compute canonical (status-free excerpt) and legacy (status-included excerpt) Merkle hashes.
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
             let key = CardKey::new(t_slug, c_id);
             let mut stack = Vec::new();
-            compute_hash(ws, &key, &mut stack, &mut hashes, &mut cycles);
+            compute_hash(ws, &key, false, &mut stack, &mut hashes, &mut cycles);
+            let mut lstack = Vec::new();
+            let mut lcycles = BTreeSet::new();
+            compute_hash(
+                ws,
+                &key,
+                true,
+                &mut lstack,
+                &mut legacy_hashes,
+                &mut lcycles,
+            );
         }
     }
 
-    // 2. Compute derived epistemic state and transitive taint propagation across threads.
+    // 2. Compute derived epistemic state and transitive typed taint propagation across threads.
     let mut all_states: BTreeMap<CardKey, DerivedClaimState> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
             let key = CardKey::new(t_slug, c_id);
             let mut visiting = BTreeSet::new();
-            derive_card(ws, &key, &mut visiting, &hashes, &cycles, &mut all_states);
+            derive_card(
+                ws,
+                &key,
+                &mut visiting,
+                &hashes,
+                &legacy_hashes,
+                &cycles,
+                &mut all_states,
+            );
         }
     }
 
@@ -177,6 +214,7 @@ pub fn evaluate_workspace(ws: &Workspace) -> WorkspaceEvaluation {
 fn compute_hash(
     ws: &Workspace,
     key: &CardKey,
+    include_excerpt_status: bool,
     stack: &mut Vec<CardKey>,
     hashes: &mut BTreeMap<CardKey, String>,
     cycles: &mut BTreeSet<CardKey>,
@@ -243,7 +281,7 @@ fn compute_hash(
     dep_keys.dedup_by(|a, b| a.1 == b.1);
 
     for (dep_label, dk) in &dep_keys {
-        let dh = compute_hash(ws, dk, stack, hashes, cycles);
+        let dh = compute_hash(ws, dk, include_excerpt_status, stack, hashes, cycles);
         hasher.update(b"\nDEP:");
         hasher.update(dep_label.as_bytes());
         hasher.update(b"=");
@@ -296,9 +334,28 @@ fn compute_hash(
         if let Some(ex_slug) = ex_opt {
             hasher.update(b"|EX:");
             if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug)) {
-                hasher.update(ex_doc.frontmatter.status.label().as_bytes());
+                // Canonical hash uses a fixed `verified` prefix so human excerpt verification
+                // on unchanged text never invalidates downstream Merkle hashes (while already-verified
+                // repos keep byte-for-byte identical SHA-256 hashes). Legacy mode preserves the
+                // old status-dependent hash for read-time backward compatibility.
+                let status_lbl = if include_excerpt_status {
+                    ex_doc.frontmatter.status.label()
+                } else {
+                    "verified"
+                };
+                hasher.update(status_lbl.as_bytes());
                 hasher.update(b":");
-                hasher.update(canonicalize_text(&ex_doc.body).as_bytes());
+                hasher.update(canonicalize_text(&ex_doc.verbatim_body).as_bytes());
+                let mut seen_ctx = BTreeSet::new();
+                seen_ctx.insert((sid.to_string(), ex_slug.to_string()));
+                hash_excerpt_extras(
+                    ws,
+                    sid,
+                    ex_doc,
+                    include_excerpt_status,
+                    &mut seen_ctx,
+                    &mut hasher,
+                );
             } else {
                 hasher.update(b"MISSING_EXCERPT");
             }
@@ -318,15 +375,88 @@ fn compute_hash(
     digest
 }
 
+fn hash_excerpt_extras(
+    ws: &Workspace,
+    sid: &str,
+    ex_doc: &ExcerptDoc,
+    include_excerpt_status: bool,
+    seen_ctx: &mut BTreeSet<(String, String)>,
+    hasher: &mut Sha256,
+) {
+    // Excerpt-scoped workspace-root shared conventions (excluding `suspect` and `## Notes`).
+    if !ex_doc.frontmatter.conventions.is_empty() {
+        let mut cids = ex_doc.frontmatter.conventions.clone();
+        cids.sort();
+        cids.dedup();
+        for cid in &cids {
+            hasher.update(b"\nEX_CONV:");
+            hasher.update(cid.as_bytes());
+            hasher.update(b"=");
+            if let Some(cv) = ws.conventions.symbols.get(cid) {
+                hasher.update(canonicalize_text(&cv.symbol).as_bytes());
+                hasher.update(b"|");
+                hasher.update(canonicalize_text(&cv.definition).as_bytes());
+                if let Some(ref sn) = cv.source_notation
+                    && !sn.trim().is_empty()
+                {
+                    hasher.update(b"|SRC:");
+                    hasher.update(canonicalize_text(sn).as_bytes());
+                }
+            } else {
+                hasher.update(b"MISSING_SHARED_CONV");
+            }
+        }
+    }
+
+    // Transitive cycle-guarded excerpt-to-excerpt context links inside `library/`.
+    if !ex_doc.frontmatter.context.is_empty() {
+        let mut ctx_refs: Vec<(String, String)> = ex_doc
+            .frontmatter
+            .context
+            .iter()
+            .map(|r| {
+                let (csid, cex) = resolve_excerpt_context_ref(sid, r);
+                (csid.to_string(), cex.to_string())
+            })
+            .collect();
+        ctx_refs.sort();
+        ctx_refs.dedup();
+        for (csid, cex) in ctx_refs {
+            hasher.update(b"\nEX_CTX:");
+            hasher.update(csid.as_bytes());
+            hasher.update(b"#");
+            hasher.update(cex.as_bytes());
+            hasher.update(b"=");
+            if !seen_ctx.insert((csid.clone(), cex.clone())) {
+                hasher.update(b"CYCLE");
+                continue;
+            }
+            if let Some(c_doc) = ws.library.excerpts.get(&csid).and_then(|m| m.get(&cex)) {
+                let status_lbl = if include_excerpt_status {
+                    c_doc.frontmatter.status.label()
+                } else {
+                    "verified"
+                };
+                hasher.update(status_lbl.as_bytes());
+                hasher.update(b":");
+                hasher.update(canonicalize_text(&c_doc.verbatim_body).as_bytes());
+                hash_excerpt_extras(ws, &csid, c_doc, include_excerpt_status, seen_ctx, hasher);
+            } else {
+                hasher.update(b"MISSING_EXCERPT");
+            }
+        }
+    }
+}
+
 /// True iff a check receipt matches BOTH the card's current mathematical Merkle hash
-/// and the current on-disk contents of the check script / Lean file.
-pub fn is_check_receipt_current(
+/// (canonical or read-time `legacy_merkle_hash`) and the current on-disk contents of the script.
+pub fn is_check_receipt_current_for_state(
     thread: &ThreadData,
     spec: &CheckSpec,
     rec: &CheckReceipt,
-    merkle_hash: &str,
+    st: &DerivedClaimState,
 ) -> bool {
-    if rec.claim_hash != merkle_hash {
+    if !st.matches_receipt_hash(&rec.claim_hash) {
         return false;
     }
     let cur_file = safe_join(&thread.dir, &spec.path)
@@ -335,11 +465,212 @@ pub fn is_check_receipt_current(
     cur_file.as_deref() == Some(rec.file_hash.as_str())
 }
 
+/// Re-stamp `.evidence/` receipts whose `claim_hash` cryptographically matched a card's
+/// pre-flip `legacy_merkle_hash` onto its unchanged canonical `merkle_hash` after an excerpt
+/// status flip (or via `autocrank migrate-hashes`). Never re-stamps if `merkle_hash` changed.
+pub fn restamp_legacy_receipts(
+    ws: &Workspace,
+    pre_eval: &WorkspaceEvaluation,
+    post_eval: &WorkspaceEvaluation,
+) -> anyhow::Result<usize> {
+    let mut updated_cards = 0usize;
+    for (t_slug, td) in &ws.threads {
+        let Some(pre_te) = pre_eval.threads.get(t_slug) else {
+            continue;
+        };
+        let Some(post_te) = post_eval.threads.get(t_slug) else {
+            continue;
+        };
+        for c_id in td.claims.keys() {
+            let (Some(pre_st), Some(post_st)) = (pre_te.states.get(c_id), post_te.states.get(c_id))
+            else {
+                continue;
+            };
+            // Only re-stamp when the mathematical content (canonical hash) is strictly identical.
+            if pre_st.merkle_hash != post_st.merkle_hash {
+                continue;
+            }
+            let Some(ref old_legacy) = pre_st.legacy_merkle_hash else {
+                continue;
+            };
+            let Some(ev) = td.evidence.get(c_id) else {
+                continue;
+            };
+            let mut next_ev = ev.clone();
+            let mut changed = false;
+            let canon = &post_st.merkle_hash;
+
+            for rec in next_ev.checks.values_mut() {
+                if &rec.claim_hash == old_legacy {
+                    rec.claim_hash = canon.clone();
+                    changed = true;
+                }
+            }
+            let old_ref_finding_hash = next_ev.referee.as_ref().map(|r| r.finding_hash());
+            if let Some(ref mut r) = next_ev.referee
+                && &r.claim_hash == old_legacy
+            {
+                r.claim_hash = canon.clone();
+                changed = true;
+            }
+            for p in &mut next_ev.referee_passes {
+                if &p.claim_hash == old_legacy {
+                    p.claim_hash = canon.clone();
+                    changed = true;
+                }
+            }
+            let new_ref_finding_hash = next_ev.referee.as_ref().map(|r| r.finding_hash());
+            if let Some(ref mut h) = next_ev.human_signoff
+                && &h.claim_hash == old_legacy
+            {
+                h.claim_hash = canon.clone();
+                if let (Some(old_fh), Some(new_fh)) = (&old_ref_finding_hash, &new_ref_finding_hash)
+                    && h.waived_referee_gap_hash.as_deref() == Some(old_fh.as_str())
+                {
+                    h.waived_referee_gap_hash = Some(new_fh.clone());
+                }
+                changed = true;
+            }
+
+            if changed {
+                ws.save_evidence(t_slug, c_id, &next_ev)?;
+                updated_cards += 1;
+            }
+        }
+    }
+    Ok(updated_cards)
+}
+
+fn push_taint_entry(entries: &mut Vec<TaintEntry>, entry: TaintEntry) {
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|e| e.category == entry.category && e.message == entry.message)
+    {
+        if entry.direct && !existing.direct {
+            existing.direct = true;
+            existing.origin = None;
+        }
+        if existing.excerpt_ref.is_none() && entry.excerpt_ref.is_some() {
+            existing.excerpt_ref = entry.excerpt_ref;
+        }
+        return;
+    }
+    entries.push(entry);
+}
+
+fn collect_excerpt_taints(
+    ws: &Workspace,
+    sid: &str,
+    ex_slug: &str,
+    d: &ExcerptDoc,
+    seen_ctx: &mut BTreeSet<(String, String)>,
+    taint_entries: &mut Vec<TaintEntry>,
+    diagnostics: &mut Vec<String>,
+) {
+    if d.frontmatter.suspect {
+        push_taint_entry(
+            taint_entries,
+            TaintEntry {
+                category: TaintCategory::SuspectSource,
+                message: format!("suspect source: {sid}#{ex_slug}"),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+            },
+        );
+    }
+
+    if ws.library.is_excerpt_receipt_stale(sid, ex_slug) {
+        diagnostics.push(format!(
+            "library excerpt `{sid}#{ex_slug}` modified after verification"
+        ));
+        push_taint_entry(
+            taint_entries,
+            TaintEntry {
+                category: TaintCategory::HumanSignoff,
+                message: format!("modified after verify: {sid}#{ex_slug}"),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+            },
+        );
+    } else if d.frontmatter.status != ExcerptStatus::Verified {
+        push_taint_entry(
+            taint_entries,
+            TaintEntry {
+                category: TaintCategory::HumanSignoff,
+                message: format!("{} excerpt: {sid}#{ex_slug}", d.frontmatter.status.label()),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+            },
+        );
+    }
+
+    for cid in &d.frontmatter.conventions {
+        if !ws.conventions.symbols.contains_key(cid) {
+            diagnostics.push(format!(
+                "excerpt `{sid}#{ex_slug}` references undefined shared convention `{cid}`"
+            ));
+            push_taint_entry(
+                taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    message: format!("undefined convention: {cid} (on {sid}#{ex_slug})"),
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+                },
+            );
+        }
+    }
+
+    for raw_ctx in &d.frontmatter.context {
+        let (csid, cex) = resolve_excerpt_context_ref(sid, raw_ctx);
+        if !seen_ctx.insert((csid.to_string(), cex.to_string())) {
+            continue;
+        }
+        if let Some(c_doc) = ws.library.excerpts.get(csid).and_then(|m| m.get(cex)) {
+            if let Some(lsrc) = ws.library.index.sources.get(csid)
+                && lsrc.provenance.is_tainted()
+                && lsrc.provenance != SourceProvenance::ScannedPdf
+            {
+                push_taint_entry(
+                    taint_entries,
+                    TaintEntry {
+                        category: TaintCategory::Caveat,
+                        message: format!("{} source: {csid}", lsrc.provenance.label()),
+                        direct: true,
+                        origin: None,
+                        excerpt_ref: None,
+                    },
+                );
+            }
+            collect_excerpt_taints(ws, csid, cex, c_doc, seen_ctx, taint_entries, diagnostics);
+        } else {
+            diagnostics.push(format!(
+                "missing context excerpt `{csid}#{cex}` referenced by `{sid}#{ex_slug}`"
+            ));
+            push_taint_entry(
+                taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    message: format!("missing excerpt: {csid}#{cex}"),
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: Some((csid.to_string(), cex.to_string())),
+                },
+            );
+        }
+    }
+}
+
 fn derive_card(
     ws: &Workspace,
     key: &CardKey,
     visiting: &mut BTreeSet<CardKey>,
     hashes: &BTreeMap<CardKey, String>,
+    legacy_hashes: &BTreeMap<CardKey, String>,
     cycles: &BTreeSet<CardKey>,
     states: &mut BTreeMap<CardKey, DerivedClaimState>,
 ) -> DerivedClaimState {
@@ -350,9 +681,17 @@ fn derive_card(
     let thread = &ws.threads[&key.thread];
     let claim = &thread.claims[&key.card];
     let kind = claim.frontmatter.kind;
-    let statement_hash = compute_statement_hash(&claim.statement_section);
+    let statement_hash = compute_card_statement_hash(kind, &claim.statement_section);
     let merkle_hash = hashes.get(key).cloned().unwrap_or_else(|| "0000000".into());
+    let legacy_merkle_hash = legacy_hashes
+        .get(key)
+        .filter(|lh| *lh != &merkle_hash)
+        .cloned();
     let short_hash = merkle_hash.chars().take(7).collect::<String>();
+
+    let matches_receipt = |rec_hash: &str| -> bool {
+        rec_hash == merkle_hash || legacy_merkle_hash.as_deref() == Some(rec_hash)
+    };
 
     let ev = thread.evidence.get(&key.card);
     let statement_locked = ev
@@ -363,8 +702,16 @@ fn derive_card(
         .is_some_and(|lh| lh != statement_hash);
 
     if cycles.contains(key) || !visiting.insert(key.clone()) {
+        let cyc_entry = TaintEntry {
+            category: TaintCategory::Structural,
+            message: "dependency cycle".into(),
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+        };
         let st = DerivedClaimState {
             merkle_hash,
+            legacy_merkle_hash,
             short_hash,
             statement_hash,
             kind,
@@ -372,7 +719,8 @@ fn derive_card(
             label: "Dependency cycle".into(),
             tone: BadgeTone::Error,
             is_clean_green: false,
-            taints: vec!["dependency cycle".into()],
+            taints: vec![cyc_entry.message.clone()],
+            taint_entries: vec![cyc_entry],
             diagnostics: vec!["circular dependency detected".into()],
             referee_current: false,
             referee_stale: false,
@@ -390,14 +738,23 @@ fn derive_card(
         return st;
     }
 
-    let mut taints: Vec<String> = Vec::new();
+    let mut taint_entries: Vec<TaintEntry> = Vec::new();
     let mut diagnostics: Vec<String> = Vec::new();
 
     if statement_lock_broken {
         diagnostics.push(
             "statement lock broken: statement changed while locked (revert edit or run `autocrank lock-statement --unlock`)".into(),
         );
-        taints.push("statement lock broken".into());
+        push_taint_entry(
+            &mut taint_entries,
+            TaintEntry {
+                category: TaintCategory::Structural,
+                message: "statement lock broken".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            },
+        );
     }
 
     // Check missing files or references
@@ -411,37 +768,77 @@ fn derive_card(
     for cid in &claim.frontmatter.conventions {
         if ws.resolve_convention(&key.thread, cid).is_none() {
             diagnostics.push(format!("undefined convention `{cid}`"));
-            taints.push(format!("undefined convention: {cid}"));
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    message: format!("undefined convention: {cid}"),
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: None,
+                },
+            );
         }
     }
     for raw_ref in &claim.frontmatter.sources {
         let (sid, ex_opt) = parse_source_ref(raw_ref);
         let excerpt_doc =
             ex_opt.and_then(|ex| ws.library.excerpts.get(sid).and_then(|m| m.get(ex)));
-        let excerpt_verified =
-            excerpt_doc.is_some_and(|d| d.frontmatter.status == ExcerptStatus::Verified);
+        let excerpt_pinned_existing = excerpt_doc.is_some();
 
         if let Some(ex_slug) = ex_opt {
             match excerpt_doc {
                 None => {
                     diagnostics.push(format!("missing library excerpt `{sid}#{ex_slug}`"));
-                    taints.push(format!("missing excerpt: {sid}#{ex_slug}"));
+                    push_taint_entry(
+                        &mut taint_entries,
+                        TaintEntry {
+                            category: TaintCategory::Structural,
+                            message: format!("missing excerpt: {sid}#{ex_slug}"),
+                            direct: true,
+                            origin: None,
+                            excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+                        },
+                    );
                 }
-                Some(d) if d.frontmatter.status != ExcerptStatus::Verified => {
-                    taints.push(format!(
-                        "{} excerpt: {sid}#{ex_slug}",
-                        d.frontmatter.status.label()
-                    ));
+                Some(d) => {
+                    let mut seen_ctx = BTreeSet::new();
+                    seen_ctx.insert((sid.to_string(), ex_slug.to_string()));
+                    collect_excerpt_taints(
+                        ws,
+                        sid,
+                        ex_slug,
+                        d,
+                        &mut seen_ctx,
+                        &mut taint_entries,
+                        &mut diagnostics,
+                    );
                 }
-                Some(_) => {}
             }
         }
 
+        let source_taint_cat = |prov: SourceProvenance| -> TaintCategory {
+            if prov == SourceProvenance::ScannedPdf {
+                TaintCategory::HumanSignoff
+            } else {
+                TaintCategory::Caveat
+            }
+        };
+
         if let Some(src) = thread.sources.sources.get(sid) {
             if src.provenance.is_tainted()
-                && !(src.provenance == SourceProvenance::ScannedPdf && excerpt_verified)
+                && !(src.provenance == SourceProvenance::ScannedPdf && excerpt_pinned_existing)
             {
-                taints.push(format!("{} source: {sid}", src.provenance.label()));
+                push_taint_entry(
+                    &mut taint_entries,
+                    TaintEntry {
+                        category: source_taint_cat(src.provenance),
+                        message: format!("{} source: {sid}", src.provenance.label()),
+                        direct: true,
+                        origin: None,
+                        excerpt_ref: None,
+                    },
+                );
             }
             if let Some(ref sp) = src.path {
                 match safe_join(&thread.dir, sp) {
@@ -451,16 +848,35 @@ fn derive_card(
                 }
             }
         } else if let Some(lsrc) = ws.library.index.sources.get(sid) {
-            // A verified side-by-side excerpt clears raw ScannedPdf taint,
-            // while UnrefereedPreprint / RecalledUnverified / AbstractOnly remain tainted.
+            // When an existing excerpt from a ScannedPdf source is pinned, the excerpt's own
+            // HumanSignoff state (draft/ocr_unverified/modified vs verified) represents that single
+            // sign-off item (no double-count!). Preprints/recalled/abstract-only remain caveats.
             if lsrc.provenance.is_tainted()
-                && !(lsrc.provenance == SourceProvenance::ScannedPdf && excerpt_verified)
+                && !(lsrc.provenance == SourceProvenance::ScannedPdf && excerpt_pinned_existing)
             {
-                taints.push(format!("{} source: {sid}", lsrc.provenance.label()));
+                push_taint_entry(
+                    &mut taint_entries,
+                    TaintEntry {
+                        category: source_taint_cat(lsrc.provenance),
+                        message: format!("{} source: {sid}", lsrc.provenance.label()),
+                        direct: true,
+                        origin: None,
+                        excerpt_ref: None,
+                    },
+                );
             }
         } else {
             diagnostics.push(format!("undefined source `{sid}`"));
-            taints.push(format!("missing source: {sid}"));
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    message: format!("missing source: {sid}"),
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: None,
+                },
+            );
         }
     }
     for ch in &claim.frontmatter.checks {
@@ -477,7 +893,7 @@ fn derive_card(
         }
     }
 
-    // Upstream dependency evaluation & transitive taint propagation (local and cross-thread)
+    // Upstream dependency evaluation & transitive typed taint propagation (local and cross-thread)
     for raw_dep in &claim.frontmatter.deps {
         let (dep_t, dep_c) = parse_card_ref(&key.thread, raw_dep);
         let dk = CardKey::new(dep_t, dep_c);
@@ -488,10 +904,19 @@ fn derive_card(
             .is_some_and(|td| td.claims.contains_key(dep_c));
         if !exists {
             diagnostics.push(format!("missing upstream card `{dep_disp}`"));
-            taints.push(format!("missing upstream: {dep_disp}"));
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    message: format!("missing upstream: {dep_disp}"),
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: None,
+                },
+            );
             continue;
         }
-        let up = derive_card(ws, &dk, visiting, hashes, cycles, states);
+        let up = derive_card(ws, &dk, visiting, hashes, legacy_hashes, cycles, states);
         let up_clean_role = matches!(
             up.state,
             EpistemicState::RefereedPass
@@ -500,19 +925,32 @@ fn derive_card(
                 | EpistemicState::Definition
                 | EpistemicState::Example
         );
-        let mut push_taint = |msg: String| {
-            if !taints.contains(&msg) {
-                taints.push(msg);
-            }
-        };
         if !up_clean_role {
-            push_taint(format!("upstream {dep_disp} ({})", up.label.to_lowercase()));
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    message: format!("upstream {dep_disp} ({})", up.label.to_lowercase()),
+                    direct: false,
+                    origin: Some(dk.to_string()),
+                    excerpt_ref: None,
+                },
+            );
         } else if up.has_failed_check {
-            push_taint(format!("upstream {dep_disp} (check failed)"));
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    message: format!("upstream {dep_disp} (check failed)"),
+                    direct: false,
+                    origin: Some(dk.to_string()),
+                    excerpt_ref: None,
+                },
+            );
         }
-        for t in &up.taints {
+        for ut in &up.taint_entries {
             let normalized = if dep_t != key.thread
-                && let Some(rest) = t.strip_prefix("upstream ")
+                && let Some(rest) = ut.message.strip_prefix("upstream ")
             {
                 let mut parts = rest.splitn(2, ' ');
                 let raw_ref = parts.next().unwrap_or("");
@@ -525,13 +963,22 @@ fn derive_card(
                     format!("upstream {disp} {tail}")
                 }
             } else {
-                t.clone()
+                ut.message.clone()
             };
-            push_taint(normalized);
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: ut.category,
+                    message: normalized,
+                    direct: false,
+                    origin: ut.origin.clone().or_else(|| Some(dk.to_string())),
+                    excerpt_ref: ut.excerpt_ref.clone(),
+                },
+            );
         }
     }
 
-    // Evaluate bound checks ONLY against the current Merkle hash (sanity checks never upgrade Claim state)
+    // Evaluate bound checks against canonical or read-time legacy Merkle hash
     let mut has_failed_falsify = false;
     let mut has_passed_falsification = false;
     let mut has_passed_formal = false;
@@ -541,7 +988,12 @@ fn derive_card(
     if let Some(ev) = ev {
         for ch in &claim.frontmatter.checks {
             if let Some(rec) = ev.checks.get(&ch.id)
-                && is_check_receipt_current(thread, ch, rec, &merkle_hash)
+                && matches_receipt(&rec.claim_hash)
+                && safe_join(&thread.dir, &ch.path)
+                    .ok()
+                    .and_then(|p| sha256_file(&p))
+                    .as_deref()
+                    == Some(rec.file_hash.as_str())
             {
                 if !rec.passed {
                     has_failed_check = true;
@@ -560,10 +1012,10 @@ fn derive_card(
         }
     }
 
-    // Evaluate referee & human sign-off against current Merkle hash
+    // Evaluate referee & human sign-off against canonical or legacy Merkle hash
     let referee = ev.and_then(|e| e.referee.as_ref());
-    let referee_current = referee.is_some_and(|r| r.claim_hash == merkle_hash);
-    let referee_stale = referee.is_some_and(|r| r.claim_hash != merkle_hash);
+    let referee_current = referee.is_some_and(|r| matches_receipt(&r.claim_hash));
+    let referee_stale = referee.is_some_and(|r| !matches_receipt(&r.claim_hash));
 
     let cur_check_hashes = current_check_file_hashes(thread, claim);
     let check_modified_since_referee = referee_current
@@ -580,8 +1032,8 @@ fn derive_card(
         });
 
     let human = ev.and_then(|e| e.human_signoff.as_ref());
-    let human_current = human.is_some_and(|h| h.claim_hash == merkle_hash);
-    let human_stale = human.is_some_and(|h| h.claim_hash != merkle_hash);
+    let human_current = human.is_some_and(|h| matches_receipt(&h.claim_hash));
+    let human_stale = human.is_some_and(|h| !matches_receipt(&h.claim_hash));
 
     let is_formal_thread = thread.config.mode == VerificationMode::Formal;
     if kind == CardKind::Claim
@@ -590,10 +1042,28 @@ fn derive_card(
         && !has_passed_formal
         && human_current
     {
-        taints.push("formal thread missing passing formal_proof check".into());
+        push_taint_entry(
+            &mut taint_entries,
+            TaintEntry {
+                category: TaintCategory::Structural,
+                message: "formal thread missing passing formal_proof check".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            },
+        );
     }
     if kind == CardKind::Claim && has_passed_formal && check_modified_since_referee {
-        taints.push("formal check added or modified since last referee pass".into());
+        push_taint_entry(
+            &mut taint_entries,
+            TaintEntry {
+                category: TaintCategory::Structural,
+                message: "formal check added or modified since last referee pass".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            },
+        );
     }
     let referee_gap_waived = kind == CardKind::Claim
         && human_current
@@ -611,7 +1081,16 @@ fn derive_card(
         && referee.is_some_and(|r| r.verdict == RefereeVerdict::Gap)
         && !referee_gap_waived
     {
-        taints.push("open referee gap on current hash".into());
+        push_taint_entry(
+            &mut taint_entries,
+            TaintEntry {
+                category: TaintCategory::Structural,
+                message: "open referee gap on current hash".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            },
+        );
     }
 
     // Compute raw epistemic state based on CardKind
@@ -657,8 +1136,10 @@ fn derive_card(
         }
     };
 
+    let taints: Vec<String> = taint_entries.iter().map(|e| e.message.clone()).collect();
+
     // NEVER render a green badge if any taint, failed check, or broken statement lock exists!
-    let tainted = !taints.is_empty() || has_failed_check;
+    let tainted = !taint_entries.is_empty() || has_failed_check;
     let (mut label, mut tone, mut is_clean_green) = match state {
         EpistemicState::Definition => {
             if statement_lock_broken {
@@ -683,10 +1164,9 @@ fn derive_card(
             }
         }
         EpistemicState::Falsified => {
-            let lbl = if kind == CardKind::Example {
-                "Example (check failed)".to_string()
-            } else {
-                "Falsified".to_string()
+            let lbl = match kind {
+                CardKind::Example => "Example (check failed)".to_string(),
+                _ => "Falsified".to_string(),
             };
             (lbl, BadgeTone::Error, false)
         }
@@ -751,6 +1231,7 @@ fn derive_card(
     visiting.remove(key);
     let st = DerivedClaimState {
         merkle_hash,
+        legacy_merkle_hash,
         short_hash,
         statement_hash,
         kind,
@@ -759,6 +1240,7 @@ fn derive_card(
         tone,
         is_clean_green,
         taints,
+        taint_entries,
         diagnostics,
         referee_current,
         referee_stale,
@@ -904,7 +1386,8 @@ pub fn compute_next_frontier(
                 | EpistemicState::Definition
                 | EpistemicState::Example
         ) && !st.statement_lock_broken
-            && !st.has_failed_check;
+            && !st.has_failed_check
+            && !st.has_blocking_taint();
 
         let deps_ok = self_ok
             && doc.frontmatter.deps.iter().all(|raw| {
@@ -1017,19 +1500,81 @@ pub fn compute_next_frontier(
                 });
                 continue;
             }
+            // Check direct missing/undefined structural taints on ALL CardKinds (including DEF/EX)
+            // so a broken Definition or Example never deadlocks downstream claims out of `next`.
+            if let Some(direct_missing) = st.taint_entries.iter().find(|t| {
+                t.category == TaintCategory::Structural
+                    && t.direct
+                    && (t.message.starts_with("missing ") || t.message.starts_with("undefined "))
+            }) {
+                items.push(FrontierItem {
+                    thread: t_slug.clone(),
+                    card: c_id.clone(),
+                    title: doc.frontmatter.title.clone(),
+                    kind: doc.frontmatter.kind,
+                    reason: FrontierReason::Broken,
+                    state: st.state,
+                    label: st.label.clone(),
+                    short_hash: st.short_hash.clone(),
+                    unblocks_count: count_downstream(&key),
+                    detail: direct_missing.message.clone(),
+                    suggested_action: format!(
+                        "resolve `{}` on `{t_slug}/{c_id}`",
+                        direct_missing.message
+                    ),
+                });
+                continue;
+            }
 
-            // Definitions & Examples do not require proof or referee work once healthy
+            // Definitions and Examples do not require proof or referee work once structurally healthy.
             if doc.frontmatter.kind != CardKind::Claim {
                 continue;
             }
 
-            // Already passed/verified claims need no agent proof work
+            // Active suspect SRC excerpt pauses this claim and its downstream cone from Frontier/Swarm
+            // until a human resolves or clears `suspect` in Sign-off.
+            if st.has_suspect_taint() {
+                continue;
+            }
+
+            // Already passed/verified claims need agent work ONLY if they carry a direct structural taint
+            // (e.g. open referee gap on current hash or formal check modified since last referee).
             if matches!(
                 st.state,
                 EpistemicState::RefereedPass
                     | EpistemicState::FormalProved
                     | EpistemicState::HumanVerified
             ) {
+                if let Some(direct_struct) = st
+                    .taint_entries
+                    .iter()
+                    .find(|t| t.category == TaintCategory::Structural && t.direct)
+                {
+                    let is_ref_missing = direct_struct.message.starts_with("missing ")
+                        || direct_struct.message.starts_with("undefined ");
+                    items.push(FrontierItem {
+                        thread: t_slug.clone(),
+                        card: c_id.clone(),
+                        title: doc.frontmatter.title.clone(),
+                        kind: doc.frontmatter.kind,
+                        reason: if is_ref_missing {
+                            FrontierReason::Broken
+                        } else if direct_struct.message.contains("open referee gap") {
+                            FrontierReason::RefereeGap
+                        } else {
+                            FrontierReason::Stale
+                        },
+                        state: st.state,
+                        label: st.label.clone(),
+                        short_hash: st.short_hash.clone(),
+                        unblocks_count: count_downstream(&key),
+                        detail: direct_struct.message.clone(),
+                        suggested_action: format!(
+                            "resolve `{}` on `{t_slug}/{c_id}` and re-verify",
+                            direct_struct.message
+                        ),
+                    });
+                }
                 continue;
             }
 
@@ -1109,6 +1654,130 @@ pub fn compute_next_frontier(
         a.reason
             .cmp(&b.reason)
             .then_with(|| b.unblocks_count.cmp(&a.unblocks_count))
+            .then_with(|| a.thread.cmp(&b.thread))
+            .then_with(|| a.card.cmp(&b.card))
+    });
+    items
+}
+
+/// Root card awaiting human sign-off (direct draft/OCR/tampered excerpts, scanned PDF source,
+/// or a cited `SRC` excerpt flagged `suspect`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignoffItem {
+    pub thread: String,
+    pub card: String,
+    pub title: String,
+    pub kind: CardKind,
+    pub is_suspect: bool,
+    pub suspect_excerpts: Vec<(String, String)>,
+    pub direct_excerpts: Vec<(String, String)>,
+    pub direct_count: usize,
+    /// Number of unique active downstream cards transitively tainted by this root card.
+    pub blast_radius: usize,
+}
+
+/// Compute the deterministic human sign-off queue: root active cards introducing direct
+/// `HumanSignoff` or `SuspectSource` taints, sorted by `is_suspect` first then transitive
+/// `blast_radius` descending.
+pub fn compute_signoff_queue(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread_filter: Option<&str>,
+) -> Vec<SignoffItem> {
+    let mut rev_adj: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
+    for (t_slug, td) in &ws.threads {
+        for (c_id, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != Lifecycle::Active {
+                continue;
+            }
+            let me = CardKey::new(t_slug, c_id);
+            for raw_dep in &doc.frontmatter.deps {
+                let (dt, dc) = parse_card_ref(t_slug, raw_dep);
+                rev_adj
+                    .entry(CardKey::new(dt, dc))
+                    .or_default()
+                    .push(me.clone());
+            }
+        }
+    }
+
+    let count_downstream = |start: &CardKey| -> usize {
+        let mut seen = BTreeSet::new();
+        let mut q = VecDeque::new();
+        if let Some(nbrs) = rev_adj.get(start) {
+            for n in nbrs {
+                if seen.insert(n.clone()) {
+                    q.push_back(n.clone());
+                }
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            if let Some(nbrs) = rev_adj.get(&cur) {
+                for n in nbrs {
+                    if seen.insert(n.clone()) {
+                        q.push_back(n.clone());
+                    }
+                }
+            }
+        }
+        seen.len()
+    };
+
+    let mut items = Vec::new();
+    for (t_slug, td) in &ws.threads {
+        if let Some(tf) = thread_filter
+            && t_slug != tf
+        {
+            continue;
+        }
+        for (c_id, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != Lifecycle::Active {
+                continue;
+            }
+            let Some(st) = eval.card(t_slug, c_id) else {
+                continue;
+            };
+            let mut suspect_excerpts: Vec<(String, String)> = st
+                .taint_entries
+                .iter()
+                .filter(|t| t.category == TaintCategory::SuspectSource && t.direct)
+                .filter_map(|t| t.excerpt_ref.clone())
+                .collect();
+            suspect_excerpts.sort();
+            suspect_excerpts.dedup();
+            let mut direct_excerpts: Vec<(String, String)> = st
+                .taint_entries
+                .iter()
+                .filter(|t| t.category == TaintCategory::HumanSignoff && t.direct)
+                .filter_map(|t| t.excerpt_ref.clone())
+                .collect();
+            direct_excerpts.sort();
+            direct_excerpts.dedup();
+            let direct_count = st.direct_human_signoff_count();
+            let is_suspect = !suspect_excerpts.is_empty();
+            if !is_suspect && direct_count == 0 {
+                continue;
+            }
+            let key = CardKey::new(t_slug, c_id);
+            items.push(SignoffItem {
+                thread: t_slug.clone(),
+                card: c_id.clone(),
+                title: doc.frontmatter.title.clone(),
+                kind: doc.frontmatter.kind,
+                is_suspect,
+                suspect_excerpts,
+                direct_excerpts,
+                direct_count,
+                blast_radius: count_downstream(&key),
+            });
+        }
+    }
+
+    items.sort_by(|a, b| {
+        b.is_suspect
+            .cmp(&a.is_suspect)
+            .then_with(|| b.blast_radius.cmp(&a.blast_radius))
+            .then_with(|| b.direct_count.cmp(&a.direct_count))
             .then_with(|| a.thread.cmp(&b.thread))
             .then_with(|| a.card.cmp(&b.card))
     });
@@ -1377,8 +2046,31 @@ mod tests {
         let ev1 = evaluate_workspace(&ws1);
         let st1 = ev1.card("t1", "c1").unwrap();
         assert!(!st1.taints.is_empty());
+        assert!(st1.has_human_signoff_taint());
+        // Record a legacy receipt under the old status-included hash so we also verify non-destructive re-stamping!
+        let legacy_h = st1.legacy_merkle_hash.clone().expect("legacy hash present");
+        ws1.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Pass,
+                    claim_hash: legacy_h,
+                    reviewer: "blind-ref".into(),
+                    driver: None,
+                    model: None,
+                    effort: None,
+                    notes: "ok".into(),
+                    recorded_at: chrono::Utc::now(),
+                    check_file_hashes: BTreeMap::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
-        // Verify excerpt side-by-side -> taint clears AND Merkle hash updates!
+        // Verify excerpt side-by-side -> taint clears, canonical Merkle hash stays STABLE,
+        // and the legacy referee receipt is re-stamped cleanly without staling!
         crate::library::set_excerpt_status(
             dir.path(),
             "old-book",
@@ -1394,7 +2086,21 @@ mod tests {
             "expected clean after verified excerpt, got {:?}",
             st2.taints
         );
-        assert_ne!(st1.merkle_hash, st2.merkle_hash);
+        assert_eq!(st1.merkle_hash, st2.merkle_hash);
+        assert_eq!(st2.state, EpistemicState::RefereedPass);
+        assert!(st2.referee_current);
+
+        // Editing the excerpt body MUST still change the Merkle hash and stale downstream evidence!
+        let ex_path = dir
+            .path()
+            .join(format!("library/excerpts/old-book/{ex_slug}.md"));
+        let raw_ex = fs::read_to_string(&ex_path).unwrap();
+        fs::write(&ex_path, format!("{raw_ex}\nExtra hypothesis p > 2.\n")).unwrap();
+        let ws3 = Workspace::load(dir.path()).unwrap();
+        let ev3 = evaluate_workspace(&ws3);
+        let st3 = ev3.card("t1", "c1").unwrap();
+        assert_ne!(st2.merkle_hash, st3.merkle_hash);
+        assert_eq!(st3.state, EpistemicState::Stale);
     }
 
     #[test]
@@ -1879,5 +2585,225 @@ mod tests {
         assert_eq!(st6.state, EpistemicState::Falsified);
         assert!(!st6.is_clean_green);
         assert!(!st6.referee_gap_waived);
+    }
+
+    #[test]
+    fn unified_src_excerpts_context_conventions_suspect_and_audit_fixes() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+        add_shared_convention(
+            dir.path(),
+            "q_diff",
+            "$D_{a,b,c,d}(q)$",
+            "Bergeron difference polynomial",
+            None,
+            Some("$F_{a,b}(q)$ in Zanello 2017".to_string()),
+        )
+        .unwrap();
+
+        let pdf = dir.path().join("paper.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nscanned image").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(crate::library::add_local_pdf(
+            dir.path(),
+            &pdf,
+            Some("Zanello 2017"),
+            Some("zanello"),
+            false,
+        ))
+        .unwrap();
+
+        let (ctx_slug, _) = crate::library::create_excerpt_with_meta(
+            dir.path(),
+            "zanello",
+            "Standing Notation 1.0",
+            Some("1"),
+            Some(1),
+            ExcerptStatus::Verified,
+            Some("Throughout Section 2, $a, b, c, d$ are positive integers with $a \\le b$."),
+            &[],
+            &["q_diff".into()],
+        )
+        .unwrap();
+        let (ex_slug, ex_path) = crate::library::create_excerpt_with_meta(
+            dir.path(),
+            "zanello",
+            "Theorem 1.1",
+            Some("3"),
+            Some(3),
+            ExcerptStatus::Draft,
+            Some("For $a = 3$, the polynomial $F_{3,b}(q)$ is unimodal.\n\n## Notes\n\nTranslates directly to `q_diff`."),
+            std::slice::from_ref(&ctx_slug),
+            &["q_diff".into()],
+        )
+        .unwrap();
+
+        // Project claim directly cites the unified SRC excerpt (no REF wrapper!)
+        create_card(
+            dir.path(),
+            "t1",
+            "our-a4",
+            "Unimodality for a = 4",
+            CardKind::Claim,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/our-a4.md"),
+            format!(
+                "+++\ntitle = \"Unimodality for a = 4\"\nsources = [\"zanello#{ex_slug}\"]\n+++\n\n## Statement\n\nNew theorem for $a = 4$.\n\n## Proof\n\nApplies Theorem 1.1 of Zanello directly.\n"
+            ),
+        )
+        .unwrap();
+
+        // 1. Draft excerpt on ScannedPdf source produces EXACTLY 1 direct HumanSignoff taint (no double-count!),
+        //    keeps `our-a4` unblocked in Frontier, and appears in Sign-off queue.
+        let ws1 = Workspace::load(dir.path()).unwrap();
+        let ev1 = evaluate_workspace(&ws1);
+        let st1 = ev1.card("t1", "our-a4").unwrap();
+        assert_eq!(st1.direct_human_signoff_count(), 1);
+        let f1 = compute_next_frontier(&ws1, &ev1, Some("t1"));
+        assert_eq!(f1.len(), 1);
+        assert_eq!(f1[0].card, "our-a4");
+        let s1 = compute_signoff_queue(&ws1, &ev1, Some("t1"));
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].card, "our-a4");
+        assert!(!s1[0].is_suspect);
+
+        // Editing excerpt ## Notes does NOT change card's Merkle hash!
+        let h_before = st1.merkle_hash.clone();
+        let raw_ex = fs::read_to_string(&ex_path).unwrap();
+        fs::write(&ex_path, format!("{raw_ex}\nExtra working note.\n")).unwrap();
+        let ws_notes = Workspace::load(dir.path()).unwrap();
+        let ev_notes = evaluate_workspace(&ws_notes);
+        assert_eq!(ev_notes.card("t1", "our-a4").unwrap().merkle_hash, h_before);
+
+        // Blind referee prompt receives verbatim_body, transitive context excerpt, and shared source_notation,
+        // while EXCLUDING unhashed ## Notes!
+        let prompt = crate::drivers::compose_prompt(
+            &ws_notes,
+            "t1",
+            Some("our-a4"),
+            crate::drivers::PromptRole::Referee,
+        )
+        .unwrap();
+        assert!(prompt.contains("polynomial $F_{3,b}(q)$ is unimodal"));
+        assert!(prompt.contains("Standing Notation 1.0"));
+        assert!(prompt.contains("$F_{a,b}(q)$ in Zanello 2017"));
+        assert!(!prompt.contains("Extra working note"));
+
+        // 2. Flagging the SRC excerpt `suspect = true` pauses `our-a4` from Frontier WITHOUT churning Merkle hash!
+        crate::library::set_excerpt_suspect(dir.path(), "zanello", &ex_slug, true).unwrap();
+        let ws2 = Workspace::load(dir.path()).unwrap();
+        let ev2 = evaluate_workspace(&ws2);
+        let st2 = ev2.card("t1", "our-a4").unwrap();
+        assert_eq!(st2.merkle_hash, h_before);
+        assert!(st2.has_suspect_taint());
+        assert!(
+            compute_next_frontier(&ws2, &ev2, Some("t1")).is_empty(),
+            "suspect SRC excerpt must pause citing claim from Frontier"
+        );
+        let s2 = compute_signoff_queue(&ws2, &ev2, Some("t1"));
+        assert_eq!(s2.len(), 1);
+        assert!(s2[0].is_suspect);
+        assert_eq!(
+            s2[0].suspect_excerpts,
+            vec![("zanello".to_string(), ex_slug.clone())]
+        );
+
+        // 3. Clearing suspect + verifying all excerpts on zanello leaves `our-a4` clean of taints & unblocked!
+        crate::library::set_excerpt_suspect(dir.path(), "zanello", &ex_slug, false).unwrap();
+        let (n_ver, _) = crate::library::verify_all_source_excerpts(dir.path(), "zanello").unwrap();
+        assert_eq!(n_ver, 1);
+        let ws3 = Workspace::load(dir.path()).unwrap();
+        let ev3 = evaluate_workspace(&ws3);
+        assert!(ev3.card("t1", "our-a4").unwrap().taints.is_empty());
+        assert_eq!(compute_signoff_queue(&ws3, &ev3, Some("t1")).len(), 0);
+        assert_eq!(compute_next_frontier(&ws3, &ev3, Some("t1")).len(), 1);
+
+        // 4. Statement lock breaks if `kind` is mutated from `claim` to `definition`!
+        lock_card_statement(&ws3, "t1", "our-a4", false).unwrap();
+        let raw_card = fs::read_to_string(dir.path().join("threads/t1/cards/our-a4.md")).unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/our-a4.md"),
+            raw_card.replacen("+++\n", "+++\nkind = \"definition\"\n", 1),
+        )
+        .unwrap();
+        let ws4 = Workspace::load(dir.path()).unwrap();
+        let ev4 = evaluate_workspace(&ws4);
+        assert!(
+            ev4.card("t1", "our-a4").unwrap().statement_lock_broken,
+            "mutating kind on a locked claim must break the statement lock"
+        );
+        // Restore card & unlock
+        fs::write(dir.path().join("threads/t1/cards/our-a4.md"), raw_card).unwrap();
+        lock_card_statement(&Workspace::load(dir.path()).unwrap(), "t1", "our-a4", true).unwrap();
+
+        // 5. Broken DEF (missing excerpt) emits `FrontierReason::Broken` instead of deadlocking `next`!
+        create_card(
+            dir.path(),
+            "t1",
+            "broken-def",
+            "Broken Definition",
+            CardKind::Definition,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/broken-def.md"),
+            "+++\ntitle = \"Broken Definition\"\nkind = \"definition\"\nsources = [\"zanello#does-not-exist\"]\n+++\n\n## Definition\n\nSetup.\n",
+        )
+        .unwrap();
+        let ws5 = Workspace::load(dir.path()).unwrap();
+        let ev5 = evaluate_workspace(&ws5);
+        let f5 = compute_next_frontier(&ws5, &ev5, Some("t1"));
+        assert!(
+            f5.iter()
+                .any(|i| i.card == "broken-def" && i.reason == FrontierReason::Broken),
+            "broken DEF must surface in Frontier, got {f5:?}"
+        );
+
+        // 6. Legacy `kind = "reference"` card produces an actionable parse error pointing to `library/excerpts/`
+        let ref_err = crate::workspace::parse_claim_file(
+            "+++\ntitle = \"Old Ref\"\nkind = \"reference\"\n+++\n\n## Statement\n\nX.\n",
+        )
+        .unwrap_err();
+        assert!(
+            ref_err.to_string().contains("library/excerpts/"),
+            "expected actionable migration error, got {ref_err}"
+        );
+
+        // 7. Unwaived open referee gap on HumanVerified card is `TaintCategory::Structural` (never HumanSignoff!)
+        let mut ev_gap = EvidenceFile::default();
+        let h_a4 = ev3.card("t1", "our-a4").unwrap().merkle_hash.clone();
+        ev_gap.record_referee_pass(RefereeRecord {
+            verdict: RefereeVerdict::Gap,
+            claim_hash: h_a4.clone(),
+            reviewer: "blind-ref".into(),
+            driver: None,
+            model: None,
+            effort: None,
+            notes: "Gaps: missing edge case.".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: BTreeMap::new(),
+        });
+        ev_gap.human_signoff = Some(HumanSignoff {
+            claim_hash: h_a4,
+            note: "override without waiving".into(),
+            signed_at: Utc::now(),
+            had_override_warnings: vec![],
+            waived_referee_gap_hash: None,
+        });
+        ws3.save_evidence("t1", "our-a4", &ev_gap).unwrap();
+        let ws6 = Workspace::load(dir.path()).unwrap();
+        let ev6 = evaluate_workspace(&ws6);
+        let st6 = ev6.card("t1", "our-a4").unwrap();
+        assert!(
+            st6.taint_entries
+                .iter()
+                .any(|t| t.category == TaintCategory::Structural
+                    && t.message == "open referee gap on current hash"),
+            "open referee gap must be Structural, got {:?}",
+            st6.taint_entries
+        );
+        assert_eq!(st6.direct_human_signoff_count(), 0);
     }
 }

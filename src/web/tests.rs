@@ -21,9 +21,10 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         csrf_token: "secret-token-123".into(),
         allowed_hosts: vec!["127.0.0.1:8765".into()],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -58,9 +59,10 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         csrf_token: String::new(),
         allowed_hosts: vec![],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -226,9 +228,10 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
         csrf_token: "tok".into(),
         allowed_hosts: vec!["127.0.0.1:8765".into()],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -288,9 +291,10 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
         csrf_token: "tok".into(),
         allowed_hosts: vec!["127.0.0.1:8765".into()],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -479,9 +483,10 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
         csrf_token: "tok".into(),
         allowed_hosts: vec!["127.0.0.1:8765".into()],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -609,9 +614,10 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         csrf_token: String::new(),
         allowed_hosts: vec![],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -738,9 +744,10 @@ async fn claim_diff_and_workspace_fingerprint_detect_edits() {
         csrf_token: String::new(),
         allowed_hosts: vec![],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -820,9 +827,10 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         csrf_token: "tok".into(),
         allowed_hosts: vec![],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -916,9 +924,10 @@ async fn browser_conventions_editor_and_claim_lifecycle_handlers() {
         csrf_token: "tok".into(),
         allowed_hosts: vec![],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -1040,9 +1049,10 @@ async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_header
         csrf_token: String::new(),
         allowed_hosts: vec!["127.0.0.1:8765".into(), "math.example.com".into()],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -1266,9 +1276,10 @@ async fn settings_routes_and_right_rail_tabs_work() {
         csrf_token: "tok".into(),
         allowed_hosts: vec![],
         evidence_lock: AsyncMutex::new(()),
-        sync_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
@@ -2458,4 +2469,561 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
     )
     .unwrap();
     assert!(!html_ro_wb.contains(r#"href="/stats?"#));
+}
+
+#[tokio::test]
+async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_work() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "src-ui", "t1", VerificationMode::Hybrid).unwrap();
+    let pdf = root.join("paper.pdf");
+    fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+    let (sid, _) = crate::library::add_local_pdf(root, &pdf, Some("Paper"), None, false)
+        .await
+        .unwrap();
+    let (ex_slug, _) = crate::library::create_excerpt_with_body(
+        root,
+        &sid,
+        "Theorem 1.1",
+        Some("3"),
+        Some(3),
+        ExcerptStatus::Draft,
+        Some("Every finite group has order $\\ge 1$.\n\n## Notes\n\nLocal note."),
+    )
+    .unwrap();
+    let ex_ref = format!("{sid}#{ex_slug}");
+
+    let canon = root.canonicalize().unwrap();
+    let st = Arc::new(AppState::new(
+        canon.clone(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(st);
+
+    // 1. Legacy `kind=reference` quick-add is rejected with 400
+    let r_bad_ref = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/cards/new")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=tok&kind=reference&title=Adopted+Background+Theorem",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_ref.status(), StatusCode::BAD_REQUEST);
+
+    // Attach draft SRC excerpt directly to a refereed claim (no REF wrapper card!)
+    crate::workspace::create_card(root, "t1", "main-claim", "Main Claim", CardKind::Claim).unwrap();
+    crate::workspace::update_claim_link(root, "t1", "main-claim", "sources", &ex_ref, true)
+        .unwrap();
+    let ws1 = Workspace::load(root).unwrap();
+    let eval1 = evaluate_workspace(&ws1);
+    let orig_hash = eval1.threads["t1"].states["main-claim"].merkle_hash.clone();
+    let mut ev_rec = EvidenceFile::default();
+    ev_rec.record_referee_pass(RefereeRecord {
+        claim_hash: orig_hash.clone(),
+        verdict: RefereeVerdict::Pass,
+        reviewer: "blind-ref".into(),
+        driver: Some("stub".into()),
+        model: None,
+        effort: None,
+        recorded_at: chrono::Utc::now(),
+        notes: "PASS".into(),
+        check_file_hashes: BTreeMap::new(),
+    });
+    fs::create_dir_all(root.join(".evidence/t1")).unwrap();
+    fs::write(
+        root.join(".evidence/t1/main-claim.json"),
+        serde_json::to_string_pretty(&ev_rec).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Library excerpt page shows Used by reverse link, Flag as suspect, and Verify excerpt against PDF
+    let r_ex_page = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/library/{sid}/e/{ex_slug}"))
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ex_page.status(), StatusCode::OK);
+    let ex_html = String::from_utf8(
+        r_ex_page
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(ex_html.contains("Used by (1)"));
+    assert!(ex_html.contains("t1/main-claim"));
+    assert!(ex_html.contains("Flag as suspect"));
+    assert!(ex_html.contains("Verify excerpt against PDF"));
+
+    // 3. Board renders Shift-peekable Sources, Sign-off button & modal, and zero Refs toolbar clutter
+    let r_board = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_board.status(), StatusCode::OK);
+    let board_html = String::from_utf8(
+        r_board
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(board_html.contains(r#"data-show-sources="0""#));
+    assert!(board_html.contains(r#"data-peek-sources="0""#));
+    assert!(!board_html.contains(r#"id="cb-refs-btn""#));
+    assert!(board_html.contains(r#"id="cb-sources-btn""#));
+    assert!(board_html.contains(r#"id="cb-signoff-btn""#));
+    assert!(board_html.contains(r#"id="cb-signoff-modal""#));
+    assert!(board_html.contains("cb-signoff-ct"));
+    assert!(board_html.contains("Hold Shift: peek sources"));
+    assert!(board_html.contains("Hold Ctrl: peek frontier"));
+
+    // 4. Card & thread sign-off modal endpoints show primary PDF verifier link + secondary Mark verified
+    let r_modal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/main-claim/signoff-modal")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_modal.status(), StatusCode::OK);
+    let modal_html = String::from_utf8(
+        r_modal
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(modal_html.contains("Cited directly by this card"));
+    assert!(modal_html.contains("Open PDF verifier"));
+    assert!(modal_html.contains("Mark verified"));
+    assert!(modal_html.contains(&ex_ref));
+
+    let r_tmodal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/signoff-modal")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tmodal.status(), StatusCode::OK);
+    let tmodal_html = String::from_utf8(
+        r_tmodal
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(tmodal_html.contains("1 root(s)"));
+    assert!(tmodal_html.contains("Main Claim"));
+
+    // 5. Inline JSON verify clears draft excerpt taint with zero hash churn AND writes `.evidence/_excerpts/` receipt
+    let r_verify = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/library/{sid}/e/{ex_slug}/verify"))
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ACCEPT, "application/json")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::from("csrf=tok"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_verify.status(), StatusCode::OK);
+    let v_json: serde_json::Value =
+        serde_json::from_slice(&r_verify.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v_json["ok"], true);
+    assert_eq!(v_json["status"], "verified");
+    assert!(
+        root.join(format!(".evidence/_excerpts/{sid}/{ex_slug}.json"))
+            .is_file()
+    );
+
+    let ws2 = Workspace::load(root).unwrap();
+    let eval2 = evaluate_workspace(&ws2);
+    let mc2 = &eval2.threads["t1"].states["main-claim"];
+    assert_eq!(mc2.merkle_hash, orig_hash);
+    assert!(mc2.taints.is_empty());
+    assert_eq!(mc2.label, "Refereed pass");
+
+    // 6. Excerpt suspect toggle POST (form + JSON) toggles suspect flag cleanly and surfaces in Sign-off modal
+    let r_sus = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/library/{sid}/e/{ex_slug}/suspect"))
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&suspect=1"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sus.status(), StatusCode::SEE_OTHER);
+    let ws3 = Workspace::load(root).unwrap();
+    assert!(ws3.library.excerpts[&sid][&ex_slug].frontmatter.suspect);
+
+    let r_smodal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/signoff-modal")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let smodal_html = String::from_utf8(
+        r_smodal
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(smodal_html.contains("Suspect source"));
+    assert!(smodal_html.contains("Clear suspect"));
+    assert!(smodal_html.contains(&format!("/library/{sid}/e/{ex_slug}/suspect")));
+
+    let r_unsus = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/library/{sid}/e/{ex_slug}/suspect"))
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ACCEPT, "application/json")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::from("csrf=tok&suspect=0"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unsus.status(), StatusCode::OK);
+    let u_json: serde_json::Value =
+        serde_json::from_slice(&r_unsus.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(u_json["ok"], true);
+    assert_eq!(u_json["suspect"], false);
+
+    // 7. Read-only mode strips Mark verified from modal and rejects POST /suspect and /verify-all
+    let st_ro = Arc::new(AppState::new(
+        canon,
+        AccessMode::ReadOnly,
+        "tok".into(),
+        vec![],
+    ));
+    let app_ro = build_router(st_ro);
+    let r_ro_sus = app_ro
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/library/{sid}/e/{ex_slug}/suspect"))
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&suspect=1"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ro_sus.status(), StatusCode::NOT_FOUND);
+
+    let r_ro_va = app_ro
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/library/{sid}/excerpts/verify-all"))
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ro_va.status(), StatusCode::NOT_FOUND);
+
+    let r_ro_modal = app_ro
+        .oneshot(
+            Request::builder()
+                .uri("/signoff-modal")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ro_modal.status(), StatusCode::OK);
+    let ro_modal_html = String::from_utf8(
+        r_ro_modal
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!ro_modal_html.contains("Mark verified"));
+
+    // 8. StaticExport mode omits live `/signoff-modal` buttons & dialog from Board HTML
+    let ws_exp = Workspace::load(root).unwrap();
+    let eval_exp = evaluate_workspace(&ws_exp);
+    let static_board_html = crate::web::views::render_graph_page(
+        &ws_exp,
+        &ws_exp.threads["t1"],
+        &eval_exp,
+        crate::graph::GraphScope::Thread("t1"),
+        None,
+        AccessMode::StaticExport {
+            include_pdfs: false,
+        },
+        "",
+    );
+    assert!(!static_board_html.contains(r#"<dialog id="cb-signoff-modal""#));
+    assert!(!static_board_html.contains(r#"<button type="button" id="cb-insp-signoff-btn""#));
+    assert!(!static_board_html.contains(r#"<button type="button" id="cb-signoff-all-btn""#));
+
+    // 9. Clean RefereedPass claim has passed_tainted == 0 in WorkspaceProgressStats
+    let ws_stats = crate::ledger::WorkspaceProgressStats::compute(&ws_exp, &eval_exp, None, &[]);
+    assert_eq!(ws_stats.refereed_pass, 1);
+    assert_eq!(
+        ws_stats.passed_tainted, 0,
+        "clean untainted RefereedPass must not be counted as passed_tainted"
+    );
+}
+
+#[tokio::test]
+async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "swarm-web", "t1", VerificationMode::Hybrid).unwrap();
+    crate::workspace::create_card(root, "t1", "leaf-a", "Leaf A", CardKind::Claim).unwrap();
+    crate::workspace::create_card(root, "t1", "top-b", "Top B", CardKind::Claim).unwrap();
+    crate::workspace::update_claim_link(root, "t1", "top-b", "deps", "leaf-a", true).unwrap();
+
+    // Configure a runnable mock CLI driver
+    let mock_sh = root.join("mock_cli.sh");
+    fs::write(&mock_sh, "#!/bin/sh\necho ok\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(
+        root.join("drivers.toml"),
+        format!(
+            "[drivers.stub]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+            mock_sh.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "mock_cli.sh\n.autocrank-worktrees/\n",
+    )
+    .unwrap();
+
+    // Initialize git repo so Swarm git check passes
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test User"],
+        vec!["add", "-A"],
+        vec!["commit", "-m", "init"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    let canon = root.canonicalize().unwrap();
+    let st = Arc::new(AppState::new(
+        canon.clone(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(st);
+
+    // Board renders Swarm button & modal in LocalEdit
+    let r_board = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_board.status(), StatusCode::OK);
+    let board_html = String::from_utf8(
+        r_board
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(board_html.contains(r#"id="cb-swarm-btn""#));
+    assert!(board_html.contains(r#"id="cb-swarm-modal""#));
+    assert!(board_html.contains(r#"id="cb-swarm-drawer""#));
+
+    // Missing CSRF -> 403
+    let r_nocsrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/start")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"targets":[{"thread":"t1","card":"leaf-a"}],"dev_driver":"stub","referee_driver":"stub"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_nocsrf.status(), StatusCode::FORBIDDEN);
+
+    // Non-frontier blocked card (`top-b` depends on `leaf-a`) -> 400
+    let r_nonfront = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/start")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/json")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::from(
+                    r#"{"targets":[{"thread":"t1","card":"top-b"}],"dev_driver":"stub","referee_driver":"stub"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_nonfront.status(), StatusCode::BAD_REQUEST);
+
+    // GET /api/swarm/status returns null run when idle
+    let r_idle = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/swarm/status")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_idle.status(), StatusCode::OK);
+    let idle_json: serde_json::Value =
+        serde_json::from_slice(&r_idle.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(idle_json["run"].is_null());
+
+    // Read-only mode hides Swarm button and omits all /api/swarm/* routes (404)
+    let st_ro = Arc::new(AppState::new(
+        canon,
+        AccessMode::ReadOnly,
+        "tok".into(),
+        vec![],
+    ));
+    let app_ro = build_router(st_ro);
+    let r_ro_board = app_ro
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ro_board_html = String::from_utf8(
+        r_ro_board
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!ro_board_html.contains(r#"id="cb-swarm-btn""#));
+
+    let r_ro_start = app_ro
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/start")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ro_start.status(), StatusCode::NOT_FOUND);
 }

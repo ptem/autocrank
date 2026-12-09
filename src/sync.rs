@@ -1,14 +1,14 @@
-use crate::library::{hydrate_arxiv_source, hydrate_url_pdf, load_library};
+use crate::library::{excerpt_body_hash, hydrate_arxiv_source, hydrate_url_pdf, load_library};
 use crate::manuscript::ManuscriptVerifyReceipt;
 use crate::merge::{
     MergeOutcome, StructuredFileKind, classify_structured_path, has_conflict_markers,
-    merge_evidence_3way, merge_manuscript_3way, merge_toml_table_3way,
+    merge_evidence_3way, merge_excerpt_receipt_3way, merge_manuscript_3way, merge_toml_table_3way,
     scan_workspace_conflict_markers,
 };
 use crate::merkle::{
     WorkspaceEvaluation, current_check_file_hashes, evaluate_workspace, sha256_file,
 };
-use crate::model::{EpistemicState, EvidenceFile};
+use crate::model::{EpistemicState, EvidenceFile, ExcerptVerifyReceipt};
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
@@ -1527,7 +1527,11 @@ async fn merge_target_ref(
     for (path, (_, has_ours, has_theirs)) in &unmerged_after_toml {
         if matches!(
             classify_structured_path(path),
-            Some(StructuredFileKind::CardEvidenceJson | StructuredFileKind::ManuscriptReceiptJson)
+            Some(
+                StructuredFileKind::CardEvidenceJson
+                    | StructuredFileKind::ManuscriptReceiptJson
+                    | StructuredFileKind::ExcerptReceiptJson
+            )
         ) {
             continue;
         }
@@ -1592,13 +1596,14 @@ async fn resolve_deferred_evidence(
                 let o = parse_ev(&ours_txt);
                 let t = parse_ev(&theirs_txt);
 
-                let (cur_merkle, cur_checks) =
+                let (cur_merkle, cur_legacy, cur_checks) =
                     extract_card_hashes_for_evidence(path, ws_post.as_ref(), eval_post.as_ref());
                 match merge_evidence_3way(
                     b.as_ref(),
                     o.as_ref(),
                     t.as_ref(),
                     cur_merkle.as_deref(),
+                    cur_legacy.as_deref(),
                     &cur_checks,
                 ) {
                     MergeOutcome::Clean(merged) => {
@@ -1678,6 +1683,52 @@ async fn resolve_deferred_evidence(
                     }
                 }
             }
+            StructuredFileKind::ExcerptReceiptJson => {
+                let parse_ex = |raw: &Option<String>| -> Option<ExcerptVerifyReceipt> {
+                    raw.as_deref()
+                        .and_then(|s| serde_json::from_str::<ExcerptVerifyReceipt>(s).ok())
+                };
+                let b = parse_ex(&base_txt);
+                let o = parse_ex(&ours_txt);
+                let t = parse_ex(&theirs_txt);
+                let cur_body_hash = path
+                    .strip_prefix(".evidence/_excerpts/")
+                    .and_then(|rest| rest.split_once('/'))
+                    .and_then(|(sid, fname)| {
+                        let slug = fname.strip_suffix(".json")?;
+                        let ex = ws_post.as_ref()?.library.excerpts.get(sid)?.get(slug)?;
+                        Some(excerpt_body_hash(&ex.verbatim_body))
+                    });
+                match merge_excerpt_receipt_3way(
+                    b.as_ref(),
+                    o.as_ref(),
+                    t.as_ref(),
+                    cur_body_hash.as_deref(),
+                ) {
+                    MergeOutcome::Clean(merged) => {
+                        if let Some(parent) = full.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&full, serde_json::to_string_pretty(&merged)? + "\n")?;
+                        run_git_ok(root, &["add", "--", path], None).await?;
+                        auto_resolved.push(path.clone());
+                    }
+                    MergeOutcome::Deleted => {
+                        let _ = fs::remove_file(&full);
+                        run_git_ok(root, &["rm", "-f", "--ignore-unmatch", "--", path], None)
+                            .await?;
+                        auto_resolved.push(format!("{path} (deleted)"));
+                    }
+                    MergeOutcome::Conflict { reasons } => {
+                        remaining_conflicts.push(SyncConflict {
+                            path: path.clone(),
+                            reason: reasons.join("; "),
+                            has_ours: ours_txt.is_some(),
+                            has_theirs: theirs_txt.is_some(),
+                        });
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1688,19 +1739,19 @@ fn extract_card_hashes_for_evidence(
     ev_path: &str,
     ws: Option<&Workspace>,
     eval: Option<&WorkspaceEvaluation>,
-) -> (Option<String>, BTreeMap<String, String>) {
+) -> (Option<String>, Option<String>, BTreeMap<String, String>) {
     let Some(rest) = ev_path.strip_prefix(".evidence/") else {
-        return (None, BTreeMap::new());
+        return (None, None, BTreeMap::new());
     };
     let parts: Vec<&str> = rest.split('/').collect();
     if parts.len() != 2 || !parts[1].ends_with(".json") {
-        return (None, BTreeMap::new());
+        return (None, None, BTreeMap::new());
     }
     let thread = parts[0];
     let card = parts[1].trim_end_matches(".json");
-    let merkle = eval
-        .and_then(|e| e.card(thread, card))
-        .map(|st| st.merkle_hash.clone());
+    let st_opt = eval.and_then(|e| e.card(thread, card));
+    let merkle = st_opt.map(|st| st.merkle_hash.clone());
+    let legacy = st_opt.and_then(|st| st.legacy_merkle_hash.clone());
     let checks = ws
         .and_then(|w| {
             let td = w.threads.get(thread)?;
@@ -1708,7 +1759,7 @@ fn extract_card_hashes_for_evidence(
             Some(current_check_file_hashes(td, doc))
         })
         .unwrap_or_default();
-    (merkle, checks)
+    (merkle, legacy, checks)
 }
 
 async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog) {
@@ -1806,7 +1857,8 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
         for (path, (_, has_ours, has_theirs)) in &unmerged {
             if let Some(
                 kind @ (StructuredFileKind::CardEvidenceJson
-                | StructuredFileKind::ManuscriptReceiptJson),
+                | StructuredFileKind::ManuscriptReceiptJson
+                | StructuredFileKind::ExcerptReceiptJson),
             ) = classify_structured_path(path)
             {
                 deferred_evidence.push((path.clone(), kind));

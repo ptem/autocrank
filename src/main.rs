@@ -14,6 +14,7 @@ mod model;
 mod prechecks;
 mod runners;
 mod settings;
+mod swarm;
 mod sync;
 mod web;
 mod workspace;
@@ -32,16 +33,19 @@ use crate::drivers::{
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
-    add_arxiv_source, add_local_pdf, add_url_pdf, attach_local_pdf,
-    check_human_excerpt_verify_gate, collect_pdf_files, create_excerpt_with_body,
-    find_arxiv_theorems, hydrate_arxiv_source, hydrate_local_pdfs_from_paths, hydrate_url_pdf,
-    load_library, normalize_arxiv_id, render_pdf_pages, search_library, set_excerpt_status,
+    add_arxiv_source, add_local_pdf, add_url_pdf, attach_local_pdf, backfill_excerpt_receipts,
+    check_human_excerpt_verify_gate, check_human_only_gate, collect_pdf_files,
+    create_excerpt_with_meta, find_arxiv_theorems, hydrate_arxiv_source,
+    hydrate_local_pdfs_from_paths, hydrate_url_pdf, load_library, normalize_arxiv_id,
+    render_pdf_pages, search_library, set_excerpt_status, set_excerpt_suspect,
+    verify_all_source_excerpts,
 };
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks, verify_manuscript,
 };
 use crate::merkle::{
-    compute_next_frontier, current_check_file_hashes, evaluate_workspace, sha256_file,
+    compute_next_frontier, compute_signoff_queue, current_check_file_hashes, evaluate_workspace,
+    sha256_file,
 };
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
@@ -139,6 +143,8 @@ enum Commands {
         #[arg(long)]
         slug: Option<String>,
     },
+    /// Cryptographically re-stamp legacy `.evidence/` receipts and backfill `.evidence/_excerpts/` receipts
+    MigrateHashes,
     /// Lock (or --unlock) a card's canonical statement hash inside CLI-owned `.evidence/`
     LockStatement {
         thread: String,
@@ -426,9 +432,29 @@ enum SourceAction {
         /// Read excerpt statement body from stdin
         #[arg(long)]
         stdin: bool,
+        /// Linked context excerpt(s) in `library/` (`<slug>` or `<other-source>#<slug>`, repeatable)
+        #[arg(long = "context")]
+        context: Vec<String>,
+        /// Workspace-root shared convention key(s) from root `conventions.toml` (repeatable)
+        #[arg(long = "conv")]
+        conventions: Vec<String>,
     },
-    /// Mark an excerpt as human-verified against the source PDF
-    VerifyExcerpt { source: String, excerpt: String },
+    /// Mark one excerpt (or `--all` draft excerpts on a source) as human-verified against the source PDF
+    VerifyExcerpt {
+        source: String,
+        excerpt: Option<String>,
+        /// Verify every unverified (`draft`/`ocr_unverified`) excerpt under this source after confirmation
+        #[arg(long)]
+        all: bool,
+    },
+    /// Flag (or --clear, human-only) a library `SRC` excerpt as suspect (pauses downstream Frontier/Swarm)
+    Suspect {
+        source: String,
+        excerpt: String,
+        /// Clear the suspect flag (human-only interactive TTY gate)
+        #[arg(long)]
+        clear: bool,
+    },
     /// Fast deterministic search across excerpts, arXiv .tex sources, and PDF page caches
     Search {
         query: String,
@@ -726,6 +752,12 @@ async fn main() -> Result<()> {
             slug,
         } => {
             let root = resolve_root(cli.root)?;
+            let k_low = kind.trim().to_ascii_lowercase();
+            if matches!(k_low.as_str(), "reference" | "ref" | "external" | "cited") {
+                bail!(
+                    "`kind = \"reference\"` was removed: put adopted external theorems once in `library/excerpts/<source>/<slug>.md` (`autocrank source add-excerpt`) and cite them via `sources = [\"source#slug\"]`, or use `--kind definition` / `--kind claim`."
+                );
+            }
             let parsed_kind = CardKind::parse(&kind).ok_or_else(|| {
                 anyhow!("invalid card kind `{kind}` (expected claim | definition | example)")
             })?;
@@ -735,6 +767,16 @@ async fn main() -> Result<()> {
                 "Created {} card `{thread}/{resolved_slug}` at {}",
                 parsed_kind.label(),
                 p.display()
+            );
+        }
+        Commands::MigrateHashes => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            let eval = evaluate_workspace(&ws);
+            let n = merkle::restamp_legacy_receipts(&ws, &eval, &eval)?;
+            let n_ex = backfill_excerpt_receipts(&root)?;
+            println!(
+                "Re-stamped legacy receipts on {n} card(s) and backfilled {n_ex} excerpt verification receipt(s)."
             );
         }
         Commands::LockStatement {
@@ -764,26 +806,52 @@ async fn main() -> Result<()> {
             let frontier = compute_next_frontier(&ws, &ws_eval, thread.as_deref());
             if json {
                 println!("{}", serde_json::to_string_pretty(&frontier)?);
-            } else if frontier.is_empty() {
-                println!("No unblocked active cards need attention.");
             } else {
-                println!("== Next unblocked frontier ({} card(s)) ==", frontier.len());
-                for (i, item) in frontier.iter().enumerate() {
-                    let unb = if item.unblocks_count > 0 {
-                        format!(" | unblocks {}", item.unblocks_count)
-                    } else {
-                        String::new()
-                    };
+                if frontier.is_empty() {
+                    println!("No unblocked active cards need attention.");
+                } else {
+                    println!("== Next unblocked frontier ({} card(s)) ==", frontier.len());
+                    for (i, item) in frontier.iter().enumerate() {
+                        let unb = if item.unblocks_count > 0 {
+                            format!(" | unblocks {}", item.unblocks_count)
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "  {}. [{}] {}/{} ({}) [{}]{unb}",
+                            i + 1,
+                            item.reason.label(),
+                            item.thread,
+                            item.card,
+                            item.title,
+                            item.label
+                        );
+                        println!("     -> {}", item.suggested_action);
+                    }
+                }
+                let signoff = compute_signoff_queue(&ws, &ws_eval, thread.as_deref());
+                if !signoff.is_empty() {
                     println!(
-                        "  {}. [{}] {}/{} ({}) [{}]{unb}",
-                        i + 1,
-                        item.reason.label(),
-                        item.thread,
-                        item.card,
-                        item.title,
-                        item.label
+                        "\n== Human sign-off queue ({} root card(s)) ==",
+                        signoff.len()
                     );
-                    println!("     -> {}", item.suggested_action);
+                    for (i, s) in signoff.iter().take(10).enumerate() {
+                        let tag = if s.is_suspect {
+                            "suspect source"
+                        } else {
+                            "draft excerpts"
+                        };
+                        println!(
+                            "  {}. [{}] {}/{} ({}) | {} direct · blocks clean green on {} downstream",
+                            i + 1,
+                            tag,
+                            s.thread,
+                            s.card,
+                            s.title,
+                            s.direct_count.max(s.suspect_excerpts.len()),
+                            s.blast_radius
+                        );
+                    }
                 }
             }
         }
@@ -1019,24 +1087,26 @@ async fn main() -> Result<()> {
                         None => parse_referee_output(&raw_notes)?,
                     };
                     let ws_eval = evaluate_workspace(&ws);
-                    let claim_hash = ws_eval
+                    let st_card = ws_eval
                         .card(&thread, &claim)
-                        .ok_or_else(|| anyhow!("missing evaluation for `{thread}/{claim}`"))?
-                        .merkle_hash
-                        .clone();
+                        .ok_or_else(|| anyhow!("missing evaluation for `{thread}/{claim}`"))?;
+                    let claim_hash = st_card.merkle_hash.clone();
                     let check_file_hashes = current_check_file_hashes(td, doc);
                     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                    ev.record_referee_pass(RefereeRecord {
-                        verdict: v,
-                        claim_hash: claim_hash.clone(),
-                        reviewer,
-                        driver: None,
-                        model: None,
-                        effort: None,
-                        notes: parsed_notes,
-                        recorded_at: Utc::now(),
-                        check_file_hashes,
-                    });
+                    ev.record_referee_pass_with_legacy(
+                        RefereeRecord {
+                            verdict: v,
+                            claim_hash: claim_hash.clone(),
+                            reviewer,
+                            driver: None,
+                            model: None,
+                            effort: None,
+                            notes: parsed_notes,
+                            recorded_at: Utc::now(),
+                            check_file_hashes,
+                        },
+                        st_card.legacy_merkle_hash.as_deref(),
+                    );
                     ws.save_evidence(&thread, &claim, &ev)?;
                     let gov = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(v);
                     let pass_cnt = ev.all_referee_passes().len();
@@ -1079,17 +1149,20 @@ async fn main() -> Result<()> {
                     if !skip_prechecks && pre.has_blockers() {
                         let notes = pre.format_blocker_notes();
                         let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                        ev.record_referee_pass(RefereeRecord {
-                            verdict: RefereeVerdict::Gap,
-                            claim_hash: claim_hash.clone(),
-                            reviewer: "precheck:deterministic".into(),
-                            driver: None,
-                            model: None,
-                            effort: None,
-                            notes: notes.clone(),
-                            recorded_at: Utc::now(),
-                            check_file_hashes,
-                        });
+                        ev.record_referee_pass_with_legacy(
+                            RefereeRecord {
+                                verdict: RefereeVerdict::Gap,
+                                claim_hash: claim_hash.clone(),
+                                reviewer: "precheck:deterministic".into(),
+                                driver: None,
+                                model: None,
+                                effort: None,
+                                notes: notes.clone(),
+                                recorded_at: Utc::now(),
+                                check_file_hashes,
+                            },
+                            eval.states[&claim].legacy_merkle_hash.as_deref(),
+                        );
                         ws.save_evidence(&thread, &claim, &ev)?;
                         println!(
                             "Pre-check blocked LLM referee on `{thread}/{claim}` (hash {}); recorded GAP:\n{notes}",
@@ -1140,17 +1213,20 @@ async fn main() -> Result<()> {
                     );
                     ledger::record_run_ledger_best_effort(&root, &ledger_entry);
                     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                    ev.record_referee_pass(RefereeRecord {
-                        verdict: v,
-                        claim_hash: claim_hash.clone(),
-                        reviewer: format!("driver:{driver_name}"),
-                        driver: Some(driver_name.clone()),
-                        model: inv.model.clone(),
-                        effort: Some(eff_level.as_str().to_string()),
-                        notes: notes.clone(),
-                        recorded_at: Utc::now(),
-                        check_file_hashes,
-                    });
+                    ev.record_referee_pass_with_legacy(
+                        RefereeRecord {
+                            verdict: v,
+                            claim_hash: claim_hash.clone(),
+                            reviewer: format!("driver:{driver_name}"),
+                            driver: Some(driver_name.clone()),
+                            model: inv.model.clone(),
+                            effort: Some(eff_level.as_str().to_string()),
+                            notes: notes.clone(),
+                            recorded_at: Utc::now(),
+                            check_file_hashes,
+                        },
+                        eval.states[&claim].legacy_merkle_hash.as_deref(),
+                    );
                     ws.save_evidence(&thread, &claim, &ev)?;
                     let gov = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(v);
                     let pass_cnt = ev.all_referee_passes().len();
@@ -1179,12 +1255,25 @@ async fn main() -> Result<()> {
             note,
             waive_gap,
         } => {
+            check_human_only_gate("verify", std::io::stdin().is_terminal(), |k| {
+                std::env::var(k).ok()
+            })?;
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
             let td = ws
                 .threads
                 .get(&thread)
                 .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+            let doc = td
+                .claims
+                .get(&claim)
+                .ok_or_else(|| anyhow!("unknown claim `{thread}/{claim}`"))?;
+            if doc.frontmatter.kind != CardKind::Claim {
+                bail!(
+                    "card `{thread}/{claim}` has `kind = \"{}\"` — only `claim` cards can be human-verified",
+                    doc.frontmatter.kind.label()
+                );
+            }
             let ws_eval = evaluate_workspace(&ws);
             let eval = &ws_eval.threads[&thread];
             let st = eval
@@ -1195,7 +1284,7 @@ async fn main() -> Result<()> {
             let cur_ref = ev
                 .referee
                 .as_ref()
-                .filter(|r| r.claim_hash == st.merkle_hash);
+                .filter(|r| st.matches_receipt_hash(&r.claim_hash));
             let waived_referee_gap_hash = if waive_gap {
                 match cur_ref {
                     Some(r) if r.verdict == RefereeVerdict::Fail => {
@@ -1746,6 +1835,8 @@ async fn main() -> Result<()> {
                 ocr,
                 body,
                 stdin,
+                context,
+                conventions,
             } => {
                 let root = resolve_root(cli.root)?;
                 let st = if ocr {
@@ -1760,7 +1851,7 @@ async fn main() -> Result<()> {
                 } else {
                     body
                 };
-                let (slug, path) = create_excerpt_with_body(
+                let (slug, path) = create_excerpt_with_meta(
                     &root,
                     &source,
                     &title,
@@ -1768,38 +1859,110 @@ async fn main() -> Result<()> {
                     page,
                     st,
                     content_body.as_deref(),
+                    &context,
+                    &conventions,
                 )?;
                 println!("Created excerpt `{source}#{slug}` at {}", path.display());
             }
-            SourceAction::VerifyExcerpt { source, excerpt } => {
+            SourceAction::VerifyExcerpt {
+                source,
+                excerpt,
+                all,
+            } => {
                 check_human_excerpt_verify_gate(std::io::stdin().is_terminal(), |k| {
                     std::env::var(k).ok()
                 })?;
                 let root = resolve_root(cli.root)?;
                 let lib = load_library(&root);
-                let ex = lib
-                    .excerpts
-                    .get(&source)
-                    .and_then(|m| m.get(&excerpt))
-                    .ok_or_else(|| anyhow!("unknown excerpt `{source}#{excerpt}`"))?;
-                println!(
-                    "Excerpt: `{source}#{excerpt}` — {} (status: {}, pages: {})",
-                    ex.frontmatter.title,
-                    ex.frontmatter.status.label(),
-                    ex.frontmatter.pages.as_deref().unwrap_or("unspecified")
-                );
-                let preview: String = ex.body.trim().chars().take(600).collect();
-                println!("---\n{preview}\n---");
-                print!("Confirm you visually checked this excerpt against the source PDF [y/N]: ");
-                std::io::stdout().flush()?;
-                let mut answer = String::new();
-                std::io::stdin().read_line(&mut answer)?;
-                let ans = answer.trim().to_ascii_lowercase();
-                if !matches!(ans.as_str(), "y" | "yes" | "verify") {
-                    bail!("Aborted: excerpt `{source}#{excerpt}` was NOT marked verified.");
+                if all {
+                    let ex_map = lib
+                        .excerpts
+                        .get(&source)
+                        .ok_or_else(|| anyhow!("no excerpts found for source `{source}`"))?;
+                    let pending: Vec<(&String, &ExcerptDoc)> = ex_map
+                        .iter()
+                        .filter(|(slug, _)| !lib.is_excerpt_verified(&source, slug))
+                        .collect();
+                    if pending.is_empty() {
+                        println!("All excerpts on `{source}` are already verified.");
+                    } else {
+                        println!("Unverified excerpts on `{source}` ({}):", pending.len());
+                        for (slug, d) in &pending {
+                            println!(
+                                "  - `{source}#{slug}` [{}] — {} (pages: {})",
+                                d.frontmatter.status.label(),
+                                d.frontmatter.title,
+                                d.frontmatter.pages.as_deref().unwrap_or("unspecified")
+                            );
+                        }
+                        print!(
+                            "Confirm you visually checked these {} excerpt(s) against the source PDF [y/N]: ",
+                            pending.len()
+                        );
+                        std::io::stdout().flush()?;
+                        let mut answer = String::new();
+                        std::io::stdin().read_line(&mut answer)?;
+                        let ans = answer.trim().to_ascii_lowercase();
+                        if !matches!(ans.as_str(), "y" | "yes" | "verify") {
+                            bail!("Aborted: no excerpts on `{source}` were marked verified.");
+                        }
+                        let (n_ex, n_restamp) = verify_all_source_excerpts(&root, &source)?;
+                        println!(
+                            "Verified {n_ex} excerpt(s) on `{source}` (re-stamped {n_restamp} legacy card receipt(s), zero staling)."
+                        );
+                    }
+                } else {
+                    let excerpt = excerpt.ok_or_else(|| {
+                        anyhow!("provide an `<EXCERPT>` slug or pass `--all` to verify all draft excerpts on `{source}`")
+                    })?;
+                    let ex = lib
+                        .excerpts
+                        .get(&source)
+                        .and_then(|m| m.get(&excerpt))
+                        .ok_or_else(|| anyhow!("unknown excerpt `{source}#{excerpt}`"))?;
+                    println!(
+                        "Excerpt: `{source}#{excerpt}` — {} (status: {}, pages: {})",
+                        ex.frontmatter.title,
+                        ex.frontmatter.status.label(),
+                        ex.frontmatter.pages.as_deref().unwrap_or("unspecified")
+                    );
+                    let preview: String = ex.body.trim().chars().take(600).collect();
+                    println!("---\n{preview}\n---");
+                    print!(
+                        "Confirm you visually checked this excerpt against the source PDF [y/N]: "
+                    );
+                    std::io::stdout().flush()?;
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    let ans = answer.trim().to_ascii_lowercase();
+                    if !matches!(ans.as_str(), "y" | "yes" | "verify") {
+                        bail!("Aborted: excerpt `{source}#{excerpt}` was NOT marked verified.");
+                    }
+                    set_excerpt_status(&root, &source, &excerpt, ExcerptStatus::Verified)?;
+                    println!("Verified excerpt `{source}#{excerpt}`");
                 }
-                set_excerpt_status(&root, &source, &excerpt, ExcerptStatus::Verified)?;
-                println!("Verified excerpt `{source}#{excerpt}`");
+            }
+            SourceAction::Suspect {
+                source,
+                excerpt,
+                clear,
+            } => {
+                if clear {
+                    check_human_only_gate(
+                        "source suspect --clear",
+                        std::io::stdin().is_terminal(),
+                        |k| std::env::var(k).ok(),
+                    )?;
+                }
+                let root = resolve_root(cli.root)?;
+                set_excerpt_suspect(&root, &source, &excerpt, !clear)?;
+                if clear {
+                    println!("Cleared suspect flag on excerpt `{source}#{excerpt}`");
+                } else {
+                    println!(
+                        "Flagged excerpt `{source}#{excerpt}` as suspect (downstream Frontier/Swarm paused)"
+                    );
+                }
             }
             SourceAction::Search {
                 query,

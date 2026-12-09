@@ -5,6 +5,7 @@ pub(super) mod notes;
 pub(super) mod routes;
 pub(super) mod settings;
 pub(super) mod stats;
+pub(super) mod swarm;
 pub(super) mod sync;
 pub(super) mod workbench;
 

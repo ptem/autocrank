@@ -3,7 +3,7 @@ use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::library::parse_source_ref;
 use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::merkle::{
-    CardKey, WorkspaceEvaluation, is_check_receipt_current, parse_card_ref, sha256_bytes,
+    CardKey, WorkspaceEvaluation, is_check_receipt_current_for_state, parse_card_ref, sha256_bytes,
 };
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
@@ -384,11 +384,46 @@ pub fn render_claim_workbench(
             blocker_items.push((false, "No referee pass on the current revision yet.".into()));
         }
     }
-    for t in &st.taints {
-        if t == "statement lock broken" {
+    let mut signoff_items: Vec<String> = Vec::new();
+    for entry in &st.taint_entries {
+        if entry.message == "statement lock broken" {
             continue;
         }
-        if let Some(rest) = t.strip_prefix("upstream ") {
+        let html = if let Some((ref sid, ref ex)) = entry.excerpt_ref {
+            let ex_ref = format!("{sid}#{ex}");
+            let via_tag = if !entry.direct {
+                entry
+                    .origin
+                    .as_deref()
+                    .map(|o| {
+                        format!(
+                            r#" <span class="muted">(via <code>{}</code>)</span>"#,
+                            escape_html(o)
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if entry.category == TaintCategory::Structural {
+                let href = if ws.library.index.sources.contains_key(sid.as_str()) {
+                    format!("/library/{}", escape_html(sid))
+                } else {
+                    "/library".to_string()
+                };
+                format!(
+                    r#"Missing excerpt: <a href="{href}">{r}</a>{via_tag}"#,
+                    r = escape_html(&ex_ref)
+                )
+            } else {
+                format!(
+                    r#"Draft excerpt: <a href="/library/{s}/e/{e}">{r}</a>{via_tag}"#,
+                    s = escape_html(sid),
+                    e = escape_html(ex),
+                    r = escape_html(&ex_ref)
+                )
+            }
+        } else if let Some(rest) = entry.message.strip_prefix("upstream ") {
             let dep_raw = rest.split_whitespace().next().unwrap_or("");
             let (dep_t, dep_c) = parse_card_ref(&td.slug, dep_raw);
             let dep_title = ws
@@ -401,69 +436,50 @@ pub fn render_claim_workbench(
             } else {
                 String::new()
             };
-            blocker_items.push((
-                false,
-                format!(
-                    r#"Upstream: {prefix}<a href="/t/{dt_slug}/c/{did}">{dt}</a> ({reason})"#,
-                    dt_slug = escape_html(dep_t),
-                    did = escape_html(dep_c),
-                    dt = escape_html(dep_title),
-                    reason = escape_html(
-                        rest.trim_start_matches(dep_raw)
-                            .trim()
-                            .trim_matches(|c| c == '(' || c == ')')
-                    )
-                ),
-            ));
-        } else if let Some((prefix, ex_ref)) = t.split_once(" excerpt: ") {
-            let (sid, ex_opt) = parse_source_ref(ex_ref);
-            if prefix == "missing" {
-                let href = if ws.library.index.sources.contains_key(sid) {
-                    format!("/library/{}", escape_html(sid))
-                } else {
-                    "/library".to_string()
-                };
-                blocker_items.push((
-                    true,
-                    format!(
-                        r#"Missing excerpt: <a href="{href}">{r}</a>"#,
-                        r = escape_html(ex_ref)
-                    ),
-                ));
-            } else if let Some(ex) = ex_opt {
-                blocker_items.push((
-                    false,
-                    format!(
-                        r#"{p} excerpt: <a href="/library/{s}/e/{e}">{r}</a> (verify against PDF)"#,
-                        p = escape_html(prefix),
-                        s = escape_html(sid),
-                        e = escape_html(ex),
-                        r = escape_html(ex_ref)
-                    ),
-                ));
-            } else {
-                blocker_items.push((false, escape_html(t)));
-            }
-        } else if let Some((prefix, sid)) = t.split_once(" source: ") {
+            format!(
+                r#"Upstream: {prefix}<a href="/t/{dt_slug}/c/{did}">{dt}</a> ({reason})"#,
+                dt_slug = escape_html(dep_t),
+                did = escape_html(dep_c),
+                dt = escape_html(dep_title),
+                reason = escape_html(
+                    rest.trim_start_matches(dep_raw)
+                        .trim()
+                        .trim_matches(|c| c == '(' || c == ')')
+                )
+            )
+        } else if let Some((prefix, sid)) = entry.message.split_once(" source: ") {
             let href = if ws.library.index.sources.contains_key(sid) {
                 format!("/library/{}", escape_html(sid))
             } else {
                 format!("/t/{slug}/ledger")
             };
-            blocker_items.push((
-                false,
-                format!(
-                    r#"{p} source: <a href="{href}">{s}</a>"#,
-                    p = escape_html(prefix),
-                    s = escape_html(sid)
-                ),
-            ));
+            format!(
+                r#"{p} source: <a href="{href}">{s}</a>"#,
+                p = escape_html(prefix),
+                s = escape_html(sid)
+            )
         } else {
-            blocker_items.push((false, escape_html(t)));
+            escape_html(&entry.message)
+        };
+
+        match entry.category {
+            TaintCategory::Structural => {
+                let is_err = entry.message.starts_with("missing ")
+                    || entry.message.starts_with("undefined ");
+                blocker_items.push((is_err, html));
+            }
+            TaintCategory::SuspectSource => {
+                blocker_items.push((true, html));
+            }
+            TaintCategory::HumanSignoff | TaintCategory::Caveat => {
+                if !signoff_items.contains(&html) {
+                    signoff_items.push(html);
+                }
+            }
         }
     }
 
-    let blockers_block = if blocker_items.is_empty() {
+    let mut blockers_block = if blocker_items.is_empty() {
         String::new()
     } else {
         let rows: String = blocker_items
@@ -483,6 +499,19 @@ pub fn render_claim_workbench(
             n = blocker_items.len(),
         )
     };
+    if !signoff_items.is_empty() {
+        let rows: String = signoff_items
+            .iter()
+            .map(|html| format!(r#"<div class="rr-signoff-line">{html}</div>"#))
+            .collect();
+        blockers_block.push_str(&format!(
+            r#"<div class="rr-pinned-signoff">
+  <div class="rr-head-row"><h2>Human sign-off</h2><span class="small muted tabular">{n} &middot; agents unblocked</span></div>
+  <div class="rr-blocker-list">{rows}</div>
+</div>"#,
+            n = signoff_items.len(),
+        ));
+    }
 
     let mut actions_block = String::new();
     let effective_ref_driver = if mode.is_read_only() {
@@ -638,7 +667,7 @@ pub fn render_claim_workbench(
         };
         let (st_cls, st_txt) = match rec {
             None => ("muted", "Unrun".to_string()),
-            Some(r) if !is_check_receipt_current(td, ch, r, &st.merkle_hash) => (
+            Some(r) if !is_check_receipt_current_for_state(td, ch, r, st) => (
                 "warning",
                 format!("Stale ({})", if r.passed { "pass" } else { "fail" }),
             ),
@@ -726,33 +755,35 @@ pub fn render_claim_workbench(
     }
 
     let mut ref_html = String::new();
-    let precheck = run_referee_prechecks(ws, td, eval, cid_raw);
-    if !precheck.blockers.is_empty() || !precheck.warnings.is_empty() {
-        let mut items = String::new();
-        for b in &precheck.blockers {
-            items.push_str(&format!(
-                r#"<li><strong>{}</strong>: {}</li>"#,
-                escape_html(b.code),
-                escape_html(&b.message)
-            ));
-        }
-        for w in &precheck.warnings {
-            items.push_str(&format!(
-                r#"<li><strong>{}</strong>: {}</li>"#,
-                escape_html(w.code),
-                escape_html(&w.message)
-            ));
-        }
-        let err_cls = if precheck.has_blockers() { " err" } else { "" };
-        ref_html.push_str(&format!(
-            r#"<details class="rr-precheck{err_cls}"{open}>
+    if doc.frontmatter.kind == CardKind::Claim {
+        let precheck = run_referee_prechecks(ws, td, eval, cid_raw);
+        if !precheck.blockers.is_empty() || !precheck.warnings.is_empty() {
+            let mut items = String::new();
+            for b in &precheck.blockers {
+                items.push_str(&format!(
+                    r#"<li><strong>{}</strong>: {}</li>"#,
+                    escape_html(b.code),
+                    escape_html(&b.message)
+                ));
+            }
+            for w in &precheck.warnings {
+                items.push_str(&format!(
+                    r#"<li><strong>{}</strong>: {}</li>"#,
+                    escape_html(w.code),
+                    escape_html(&w.message)
+                ));
+            }
+            let err_cls = if precheck.has_blockers() { " err" } else { "" };
+            ref_html.push_str(&format!(
+                r#"<details class="rr-precheck{err_cls}"{open}>
   <summary>Pre-check: {nb} blocker(s), {nw} warning(s)</summary>
   <ul>{items}</ul>
 </details>"#,
-            open = if precheck.has_blockers() { " open" } else { "" },
-            nb = precheck.blockers.len(),
-            nw = precheck.warnings.len(),
-        ));
+                open = if precheck.has_blockers() { " open" } else { "" },
+                nb = precheck.blockers.len(),
+                nw = precheck.warnings.len(),
+            ));
+        }
     }
     if let Some(r) = ev.and_then(|e| e.referee.as_ref()) {
         if st.referee_stale {
@@ -822,6 +853,8 @@ pub fn render_claim_workbench(
     } else {
         let msg = if doc.frontmatter.kind == CardKind::Definition {
             "Definitions do not require a referee pass."
+        } else if doc.frontmatter.kind == CardKind::Example {
+            "Examples do not require a referee pass."
         } else {
             "No referee record yet."
         };
@@ -850,7 +883,7 @@ pub fn render_claim_workbench(
     }
 
     if !mode.is_read_only() {
-        if doc.frontmatter.kind != CardKind::Definition {
+        if doc.frontmatter.kind == CardKind::Claim {
             let has_open_gap = st.referee_current
                 && ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Gap)
                 && !st.referee_gap_waived;

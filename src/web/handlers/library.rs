@@ -1,9 +1,12 @@
 use crate::library::{
-    add_arxiv_source, add_url_pdf, create_excerpt, fetch_arxiv_preview, find_arxiv_theorems,
-    normalize_arxiv_id, search_library, set_excerpt_status, split_excerpt_frontmatter,
+    add_arxiv_source, add_url_pdf, create_excerpt, excerpt_matches_source_tex, fetch_arxiv_preview,
+    find_arxiv_theorems, normalize_arxiv_id, remove_excerpt_verify_receipt, search_library,
+    set_excerpt_status, set_excerpt_suspect, split_excerpt_body, split_excerpt_frontmatter,
+    verify_all_source_excerpts, write_excerpt_verify_receipt,
 };
 use crate::markdown::{escape_html, render_markdown_with_math};
-use crate::model::ExcerptStatus;
+use crate::merkle::{evaluate_workspace, restamp_legacy_receipts};
+use crate::model::{ExcerptStatus, ExcerptVerifyMethod};
 use crate::web::views;
 use crate::web::{AppState, load_ws, require_default_thread, serve_pdf_file, verify_mutation};
 use crate::workspace::{is_valid_slug, safe_join};
@@ -277,23 +280,110 @@ pub async fn library_save_excerpt_handler(
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
         return (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response();
     }
-    if let Err(e) = split_excerpt_frontmatter(&form.raw_text) {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("Invalid excerpt frontmatter: {e}"),
-        )
-            .into_response();
-    }
+    let (mut fm, body) = match split_excerpt_frontmatter(&form.raw_text) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid excerpt frontmatter: {e}"),
+            )
+                .into_response();
+        }
+    };
+    let pre_eval = crate::workspace::Workspace::load(&state.root)
+        .ok()
+        .map(|w| evaluate_workspace(&w));
     let path = state
         .root
         .join("library")
         .join("excerpts")
         .join(&source)
         .join(format!("{excerpt}.md"));
-    if let Err(e) = fs::write(&path, form.raw_text.replace("\r\n", "\n")) {
+    let auto_verified = fm.status != ExcerptStatus::Verified
+        && excerpt_matches_source_tex(&state.root, &source, &body);
+    let to_write = if auto_verified {
+        fm.status = ExcerptStatus::Verified;
+        match toml::to_string_pretty(&fm) {
+            Ok(fm_str) => format!("+++\n{fm_str}+++\n{body}"),
+            Err(_) => form.raw_text.replace("\r\n", "\n"),
+        }
+    } else {
+        form.raw_text.replace("\r\n", "\n")
+    };
+    if let Err(e) = fs::write(&path, to_write) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
+    if fm.status == ExcerptStatus::Verified {
+        let (verbatim, _) = split_excerpt_body(&body);
+        let method = if auto_verified {
+            ExcerptVerifyMethod::OpenedTexExact
+        } else {
+            ExcerptVerifyMethod::HumanVerified
+        };
+        let _ = write_excerpt_verify_receipt(&state.root, &source, &excerpt, &verbatim, method);
+    } else {
+        remove_excerpt_verify_receipt(&state.root, &source, &excerpt);
+    }
+    if let Some(pre) = pre_eval
+        && let Ok(ws_after) = crate::workspace::Workspace::load(&state.root)
+    {
+        let post = evaluate_workspace(&ws_after);
+        let _ = restamp_legacy_receipts(&ws_after, &pre, &post);
+    }
     Redirect::to(&format!("/library/{source}/e/{excerpt}?msg=Saved")).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SetExcerptSuspectForm {
+    csrf: String,
+    suspect: String,
+}
+
+pub async fn library_suspect_excerpt_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((source, excerpt)): AxPath<(String, String)>,
+    Form(form): Form<SetExcerptSuspectForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
+        return (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response();
+    }
+    let flag = match form.suspect.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid suspect value `{other}`"),
+            )
+                .into_response();
+        }
+    };
+    let wants_json = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("application/json"));
+    match set_excerpt_suspect(&state.root, &source, &excerpt, flag) {
+        Ok(()) if wants_json => axum::Json(serde_json::json!({
+            "ok": true,
+            "source": source,
+            "excerpt": excerpt,
+            "suspect": flag,
+        }))
+        .into_response(),
+        Ok(()) => {
+            let msg = if flag {
+                "Excerpt%20flagged%20as%20suspect"
+            } else {
+                "Suspect%20flag%20cleared"
+            };
+            Redirect::to(&format!("/library/{source}/e/{excerpt}?msg={msg}")).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -310,9 +400,38 @@ pub async fn library_verify_excerpt_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    let wants_json = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("application/json"));
     match set_excerpt_status(&state.root, &source, &excerpt, ExcerptStatus::Verified) {
+        Ok(_) if wants_json => axum::Json(serde_json::json!({
+            "ok": true,
+            "source": source,
+            "excerpt": excerpt,
+            "status": "verified"
+        }))
+        .into_response(),
         Ok(_) => Redirect::to(&format!(
             "/library/{source}/e/{excerpt}?msg=Excerpt%20verified"
+        ))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+pub async fn library_verify_all_excerpts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(source): AxPath<String>,
+    Form(form): Form<SimpleCsrfForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    match verify_all_source_excerpts(&state.root, &source) {
+        Ok((n_ex, _)) => Redirect::to(&format!(
+            "/library/{source}?msg=Verified%20{n_ex}%20excerpt(s)"
         ))
         .into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),

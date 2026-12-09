@@ -1,4 +1,4 @@
-use crate::merkle::{ThreadEvaluation, is_check_receipt_current};
+use crate::merkle::{ThreadEvaluation, is_check_receipt_current_for_state};
 use crate::model::*;
 use crate::workspace::{ThreadData, safe_join};
 use std::fs;
@@ -246,9 +246,11 @@ pub fn run_referee_prechecks(
         });
     }
 
-    // 2. Resolve proof text (inline `## Proof` + optional `proof_file`)
+    // 2. Resolve proof text (inline `## Proof` + optional `proof_file`) — Claim cards only!
     let mut external_proof = String::new();
-    if let Some(ref pf) = doc.frontmatter.proof_file {
+    if doc.frontmatter.kind == CardKind::Claim
+        && let Some(ref pf) = doc.frontmatter.proof_file
+    {
         match safe_join(&td.dir, pf).and_then(|p| Ok(fs::read_to_string(p)?)) {
             Ok(txt) => external_proof = txt,
             Err(e) => {
@@ -268,80 +270,83 @@ pub fn run_referee_prechecks(
         format!("{}\n\n{}", doc.proof_section, external_proof)
     };
 
-    // Check if a current passing formal Lean proof exists on this Merkle hash
-    let has_current_formal_pass = eval.states.get(claim_id).is_some_and(|st| {
-        td.evidence.get(claim_id).is_some_and(|ev| {
-            doc.frontmatter.checks.iter().any(|ch| {
-                ch.kind == CheckKind::FormalProof
-                    && ev.checks.get(&ch.id).is_some_and(|rec| {
-                        rec.passed && is_check_receipt_current(td, ch, rec, &st.merkle_hash)
-                    })
+    if doc.frontmatter.kind == CardKind::Claim {
+        // Check if a current passing formal Lean proof exists on this Merkle hash (canonical or legacy)
+        let has_current_formal_pass = eval.states.get(claim_id).is_some_and(|st| {
+            td.evidence.get(claim_id).is_some_and(|ev| {
+                doc.frontmatter.checks.iter().any(|ch| {
+                    ch.kind == CheckKind::FormalProof
+                        && ev.checks.get(&ch.id).is_some_and(|rec| {
+                            rec.passed && is_check_receipt_current_for_state(td, ch, rec, st)
+                        })
+                })
             })
-        })
-    });
+        });
 
-    let proof_clean = strip_markdown_noise(&combined_proof);
-    let proof_low = proof_clean.to_ascii_lowercase();
+        let proof_clean = strip_markdown_noise(&combined_proof);
+        let proof_low = proof_clean.to_ascii_lowercase();
 
-    if !has_current_formal_pass {
-        if proof_low.contains(PLACEHOLDER_PROOF) {
-            report.blockers.push(PrecheckFinding {
-                code: "placeholder_proof",
-                message: "`## Proof` still contains the default starter placeholder text.".into(),
-            });
-        } else if proof_clean.chars().count() < MIN_PROOF_CHARS
-            || word_count(&proof_clean) < MIN_PROOF_WORDS
-        {
-            report.blockers.push(PrecheckFinding {
-                code: "vacuous_proof",
-                message: format!(
-                    "Proof text is too short ({} chars, {} words; minimum {MIN_PROOF_CHARS} chars / {MIN_PROOF_WORDS} words, and no passing formal Lean proof is bound).",
-                    proof_clean.chars().count(),
-                    word_count(&proof_clean)
-                ),
-            });
-        } else {
-            let alpha_only: String = proof_low
-                .chars()
-                .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-                .collect::<String>()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if VACUOUS_PROOF_MARKERS.contains(&alpha_only.as_str()) {
+        if !has_current_formal_pass {
+            if proof_low.contains(PLACEHOLDER_PROOF) {
+                report.blockers.push(PrecheckFinding {
+                    code: "placeholder_proof",
+                    message: "`## Proof` still contains the default starter placeholder text."
+                        .into(),
+                });
+            } else if proof_clean.chars().count() < MIN_PROOF_CHARS
+                || word_count(&proof_clean) < MIN_PROOF_WORDS
+            {
                 report.blockers.push(PrecheckFinding {
                     code: "vacuous_proof",
-                    message: format!("Proof reduces to vacuous marker `{alpha_only}`."),
+                    message: format!(
+                        "Proof text is too short ({} chars, {} words; minimum {MIN_PROOF_CHARS} chars / {MIN_PROOF_WORDS} words, and no passing formal Lean proof is bound).",
+                        proof_clean.chars().count(),
+                        word_count(&proof_clean)
+                    ),
+                });
+            } else {
+                let alpha_only: String = proof_low
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if VACUOUS_PROOF_MARKERS.contains(&alpha_only.as_str()) {
+                    report.blockers.push(PrecheckFinding {
+                        code: "vacuous_proof",
+                        message: format!("Proof reduces to vacuous marker `{alpha_only}`."),
+                    });
+                }
+            }
+        }
+
+        // 3. Unresolved stub markers inside proof (TODO, FIXME, TBD, [FILL IN], ???)
+        for token in ["TODO", "FIXME", "TBD"] {
+            if contains_word_ci(&proof_clean, token) {
+                report.blockers.push(PrecheckFinding {
+                    code: "stub_marker",
+                    message: format!("Proof contains unresolved stub marker `{token}`."),
                 });
             }
         }
-    }
-
-    // 3. Unresolved stub markers inside proof (TODO, FIXME, TBD, [FILL IN], ???)
-    for token in ["TODO", "FIXME", "TBD"] {
-        if contains_word_ci(&proof_clean, token) {
+        if proof_clean.contains("???") || proof_low.contains("[fill in") {
             report.blockers.push(PrecheckFinding {
                 code: "stub_marker",
-                message: format!("Proof contains unresolved stub marker `{token}`."),
+                message: "Proof contains unresolved placeholder (`???` or `[fill in...]`).".into(),
             });
         }
-    }
-    if proof_clean.contains("???") || proof_low.contains("[fill in") {
-        report.blockers.push(PrecheckFinding {
-            code: "stub_marker",
-            message: "Proof contains unresolved placeholder (`???` or `[fill in...]`).".into(),
-        });
-    }
 
-    // 4. Vague handwave gestures inside proof
-    for phrase in HANDWAVE_PHRASES {
-        if proof_low.contains(phrase) {
-            report.blockers.push(PrecheckFinding {
-                code: "handwave_gesture",
-                message: format!(
-                    "Proof uses vague handwave phrase \"{phrase}\". Replace with an explicit derivation, upstream dep, or pinned source excerpt."
-                ),
-            });
+        // 4. Vague handwave gestures inside proof
+        for phrase in HANDWAVE_PHRASES {
+            if proof_low.contains(phrase) {
+                report.blockers.push(PrecheckFinding {
+                    code: "handwave_gesture",
+                    message: format!(
+                        "Proof uses vague handwave phrase \"{phrase}\". Replace with an explicit derivation, upstream dep, or pinned source excerpt."
+                    ),
+                });
+            }
         }
     }
 
@@ -365,25 +370,39 @@ pub fn run_referee_prechecks(
         }
     }
 
-    // 6. Advisory: unverified cited excerpts (human verification required)
+    // 6. Advisory: unverified, tampered, or suspect cited excerpts
     for raw_src in &doc.frontmatter.sources {
         let (src_id, ex_slug) = crate::library::parse_source_ref(raw_src);
         if let Some(ex_id) = ex_slug
             && let Some(ex) = ws.library.excerpts.get(src_id).and_then(|m| m.get(ex_id))
-            && ex.frontmatter.status != ExcerptStatus::Verified
         {
-            report.warnings.push(PrecheckFinding {
-                code: "unverified_excerpt",
-                message: format!(
-                    "Cited excerpt `{src_id}#{ex_id}` has status `{}` (human verification required via interactive terminal or `autocrank serve`; agents must not self-verify).",
-                    ex.frontmatter.status.label()
-                ),
-            });
+            if ws.library.is_excerpt_receipt_stale(src_id, ex_id) {
+                report.warnings.push(PrecheckFinding {
+                    code: "excerpt_modified_after_verify",
+                    message: format!(
+                        "Cited excerpt `{src_id}#{ex_id}` was modified after verification (re-verify against the source PDF)."
+                    ),
+                });
+            } else if !ws.library.is_excerpt_verified(src_id, ex_id) {
+                report.warnings.push(PrecheckFinding {
+                    code: "unverified_excerpt",
+                    message: format!(
+                        "Cited excerpt `{src_id}#{ex_id}` has status `{}` (human verification required via interactive terminal or `autocrank serve`; agents must not self-verify).",
+                        ex.frontmatter.status.label()
+                    ),
+                });
+            }
         }
     }
 
-    // 7. Advisory: surface structural diagnostics from Merkle evaluator (missing deps/sources/conventions)
+    // 7. Advisory: surface structural diagnostics and suspect source warnings from Merkle evaluator
     if let Some(st) = eval.states.get(claim_id) {
+        if st.has_suspect_taint() {
+            report.warnings.push(PrecheckFinding {
+                code: "suspect_source",
+                message: "This card depends (directly or transitively) on a `SRC` excerpt flagged `suspect` — pause and resolve the external source before trusting proofs.".into(),
+            });
+        }
         if st.check_modified_since_referee {
             report.warnings.push(PrecheckFinding {
                 code: "check_modified_since_referee",
@@ -469,6 +488,33 @@ mod tests {
             rep.warnings.iter().any(|w| w.code == "unlinked_convention"),
             "expected unlinked_convention warning, got {:?}",
             rep.warnings
+        );
+
+        // Non-claim cards (`definition` / `example`) must NOT fail with `vacuous_proof` blockers!
+        create_card(
+            dir.path(),
+            "t1",
+            "d1",
+            "Setup definition",
+            CardKind::Definition,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/d1.md"),
+            "+++\ntitle = \"Setup definition\"\nkind = \"definition\"\n+++\n\n## Definition\n\nLet $G$ be a finite reductive group acting linearly on a finite-dimensional vector space $V$.\n",
+        )
+        .unwrap();
+        let ws_def = Workspace::load(dir.path()).unwrap();
+        let rep_def = run_referee_prechecks(
+            &ws_def,
+            &ws_def.threads["t1"],
+            &evaluate_workspace(&ws_def).threads["t1"],
+            "d1",
+        );
+        assert!(
+            !rep_def.has_blockers(),
+            "definitions must not trigger proof blockers: {:?}",
+            rep_def.blockers
         );
     }
 }

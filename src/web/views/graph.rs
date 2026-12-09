@@ -1,16 +1,489 @@
 use super::shell::{AccessMode, badge_class, page_shell};
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::graph::{GraphScope, build_dag_layout};
-use crate::markdown::escape_html;
-use crate::merkle::WorkspaceEvaluation;
-use crate::model::CardKind;
+use crate::library::parse_source_ref;
+use crate::markdown::{escape_html, render_markdown_in_workspace};
+use crate::merkle::{WorkspaceEvaluation, compute_signoff_queue};
+use crate::model::{CardKind, TaintCategory};
 use crate::workspace::{ThreadData, Workspace};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Scope for the Board human sign-off excerpt review modal.
+pub enum SignoffModalScope<'a> {
+    Card { thread: &'a str, card: &'a str },
+    Thread(&'a str),
+    Workspace,
+}
+
+fn render_excerpt_signoff_row(
+    ws: &Workspace,
+    thread_slug: &str,
+    ex_ref: &str,
+    via_origin: Option<&str>,
+    mode: AccessMode,
+) -> String {
+    let (sid, ex_opt) = parse_source_ref(ex_ref);
+    let via_html = via_origin
+        .map(|o| {
+            format!(
+                r#"<span class="cb-modal-via">via <code>{}</code></span>"#,
+                escape_html(o)
+            )
+        })
+        .unwrap_or_default();
+
+    if let Some(ex) = ex_opt
+        && let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex))
+    {
+        let is_verified = ws.library.is_excerpt_verified(sid, ex);
+        let is_stale_rec = ws.library.is_excerpt_receipt_stale(sid, ex);
+        let bcls = if is_verified { "success" } else { "warning" };
+        let status_lbl = if is_stale_rec {
+            "modified"
+        } else if is_verified {
+            "verified"
+        } else {
+            ex_doc.frontmatter.status.label()
+        };
+        let pages = ex_doc
+            .frontmatter
+            .pages
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| format!(" &middot; p. {}", escape_html(p)))
+            .unwrap_or_default();
+        let src_cit = ws
+            .library
+            .index
+            .sources
+            .get(sid)
+            .map(|s| s.citation.as_str())
+            .unwrap_or(sid);
+        let body_html = render_markdown_in_workspace(&ex_doc.body, ws, thread_slug);
+        let verify_btn = if !mode.is_read_only() && !is_verified {
+            format!(
+                r#"<button type="button" class="cb-modal-verify-btn" data-cb-verify-url="/library/{s}/e/{e}/verify">Mark verified</button>"#,
+                s = escape_html(sid),
+                e = escape_html(ex),
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"<div class="cb-modal-row">
+  <div class="cb-modal-row-head">
+    <div class="cb-modal-row-title-wrap">
+      <span class="badge {bcls} cb-modal-status">{status_lbl}</span>
+      <span class="cb-modal-row-title">{title}</span>
+      {via_html}
+    </div>
+    <div class="cb-modal-row-actions">
+      <a class="btn primary" href="/library/{s}/e/{e}" target="_blank" rel="noopener">Open PDF verifier &#8599;</a>
+      {verify_btn}
+    </div>
+  </div>
+  <div class="cb-modal-row-meta small muted"><code>{ex_ref_esc}</code>{pages} &middot; {cit}</div>
+  <details class="cb-modal-preview">
+    <summary class="small muted">Preview excerpt text</summary>
+    <div class="prose cb-modal-excerpt-body">{body_html}</div>
+  </details>
+</div>"#,
+            s = escape_html(sid),
+            e = escape_html(ex),
+            title = escape_html(&ex_doc.frontmatter.title),
+            ex_ref_esc = escape_html(ex_ref),
+            cit = escape_html(src_cit),
+        )
+    } else if let Some(ls) = ws.library.index.sources.get(sid) {
+        format!(
+            r#"<div class="cb-modal-row">
+  <div class="cb-modal-row-head">
+    <div class="cb-modal-row-title-wrap">
+      <span class="badge warning cb-modal-status">{prov}</span>
+      <span class="cb-modal-row-title">{cit}</span>
+      {via_html}
+    </div>
+    <div class="cb-modal-row-actions">
+      <a class="btn primary" href="/library/{s}" target="_blank" rel="noopener">Open source &#8599;</a>
+    </div>
+  </div>
+  <div class="cb-modal-row-meta small muted"><code>{s}</code> &middot; Pin and verify a <code>#excerpt</code> from this source to clear source taint.</div>
+</div>"#,
+            prov = escape_html(ls.provenance.label()),
+            cit = escape_html(&ls.citation),
+            s = escape_html(sid),
+        )
+    } else {
+        format!(
+            r#"<div class="cb-modal-row">
+  <div class="cb-modal-row-head">
+    <div class="cb-modal-row-title-wrap">
+      <span class="badge warning cb-modal-status">source</span>
+      <span class="cb-modal-row-title"><code>{ex_ref_esc}</code></span>
+      {via_html}
+    </div>
+  </div>
+</div>"#,
+            ex_ref_esc = escape_html(ex_ref),
+        )
+    }
+}
+
+fn render_suspect_source_row(
+    ws: &Workspace,
+    thread_slug: &str,
+    sid: &str,
+    ex: &str,
+    via_origin: Option<&str>,
+    mode: AccessMode,
+) -> String {
+    let ex_doc = ws.library.excerpts.get(sid).and_then(|m| m.get(ex));
+    let title = ex_doc.map(|d| d.frontmatter.title.as_str()).unwrap_or(ex);
+    let pages = ex_doc
+        .and_then(|d| d.frontmatter.pages.as_deref())
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| format!(" &middot; p. {}", escape_html(p)))
+        .unwrap_or_default();
+    let src_cit = ws
+        .library
+        .index
+        .sources
+        .get(sid)
+        .map(|s| s.citation.as_str())
+        .unwrap_or(sid);
+    let via_html = via_origin
+        .map(|o| {
+            format!(
+                r#"<span class="cb-modal-via">via <code>{}</code></span>"#,
+                escape_html(o)
+            )
+        })
+        .unwrap_or_default();
+    let clear_btn = if !mode.is_read_only() {
+        format!(
+            r#"<button type="button" class="cb-modal-verify-btn" data-cb-clear-suspect-url="/library/{s}/e/{e}/suspect">Clear suspect</button>"#,
+            s = escape_html(sid),
+            e = escape_html(ex),
+        )
+    } else {
+        String::new()
+    };
+    let preview_html = ex_doc
+        .map(|d| {
+            format!(
+                r#"<details class="cb-modal-preview">
+    <summary class="small muted">Preview excerpt text</summary>
+    <div class="prose cb-modal-excerpt-body">{}</div>
+  </details>"#,
+                render_markdown_in_workspace(&d.body, ws, thread_slug)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"<div class="cb-modal-row">
+  <div class="cb-modal-row-head">
+    <div class="cb-modal-row-title-wrap">
+      <span class="badge error cb-modal-status">Suspect source</span>
+      <span class="cb-modal-row-title">{title}</span>
+      {via_html}
+    </div>
+    <div class="cb-modal-row-actions">
+      <a class="btn primary" href="/library/{s}/e/{e}" target="_blank" rel="noopener">Open excerpt &#8599;</a>
+      {clear_btn}
+    </div>
+  </div>
+  <div class="cb-modal-row-meta small muted"><code>{s}#{e}</code>{pages} &middot; {cit} &middot; Downstream frontier paused until cleared.</div>
+  {preview_html}
+</div>"#,
+        title = escape_html(title),
+        s = escape_html(sid),
+        e = escape_html(ex),
+        cit = escape_html(src_cit),
+    )
+}
+
+/// Renders the HTML fragment injected into `#cb-signoff-modal`.
+pub fn render_signoff_modal_fragment(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    scope: SignoffModalScope<'_>,
+    mode: AccessMode,
+    _csrf_token: &str,
+) -> String {
+    match scope {
+        SignoffModalScope::Card { thread, card } => {
+            let Some(doc) = ws.card(thread, card) else {
+                return r#"<div class="cb-modal-empty small muted">Card not found.</div>"#
+                    .to_string();
+            };
+            let Some(st) = ws_eval.card(thread, card) else {
+                return r#"<div class="cb-modal-empty small muted">Card evaluation unavailable.</div>"#
+                    .to_string();
+            };
+
+            let mut direct_rows = Vec::new();
+            let mut seen_direct: BTreeSet<String> = BTreeSet::new();
+            let mut direct_excerpt_sources: BTreeSet<String> = BTreeSet::new();
+            for entry in &st.taint_entries {
+                if entry.direct
+                    && entry.category == TaintCategory::SuspectSource
+                    && let Some((ref sid, ref ex)) = entry.excerpt_ref
+                    && seen_direct.insert(format!("sus:{sid}#{ex}"))
+                {
+                    direct_rows.push(render_suspect_source_row(ws, thread, sid, ex, None, mode));
+                }
+            }
+            for entry in &st.taint_entries {
+                if entry.direct
+                    && entry.category == TaintCategory::HumanSignoff
+                    && let Some((ref sid, _)) = entry.excerpt_ref
+                {
+                    direct_excerpt_sources.insert(sid.clone());
+                }
+            }
+            for entry in &st.taint_entries {
+                if !entry.direct || entry.category != TaintCategory::HumanSignoff {
+                    continue;
+                }
+                if let Some((ref sid, ref ex)) = entry.excerpt_ref {
+                    let ex_ref = format!("{sid}#{ex}");
+                    if seen_direct.insert(ex_ref.clone()) {
+                        direct_rows
+                            .push(render_excerpt_signoff_row(ws, thread, &ex_ref, None, mode));
+                    }
+                } else if let Some((_, sid)) = entry.message.split_once(" source: ") {
+                    if !direct_excerpt_sources.contains(sid)
+                        && seen_direct.insert(format!("src:{sid}"))
+                    {
+                        direct_rows.push(render_excerpt_signoff_row(ws, thread, sid, None, mode));
+                    }
+                } else if seen_direct.insert(entry.message.clone()) {
+                    direct_rows.push(format!(
+                        r#"<div class="cb-modal-row"><div class="small">{}</div></div>"#,
+                        escape_html(&entry.message)
+                    ));
+                }
+            }
+
+            let mut inherited_rows = Vec::new();
+            let mut seen_inherited: BTreeSet<String> = BTreeSet::new();
+            let mut inherited_excerpt_sources: BTreeSet<String> = BTreeSet::new();
+            for entry in &st.taint_entries {
+                if !entry.direct
+                    && entry.category == TaintCategory::HumanSignoff
+                    && let Some((ref sid, _)) = entry.excerpt_ref
+                {
+                    inherited_excerpt_sources.insert(sid.clone());
+                }
+            }
+            for entry in &st.taint_entries {
+                if entry.direct {
+                    continue;
+                }
+                match entry.category {
+                    TaintCategory::SuspectSource => {
+                        if let Some((ref sid, ref ex)) = entry.excerpt_ref
+                            && seen_inherited.insert(format!("sus:{sid}#{ex}"))
+                        {
+                            inherited_rows.push(render_suspect_source_row(
+                                ws,
+                                thread,
+                                sid,
+                                ex,
+                                entry.origin.as_deref(),
+                                mode,
+                            ));
+                        }
+                    }
+                    TaintCategory::HumanSignoff => {
+                        if let Some((ref sid, ref ex)) = entry.excerpt_ref {
+                            let ex_ref = format!("{sid}#{ex}");
+                            if seen_inherited.insert(format!("ex:{ex_ref}")) {
+                                inherited_rows.push(render_excerpt_signoff_row(
+                                    ws,
+                                    thread,
+                                    &ex_ref,
+                                    entry.origin.as_deref(),
+                                    mode,
+                                ));
+                            }
+                        } else if let Some((_, sid)) = entry.message.split_once(" source: ")
+                            && !inherited_excerpt_sources.contains(sid)
+                            && seen_inherited.insert(format!("src:{sid}"))
+                        {
+                            inherited_rows.push(render_excerpt_signoff_row(
+                                ws,
+                                thread,
+                                sid,
+                                entry.origin.as_deref(),
+                                mode,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut out = format!(
+                r#"<div class="cb-modal-summary">
+  <div class="cb-modal-card-head">
+    <strong>{title}</strong>
+    <span class="small muted tabular"><code>{t}/{c}</code> &middot; {nd} direct &middot; {ni} inherited</span>
+  </div>
+  <div class="small muted">Verifying an excerpt confirms its text matches the PDF without changing card hashes or invalidating refereed proofs.</div>
+</div>"#,
+                title = escape_html(&doc.frontmatter.title),
+                t = escape_html(thread),
+                c = escape_html(card),
+                nd = direct_rows.len(),
+                ni = inherited_rows.len(),
+            );
+
+            if direct_rows.is_empty() && inherited_rows.is_empty() {
+                out.push_str(
+                    r#"<div class="cb-modal-empty small muted">All cited excerpts for this card are verified and healthy.</div>"#,
+                );
+                return out;
+            }
+
+            if !direct_rows.is_empty() {
+                out.push_str(&format!(
+                    r#"<div class="cb-modal-section">
+  <div class="cb-modal-sec-head">Cited directly by this card <span class="tabular muted">({})</span></div>
+  <div class="cb-modal-list">{}</div>
+</div>"#,
+                    direct_rows.len(),
+                    direct_rows.join(""),
+                ));
+            }
+            if !inherited_rows.is_empty() {
+                let open_attr = if direct_rows.is_empty() { " open" } else { "" };
+                out.push_str(&format!(
+                    r#"<details class="cb-modal-section cb-modal-group"{open_attr}>
+  <summary class="cb-modal-sec-head">Inherited from upstream <span class="tabular muted">({})</span></summary>
+  <div class="cb-modal-list">{}</div>
+</details>"#,
+                    inherited_rows.len(),
+                    inherited_rows.join(""),
+                ));
+            }
+            out
+        }
+        SignoffModalScope::Thread(thread) => {
+            render_signoff_queue_modal(ws, ws_eval, Some(thread), mode)
+        }
+        SignoffModalScope::Workspace => render_signoff_queue_modal(ws, ws_eval, None, mode),
+    }
+}
+
+fn render_signoff_queue_modal(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    thread_filter: Option<&str>,
+    mode: AccessMode,
+) -> String {
+    let queue = compute_signoff_queue(ws, ws_eval, thread_filter);
+    let scope_lbl = thread_filter
+        .map(|t| format!("thread <code>{}</code>", escape_html(t)))
+        .unwrap_or_else(|| "all threads".to_string());
+    let mut out = format!(
+        r#"<div class="cb-modal-summary">
+  <div class="small muted tabular"><strong>{} root(s)</strong> in {scope_lbl} &middot; Ordered by suspect sources first, then downstream blast radius. Verifying an excerpt clears sign-off taint across every downstream card without re-running referees.</div>
+</div>"#,
+        queue.len(),
+    );
+    if queue.is_empty() {
+        out.push_str(
+            r#"<div class="cb-modal-empty small muted">No pending excerpt verifications or suspect sources in this scope.</div>"#,
+        );
+        return out;
+    }
+
+    let mut seen_global: BTreeSet<String> = BTreeSet::new();
+    for item in &queue {
+        let Some(st) = ws_eval.card(&item.thread, &item.card) else {
+            continue;
+        };
+        let mut rows = Vec::new();
+        let mut item_excerpt_sources: BTreeSet<String> = BTreeSet::new();
+        for (sid, ex) in &item.suspect_excerpts {
+            if seen_global.insert(format!("sus:{sid}#{ex}")) {
+                rows.push(render_suspect_source_row(
+                    ws,
+                    &item.thread,
+                    sid,
+                    ex,
+                    None,
+                    mode,
+                ));
+            }
+        }
+        for entry in &st.taint_entries {
+            if entry.direct
+                && entry.category == TaintCategory::HumanSignoff
+                && let Some((ref sid, _)) = entry.excerpt_ref
+            {
+                item_excerpt_sources.insert(sid.clone());
+            }
+        }
+        for entry in &st.taint_entries {
+            if !entry.direct || entry.category != TaintCategory::HumanSignoff {
+                continue;
+            }
+            if let Some((ref sid, ref ex)) = entry.excerpt_ref {
+                let ex_ref = format!("{sid}#{ex}");
+                if seen_global.insert(format!("ex:{ex_ref}")) {
+                    rows.push(render_excerpt_signoff_row(
+                        ws,
+                        &item.thread,
+                        &ex_ref,
+                        None,
+                        mode,
+                    ));
+                }
+            } else if let Some((_, sid)) = entry.message.split_once(" source: ")
+                && !item_excerpt_sources.contains(sid)
+                && seen_global.insert(format!("src:{sid}"))
+            {
+                rows.push(render_excerpt_signoff_row(
+                    ws,
+                    &item.thread,
+                    sid,
+                    None,
+                    mode,
+                ));
+            }
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        let blast_lbl = if item.blast_radius == 0 {
+            "0 downstream".to_string()
+        } else {
+            format!("blocks clean green on {} downstream", item.blast_radius)
+        };
+        out.push_str(&format!(
+            r#"<div class="cb-modal-section">
+  <div class="cb-modal-sec-head">
+    <a href="/t/{t}/c/{c}">{title}</a>
+    <span class="small muted tabular"><code>{t}/{c}</code> &middot; {blast_lbl}</span>
+  </div>
+  <div class="cb-modal-list">{rows_html}</div>
+</div>"#,
+            t = escape_html(&item.thread),
+            c = escape_html(&item.card),
+            title = escape_html(&item.title),
+            rows_html = rows.join(""),
+        ));
+    }
+    out
+}
 
 /// Optional live controls passed to the Crank Board in local-edit mode.
 pub struct GraphLiveControls<'a> {
     pub drivers: &'a DriversFile,
     pub active_referees: &'a BTreeMap<String, String>,
+    pub swarm_snapshot: Option<&'a crate::swarm::SwarmRunSnapshot>,
 }
 
 /// Deterministic "Crank Board" layered topological DAG audit view (`/t/{thread}/graph` and `/graph`).
@@ -31,12 +504,23 @@ pub fn render_graph_page(
         .as_ref()
         .map(|ctx| runnable_drivers(ctx.drivers))
         .unwrap_or_default();
-    let default_ref_driver = if live_ctx.is_some() {
-        crate::settings::load_effective_settings(ws).default_referee_driver
+    let eff_settings = if live_ctx.is_some() {
+        Some(crate::settings::load_effective_settings(ws))
     } else {
         None
     };
+    let default_ref_driver = eff_settings
+        .as_ref()
+        .and_then(|s| s.default_referee_driver.clone());
+    let default_dev_driver = eff_settings
+        .as_ref()
+        .and_then(|s| s.default_dev_driver.clone());
     let active_refs = live_ctx.as_ref().map(|ctx| ctx.active_referees);
+    let cli_dev_drivers: Vec<(&str, &DriverConfig)> = runnable
+        .iter()
+        .copied()
+        .filter(|(_, cfg)| matches!(cfg, DriverConfig::Cli { .. }))
+        .collect();
 
     // Compute positive stage coordinate shift so Layer -1 sources & top cycle arcs never clip.
     let mut all_min_x = layout.min_x;
@@ -95,6 +579,9 @@ pub fn render_graph_page(
         if e.is_source {
             cls.push_str(" edge-source");
         }
+        if e.is_suspect_source {
+            cls.push_str(" edge-suspect-source");
+        }
         let marker = match e.severity {
             crate::graph::EdgeSeverity::Blocker => "url(#cb-arr-blocker)",
             crate::graph::EdgeSeverity::Clean => "url(#cb-arr-clean)",
@@ -118,7 +605,7 @@ pub fn render_graph_page(
         let down = layout.downstream.get(&n.id).cloned().unwrap_or_default();
         let down_cards = down.iter().filter(|id| id.starts_with("card:")).count();
         let card_key = format!("{}/{}", n.thread, n.slug);
-        let can_referee = n.node_kind == "card" && n.card_kind != Some(CardKind::Definition);
+        let can_referee = n.node_kind == "card" && n.card_kind == Some(CardKind::Claim);
         meta_map.insert(
             n.id.clone(),
             serde_json::json!({
@@ -136,8 +623,13 @@ pub fn render_graph_page(
                 "lockBroken": n.statement_lock_broken,
                 "checkModified": n.check_modified_since_referee,
                 "unchangedRefBlocked": n.has_unchanged_ref_block,
+                "isSuspect": n.is_suspect,
+                "needsProofWork": n.needs_proof_work,
                 "frontierRank": n.frontier_rank,
                 "frontierAction": n.frontier_action,
+                "signoffRank": n.signoff_rank,
+                "directSignoff": n.direct_signoff_count,
+                "inheritedSignoff": n.inherited_signoff_count,
                 "blockers": n.blockers,
                 "upstream": up,
                 "downstream": down,
@@ -153,8 +645,9 @@ pub fn render_graph_page(
         let bcls = badge_class(n.tone);
 
         if n.node_kind == "source" {
+            let sus_cls = if n.is_suspect { " is-suspect" } else { "" };
             nodes_html.push_str(&format!(
-                r#"<div class="cb-node cb-source tone-{bcls}" data-id="{id_esc}" data-role="source" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
+                r#"<div class="cb-node cb-source tone-{bcls}{sus_cls}" data-id="{id_esc}" data-role="source" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
   <div class="cb-node-top">
     <span class="scope-pill">SRC</span>
     <span class="badge {bcls}">{st}</span>
@@ -172,6 +665,9 @@ pub fn render_graph_page(
             }
             if n.frontier_rank.is_some() {
                 ncls.push_str(" is-frontier");
+            }
+            if n.signoff_rank.is_some() {
+                ncls.push_str(" is-signoff");
             }
             if n.statement_lock_broken {
                 ncls.push_str(" is-lock-broken");
@@ -205,9 +701,7 @@ pub fn render_graph_page(
             } else {
                 ""
             };
-            let blocker_pill = if n.blockers.is_empty() {
-                String::new()
-            } else {
+            let blocker_pill = if !n.blockers.is_empty() {
                 let b_word = if n.blockers.len() == 1 {
                     "blocker"
                 } else {
@@ -217,12 +711,29 @@ pub fn render_graph_page(
                     r#"<span class="cb-blocker-ct">{} {b_word}</span>"#,
                     n.blockers.len()
                 )
+            } else if n.direct_signoff_count > 0 {
+                let s_word = if n.direct_signoff_count == 1 {
+                    "sign-off"
+                } else {
+                    "sign-offs"
+                };
+                format!(
+                    r#"<span class="cb-signoff-ct">{} {s_word}</span>"#,
+                    n.direct_signoff_count
+                )
+            } else if n.inherited_signoff_count > 0 {
+                format!(
+                    r#"<span class="cb-signoff-inh">{} inherited</span>"#,
+                    n.inherited_signoff_count
+                )
+            } else {
+                String::new()
             };
 
             nodes_html.push_str(&format!(
                 r#"<div class="{ncls}" data-id="{id_esc}" data-card-key="{card_key_esc}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
   <div class="cb-node-top">
-    <div class="cb-node-tags">{thread_pill}{kind_pill}{frontier_pill}</div>
+    <div class="cb-node-tags">{thread_pill}{kind_pill}{frontier_pill}<span class="cb-swarm-pill" hidden></span></div>
     <span class="cb-node-hash tabular"><span class="cb-ref-light" title="Referee running" aria-label="Referee running"></span>{lock_pill}{hash}</span>
   </div>
   <a class="cb-card-link cb-card-title" href="{href_esc}">{title_esc}</a>
@@ -240,12 +751,20 @@ pub fn render_graph_page(
     }
 
     let empty_refs: BTreeMap<String, String> = BTreeMap::new();
+    let signoff_scope_url = if is_workspace {
+        "/signoff-modal".to_string()
+    } else {
+        format!("/t/{slug_esc}/signoff-modal")
+    };
     let payload = serde_json::json!({
         "nodes": meta_map,
         "liveRef": live_ctx.is_some(),
+        "staticExport": mode.is_static_export(),
         "hasRunnableDriver": !runnable.is_empty(),
         "activeReferees": active_refs.unwrap_or(&empty_refs),
+        "swarmRun": live_ctx.as_ref().and_then(|ctx| ctx.swarm_snapshot),
         "csrf": if live_ctx.is_some() { csrf_token } else { "" },
+        "signoffScopeUrl": signoff_scope_url,
         "cardBounds": {
             "minX": card_min_x,
             "minY": card_min_y,
@@ -303,15 +822,226 @@ pub fn render_graph_page(
         ""
     };
 
-    let scope_thread_cls = if !is_workspace { " active" } else { "" };
-    let scope_all_cls = if is_workspace { " active" } else { "" };
-    let src_btn = if layout.source_count > 0 {
+    let mut frontier_claims: Vec<&crate::graph::GraphNode> = layout
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.node_kind == "card"
+                && n.card_kind == Some(CardKind::Claim)
+                && n.frontier_rank.is_some()
+        })
+        .collect();
+    frontier_claims.sort_by_key(|n| n.frontier_rank.unwrap_or(usize::MAX));
+
+    let swarm_btn = if live_ctx.is_some()
+        && !frontier_claims.is_empty()
+        && !cli_dev_drivers.is_empty()
+    {
         format!(
-            r#"<button type="button" id="cb-sources-btn" aria-pressed="false" title="Toggle library source &amp; excerpt provenance column (S)">Sources ({})</button>"#,
-            layout.source_count
+            r#"<button type="button" id="cb-swarm-btn" title="Run parallel isolated cook+referee passes across frontier claims">Swarm ({})</button>"#,
+            frontier_claims.len()
         )
     } else {
         String::new()
+    };
+
+    let swarm_modal_html = if live_ctx.is_some()
+        && !frontier_claims.is_empty()
+        && !cli_dev_drivers.is_empty()
+    {
+        let mut checklist_html = String::new();
+        for fc in &frontier_claims {
+            let ck = format!("{}/{}", fc.thread, fc.slug);
+            checklist_html.push_str(&format!(
+                r#"<label class="cb-swarm-check">
+  <input type="checkbox" name="swarm_target" value="{ck_esc}" checked />
+  <span class="cb-swarm-check-main">
+    <span class="cb-swarm-check-title">{title}</span>
+    <span class="small muted"><code>{ck_esc}</code> &middot; {state_lbl}</span>
+  </span>
+</label>"#,
+                ck_esc = escape_html(&ck),
+                title = escape_html(&fc.title),
+                state_lbl = escape_html(&fc.state_label),
+            ));
+        }
+        let def_dev = default_dev_driver.as_deref().unwrap_or("");
+        let mut dev_opts = String::new();
+        for (name, _) in &cli_dev_drivers {
+            let sel = if *name == def_dev { " selected" } else { "" };
+            dev_opts.push_str(&format!(
+                r#"<option value="{n}"{sel}>{n} (CLI)</option>"#,
+                n = escape_html(name)
+            ));
+        }
+        let def_ref = default_ref_driver.as_deref().unwrap_or("");
+        let mut ref_opts_sw = String::new();
+        for (name, cfg) in &runnable {
+            let sel = if *name == def_ref { " selected" } else { "" };
+            let kind_lbl = match cfg {
+                DriverConfig::Cli { .. } => "CLI",
+                DriverConfig::OpenAiCompat { .. } => "API/local",
+                DriverConfig::Anthropic { .. } => "API",
+            };
+            ref_opts_sw.push_str(&format!(
+                r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
+                n = escape_html(name)
+            ));
+        }
+        let effort_opts = |sel_eff: crate::model::EffortLevel| -> String {
+            let cur = sel_eff.as_str();
+            ["low", "medium", "high", "max"]
+                .iter()
+                .map(|e| {
+                    let s = if *e == cur { " selected" } else { "" };
+                    format!(r#"<option value="{e}"{s}>{e}</option>"#)
+                })
+                .collect()
+        };
+        let def_dev_eff = eff_settings
+            .as_ref()
+            .map(|s| s.default_dev_effort)
+            .unwrap_or(crate::model::EffortLevel::High);
+        let def_ref_eff = eff_settings
+            .as_ref()
+            .map(|s| s.default_referee_effort)
+            .unwrap_or(crate::model::EffortLevel::High);
+        let dev_eff_opts = effort_opts(def_dev_eff);
+        let ref_eff_opts = effort_opts(def_ref_eff);
+
+        format!(
+            r#"<dialog id="cb-swarm-modal" class="cb-modal cb-swarm-modal" aria-labelledby="cb-swarm-modal-title">
+  <div class="cb-modal-head">
+    <h2 id="cb-swarm-modal-title">Swarm the frontier</h2>
+    <button type="button" id="cb-swarm-modal-close" class="cb-modal-close" aria-label="Close">&times;</button>
+  </div>
+  <form id="cb-swarm-form" class="cb-modal-body">
+    <div class="small muted">Runs one bounded cook + blind referee pass per selected claim in isolated git worktrees. Clean passes auto-land sequentially; gaps and conflicts keep their branches intact.</div>
+    <div class="cb-modal-section">
+      <div class="cb-modal-sec-head">Frontier claims <span class="tabular muted">({n})</span></div>
+      <div class="cb-swarm-checklist">{checklist_html}</div>
+    </div>
+    <div class="cb-swarm-grid">
+      <label class="settings-field">Dev driver (CLI)
+        <select id="cb-swarm-dev">{dev_opts}</select>
+      </label>
+      <label class="settings-field">Referee driver
+        <select id="cb-swarm-ref">{ref_opts_sw}</select>
+      </label>
+      <label class="settings-field">Dev effort
+        <select id="cb-swarm-dev-eff">{dev_eff_opts}</select>
+      </label>
+      <label class="settings-field">Referee effort
+        <select id="cb-swarm-ref-eff">{ref_eff_opts}</select>
+      </label>
+      <label class="settings-field">Max steps per card
+        <input type="number" id="cb-swarm-steps" value="3" min="1" max="12" />
+      </label>
+      <label class="settings-field">Concurrency (1&ndash;4)
+        <input type="number" id="cb-swarm-conc" value="3" min="1" max="4" />
+      </label>
+    </div>
+    <label class="sync-opt small"><input type="checkbox" id="cb-swarm-autoland" checked /><span>Auto-land clean referee passes into main branch</span></label>
+    <div id="cb-swarm-err" class="alert error inline" hidden></div>
+    <div class="cb-swarm-form-actions">
+      <button type="button" id="cb-swarm-cancel-modal">Cancel</button>
+      <button type="submit" id="cb-swarm-launch-btn" class="primary">Launch swarm</button>
+    </div>
+  </form>
+</dialog>"#,
+            n = frontier_claims.len(),
+        )
+    } else {
+        String::new()
+    };
+
+    let swarm_drawer_html = if live_ctx.is_some() {
+        r#"<div id="cb-swarm-drawer" class="cb-swarm-drawer" hidden>
+  <div class="cb-swarm-bar">
+    <div class="cb-swarm-bar-left">
+      <span id="cb-swarm-status-lbl" class="cb-swarm-status-lbl">Swarm</span>
+      <div id="cb-swarm-chips" class="cb-swarm-chips"></div>
+    </div>
+    <div class="cb-swarm-bar-right">
+      <button type="button" id="cb-swarm-cancel-run" hidden>Cancel swarm</button>
+      <button type="button" id="cb-swarm-refresh-btn" hidden>Refresh board</button>
+      <button type="button" id="cb-swarm-dismiss-btn" hidden>Dismiss</button>
+    </div>
+  </div>
+  <div id="cb-swarm-log-pane" class="cb-swarm-log-pane" hidden>
+    <div class="cb-swarm-log-head">
+      <div class="cb-swarm-log-meta">
+        <strong id="cb-swarm-log-card"></strong>
+        <span id="cb-swarm-log-summary" class="small muted"></span>
+      </div>
+      <div class="cb-swarm-log-actions">
+        <button type="button" id="cb-swarm-land-btn" class="primary" hidden>Land branch</button>
+        <button type="button" id="cb-swarm-discard-btn" hidden>Discard branch</button>
+        <button type="button" id="cb-swarm-log-close" class="cb-modal-close" aria-label="Close log">&times;</button>
+      </div>
+    </div>
+    <pre id="cb-swarm-log" class="cb-swarm-log"></pre>
+  </div>
+</div>"#
+    } else {
+        ""
+    };
+
+    let scope_thread_cls = if !is_workspace { " active" } else { "" };
+    let scope_all_cls = if is_workspace { " active" } else { "" };
+    let signoff_btn = if layout.signoff_count > 0 {
+        format!(
+            r#"<button type="button" id="cb-signoff-btn" aria-pressed="false" title="Highlight cards awaiting human excerpt sign-off or suspect source review (V)">Sign-off ({})</button>"#,
+            layout.signoff_count
+        )
+    } else {
+        String::new()
+    };
+    let src_btn = if layout.source_count > 0 {
+        let lbl = if layout.suspect_source_count > 0 {
+            format!(
+                "Sources ({} &middot; {} suspect)",
+                layout.source_count, layout.suspect_source_count
+            )
+        } else {
+            format!("Sources ({})", layout.source_count)
+        };
+        format!(
+            r#"<button type="button" id="cb-sources-btn" aria-pressed="false" title="Toggle library SRC excerpts &amp; sources column (S, or hold Shift to peek)">{lbl}</button>"#,
+        )
+    } else {
+        String::new()
+    };
+    let extra_stats = {
+        let mut s = String::new();
+        if layout.signoff_count > 0 {
+            s.push_str(&format!(" &middot; {} sign-off", layout.signoff_count));
+        }
+        s
+    };
+    let signoff_all_btn_html = if mode.is_static_export() {
+        String::new()
+    } else {
+        format!(
+            r#"<button type="button" id="cb-signoff-all-btn" class="primary" hidden>Review all {} sign-off roots &rarr;</button>"#,
+            layout.signoff_count
+        )
+    };
+    let insp_signoff_btn_html = if mode.is_static_export() {
+        ""
+    } else {
+        r#"<button type="button" id="cb-insp-signoff-btn" hidden>Review excerpts</button>"#
+    };
+    let signoff_modal_html = if mode.is_static_export() {
+        ""
+    } else {
+        r#"<dialog id="cb-signoff-modal" class="cb-modal" aria-labelledby="cb-modal-title">
+    <div class="cb-modal-head">
+      <h2 id="cb-modal-title">Human sign-off</h2>
+      <button type="button" id="cb-modal-close" class="cb-modal-close" aria-label="Close">&times;</button>
+    </div>
+    <div id="cb-modal-body" class="cb-modal-body"></div>
+  </dialog>"#
     };
 
     let empty_hint = if layout.card_count == 0 {
@@ -341,12 +1071,14 @@ pub fn render_graph_page(
         <a href="/t/{slug_esc}/graph" class="seg-link{scope_thread_cls}">This thread</a>
         <a href="/graph" class="seg-link{scope_all_cls}">All threads ({n_threads})</a>
       </div>
-      <span class="small muted tabular cb-stats">{cc} cards &middot; {ec} deps &middot; {bc} with blockers &middot; {fc} on frontier</span>
+      <span class="small muted tabular cb-stats">{cc} cards &middot; {ec} deps &middot; {bc} with blockers &middot; {fc} on frontier{extra_stats}</span>
     </div>
     <div class="cb-toolbar-right">
       <input type="search" id="cb-find" class="cb-find" list="cb-card-list" placeholder="Jump to card... (/)" aria-label="Jump to card" />
       <datalist id="cb-card-list">{datalist_opts}</datalist>
-      <button type="button" id="cb-frontier-btn" aria-pressed="false" title="Highlight &amp; frame unblocked next-step frontier (F)">Frontier ({fc})</button>
+      <button type="button" id="cb-frontier-btn" aria-pressed="false" title="Highlight &amp; frame unblocked next-step frontier (F, or hold Ctrl to peek)">Frontier ({fc})</button>
+      {swarm_btn}
+      {signoff_btn}
       {src_btn}
       <div class="seg" role="group" aria-label="Zoom controls">
         <button type="button" id="cb-zoom-out" title="Zoom out">&minus;</button>
@@ -356,7 +1088,7 @@ pub fn render_graph_page(
       <span id="cb-zoom-pct" class="small muted tabular" style="min-width:40px;text-align:right">100%</span>
     </div>
   </div>
-  <div id="cb-viewport" class="cb-viewport" data-show-sources="0">
+  <div id="cb-viewport" class="cb-viewport" data-show-sources="0" data-peek-sources="0">
     {empty_hint}
     <div id="cb-stage" class="cb-stage" style="width:{stage_w:.1}px;height:{stage_h:.1}px">
       {lanes_html}
@@ -382,6 +1114,7 @@ pub fn render_graph_page(
       <div class="cb-nodes">{nodes_html}</div>
     </div>
   </div>
+  {swarm_drawer_html}
   <div id="cb-inspector" class="cb-inspector">
     <div id="cb-insp-legend" class="cb-legend small muted">
       <div class="cb-legend-items">
@@ -392,7 +1125,10 @@ pub fn render_graph_page(
         {live_ref_legend}
         <span>Dashed = cross-thread</span>
       </div>
-      <span class="cb-legend-hint">Click title to open &middot; click card body for cone &amp; blast radius</span>
+      <div class="cb-legend-right">
+        {signoff_all_btn_html}
+        <span class="cb-legend-hint">Click title to open &middot; Hold Shift: peek sources &middot; Hold Ctrl: peek frontier</span>
+      </div>
     </div>
     <div id="cb-insp-detail" class="cb-insp-detail" hidden>
       <div class="cb-insp-main">
@@ -408,11 +1144,14 @@ pub fn render_graph_page(
       </div>
       <div class="cb-insp-actions">
         {ref_action_html}
+        {insp_signoff_btn_html}
         <button type="button" id="cb-insp-clear">Clear</button>
         <a id="cb-insp-open" class="btn primary" href="#">Open card &rarr;</a>
       </div>
     </div>
   </div>
+  {signoff_modal_html}
+  {swarm_modal_html}
 </div>
 <script>
 (function () {{
@@ -421,6 +1160,7 @@ pub fn render_graph_page(
   var stage = document.getElementById("cb-stage");
   var zoomPct = document.getElementById("cb-zoom-pct");
   var frontierBtn = document.getElementById("cb-frontier-btn");
+  var signoffBtn = document.getElementById("cb-signoff-btn");
   var sourcesBtn = document.getElementById("cb-sources-btn");
   var inspLegend = document.getElementById("cb-insp-legend");
   var inspDetail = document.getElementById("cb-insp-detail");
@@ -436,17 +1176,37 @@ pub fn render_graph_page(
   var inspRefBtn = document.getElementById("cb-insp-ref-btn");
   var inspCopyPrompt = document.getElementById("cb-insp-copy-prompt");
   var inspRefLive = document.getElementById("cb-insp-ref-live");
+  var inspSignoffBtn = document.getElementById("cb-insp-signoff-btn");
+  var signoffAllBtn = document.getElementById("cb-signoff-all-btn");
+  var signoffModal = document.getElementById("cb-signoff-modal");
+  var modalTitle = document.getElementById("cb-modal-title");
+  var modalBody = document.getElementById("cb-modal-body");
+  var modalClose = document.getElementById("cb-modal-close");
   if (!vp || !stage) return;
 
   var scale = 1, tx = 0, ty = 0;
   var showSources = false;
   var frontierOnly = false;
+  var signoffOnly = false;
+  var frontierPeek = false;
+  var modalMutated = false;
   var pinnedId = null;
   var hoveredId = null;
   var runningRefs = Object.assign(Object.create(null), DATA.activeReferees || {{}});
   var startingKey = null;
   var pollTimer = null;
   var RESTORE_KEY = "autocrank-board-restore:" + window.location.pathname;
+
+  function saveRestoreState() {{
+    try {{
+      sessionStorage.setItem(RESTORE_KEY, JSON.stringify({{
+        pinnedId: pinnedId,
+        frontierOnly: frontierOnly,
+        signoffOnly: signoffOnly,
+        showSources: showSources
+      }}));
+    }} catch (e) {{}}
+  }}
 
   var nodeEls = Array.from(stage.querySelectorAll(".cb-node"));
   var edgeEls = Array.from(stage.querySelectorAll(".cb-edge"));
@@ -458,9 +1218,31 @@ pub fn render_graph_page(
     if (ck) cardElByKey[ck] = el;
   }});
 
-  function syncInspRef(info) {{
+  function syncInspActions(info) {{
+    var totalSignoff = info ? ((info.directSignoff || 0) + (info.inheritedSignoff || 0)) : 0;
+    var hasSignoff = !!(!DATA.staticExport && info && info.kind === "card" && (totalSignoff > 0 || info.signoffRank));
+    var signoffPrimary = !!(hasSignoff && !info.needsProofWork);
+
+    if (inspSignoffBtn) {{
+      if (hasSignoff) {{
+        inspSignoffBtn.hidden = false;
+        inspSignoffBtn.classList.toggle("primary", signoffPrimary);
+        if (totalSignoff > 0) {{
+          inspSignoffBtn.textContent = (signoffPrimary ? "Review excerpts (" : "Excerpts (") + totalSignoff + ")";
+        }} else {{
+          inspSignoffBtn.textContent = "Review sign-off";
+        }}
+      }} else {{
+        inspSignoffBtn.hidden = true;
+        inspSignoffBtn.classList.remove("primary");
+      }}
+    }}
+    if (inspOpen) {{
+      inspOpen.classList.toggle("primary", !signoffPrimary);
+    }}
+
     if (!inspRefWrap || !DATA.liveRef) return;
-    if (!info || !info.canReferee || !info.cardKey) {{
+    if (!info || !info.canReferee || !info.cardKey || (signoffPrimary && !runningRefs[info.cardKey])) {{
       inspRefWrap.hidden = true;
       return;
     }}
@@ -501,7 +1283,7 @@ pub fn render_graph_page(
       cardElByKey[ck].classList.toggle("is-ref-running", !!runningRefs[ck]);
     }});
     var activeId = pinnedId || hoveredId;
-    syncInspRef(activeId ? DATA.nodes[activeId] : null);
+    syncInspActions(activeId ? DATA.nodes[activeId] : null);
   }}
 
   function scheduleRefPoll() {{
@@ -525,13 +1307,7 @@ pub fn render_graph_page(
         }});
         runningRefs = Object.assign(Object.create(null), next);
         if (finishedAny) {{
-          try {{
-            sessionStorage.setItem(RESTORE_KEY, JSON.stringify({{
-              pinnedId: pinnedId,
-              frontierOnly: frontierOnly,
-              showSources: showSources
-            }}));
-          }} catch (e) {{}}
+          saveRestoreState();
           window.location.reload();
           return;
         }}
@@ -559,7 +1335,8 @@ pub fn render_graph_page(
   }}
 
   function fitBoard() {{
-    fitBounds(showSources ? DATA.allBounds : DATA.cardBounds, 1.15);
+    var b = showSources ? DATA.allBounds : DATA.cardBounds;
+    fitBounds(b, 1.15);
   }}
 
   function fitNodeSubset(els, maxScale) {{
@@ -581,9 +1358,19 @@ pub fn render_graph_page(
   function focusNode(id) {{
     var el = nodeById[id];
     if (!el) return;
+    var info = DATA.nodes[id];
+    if (info && info.kind === "source" && !showSources && sourcesBtn) {{
+      showSources = true;
+      vp.setAttribute("data-show-sources", "1");
+      vp.setAttribute("data-peek-sources", "0");
+      sourcesBtn.setAttribute("aria-pressed", "true");
+      sourcesBtn.classList.add("primary");
+    }}
     pinnedId = id;
     frontierOnly = false;
+    signoffOnly = false;
     if (frontierBtn) {{ frontierBtn.setAttribute("aria-pressed", "false"); frontierBtn.classList.remove("primary"); }}
+    if (signoffBtn) {{ signoffBtn.setAttribute("aria-pressed", "false"); signoffBtn.classList.remove("primary"); }}
     renderHighlight();
     var r = vp.getBoundingClientRect();
     var x = (parseFloat(el.style.left) || 0) + (parseFloat(el.style.width) || 248) * 0.5;
@@ -604,6 +1391,21 @@ pub fn render_graph_page(
   }}
 
   function renderHighlight() {{
+    if (signoffAllBtn) {{
+      signoffAllBtn.hidden = !signoffOnly;
+    }}
+    if (frontierPeek) {{
+      nodeEls.forEach(function (el) {{
+        var isF = el.classList.contains("is-frontier");
+        el.classList.remove("is-selected", "cone-up", "cone-down");
+        el.classList.toggle("is-dim", !isF);
+      }});
+      edgeEls.forEach(function (el) {{
+        el.classList.remove("is-lit");
+        el.classList.add("is-dim");
+      }});
+      return;
+    }}
     var activeId = pinnedId || hoveredId;
     if (activeId && DATA.nodes[activeId]) {{
       var info = DATA.nodes[activeId];
@@ -648,6 +1450,15 @@ pub fn render_graph_page(
       }} else if (info.frontierRank) {{
         inspBlockers.className = "cb-insp-blockers cb-insp-frontier";
         inspBlockers.textContent = "Frontier #" + info.frontierRank + ": " + (info.frontierAction || "");
+      }} else if (info.isSuspect) {{
+        inspBlockers.className = "cb-insp-blockers cb-insp-err";
+        inspBlockers.textContent = "Suspect source — downstream frontier paused.";
+      }} else if (info.directSignoff > 0 || info.inheritedSignoff > 0) {{
+        inspBlockers.className = "cb-insp-blockers cb-insp-signoff";
+        var parts = [];
+        if (info.directSignoff > 0) parts.push(info.directSignoff + " direct");
+        if (info.inheritedSignoff > 0) parts.push(info.inheritedSignoff + " inherited");
+        inspBlockers.textContent = "Human sign-off: " + parts.join(" · ") + " (agents unblocked)";
       }} else {{
         inspBlockers.className = "cb-insp-blockers muted";
         inspBlockers.textContent = "No active blockers.";
@@ -660,7 +1471,7 @@ pub fn render_graph_page(
         inspOpen.setAttribute("href", href);
         inspOpen.textContent = info.kind === "source" ? "Open source →" : "Open card →";
       }}
-      syncInspRef(info);
+      syncInspActions(info);
     }} else if (frontierOnly) {{
       nodeEls.forEach(function (el) {{
         var isF = el.classList.contains("is-frontier");
@@ -673,7 +1484,20 @@ pub fn render_graph_page(
       }});
       inspLegend.hidden = false;
       inspDetail.hidden = true;
-      syncInspRef(null);
+      syncInspActions(null);
+    }} else if (signoffOnly) {{
+      nodeEls.forEach(function (el) {{
+        var isS = el.classList.contains("is-signoff");
+        el.classList.remove("is-selected", "cone-up", "cone-down");
+        el.classList.toggle("is-dim", !isS);
+      }});
+      edgeEls.forEach(function (el) {{
+        el.classList.remove("is-lit");
+        el.classList.add("is-dim");
+      }});
+      inspLegend.hidden = false;
+      inspDetail.hidden = true;
+      syncInspActions(null);
     }} else {{
       nodeEls.forEach(function (el) {{
         el.classList.remove("is-selected", "cone-up", "cone-down", "is-dim");
@@ -683,7 +1507,114 @@ pub fn render_graph_page(
       }});
       inspLegend.hidden = false;
       inspDetail.hidden = true;
-      syncInspRef(null);
+      syncInspActions(null);
+    }}
+  }}
+
+  function openSignoffModal(url, heading) {{
+    if (!signoffModal || !modalBody) return;
+    modalMutated = false;
+    if (modalTitle) modalTitle.textContent = heading || "Human sign-off";
+    modalBody.innerHTML = '<div class="cb-modal-empty small muted">Loading sign-off items…</div>';
+    if (typeof signoffModal.showModal === "function") signoffModal.showModal();
+    fetch(url, {{ cache: "no-store" }})
+      .then(function (r) {{
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.text();
+      }})
+      .then(function (html) {{
+        modalBody.innerHTML = html;
+        if (typeof renderAutocrankMath === "function") renderAutocrankMath(modalBody);
+      }})
+      .catch(function () {{
+        modalBody.innerHTML = '<div class="cb-modal-empty small muted">Failed to load sign-off items.</div>';
+      }});
+  }}
+
+  function closeSignoffModal() {{
+    if (signoffModal && signoffModal.open) signoffModal.close();
+  }}
+
+  if (signoffModal) {{
+    if (modalClose) modalClose.addEventListener("click", closeSignoffModal);
+    signoffModal.addEventListener("click", function (ev) {{
+      if (ev.target === signoffModal) closeSignoffModal();
+    }});
+    signoffModal.addEventListener("close", function () {{
+      if (modalMutated) {{
+        modalMutated = false;
+        saveRestoreState();
+        window.location.reload();
+      }}
+    }});
+    if (modalBody) {{
+      modalBody.addEventListener("click", function (ev) {{
+        var vBtn = ev.target && ev.target.closest ? ev.target.closest("[data-cb-verify-url]") : null;
+        if (vBtn) {{
+          ev.preventDefault();
+          var vUrl = vBtn.getAttribute("data-cb-verify-url");
+          vBtn.disabled = true;
+          vBtn.textContent = "Verifying…";
+          var body = new URLSearchParams({{ csrf: DATA.csrf }}).toString();
+          fetch(vUrl, {{
+            method: "POST",
+            headers: {{
+              "Content-Type": "application/x-www-form-urlencoded",
+              "X-Autocrank-Csrf": DATA.csrf,
+              "Accept": "application/json"
+            }},
+            body: body
+          }})
+            .then(function (r) {{ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }})
+            .then(function () {{
+              modalMutated = true;
+              vBtn.textContent = "Verified ✓";
+              var row = vBtn.closest(".cb-modal-row");
+              if (row) {{
+                row.classList.add("is-verified");
+                var badge = row.querySelector(".cb-modal-status");
+                if (badge) {{ badge.className = "badge success cb-modal-status"; badge.textContent = "verified"; }}
+              }}
+            }})
+            .catch(function () {{
+              vBtn.disabled = false;
+              vBtn.textContent = "Retry verify";
+            }});
+          return;
+        }}
+        var cBtn = ev.target && ev.target.closest ? ev.target.closest("[data-cb-clear-suspect-url]") : null;
+        if (cBtn) {{
+          ev.preventDefault();
+          var cUrl = cBtn.getAttribute("data-cb-clear-suspect-url");
+          cBtn.disabled = true;
+          cBtn.textContent = "Clearing…";
+          var cBody = new URLSearchParams({{ csrf: DATA.csrf, suspect: "0" }}).toString();
+          fetch(cUrl, {{
+            method: "POST",
+            headers: {{
+              "Content-Type": "application/x-www-form-urlencoded",
+              "X-Autocrank-Csrf": DATA.csrf,
+              "Accept": "application/json"
+            }},
+            body: cBody
+          }})
+            .then(function (r) {{ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }})
+            .then(function () {{
+              modalMutated = true;
+              cBtn.textContent = "Cleared ✓";
+              var row = cBtn.closest(".cb-modal-row");
+              if (row) {{
+                row.classList.add("is-verified");
+                var badge = row.querySelector(".cb-modal-status");
+                if (badge) {{ badge.className = "badge muted cb-modal-status"; badge.textContent = "cleared"; }}
+              }}
+            }})
+            .catch(function () {{
+              cBtn.disabled = false;
+              cBtn.textContent = "Retry clear";
+            }});
+        }}
+      }});
     }}
   }}
 
@@ -697,8 +1628,13 @@ pub fn render_graph_page(
     }});
     el.addEventListener("click", function (ev) {{
       ev.stopPropagation();
-      if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.target && ev.target.closest && ev.target.closest("a.cb-card-link")) {{
+        if (ev.shiftKey) {{
+          ev.preventDefault();
+          var href = ev.target.closest("a.cb-card-link").getAttribute("href");
+          if (href) window.location = href;
+        }}
         return;
       }}
       ev.preventDefault();
@@ -762,7 +1698,7 @@ pub fn render_graph_page(
       if (!info || !info.canReferee || !info.cardKey || !DATA.liveRef) return;
       pinnedId = activeId;
       startingKey = info.cardKey;
-      syncInspRef(info);
+      syncInspActions(info);
       var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/run-referee";
       var body = new URLSearchParams({{ csrf: DATA.csrf, driver: inspDriver.value }}).toString();
       fetch(url, {{
@@ -811,8 +1747,27 @@ pub fn render_graph_page(
       }}
     }});
   }}
+  if (inspSignoffBtn) {{
+    inspSignoffBtn.addEventListener("click", function () {{
+      var activeId = pinnedId || hoveredId;
+      var info = activeId ? DATA.nodes[activeId] : null;
+      if (!info || info.kind !== "card") return;
+      pinnedId = activeId;
+      var url = "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/signoff-modal";
+      openSignoffModal(url, "Human sign-off — " + info.title);
+    }});
+  }}
+  if (signoffAllBtn) {{
+    signoffAllBtn.addEventListener("click", function () {{
+      openSignoffModal(DATA.signoffScopeUrl, "Human sign-off queue");
+    }});
+  }}
   if (frontierBtn) frontierBtn.addEventListener("click", function () {{
     frontierOnly = !frontierOnly;
+    if (frontierOnly) {{
+      signoffOnly = false;
+      if (signoffBtn) {{ signoffBtn.setAttribute("aria-pressed", "false"); signoffBtn.classList.remove("primary"); }}
+    }}
     pinnedId = null;
     frontierBtn.setAttribute("aria-pressed", frontierOnly ? "true" : "false");
     frontierBtn.classList.toggle("primary", frontierOnly);
@@ -820,6 +1775,23 @@ pub fn render_graph_page(
     if (frontierOnly) {{
       var fEls = nodeEls.filter(function (el) {{ return el.classList.contains("is-frontier"); }});
       if (fEls.length) fitNodeSubset(fEls, 1.0);
+    }} else {{
+      fitBoard();
+    }}
+  }});
+  if (signoffBtn) signoffBtn.addEventListener("click", function () {{
+    signoffOnly = !signoffOnly;
+    if (signoffOnly) {{
+      frontierOnly = false;
+      if (frontierBtn) {{ frontierBtn.setAttribute("aria-pressed", "false"); frontierBtn.classList.remove("primary"); }}
+    }}
+    pinnedId = null;
+    signoffBtn.setAttribute("aria-pressed", signoffOnly ? "true" : "false");
+    signoffBtn.classList.toggle("primary", signoffOnly);
+    renderHighlight();
+    if (signoffOnly) {{
+      var sEls = nodeEls.filter(function (el) {{ return el.classList.contains("is-signoff"); }});
+      if (sEls.length) fitNodeSubset(sEls, 1.0);
     }} else {{
       fitBoard();
     }}
@@ -858,19 +1830,56 @@ pub fn render_graph_page(
   if (sourcesBtn) sourcesBtn.addEventListener("click", function () {{
     showSources = !showSources;
     vp.setAttribute("data-show-sources", showSources ? "1" : "0");
+    vp.setAttribute("data-peek-sources", "0");
     sourcesBtn.setAttribute("aria-pressed", showSources ? "true" : "false");
     sourcesBtn.classList.toggle("primary", showSources);
     fitBoard();
   }});
 
+  function clearModifierPeeks() {{
+    vp.setAttribute("data-peek-sources", "0");
+    if (frontierPeek) {{
+      frontierPeek = false;
+      renderHighlight();
+    }}
+  }}
+
   document.addEventListener("keydown", function (ev) {{
+    if (signoffModal && signoffModal.open) return;
+    if (swarmModal && swarmModal.open) return;
     if (ev.target && /INPUT|TEXTAREA|SELECT/.test(ev.target.tagName)) return;
+    if (ev.key === "Shift" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {{
+      if (!showSources) vp.setAttribute("data-peek-sources", "1");
+      return;
+    }}
+    if (ev.key === "Control" && !ev.shiftKey && !ev.metaKey && !ev.altKey) {{
+      if (!ev.repeat && !frontierPeek) {{
+        frontierPeek = true;
+        renderHighlight();
+      }}
+      return;
+    }}
+    if (frontierPeek) {{
+      frontierPeek = false;
+      renderHighlight();
+    }}
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (ev.key === "Escape" && pinnedId) {{ pinnedId = null; hoveredId = null; renderHighlight(); }}
     else if (ev.key === "0") {{ fitBoard(); }}
     else if (ev.key === "/") {{ if (findInput) {{ ev.preventDefault(); findInput.focus(); findInput.select(); }} }}
     else if (ev.key === "f" || ev.key === "F") {{ if (frontierBtn) frontierBtn.click(); }}
+    else if (ev.key === "v" || ev.key === "V") {{ if (signoffBtn) signoffBtn.click(); }}
     else if (ev.key === "s" || ev.key === "S") {{ if (sourcesBtn) sourcesBtn.click(); }}
   }});
+  document.addEventListener("keyup", function (ev) {{
+    if (ev.key === "Shift") {{
+      vp.setAttribute("data-peek-sources", "0");
+    }} else if (ev.key === "Control" && frontierPeek) {{
+      frontierPeek = false;
+      renderHighlight();
+    }}
+  }});
+  window.addEventListener("blur", clearModifierPeeks);
 
   fitBoard();
   try {{
@@ -893,11 +1902,368 @@ pub fn render_graph_page(
         frontierBtn.setAttribute("aria-pressed", "true");
         frontierBtn.classList.add("primary");
         renderHighlight();
+      }} else if (st && st.signoffOnly && signoffBtn) {{
+        signoffOnly = true;
+        signoffBtn.setAttribute("aria-pressed", "true");
+        signoffBtn.classList.add("primary");
+        renderHighlight();
       }}
     }}
   }} catch (e) {{}}
+  // ---- Single-wave Swarm the Frontier UI controller ----
+  var swarmBtn = document.getElementById("cb-swarm-btn");
+  var swarmModal = document.getElementById("cb-swarm-modal");
+  var swarmModalClose = document.getElementById("cb-swarm-modal-close");
+  var swarmCancelModal = document.getElementById("cb-swarm-cancel-modal");
+  var swarmForm = document.getElementById("cb-swarm-form");
+  var swarmLaunchBtn = document.getElementById("cb-swarm-launch-btn");
+  var swarmErr = document.getElementById("cb-swarm-err");
+  var swarmDrawer = document.getElementById("cb-swarm-drawer");
+  var swarmStatusLbl = document.getElementById("cb-swarm-status-lbl");
+  var swarmChips = document.getElementById("cb-swarm-chips");
+  var swarmCancelRunBtn = document.getElementById("cb-swarm-cancel-run");
+  var swarmRefreshBtn = document.getElementById("cb-swarm-refresh-btn");
+  var swarmDismissBtn = document.getElementById("cb-swarm-dismiss-btn");
+  var swarmLogPane = document.getElementById("cb-swarm-log-pane");
+  var swarmLogCard = document.getElementById("cb-swarm-log-card");
+  var swarmLogSummary = document.getElementById("cb-swarm-log-summary");
+  var swarmLandBtn = document.getElementById("cb-swarm-land-btn");
+  var swarmDiscardBtn = document.getElementById("cb-swarm-discard-btn");
+  var swarmLogClose = document.getElementById("cb-swarm-log-close");
+  var swarmLogPre = document.getElementById("cb-swarm-log");
+
+  var swarmRun = DATA.swarmRun || null;
+  var swarmPollTimer = null;
+  var swarmSelectedKey = null;
+  var swarmEs = null;
+  var swarmWasActive = !!(swarmRun && swarmRun.active);
+
+  var SWARM_PHASE_LBL = {{
+    queued: "Queued",
+    falsifying: "Falsifying",
+    developing: "Developing",
+    checking: "Checking",
+    refereeing: "Refereeing",
+    passed: "Passed",
+    landed: "Landed",
+    gap: "Gap",
+    falsified: "Falsified",
+    conflict: "Conflict",
+    failed: "Failed",
+    cancelled: "Cancelled"
+  }};
+  function swarmPhaseTone(phase) {{
+    if (phase === "landed" || phase === "passed") return "success";
+    if (phase === "gap" || phase === "conflict") return "warning";
+    if (phase === "falsified" || phase === "failed") return "error";
+    if (phase === "cancelled" || phase === "queued") return "muted";
+    return "primary";
+  }}
+  function isSwarmPhaseActive(phase) {{
+    return phase === "queued" || phase === "falsifying" || phase === "developing" || phase === "checking" || phase === "refereeing";
+  }}
+
+  function closeSwarmStream() {{
+    if (swarmEs) {{
+      try {{ swarmEs.close(); }} catch (_) {{}}
+      swarmEs = null;
+    }}
+  }}
+
+  function openSwarmLog(cardObj) {{
+    if (!swarmRun || !cardObj || !swarmLogPane || !swarmLogPre) return;
+    var same = swarmSelectedKey === cardObj.key && !swarmLogPane.hidden && swarmEs;
+    swarmSelectedKey = cardObj.key;
+    swarmLogPane.hidden = false;
+    if (swarmLogCard) swarmLogCard.textContent = cardObj.title + " (" + cardObj.key + ")";
+    if (swarmLogSummary) {{
+      var lbl = SWARM_PHASE_LBL[cardObj.phase] || cardObj.phase;
+      swarmLogSummary.textContent = lbl + (cardObj.summary ? " · " + cardObj.summary : "");
+    }}
+    if (swarmLandBtn) swarmLandBtn.hidden = !cardObj.can_land;
+    if (swarmDiscardBtn) swarmDiscardBtn.hidden = !cardObj.can_discard;
+    if (!same) {{
+      closeSwarmStream();
+      swarmLogPre.textContent = "";
+      var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/stream/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
+      swarmEs = new EventSource(url);
+      swarmEs.onmessage = function (ev) {{
+        swarmLogPre.textContent += ev.data + "\n";
+        swarmLogPre.scrollTop = swarmLogPre.scrollHeight;
+      }};
+      swarmEs.onerror = function () {{ closeSwarmStream(); }};
+    }}
+  }}
+
+  function renderSwarmState(run) {{
+    swarmRun = run;
+    Object.keys(cardElByKey).forEach(function (ck) {{
+      var el = cardElByKey[ck];
+      el.classList.remove("is-swarm-active");
+      var pill = el.querySelector(".cb-swarm-pill");
+      if (pill) {{ pill.hidden = true; pill.textContent = ""; pill.className = "cb-swarm-pill"; }}
+    }});
+
+    if (!swarmDrawer) return;
+    if (!run || !run.cards || !run.cards.length) {{
+      swarmDrawer.hidden = true;
+      closeSwarmStream();
+      return;
+    }}
+    swarmDrawer.hidden = false;
+
+    var doneCt = 0, landedCt = 0, gapCt = 0;
+    var selectedCardObj = null;
+    if (swarmChips) swarmChips.innerHTML = "";
+    run.cards.forEach(function (c) {{
+      var active = isSwarmPhaseActive(c.phase);
+      if (!active) doneCt++;
+      if (c.phase === "landed") landedCt++;
+      if (c.phase === "gap" || c.phase === "conflict") gapCt++;
+      if (c.key === swarmSelectedKey) selectedCardObj = c;
+
+      var tone = swarmPhaseTone(c.phase);
+      var lbl = SWARM_PHASE_LBL[c.phase] || c.phase;
+      var el = cardElByKey[c.key];
+      if (el) {{
+        el.classList.toggle("is-swarm-active", active);
+        var pill = el.querySelector(".cb-swarm-pill");
+        if (pill) {{
+          pill.hidden = false;
+          pill.className = "cb-swarm-pill tone-" + tone;
+          pill.textContent = active && c.step > 0 ? (lbl + " " + c.step + "/" + c.max_steps) : lbl;
+        }}
+      }}
+      if (swarmChips) {{
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cb-swarm-chip tone-" + tone + (c.key === swarmSelectedKey ? " active" : "");
+        btn.setAttribute("title", c.title + (c.summary ? " — " + c.summary : ""));
+        btn.textContent = c.card + " · " + lbl;
+        btn.addEventListener("click", function () {{
+          openSwarmLog(c);
+          renderSwarmState(swarmRun);
+        }});
+        swarmChips.appendChild(btn);
+      }}
+    }});
+
+    if (swarmStatusLbl) {{
+      if (run.active) {{
+        swarmStatusLbl.textContent = "Swarm active · " + doneCt + "/" + run.cards.length + " done";
+      }} else {{
+        var parts = [];
+        if (landedCt > 0) parts.push(landedCt + " landed");
+        if (gapCt > 0) parts.push(gapCt + " need attention");
+        if (!parts.length) parts.push(doneCt + "/" + run.cards.length + " finished");
+        swarmStatusLbl.textContent = "Swarm finished · " + parts.join(", ");
+      }}
+    }}
+    if (swarmCancelRunBtn) swarmCancelRunBtn.hidden = !run.active;
+    if (swarmRefreshBtn) swarmRefreshBtn.hidden = run.active;
+    if (swarmDismissBtn) swarmDismissBtn.hidden = run.active;
+    if (swarmBtn) swarmBtn.disabled = !!run.active;
+
+    if (selectedCardObj && swarmLogPane && !swarmLogPane.hidden) {{
+      if (swarmLogSummary) {{
+        var slbl = SWARM_PHASE_LBL[selectedCardObj.phase] || selectedCardObj.phase;
+        swarmLogSummary.textContent = slbl + (selectedCardObj.summary ? " · " + selectedCardObj.summary : "");
+      }}
+      if (swarmLandBtn) swarmLandBtn.hidden = !selectedCardObj.can_land;
+      if (swarmDiscardBtn) swarmDiscardBtn.hidden = !selectedCardObj.can_discard;
+    }}
+  }}
+
+  function scheduleSwarmPoll() {{
+    if (!DATA.liveRef) return;
+    if (swarmPollTimer) {{ clearTimeout(swarmPollTimer); swarmPollTimer = null; }}
+    if (swarmRun && swarmRun.active) {{
+      swarmPollTimer = setTimeout(pollSwarmStatus, 2000);
+    }}
+  }}
+
+  function pollSwarmStatus() {{
+    if (!DATA.liveRef) return;
+    if (document.hidden) {{ scheduleSwarmPoll(); return; }}
+    fetch("/api/swarm/status", {{ headers: {{ "Accept": "application/json" }}, cache: "no-store" }})
+      .then(function (r) {{ return r.ok ? r.json() : null; }})
+      .then(function (data) {{
+        if (!data) return;
+        var next = data.run || null;
+        var justFinished = swarmWasActive && next && !next.active;
+        swarmWasActive = !!(next && next.active);
+        renderSwarmState(next);
+        if (justFinished && next.cards && next.cards.some(function (c) {{ return c.phase === "landed"; }})) {{
+          if (!(signoffModal && signoffModal.open) && !(swarmModal && swarmModal.open)) {{
+            saveRestoreState();
+            window.location.reload();
+            return;
+          }}
+        }}
+      }})
+      .catch(function () {{}})
+      .finally(scheduleSwarmPoll);
+  }}
+
+  if (swarmBtn && swarmModal) {{
+    swarmBtn.addEventListener("click", function () {{
+      if (swarmErr) swarmErr.hidden = true;
+      if (typeof swarmModal.showModal === "function") swarmModal.showModal();
+    }});
+    if (swarmModalClose) swarmModalClose.addEventListener("click", function () {{ swarmModal.close(); }});
+    if (swarmCancelModal) swarmCancelModal.addEventListener("click", function () {{ swarmModal.close(); }});
+    swarmModal.addEventListener("click", function (ev) {{
+      if (ev.target === swarmModal) swarmModal.close();
+    }});
+  }}
+  if (swarmForm) {{
+    swarmForm.addEventListener("submit", function (ev) {{
+      ev.preventDefault();
+      var checked = Array.from(swarmForm.querySelectorAll("input[name='swarm_target']:checked")).map(function (cb) {{
+        var parts = cb.value.split("/");
+        return {{ thread: parts[0], card: parts.slice(1).join("/") }};
+      }});
+      if (!checked.length) {{
+        if (swarmErr) {{ swarmErr.textContent = "Select at least one frontier claim."; swarmErr.hidden = false; }}
+        return;
+      }}
+      if (swarmErr) swarmErr.hidden = true;
+      if (swarmLaunchBtn) {{ swarmLaunchBtn.disabled = true; swarmLaunchBtn.textContent = "Launching…"; }}
+      var payload = {{
+        targets: checked,
+        dev_driver: document.getElementById("cb-swarm-dev").value,
+        referee_driver: document.getElementById("cb-swarm-ref").value,
+        dev_effort: document.getElementById("cb-swarm-dev-eff").value,
+        referee_effort: document.getElementById("cb-swarm-ref-eff").value,
+        max_steps: parseInt(document.getElementById("cb-swarm-steps").value, 10) || 3,
+        concurrency: parseInt(document.getElementById("cb-swarm-conc").value, 10) || 3,
+        auto_land: !!document.getElementById("cb-swarm-autoland").checked
+      }};
+      fetch("/api/swarm/start", {{
+        method: "POST",
+        headers: {{
+          "Content-Type": "application/json",
+          "X-Autocrank-Csrf": DATA.csrf
+        }},
+        body: JSON.stringify(payload)
+      }})
+        .then(function (r) {{
+          return r.json().then(function (j) {{ return {{ ok: r.ok, body: j }}; }});
+        }})
+        .then(function (res) {{
+          if (swarmLaunchBtn) {{ swarmLaunchBtn.disabled = false; swarmLaunchBtn.textContent = "Launch swarm"; }}
+          if (!res.ok) {{
+            if (swarmErr) {{ swarmErr.textContent = (res.body && res.body.error) || "Failed to start swarm."; swarmErr.hidden = false; }}
+            return;
+          }}
+          if (swarmModal && swarmModal.open) swarmModal.close();
+          swarmWasActive = true;
+          renderSwarmState(res.body);
+          if (res.body && res.body.cards && res.body.cards.length) {{
+            openSwarmLog(res.body.cards[0]);
+            renderSwarmState(res.body);
+          }}
+          scheduleSwarmPoll();
+        }})
+        .catch(function (err) {{
+          if (swarmLaunchBtn) {{ swarmLaunchBtn.disabled = false; swarmLaunchBtn.textContent = "Launch swarm"; }}
+          if (swarmErr) {{ swarmErr.textContent = "Launch failed: " + err; swarmErr.hidden = false; }}
+        }});
+    }});
+  }}
+  if (swarmCancelRunBtn) {{
+    swarmCancelRunBtn.addEventListener("click", function () {{
+      if (!swarmRun) return;
+      swarmCancelRunBtn.disabled = true;
+      fetch("/api/swarm/" + encodeURIComponent(swarmRun.id) + "/cancel", {{
+        method: "POST",
+        headers: {{ "X-Autocrank-Csrf": DATA.csrf }}
+      }})
+        .then(function (r) {{ return r.ok ? r.json() : null; }})
+        .then(function (next) {{
+          swarmCancelRunBtn.disabled = false;
+          if (next) renderSwarmState(next);
+        }})
+        .catch(function () {{ swarmCancelRunBtn.disabled = false; }});
+    }});
+  }}
+  if (swarmRefreshBtn) {{
+    swarmRefreshBtn.addEventListener("click", function () {{
+      saveRestoreState();
+      window.location.reload();
+    }});
+  }}
+  if (swarmDismissBtn) {{
+    swarmDismissBtn.addEventListener("click", function () {{
+      fetch("/api/swarm/dismiss", {{
+        method: "POST",
+        headers: {{ "X-Autocrank-Csrf": DATA.csrf }}
+      }})
+        .then(function () {{
+          swarmSelectedKey = null;
+          if (swarmLogPane) swarmLogPane.hidden = true;
+          renderSwarmState(null);
+        }})
+        .catch(function () {{}});
+    }});
+  }}
+  if (swarmLogClose && swarmLogPane) {{
+    swarmLogClose.addEventListener("click", function () {{
+      swarmLogPane.hidden = true;
+      closeSwarmStream();
+      renderSwarmState(swarmRun);
+    }});
+  }}
+  if (swarmLandBtn) {{
+    swarmLandBtn.addEventListener("click", function () {{
+      if (!swarmRun || !swarmSelectedKey) return;
+      var cardObj = swarmRun.cards.find(function (c) {{ return c.key === swarmSelectedKey; }});
+      if (!cardObj) return;
+      swarmLandBtn.disabled = true;
+      swarmLandBtn.textContent = "Landing…";
+      var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/land/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
+      fetch(url, {{ method: "POST", headers: {{ "X-Autocrank-Csrf": DATA.csrf }} }})
+        .then(function (r) {{ return r.json().then(function (j) {{ return {{ ok: r.ok, body: j }}; }}); }})
+        .then(function (res) {{
+          swarmLandBtn.disabled = false;
+          swarmLandBtn.textContent = "Land branch";
+          if (res.ok) {{
+            renderSwarmState(res.body);
+            saveRestoreState();
+            window.location.reload();
+          }} else if (res.body && res.body.run) {{
+            renderSwarmState(res.body.run);
+          }}
+        }})
+        .catch(function () {{
+          swarmLandBtn.disabled = false;
+          swarmLandBtn.textContent = "Land branch";
+        }});
+    }});
+  }}
+  if (swarmDiscardBtn) {{
+    swarmDiscardBtn.addEventListener("click", function () {{
+      if (!swarmRun || !swarmSelectedKey) return;
+      var cardObj = swarmRun.cards.find(function (c) {{ return c.key === swarmSelectedKey; }});
+      if (!cardObj) return;
+      swarmDiscardBtn.disabled = true;
+      var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/discard/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
+      fetch(url, {{ method: "POST", headers: {{ "X-Autocrank-Csrf": DATA.csrf }} }})
+        .then(function (r) {{ return r.ok ? r.json() : null; }})
+        .then(function (next) {{
+          swarmDiscardBtn.disabled = false;
+          if (next) renderSwarmState(next);
+        }})
+        .catch(function () {{ swarmDiscardBtn.disabled = false; }});
+    }});
+  }}
+
   syncRefLights();
   scheduleRefPoll();
+  if (swarmRun) {{
+    renderSwarmState(swarmRun);
+    scheduleSwarmPoll();
+  }}
   window.addEventListener("resize", fitBoard);
 }})();
 </script>"##,

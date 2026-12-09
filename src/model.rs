@@ -249,6 +249,35 @@ pub struct LibraryIndex {
     pub sources: BTreeMap<String, LibrarySource>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExcerptVerifyMethod {
+    HumanVerified,
+    OpenedTexExact,
+}
+
+impl ExcerptVerifyMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HumanVerified => "human_verified",
+            Self::OpenedTexExact => "opened_tex_exact",
+        }
+    }
+}
+
+/// Content-bound verification receipt stored in `.evidence/_excerpts/<source>/<slug>.json`.
+/// Any edit to `verbatim_body` changes `body_hash` and immediately invalidates verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExcerptVerifyReceipt {
+    pub source_id: String,
+    pub excerpt_slug: String,
+    /// SHA-256 of `canonicalize_text(&doc.verbatim_body)` at verification time.
+    pub body_hash: String,
+    pub method: ExcerptVerifyMethod,
+    pub verified_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExcerptFrontmatter {
     pub title: String,
@@ -258,13 +287,31 @@ pub struct ExcerptFrontmatter {
     pub page_start: Option<u32>,
     #[serde(default)]
     pub status: ExcerptStatus,
+    /// Active human red flag indicating doubt about this external result.
+    /// Excluded from `merkle_hash`; pauses downstream Frontier/Swarm until cleared by a human.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suspect: bool,
+    /// Excerpt-to-excerpt context links inside `library/` (`"other-slug"` in the same source
+    /// or `"other-source#slug"`). Hashed transitively into citing cards and inlined into blind referees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<String>,
+    /// Workspace-root shared `conventions.toml` keys translating notation in this excerpt.
+    /// Hashed into citing cards and inlined (with `source_notation`) into blind referees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conventions: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ExcerptDoc {
     pub raw_text: String,
     pub frontmatter: ExcerptFrontmatter,
+    /// Full markdown body after frontmatter (verbatim statement + optional `## Notes`).
     pub body: String,
+    /// Verbatim statement (everything before top-level `## Notes`). Hashed into citing cards,
+    /// checked against `.evidence/_excerpts/` receipts, matched against `OpenedTex`, and sent to referees.
+    pub verbatim_body: String,
+    /// Optional unhashed `## Notes` section (shown to humans/dev agents, hidden from blind referees).
+    pub notes_section: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,6 +480,10 @@ impl std::fmt::Display for CardKind {
 
 fn is_default_card_kind(k: &CardKind) -> bool {
     *k == CardKind::Claim
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Scope of a bound check script or formal target.
@@ -842,15 +893,26 @@ impl EvidenceFile {
         }
     }
 
-    /// Record a new referee pass. Independent passes on the same `claim_hash` are preserved
-    /// and aggregated conservatively (`FAIL > GAP > PASS`, breaking ties by latest `recorded_at`)
-    /// so a second opinion can catch missed defects and never erases an unresolved `GAP`/`FAIL`
-    /// on an unchanged proof revision. Editing the card starts a fresh pass list for the new hash.
+    /// Record a new referee pass. Independent passes on the same logical revision (`claim_hash`
+    /// or its read-time `legacy_hash`) are preserved and aggregated conservatively
+    /// (`FAIL > GAP > PASS`, breaking ties by latest `recorded_at`) so a second opinion can catch
+    /// missed defects and never erases an unresolved `GAP`/`FAIL` on an unchanged proof revision.
+    #[cfg(test)]
     pub fn record_referee_pass(&mut self, rec: RefereeRecord) {
+        self.record_referee_pass_with_legacy(rec, None);
+    }
+
+    pub fn record_referee_pass_with_legacy(
+        &mut self,
+        rec: RefereeRecord,
+        legacy_hash: Option<&str>,
+    ) {
         let mut passes: Vec<RefereeRecord> = self
             .all_referee_passes()
             .into_iter()
-            .filter(|p| p.claim_hash == rec.claim_hash)
+            .filter(|p| {
+                p.claim_hash == rec.claim_hash || legacy_hash.is_some_and(|lh| p.claim_hash == lh)
+            })
             .cloned()
             .collect();
 
@@ -895,6 +957,36 @@ pub enum EpistemicState {
     Example,
 }
 
+/// Ownership and frontier-blocking semantics of a taint attached to a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaintCategory {
+    /// Agent-actionable structural or proof defect (blocks frontier & enters Frontier).
+    Structural,
+    /// Active human red flag on a cited library `SRC` excerpt (pauses downstream Frontier/Swarm;
+    /// owned by human in Sign-off queue, never enters agent Frontier).
+    SuspectSource,
+    /// Passive human paperwork (draft / ocr_unverified excerpt, tampered verified excerpt, or
+    /// ScannedPdf without verified excerpt). Does NOT block agent Frontier/Swarm; owned by human
+    /// in Sign-off queue.
+    HumanSignoff,
+    /// Informational provenance caveat (unrefereed_preprint, recalled_unverified, abstract_only).
+    Caveat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaintEntry {
+    pub category: TaintCategory,
+    pub message: String,
+    pub direct: bool,
+    /// Upstream `thread/card` slug that originally introduced this taint when `direct == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// `(source_id, excerpt_slug)` when this taint refers to a specific library excerpt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt_ref: Option<(String, String)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BadgeTone {
@@ -908,6 +1000,10 @@ pub enum BadgeTone {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DerivedClaimState {
     pub merkle_hash: String,
+    /// Backward-compatible legacy Merkle hash computed with the old `|EX:<status>:<body>` format,
+    /// populated only when it differs from `merkle_hash` (i.e. an unverified excerpt is in scope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_merkle_hash: Option<String>,
     pub short_hash: String,
     pub statement_hash: String,
     pub kind: CardKind,
@@ -916,6 +1012,8 @@ pub struct DerivedClaimState {
     pub tone: BadgeTone,
     pub is_clean_green: bool,
     pub taints: Vec<String>,
+    #[serde(default)]
+    pub taint_entries: Vec<TaintEntry>,
     pub diagnostics: Vec<String>,
     pub referee_current: bool,
     pub referee_stale: bool,
@@ -928,6 +1026,49 @@ pub struct DerivedClaimState {
     pub statement_locked: bool,
     pub statement_lock_broken: bool,
     pub check_modified_since_referee: bool,
+}
+
+impl DerivedClaimState {
+    pub fn matches_receipt_hash(&self, rec_hash: &str) -> bool {
+        rec_hash == self.merkle_hash || self.legacy_merkle_hash.as_deref() == Some(rec_hash)
+    }
+
+    pub fn has_structural_taint(&self) -> bool {
+        self.taint_entries
+            .iter()
+            .any(|t| t.category == TaintCategory::Structural)
+    }
+
+    pub fn has_suspect_taint(&self) -> bool {
+        self.taint_entries
+            .iter()
+            .any(|t| t.category == TaintCategory::SuspectSource)
+    }
+
+    pub fn has_blocking_taint(&self) -> bool {
+        self.has_structural_taint() || self.has_suspect_taint()
+    }
+
+    #[cfg(test)]
+    pub fn has_human_signoff_taint(&self) -> bool {
+        self.taint_entries
+            .iter()
+            .any(|t| t.category == TaintCategory::HumanSignoff)
+    }
+
+    pub fn direct_human_signoff_count(&self) -> usize {
+        self.taint_entries
+            .iter()
+            .filter(|t| t.category == TaintCategory::HumanSignoff && t.direct)
+            .count()
+    }
+
+    pub fn inherited_human_signoff_count(&self) -> usize {
+        self.taint_entries
+            .iter()
+            .filter(|t| t.category == TaintCategory::HumanSignoff && !t.direct)
+            .count()
+    }
 }
 
 #[cfg(test)]
@@ -1037,5 +1178,25 @@ mod tests {
         assert_eq!(ev.referee.as_ref().unwrap().verdict, RefereeVerdict::Pass);
         assert_eq!(ev.referee.as_ref().unwrap().claim_hash, "def5678");
         assert!(ev.referee_passes.is_empty());
+
+        // Legacy-hash FAIL is NEVER erased by a PASS stamped on canonical hash for the same revision
+        let mut ev_leg = EvidenceFile::default();
+        let mut fail_leg = mk_rec(
+            RefereeVerdict::Fail,
+            "driver:claude-code",
+            "Counterexample.",
+        );
+        fail_leg.claim_hash = "legacy_h1".into();
+        fail_leg.recorded_at = t0;
+        ev_leg.record_referee_pass(fail_leg);
+        let mut pass_canon = mk_rec(RefereeVerdict::Pass, "driver:codex-cli", "Looks ok.");
+        pass_canon.claim_hash = "canon_h1".into();
+        pass_canon.recorded_at = t0 + chrono::Duration::seconds(5);
+        ev_leg.record_referee_pass_with_legacy(pass_canon, Some("legacy_h1"));
+        assert_eq!(
+            ev_leg.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Fail
+        );
+        assert_eq!(ev_leg.referee_passes.len(), 2);
     }
 }

@@ -292,7 +292,7 @@ pub fn page_shell(
       try {{
         var saved = sessionStorage.getItem("autocrank_rr_tab");
         if (saved && document.querySelector(".rr-panel[data-rr-panel='" + saved + "']")) {{
-          if (!(cardKind === "definition" && saved === "audit" && defTab !== "audit")) {{
+          if (!((cardKind === "definition" || cardKind === "reference") && saved === "audit" && defTab !== "audit")) {{
             chosen = saved;
           }}
         }}
@@ -643,6 +643,7 @@ pub(super) fn render_left_rail(
         let st = &eval.states[id];
         let is_act = active_claim == Some(id.as_str());
         let act_cls = if is_act { " active" } else { "" };
+        let ref_cls = "";
         let claim_href = if mode.is_static_export() {
             format!("/t/{slug}/c/{cid}", cid = escape_html(id))
         } else {
@@ -669,7 +670,7 @@ pub(super) fn render_left_rail(
             ""
         };
         claim_items.push_str(&format!(
-            r#"<a href="{claim_href}" class="rail-item{act_cls}">
+            r#"<a href="{claim_href}" class="rail-item{act_cls}{ref_cls}">
   <div class="rail-item-title">{rank_tag}{kind_tag}{title}</div>
   <div class="rail-item-meta">
     <span class="badge {bcls}">{label}</span>

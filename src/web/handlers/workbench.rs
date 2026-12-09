@@ -120,10 +120,16 @@ pub async fn thread_graph_handler(
     } else {
         Some(snapshot_active_referees(&state))
     };
+    let swarm_snap = if state.mode.is_read_only() {
+        None
+    } else {
+        state.swarm.snapshot()
+    };
     let live = match (drivers.as_ref(), active_refs.as_ref()) {
         (Some(d), Some(r)) => Some(views::GraphLiveControls {
             drivers: d,
             active_referees: r,
+            swarm_snapshot: swarm_snap.as_ref(),
         }),
         _ => None,
     };
@@ -155,10 +161,16 @@ pub async fn workspace_graph_handler(
     } else {
         Some(snapshot_active_referees(&state))
     };
+    let swarm_snap = if state.mode.is_read_only() {
+        None
+    } else {
+        state.swarm.snapshot()
+    };
     let live = match (drivers.as_ref(), active_refs.as_ref()) {
         (Some(d), Some(r)) => Some(views::GraphLiveControls {
             drivers: d,
             active_referees: r,
+            swarm_snapshot: swarm_snap.as_ref(),
         }),
         _ => None,
     };
@@ -168,6 +180,67 @@ pub async fn workspace_graph_handler(
         &ws_eval,
         crate::graph::GraphScope::Workspace,
         live,
+        state.mode,
+        &state.csrf_token,
+    );
+    Ok(Html(html).into_response())
+}
+
+pub async fn card_signoff_modal_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
+    }
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
+    if !td.claims.contains_key(&claim) {
+        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
+    }
+    let ws_eval = evaluate_workspace(&ws);
+    let html = views::render_signoff_modal_fragment(
+        &ws,
+        &ws_eval,
+        views::SignoffModalScope::Card {
+            thread: &thread,
+            card: &claim,
+        },
+        state.mode,
+        &state.csrf_token,
+    );
+    Ok(Html(html).into_response())
+}
+
+pub async fn thread_signoff_modal_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread): AxPath<String>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&thread) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
+    }
+    let ws = load_ws(&state)?;
+    let _td = require_thread(&ws, &thread)?;
+    let ws_eval = evaluate_workspace(&ws);
+    let html = views::render_signoff_modal_fragment(
+        &ws,
+        &ws_eval,
+        views::SignoffModalScope::Thread(&thread),
+        state.mode,
+        &state.csrf_token,
+    );
+    Ok(Html(html).into_response())
+}
+
+pub async fn workspace_signoff_modal_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, Response> {
+    let ws = load_ws(&state)?;
+    let ws_eval = evaluate_workspace(&ws);
+    let html = views::render_signoff_modal_fragment(
+        &ws,
+        &ws_eval,
+        views::SignoffModalScope::Workspace,
         state.mode,
         &state.csrf_token,
     );
@@ -575,17 +648,20 @@ pub async fn run_referee_handler(
             let _guard = state_bg.evidence_lock.lock().await;
             if let Some(st) = eval_pre.states.get(&claim_bg) {
                 let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
-                ev.record_referee_pass(RefereeRecord {
-                    verdict: RefereeVerdict::Gap,
-                    claim_hash: st.merkle_hash.clone(),
-                    reviewer: "precheck:deterministic".into(),
-                    driver: None,
-                    model: None,
-                    effort: None,
-                    notes,
-                    recorded_at: Utc::now(),
-                    check_file_hashes: check_hashes_pre,
-                });
+                ev.record_referee_pass_with_legacy(
+                    RefereeRecord {
+                        verdict: RefereeVerdict::Gap,
+                        claim_hash: st.merkle_hash.clone(),
+                        reviewer: "precheck:deterministic".into(),
+                        driver: None,
+                        model: None,
+                        effort: None,
+                        notes,
+                        recorded_at: Utc::now(),
+                        check_file_hashes: check_hashes_pre,
+                    },
+                    st.legacy_merkle_hash.as_deref(),
+                );
                 if let Err(e) = ws.save_evidence(&thread_bg, &claim_bg, &ev) {
                     append_job_line(&state_bg, &jid_bg, format!("[error] save evidence: {e:#}"));
                     return;
@@ -678,18 +754,25 @@ pub async fn run_referee_handler(
                         .states
                         .get(&claim_bg)
                         .is_some_and(|st| st.merkle_hash != prompt_merkle_hash);
+                    let legacy_now = eval
+                        .states
+                        .get(&claim_bg)
+                        .and_then(|st| st.legacy_merkle_hash.as_deref());
                     let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
-                    ev.record_referee_pass(RefereeRecord {
-                        verdict,
-                        claim_hash: prompt_merkle_hash.clone(),
-                        reviewer: format!("driver:{driver_bg}"),
-                        driver: Some(driver_bg.clone()),
-                        model: inv.model.clone().or_else(|| model_bg.clone()),
-                        effort: Some(eff_level.as_str().to_string()),
-                        notes: notes.clone(),
-                        recorded_at: Utc::now(),
-                        check_file_hashes: check_hashes_pre,
-                    });
+                    ev.record_referee_pass_with_legacy(
+                        RefereeRecord {
+                            verdict,
+                            claim_hash: prompt_merkle_hash.clone(),
+                            reviewer: format!("driver:{driver_bg}"),
+                            driver: Some(driver_bg.clone()),
+                            model: inv.model.clone().or_else(|| model_bg.clone()),
+                            effort: Some(eff_level.as_str().to_string()),
+                            notes: notes.clone(),
+                            recorded_at: Utc::now(),
+                            check_file_hashes: check_hashes_pre,
+                        },
+                        legacy_now,
+                    );
                     if let Err(e) = ws_now.save_evidence(&thread_bg, &claim_bg, &ev) {
                         append_job_line(
                             &state_bg,
@@ -975,17 +1058,20 @@ pub async fn record_referee_handler(
     let claim_hash = eval.states[&claim].merkle_hash.clone();
     let check_file_hashes = current_check_file_hashes(td, doc);
     let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-    ev.record_referee_pass(RefereeRecord {
-        verdict,
-        claim_hash,
-        reviewer: form.reviewer.trim().to_string(),
-        driver: None,
-        model: None,
-        effort: None,
-        notes,
-        recorded_at: Utc::now(),
-        check_file_hashes,
-    });
+    ev.record_referee_pass_with_legacy(
+        RefereeRecord {
+            verdict,
+            claim_hash,
+            reviewer: form.reviewer.trim().to_string(),
+            driver: None,
+            model: None,
+            effort: None,
+            notes,
+            recorded_at: Utc::now(),
+            check_file_hashes,
+        },
+        eval.states[&claim].legacy_merkle_hash.as_deref(),
+    );
     ws.save_evidence(&thread, &claim, &ev)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
     Ok(Redirect::to(&format!(
@@ -1016,6 +1102,19 @@ pub async fn verify_claim_handler(
     let _guard = state.evidence_lock.lock().await;
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
+    let Some(doc) = td.claims.get(&claim) else {
+        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
+    };
+    if doc.frontmatter.kind != CardKind::Claim {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Card `{thread}/{claim}` is `{}` — only `claim` cards can be human-verified.",
+                doc.frontmatter.kind.label()
+            ),
+        )
+            .into_response());
+    }
     let ws_eval = evaluate_workspace(&ws);
     let eval = &ws_eval.threads[&thread];
     let Some(st) = eval.states.get(&claim) else {
@@ -1029,7 +1128,7 @@ pub async fn verify_claim_handler(
     let cur_ref = ev
         .referee
         .as_ref()
-        .filter(|r| r.claim_hash == st.merkle_hash);
+        .filter(|r| st.matches_receipt_hash(&r.claim_hash));
     let waived_referee_gap_hash = if waive_gap {
         match cur_ref {
             Some(r) if r.verdict == RefereeVerdict::Fail => {

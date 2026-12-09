@@ -1,5 +1,7 @@
 use crate::library::parse_source_ref;
-use crate::merkle::{CardKey, WorkspaceEvaluation, compute_next_frontier, parse_card_ref};
+use crate::merkle::{
+    CardKey, WorkspaceEvaluation, compute_next_frontier, compute_signoff_queue, parse_card_ref,
+};
 use crate::model::*;
 use crate::workspace::Workspace;
 use serde::Serialize;
@@ -66,8 +68,16 @@ pub struct GraphNode {
     pub check_modified_since_referee: bool,
     /// True when the current unchanged revision already has a GAP or FAIL referee verdict.
     pub has_unchanged_ref_block: bool,
+    /// True when this is a Layer -1 `SRC` excerpt explicitly flagged `suspect = true`.
+    pub is_suspect: bool,
+    /// True when this card still needs agent proof/referee work (not already refereed/clean).
+    pub needs_proof_work: bool,
     pub frontier_rank: Option<usize>,
     pub frontier_action: Option<String>,
+    pub signoff_rank: Option<usize>,
+    pub direct_signoff_count: usize,
+    pub inherited_signoff_count: usize,
+    /// Structural / proof / suspect blockers ONLY (excludes passive human sign-off excerpts & caveats).
     pub blockers: Vec<String>,
     pub layer: i32,
     pub x: f64,
@@ -84,6 +94,7 @@ pub struct GraphEdge {
     pub is_cross_thread: bool,
     pub is_cycle: bool,
     pub is_source: bool,
+    pub is_suspect_source: bool,
     pub path_d: String,
 }
 
@@ -111,9 +122,11 @@ pub struct DagLayout {
     pub downstream: BTreeMap<String, Vec<String>>,
     pub card_count: usize,
     pub source_count: usize,
+    pub suspect_source_count: usize,
     pub edge_count: usize,
     pub blocker_count: usize,
     pub frontier_count: usize,
+    pub signoff_count: usize,
     pub min_x: f64,
     pub min_y: f64,
     pub max_x: f64,
@@ -266,6 +279,11 @@ pub fn build_dag_layout(
             CardKey::new(&item.thread, &item.card),
             (idx + 1, item.suggested_action.clone()),
         );
+    }
+    let signoff = compute_signoff_queue(ws, ws_eval, thread_filter);
+    let mut signoff_map: BTreeMap<CardKey, usize> = BTreeMap::new();
+    for (idx, item) in signoff.iter().enumerate() {
+        signoff_map.insert(CardKey::new(&item.thread, &item.card), idx + 1);
     }
 
     // 3. Build directed card edges `u -> v` (v depends on u).
@@ -513,6 +531,7 @@ pub fn build_dag_layout(
             continue;
         };
         let (x, y) = pos_of.get(k).copied().unwrap_or((0.0, 0.0));
+        let (w, h) = (CARD_W, CARD_H);
         let ref_rec = td.evidence.get(&k.card).and_then(|e| e.referee.as_ref());
         let has_unchanged_ref_block = st.referee_current
             && !st.check_modified_since_referee
@@ -562,18 +581,39 @@ pub fn build_dag_layout(
         if st.check_modified_since_referee {
             blockers.push("Check script modified since last referee pass".into());
         }
-        for t in &st.taints {
-            if t != "statement lock broken" && !blockers.contains(t) {
-                blockers.push(t.clone());
+        // Only Structural and SuspectSource taints count as red blockers; passive HumanSignoff
+        // (draft/ocr excerpts, scanned PDF) and Caveats are surfaced cleanly via Sign-off.
+        for te in &st.taint_entries {
+            if matches!(
+                te.category,
+                TaintCategory::Structural | TaintCategory::SuspectSource
+            ) && te.message != "statement lock broken"
+                && !blockers.contains(&te.message)
+            {
+                blockers.push(te.message.clone());
             }
         }
         if !blockers.is_empty() && !external_cards.contains(k) {
             blocker_count += 1;
         }
 
+        let direct_signoff_count = st.direct_human_signoff_count();
+        let inherited_signoff_count = st.inherited_human_signoff_count();
+        let needs_proof_work = doc.frontmatter.kind == CardKind::Claim
+            && (!matches!(
+                st.state,
+                EpistemicState::RefereedPass
+                    | EpistemicState::FormalProved
+                    | EpistemicState::HumanVerified
+            ) || st
+                .taint_entries
+                .iter()
+                .any(|t| t.category == TaintCategory::Structural && t.direct));
+
         let (frontier_rank, frontier_action) = frontier_map
             .get(k)
             .map_or((None, None), |(r, a)| (Some(*r), Some(a.clone())));
+        let signoff_rank = signoff_map.get(k).copied();
 
         let id = card_node_id(&k.thread, &k.card);
         node_index.insert(id.clone(), nodes.len());
@@ -593,14 +633,19 @@ pub fn build_dag_layout(
             statement_lock_broken: st.statement_lock_broken,
             check_modified_since_referee: st.check_modified_since_referee,
             has_unchanged_ref_block,
+            is_suspect: false,
+            needs_proof_work,
             frontier_rank,
             frontier_action,
+            signoff_rank,
+            direct_signoff_count,
+            inherited_signoff_count,
             blockers,
             layer: layer_of.get(k).copied().unwrap_or(0),
             x,
             y,
-            w: CARD_W,
-            h: CARD_H,
+            w,
+            h,
         });
     }
 
@@ -640,8 +685,9 @@ pub fn build_dag_layout(
 
     // Prevent vertical overlap among source provenance nodes
     let mut prev_bottom = f64::NEG_INFINITY;
-    let mut source_edges_raw: Vec<(String, CardKey, EdgeSeverity)> = Vec::new();
+    let mut source_edges_raw: Vec<(String, CardKey, EdgeSeverity, bool)> = Vec::new();
     let source_count = src_items.len();
+    let mut suspect_source_count = 0usize;
 
     for (raw_ref, desired_y, citers) in src_items {
         let y = if desired_y < prev_bottom + 14.0 {
@@ -653,35 +699,63 @@ pub fn build_dag_layout(
 
         let (sid, ex_opt) = parse_source_ref(&raw_ref);
         let first_thread = citers.first().map_or("", |c| c.thread.as_str());
-        let (title, state_label, tone, sev, href, blockers) = if let Some(ex) = ex_opt {
+        let (title, state_label, tone, sev, href, blockers, is_suspect) = if let Some(ex) = ex_opt {
             if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                let verified = ex_doc.frontmatter.status == ExcerptStatus::Verified;
-                let src_tainted = ws.library.index.sources.get(sid).is_some_and(|s| {
-                    s.provenance.is_tainted()
-                        && !(s.provenance == SourceProvenance::ScannedPdf && verified)
+                let verified = ws.library.is_excerpt_verified(sid, ex);
+                let tampered = ws.library.is_excerpt_receipt_stale(sid, ex);
+                let suspect = ex_doc.frontmatter.suspect;
+                let src_caveat = ws.library.index.sources.get(sid).is_some_and(|s| {
+                    s.provenance.is_tainted() && s.provenance != SourceProvenance::ScannedPdf
                 });
                 let mut bl = Vec::new();
-                if !verified {
+                if suspect {
+                    suspect_source_count += 1;
+                    bl.push("Flagged as suspect — pauses downstream Frontier/Swarm".into());
+                }
+                if tampered {
+                    bl.push("Modified after verification — re-verify against PDF".into());
+                } else if !verified {
                     bl.push(format!(
                         "{} excerpt (verify against PDF)",
                         ex_doc.frontmatter.status.label()
                     ));
                 }
-                if src_tainted {
-                    bl.push("Tainted source provenance".into());
+                if src_caveat {
+                    bl.push("Caveat source provenance".into());
                 }
-                let (tone, sev) = if !verified || src_tainted {
-                    (BadgeTone::Warning, EdgeSeverity::Blocker)
+                let (state_lbl, tone, sev) = if suspect {
+                    (
+                        "suspect".to_string(),
+                        BadgeTone::Error,
+                        EdgeSeverity::Blocker,
+                    )
+                } else if tampered {
+                    (
+                        "modified".to_string(),
+                        BadgeTone::Warning,
+                        EdgeSeverity::Warn,
+                    )
+                } else if !verified || src_caveat {
+                    (
+                        ex_doc.frontmatter.status.label().to_string(),
+                        BadgeTone::Warning,
+                        EdgeSeverity::Warn,
+                    )
                 } else {
-                    (BadgeTone::Success, EdgeSeverity::Clean)
+                    (
+                        ex_doc.frontmatter.status.label().to_string(),
+                        BadgeTone::Success,
+                        EdgeSeverity::Clean,
+                    )
                 };
                 (
                     format!("{sid}: {}", ex_doc.frontmatter.title),
-                    ex_doc.frontmatter.status.label().to_string(),
+                    state_lbl,
                     tone,
                     sev,
                     format!("/library/{sid}/e/{ex}"),
                     bl,
+                    suspect,
                 )
             } else {
                 (
@@ -691,13 +765,14 @@ pub fn build_dag_layout(
                     EdgeSeverity::Blocker,
                     "/library".into(),
                     vec![format!("Missing library excerpt `{raw_ref}`")],
+                    false,
                 )
             }
         } else if let Some(ls) = ws.library.index.sources.get(sid) {
             let (tone, sev, bl) = if ls.provenance.is_tainted() {
                 (
                     BadgeTone::Warning,
-                    EdgeSeverity::Blocker,
+                    EdgeSeverity::Warn,
                     vec![format!("{} source", ls.provenance.label())],
                 )
             } else {
@@ -710,6 +785,7 @@ pub fn build_dag_layout(
                 sev,
                 format!("/library/{sid}"),
                 bl,
+                false,
             )
         } else if let Some(ts) = ws
             .threads
@@ -719,7 +795,7 @@ pub fn build_dag_layout(
             let (tone, sev, bl) = if ts.provenance.is_tainted() {
                 (
                     BadgeTone::Warning,
-                    EdgeSeverity::Blocker,
+                    EdgeSeverity::Warn,
                     vec![format!("{} source", ts.provenance.label())],
                 )
             } else {
@@ -732,6 +808,7 @@ pub fn build_dag_layout(
                 sev,
                 format!("/t/{first_thread}/ledger"),
                 bl,
+                false,
             )
         } else {
             (
@@ -741,6 +818,7 @@ pub fn build_dag_layout(
                 EdgeSeverity::Blocker,
                 "/library".into(),
                 vec![format!("Undefined source `{raw_ref}`")],
+                false,
             )
         };
 
@@ -762,8 +840,13 @@ pub fn build_dag_layout(
             statement_lock_broken: false,
             check_modified_since_referee: false,
             has_unchanged_ref_block: false,
+            is_suspect,
+            needs_proof_work: false,
             frontier_rank: None,
             frontier_action: None,
+            signoff_rank: None,
+            direct_signoff_count: 0,
+            inherited_signoff_count: 0,
             blockers,
             layer: -1,
             x: SRC_X,
@@ -773,7 +856,7 @@ pub fn build_dag_layout(
         });
 
         for ck in citers {
-            source_edges_raw.push((nid.clone(), ck, sev));
+            source_edges_raw.push((nid.clone(), ck, sev, is_suspect));
         }
     }
 
@@ -810,6 +893,7 @@ pub fn build_dag_layout(
             is_cross_thread: u.thread != v.thread,
             is_cycle,
             is_source: false,
+            is_suspect_source: false,
             path_d,
         });
         fwd_all.entry(uid.clone()).or_default().push(vid.clone());
@@ -818,7 +902,7 @@ pub fn build_dag_layout(
 
     let card_edge_count = edges.len();
 
-    for (src_nid, ck, sev) in source_edges_raw {
+    for (src_nid, ck, sev, is_suspect_source) in source_edges_raw {
         let vid = card_node_id(&ck.thread, &ck.card);
         let Some(&ui) = node_index.get(&src_nid) else {
             continue;
@@ -834,6 +918,7 @@ pub fn build_dag_layout(
             is_cross_thread: false,
             is_cycle: false,
             is_source: true,
+            is_suspect_source,
             path_d,
         });
         fwd_all
@@ -870,12 +955,15 @@ pub fn build_dag_layout(
         downstream.insert(n.id.clone(), bfs(&n.id, &fwd_all));
     }
 
-    // Bounding box of cards + lanes (excluding optional source column; JS dynamically includes sources when toggled)
+    // Bounding box of active cards + lanes (plus any always-visible suspect SRC nodes).
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for n in nodes.iter().filter(|n| n.node_kind == "card") {
+    for n in nodes
+        .iter()
+        .filter(|n| n.node_kind == "card" || n.is_suspect)
+    {
         min_x = min_x.min(n.x);
         min_y = min_y.min(n.y);
         max_x = max_x.max(n.x + n.w);
@@ -897,9 +985,11 @@ pub fn build_dag_layout(
     DagLayout {
         card_count: primary_cards.len(),
         source_count,
+        suspect_source_count,
         edge_count: card_edge_count,
         blocker_count,
         frontier_count: frontier.len(),
+        signoff_count: signoff.len(),
         nodes,
         edges,
         lanes,

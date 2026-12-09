@@ -101,6 +101,7 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
                 doc.frontmatter.lifecycle == Lifecycle::Active
                     && (st.statement_lock_broken
                         || st.has_failed_check
+                        || st.has_blocking_taint()
                         || matches!(
                             st.state,
                             EpistemicState::Untested
@@ -108,6 +109,7 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
                                 | EpistemicState::RefereeGap
                                 | EpistemicState::Stale
                                 | EpistemicState::Falsified
+                                | EpistemicState::Cycle
                         ))
             })
             .map(|(id, _)| id.as_str())

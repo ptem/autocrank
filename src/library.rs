@@ -1,8 +1,9 @@
-use crate::merkle::sha256_bytes;
+use crate::merkle::{canonicalize_text, sha256_bytes};
 use crate::model::*;
 use crate::workspace::{is_valid_slug, safe_join, slugify, unique_slug_in};
 use anyhow::{Context, Result, anyhow, bail};
-use std::collections::BTreeMap;
+use chrono::Utc;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
@@ -12,7 +13,59 @@ pub struct LibraryData {
     pub index: LibraryIndex,
     /// Map of `source_id -> (excerpt_slug -> ExcerptDoc)`.
     pub excerpts: BTreeMap<String, BTreeMap<String, ExcerptDoc>>,
+    /// Map of `source_id -> (excerpt_slug -> ExcerptVerifyReceipt)` loaded from `.evidence/_excerpts/`.
+    pub excerpt_receipts: BTreeMap<String, BTreeMap<String, ExcerptVerifyReceipt>>,
     pub parse_errors: Vec<String>,
+}
+
+impl LibraryData {
+    /// True iff `source_id#excerpt_slug` is effectively verified:
+    /// `frontmatter.status == Verified` AND (if a `.evidence/_excerpts/` receipt exists)
+    /// its `body_hash` still matches `sha256(canonicalize_text(&doc.verbatim_body))`.
+    pub fn is_excerpt_verified(&self, source_id: &str, excerpt_slug: &str) -> bool {
+        let Some(ex) = self
+            .excerpts
+            .get(source_id)
+            .and_then(|m| m.get(excerpt_slug))
+        else {
+            return false;
+        };
+        if ex.frontmatter.status != ExcerptStatus::Verified {
+            return false;
+        }
+        if let Some(rec) = self
+            .excerpt_receipts
+            .get(source_id)
+            .and_then(|m| m.get(excerpt_slug))
+        {
+            return rec.body_hash == excerpt_body_hash(&ex.verbatim_body);
+        }
+        true
+    }
+
+    /// True iff frontmatter says `status = "verified"` but the `.evidence/_excerpts/` receipt
+    /// hash does not match the current `verbatim_body` (post-verification edit / tamper).
+    pub fn is_excerpt_receipt_stale(&self, source_id: &str, excerpt_slug: &str) -> bool {
+        let Some(ex) = self
+            .excerpts
+            .get(source_id)
+            .and_then(|m| m.get(excerpt_slug))
+        else {
+            return false;
+        };
+        if ex.frontmatter.status != ExcerptStatus::Verified {
+            return false;
+        }
+        self.excerpt_receipts
+            .get(source_id)
+            .and_then(|m| m.get(excerpt_slug))
+            .is_some_and(|rec| rec.body_hash != excerpt_body_hash(&ex.verbatim_body))
+    }
+}
+
+/// SHA-256 of canonicalized `verbatim_body` for `.evidence/_excerpts/` receipt binding.
+pub fn excerpt_body_hash(verbatim_body: &str) -> String {
+    sha256_bytes(canonicalize_text(verbatim_body).as_bytes())
 }
 
 /// Split `"source-id#excerpt-slug"` into `("source-id", Some("excerpt-slug"))`.
@@ -21,6 +74,59 @@ pub fn parse_source_ref(s: &str) -> (&str, Option<&str>) {
         Some((src, ex)) if !ex.trim().is_empty() => (src.trim(), Some(ex.trim())),
         _ => (s.trim(), None),
     }
+}
+
+/// Resolve an excerpt `context` entry (`"other-slug"` in same source or `"other-src#slug"`).
+pub fn resolve_excerpt_context_ref<'a>(
+    default_source: &'a str,
+    raw_ref: &'a str,
+) -> (&'a str, &'a str) {
+    match parse_source_ref(raw_ref) {
+        (src, Some(ex)) => (src, ex),
+        (slug, None) => (default_source, slug),
+    }
+}
+
+/// Partition an excerpt markdown body into `(verbatim_body, notes_section)`.
+/// Everything under a top-level `## Notes` heading is excluded from hashing, receipt binding,
+/// `.tex` matching, and blind referee prompts; any subsequent non-Notes `## ` heading resumes verbatim.
+pub fn split_excerpt_body(body: &str) -> (String, String) {
+    let mut verbatim = Vec::new();
+    let mut notes = Vec::new();
+    let mut in_notes = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(h) = trimmed.strip_prefix("## ") {
+            let low = h.trim().to_ascii_lowercase();
+            if low.starts_with("notes") {
+                in_notes = true;
+                continue;
+            } else if in_notes {
+                in_notes = false;
+            }
+        }
+        if in_notes {
+            notes.push(line);
+        } else {
+            verbatim.push(line);
+        }
+    }
+    (
+        verbatim.join("\n").trim().to_string(),
+        notes.join("\n").trim().to_string(),
+    )
+}
+
+pub fn parse_excerpt_doc(raw: &str) -> Result<ExcerptDoc> {
+    let (fm, body) = split_excerpt_frontmatter(raw)?;
+    let (verbatim_body, notes_section) = split_excerpt_body(&body);
+    Ok(ExcerptDoc {
+        raw_text: raw.to_string(),
+        frontmatter: fm,
+        body,
+        verbatim_body,
+        notes_section,
+    })
 }
 
 pub fn split_excerpt_frontmatter(raw: &str) -> Result<(ExcerptFrontmatter, String)> {
@@ -91,14 +197,8 @@ pub fn load_library(root: &Path) -> LibraryData {
                         .to_string();
                     match fs::read_to_string(&p)
                         .map_err(anyhow::Error::from)
-                        .and_then(|raw| {
-                            let (fm, body) = split_excerpt_frontmatter(&raw)?;
-                            Ok(ExcerptDoc {
-                                raw_text: raw,
-                                frontmatter: fm,
-                                body,
-                            })
-                        }) {
+                        .and_then(|raw| parse_excerpt_doc(&raw))
+                    {
                         Ok(doc) => {
                             map.insert(slug, doc);
                         }
@@ -114,7 +214,114 @@ pub fn load_library(root: &Path) -> LibraryData {
         }
     }
 
+    let ev_ex_root = root.join(".evidence").join("_excerpts");
+    if ev_ex_root.is_dir()
+        && let Ok(src_dirs) = fs::read_dir(&ev_ex_root)
+    {
+        for sd in src_dirs.filter_map(|e| e.ok()) {
+            if !sd.path().is_dir() {
+                continue;
+            }
+            let src_id = sd.file_name().to_string_lossy().to_string();
+            let mut map = BTreeMap::new();
+            if let Ok(files) = fs::read_dir(sd.path()) {
+                for f in files.filter_map(|e| e.ok()) {
+                    let p = f.path();
+                    if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let slug = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    match fs::read_to_string(&p)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|raw| Ok(serde_json::from_str::<ExcerptVerifyReceipt>(&raw)?))
+                    {
+                        Ok(rec) => {
+                            map.insert(slug, rec);
+                        }
+                        Err(e) => data
+                            .parse_errors
+                            .push(format!(".evidence/_excerpts/{src_id}/{slug}.json: {e}")),
+                    }
+                }
+            }
+            if !map.is_empty() {
+                data.excerpt_receipts.insert(src_id, map);
+            }
+        }
+    }
+
     data
+}
+
+pub fn write_excerpt_verify_receipt(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: &str,
+    verbatim_body: &str,
+    method: ExcerptVerifyMethod,
+) -> Result<ExcerptVerifyReceipt> {
+    if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
+        bail!("invalid source or excerpt slug");
+    }
+    let dir = root.join(".evidence").join("_excerpts").join(source_id);
+    fs::create_dir_all(&dir)?;
+    let rec = ExcerptVerifyReceipt {
+        source_id: source_id.to_string(),
+        excerpt_slug: excerpt_slug.to_string(),
+        body_hash: excerpt_body_hash(verbatim_body),
+        method,
+        verified_at: Utc::now(),
+    };
+    let path = dir.join(format!("{excerpt_slug}.json"));
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(&rec)? + "\n")?;
+    fs::rename(&tmp, &path)?;
+    Ok(rec)
+}
+
+pub fn remove_excerpt_verify_receipt(root: &Path, source_id: &str, excerpt_slug: &str) {
+    if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
+        return;
+    }
+    let path = root
+        .join(".evidence")
+        .join("_excerpts")
+        .join(source_id)
+        .join(format!("{excerpt_slug}.json"));
+    let _ = fs::remove_file(path);
+}
+
+/// Backfill `.evidence/_excerpts/<source>/<slug>.json` receipts for any pre-existing
+/// `status = "verified"` excerpts that do not yet have a content-bound receipt.
+pub fn backfill_excerpt_receipts(root: &Path) -> Result<usize> {
+    let lib = load_library(root);
+    let mut written = 0usize;
+    for (src_id, ex_map) in &lib.excerpts {
+        for (ex_slug, doc) in ex_map {
+            if doc.frontmatter.status != ExcerptStatus::Verified {
+                continue;
+            }
+            let has_receipt = lib
+                .excerpt_receipts
+                .get(src_id)
+                .is_some_and(|m| m.contains_key(ex_slug));
+            if !has_receipt {
+                write_excerpt_verify_receipt(
+                    root,
+                    src_id,
+                    ex_slug,
+                    &doc.verbatim_body,
+                    ExcerptVerifyMethod::HumanVerified,
+                )?;
+                written += 1;
+            }
+        }
+    }
+    Ok(written)
 }
 
 pub fn save_library_index(root: &Path, index: &LibraryIndex) -> Result<()> {
@@ -1022,6 +1229,381 @@ pub fn create_excerpt(
     )
 }
 
+fn canonicalize_whitespace(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Strip TeX `%` comments to end-of-line while preserving escaped `\%` and line-break `\\`.
+fn strip_tex_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for line in s.replace("\r\n", "\n").split_inclusive('\n') {
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if c == '%' {
+                if line.ends_with('\n') {
+                    out.push('\n');
+                }
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Remove `\label{...}` commands (with balanced braces) so label formatting never blocks exact matching.
+fn strip_tex_labels(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if s[i..].starts_with("\\label") {
+            let after_cmd = i + 6;
+            let next_ok = bytes
+                .get(after_cmd)
+                .is_none_or(|b| !b.is_ascii_alphabetic());
+            if next_ok {
+                let mut j = after_cmd;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'{') {
+                    let mut depth = 0usize;
+                    let mut k = j;
+                    while k < bytes.len() {
+                        if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                            k += 2;
+                            continue;
+                        }
+                        if bytes[k] == b'{' {
+                            depth += 1;
+                        } else if bytes[k] == b'}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                k += 1;
+                                break;
+                            }
+                        }
+                        k += 1;
+                    }
+                    if depth == 0 {
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strip an optional leading `[title]` argument immediately after `\begin{theorem}` (balanced brackets/braces).
+fn strip_leading_opt_bracket(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    if !trimmed.starts_with('[') {
+        return trimmed;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' if brace_depth == 0 => bracket_depth += 1,
+            b']' if brace_depth == 0 => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                if bracket_depth == 0 {
+                    return &trimmed[i + 1..];
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    trimmed
+}
+
+fn read_braced_arg(s: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let inner_start = i + 1;
+    let mut depth = 0usize;
+    let mut k = i;
+    while k < bytes.len() {
+        if bytes[k] == b'\\' && k + 1 < bytes.len() {
+            k += 2;
+            continue;
+        }
+        if bytes[k] == b'{' {
+            depth += 1;
+        } else if bytes[k] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((s[inner_start..k].to_string(), k + 1));
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+fn collect_tex_files(dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_tex_files(&p, depth + 1, out);
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
+            && let Ok(raw) = fs::read_to_string(&p)
+        {
+            out.push(strip_tex_comments(&raw));
+        }
+    }
+}
+
+fn collect_theorem_env_sets(tex_files: &[String]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut trusted: BTreeSet<String> = [
+        "theorem",
+        "theorem*",
+        "thm",
+        "thm*",
+        "lemma",
+        "lemma*",
+        "lem",
+        "lem*",
+        "proposition",
+        "proposition*",
+        "prop",
+        "prop*",
+        "corollary",
+        "corollary*",
+        "cor",
+        "cor*",
+        "definition",
+        "definition*",
+        "defn",
+        "defn*",
+        "def",
+        "def*",
+        "fact",
+        "fact*",
+        "claim",
+        "claim*",
+        "notation",
+        "notation*",
+        "assumption",
+        "assumption*",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut conjectures: BTreeSet<String> = ["conjecture", "conjecture*", "conj", "conj*"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+    for tex in tex_files {
+        let mut idx = 0usize;
+        while let Some(pos) = tex[idx..].find("\\newtheorem") {
+            let mut cur = idx + pos + "\\newtheorem".len();
+            if tex.as_bytes().get(cur) == Some(&b'*') {
+                cur += 1;
+            }
+            if let Some((env_name, after_env)) = read_braced_arg(tex, cur) {
+                let mut rest_idx = after_env;
+                let trimmed_rest = &tex[rest_idx..];
+                let ws_len = trimmed_rest.len() - trimmed_rest.trim_start().len();
+                rest_idx += ws_len;
+                if tex[rest_idx..].starts_with('[') {
+                    let after_opt = strip_leading_opt_bracket(&tex[rest_idx..]);
+                    rest_idx = tex.len() - after_opt.len();
+                }
+                if let Some((display, end_idx)) = read_braced_arg(tex, rest_idx) {
+                    let env_clean = env_name.trim().to_string();
+                    let disp_low = display.trim().to_ascii_lowercase();
+                    if disp_low.contains("conjecture") {
+                        conjectures.insert(env_clean);
+                    } else if [
+                        "theorem",
+                        "lemma",
+                        "proposition",
+                        "corollary",
+                        "definition",
+                        "fact",
+                        "claim",
+                        "notation",
+                        "assumption",
+                    ]
+                    .iter()
+                    .any(|kw| disp_low.contains(kw))
+                    {
+                        trusted.insert(env_clean);
+                    }
+                    idx = end_idx;
+                    continue;
+                }
+            }
+            idx = cur;
+        }
+    }
+    (trusted, conjectures)
+}
+
+fn extract_matching_env_blocks(
+    tex: &str,
+    allowed: &BTreeSet<String>,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while let Some(pos) = tex[idx..].find("\\begin") {
+        let start = idx + pos;
+        let after_cmd = start + "\\begin".len();
+        if tex
+            .as_bytes()
+            .get(after_cmd)
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        {
+            idx = after_cmd;
+            continue;
+        }
+        let Some((env_raw, body_start)) = read_braced_arg(tex, after_cmd) else {
+            idx = after_cmd;
+            continue;
+        };
+        let env_name = env_raw.trim().to_string();
+        if !allowed.contains(&env_name) {
+            idx = body_start;
+            continue;
+        }
+        let begin_pat = format!("\\begin{{{env_name}}}");
+        let end_pat = format!("\\end{{{env_name}}}");
+        let mut depth = 1usize;
+        let mut scan = body_start;
+        let mut matched_end: Option<(usize, usize)> = None;
+        while scan < tex.len() {
+            let next_b = tex[scan..].find(&begin_pat).map(|o| scan + o);
+            let next_e = tex[scan..].find(&end_pat).map(|o| scan + o);
+            match (next_b, next_e) {
+                (Some(b), Some(e)) if b < e => {
+                    depth += 1;
+                    scan = b + begin_pat.len();
+                }
+                (_, Some(e)) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        matched_end = Some((e, e + end_pat.len()));
+                        break;
+                    }
+                    scan = e + end_pat.len();
+                }
+                _ => break,
+            }
+        }
+        if let Some((end_start, end_after)) = matched_end {
+            out.push((
+                env_name,
+                tex[start..end_after].to_string(),
+                tex[body_start..end_start].to_string(),
+            ));
+            idx = end_after;
+        } else {
+            idx = body_start;
+        }
+    }
+    out
+}
+
+/// Mechanical anti-hallucination check: returns true iff `source_id` has fetched raw `.tex`
+/// (`OpenedTex`) and the excerpt's verbatim body exactly matches a complete theorem-like
+/// environment (`\begin{theorem}...\end{theorem}`, `\begin{lemma}...`, custom `\newtheorem`, etc.)
+/// in `library/blobs/<source>-src/` after stripping `%` comments, `\label{...}`, and collapsing
+/// whitespace. Never matches interior substrings, comments, remarks, or hypothesis-dropped slices;
+/// conjecture environments require explicit `\begin{conjecture}...\end{conjecture}` framing.
+pub fn excerpt_matches_source_tex(root: &Path, source_id: &str, body: &str) -> bool {
+    let (verbatim, _) = split_excerpt_body(body);
+    let needle = canonicalize_whitespace(&strip_tex_labels(&strip_tex_comments(&verbatim)));
+    if needle.is_empty() {
+        return false;
+    }
+    let lib = load_library(root);
+    let Some(src) = lib.index.sources.get(source_id) else {
+        return false;
+    };
+    if src.provenance != SourceProvenance::OpenedTex {
+        return false;
+    }
+    let Some(ref tex_rel) = src.tex_dir else {
+        return false;
+    };
+    let Ok(tex_dir) = safe_join(&root.join("library"), tex_rel) else {
+        return false;
+    };
+    if !tex_dir.is_dir() {
+        return false;
+    }
+    let mut tex_files = Vec::new();
+    collect_tex_files(&tex_dir, 0, &mut tex_files);
+    if tex_files.is_empty() {
+        return false;
+    }
+    let (trusted_envs, conjecture_envs) = collect_theorem_env_sets(&tex_files);
+    let mut all_allowed: BTreeSet<String> = trusted_envs.clone();
+    all_allowed.extend(conjecture_envs.iter().cloned());
+
+    for tex in &tex_files {
+        for (env_name, full_block, inner) in extract_matching_env_blocks(tex, &all_allowed) {
+            let full_canon = canonicalize_whitespace(&strip_tex_labels(&full_block));
+            if needle == full_canon {
+                return true;
+            }
+            if trusted_envs.contains(&env_name) {
+                let inner_canon = canonicalize_whitespace(&strip_tex_labels(&inner));
+                if needle == inner_canon {
+                    return true;
+                }
+                let inner_no_opt =
+                    canonicalize_whitespace(&strip_tex_labels(strip_leading_opt_bracket(&inner)));
+                if needle == inner_no_opt {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn create_excerpt_with_body(
     root: &Path,
     source_id: &str,
@@ -1030,6 +1612,31 @@ pub fn create_excerpt_with_body(
     page_start: Option<u32>,
     initial_status: ExcerptStatus,
     body: Option<&str>,
+) -> Result<(String, PathBuf)> {
+    create_excerpt_with_meta(
+        root,
+        source_id,
+        title,
+        pages,
+        page_start,
+        initial_status,
+        body,
+        &[],
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_excerpt_with_meta(
+    root: &Path,
+    source_id: &str,
+    title: &str,
+    pages: Option<&str>,
+    page_start: Option<u32>,
+    initial_status: ExcerptStatus,
+    body: Option<&str>,
+    context: &[String],
+    conventions: &[String],
 ) -> Result<(String, PathBuf)> {
     if !is_valid_slug(source_id) {
         bail!("invalid source id `{source_id}`");
@@ -1043,13 +1650,7 @@ pub fn create_excerpt_with_body(
     let slug = unique_slug_in(&dir, &slugify(title), ".md");
     let path = dir.join(format!("{slug}.md"));
 
-    let fm = ExcerptFrontmatter {
-        title: title.to_string(),
-        pages: pages.map(|s| s.to_string()),
-        page_start,
-        status: initial_status,
-    };
-    let text = match body.map(str::trim).filter(|s| !s.is_empty()) {
+    let (text, auto_verified) = match body.map(str::trim).filter(|s| !s.is_empty()) {
         Some(b) => {
             if let Some(ctrl) = b
                 .bytes()
@@ -1059,13 +1660,72 @@ pub fn create_excerpt_with_body(
                     "excerpt body contains ASCII control byte 0x{ctrl:02x} (common when double-quoted LaTeX like `\\beta` or `\\tau` is expanded by the shell); pass `--stdin <<'EOF'` instead"
                 );
             }
-            format!("{b}\n")
+            let matched = initial_status != ExcerptStatus::Verified
+                && excerpt_matches_source_tex(root, source_id, b);
+            (format!("{b}\n"), matched)
         }
-        None => "Transcribe the exact theorem statement and hypotheses here, then verify side-by-side against the PDF page.\n".to_string(),
+        None => (
+            "Transcribe the exact theorem statement and hypotheses here, then verify side-by-side against the PDF page.\n".to_string(),
+            false,
+        ),
+    };
+    let final_status = if auto_verified {
+        ExcerptStatus::Verified
+    } else {
+        initial_status
+    };
+    let fm = ExcerptFrontmatter {
+        title: title.to_string(),
+        pages: pages.map(|s| s.to_string()),
+        page_start,
+        status: final_status,
+        suspect: false,
+        context: context
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        conventions: conventions
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
     };
     let content = format!("+++\n{}+++\n\n{text}", toml::to_string_pretty(&fm)?);
     fs::write(&path, content)?;
+    if final_status == ExcerptStatus::Verified {
+        let (verbatim, _) = split_excerpt_body(&text);
+        let method = if auto_verified {
+            ExcerptVerifyMethod::OpenedTexExact
+        } else {
+            ExcerptVerifyMethod::HumanVerified
+        };
+        write_excerpt_verify_receipt(root, source_id, &slug, &verbatim, method)?;
+    }
     Ok((slug, path))
+}
+
+/// Set or clear the human-gated `suspect` flag on a library `SRC` excerpt.
+/// Does not alter `merkle_hash`, so flagging or clearing doubt never stales downstream receipts.
+pub fn set_excerpt_suspect(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: &str,
+    suspect: bool,
+) -> Result<()> {
+    if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
+        bail!("invalid source or excerpt slug");
+    }
+    let p = safe_join(
+        &root.join("library").join("excerpts"),
+        &format!("{source_id}/{excerpt_slug}.md"),
+    )?;
+    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+    let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
+    fm.suspect = suspect;
+    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
+    fs::write(&p, updated)?;
+    Ok(())
 }
 
 pub const AGENT_ENV_VARS: &[&str] = &[
@@ -1080,9 +1740,9 @@ pub const AGENT_ENV_VARS: &[&str] = &[
     "OPENCODE",
 ];
 
-/// Enforce that `autocrank source verify-excerpt` can only run in a real human interactive TTY
-/// and never from an agent harness shell.
-pub fn check_human_excerpt_verify_gate<F>(is_tty: bool, mut env_lookup: F) -> Result<()>
+/// Enforce that a human-only CLI gate (`source verify-excerpt`, `source suspect --clear`, `verify`)
+/// can only run in a real human interactive TTY and never from an agent harness shell.
+pub fn check_human_only_gate<F>(action: &str, is_tty: bool, mut env_lookup: F) -> Result<()>
 where
     F: FnMut(&str) -> Option<String>,
 {
@@ -1094,20 +1754,28 @@ where
                 && !trimmed.eq_ignore_ascii_case("false")
             {
                 bail!(
-                    "refusing to run `source verify-excerpt` from an agent shell (`{var}` is set).\n\
-                     Excerpt verification is human-only: leave the excerpt in `draft` or `ocr_unverified` status \
-                     and ask the repository owner to verify it against the source PDF in an interactive terminal or `autocrank serve`."
+                    "refusing to run `{action}` from an agent shell (`{var}` is set).\n\
+                     This sign-off is human-only: run it yourself in an interactive terminal or `autocrank serve`."
                 );
             }
         }
     }
     if !is_tty {
         bail!(
-            "refusing to run `source verify-excerpt` without an interactive terminal (TTY).\n\
-             Excerpt verification is human-only: run this command interactively yourself or click Verify in `autocrank serve`."
+            "refusing to run `{action}` without an interactive terminal (TTY).\n\
+             This sign-off is human-only: run this command interactively yourself or use `autocrank serve`."
         );
     }
     Ok(())
+}
+
+/// Enforce that `autocrank source verify-excerpt` can only run in a real human interactive TTY
+/// and never from an agent harness shell.
+pub fn check_human_excerpt_verify_gate<F>(is_tty: bool, env_lookup: F) -> Result<()>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    check_human_only_gate("source verify-excerpt", is_tty, env_lookup)
 }
 
 pub fn set_excerpt_status(
@@ -1119,6 +1787,9 @@ pub fn set_excerpt_status(
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         bail!("invalid source or excerpt slug");
     }
+    let pre_eval = crate::workspace::Workspace::load(root)
+        .ok()
+        .map(|w| crate::merkle::evaluate_workspace(&w));
     let p = safe_join(
         &root.join("library").join("excerpts"),
         &format!("{source_id}/{excerpt_slug}.md"),
@@ -1128,7 +1799,77 @@ pub fn set_excerpt_status(
     fm.status = status;
     let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
     fs::write(&p, updated)?;
+    if status == ExcerptStatus::Verified {
+        let (verbatim, _) = split_excerpt_body(&body);
+        write_excerpt_verify_receipt(
+            root,
+            source_id,
+            excerpt_slug,
+            &verbatim,
+            ExcerptVerifyMethod::HumanVerified,
+        )?;
+    } else {
+        remove_excerpt_verify_receipt(root, source_id, excerpt_slug);
+    }
+    if let Some(pre) = pre_eval
+        && let Ok(ws_after) = crate::workspace::Workspace::load(root)
+    {
+        let post = crate::merkle::evaluate_workspace(&ws_after);
+        let _ = crate::merkle::restamp_legacy_receipts(&ws_after, &pre, &post);
+    }
     Ok(())
+}
+
+/// Flip every unverified (`draft` / `ocr_unverified` / tampered-receipt) excerpt under `source_id`
+/// to `verified`, write content-bound `.evidence/_excerpts/` receipts, and cryptographically
+/// re-stamp any matching legacy `.evidence/` receipts without staling cones.
+/// Returns `(verified_excerpt_count, restamped_card_count)`.
+pub fn verify_all_source_excerpts(root: &Path, source_id: &str) -> Result<(usize, usize)> {
+    if !is_valid_slug(source_id) {
+        bail!("invalid source id `{source_id}`");
+    }
+    let lib = load_library(root);
+    if !lib.index.sources.contains_key(source_id) {
+        bail!("unknown library source `{source_id}`");
+    }
+    let pre_eval = crate::workspace::Workspace::load(root)
+        .ok()
+        .map(|w| crate::merkle::evaluate_workspace(&w));
+    let mut verified_count = 0usize;
+    if let Some(ex_map) = lib.excerpts.get(source_id) {
+        for ex_slug in ex_map.keys() {
+            if lib.is_excerpt_verified(source_id, ex_slug) {
+                continue;
+            }
+            let p = safe_join(
+                &root.join("library").join("excerpts"),
+                &format!("{source_id}/{ex_slug}.md"),
+            )?;
+            let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+            let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
+            fm.status = ExcerptStatus::Verified;
+            let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
+            fs::write(&p, updated)?;
+            let (verbatim, _) = split_excerpt_body(&body);
+            write_excerpt_verify_receipt(
+                root,
+                source_id,
+                ex_slug,
+                &verbatim,
+                ExcerptVerifyMethod::HumanVerified,
+            )?;
+            verified_count += 1;
+        }
+    }
+    let mut restamped = 0usize;
+    if verified_count > 0
+        && let Some(pre) = pre_eval
+        && let Ok(ws_after) = crate::workspace::Workspace::load(root)
+    {
+        let post = crate::merkle::evaluate_workspace(&ws_after);
+        restamped = crate::merkle::restamp_legacy_receipts(&ws_after, &pre, &post)?;
+    }
+    Ok((verified_count, restamped))
 }
 
 #[derive(Debug, Clone)]
@@ -1652,5 +2393,183 @@ mod tests {
             .is_ok()
         );
         assert!(check_human_excerpt_verify_gate(true, |_| None).is_ok());
+    }
+
+    #[test]
+    fn verbatim_tex_match_auto_verifies_opened_tex_environments_and_rejects_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let tex_dir = dir.path().join("library/blobs/arxiv-test-src");
+        fs::create_dir_all(&tex_dir).unwrap();
+        fs::write(
+            tex_dir.join("main.tex"),
+            "\\newtheorem{myprop}[thm]{Proposition}\n\
+             % \\begin{theorem}\n\
+             % Commented out fake theorem that must never match.\n\
+             % \\end{theorem}\n\
+             \\begin{theorem}[Zanello, Prop. 2.2]\\label{thm:z22}\n\
+             % inline comment inside theorem\n\
+             For every integer $a \\ge 2$, the difference polynomial $D_{a,b,c,d}(q)$ has nonnegative coefficients.\n\
+             \\end{theorem}\n\
+             \\begin{lemma}\\label{lem:short}\n\
+             $H^1(G, M) = 0$.\n\
+             \\end{lemma}\n\
+             \\begin{myprop}\n\
+             Suppose $A$ is finite. Then $H^1(G, A) = 0$.\n\
+             \\end{myprop}\n\
+             \\begin{remark}\n\
+             Conjecture 1.1 is false for all $n \\ge 5$ without the regularity hypothesis.\n\
+             \\end{remark}\n\
+             \\begin{conjecture}\n\
+             Every unimodal polynomial of degree $d$ is log-concave.\n\
+             \\end{conjecture}\n",
+        )
+        .unwrap();
+        let mut idx = LibraryIndex::default();
+        idx.sources.insert(
+            "arxiv-test".into(),
+            LibrarySource {
+                citation: "Test arXiv Paper".into(),
+                provenance: SourceProvenance::OpenedTex,
+                arxiv_id: Some("1709.06187".into()),
+                doi: None,
+                url: None,
+                ref_note: String::new(),
+                pdf_blob: None,
+                tex_dir: Some("blobs/arxiv-test-src".into()),
+                text_cache: None,
+                sha256: None,
+            },
+        );
+        save_library_index(dir.path(), &idx).unwrap();
+
+        // 1. Exact verbatim full theorem (with inline comment & \label stripped + ## Notes appended) -> auto-verified + receipt!
+        let (s_ok, ok_path) = create_excerpt_with_body(
+            dir.path(),
+            "arxiv-test",
+            "Theorem 1 verbatim",
+            Some("2"),
+            Some(2),
+            ExcerptStatus::Draft,
+            Some("For every integer $a \\ge 2$, the difference polynomial $D_{a,b,c,d}(q)$\nhas nonnegative coefficients.\n\n## Notes\n\nIn our thread notation, $D$ is `q_diff`."),
+        )
+        .unwrap();
+        // 2. Short verbatim lemma (< 20 chars) -> auto-verified!
+        let (s_short_lemma, _) = create_excerpt_with_body(
+            dir.path(),
+            "arxiv-test",
+            "Short lemma",
+            Some("3"),
+            Some(3),
+            ExcerptStatus::Draft,
+            Some("$H^1(G, M) = 0$."),
+        )
+        .unwrap();
+        // 3. Custom \newtheorem{myprop}{Proposition} full body -> auto-verified!
+        let (s_custom_prop, _) = create_excerpt_with_body(
+            dir.path(),
+            "arxiv-test",
+            "Custom prop",
+            Some("4"),
+            Some(4),
+            ExcerptStatus::Draft,
+            Some("Suppose $A$ is finite. Then $H^1(G, A) = 0$."),
+        )
+        .unwrap();
+        // 4. Hypothesis-dropped interior slice of myprop -> stays Draft!
+        let (s_dropped_hyp, _) = create_excerpt_with_body(
+            dir.path(),
+            "arxiv-test",
+            "Dropped hypothesis",
+            Some("4"),
+            Some(4),
+            ExcerptStatus::Draft,
+            Some("Then $H^1(G, A) = 0$."),
+        )
+        .unwrap();
+        // 5. 1-word alteration -> stays Draft!
+        let (s_edit, _) = create_excerpt_with_body(
+            dir.path(),
+            "arxiv-test",
+            "Theorem 1 edited",
+            Some("2"),
+            Some(2),
+            ExcerptStatus::Draft,
+            Some("For every integer $a \\ge 3$, the difference polynomial $D_{a,b,c,d}(q)$ has nonnegative coefficients."),
+        )
+        .unwrap();
+        // 6. Remark prose -> stays Draft!
+        let (s_remark, _) = create_excerpt_with_body(
+            dir.path(),
+            "arxiv-test",
+            "Remark text",
+            Some("5"),
+            Some(5),
+            ExcerptStatus::Draft,
+            Some("Conjecture 1.1 is false for all $n \\ge 5$ without the regularity hypothesis."),
+        )
+        .unwrap();
+        // 7. Bare conjecture body without \begin{conjecture} wrapper -> stays Draft!
+        let (s_bare_conj, _) = create_excerpt_with_body(
+            dir.path(),
+            "arxiv-test",
+            "Disguised conjecture",
+            Some("6"),
+            Some(6),
+            ExcerptStatus::Draft,
+            Some("Every unimodal polynomial of degree $d$ is log-concave."),
+        )
+        .unwrap();
+        // 8. Explicitly framed conjecture -> auto-verified!
+        let (s_framed_conj, _) = create_excerpt_with_body(
+            dir.path(),
+            "arxiv-test",
+            "Framed conjecture",
+            Some("6"),
+            Some(6),
+            ExcerptStatus::Draft,
+            Some("\\begin{conjecture}\nEvery unimodal polynomial of degree $d$ is log-concave.\n\\end{conjecture}"),
+        )
+        .unwrap();
+
+        let lib = load_library(dir.path());
+        assert!(lib.is_excerpt_verified("arxiv-test", &s_ok));
+        assert_eq!(
+            lib.excerpt_receipts["arxiv-test"][&s_ok].method,
+            ExcerptVerifyMethod::OpenedTexExact
+        );
+        assert!(
+            lib.excerpts["arxiv-test"][&s_ok]
+                .notes_section
+                .contains("q_diff")
+        );
+        assert!(
+            !lib.excerpts["arxiv-test"][&s_ok]
+                .verbatim_body
+                .contains("q_diff")
+        );
+        assert!(lib.is_excerpt_verified("arxiv-test", &s_short_lemma));
+        assert!(lib.is_excerpt_verified("arxiv-test", &s_custom_prop));
+        assert!(lib.is_excerpt_verified("arxiv-test", &s_framed_conj));
+
+        assert!(!lib.is_excerpt_verified("arxiv-test", &s_dropped_hyp));
+        assert!(!lib.is_excerpt_verified("arxiv-test", &s_edit));
+        assert!(!lib.is_excerpt_verified("arxiv-test", &s_remark));
+        assert!(!lib.is_excerpt_verified("arxiv-test", &s_bare_conj));
+
+        // 9. Post-verification tamper of verbatim_body immediately invalidates verification!
+        let tampered = fs::read_to_string(&ok_path)
+            .unwrap()
+            .replace("$a \\ge 2$", "$a \\ge 1$");
+        fs::write(&ok_path, tampered).unwrap();
+        let lib_after = load_library(dir.path());
+        assert_eq!(
+            lib_after.excerpts["arxiv-test"][&s_ok].frontmatter.status,
+            ExcerptStatus::Verified
+        );
+        assert!(
+            !lib_after.is_excerpt_verified("arxiv-test", &s_ok),
+            "tampered verbatim body must invalidate verification receipt"
+        );
+        assert!(lib_after.is_excerpt_receipt_stale("arxiv-test", &s_ok));
     }
 }

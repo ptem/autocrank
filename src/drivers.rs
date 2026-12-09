@@ -1,7 +1,5 @@
-use crate::library::parse_source_ref;
-use crate::merkle::{
-    CardKey, compute_next_frontier, evaluate_workspace, is_check_receipt_current, parse_card_ref,
-};
+use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
+use crate::merkle::{CardKey, compute_next_frontier, evaluate_workspace, parse_card_ref};
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{Workspace, find_executable, safe_join};
@@ -836,29 +834,35 @@ pub fn compose_prompt(
         }
 
         if !claim.frontmatter.deps.is_empty() {
-            out.push_str("### Upstream dependencies\n");
+            let mut project_deps = Vec::new();
             let mut cross_convs: BTreeSet<(String, String)> = BTreeSet::new();
             for raw_dep in &claim.frontmatter.deps {
                 let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
                 let disp = CardKey::new(dt, dc_id).display_for(thread_slug);
                 if let (Some(dc), Some(dst)) = (ws.card(dt, dc_id), ws_eval.card(dt, dc_id)) {
-                    out.push_str(&format!(
+                    if dt != thread_slug {
+                        for ck in &dc.frontmatter.conventions {
+                            cross_convs.insert((dt.to_string(), ck.clone()));
+                        }
+                    }
+                    project_deps.push(format!(
                         "- `{disp}` ({} | {} | hash `{}`): {}\n",
                         dc.frontmatter.kind.label(),
                         dst.label,
                         dst.short_hash,
                         dc.statement_section
                     ));
-                    if dt != thread_slug {
-                        for ck in &dc.frontmatter.conventions {
-                            cross_convs.insert((dt.to_string(), ck.clone()));
-                        }
-                    }
                 } else {
-                    out.push_str(&format!("- `{disp}` [MISSING]\n"));
+                    project_deps.push(format!("- `{disp}` [MISSING]\n"));
                 }
             }
-            out.push('\n');
+            if !project_deps.is_empty() {
+                out.push_str("### Upstream dependencies\n");
+                for l in &project_deps {
+                    out.push_str(l);
+                }
+                out.push('\n');
+            }
 
             if !cross_convs.is_empty() {
                 let mut lines = Vec::new();
@@ -890,7 +894,9 @@ pub fn compose_prompt(
         }
 
         if !claim.frontmatter.sources.is_empty() {
-            out.push_str("### Cited sources & verified excerpts\n");
+            out.push_str("### Cited sources & excerpts\n");
+            let mut excerpt_shared_convs: BTreeSet<String> = BTreeSet::new();
+            let mut seen_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
             for raw_ref in &claim.frontmatter.sources {
                 let (sid, ex_opt) = parse_source_ref(raw_ref);
                 if let Some(s) = thread.sources.sources.get(sid) {
@@ -911,15 +917,90 @@ pub fn compose_prompt(
                 if let Some(ex_slug) = ex_opt
                     && let Some(ex) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug))
                 {
-                    out.push_str(&format!(
-                        "  > Excerpt `{sid}#{ex_slug}` ({}, status={}):\n  > {}\n",
-                        ex.frontmatter.title,
-                        ex.frontmatter.status.label(),
-                        ex.body.trim().replace('\n', "\n  > ")
-                    ));
+                    let mut queue = std::collections::VecDeque::new();
+                    if seen_excerpts.insert((sid.to_string(), ex_slug.to_string())) {
+                        queue.push_back((sid.to_string(), ex_slug.to_string(), false));
+                    }
+                    while let Some((cur_sid, cur_slug, is_ctx)) = queue.pop_front() {
+                        let Some(cur_ex) = ws
+                            .library
+                            .excerpts
+                            .get(&cur_sid)
+                            .and_then(|m| m.get(&cur_slug))
+                        else {
+                            out.push_str(&format!(
+                                "  > Context excerpt `{cur_sid}#{cur_slug}` [MISSING]\n"
+                            ));
+                            continue;
+                        };
+                        for ck in &cur_ex.frontmatter.conventions {
+                            excerpt_shared_convs.insert(ck.clone());
+                        }
+                        let status_tag = if ws.library.is_excerpt_receipt_stale(&cur_sid, &cur_slug)
+                        {
+                            "modified_after_verify"
+                        } else {
+                            cur_ex.frontmatter.status.label()
+                        };
+                        let suspect_tag = if cur_ex.frontmatter.suspect {
+                            " [SUSPECT — DO NOT TRUST]"
+                        } else {
+                            ""
+                        };
+                        let role_tag = if is_ctx { "Context excerpt" } else { "Excerpt" };
+                        // Blind referees see ONLY `verbatim_body` (unhashed `## Notes` stay hidden);
+                        // dev/fix agents see full `body` including notation reminders in `## Notes`.
+                        let excerpt_text = if role == PromptRole::Referee {
+                            cur_ex.verbatim_body.trim()
+                        } else {
+                            cur_ex.body.trim()
+                        };
+                        out.push_str(&format!(
+                            "  > {role_tag} `{cur_sid}#{cur_slug}` ({}, status={status_tag}{suspect_tag}):\n  > {}\n",
+                            cur_ex.frontmatter.title,
+                            excerpt_text.replace('\n', "\n  > ")
+                        ));
+                        for raw_ctx in &cur_ex.frontmatter.context {
+                            let (csid, cex) = resolve_excerpt_context_ref(&cur_sid, raw_ctx);
+                            if seen_excerpts.insert((csid.to_string(), cex.to_string())) {
+                                queue.push_back((csid.to_string(), cex.to_string(), true));
+                            }
+                        }
+                    }
+                    let _ = ex;
                 }
             }
             out.push('\n');
+
+            if !excerpt_shared_convs.is_empty() {
+                let mut conv_lines = Vec::new();
+                for ck in &excerpt_shared_convs {
+                    if eff_convs.get(ck).is_some_and(|(_, sh, _)| *sh) {
+                        continue;
+                    }
+                    if let Some(cv) = ws.conventions.symbols.get(ck) {
+                        let src = cv
+                            .source_notation
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| format!(" [source notation: {}]", s.trim()))
+                            .unwrap_or_default();
+                        conv_lines.push(format!(
+                            "- `{ck}` ({}): {}{src}\n",
+                            cv.symbol, cv.definition
+                        ));
+                    } else {
+                        conv_lines.push(format!("- `{ck}` [MISSING SHARED CONVENTION]\n"));
+                    }
+                }
+                if !conv_lines.is_empty() {
+                    out.push_str("### Shared conventions referenced by cited excerpts\n");
+                    for l in conv_lines {
+                        out.push_str(&l);
+                    }
+                    out.push('\n');
+                }
+            }
         }
 
         let ev_opt = thread.evidence.get(cid);
@@ -928,7 +1009,9 @@ pub fn compose_prompt(
             for spec in &claim.frontmatter.checks {
                 match ev_opt.and_then(|e| e.checks.get(&spec.id)) {
                     Some(rec) => {
-                        let current = is_check_receipt_current(thread, spec, rec, &st.merkle_hash);
+                        let current = crate::merkle::is_check_receipt_current_for_state(
+                            thread, spec, rec, st,
+                        );
                         let fresh = if current { "current" } else { "STALE" };
                         out.push_str(&format!(
                             "- `{}` (`{}`, {}, {}): passed={} (exit {})\n",
@@ -993,7 +1076,7 @@ pub fn compose_prompt(
                 .filter(|r| r.verdict != RefereeVerdict::Pass)
                 .collect();
             for r in non_pass {
-                let fresh = if r.claim_hash == st.merkle_hash {
+                let fresh = if st.matches_receipt_hash(&r.claim_hash) {
                     "current hash"
                 } else {
                     "prior hash"
@@ -1079,7 +1162,7 @@ pub fn compose_prompt(
                  Audit systematically:\n\
                  1. **Step-by-step logical validity (`PROOF_AUDIT`):** flag every unjustified leap, handwave, sign/normalization slip, or circular step. Mark `PROOF_AUDIT: FAIL` if any logical defect, unjustified transition, or unexplained unused hypothesis is found.\n\
                  2. **Unused-hypothesis audit:** list every assumption stated in `## Statement`. If any assumption is never used in `## Proof`, judge whether it is genuinely redundant or signals a missing argument/gap.\n\
-                 3. **External citation & definition expansion (`EXCERPT_COVERAGE`):** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses match this thread's conventions and ambient objects. Mark `EXCERPT_COVERAGE: FAIL` if any load-bearing cited source lacks an excerpt, is still `draft`/`ocr_unverified`, or mismatches how the proof invokes it (use `N/A` only when no external sources are cited).\n\
+                 3. **External citation & definition expansion (`EXCERPT_COVERAGE`):** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses (including any inlined context excerpts and `source_notation` mappings) match this thread's conventions and ambient objects. Mark `EXCERPT_COVERAGE: FAIL` if any load-bearing cited source lacks a pinned `#excerpt`, is flagged `[SUSPECT]`, or mismatches how the proof invokes it. Do NOT fail `EXCERPT_COVERAGE` solely because a pinned excerpt has `status=draft` or `status=ocr_unverified`—human PDF verification is tracked separately; audit the excerpt's stated hypotheses and application on its merits (use `N/A` only when no external sources are cited).\n\
                  4. **Bound checks & Lean signatures (`CHECK_AUDIT`):** inspect the actual inlined check script source code above (do not trust exit codes alone!). Verify that Python/CAS falsification scripts exercise non-trivial group/module actions, non-coboundary/non-degenerate inputs, and actually test the stated formula rather than a tautology or hardcoded instance; if Lean is present, verify that the Lean statement matches the prose statement without vacuous/unsatisfiable hypotheses, hardcoded bridges, or `sorry`/custom axioms, and flag any `UNRUN` or `STALE` checks. Mark `CHECK_AUDIT: FAIL` if any bound check is tautological, degenerate, mismatched, `UNRUN`/`STALE`, or incomplete (use `N/A` only when no checks are bound).\n\n\
                  Strict verdict rule: return `PASS` ONLY if `CRITICAL_ERRORS` and `GAPS` are both `none`, AND none of `PROOF_AUDIT`, `CHECK_AUDIT`, or `EXCERPT_COVERAGE` is `FAIL`.\n\
                  End your response with this exact fenced verdict block so autocrank can record it:\n\
