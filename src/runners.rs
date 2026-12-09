@@ -83,8 +83,10 @@ fn tail_string(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Execute a single bound check for `<thread>/<claim>` and persist the receipt in `.evidence/`.
-pub async fn run_bound_check(
+/// Execute a single bound check for `<thread>/<claim>` without writing `.evidence/`.
+/// Used by `run_bound_check` (which persists the receipt) and by automated `cook`/`swarm`
+/// workers running `autocrank run-check` in dry-run mode (`AUTOCRANK_COOK_WORKER=1`).
+pub async fn execute_bound_check(
     ws: &Workspace,
     thread_slug: &str,
     claim_id: &str,
@@ -151,7 +153,7 @@ pub async fn run_bound_check(
     };
     let duration_ms = t0.elapsed().as_millis() as u64;
 
-    let receipt = CheckReceipt {
+    Ok(CheckReceipt {
         check_id: spec.id.clone(),
         kind: spec.kind,
         claim_hash,
@@ -164,12 +166,22 @@ pub async fn run_bound_check(
         stderr_tail: tail_string(&stderr, 2000),
         lean_axioms,
         lean_signature: lean_sig,
-    };
+    })
+}
+
+/// Execute a single bound check for `<thread>/<claim>` and persist the receipt in `.evidence/`.
+pub async fn run_bound_check(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: &str,
+    check_id: &str,
+) -> Result<CheckReceipt> {
+    let receipt = execute_bound_check(ws, thread_slug, claim_id, check_id).await?;
 
     // Re-read fresh evidence from disk so running multiple bound checks on the same claim
     // sequentially on one Workspace handle never clobbers earlier check receipts.
     let mut ev = ws.load_evidence(thread_slug, claim_id);
-    ev.checks.insert(spec.id.clone(), receipt.clone());
+    ev.checks.insert(receipt.check_id.clone(), receipt.clone());
     ws.save_evidence(thread_slug, claim_id, &ev)?;
     Ok(receipt)
 }

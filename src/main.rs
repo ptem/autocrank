@@ -28,8 +28,8 @@ use std::path::PathBuf;
 use crate::cook::{CookOptions, run_cook};
 use crate::digest::render_digest;
 use crate::drivers::{
-    DriverConfig, DriverRole, InvokeOptions, PromptRole, compose_prompt, detect_cli_family,
-    invoke_referee_with_retry, load_drivers, parse_referee_output,
+    COOK_WORKER_ENV, DriverConfig, DriverRole, InvokeOptions, PromptRole, compose_prompt,
+    detect_cli_family, invoke_referee_with_retry, load_drivers, parse_referee_output,
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
@@ -49,7 +49,7 @@ use crate::merkle::{
 };
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
-use crate::runners::{compile_pdf, run_bound_check};
+use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
     InitOptions, Workspace, add_convention, add_route, add_shared_convention,
@@ -989,17 +989,27 @@ async fn main() -> Result<()> {
             if ids.is_empty() {
                 bail!("no checks declared on `{thread}/{claim}`");
             }
+            let cook_worker = std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1");
             let mut any_failed = false;
             for cid in ids {
-                let rec = run_bound_check(&ws, &thread, &claim, &cid).await?;
+                let rec = if cook_worker {
+                    execute_bound_check(&ws, &thread, &claim, &cid).await?
+                } else {
+                    run_bound_check(&ws, &thread, &claim, &cid).await?
+                };
                 println!(
-                    "[{}] {} ({}) exit={} {}ms hash={}",
+                    "[{}] {} ({}) exit={} {}ms hash={}{}",
                     if rec.passed { "PASS" } else { "FAIL" },
                     rec.check_id,
                     rec.kind.label(),
                     rec.exit_code,
                     rec.duration_ms,
-                    &rec.claim_hash[..7.min(rec.claim_hash.len())]
+                    &rec.claim_hash[..7.min(rec.claim_hash.len())],
+                    if cook_worker {
+                        " [dry-run: worker mode; harness records .evidence/ after exit]"
+                    } else {
+                        ""
+                    }
                 );
                 if let Some(ref ax) = rec.lean_axioms {
                     println!("  Lean axioms: {ax:?}");
@@ -1060,6 +1070,12 @@ async fn main() -> Result<()> {
                     reviewer,
                     notes,
                 } => {
+                    if std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1") {
+                        println!(
+                            "[autocrank] skipped `referee record` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not record referee verdicts or touch `.evidence/`; exit now so the harness runs bound checks and a fresh blind referee."
+                        );
+                        return Ok(());
+                    }
                     let root = resolve_root(cli.root)?;
                     let ws = Workspace::load(&root)?;
                     let td = ws
@@ -1128,6 +1144,12 @@ async fn main() -> Result<()> {
                     effort,
                     skip_prechecks,
                 } => {
+                    if std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1") {
+                        println!(
+                            "[autocrank] skipped `referee run` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not run nested referees or spawn referee subagents; exit now so the harness runs bound checks and a fresh blind referee."
+                        );
+                        return Ok(());
+                    }
                     let root = resolve_root(cli.root)?;
                     let ws = Workspace::load(&root)?;
                     let td = ws
@@ -1192,6 +1214,7 @@ async fn main() -> Result<()> {
                         model,
                         effort: Some(eff_level),
                         no_session_persistence: true,
+                        cook_worker: true,
                     };
                     let (v, notes, inv) =
                         invoke_referee_with_retry(drv, &prompt, &root, &invoke_opts).await?;

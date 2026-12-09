@@ -449,6 +449,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             )
             .route("/api/swarm/start", post(swarm::start_swarm_handler))
             .route("/api/swarm/status", get(swarm::swarm_status_handler))
+            .route("/api/swarm/preflight", get(swarm::swarm_preflight_handler))
+            .route(
+                "/api/swarm/cooldowns/clear",
+                post(swarm::swarm_clear_cooldowns_handler),
+            )
             .route("/api/swarm/dismiss", post(swarm::swarm_dismiss_handler))
             .route("/api/swarm/{id}/cancel", post(swarm::swarm_cancel_handler))
             .route(
@@ -536,6 +541,41 @@ pub async fn serve(
             "local edit + CSRF protected"
         }
     );
+    if !mode.is_read_only()
+        && let Ok(ws_boot) = Workspace::load(&root)
+    {
+        let all_claims: Vec<(String, String)> = ws_boot
+            .threads
+            .iter()
+            .flat_map(|(ts, td)| {
+                td.claims
+                    .iter()
+                    .filter(|(_, d)| d.frontmatter.kind == crate::model::CardKind::Claim)
+                    .map(move |(cid, _)| (ts.clone(), cid.clone()))
+            })
+            .collect();
+        let env_pre = crate::swarm::inspect_targets_env_preflight(&ws_boot, &all_claims);
+        for b in &env_pre.blockers {
+            println!(
+                "[env] [warn] {}{}",
+                b.message,
+                b.fix_hint
+                    .as_deref()
+                    .map(|h| format!(" {h}"))
+                    .unwrap_or_default()
+            );
+        }
+        for w in &env_pre.warnings {
+            println!(
+                "[env] [note] {}{}",
+                w.message,
+                w.fix_hint
+                    .as_deref()
+                    .map(|h| format!(" {h}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
     let _ = std::io::Write::flush(&mut std::io::stdout());
     axum::serve(listener, app).await?;
     Ok(())

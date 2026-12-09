@@ -1,13 +1,16 @@
 use crate::cook::{CookOptions, CookPhase, CookPhaseCallback, run_cook_with_hooks};
-use crate::drivers::{DriverConfig, load_drivers};
+use crate::drivers::{
+    DriverConfig, ProviderFailureKind, ProviderFailureSummary, classify_driver_error,
+    format_duration_human, is_driver_runnable, load_drivers, probe_claude_cli_auth,
+};
 use crate::library::excerpt_body_hash;
 use crate::merge::{
     MergeOutcome, StructuredFileKind, classify_structured_path, merge_evidence_3way,
     merge_excerpt_receipt_3way, merge_toml_table_3way,
 };
 use crate::merkle::{compute_next_frontier, current_check_file_hashes, evaluate_workspace};
-use crate::model::{CardKind, EffortLevel, EvidenceFile, ExcerptVerifyReceipt};
-use crate::workspace::{Workspace, is_valid_slug};
+use crate::model::{CardKind, CheckKind, EffortLevel, EvidenceFile, ExcerptVerifyReceipt};
+use crate::workspace::{Workspace, find_executable, is_valid_slug, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -102,6 +105,8 @@ pub struct SwarmRunSnapshot {
     pub cards: Vec<SwarmCardStatus>,
 }
 
+const MAX_SWARM_CARD_LOGS: usize = 500;
+
 struct SwarmCardRuntime {
     thread: String,
     card: String,
@@ -150,6 +155,10 @@ impl SwarmCardRuntime {
     }
 
     fn push_log(&mut self, line: String) {
+        if self.logs.len() >= MAX_SWARM_CARD_LOGS {
+            let excess = self.logs.len() + 1 - MAX_SWARM_CARD_LOGS;
+            self.logs.drain(0..excess);
+        }
         self.logs.push(line.clone());
         let _ = self.log_tx.send(line);
     }
@@ -194,8 +203,305 @@ impl SwarmRunInternal {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PreflightIssue {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunnerPreflight {
+    pub key: String,
+    pub binary: String,
+    pub found: bool,
+    pub cards: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvPreflightReport {
+    pub ok: bool,
+    pub flake_present: bool,
+    pub nix_present: bool,
+    pub direnv_present: bool,
+    pub runners: Vec<RunnerPreflight>,
+    pub blockers: Vec<PreflightIssue>,
+    pub warnings: Vec<PreflightIssue>,
+}
+
+fn nix_pkg_for_binary(bin: &str) -> Option<&'static str> {
+    let base = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin);
+    match base {
+        "python3" | "python" => Some("nixpkgs#python3"),
+        "pdftoppm" | "pdftotext" => Some("nixpkgs#poppler-utils"),
+        "lean" | "lake" => Some("nixpkgs#lean4"),
+        "gp" => Some("nixpkgs#pari"),
+        "sage" => Some("nixpkgs#sage"),
+        "pdflatex" | "xelatex" | "lualatex" => Some("nixpkgs#texliveMedium"),
+        "typst" => Some("nixpkgs#typst"),
+        "git" => Some("nixpkgs#git"),
+        _ => None,
+    }
+}
+
+fn missing_binary_fix_hint(
+    missing_bins: &[String],
+    flake_present: bool,
+    nix_present: bool,
+    direnv_present: bool,
+) -> String {
+    if flake_present && nix_present {
+        if direnv_present {
+            "This repo has `flake.nix`. Run `direnv allow` and restart via `direnv exec . autocrank serve` (or `nix develop --command autocrank serve`).".into()
+        } else {
+            "This repo has `flake.nix`. Restart via `nix develop --command autocrank serve`.".into()
+        }
+    } else if nix_present {
+        let mut pkgs: Vec<&str> = missing_bins
+            .iter()
+            .filter_map(|b| nix_pkg_for_binary(b))
+            .collect();
+        pkgs.sort();
+        pkgs.dedup();
+        if !pkgs.is_empty() {
+            format!(
+                "Restart inside `nix shell {} --command autocrank serve` (or add a `flake.nix` using `mkResearchShell`).",
+                pkgs.join(" ")
+            )
+        } else {
+            format!(
+                "Provide `{}` on PATH before running `autocrank serve`, or update `[runners]` in `project.toml`.",
+                missing_bins.join(", ")
+            )
+        }
+    } else {
+        format!(
+            "Install `{}` on PATH or update `[runners]` in `project.toml`.",
+            missing_bins.join(", ")
+        )
+    }
+}
+
+/// Deterministically verify that the host environment has every check runner binary, script file,
+/// and core tool needed to execute `cook`/`swarm` on `targets`. Zero LLM tokens are spent.
+pub fn inspect_targets_env_preflight(
+    ws: &Workspace,
+    targets: &[(String, String)],
+) -> EnvPreflightReport {
+    let flake_present = ws.root.join("flake.nix").is_file();
+    let nix_present = find_executable("nix").is_some();
+    let direnv_present = find_executable("direnv").is_some();
+    let mut blockers = Vec::new();
+    let mut warnings = Vec::new();
+
+    if find_executable("git").is_none() {
+        blockers.push(PreflightIssue {
+            code: "missing_git".into(),
+            message: "`git` is not on PATH (required for isolated worktrees).".into(),
+            fix_hint: Some(missing_binary_fix_hint(
+                &["git".into()],
+                flake_present,
+                nix_present,
+                direnv_present,
+            )),
+            cards: Vec::new(),
+        });
+    }
+
+    // Track (runner_key, binary) -> set of card keys requiring it
+    let mut runner_cards: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut unconfigured_runners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut missing_files: Vec<(String, String)> = Vec::new();
+
+    for (th_slug, card_id) in targets {
+        let Some(td) = ws.threads.get(th_slug) else {
+            continue;
+        };
+        let Some(doc) = td.claims.get(card_id) else {
+            continue;
+        };
+        let card_key = format!("{th_slug}/{card_id}");
+        for spec in &doc.frontmatter.checks {
+            let check_path = match safe_join(&td.dir, &spec.path) {
+                Ok(p) => p,
+                Err(_) => {
+                    missing_files.push((card_key.clone(), spec.path.clone()));
+                    continue;
+                }
+            };
+            if !check_path.is_file() {
+                missing_files.push((card_key.clone(), spec.path.clone()));
+            }
+            match spec.kind {
+                CheckKind::FormalProof => {
+                    let key = spec.runner.clone().unwrap_or_else(|| "lean".into());
+                    let cmd = ws
+                        .resolve_runner(td, &key)
+                        .unwrap_or_else(|| vec!["lake".into(), "env".into(), "lean".into()]);
+                    if let Some(bin) = cmd.first().filter(|b| !b.trim().is_empty()) {
+                        runner_cards
+                            .entry((key, bin.clone()))
+                            .or_default()
+                            .insert(card_key.clone());
+                    } else {
+                        unconfigured_runners
+                            .entry(key)
+                            .or_default()
+                            .insert(card_key.clone());
+                    }
+                }
+                CheckKind::Falsification | CheckKind::Sanity => {
+                    let key = spec.runner.clone().unwrap_or_else(|| {
+                        check_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("sh")
+                            .to_string()
+                    });
+                    if let Some(cmd) = ws.resolve_runner(td, &key)
+                        && let Some(bin) = cmd.first().filter(|b| !b.trim().is_empty())
+                    {
+                        runner_cards
+                            .entry((key, bin.clone()))
+                            .or_default()
+                            .insert(card_key.clone());
+                    } else {
+                        unconfigured_runners
+                            .entry(key)
+                            .or_default()
+                            .insert(card_key.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut runners = Vec::new();
+    let mut missing_bins_by_bin: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for ((key, bin), cards_set) in runner_cards {
+        let found = Path::new(&bin).is_file() || find_executable(&bin).is_some();
+        let cards: Vec<String> = cards_set.iter().cloned().collect();
+        if !found {
+            missing_bins_by_bin
+                .entry(bin.clone())
+                .or_default()
+                .extend(cards_set);
+        }
+        runners.push(RunnerPreflight {
+            key,
+            binary: bin,
+            found,
+            cards,
+        });
+    }
+
+    for (bin, cards_set) in &missing_bins_by_bin {
+        let cards: Vec<String> = cards_set.iter().cloned().collect();
+        let mut all_missing: Vec<String> = missing_bins_by_bin.keys().cloned().collect();
+        if !ws.library.index.sources.is_empty() && find_executable("pdftoppm").is_none() {
+            all_missing.push("pdftoppm".into());
+        }
+        blockers.push(PreflightIssue {
+            code: format!("missing_runner:{bin}"),
+            message: format!(
+                "Check runner `{bin}` is not on PATH (required by {}).",
+                cards.join(", ")
+            ),
+            fix_hint: Some(missing_binary_fix_hint(
+                &all_missing,
+                flake_present,
+                nix_present,
+                direnv_present,
+            )),
+            cards,
+        });
+    }
+
+    for (key, cards_set) in unconfigured_runners {
+        let cards: Vec<String> = cards_set.into_iter().collect();
+        blockers.push(PreflightIssue {
+            code: format!("unconfigured_runner:{key}"),
+            message: format!(
+                "No runner configured for `.{key}` in `project.toml` or `thread.toml` (required by {}).",
+                cards.join(", ")
+            ),
+            fix_hint: Some(format!(
+                "Add `{key} = [\"...\"]` under `[runners]` in `project.toml`."
+            )),
+            cards,
+        });
+    }
+
+    for (card_key, rel_path) in missing_files {
+        blockers.push(PreflightIssue {
+            code: "missing_check_file".into(),
+            message: format!(
+                "Declared check script `{rel_path}` on `{card_key}` does not exist on disk."
+            ),
+            fix_hint: Some("Fix the path in card frontmatter or create the missing script.".into()),
+            cards: vec![card_key],
+        });
+    }
+
+    if !ws.library.index.sources.is_empty() && find_executable("pdftoppm").is_none() {
+        warnings.push(PreflightIssue {
+            code: "missing_pdftoppm".into(),
+            message: "`pdftoppm` is not on PATH — workers cannot inspect PDF pages via `autocrank source render-page`.".into(),
+            fix_hint: Some(missing_binary_fix_hint(
+                &["pdftoppm".into()],
+                flake_present,
+                nix_present,
+                direnv_present,
+            )),
+            cards: Vec::new(),
+        });
+    }
+
+    EnvPreflightReport {
+        ok: blockers.is_empty(),
+        flake_present,
+        nix_present,
+        direnv_present,
+        runners,
+        blockers,
+        warnings,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProviderCooldown {
+    kind: ProviderFailureKind,
+    until: DateTime<Utc>,
+    reason: String,
+}
+
+fn cooldown_key_matches(requested_model: Option<&str>, stored_key: &str) -> bool {
+    if stored_key == "*" {
+        return true;
+    }
+    match requested_model.map(str::trim).filter(|s| !s.is_empty()) {
+        None => stored_key.is_empty(),
+        Some(m) => {
+            if stored_key.is_empty() {
+                return false;
+            }
+            let ml = m.to_ascii_lowercase();
+            let kl = stored_key.to_ascii_lowercase();
+            ml == kl || ml.starts_with(&format!("{kl}-")) || kl.starts_with(&format!("{ml}-"))
+        }
+    }
+}
+
 pub struct SwarmManager {
     current: Mutex<Option<SwarmRunInternal>>,
+    cooldowns: Mutex<BTreeMap<(String, String), ProviderCooldown>>,
+    catalog_cache: Mutex<Option<(std::time::Instant, Vec<crate::drivers::DriverCatalogEntry>)>>,
 }
 
 impl Default for SwarmManager {
@@ -208,6 +514,144 @@ impl SwarmManager {
     pub fn new() -> Self {
         Self {
             current: Mutex::new(None),
+            cooldowns: Mutex::new(BTreeMap::new()),
+            catalog_cache: Mutex::new(None),
+        }
+    }
+
+    pub fn cached_driver_catalog(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Option<Vec<crate::drivers::DriverCatalogEntry>> {
+        let guard = self.catalog_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|(ts, entries)| (ts.elapsed() < max_age).then(|| entries.clone()))
+    }
+
+    pub fn store_driver_catalog(&self, entries: Vec<crate::drivers::DriverCatalogEntry>) {
+        if let Ok(mut guard) = self.catalog_cache.lock() {
+            *guard = Some((std::time::Instant::now(), entries));
+        }
+    }
+
+    pub fn record_provider_cooldown(
+        &self,
+        driver: &str,
+        requested_model: Option<&str>,
+        summary: &ProviderFailureSummary,
+    ) {
+        if !summary.kind.is_provider_wide() {
+            return;
+        }
+        let secs = summary
+            .retry_after_secs
+            .unwrap_or(match summary.kind {
+                ProviderFailureKind::QuotaExceeded => 15 * 60,
+                ProviderFailureKind::AuthError
+                | ProviderFailureKind::BillingError
+                | ProviderFailureKind::ModelError => 5 * 60,
+                ProviderFailureKind::Other => 0,
+            })
+            .clamp(60, 24 * 3600);
+        let until = Utc::now() + chrono::Duration::seconds(secs as i64);
+        let entry = ProviderCooldown {
+            kind: summary.kind,
+            until,
+            reason: summary.short_line.clone(),
+        };
+        let mut guard = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        let req_clean = requested_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match summary.kind {
+            ProviderFailureKind::AuthError | ProviderFailureKind::BillingError => {
+                // Account-wide failure blocks all models on this driver until cleared/expired.
+                guard.insert((driver.to_string(), "*".into()), entry);
+            }
+            ProviderFailureKind::QuotaExceeded | ProviderFailureKind::ModelError => {
+                if let Some(ref aff) = summary.affected_model {
+                    guard.insert((driver.to_string(), aff.clone()), entry.clone());
+                }
+                match req_clean {
+                    Some(m) => {
+                        guard.insert((driver.to_string(), m), entry);
+                    }
+                    None => {
+                        guard.insert((driver.to_string(), String::new()), entry);
+                    }
+                }
+            }
+            ProviderFailureKind::Other => {}
+        }
+    }
+
+    pub fn clear_cooldowns(&self) {
+        let mut guard = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        if let Ok(mut cguard) = self.catalog_cache.lock() {
+            *cguard = None;
+        }
+    }
+
+    pub fn active_cooldowns_map(&self) -> BTreeMap<(String, String), String> {
+        let now = Utc::now();
+        let mut guard = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, cd| cd.until > now);
+        guard
+            .iter()
+            .map(|(k, cd)| {
+                let rem = (cd.until - now).num_seconds().max(1) as u64;
+                let msg = format!(
+                    "{} (retry in ~{})",
+                    cd.kind.label(),
+                    format_duration_human(rem)
+                );
+                (k.clone(), msg)
+            })
+            .collect()
+    }
+
+    pub fn matching_cooldown(&self, driver: &str, model: Option<&str>) -> Option<String> {
+        let now = Utc::now();
+        let mut guard = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, cd| cd.until > now);
+        for ((drv, mkey), cd) in guard.iter() {
+            if drv == driver && cooldown_key_matches(model, mkey) {
+                let rem = (cd.until - now).num_seconds().max(1) as u64;
+                return Some(format!(
+                    "{} (cooldown ~{} remaining)",
+                    cd.reason,
+                    format_duration_human(rem)
+                ));
+            }
+        }
+        None
+    }
+
+    fn halt_wave_on_provider_error(&self, run_id: &str, short_reason: &str) {
+        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut run) = *guard else {
+            return;
+        };
+        if run.id != run_id || run.cancelled {
+            return;
+        }
+        run.cancelled = true;
+        let _ = run.cancel_tx.send(true);
+        for c in &mut run.cards {
+            if c.phase == SwarmCardPhase::Queued {
+                c.phase = SwarmCardPhase::Cancelled;
+                c.summary = format!("Halted: {short_reason}");
+                c.push_log(format!(
+                    "[swarm] wave halted after provider error: {short_reason}"
+                ));
+            } else if c.phase.is_active() {
+                c.push_log(format!(
+                    "[swarm] halting wave after provider error: {short_reason}"
+                ));
+            }
         }
     }
 
@@ -282,7 +726,7 @@ impl SwarmManager {
             bail!("Select at least one frontier card to swarm.");
         }
 
-        // Validate drivers
+        // Validate drivers, auth, and active provider cooldowns BEFORE touching git/worktrees
         let drivers = load_drivers(&ws_root)?;
         let dev_drv = drivers
             .drivers
@@ -294,8 +738,53 @@ impl SwarmManager {
                 cfg.dev_driver
             );
         }
-        if !drivers.drivers.contains_key(&cfg.referee_driver) {
-            bail!("Unknown referee driver `{}`", cfg.referee_driver);
+        if !is_driver_runnable(dev_drv) {
+            bail!(
+                "Swarm dev driver `{}` is not runnable in this environment (binary missing from PATH or credentials unset).",
+                cfg.dev_driver
+            );
+        }
+        let ref_drv = drivers
+            .drivers
+            .get(&cfg.referee_driver)
+            .ok_or_else(|| anyhow!("Unknown referee driver `{}`", cfg.referee_driver))?;
+        if !is_driver_runnable(ref_drv) {
+            bail!(
+                "Swarm referee driver `{}` is not runnable in this environment (binary missing from PATH, API key unset, or local endpoint unreachable).",
+                cfg.referee_driver
+            );
+        }
+        let anthropic_key_set =
+            std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+        for (role_lbl, drv_name, drv_cfg) in [
+            ("dev", &cfg.dev_driver, dev_drv),
+            ("referee", &cfg.referee_driver, ref_drv),
+        ] {
+            if let DriverConfig::Cli { cmd, .. } = drv_cfg
+                && let Some(bin) = cmd.first()
+                && !anthropic_key_set
+                && let Some(st) = probe_claude_cli_auth(bin).await
+                && !st.logged_in
+            {
+                bail!(
+                    "Swarm {role_lbl} driver `{drv_name}` is not logged in (`claude auth status` reports loggedIn=false and ANTHROPIC_API_KEY is unset). Run `claude auth login` or choose another driver."
+                );
+            }
+        }
+        if let Some(cd) = self.matching_cooldown(&cfg.dev_driver, cfg.dev_model.as_deref()) {
+            bail!(
+                "Dev driver `{}` ({}) is in provider cooldown: {cd}. Choose another model/driver or click Re-check after resolving.",
+                cfg.dev_driver,
+                cfg.dev_model.as_deref().unwrap_or("default model")
+            );
+        }
+        if let Some(cd) = self.matching_cooldown(&cfg.referee_driver, cfg.referee_model.as_deref())
+        {
+            bail!(
+                "Referee driver `{}` ({}) is in provider cooldown: {cd}. Choose another model/driver or click Re-check after resolving.",
+                cfg.referee_driver,
+                cfg.referee_model.as_deref().unwrap_or("default model")
+            );
         }
 
         // Verify git repo with HEAD
@@ -349,6 +838,24 @@ impl SwarmManager {
             ));
         }
 
+        // Deterministic environment preflight for all selected targets (runners, scripts, git)
+        let target_pairs: Vec<(String, String)> = dedup_targets
+            .iter()
+            .map(|(th, c, _)| (th.clone(), c.clone()))
+            .collect();
+        let env_pre = inspect_targets_env_preflight(&ws, &target_pairs);
+        if !env_pre.ok {
+            let details: Vec<String> = env_pre
+                .blockers
+                .iter()
+                .map(|b| match b.fix_hint {
+                    Some(ref h) => format!("{} {h}", b.message),
+                    None => b.message.clone(),
+                })
+                .collect();
+            bail!("Environment preflight failed: {}", details.join(" | "));
+        }
+
         let concurrency = cfg.concurrency.clamp(1, 4);
         let max_steps = cfg.max_steps_per_card.clamp(1, 12);
         let run_id = format!("swarm-{}", Utc::now().format("%Y%m%d-%H%M%S-%3f"));
@@ -364,7 +871,7 @@ impl SwarmManager {
             let cards = dedup_targets
                 .iter()
                 .map(|(th, c, title)| {
-                    let (log_tx, _) = broadcast::channel::<String>(256);
+                    let (log_tx, _) = broadcast::channel::<String>(512);
                     SwarmCardRuntime {
                         thread: th.clone(),
                         card: c.clone(),
@@ -401,6 +908,8 @@ impl SwarmManager {
         let run_id_bg = run_id.clone();
 
         tokio::spawn(async move {
+            // Safely sweep any previously orphaned zero-commit, clean swarm worktrees before starting.
+            let _ = prune_untouched_swarm_worktrees(&ws_root).await;
             let mut handles = Vec::new();
             for (thread, card, _title) in dedup_targets {
                 let mgr_c = Arc::clone(&mgr);
@@ -427,16 +936,28 @@ impl SwarmManager {
                     }
 
                     let branch_name = format!("swarm/{run_id_c}/{thread}-{card}");
-                    let (cook_tx, mut cook_rx) = broadcast::channel::<String>(256);
+                    let (cook_tx, mut cook_rx) = broadcast::channel::<String>(512);
                     let mgr_log = Arc::clone(&mgr_c);
                     let rid_log = run_id_c.clone();
                     let th_log = thread.clone();
                     let cd_log = card.clone();
                     let log_pump = tokio::spawn(async move {
-                        while let Ok(line) = cook_rx.recv().await {
-                            mgr_log.update_card(&rid_log, &th_log, &cd_log, |c| {
-                                c.push_log(line);
-                            });
+                        loop {
+                            match cook_rx.recv().await {
+                                Ok(line) => {
+                                    mgr_log.update_card(&rid_log, &th_log, &cd_log, |c| {
+                                        c.push_log(line);
+                                    });
+                                }
+                                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                    mgr_log.update_card(&rid_log, &th_log, &cd_log, |c| {
+                                        c.push_log(format!(
+                                            "[swarm] ... skipped {skipped} log line(s) ..."
+                                        ));
+                                    });
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
                         }
                     });
 
@@ -501,8 +1022,13 @@ impl SwarmManager {
                                 c.step = outcome.steps_run;
                             });
                             if cancelled_now && outcome.final_phase == CookPhase::Stopped {
+                                let kept_worktree = outcome.worktree.exists();
                                 mgr_c.update_card(&run_id_c, &thread, &card, |c| {
                                     c.phase = SwarmCardPhase::Cancelled;
+                                    if !kept_worktree {
+                                        c.branch = None;
+                                        c.worktree = None;
+                                    }
                                     c.summary = "Cancelled".into();
                                     c.push_log("[swarm] cancelled.".into());
                                 });
@@ -575,11 +1101,40 @@ impl SwarmManager {
                             }
                         }
                         Err(e) => {
+                            let err_raw = format!("{e:#}");
+                            let classified = classify_driver_error(&err_raw);
+                            let branch_exists = run_git_raw(
+                                &ws_root_c,
+                                &[
+                                    "show-ref",
+                                    "--verify",
+                                    "--quiet",
+                                    &format!("refs/heads/{branch_name}"),
+                                ],
+                            )
+                            .await
+                            .is_ok_and(|o| o.code == 0);
+                            let mut failed_during_referee = false;
                             mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                failed_during_referee = c.phase == SwarmCardPhase::Refereeing;
                                 c.phase = SwarmCardPhase::Failed;
-                                c.summary = format!("{e}");
-                                c.push_log(format!("[swarm] [error] {e:#}"));
+                                if !branch_exists {
+                                    c.branch = None;
+                                    c.worktree = None;
+                                }
+                                c.summary = classified.short_line.clone();
+                                c.push_log(format!("[swarm] [error] {err_raw}"));
                             });
+                            if classified.kind.is_provider_wide() {
+                                let (drv_name, drv_model) = if failed_during_referee {
+                                    (&cfg_c.referee_driver, cfg_c.referee_model.as_deref())
+                                } else {
+                                    (&cfg_c.dev_driver, cfg_c.dev_model.as_deref())
+                                };
+                                mgr_c.record_provider_cooldown(drv_name, drv_model, &classified);
+                                mgr_c
+                                    .halt_wave_on_provider_error(&run_id_c, &classified.short_line);
+                            }
                         }
                     }
                 });
@@ -769,6 +1324,66 @@ async fn cleanup_worktree_and_branch(
     if let Some(br) = branch {
         let _ = run_git_raw(ws_root, &["branch", "-D", br]).await;
     }
+}
+
+/// Remove orphaned `.autocrank-worktrees/swarm-*` worktrees (and their `swarm/*` branches)
+/// ONLY when they have zero commits ahead of `HEAD` and a completely clean working tree.
+pub async fn prune_untouched_swarm_worktrees(ws_root: &Path) -> usize {
+    let Ok(out) = run_git_raw(ws_root, &["worktree", "list", "--porcelain"]).await else {
+        return 0;
+    };
+    if out.code != 0 {
+        return 0;
+    }
+    let wt_prefix = ws_root.join(".autocrank-worktrees");
+    let mut entries: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_branch: Option<String> = None;
+    for line in out.stdout.lines() {
+        if line.trim().is_empty() {
+            if let Some(p) = cur_path.take() {
+                entries.push((p, cur_branch.take()));
+            }
+        } else if let Some(rest) = line.strip_prefix("worktree ") {
+            cur_path = Some(PathBuf::from(rest.trim()));
+        } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
+            cur_branch = Some(rest.trim().to_string());
+        }
+    }
+    if let Some(p) = cur_path.take() {
+        entries.push((p, cur_branch.take()));
+    }
+
+    let mut pruned = 0usize;
+    for (wt_path, branch_opt) in entries {
+        if !wt_path.starts_with(&wt_prefix) {
+            continue;
+        }
+        let Some(branch) = branch_opt.filter(|b| b.starts_with("swarm/")) else {
+            continue;
+        };
+        let ahead = run_git_raw(
+            ws_root,
+            &["rev-list", "--count", &format!("HEAD..{branch}")],
+        )
+        .await
+        .ok()
+        .filter(|o| o.code == 0)
+        .and_then(|o| o.stdout.trim().parse::<u64>().ok());
+        if ahead != Some(0) {
+            continue;
+        }
+        let clean = run_git_raw(&wt_path, &["status", "--porcelain", "-uall"])
+            .await
+            .ok()
+            .is_some_and(|o| o.code == 0 && o.stdout.trim().is_empty());
+        if !clean {
+            continue;
+        }
+        cleanup_worktree_and_branch(ws_root, Some(&branch), Some(&wt_path)).await;
+        pruned += 1;
+    }
+    pruned
 }
 
 /// Safely land a swarm card branch into the main working tree:
@@ -1364,5 +1979,278 @@ EOF
             .unwrap();
         assert_eq!(landed.cards[0].phase, SwarmCardPhase::Landed);
         assert!(landed.cards[0].branch.is_none());
+    }
+
+    #[tokio::test]
+    async fn prune_untouched_swarm_worktrees_removes_empty_and_preserves_dirty_or_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "prune-test", "t1", VerificationMode::Hybrid).unwrap();
+        run_git_raw(root, &["init", "-b", "main"]).await.unwrap();
+        run_git_raw(root, &["config", "user.email", "t@example.com"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["config", "user.name", "Test"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["add", "-A"]).await.unwrap();
+        run_git_raw(root, &["commit", "-m", "init"]).await.unwrap();
+
+        let wt_base = root.join(".autocrank-worktrees");
+        fs::create_dir_all(&wt_base).unwrap();
+        let wt_empty = wt_base.join("swarm-empty-1");
+        let wt_dirty = wt_base.join("swarm-dirty-2");
+        let wt_comm = wt_base.join("swarm-comm-3");
+        run_git_raw(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "swarm/wave1/empty",
+                wt_empty.to_str().unwrap(),
+                "HEAD",
+            ],
+        )
+        .await
+        .unwrap();
+        run_git_raw(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "swarm/wave1/dirty",
+                wt_dirty.to_str().unwrap(),
+                "HEAD",
+            ],
+        )
+        .await
+        .unwrap();
+        fs::write(wt_dirty.join("draft.txt"), "unsaved edit\n").unwrap();
+
+        run_git_raw(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "swarm/wave1/comm",
+                wt_comm.to_str().unwrap(),
+                "HEAD",
+            ],
+        )
+        .await
+        .unwrap();
+        fs::write(wt_comm.join("done.txt"), "committed work\n").unwrap();
+        run_git_raw(&wt_comm, &["add", "done.txt"]).await.unwrap();
+        run_git_raw(&wt_comm, &["commit", "-m", "real work"])
+            .await
+            .unwrap();
+
+        let pruned = prune_untouched_swarm_worktrees(root).await;
+        assert_eq!(pruned, 1);
+        assert!(!wt_empty.exists());
+        assert!(wt_dirty.exists());
+        assert!(wt_comm.exists());
+    }
+
+    #[test]
+    fn swarm_card_runtime_caps_log_history_at_limit() {
+        let (log_tx, _rx) = broadcast::channel::<String>(16);
+        let mut rt = SwarmCardRuntime {
+            thread: "t1".into(),
+            card: "c1".into(),
+            title: "Card 1".into(),
+            phase: SwarmCardPhase::Developing,
+            step: 1,
+            max_steps: 3,
+            branch: None,
+            worktree: None,
+            summary: String::new(),
+            logs: Vec::new(),
+            log_tx,
+        };
+        for i in 0..(MAX_SWARM_CARD_LOGS + 40) {
+            rt.push_log(format!("line-{i}"));
+        }
+        assert_eq!(rt.logs.len(), MAX_SWARM_CARD_LOGS);
+        assert_eq!(rt.logs.first().map(String::as_str), Some("line-40"));
+        assert_eq!(rt.logs.last().map(String::as_str), Some("line-539"));
+    }
+
+    #[tokio::test]
+    async fn preflight_blocks_missing_runner_and_wave_halts_on_provider_quota_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "pf-test",
+            "t1",
+            crate::model::VerificationMode::Hybrid,
+        )
+        .unwrap();
+
+        // Card `missing-run` uses a nonexistent runner binary -> preflight must block before worktree creation
+        fs::write(root.join("threads/t1/checks/c_miss.xyz"), "exit 0\n").unwrap();
+        fs::write(
+            root.join("threads/t1/cards/missing-run.md"),
+            "+++\ntitle = \"Needs missing runner\"\n[[checks]]\nid = \"c1\"\nkind = \"falsification\"\npath = \"checks/c_miss.xyz\"\nrunner = \"missing_bin\"\n+++\n\n## Statement\n\nNon-trivial statement.\n\n## Proof\n\nProof text with enough words.\n",
+        )
+        .unwrap();
+        // Configure `missing_bin` in project.toml pointing to a non-existent executable
+        let mut proj = fs::read_to_string(root.join("project.toml")).unwrap();
+        proj.push_str("\nmissing_bin = [\"autocrank-nonexistent-runner-xyz\"]\n");
+        fs::write(root.join("project.toml"), proj).unwrap();
+
+        // Two clean frontier cards using `sh` + a mock driver that hits 429 RESOURCE_EXHAUSTED
+        fs::write(root.join("threads/t1/cards/c-a.md"), "+++\ntitle = \"Card A\"\n+++\n\n## Statement\n\nStatement A for testing.\n\n## Proof\n\nProof A with sufficient detail.\n").unwrap();
+        fs::write(root.join("threads/t1/cards/c-b.md"), "+++\ntitle = \"Card B\"\n+++\n\n## Statement\n\nStatement B for testing.\n\n## Proof\n\nProof B with sufficient detail.\n").unwrap();
+
+        let count_file = root.join("driver_calls.txt");
+        let drv_429 = root.join("mock-429.sh");
+        fs::write(
+            &drv_429,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\necho x >> \"{}\"\necho 'Error 429 RESOURCE_EXHAUSTED model: gemini-3.1-pro generate_requests_per_model_per_day retryDelay:7200s' >&2\necho 'AGY_ERROR: {{\"short_error\":\"Error 429 RESOURCE_EXHAUSTED model: gemini-3.1-pro retryDelay:7200s\"}}' >&2\nexit 3\n",
+                count_file.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&drv_429).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&drv_429, perms).unwrap();
+        }
+        fs::write(
+            root.join("drivers.toml"),
+            format!(
+                "[drivers.mock-429]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+                drv_429.display()
+            ),
+        )
+        .unwrap();
+
+        run_git_raw(root, &["init", "-b", "main"]).await.unwrap();
+        run_git_raw(root, &["config", "user.email", "t@example.com"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["config", "user.name", "Test"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["add", "-A"]).await.unwrap();
+        run_git_raw(root, &["commit", "-m", "init"]).await.unwrap();
+
+        let mgr = Arc::new(SwarmManager::new());
+        let sync_lock = Arc::new(AsyncMutex::new(()));
+
+        // 1. Missing runner blocks start_wave immediately (zero worktrees created, zero driver calls)
+        let blocked = mgr
+            .start_wave(
+                root.to_path_buf(),
+                Arc::clone(&sync_lock),
+                SwarmConfig {
+                    targets: vec![SwarmTarget {
+                        thread: "t1".into(),
+                        card: "missing-run".into(),
+                    }],
+                    dev_driver: "mock-429".into(),
+                    referee_driver: "mock-429".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::High,
+                    referee_effort: EffortLevel::High,
+                    max_steps_per_card: 1,
+                    step_timeout_secs: 60,
+                    concurrency: 1,
+                    auto_land: true,
+                },
+            )
+            .await;
+        let err_msg = blocked.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("autocrank-nonexistent-runner-xyz"),
+            "expected missing runner preflight error, got: {err_msg}"
+        );
+        assert!(
+            !count_file.exists(),
+            "driver must not run when preflight fails"
+        );
+
+        // 2. 2-card wave with concurrency=1: card 1 hits 429 -> card 2 is halted WITHOUT spawning driver
+        mgr.start_wave(
+            root.to_path_buf(),
+            Arc::clone(&sync_lock),
+            SwarmConfig {
+                targets: vec![
+                    SwarmTarget {
+                        thread: "t1".into(),
+                        card: "c-a".into(),
+                    },
+                    SwarmTarget {
+                        thread: "t1".into(),
+                        card: "c-b".into(),
+                    },
+                ],
+                dev_driver: "mock-429".into(),
+                referee_driver: "mock-429".into(),
+                dev_model: None,
+                referee_model: None,
+                dev_effort: EffortLevel::High,
+                referee_effort: EffortLevel::High,
+                max_steps_per_card: 1,
+                step_timeout_secs: 60,
+                concurrency: 1,
+                auto_land: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..80 {
+            if let Some(snap) = mgr.snapshot()
+                && !snap.active
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let snap = mgr.snapshot().unwrap();
+        assert!(!snap.active);
+        let ca = snap.cards.iter().find(|c| c.card == "c-a").unwrap();
+        let cb = snap.cards.iter().find(|c| c.card == "c-b").unwrap();
+        assert_eq!(ca.phase, SwarmCardPhase::Failed);
+        assert!(
+            ca.summary.contains("Quota exhausted (429)") && !ca.summary.contains("AGY_ERROR"),
+            "expected concise 1-line quota summary, got: {}",
+            ca.summary
+        );
+        assert_eq!(cb.phase, SwarmCardPhase::Cancelled);
+        assert!(
+            cb.summary.contains("Halted:"),
+            "expected second card halted cleanly, got: {}",
+            cb.summary
+        );
+        let calls = fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(
+            calls, 1,
+            "wave circuit breaker must prevent card 2 from calling driver"
+        );
+
+        // 3. Cooldown blocks default and matching prefix model (`gemini-3.1-pro-high`), allows other models
+        assert!(mgr.matching_cooldown("mock-429", None).is_some());
+        assert!(
+            mgr.matching_cooldown("mock-429", Some("gemini-3.1-pro-high"))
+                .is_some()
+        );
+        assert!(
+            mgr.matching_cooldown("mock-429", Some("gemini-4-neon-high"))
+                .is_none()
+        );
+
+        mgr.clear_cooldowns();
+        assert!(mgr.matching_cooldown("mock-429", None).is_none());
     }
 }

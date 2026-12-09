@@ -4591,8 +4591,73 @@ details.cb-modal-group[open] > summary.cb-modal-sec-head::before {
 .cb-swarm-pill.tone-muted   { background: var(--muted-bg); color: var(--muted); border: 1px solid var(--border); }
 
 .cb-swarm-modal {
-  width: min(560px, calc(100vw - 32px));
+  width: min(680px, calc(100vw - 32px));
 }
+.cb-swarm-preflight {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 9px 12px;
+  background: var(--surface-subtle, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cb-swarm-preflight[hidden] { display: none; }
+.cb-swarm-preflight.tone-success { border-color: var(--success); background: var(--success-bg); }
+.cb-swarm-preflight.tone-warning { border-color: var(--warning); background: var(--warning-bg); }
+.cb-swarm-preflight.tone-error   { border-color: var(--error); background: var(--error-bg); }
+.cb-swarm-preflight-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cb-swarm-preflight-status {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.cb-swarm-preflight.tone-error .cb-swarm-preflight-status { color: var(--error); }
+.cb-swarm-preflight.tone-warning .cb-swarm-preflight-status { color: var(--warning); }
+.cb-swarm-preflight.tone-success .cb-swarm-preflight-status { color: var(--success); }
+.cb-swarm-preflight-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.cb-swarm-preflight-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cb-swarm-preflight-list:empty { display: none; }
+.cb-swarm-pf-item {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--fg);
+  padding-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+.cb-swarm-pf-hint {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  word-break: break-word;
+}
+.cb-swarm-model-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+.cb-swarm-meta-line.tone-ok    { color: var(--success); }
+.cb-swarm-meta-line.tone-warn  { color: var(--warning); }
+.cb-swarm-meta-line.tone-err   { color: var(--error); font-weight: 500; }
+.cb-swarm-meta-line.tone-muted { color: var(--muted); }
 .cb-swarm-checklist {
   display: flex;
   flex-direction: column;

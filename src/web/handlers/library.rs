@@ -446,31 +446,56 @@ pub struct SimpleCsrfForm {
     csrf: String,
 }
 
+#[derive(Deserialize)]
+pub struct VerifyExcerptForm {
+    csrf: String,
+    #[serde(default)]
+    status: Option<String>,
+}
+
 pub async fn library_verify_excerpt_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxPath((source, excerpt)): AxPath<(String, String)>,
-    Form(form): Form<SimpleCsrfForm>,
+    Form(form): Form<VerifyExcerptForm>,
 ) -> Response {
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    let target_status = match form.status.as_deref().map(str::trim) {
+        None | Some("") | Some("verified") => ExcerptStatus::Verified,
+        Some("draft") => ExcerptStatus::Draft,
+        Some("ocr_unverified") => ExcerptStatus::OcrUnverified,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Invalid excerpt status `{other}` (expected verified, draft, or ocr_unverified)"
+                ),
+            )
+                .into_response();
+        }
+    };
     let wants_json = headers
         .get(axum::http::header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.contains("application/json"));
-    match set_excerpt_status(&state.root, &source, &excerpt, ExcerptStatus::Verified) {
+    match set_excerpt_status(&state.root, &source, &excerpt, target_status) {
         Ok(_) if wants_json => axum::Json(serde_json::json!({
             "ok": true,
             "source": source,
             "excerpt": excerpt,
-            "status": "verified"
+            "status": target_status.label()
         }))
         .into_response(),
-        Ok(_) => Redirect::to(&format!(
-            "/library/{source}/e/{excerpt}?msg=Excerpt%20verified"
-        ))
-        .into_response(),
+        Ok(_) => {
+            let msg = if target_status == ExcerptStatus::Verified {
+                "Excerpt%20verified"
+            } else {
+                "Excerpt%20verification%20reverted"
+            };
+            Redirect::to(&format!("/library/{source}/e/{excerpt}?msg={msg}")).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }

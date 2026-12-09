@@ -198,28 +198,19 @@ pub fn render_library_partial(
             let sid_esc = escape_html(sid);
             let ex_esc = escape_html(ex_slug);
             let src = lib.index.sources.get(sid);
-            let page_frag = ex_doc
-                .frontmatter
-                .page_start
-                .map(|p| format!("#page={p}"))
-                .unwrap_or_default();
-            let iframe_frag = ex_doc
-                .frontmatter
-                .page_start
+            let eff_page = ex_doc.frontmatter.effective_page_start();
+            let page_frag = eff_page.map(|p| format!("#page={p}")).unwrap_or_default();
+            let iframe_frag = eff_page
                 .map(|p| format!("#page={p}&navpanes=0&pagemode=none"))
                 .unwrap_or_else(|| "#navpanes=0&pagemode=none".to_string());
             let has_local_pdf = src.and_then(|s| s.pdf_blob.as_ref()).is_some()
                 && !mode.static_omits_library_pdfs();
             let (pdf_source, pdf_page, pdf_iframe_url, pdf_tab_url, pdf_bar_title, pdf_empty_html) =
                 if has_local_pdf {
-                    let pg = ex_doc
-                        .frontmatter
-                        .page_start
-                        .map(|p| format!(" (page {p})"))
-                        .unwrap_or_default();
+                    let pg = eff_page.map(|p| format!(" (page {p})")).unwrap_or_default();
                     (
                         Some(sid.to_string()),
-                        ex_doc.frontmatter.page_start,
+                        eff_page,
                         Some(format!("/library/pdf/{sid}{iframe_frag}")),
                         Some(format!("/library/pdf/{sid}{page_frag}")),
                         format!("Original PDF{pg}"),

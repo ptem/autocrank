@@ -2853,6 +2853,56 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
             .is_file()
     );
 
+    // Walking back verification via `status=draft` reverts frontmatter and removes receipt
+    let r_undo = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/library/{sid}/e/{ex_slug}/verify"))
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ACCEPT, "application/json")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::from("csrf=tok&status=draft"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_undo.status(), StatusCode::OK);
+    let undo_json: serde_json::Value =
+        serde_json::from_slice(&r_undo.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(undo_json["ok"], true);
+    assert_eq!(undo_json["status"], "draft");
+    assert!(
+        !root
+            .join(format!(".evidence/_excerpts/{sid}/{ex_slug}.json"))
+            .exists(),
+        "reverting verification must remove the excerpt verify receipt"
+    );
+
+    // Re-verify to continue downstream checks
+    let r_reverify = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/library/{sid}/e/{ex_slug}/verify"))
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ACCEPT, "application/json")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::from("csrf=tok&status=verified"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_reverify.status(), StatusCode::OK);
+    assert!(
+        root.join(format!(".evidence/_excerpts/{sid}/{ex_slug}.json"))
+            .is_file()
+    );
+
     let ws2 = Workspace::load(root).unwrap();
     let eval2 = evaluate_workspace(&ws2);
     let mc2 = &eval2.threads["t1"].states["main-claim"];
@@ -3096,7 +3146,62 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     .unwrap();
     assert!(board_html.contains(r#"id="cb-swarm-btn""#));
     assert!(board_html.contains(r#"id="cb-swarm-modal""#));
+    assert!(board_html.contains(r#"id="cb-swarm-preflight""#));
+    assert!(board_html.contains(r#"id="cb-swarm-dev-model""#));
+    assert!(board_html.contains(r#"id="cb-swarm-ref-model""#));
     assert!(board_html.contains(r#"id="cb-swarm-drawer""#));
+    assert!(
+        board_html.contains(r#"document.querySelector("dialog[open]")"#),
+        "live workspace reload must defer while a <dialog open> modal is active"
+    );
+
+    // GET /api/swarm/preflight returns structured env + driver catalog
+    let r_pf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/swarm/preflight")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pf.status(), StatusCode::OK);
+    let pf_json: serde_json::Value =
+        serde_json::from_slice(&r_pf.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(pf_json.get("env").is_some());
+    assert!(pf_json.get("drivers").and_then(|d| d.as_array()).is_some());
+
+    // POST /api/swarm/cooldowns/clear enforces CSRF
+    let r_cd_nocsrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/cooldowns/clear")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cd_nocsrf.status(), StatusCode::FORBIDDEN);
+    let r_cd_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/cooldowns/clear")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cd_ok.status(), StatusCode::OK);
 
     // Missing CSRF -> 403
     let r_nocsrf = app
@@ -3183,6 +3288,20 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     .unwrap();
     assert!(!ro_board_html.contains(r#"id="cb-swarm-btn""#));
 
+    let r_ro_pf = app_ro
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/swarm/preflight")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ro_pf.status(), StatusCode::NOT_FOUND);
+
     let r_ro_start = app_ro
         .oneshot(
             Request::builder()
@@ -3232,7 +3351,7 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     .unwrap();
     fs::write(
         ex_dir.join("thm-2.md"),
-        "+++\ntitle = \"Theorem 2\"\npages = \"7\"\npage_start = 7\nstatus = \"draft\"\n+++\n\nThen $x^2 > 0$.\n",
+        "+++\ntitle = \"Theorem 2\"\npages = \"49-50\"\nstatus = \"draft\"\n+++\n\nThen $x^2 > 0$.\n",
     )
     .unwrap();
 
@@ -3430,6 +3549,29 @@ async fn partial_navigation_and_http_caching_work_across_workbench_and_library()
     assert_eq!(
         lib_json["pdf_iframe_url"],
         "/library/pdf/paper#page=4&navpanes=0&pagemode=none"
+    );
+
+    // Excerpt with only `pages = "49-50"` (no explicit `page_start`) falls back to page 49.
+    let r_lib_part2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library/paper/e/thm-2")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("x-autocrank-partial", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_lib_part2.status(), StatusCode::OK);
+    let lib_json2: serde_json::Value =
+        serde_json::from_slice(&r_lib_part2.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(lib_json2["pdf_page"], 49);
+    assert_eq!(
+        lib_json2["pdf_iframe_url"],
+        "/library/pdf/paper#page=49&navpanes=0&pagemode=none"
     );
 
     let r_src_part = app

@@ -1168,3 +1168,208 @@ fn e2e_cards_shared_conventions_cross_thread_lock_and_next_frontier() {
     );
     assert!(run_ac(root, &["check"]).status.success());
 }
+
+#[test]
+fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init",
+            "--name",
+            "worker-e2e",
+            "--thread",
+            "main",
+            "--mode",
+            "hybrid",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    write_exec_script(
+        &root.join("threads/main/checks/ok.sh"),
+        "#!/bin/sh\necho 'check ok'\nexit 0\n",
+    );
+    fs::write(
+        root.join("threads/main/cards/c1.md"),
+        "+++\ntitle = \"Worker isolation lemma\"\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor any real numbers $a, b$, $(a - b)^2 \\ge 0$ implies $a^2 + b^2 \\ge 2ab$.\n\n## Proof\n\nExpanding $(a - b)^2 = a^2 - 2ab + b^2 \\ge 0$ and adding $2ab$ to both sides gives $a^2 + b^2 \\ge 2ab$.\n\n## Notes\n\nInitial draft.\n",
+    )
+    .unwrap();
+
+    // 1. Direct CLI checks under AUTOCRANK_COOK_WORKER=1 never write `.evidence/`
+    let ev_path = root.join(".evidence/main/c1.json");
+    assert!(!ev_path.exists());
+
+    let rc = Command::new(bin_path())
+        .args(["--root"])
+        .arg(root)
+        .args(["run-check", "main", "c1"])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(
+        rc.status.success(),
+        "dry-run run-check failed: {}",
+        String::from_utf8_lossy(&rc.stderr)
+    );
+    let rc_out = String::from_utf8_lossy(&rc.stdout);
+    assert!(
+        rc_out.contains("[PASS] ok"),
+        "expected [PASS] ok, got:\n{rc_out}"
+    );
+    assert!(
+        rc_out.contains("dry-run"),
+        "expected dry-run note in worker mode, got:\n{rc_out}"
+    );
+    assert!(
+        !ev_path.exists(),
+        "AUTOCRANK_COOK_WORKER=1 run-check must NOT write .evidence/"
+    );
+
+    let rrec = Command::new(bin_path())
+        .args(["--root"])
+        .arg(root)
+        .args([
+            "referee",
+            "record",
+            "main",
+            "c1",
+            "--verdict",
+            "PASS",
+            "--notes",
+            "self",
+        ])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(rrec.status.success());
+    assert!(
+        String::from_utf8_lossy(&rrec.stdout).contains("skipped `referee record`"),
+        "expected skipped message, got:\n{}",
+        String::from_utf8_lossy(&rrec.stdout)
+    );
+    assert!(
+        !ev_path.exists(),
+        "AUTOCRANK_COOK_WORKER=1 referee record must NOT write .evidence/"
+    );
+
+    let rrun = Command::new(bin_path())
+        .args(["--root"])
+        .arg(root)
+        .args(["referee", "run", "main", "c1"])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(rrun.status.success());
+    assert!(
+        String::from_utf8_lossy(&rrun.stdout).contains("skipped `referee run`"),
+        "expected skipped message, got:\n{}",
+        String::from_utf8_lossy(&rrun.stdout)
+    );
+    assert!(!ev_path.exists());
+
+    // 2. End-to-end `cook` where a worker simulates following interactive AGENTS.md
+    //    (calls bare `autocrank run-check` & `autocrank referee record` from injected PATH,
+    //    edits the card, and drops a stray `rewrite.py`). Cook must succeed, record clean
+    //    harness evidence, and exclude `rewrite.py` from the branch commit.
+    let dev_worker = root.join("mock-worker.sh");
+    write_exec_script(
+        &dev_worker,
+        concat!(
+            "#!/bin/sh\n",
+            "set -e\n",
+            "cat >/dev/null\n",
+            "printf '\\nClarified step.\\n' >> threads/main/cards/c1.md\n",
+            "printf 'print(\"temp helper\")\\n' > rewrite.py\n",
+            "autocrank run-check main c1 >&2\n",
+            "autocrank referee record main c1 --verdict PASS --notes 'attempted self-grade' >&2\n",
+            "echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"done\"}}'\n",
+        ),
+    );
+    let ref_ok = root.join("mock-ref-ok.sh");
+    write_exec_script(
+        &ref_ok,
+        "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: PASS\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS: none\nGAPS: none\nUNUSED_HYPOTHESES: none\nSUMMARY: Clean proof.\n```\nEOF\n",
+    );
+    fs::write(
+        root.join("drivers.toml"),
+        format!(
+            "[drivers.dev-worker]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n[drivers.ref-ok]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+            dev_worker.display(),
+            ref_ok.display()
+        ),
+    )
+    .unwrap();
+
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "initial workspace"]);
+
+    let cook = run_ac(
+        root,
+        &[
+            "cook",
+            "--thread",
+            "main",
+            "--claim",
+            "c1",
+            "--max-steps",
+            "2",
+            "--dev-driver",
+            "dev-worker",
+            "--referee-driver",
+            "ref-ok",
+        ],
+    );
+    let cook_out = String::from_utf8_lossy(&cook.stdout);
+    let cook_err = String::from_utf8_lossy(&cook.stderr);
+    assert!(
+        cook.status.success(),
+        "cook should succeed when worker invokes run-check/referee under worker env:\nstdout:\n{cook_out}\nstderr:\n{cook_err}"
+    );
+    assert!(
+        cook_out.contains("left out-of-scope untracked file(s) unstaged: rewrite.py"),
+        "expected stray unstaged warning in cook output:\n{cook_out}"
+    );
+    assert!(
+        cook_out.contains("RefereedPass"),
+        "expected target claim to reach RefereedPass:\n{cook_out}"
+    );
+
+    // Confirm `rewrite.py` was NEVER committed on the cook branch
+    let branch_name = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["branch", "--list", "cook/*", "--format=%(refname:short)"])
+            .current_dir(root)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert!(!branch_name.is_empty(), "expected a cook/* branch");
+    let tree_files = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["ls-tree", "-r", "--name-only", &branch_name])
+            .current_dir(root)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        !tree_files.contains("rewrite.py"),
+        "rewrite.py must never appear in cook branch tree:\n{tree_files}"
+    );
+    assert!(
+        tree_files.contains(".evidence/main/c1.json"),
+        "harness should have committed real evidence on cook branch:\n{tree_files}"
+    );
+}

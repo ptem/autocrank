@@ -1,7 +1,7 @@
 use super::FlashQuery;
 use crate::drivers::{
-    DriverRole, InvokeOptions, PromptRole, compose_prompt, invoke_referee_with_retry, load_drivers,
-    parse_referee_output,
+    DriverRole, InvokeOptions, PromptRole, compose_prompt, invoke_referee_with_retry_streaming,
+    load_drivers, parse_referee_output,
 };
 use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
 use crate::merkle::{
@@ -841,8 +841,32 @@ pub async fn run_referee_handler(
             model: model_bg.clone(),
             effort: Some(eff_level),
             no_session_persistence: true,
+            cook_worker: true,
         };
-        match invoke_referee_with_retry(&drv, &prompt, &state_bg.root, &invoke_opts).await {
+        let (ref_tx, mut ref_rx) = tokio::sync::broadcast::channel::<String>(256);
+        let state_stream = state_bg.clone();
+        let jid_stream = jid_bg.clone();
+        let stream_pump = tokio::spawn(async move {
+            loop {
+                match ref_rx.recv().await {
+                    Ok(line) => append_job_line(&state_stream, &jid_stream, line),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        let ref_res = invoke_referee_with_retry_streaming(
+            &drv,
+            &prompt,
+            &state_bg.root,
+            &invoke_opts,
+            Some(&ref_tx),
+            None,
+        )
+        .await;
+        drop(ref_tx);
+        let _ = stream_pump.await;
+        match ref_res {
             Ok((verdict, notes, inv)) => {
                 for w in &inv.warnings {
                     append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));

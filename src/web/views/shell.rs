@@ -954,8 +954,20 @@ pub fn page_shell(
       if ({live_sync_enabled} && typeof fetch === "function" && location.protocol !== "file:" && !location.search.includes("job=")) {{
         var lastFp = null;
         var pollTimer = null;
+        var pendingReloadAfterDialog = false;
         function checkWorkspaceVersion() {{
           if (document.visibilityState === "hidden") return;
+          var openDialogNow = document.querySelector("dialog[open]");
+          if (pendingReloadAfterDialog && !openDialogNow) {{
+            var typingNow = document.activeElement && document.activeElement.tagName === "TEXTAREA";
+            var openPopNow = document.querySelector("details.pop-wrap[open]");
+            if (!window.AUTOCRANK_DIRTY && !typingNow && !openPopNow) {{
+              pendingReloadAfterDialog = false;
+              if (pollTimer) clearInterval(pollTimer);
+              reloadPreservingScroll();
+              return;
+            }}
+          }}
           fetch("/api/version", {{ cache: "no-store" }})
             .then(function (r) {{ return r.ok ? r.text() : null; }})
             .then(function (fp) {{
@@ -965,7 +977,10 @@ pub fn page_shell(
                 lastFp = fp;
                 var typing = document.activeElement && document.activeElement.tagName === "TEXTAREA";
                 var openPop = document.querySelector("details.pop-wrap[open]");
-                if (window.AUTOCRANK_DIRTY || typing || openPop) {{
+                var openDialog = document.querySelector("dialog[open]");
+                if (openDialog) {{
+                  pendingReloadAfterDialog = true;
+                }} else if (window.AUTOCRANK_DIRTY || typing || openPop) {{
                   var b = document.getElementById("sync-banner");
                   if (b) b.classList.add("visible");
                 }} else {{

@@ -301,6 +301,29 @@ pub struct ExcerptFrontmatter {
     pub conventions: Vec<String>,
 }
 
+impl ExcerptFrontmatter {
+    /// Effective starting PDF page: explicit `page_start` if set (> 0), otherwise the first
+    /// positive integer parsed from `pages` (e.g. `"49-50"` -> `Some(49)`, `"13,69"` -> `Some(13)`,
+    /// `"p. 17"` -> `Some(17)`).
+    pub fn effective_page_start(&self) -> Option<u32> {
+        self.page_start.filter(|&p| p > 0).or_else(|| {
+            let raw = self.pages.as_deref()?;
+            let lower = raw.to_ascii_lowercase();
+            let search = lower
+                .find("pp.")
+                .map(|i| &raw[i + 3..])
+                .or_else(|| lower.find("p.").map(|i| &raw[i + 2..]))
+                .unwrap_or(raw);
+            let digits: String = search
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<u32>().ok().filter(|&p| p > 0)
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExcerptDoc {
     pub raw_text: String,

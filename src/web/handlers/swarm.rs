@@ -1,10 +1,12 @@
-use crate::model::EffortLevel;
-use crate::swarm::{SwarmConfig, SwarmTarget};
+use crate::drivers::{apply_cooldowns_to_catalog, load_drivers, probe_driver_catalog};
+use crate::merkle::{compute_next_frontier, evaluate_workspace};
+use crate::model::{CardKind, EffortLevel};
+use crate::swarm::{SwarmConfig, SwarmTarget, inspect_targets_env_preflight};
 use crate::web::{AppState, verify_mutation};
-use crate::workspace::is_valid_slug;
+use crate::workspace::{Workspace, is_valid_slug};
 use axum::{
     Json,
-    extract::{Path as AxPath, State},
+    extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -103,6 +105,81 @@ pub async fn swarm_status_handler(State(state): State<Arc<AppState>>) -> Respons
         body,
     )
         .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct PreflightQuery {
+    #[serde(default)]
+    pub refresh: Option<String>,
+}
+
+pub async fn swarm_preflight_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PreflightQuery>,
+) -> Response {
+    let force_refresh = matches!(q.refresh.as_deref(), Some("1" | "true" | "yes"));
+    let ws = match Workspace::load(&state.root) {
+        Ok(w) => w,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("workspace load failed: {e:#}") })),
+            )
+                .into_response();
+        }
+    };
+    let ws_eval = evaluate_workspace(&ws);
+    let frontier_targets: Vec<(String, String)> = compute_next_frontier(&ws, &ws_eval, None)
+        .into_iter()
+        .filter(|f| f.kind == CardKind::Claim)
+        .map(|f| (f.thread, f.card))
+        .collect();
+    let env = inspect_targets_env_preflight(&ws, &frontier_targets);
+
+    let cooldowns = state.swarm.active_cooldowns_map();
+    let cached_drivers = if !force_refresh {
+        state
+            .swarm
+            .cached_driver_catalog(std::time::Duration::from_secs(60))
+    } else {
+        None
+    };
+
+    let drivers = if let Some(mut entries) = cached_drivers {
+        apply_cooldowns_to_catalog(&mut entries, &cooldowns);
+        entries
+    } else {
+        let drivers_cfg = load_drivers(&state.root).unwrap_or_default();
+        let probed = probe_driver_catalog(&state.root, &drivers_cfg, &cooldowns).await;
+        state.swarm.store_driver_catalog(probed.clone());
+        probed
+    };
+
+    let body = serde_json::json!({
+        "env": env,
+        "drivers": drivers,
+        "has_cooldowns": !cooldowns.is_empty(),
+    })
+    .to_string();
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub async fn swarm_clear_cooldowns_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, None) {
+        return e.into_response();
+    }
+    state.swarm.clear_cooldowns();
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
 }
 
 pub async fn swarm_cancel_handler(
@@ -215,9 +292,20 @@ pub async fn swarm_stream_handler(
         if is_done {
             return;
         }
-        while let Ok(line) = rx.recv().await {
-            if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
-                break;
+        loop {
+            match rx.recv().await {
+                Ok(line) => {
+                    if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    let note = format!("[stream] ... skipped {skipped} log line(s) ...");
+                    if mpsc_tx.send(Ok(Event::default().data(note))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });

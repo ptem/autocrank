@@ -63,10 +63,19 @@ fn render_excerpt_signoff_row(
             .unwrap_or(sid);
         let body_html = render_markdown_in_workspace(&ex_doc.body, ws, thread_slug);
         let verify_btn = if !mode.is_read_only() && !is_verified {
+            let orig_status =
+                if ex_doc.frontmatter.status == crate::model::ExcerptStatus::OcrUnverified {
+                    "ocr_unverified"
+                } else {
+                    "draft"
+                };
             format!(
-                r#"<button type="button" class="primary cb-modal-verify-btn" data-cb-verify-url="/library/{s}/e/{e}/verify">Mark verified</button>"#,
+                r#"<button type="button" class="primary cb-modal-verify-btn" data-cb-verify-url="/library/{s}/e/{e}/verify" data-cb-verified="0" data-cb-orig-status="{os}" data-cb-orig-label="{ol}" data-cb-orig-bcls="{ob}">Mark verified</button>"#,
                 s = escape_html(sid),
                 e = escape_html(ex),
+                os = orig_status,
+                ol = escape_html(status_lbl),
+                ob = bcls,
             )
         } else {
             String::new()
@@ -1373,6 +1382,16 @@ pub fn render_graph_page(
   </div>
   <form id="cb-swarm-form" class="cb-modal-body">
     <div class="small muted">Runs one bounded cook + blind referee pass per selected claim in isolated git worktrees. Clean passes auto-land sequentially; gaps and conflicts keep their branches intact.</div>
+    <div id="cb-swarm-preflight" class="cb-swarm-preflight" hidden>
+      <div class="cb-swarm-preflight-head">
+        <span id="cb-swarm-preflight-status" class="cb-swarm-preflight-status">Checking environment &amp; models&hellip;</span>
+        <div class="cb-swarm-preflight-acts">
+          <button type="button" id="cb-swarm-clear-cd" class="btn-link small" hidden>Clear cooldowns</button>
+          <button type="button" id="cb-swarm-recheck" class="btn-link small">Re-check</button>
+        </div>
+      </div>
+      <div id="cb-swarm-preflight-list" class="cb-swarm-preflight-list"></div>
+    </div>
     <div class="cb-modal-section">
       <div class="cb-modal-sec-head">Frontier claims <span class="tabular muted">({n})</span></div>
       <div class="cb-swarm-checklist">{checklist_html}</div>
@@ -1384,6 +1403,18 @@ pub fn render_graph_page(
       <label class="settings-field">Referee driver
         <select id="cb-swarm-ref">{ref_opts_sw}</select>
       </label>
+      <div class="settings-field">
+        <label for="cb-swarm-dev-model">Dev model</label>
+        <select id="cb-swarm-dev-model"><option value="">(driver default)</option></select>
+        <input type="text" id="cb-swarm-dev-model-custom" placeholder="Exact model slug&hellip;" hidden />
+        <div id="cb-swarm-dev-meta" class="cb-swarm-model-meta"></div>
+      </div>
+      <div class="settings-field">
+        <label for="cb-swarm-ref-model">Referee model</label>
+        <select id="cb-swarm-ref-model"><option value="">(driver default)</option></select>
+        <input type="text" id="cb-swarm-ref-model-custom" placeholder="Exact model slug&hellip;" hidden />
+        <div id="cb-swarm-ref-meta" class="cb-swarm-model-meta"></div>
+      </div>
       <label class="settings-field">Dev effort
         <select id="cb-swarm-dev-eff">{dev_eff_opts}</select>
       </label>
@@ -2339,7 +2370,7 @@ pub fn render_graph_page(
       if (hasSignoff) {{
         inspSignoffBtn.hidden = false;
         if (totalSignoff > 0) {{
-          inspSignoffBtn.textContent = (signoffPrimary ? "Review excerpts (" : "Excerpts (") + totalSignoff + ")";
+          inspSignoffBtn.textContent = "Review excerpts (" + totalSignoff + ")";
         }} else {{
           inspSignoffBtn.textContent = "Review sign-off";
         }}
@@ -2482,9 +2513,12 @@ pub fn render_graph_page(
         runningRefs = Object.assign(Object.create(null), next);
         runningDetails = Object.assign(Object.create(null), data.details || {{}});
         if (finishedAny) {{
-          saveRestoreState();
-          window.location.reload();
-          return;
+          if (!(signoffModal && signoffModal.open) && !(swarmModal && swarmModal.open)) {{
+            saveRestoreState();
+            window.location.reload();
+            return;
+          }}
+          if (signoffModal && signoffModal.open) modalMutated = true;
         }}
         syncRefLights();
       }})
@@ -2730,9 +2764,14 @@ pub fn render_graph_page(
         if (vBtn) {{
           ev.preventDefault();
           var vUrl = vBtn.getAttribute("data-cb-verify-url");
+          var wasVerified = vBtn.getAttribute("data-cb-verified") === "1";
+          var origStatus = vBtn.getAttribute("data-cb-orig-status") || "draft";
+          var origLabel = vBtn.getAttribute("data-cb-orig-label") || origStatus;
+          var origBcls = vBtn.getAttribute("data-cb-orig-bcls") || "warning";
+          var targetStatus = wasVerified ? origStatus : "verified";
           vBtn.disabled = true;
-          vBtn.textContent = "Verifying…";
-          var body = new URLSearchParams({{ csrf: DATA.csrf }}).toString();
+          vBtn.textContent = wasVerified ? "Reverting…" : "Verifying…";
+          var body = new URLSearchParams({{ csrf: DATA.csrf, status: targetStatus }}).toString();
           fetch(vUrl, {{
             method: "POST",
             headers: {{
@@ -2745,17 +2784,33 @@ pub fn render_graph_page(
             .then(function (r) {{ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }})
             .then(function () {{
               modalMutated = true;
-              vBtn.textContent = "Verified ✓";
+              vBtn.disabled = false;
               var row = vBtn.closest(".cb-modal-row");
-              if (row) {{
-                row.classList.add("is-verified");
-                var badge = row.querySelector(".cb-modal-status");
-                if (badge) {{ badge.className = "badge success cb-modal-status"; badge.textContent = "verified"; }}
+              if (wasVerified) {{
+                vBtn.setAttribute("data-cb-verified", "0");
+                vBtn.classList.add("primary");
+                vBtn.textContent = "Mark verified";
+                vBtn.removeAttribute("title");
+                if (row) {{
+                  row.classList.remove("is-verified");
+                  var badge = row.querySelector(".cb-modal-status");
+                  if (badge) {{ badge.className = "badge " + origBcls + " cb-modal-status"; badge.textContent = origLabel; }}
+                }}
+              }} else {{
+                vBtn.setAttribute("data-cb-verified", "1");
+                vBtn.classList.remove("primary");
+                vBtn.textContent = "Verified ✓";
+                vBtn.setAttribute("title", "Click again to undo verification");
+                if (row) {{
+                  row.classList.add("is-verified");
+                  var badge = row.querySelector(".cb-modal-status");
+                  if (badge) {{ badge.className = "badge success cb-modal-status"; badge.textContent = "verified"; }}
+                }}
               }}
             }})
             .catch(function () {{
               vBtn.disabled = false;
-              vBtn.textContent = "Retry verify";
+              vBtn.textContent = wasVerified ? "Retry undo" : "Retry verify";
             }});
           return;
         }}
@@ -3059,6 +3114,23 @@ pub fn render_graph_page(
   var swarmForm = document.getElementById("cb-swarm-form");
   var swarmLaunchBtn = document.getElementById("cb-swarm-launch-btn");
   var swarmErr = document.getElementById("cb-swarm-err");
+  var swarmPreflightBox = document.getElementById("cb-swarm-preflight");
+  var swarmPreflightStatus = document.getElementById("cb-swarm-preflight-status");
+  var swarmPreflightList = document.getElementById("cb-swarm-preflight-list");
+  var swarmRecheckBtn = document.getElementById("cb-swarm-recheck");
+  var swarmClearCdBtn = document.getElementById("cb-swarm-clear-cd");
+  var swarmDevSel = document.getElementById("cb-swarm-dev");
+  var swarmRefSel = document.getElementById("cb-swarm-ref");
+  var swarmDevModelSel = document.getElementById("cb-swarm-dev-model");
+  var swarmRefModelSel = document.getElementById("cb-swarm-ref-model");
+  var swarmDevModelCustom = document.getElementById("cb-swarm-dev-model-custom");
+  var swarmRefModelCustom = document.getElementById("cb-swarm-ref-model-custom");
+  var swarmDevMeta = document.getElementById("cb-swarm-dev-meta");
+  var swarmRefMeta = document.getElementById("cb-swarm-ref-meta");
+  var swarmDevEffSel = document.getElementById("cb-swarm-dev-eff");
+  var swarmRefEffSel = document.getElementById("cb-swarm-ref-eff");
+  var swarmPreflightData = null;
+  var swarmPreflightLoading = false;
   var swarmDrawer = document.getElementById("cb-swarm-drawer");
   var swarmStatusLbl = document.getElementById("cb-swarm-status-lbl");
   var swarmChips = document.getElementById("cb-swarm-chips");
@@ -3129,8 +3201,9 @@ pub fn render_graph_page(
       var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/stream/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
       swarmEs = new EventSource(url);
       swarmEs.onmessage = function (ev) {{
+        var atBottom = (swarmLogPre.scrollHeight - swarmLogPre.scrollTop - swarmLogPre.clientHeight) < 36;
         swarmLogPre.textContent += ev.data + "\n";
-        swarmLogPre.scrollTop = swarmLogPre.scrollHeight;
+        if (atBottom) swarmLogPre.scrollTop = swarmLogPre.scrollHeight;
       }};
       swarmEs.onerror = function () {{ closeSwarmStream(); }};
     }}
@@ -3247,16 +3320,321 @@ pub fn render_graph_page(
       .finally(scheduleSwarmPoll);
   }}
 
+  function findSwarmDriver(name) {{
+    if (!swarmPreflightData || !swarmPreflightData.drivers) return null;
+    for (var i = 0; i < swarmPreflightData.drivers.length; i++) {{
+      if (swarmPreflightData.drivers[i].name === name) return swarmPreflightData.drivers[i];
+    }}
+    return null;
+  }}
+
+  function getSelectedModelValue(selEl, customEl) {{
+    if (!selEl) return null;
+    if (selEl.value === "__custom__") {{
+      var v = customEl ? customEl.value.trim() : "";
+      return v || null;
+    }}
+    return selEl.value ? selEl.value : null;
+  }}
+
+  function findDriverModel(drv, modelId) {{
+    if (!drv || !drv.models || !modelId) return null;
+    for (var i = 0; i < drv.models.length; i++) {{
+      if (drv.models[i].id === modelId) return drv.models[i];
+    }}
+    return null;
+  }}
+
+  function populateSwarmModelsForRole(role) {{
+    var drvSel = role === "dev" ? swarmDevSel : swarmRefSel;
+    var modSel = role === "dev" ? swarmDevModelSel : swarmRefModelSel;
+    var customEl = role === "dev" ? swarmDevModelCustom : swarmRefModelCustom;
+    if (!drvSel || !modSel) return;
+    var drvName = drvSel.value;
+    var drv = findSwarmDriver(drvName);
+    var prevVal = modSel.value;
+    var savedVal = "";
+    try {{
+      savedVal = localStorage.getItem("autocrank_swarm_model:" + role + ":" + drvName) || "";
+    }} catch (e) {{}}
+    modSel.innerHTML = "";
+    var defOpt = document.createElement("option");
+    defOpt.value = "";
+    var defLbl = drv && drv.default_model ? ("Driver default (" + drv.default_model + ")") : "(driver default)";
+    if (drv && drv.default_cooldown) defLbl += " [COOLDOWN]";
+    defOpt.textContent = defLbl;
+    modSel.appendChild(defOpt);
+
+    if (drv && drv.models && drv.models.length) {{
+      drv.models.forEach(function (m) {{
+        var opt = document.createElement("option");
+        opt.value = m.id;
+        var pieces = [m.label || m.id];
+        if (m.label && m.label !== m.id) pieces.push(m.id);
+        if (m.ledger_runs > 0 && m.ledger_ok_rate) {{
+          pieces.push(m.ledger_ok_rate + (m.ledger_avg_wall_s ? ", ~" + m.ledger_avg_wall_s + "s" : ""));
+        }}
+        if (m.cooldown) pieces.push("[" + m.cooldown + "]");
+        opt.textContent = pieces.join(" · ");
+        modSel.appendChild(opt);
+      }});
+    }}
+    var custOpt = document.createElement("option");
+    custOpt.value = "__custom__";
+    custOpt.textContent = "Custom model slug…";
+    modSel.appendChild(custOpt);
+
+    var target = prevVal || savedVal;
+    if (target && Array.from(modSel.options).some(function (o) {{ return o.value === target; }})) {{
+      modSel.value = target;
+    }} else if (target && target !== "__custom__" && customEl) {{
+      modSel.value = "__custom__";
+      customEl.value = target;
+    }} else {{
+      modSel.value = "";
+    }}
+    if (customEl) customEl.hidden = (modSel.value !== "__custom__");
+  }}
+
+  function renderRoleModelMeta(role) {{
+    var drvSel = role === "dev" ? swarmDevSel : swarmRefSel;
+    var modSel = role === "dev" ? swarmDevModelSel : swarmRefModelSel;
+    var customEl = role === "dev" ? swarmDevModelCustom : swarmRefModelCustom;
+    var metaEl = role === "dev" ? swarmDevMeta : swarmRefMeta;
+    var effSel = role === "dev" ? swarmDevEffSel : swarmRefEffSel;
+    if (!drvSel || !metaEl) return [];
+
+    var drv = findSwarmDriver(drvSel.value);
+    var selModelId = getSelectedModelValue(modSel, customEl);
+    var modelObj = findDriverModel(drv, selModelId);
+    var blockers = [];
+    metaEl.innerHTML = "";
+    if (!drv) return blockers;
+
+    var lines = [];
+    var authTone = (!drv.runnable || !drv.auth_ok) ? "err" : "ok";
+    lines.push({{ tone: authTone, text: drv.auth_status || (drv.runnable ? "Ready" : "Unavailable") }});
+    if (!drv.runnable) blockers.push((role === "dev" ? "Dev" : "Referee") + " driver `" + drv.name + "` is not runnable: " + drv.auth_status);
+    else if (!drv.auth_ok) blockers.push((role === "dev" ? "Dev" : "Referee") + " driver `" + drv.name + "` auth failed: " + drv.auth_status);
+
+    if (drv.billing_note) lines.push({{ tone: "warn", text: drv.billing_note }});
+
+    if (modelObj) {{
+      var info = [];
+      if (modelObj.source) info.push(modelObj.source);
+      if (modelObj.tier_note) info.push(modelObj.tier_note);
+      if (info.length) lines.push({{ tone: "muted", text: info.join(" · ") }});
+      if (modelObj.ledger_runs > 0) {{
+        var stats = ["History: " + (modelObj.ledger_ok_rate || (modelObj.ledger_runs + " runs"))];
+        if (modelObj.ledger_avg_wall_s != null) stats.push("avg " + modelObj.ledger_avg_wall_s + "s");
+        if (modelObj.ledger_avg_tokens) stats.push(modelObj.ledger_avg_tokens);
+        lines.push({{ tone: "muted", text: stats.join(" · ") }});
+      }}
+      if (modelObj.cooldown) {{
+        lines.push({{ tone: "err", text: modelObj.cooldown }});
+        blockers.push((role === "dev" ? "Dev" : "Referee") + " model `" + modelObj.id + "`: " + modelObj.cooldown);
+      }}
+    }} else if (!selModelId && drv.default_cooldown) {{
+      lines.push({{ tone: "err", text: "Default model: " + drv.default_cooldown }});
+      blockers.push((role === "dev" ? "Dev" : "Referee") + " driver `" + drv.name + "` default model: " + drv.default_cooldown);
+    }} else if (selModelId) {{
+      lines.push({{ tone: "muted", text: "Custom slug: " + selModelId }});
+    }}
+
+    if (effSel) {{
+      var baked = !!(modelObj && modelObj.effort_baked) || (drv.family === "agy" && selModelId && /-(low|medium|high|xhigh|max)$/i.test(selModelId));
+      effSel.disabled = !drv.supports_effort || baked;
+      effSel.title = baked ? "Thinking effort is baked into the selected model slug." : (drv.supports_effort ? "" : "Driver does not use --effort.");
+    }}
+
+    lines.forEach(function (item) {{
+      var row = document.createElement("div");
+      row.className = "cb-swarm-meta-line tone-" + item.tone;
+      row.textContent = item.text;
+      metaEl.appendChild(row);
+    }});
+    return blockers;
+  }}
+
+  function evaluateSwarmPreflightUI() {{
+    if (!swarmPreflightBox || !swarmPreflightStatus || !swarmPreflightList) return;
+    if (swarmPreflightLoading) {{
+      swarmPreflightBox.hidden = false;
+      swarmPreflightBox.className = "cb-swarm-preflight tone-muted";
+      swarmPreflightStatus.textContent = "Checking environment, check runners & live models…";
+      swarmPreflightList.innerHTML = "";
+      if (swarmLaunchBtn) swarmLaunchBtn.disabled = true;
+      return;
+    }}
+    if (!swarmPreflightData) return;
+
+    var selectedKeys = Object.create(null);
+    if (swarmForm) {{
+      Array.from(swarmForm.querySelectorAll("input[name='swarm_target']:checked")).forEach(function (cb) {{
+        selectedKeys[cb.value] = true;
+      }});
+    }}
+
+    var blockers = [];
+    var warnings = [];
+    var env = swarmPreflightData.env || {{}};
+    (env.blockers || []).forEach(function (b) {{
+      var applies = !b.cards || !b.cards.length || b.cards.some(function (ck) {{ return !!selectedKeys[ck]; }});
+      if (applies) blockers.push(b);
+    }});
+    (env.warnings || []).forEach(function (w) {{
+      warnings.push(w);
+    }});
+
+    var devBlockers = renderRoleModelMeta("dev");
+    var refBlockers = renderRoleModelMeta("ref");
+    devBlockers.concat(refBlockers).forEach(function (msg) {{
+      blockers.push({{ message: msg, fix_hint: "Pick another model/driver, or click Clear cooldowns after resolving." }});
+    }});
+
+    if (swarmClearCdBtn) swarmClearCdBtn.hidden = !swarmPreflightData.has_cooldowns;
+
+    swarmPreflightBox.hidden = false;
+    swarmPreflightList.innerHTML = "";
+    if (blockers.length) {{
+      swarmPreflightBox.className = "cb-swarm-preflight tone-error";
+      swarmPreflightStatus.textContent = "Launch blocked (" + blockers.length + " issue" + (blockers.length === 1 ? "" : "s") + ")";
+    }} else if (warnings.length) {{
+      swarmPreflightBox.className = "cb-swarm-preflight tone-warning";
+      swarmPreflightStatus.textContent = "Environment ready with " + warnings.length + " warning" + (warnings.length === 1 ? "" : "s");
+    }} else {{
+      swarmPreflightBox.className = "cb-swarm-preflight tone-success";
+      var okRunners = (env.runners || []).filter(function (r) {{ return r.found; }}).map(function (r) {{ return r.binary; }});
+      var uniqueRunners = okRunners.filter(function (v, i, a) {{ return a.indexOf(v) === i; }});
+      swarmPreflightStatus.textContent = "Environment & providers ready" + (uniqueRunners.length ? (" · runners: " + uniqueRunners.join(", ")) : "");
+    }}
+
+    blockers.forEach(function (b) {{
+      var el = document.createElement("div");
+      el.className = "cb-swarm-pf-item is-blocker";
+      var msg = document.createElement("div");
+      msg.textContent = b.message;
+      el.appendChild(msg);
+      if (b.fix_hint) {{
+        var hint = document.createElement("div");
+        hint.className = "cb-swarm-pf-hint";
+        hint.textContent = b.fix_hint;
+        el.appendChild(hint);
+      }}
+      swarmPreflightList.appendChild(el);
+    }});
+    warnings.forEach(function (w) {{
+      var el = document.createElement("div");
+      el.className = "cb-swarm-pf-item is-warning";
+      var msg = document.createElement("div");
+      msg.textContent = w.message;
+      el.appendChild(msg);
+      if (w.fix_hint) {{
+        var hint = document.createElement("div");
+        hint.className = "cb-swarm-pf-hint";
+        hint.textContent = w.fix_hint;
+        el.appendChild(hint);
+      }}
+      swarmPreflightList.appendChild(el);
+    }});
+
+    if (swarmLaunchBtn) {{
+      swarmLaunchBtn.disabled = blockers.length > 0 || !Object.keys(selectedKeys).length;
+    }}
+  }}
+
+  function loadSwarmPreflight(forceRefresh) {{
+    swarmPreflightLoading = true;
+    evaluateSwarmPreflightUI();
+    var url = "/api/swarm/preflight" + (forceRefresh ? "?refresh=1" : "");
+    fetch(url, {{ headers: {{ "Accept": "application/json" }}, cache: "no-store" }})
+      .then(function (r) {{ return r.ok ? r.json() : null; }})
+      .then(function (data) {{
+        swarmPreflightLoading = false;
+        if (!data) {{
+          if (swarmPreflightStatus) swarmPreflightStatus.textContent = "Preflight check failed to load.";
+          if (swarmLaunchBtn) swarmLaunchBtn.disabled = false;
+          return;
+        }}
+        swarmPreflightData = data;
+        populateSwarmModelsForRole("dev");
+        populateSwarmModelsForRole("ref");
+        evaluateSwarmPreflightUI();
+      }})
+      .catch(function () {{
+        swarmPreflightLoading = false;
+        if (swarmPreflightStatus) swarmPreflightStatus.textContent = "Preflight check failed to load.";
+        if (swarmLaunchBtn) swarmLaunchBtn.disabled = false;
+      }});
+  }}
+
   if (swarmBtn && swarmModal) {{
     swarmBtn.addEventListener("click", function () {{
       if (swarmErr) swarmErr.hidden = true;
       if (typeof swarmModal.showModal === "function") swarmModal.showModal();
+      loadSwarmPreflight(false);
     }});
     if (swarmModalClose) swarmModalClose.addEventListener("click", function () {{ swarmModal.close(); }});
     if (swarmCancelModal) swarmCancelModal.addEventListener("click", function () {{ swarmModal.close(); }});
     swarmModal.addEventListener("click", function (ev) {{
       if (ev.target === swarmModal) swarmModal.close();
     }});
+    if (swarmRecheckBtn) {{
+      swarmRecheckBtn.addEventListener("click", function () {{ loadSwarmPreflight(true); }});
+    }}
+    if (swarmClearCdBtn) {{
+      swarmClearCdBtn.addEventListener("click", function () {{
+        fetch("/api/swarm/cooldowns/clear", {{
+          method: "POST",
+          headers: {{ "X-Autocrank-Csrf": DATA.csrf }}
+        }})
+          .then(function () {{ loadSwarmPreflight(true); }})
+          .catch(function () {{ loadSwarmPreflight(true); }});
+      }});
+    }}
+    if (swarmDevSel) {{
+      swarmDevSel.addEventListener("change", function () {{
+        if (swarmDevModelSel) swarmDevModelSel.value = "";
+        populateSwarmModelsForRole("dev");
+        evaluateSwarmPreflightUI();
+      }});
+    }}
+    if (swarmRefSel) {{
+      swarmRefSel.addEventListener("change", function () {{
+        if (swarmRefModelSel) swarmRefModelSel.value = "";
+        populateSwarmModelsForRole("ref");
+        evaluateSwarmPreflightUI();
+      }});
+    }}
+    if (swarmDevModelSel) {{
+      swarmDevModelSel.addEventListener("change", function () {{
+        if (swarmDevModelCustom) swarmDevModelCustom.hidden = (swarmDevModelSel.value !== "__custom__");
+        try {{
+          if (swarmDevSel && swarmDevModelSel.value !== "__custom__") {{
+            localStorage.setItem("autocrank_swarm_model:dev:" + swarmDevSel.value, swarmDevModelSel.value);
+          }}
+        }} catch (e) {{}}
+        evaluateSwarmPreflightUI();
+      }});
+    }}
+    if (swarmRefModelSel) {{
+      swarmRefModelSel.addEventListener("change", function () {{
+        if (swarmRefModelCustom) swarmRefModelCustom.hidden = (swarmRefModelSel.value !== "__custom__");
+        try {{
+          if (swarmRefSel && swarmRefModelSel.value !== "__custom__") {{
+            localStorage.setItem("autocrank_swarm_model:ref:" + swarmRefSel.value, swarmRefModelSel.value);
+          }}
+        }} catch (e) {{}}
+        evaluateSwarmPreflightUI();
+      }});
+    }}
+    if (swarmDevModelCustom) swarmDevModelCustom.addEventListener("input", evaluateSwarmPreflightUI);
+    if (swarmRefModelCustom) swarmRefModelCustom.addEventListener("input", evaluateSwarmPreflightUI);
+    if (swarmForm) {{
+      swarmForm.addEventListener("change", function (ev) {{
+        if (ev.target && ev.target.name === "swarm_target") evaluateSwarmPreflightUI();
+      }});
+    }}
   }}
   if (swarmForm) {{
     swarmForm.addEventListener("submit", function (ev) {{
@@ -3271,12 +3649,16 @@ pub fn render_graph_page(
       }}
       if (swarmErr) swarmErr.hidden = true;
       if (swarmLaunchBtn) {{ swarmLaunchBtn.disabled = true; swarmLaunchBtn.textContent = "Launching…"; }}
+      var devModelVal = getSelectedModelValue(swarmDevModelSel, swarmDevModelCustom);
+      var refModelVal = getSelectedModelValue(swarmRefModelSel, swarmRefModelCustom);
       var payload = {{
         targets: checked,
-        dev_driver: document.getElementById("cb-swarm-dev").value,
-        referee_driver: document.getElementById("cb-swarm-ref").value,
-        dev_effort: document.getElementById("cb-swarm-dev-eff").value,
-        referee_effort: document.getElementById("cb-swarm-ref-eff").value,
+        dev_driver: swarmDevSel.value,
+        referee_driver: swarmRefSel.value,
+        dev_model: devModelVal,
+        referee_model: refModelVal,
+        dev_effort: swarmDevEffSel.value,
+        referee_effort: swarmRefEffSel.value,
         max_steps: parseInt(document.getElementById("cb-swarm-steps").value, 10) || 3,
         concurrency: parseInt(document.getElementById("cb-swarm-conc").value, 10) || 3,
         auto_land: !!document.getElementById("cb-swarm-autoland").checked

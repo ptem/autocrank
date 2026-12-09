@@ -1,6 +1,7 @@
 use crate::drivers::{
-    DriverConfig, DriverRole, InvokeOptions, PromptRole, compose_prompt,
-    invoke_driver_with_options, invoke_referee_with_retry, load_drivers,
+    DriverConfig, DriverRole, InvokeOptions, PromptRole, append_cook_worker_instructions,
+    compose_prompt, invoke_driver_with_options_streaming, invoke_referee_with_retry_streaming,
+    is_driver_runnable, load_drivers,
 };
 use crate::merkle::{compute_next_frontier, current_check_file_hashes, evaluate_workspace};
 use crate::model::*;
@@ -358,6 +359,7 @@ pub fn detect_out_of_scope_files(
                 || p == routes_path
                 || p == thread_conv
                 || p == "conventions.toml"
+                || p == "library/index.toml"
                 || p.starts_with("library/excerpts/");
             !in_scope
         })
@@ -365,9 +367,37 @@ pub fn detect_out_of_scope_files(
         .collect()
 }
 
-async fn list_porcelain_paths(worktree: &Path) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PorcelainEntry {
+    path: String,
+    untracked: bool,
+}
+
+fn parse_porcelain_z(raw: &str) -> Vec<PorcelainEntry> {
+    let mut entries = Vec::new();
+    let mut parts = raw.split('\0');
+    while let Some(rec) = parts.next() {
+        if rec.len() <= 3 {
+            continue;
+        }
+        let xy = &rec[..2];
+        let path = rec[3..].to_string();
+        if xy.contains('R') || xy.contains('C') {
+            let _ = parts.next();
+        }
+        if !path.is_empty() {
+            entries.push(PorcelainEntry {
+                path,
+                untracked: xy == "??",
+            });
+        }
+    }
+    entries
+}
+
+async fn list_porcelain_entries(worktree: &Path) -> Vec<PorcelainEntry> {
     let out = Command::new("git")
-        .args(["status", "--porcelain", "-uall"])
+        .args(["status", "--porcelain", "-uall", "-z"])
         .current_dir(worktree)
         .output()
         .await;
@@ -375,20 +405,116 @@ async fn list_porcelain_paths(worktree: &Path) -> Vec<String> {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
         _ => String::new(),
     };
-    raw.lines()
-        .filter_map(|line| {
-            if line.len() <= 3 {
-                return None;
-            }
-            let path = line[3..].trim();
-            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
-            if path.is_empty() {
-                None
-            } else {
-                Some(path.to_string())
-            }
-        })
+    parse_porcelain_z(&raw)
+}
+
+async fn list_porcelain_paths(worktree: &Path) -> Vec<String> {
+    list_porcelain_entries(worktree)
+        .await
+        .into_iter()
+        .map(|e| e.path)
         .collect()
+}
+
+/// Stage and commit tracked changes plus in-scope untracked files, while leaving stray
+/// untracked helper files (e.g. `rewrite.py`) unstaged so they never pollute the branch.
+#[allow(clippy::too_many_arguments)]
+async fn stage_and_commit_worker_changes(
+    wt_dir: &Path,
+    thread: &str,
+    claim: &str,
+    role_lbl: &str,
+    commit_msg: &str,
+    fallback_ws: &Workspace,
+    post_ws: Option<&Workspace>,
+    log_tx: &Option<broadcast::Sender<String>>,
+) {
+    let entries = list_porcelain_entries(wt_dir).await;
+    if entries.is_empty() {
+        return;
+    }
+    let active_ws = post_ws.unwrap_or(fallback_ws);
+    let card_doc = active_ws
+        .threads
+        .get(thread)
+        .and_then(|t| t.claims.get(claim))
+        .or_else(|| {
+            fallback_ws
+                .threads
+                .get(thread)
+                .and_then(|t| t.claims.get(claim))
+        });
+    let check_paths: Vec<String> = card_doc
+        .map(|d| {
+            d.frontmatter
+                .checks
+                .iter()
+                .map(|c| c.path.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let proof_file = card_doc.and_then(|d| d.frontmatter.proof_file.as_deref());
+
+    let changed: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+    let stray: std::collections::BTreeSet<String> =
+        detect_out_of_scope_files(&changed, thread, claim, &check_paths, proof_file)
+            .into_iter()
+            .collect();
+
+    let mut untracked_stray = Vec::new();
+    let mut tracked_stray = Vec::new();
+    let mut in_scope_untracked = Vec::new();
+    let mut has_tracked_changes = false;
+
+    for e in &entries {
+        if e.untracked {
+            if stray.contains(&e.path) {
+                untracked_stray.push(e.path.clone());
+            } else {
+                in_scope_untracked.push(e.path.clone());
+            }
+        } else {
+            has_tracked_changes = true;
+            if stray.contains(&e.path) {
+                tracked_stray.push(e.path.clone());
+            }
+        }
+    }
+
+    if !untracked_stray.is_empty() {
+        emit(
+            log_tx,
+            format!(
+                "[cook] [warn] {role_lbl} step left out-of-scope untracked file(s) unstaged: {}",
+                untracked_stray.join(", ")
+            ),
+        );
+    }
+    if !tracked_stray.is_empty() {
+        emit(
+            log_tx,
+            format!(
+                "[cook] [warn] {role_lbl} step touched out-of-scope tracked file(s): {}",
+                tracked_stray.join(", ")
+            ),
+        );
+    }
+
+    if has_tracked_changes {
+        let _ = run_git(wt_dir, &["add", "-u"]).await;
+    }
+    if !in_scope_untracked.is_empty() {
+        let mut add_args: Vec<&str> = Vec::with_capacity(in_scope_untracked.len() + 2);
+        add_args.push("add");
+        add_args.push("--");
+        for p in &in_scope_untracked {
+            add_args.push(p.as_str());
+        }
+        let _ = run_git(wt_dir, &add_args).await;
+    }
+    if has_tracked_changes || !in_scope_untracked.is_empty() {
+        let _ = run_git(wt_dir, &["commit", "-m", commit_msg]).await;
+    }
 }
 
 /// Run a bounded unattended research loop on an isolated git worktree/branch.
@@ -437,16 +563,58 @@ pub async fn run_cook_with_hooks(
             opts.dev_driver
         );
     }
+    if !is_driver_runnable(&dev_drv) {
+        bail!(
+            "dev driver `{}` is not runnable in this environment (binary missing from PATH or credentials unset)",
+            opts.dev_driver
+        );
+    }
     let ref_drv = drivers
         .drivers
         .get(&opts.referee_driver)
         .ok_or_else(|| anyhow!("unknown referee driver `{}`", opts.referee_driver))?
         .clone();
+    if !is_driver_runnable(&ref_drv) {
+        bail!(
+            "referee driver `{}` is not runnable in this environment (binary missing from PATH, API key unset, or local server unreachable)",
+            opts.referee_driver
+        );
+    }
+
+    // Preflight bound check runners before spawning worktrees or spending LLM tokens
+    if let Ok(ws_pre) = Workspace::load(ws_root) {
+        let pre_targets: Vec<(String, String)> = if let Some(ref cid) = opts.claim {
+            vec![(opts.thread.clone(), cid.clone())]
+        } else {
+            let ws_eval = evaluate_workspace(&ws_pre);
+            compute_next_frontier(&ws_pre, &ws_eval, Some(&opts.thread))
+                .into_iter()
+                .filter(|f| f.kind == CardKind::Claim)
+                .map(|f| (f.thread, f.card))
+                .collect()
+        };
+        let env_pre = crate::swarm::inspect_targets_env_preflight(&ws_pre, &pre_targets);
+        if !env_pre.ok {
+            let details: Vec<String> = env_pre
+                .blockers
+                .iter()
+                .map(|b| match b.fix_hint {
+                    Some(ref h) => format!("{} {h}", b.message),
+                    None => b.message.clone(),
+                })
+                .collect();
+            bail!("environment preflight failed: {}", details.join(" | "));
+        }
+    }
 
     // Verify git repo exists with at least one commit.
-    run_git(ws_root, &["rev-parse", "--verify", "HEAD"]).await.context(
-        "autocrank cook requires a git repository with at least one commit (run `git init && git add -A && git commit -m init`)",
-    )?;
+    let base_sha = run_git(ws_root, &["rev-parse", "--verify", "HEAD"])
+        .await
+        .context(
+            "autocrank cook requires a git repository with at least one commit (run `git init && git add -A && git commit -m init`)",
+        )?
+        .trim()
+        .to_string();
 
     let ts = format!(
         "{}-{}",
@@ -488,6 +656,7 @@ pub async fn run_cook_with_hooks(
     );
 
     let step_dur = Duration::from_secs(opts.step_timeout_secs.max(30));
+    let loop_res: Result<CookOutcome> = async {
     let mut last_stagnation_key: Option<(String, String, String)> = None;
     let mut final_phase = CookPhase::Stopped;
     let mut summary = String::new();
@@ -601,28 +770,48 @@ pub async fn run_cook_with_hooks(
                 format!("[cook] invoking falsify ({}) ...", opts.dev_driver),
             );
             let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
-            let prompt =
+            let mut prompt =
                 compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Falsify)?;
+            append_cook_worker_instructions(&mut prompt, &opts.thread, &target_claim);
             let dev_opts = InvokeOptions {
                 role: DriverRole::Dev,
                 model: opts.dev_model.clone(),
                 effort: Some(opts.dev_effort),
                 no_session_persistence: false,
+                cook_worker: true,
             };
-            let inv = timeout(
+            let inv = match timeout(
                 step_dur,
-                invoke_driver_with_options(&dev_drv, &prompt, &wt_dir, &dev_opts),
+                invoke_driver_with_options_streaming(
+                    &dev_drv,
+                    &prompt,
+                    &wt_dir,
+                    &dev_opts,
+                    log_tx.as_ref(),
+                    cancel_rx.clone(),
+                ),
             )
             .await
-            .context("falsify step timed out")??;
+            {
+                Ok(Ok(inv)) => inv,
+                Ok(Err(_)) if is_cancelled(&cancel_rx) => {
+                    emit(&log_tx, "[cook] cancelled during falsify step.".into());
+                    final_phase = CookPhase::Stopped;
+                    summary = "Cancelled".into();
+                    break;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => bail!("falsify step timed out"),
+            };
             for w in &inv.warnings {
                 emit(&log_tx, format!("[warn] {w}"));
             }
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
             verify_no_role_or_provenance_tampering(&wt_dir, &before_sha).await?;
-            let after_falsify_hash = Workspace::load(&wt_dir).ok().and_then(|w| {
-                evaluate_workspace(&w)
+            let ws_post_falsify = Workspace::load(&wt_dir).ok();
+            let after_falsify_hash = ws_post_falsify.as_ref().and_then(|w| {
+                evaluate_workspace(w)
                     .card(&opts.thread, &target_claim)
                     .map(|s| s.merkle_hash.clone())
             });
@@ -639,38 +828,15 @@ pub async fn run_cook_with_hooks(
                 &inv,
             );
             crate::ledger::record_run_ledger_best_effort(ws_root, &entry);
-            let changed = list_porcelain_paths(&wt_dir).await;
-            let card_doc = &ws.threads[&opts.thread].claims[&target_claim];
-            let check_paths: Vec<String> = card_doc
-                .frontmatter
-                .checks
-                .iter()
-                .map(|c| c.path.clone())
-                .collect();
-            let stray = detect_out_of_scope_files(
-                &changed,
+            stage_and_commit_worker_changes(
+                &wt_dir,
                 &opts.thread,
                 &target_claim,
-                &check_paths,
-                card_doc.frontmatter.proof_file.as_deref(),
-            );
-            if !stray.is_empty() {
-                emit(
-                    &log_tx,
-                    format!(
-                        "[cook] [warn] falsify step touched out-of-scope file(s): {}",
-                        stray.join(", ")
-                    ),
-                );
-            }
-            let _ = run_git(&wt_dir, &["add", "-A"]).await;
-            let _ = run_git(
-                &wt_dir,
-                &[
-                    "commit",
-                    "-m",
-                    &format!("cook({}): falsify {target_claim}", opts.thread),
-                ],
+                "falsify",
+                &format!("cook({}): falsify {target_claim}", opts.thread),
+                &ws,
+                ws_post_falsify.as_ref(),
+                &log_tx,
             )
             .await;
 
@@ -717,8 +883,8 @@ pub async fn run_cook_with_hooks(
                         ),
                     );
                     return Ok(CookOutcome {
-                        branch,
-                        worktree: wt_dir,
+                        branch: branch.clone(),
+                        worktree: wt_dir.clone(),
                         final_phase: CookPhase::Falsified,
                         steps_run,
                         summary: format!("Falsification check `{}` failed", ch.id),
@@ -772,27 +938,47 @@ pub async fn run_cook_with_hooks(
                 format!("[cook] invoking {role_lbl} ({}) ...", opts.dev_driver),
             );
             let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
-            let prompt = compose_prompt(&ws, &opts.thread, Some(&target_claim), role)?;
+            let mut prompt = compose_prompt(&ws, &opts.thread, Some(&target_claim), role)?;
+            append_cook_worker_instructions(&mut prompt, &opts.thread, &target_claim);
             let dev_opts = InvokeOptions {
                 role: DriverRole::Dev,
                 model: opts.dev_model.clone(),
                 effort: Some(opts.dev_effort),
                 no_session_persistence: false,
+                cook_worker: true,
             };
-            let inv = timeout(
+            let inv = match timeout(
                 step_dur,
-                invoke_driver_with_options(&dev_drv, &prompt, &wt_dir, &dev_opts),
+                invoke_driver_with_options_streaming(
+                    &dev_drv,
+                    &prompt,
+                    &wt_dir,
+                    &dev_opts,
+                    log_tx.as_ref(),
+                    cancel_rx.clone(),
+                ),
             )
             .await
-            .context("develop step timed out")??;
+            {
+                Ok(Ok(inv)) => inv,
+                Ok(Err(_)) if is_cancelled(&cancel_rx) => {
+                    emit(&log_tx, format!("[cook] cancelled during {role_lbl} step."));
+                    final_phase = CookPhase::Stopped;
+                    summary = "Cancelled".into();
+                    break;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => bail!("develop step timed out"),
+            };
             for w in &inv.warnings {
                 emit(&log_tx, format!("[warn] {w}"));
             }
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
             verify_no_role_or_provenance_tampering(&wt_dir, &before_sha).await?;
-            let after_dev_hash = Workspace::load(&wt_dir).ok().and_then(|w| {
-                evaluate_workspace(&w)
+            let ws_post_dev = Workspace::load(&wt_dir).ok();
+            let after_dev_hash = ws_post_dev.as_ref().and_then(|w| {
+                evaluate_workspace(w)
                     .card(&opts.thread, &target_claim)
                     .map(|s| s.merkle_hash.clone())
             });
@@ -809,38 +995,15 @@ pub async fn run_cook_with_hooks(
                 &inv,
             );
             crate::ledger::record_run_ledger_best_effort(ws_root, &entry);
-            let changed = list_porcelain_paths(&wt_dir).await;
-            let card_doc = &ws.threads[&opts.thread].claims[&target_claim];
-            let check_paths: Vec<String> = card_doc
-                .frontmatter
-                .checks
-                .iter()
-                .map(|c| c.path.clone())
-                .collect();
-            let stray = detect_out_of_scope_files(
-                &changed,
+            stage_and_commit_worker_changes(
+                &wt_dir,
                 &opts.thread,
                 &target_claim,
-                &check_paths,
-                card_doc.frontmatter.proof_file.as_deref(),
-            );
-            if !stray.is_empty() {
-                emit(
-                    &log_tx,
-                    format!(
-                        "[cook] [warn] {role_lbl} step touched out-of-scope file(s): {}",
-                        stray.join(", ")
-                    ),
-                );
-            }
-            let _ = run_git(&wt_dir, &["add", "-A"]).await;
-            let _ = run_git(
-                &wt_dir,
-                &[
-                    "commit",
-                    "-m",
-                    &format!("cook({}): develop {target_claim}", opts.thread),
-                ],
+                role_lbl,
+                &format!("cook({}): develop {target_claim}", opts.thread),
+                &ws,
+                ws_post_dev.as_ref(),
+                &log_tx,
             )
             .await;
 
@@ -908,8 +1071,8 @@ pub async fn run_cook_with_hooks(
                 )
                 .await;
                 return Ok(CookOutcome {
-                    branch,
-                    worktree: wt_dir,
+                    branch: branch.clone(),
+                    worktree: wt_dir.clone(),
                     final_phase: CookPhase::Falsified,
                     steps_run,
                     summary: format!("Falsification check `{}` failed", ch.id),
@@ -1031,13 +1194,31 @@ pub async fn run_cook_with_hooks(
             model: opts.referee_model.clone(),
             effort: Some(opts.referee_effort),
             no_session_persistence: true,
+            cook_worker: true,
         };
-        let (verdict, notes, ref_inv) = timeout(
+        let (verdict, notes, ref_inv) = match timeout(
             step_dur,
-            invoke_referee_with_retry(&ref_drv, &ref_prompt, &wt_dir, &ref_opts),
+            invoke_referee_with_retry_streaming(
+                &ref_drv,
+                &ref_prompt,
+                &wt_dir,
+                &ref_opts,
+                log_tx.as_ref(),
+                cancel_rx.clone(),
+            ),
         )
         .await
-        .context("referee step timed out")??;
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) if is_cancelled(&cancel_rx) => {
+                emit(&log_tx, "[cook] cancelled during referee step.".into());
+                final_phase = CookPhase::Stopped;
+                summary = "Cancelled".into();
+                break;
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => bail!("referee step timed out"),
+        };
         for w in &ref_inv.warnings {
             emit(&log_tx, format!("[warn] {w}"));
         }
@@ -1145,12 +1326,52 @@ pub async fn run_cook_with_hooks(
         ),
     );
     Ok(CookOutcome {
-        branch,
-        worktree: wt_dir,
+        branch: branch.clone(),
+        worktree: wt_dir.clone(),
         final_phase,
         steps_run,
         summary,
     })
+    }
+    .await;
+
+    if loop_res.is_err() || matches!(&loop_res, Ok(o) if o.final_phase == CookPhase::Stopped) {
+        cleanup_if_untouched_worktree(ws_root, &wt_dir, &branch, &base_sha, &log_tx).await;
+    }
+    loop_res
+}
+
+/// Remove a cook/swarm worktree and branch if it has zero new commits and zero dirty/untracked files.
+/// Never removes worktrees that contain partial edits or commits.
+async fn cleanup_if_untouched_worktree(
+    ws_root: &Path,
+    wt_dir: &Path,
+    branch: &str,
+    base_sha: &str,
+    log_tx: &Option<broadcast::Sender<String>>,
+) {
+    if !wt_dir.exists() {
+        return;
+    }
+    let wt_head = run_git(wt_dir, &["rev-parse", "HEAD"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string());
+    if wt_head.as_deref() != Some(base_sha) {
+        return;
+    }
+    if !list_porcelain_paths(wt_dir).await.is_empty() {
+        return;
+    }
+    if let Some(wt_str) = wt_dir.to_str() {
+        let _ = run_git(ws_root, &["worktree", "remove", "--force", wt_str]).await;
+    }
+    let _ = run_git(ws_root, &["worktree", "prune"]).await;
+    let _ = run_git(ws_root, &["branch", "-D", branch]).await;
+    emit(
+        log_tx,
+        format!("[cook] cleaned up untouched worktree and empty branch `{branch}`."),
+    );
 }
 
 #[cfg(test)]
@@ -1182,6 +1403,120 @@ mod tests {
                 "threads/main/cards/other.md".to_string(),
                 "tmp_scratch.txt".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn parse_porcelain_z_handles_untracked_tracked_spaces_and_renames() {
+        let raw = " M threads/t1/cards/c1.md\0?? rewrite.py\0?? dir/file with space.txt\0R  new name.md\0old name.md\0";
+        let entries = parse_porcelain_z(raw);
+        assert_eq!(
+            entries,
+            vec![
+                PorcelainEntry {
+                    path: "threads/t1/cards/c1.md".into(),
+                    untracked: false,
+                },
+                PorcelainEntry {
+                    path: "rewrite.py".into(),
+                    untracked: true,
+                },
+                PorcelainEntry {
+                    path: "dir/file with space.txt".into(),
+                    untracked: true,
+                },
+                PorcelainEntry {
+                    path: "new name.md".into(),
+                    untracked: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stage_and_commit_excludes_stray_untracked_files_but_commits_in_scope_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "initial"]);
+
+        let ws0 = Workspace::load(root).unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Target\"\n+++\n\n## Statement\n\nUpdated statement.\n\n## Proof\n\nUpdated proof.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/checks/test_new.py"),
+            "assert 1 + 1 == 2\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("rewrite.py"), "print('stray helper')\n").unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, mut rx) = broadcast::channel::<String>(16);
+        rt.block_on(async {
+            let ws_post = Workspace::load(root).ok();
+            stage_and_commit_worker_changes(
+                root,
+                "t1",
+                "c1",
+                "develop",
+                "cook(t1): develop c1",
+                &ws0,
+                ws_post.as_ref(),
+                &Some(tx),
+            )
+            .await;
+        });
+
+        let committed = git(&["show", "--name-only", "--pretty=format:", "HEAD"]);
+        assert!(
+            committed.contains("threads/t1/cards/c1.md"),
+            "expected modified card committed, got:\n{committed}"
+        );
+        assert!(
+            committed.contains("threads/t1/checks/test_new.py"),
+            "expected in-scope untracked check committed, got:\n{committed}"
+        );
+        assert!(
+            !committed.contains("rewrite.py"),
+            "stray untracked file must NOT be committed, got:\n{committed}"
+        );
+        assert!(root.join("rewrite.py").is_file());
+
+        let mut logs = Vec::new();
+        while let Ok(l) = rx.try_recv() {
+            logs.push(l);
+        }
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("left out-of-scope untracked file(s) unstaged: rewrite.py")),
+            "expected unstaged stray warning, got: {logs:?}"
         );
     }
 }
