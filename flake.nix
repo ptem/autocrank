@@ -7,7 +7,7 @@
 
   outputs = { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
 
       # Composable tool bundles for math research repositories.
@@ -100,6 +100,9 @@
         default = {
           type = "app";
           program = "${self.packages.${system}.default}/bin/autocrank";
+          meta = {
+            description = "Local-first, Merkle-verified iterative mathematics workbench";
+          };
         };
       });
 
