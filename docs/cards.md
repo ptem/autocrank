@@ -191,7 +191,7 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 | **Verify a Library `SRC` card against PDF** | `source verify-excerpt`, Library **Verify excerpt against PDF**, Sign-off **Mark verified** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, hooks, `cook` guard, and `.evidence/_excerpts/` hash receipt. |
 | **Clear a `SUSP` suspect flag** | `source suspect --clear`, Library / Sign-off **Clear suspect** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, hooks, and `cook` guard. |
 | **Human card sign-off / waive a `GAP`** | `verify [--waive-gap]`, Workbench **Verify (human sign-off)** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. `FAIL` is never waivable. |
-| **Unlock a locked statement** | `lock-statement --unlock`, Workbench **Locked · Unlock** | **Policy-restricted** (ask human first) | Allowed | Removing a lock removes the `.evidence/` statement hash pin. |
+| **Unlock a locked statement** | `lock-statement --unlock`, Workbench **Locked · Unlock** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and `claude-pre-bash` hook. |
 | Direct edits to `.evidence/` | Manual file edit | **Blocked** | **Do not edit** | Hooks and `cook` reject writes; only `autocrank` CLI/web handlers write receipts. |
 
 ### Upgrading older workspaces

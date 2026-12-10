@@ -10,7 +10,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | --- | --- |
 | `autocrank init [dir] [--name <name>] [--thread <slug>] [--mode informal\|hybrid\|formal] [--theme default\|balmer] [--tools python,lean4,...] [--nix\|--no-nix] [--no-git]` | Initialize a complete workspace in one step (infers `--name` from `dir`, writes `flake.nix` + `.envrc` when `nix` is on `PATH` or `--nix`/`--tools` is set, defaults standalone `lean = ["lean"]` unless a Lakefile exists, scaffolds skills/hooks, and initializes Git + stages `flake.nix`). |
 | `autocrank setup-harness [--force]` | Scaffold or refresh `AGENTS.md`, `CLAUDE.md`, `.claude/skills/`, `.agents/skills/`, `.claude/settings.json`, and `.agents/hooks.json`. |
-| `autocrank doctor` | Check installed CLI agents, API key env vars (warning when `ANTHROPIC_API_KEY` overrides `claude` subscription OAuth), `pdftotext`/`pdftoppm`, and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`). |
+| `autocrank doctor` | Check installed CLI agents, API key env vars (warning when `ANTHROPIC_API_KEY` overrides `claude` subscription OAuth), `pdftotext`/`pdftoppm`, and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`), and print grouped OS-specific install hints (or `flake.nix` keys) for missing optional tools. |
 | `autocrank stats [--thread <slug>] [--json]` | Summarize local driver invocations, raw token counts (`input`, `cache_write`, `cache_read`, `output`), latency, and outcome counts from gitignored `.ledger/runs/` grouped by `(task, model, effort)`. |
 | `autocrank check [--thread <slug>]` | Validate schemas, links, shared/thread conventions, excerpts, statement locks, and workspace-wide DAG acyclicity. Exits non-zero on errors. |
 | `autocrank next [--thread <slug>] [--json]` | Print the deterministic bottom-up frontier of unblocked actionable cards (Broken → RefereeGap → Stale → NeedsReferee → Untested, ties broken by transitive `unblocks_count`). |
@@ -24,7 +24,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | --- | --- |
 | `autocrank new-thread "<title>" [--slug <slug>] [--question "<q>"] [--mode informal\|hybrid\|formal]` | Create a new scoped research thread under `threads/<slug>/`. |
 | `autocrank new-card <thread> "<title>" [--kind claim\|definition\|example] [--slug <slug>]` | Create an atomic card under `threads/<thread>/cards/<slug>.md` (`new-claim` is accepted as an alias). |
-| `autocrank lock-statement <thread> <card> [--unlock]` | Lock (or `--unlock`) a card's canonical statement hash inside CLI-owned `.evidence/` so silent edits trigger `LOCK BROKEN` and fail `autocrank check`. |
+| `autocrank lock-statement <thread> <card> [--unlock]` | Lock (or human-only `--unlock`) a card's canonical statement hash inside CLI-owned `.evidence/` so silent edits trigger `LOCK!` and fail `autocrank check`. |
 | `autocrank link <thread> <card> [--dep <card-or-thread/card>] [--source <ref>] [--conv <key>] [--unlink]` | Add (or remove with `--unlink`) local or cross-thread dependencies, source/excerpt refs, and conventions in card frontmatter. Flags are repeatable. |
 | `autocrank card set-lifecycle <thread> <card> active\|parked\|superseded\|abandoned` | Update card lifecycle disposition (`claim` is accepted as an alias for `card`). |
 | `autocrank convention list [thread] [--shared]` | List merged effective conventions for a thread (marking `[shared]` and `[overrides shared]`), or list workspace-root `conventions.toml` with `--shared` (or no thread). |
@@ -40,7 +40,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank referee run <thread> <claim> [--driver <name>] [--model <m>] [--effort low\|medium\|high\|max] [--skip-prechecks]` | Run pre-checks, invoke a locked-down single-turn referee driver (with 1-shot parse retry), enforce `PROOF_AUDIT`/`CHECK_AUDIT`/`EXCERPT_COVERAGE` sub-checks, append conservatively on same hash (`FAIL > GAP > PASS`), and record `.evidence/` + `.ledger/runs/`. |
 | `autocrank referee record <thread> <claim> [--verdict PASS\|GAP\|FAIL] [--reviewer <name>] [--notes <text>]` | Record a referee verdict on the current Merkle hash (omit `--verdict` to parse a fenced `autocrank-verdict` block from stdin; appends conservatively on same hash). |
 | `autocrank verify <thread> <claim> [--note "<text>"] [--waive-gap]` | Record human sign-off on the claim's current Merkle hash. Pass `--waive-gap` with a non-empty `--note` to waive an open `GAP` bound to its exact `finding_hash` (never waives `FAIL`). |
-| `autocrank prompt scout\|falsify\|develop\|fix\|referee <thread> [card]` | Print a self-contained prompt packet. `referee` strips `## Notes` and routes and inlines numbered check script sources + cross-thread conventions; `fix` pre-packs the card, all non-PASS referee reports, linked conventions, upstream statements, excerpts, and check sources for turn-1 repair. |
+| `autocrank prompt scout\|falsify\|develop\|fix\|context\|referee <thread> [card]` | Print a self-contained prompt packet. `context` bundles one card (conventions, full card + `## Notes`, `proof_file`, upstream premises, compact `Used by`, cited excerpts, bound check results + sources, prior referee reports, routes) for pasting into a web chatbot or fresh session; `referee` strips `## Notes` and routes and inlines numbered check script sources + cross-thread conventions; `fix` pre-packs the card, all non-PASS referee reports, linked conventions, upstream statements, excerpts, and check sources for turn-1 repair. |
 
 ## Routes and dead ends
 
@@ -58,6 +58,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank source render-page <source> <pages> [--out <dir>] [--dpi 180]` | Render 1-indexed PDF page(s) (e.g. `83` or `76-85`) to PNG via `pdftoppm`. |
 | `autocrank source add-excerpt <source> "<title>" [--pages "<range>"] [--page <n>] [--ocr] [--body "<text>" \| --stdin]` | Create a curated excerpt under `library/excerpts/<source>/`. Prefer `--stdin <<'EOF'` for TeX. |
 | `autocrank source verify-excerpt <source> <excerpt>` | Human-only interactive TTY command (shows excerpt preview and prompts for confirmation; rejects non-TTY and agent shells) to mark an excerpt verified against the source PDF. |
+| `autocrank source suspect <source> <excerpt> [--clear]` | Flag a cited Library `SRC` excerpt as suspect (pauses downstream Frontier and Swarm), or human-only `--clear` to remove the suspect flag. |
 | `autocrank source search "<query>" [--source <slug>] [--limit 25]` | Search excerpts, unpacked arXiv `.tex`, and PDF page text caches offline. |
 | `autocrank source find-theorem "<statement>" [--limit 5] [--json]` | Search verbatim arXiv theorem statements via `leansearch.net` (free, no API key). |
 | `autocrank source fetch [--from <dir>...] [--symlink]` | Re-download missing arXiv/URL sources, match missing local PDFs by SHA-256 from `--from` folders, and list any local PDFs still missing. |
@@ -81,3 +82,109 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank export --out <dir> [--include-pdfs]` | Export a self-contained static offline HTML bundle. |
 | `autocrank cook --thread <slug> [--claim <c>] [--max-steps 4] [--step-timeout-secs 1200] [--dev-driver <d>] [--referee-driver <d>] [--dev-model <m>] [--referee-model <m>] [--dev-effort <e>] [--referee-effort <e>] [--allow-unattended]` | Run a bounded unattended loop in an isolated git worktree with pre-packed `fix` prompts on gaps, automatic check + locked-down blind referee gates, `.evidence/` + excerpt guards, out-of-scope file warnings, and `.ledger/runs/` telemetry. First run requires local worker-permission opt-in (`--allow-unattended`, interactive `[y/N]`, or `/settings`; see [CLI permissions](./agents.md#cli-permissions-what-each-mode-needs-and-how-to-manage-them)). |
 | `autocrank hook claude-pre-edit\|claude-pre-bash\|claude-post-edit\|agy-post-edit` | Deterministic JSON hook handler invoked by `.claude/settings.json` and `.agents/hooks.json`. |
+| `autocrank migrate-hashes` | Backfill content-bound `.evidence/_excerpts/` receipts and re-stamp legacy receipts when upgrading an older workspace. |
+
+## Common recipes
+
+### Register sources, render pages, and add verbatim excerpts
+
+```bash
+autocrank source add 2412.04241
+autocrank source add https://virtualmath1.stanford.edu/~rltaylor/kott5.pdf \
+  --id kott5 \
+  --citation "Jack Sempliner & Richard Taylor, Cocycles for Kottwitz Cohomology (kott5.pdf)"
+autocrank source add ./local-scan.pdf --id reiner
+
+# Render dense pages to PNG for visual reading:
+autocrank source render-page kott5 76-85 --dpi 180
+
+# Capture a verbatim excerpt with a single-quoted heredoc so TeX backslashes stay intact:
+autocrank source add-excerpt kott5 "Lemma 8.2 — Galois rigidifications" --pages "77-79, 83" --stdin <<'EOF'
+State the verbatim definition or lemma here using the paper's notation.
+EOF
+
+# Human-only verification against the rendered PDF (or use the Library tab):
+autocrank source verify-excerpt kott5 lemma-8-2-galois-rigidifications
+```
+
+### Add shared workspace and thread conventions
+
+```bash
+# Shared workspace convention (root conventions.toml):
+autocrank convention add --shared split_field \
+  --symbol '$L$' \
+  --def 'Finite Galois splitting extension $L \supset K \supset F$.' \
+  --source-notation 'D in kott5 §6–§8 (renamed from B ⊃ C ⊃ D ⊃ E ⊃ F)'
+
+# Thread-local convention (threads/<thread>/conventions.toml):
+autocrank convention add kottwitz-rigidification transfer_cocycle \
+  --symbol '$\gamma_{K,u,\boldsymbol{\alpha}}$' \
+  --def 'Transfer correction 1-cocycle $W_{L/F,\boldsymbol{\alpha}} \to \mathbb{A}_L^\times / L^\times$.' \
+  --source-notation '$\gamma_{E,u,\boldsymbol{\alpha}}$ in kott5 §8.1 p. 76'
+```
+
+### Create typed cards, wire cross-thread links, and lock statements
+
+```bash
+autocrank new-card kottwitz-rigidification "Kottwitz cocycle triples and place-wise Galois action" \
+  --kind definition --slug kottwitz-rigidification-setup
+autocrank new-card kottwitz-rigidification "Lemma 8.2(13) [p. 83] — Norm transfer commutes with Galois twist" \
+  --slug transfer-twist-commutation
+autocrank new-card kottwitz-rigidification "Worked example: faithful D4 torus action and non-coboundary 2-cocycle" \
+  --kind example --slug nonabelian-d4-faithful-action-example
+
+autocrank link shim2-formalism rigidified-weil-group-functoriality \
+  --dep shimura-datum-conventions \
+  --dep kottwitz-rigidification/transfer-twist-commutation \
+  --conv base_field --conv gal_total \
+  --source shim2
+
+autocrank lock-statement kottwitz-rigidification transfer-twist-commutation
+```
+
+### Log a dead end and bind checks in card frontmatter
+
+```bash
+autocrank route add kottwitz-rigidification \
+  "Strict commutation on raw representatives" \
+  --status dead_end \
+  --obstacle "False on raw representatives; the two sides differ by conjugation by A(sigma, u)." \
+  --claim transfer-twist-commutation
+```
+
+In the card's `+++ ... +++` frontmatter:
+
+```toml
+[[checks]]
+id = "lean-lemma-8-2-13"
+kind = "formal_proof"
+path = "checks/Lemma8_2_13.lean"
+target = "Kott5.Lemma8213Context.lemma_8_2_13_full"
+
+[[checks]]
+id = "py-nonabelian-s3-d4"
+kind = "falsification"
+path = "checks/verify_lemma_8_2_13.py"
+```
+
+```bash
+autocrank run-check kottwitz-rigidification transfer-twist-commutation
+autocrank check
+```
+
+### Run second-opinion referee, waive a GAP, and audit a standalone manuscript
+
+```bash
+# Independent second opinion on the same Merkle hash:
+autocrank referee run kottwitz-rigidification transfer-twist-commutation \
+  --driver codex-cli --effort high
+
+# Explicit finding-bound GAP waiver (human-only; FAIL is never waivable):
+autocrank verify kottwitz-rigidification transfer-twist-commutation \
+  --waive-gap --note "Boundary case p=2 excluded by ambient assumption"
+
+# Standalone manuscript seam check:
+autocrank manuscript precheck kottwitz-rigidification notes/paper.tex
+autocrank manuscript verify kottwitz-rigidification notes/paper.tex \
+  --driver claude-code --effort high
+```

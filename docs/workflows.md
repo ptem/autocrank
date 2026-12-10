@@ -2,129 +2,82 @@
 
 # Workflows
 
-Real math research rarely splits cleanly between "reading a paper" and "proving something new." You unpack an existing paper's lemmas, catch an index typo, write a toy computational example to build intuition, then spin up a second thread that depends on those lemmas to prove your own theorem.
+Real math research rarely splits cleanly between reading a paper and proving something new. You unpack an existing lemma, catch an index typo, write a toy computational example to build intuition, then open a second thread that builds on those lemmas to prove your own theorem.
 
-`autocrank` treats all of that as one continuous graph inside a single workspace.
-
----
-
-## 1. Ingest and visually inspect sources
-
-`autocrank source add` accepts an arXiv ID/URL, a direct `https://...pdf` URL, or a local PDF path:
-
-```bash
-autocrank source add 2412.04241
-autocrank source add https://virtualmath1.stanford.edu/~rltaylor/kott5.pdf \
-  --id kott5 \
-  --citation "Jack Sempliner & Richard Taylor, Cocycles for Kottwitz Cohomology (kott5.pdf)"
-autocrank source add ./local-scan.pdf --id reiner
-```
-
-- For arXiv papers, `autocrank` downloads metadata, the PDF, and the raw `.tex` source.
-- For born-digital PDFs, it builds a page-indexed text cache for offline `autocrank source search`.
-- For scanned PDFs (no extractable text), it marks provenance `scanned_pdf`, flagging citations (`SRC?`) until you verify an excerpt side by side against the page image.
-
-Because `pdftotext` scrambles stacked subscripts and cocycle indices, render dense pages to PNG and inspect them visually (or let your multimodal agent read the PNGs directly):
-
-```bash
-autocrank source render-page kott5 76-85 --dpi 180
-```
-
-Save load-bearing verbatim theorems under `library/excerpts/<source>/` using `--stdin` with a single-quoted heredoc (`<<'EOF'`) so your shell never eats `\beta` or `\tau`:
-
-```bash
-autocrank source add-excerpt kott5 "Lemma 8.2 — Galois rigidifications" --pages "77-79, 83" --stdin <<'EOF'
-State the verbatim definition or lemma here using the paper's notation.
-EOF
-```
-
-Verify the excerpt against the rendered PDF in the **Library** tab, or mark it verified yourself in an interactive terminal:
-
-```bash
-autocrank source verify-excerpt kott5 lemma-8-2-galois-rigidifications
-```
-
-`source verify-excerpt` is **human-only**: it requires an interactive TTY with explicit confirmation and rejects non-TTY or agent shells (`CLAUDECODE`, `CODEX_SANDBOX`, `GEMINI_CLI`, `ANTIGRAVITY_AGENT`, etc.). Agents leave newly transcribed excerpts in `draft` or `ocr_unverified` status for the repository owner to confirm.
+`autocrank` keeps all of that in one dependency graph inside one Git repository.
 
 ---
 
-## 2. Set up two-tier conventions (`conventions.toml`)
+## The 4-step daily loop
 
-Keep notation consistent across the whole workspace while allowing individual threads to specialize:
+Most sessions follow the same four steps, whether you work by hand, with a web chatbot, or with a coding agent:
 
-- **Workspace-wide shared conventions (`conventions.toml` at repo root):** symbols inherited by every thread (for example, your Galois tower $L \supset K \supset F$, reductive group $G$, or base field).
-  ```bash
-  autocrank convention add --shared split_field \
-    --symbol '$L$' \
-    --def 'Finite Galois splitting extension $L \supset K \supset F$.' \
-    --source-notation 'D in kott5 §6–§8 (renamed from B ⊃ C ⊃ D ⊃ E ⊃ F)'
-  ```
-- **Thread-local conventions (`threads/<thread>/conventions.toml`):** thread-specific symbols or overrides (if a thread defines the same key, it shadows the root symbol with a visible `overrides shared` indicator).
-  ```bash
-  autocrank convention add kottwitz-rigidification transfer_cocycle \
-    --symbol '$\gamma_{K,u,\boldsymbol{\alpha}}$' \
-    --def 'Transfer correction 1-cocycle $W_{L/F,\boldsymbol{\alpha}} \to \mathbb{A}_L^\times / L^\times$.' \
-    --source-notation '$\gamma_{E,u,\boldsymbol{\alpha}}$ in kott5 §8.1 p. 76'
-  ```
+1. **Orient:** Run `autocrank next` (or press `F` for **Frontier** on the Board) to see unblocked leaves at the bottom of the graph. If you work with collaborators, sync incoming changes first (`autocrank sync` or the **Sync** tab), and check open `?` questions in `## Notes` or `notes/scratch.md`.
+2. **Work the math:** Add papers as `SRC` excerpts, pin shared symbols in `conventions.toml`, sketch rough ideas in `notes/scratch.md` or unhashed `## Notes`, and promote concrete setups, calculations, and claims into `DEF`, `EX`, and `CLAIM` cards. Lock settled theorem statements (`autocrank lock-statement`), log refuted attempts in `routes.toml`, and bind Python, Sage, PARI/GP, or Lean 4 checks (`autocrank run-check`).
+3. **Audit and sign off:** Run deterministic pre-checks (`autocrank referee precheck`), then run a blind referee in a fresh zero-history process (`autocrank referee run` or **Copy blind referee prompt**). Get a cross-family second opinion on tough cards if you want one. Confirm transcribed `SRC` excerpts against their PDF pages in the **Library** tab, and record human sign-off (`autocrank verify`) once you have checked the proof yourself.
+4. **Wrap up:** Distill key heuristics, errata, and open `?` questions into `## Notes` or `notes/scratch.md` before closing a long chat. Run `autocrank check` (and `autocrank manuscript verify` before sending out a full `.tex`/`.typ` paper), then sync with `autocrank sync`.
 
-Every convention linked to a card hashes its `(symbol, definition, source_notation)` into that card's Merkle hash and renders in the right rail, the **Conventions** ledger, and every agent prompt.
+---
+
+## Five ways to work
+
+You can adopt as much or as little automation as fits the problem:
+
+1. **Manual / shared lab workstation (zero AI):** Edit cards in the browser Workbench or your own editor, run local Python/Sage/PARI/Lean scripts, lock statements, check PDF excerpts side by side in **Library**, and sync with collaborators through `/sync`.
+2. **Ideate by hand, automate checks and formalization:** Write definitions, statements, and proof sketches yourself, lock the statements with `autocrank lock-statement`, and bring an agent in only to write falsification scripts, chase index algebra, or formalize finished steps in Lean 4.
+3. **Plain web chatbot (ChatGPT, Claude.ai, Gemini web — zero CLI install):** Open any card in the Workbench and click **Copy card context** in the right rail. That copies a self-contained packet (scoped conventions, full card plus `## Notes`, upstream premises, cited excerpts, bound check results and sources, prior referee reports, and logged routes) ready to paste into a browser chat. When the proof is ready for review, open a *fresh* chat, click **Copy blind referee prompt** (which strips `## Notes` and routes), and paste the returned `autocrank-verdict` block into the right-rail **Record manual referee verdict** drawer.
+4. **Coding agent beside the browser (`Claude Code`, `OpenAI Codex`, `Antigravity`, `Gemini CLI`, `pi`):** Open your math repo directly in your agent and keep `autocrank serve` open beside it. Edits, check receipts, and referee verdicts refresh live without clobbering unsaved browser text (see [Agents](./agents.md)).
+5. **Headless CLI and optional batch mode:** Drive the full loop from a terminal (`next`, `context`, `run-check`, `referee run`, `verify`, `sync`). Once a project already has several unblocked frontier cards, `autocrank cook` and Board **Swarm** offer an optional isolated-worktree batch mode — useful when you have a multi-card queue to grind through, never required to use `autocrank`.
+
+---
+
+## 1. Papers and sources (`SRC` excerpts vs proof audits)
+
+Register papers with `autocrank source add <arxiv-id|https://...pdf|local.pdf|dir/>...`. For arXiv papers, `autocrank` fetches metadata, the PDF, and raw `.tex` source. For born-digital PDFs, it indexes page text for offline `autocrank source search`. For scanned PDFs, it flags `scanned_pdf` (`SRC?`) until you verify excerpts against the page image.
+
+Decide how you are using a paper before creating cards:
+
+- **Taking a paper's theorems as given (`/autocrank-ingest`):** Keep each cited result once as a Library `SRC` excerpt under `library/excerpts/<source>/`, link prerequisite `context` excerpts and shared root `conventions`, and cite `source#slug` directly from any thread. Do not copy accepted background theorems into `CLAIM` cards.
+- **Checking or formalizing a paper's proofs (`/autocrank-decompile`):** Keep the original statements as `SRC` anchors in the Library, then unpack the paper's definitions, calculations, and lemmas into `DEF`, `EX`, and `CLAIM` cards inside a thread so you can bind checks and run blind referees on every step.
+
+Because `pdftotext` scrambles stacked subscripts and cocycle indices, render dense pages to PNG (`autocrank source render-page <source> <pages> --dpi 180`) and read the images directly. Save verbatim excerpts via `autocrank source add-excerpt --stdin <<'EOF'` so your shell never eats TeX backslashes (exact command recipes live in [CLI reference § Common recipes](./cli-reference.md#common-recipes)).
+
+Verify each excerpt side by side against the PDF in the **Library** tab, or in an interactive terminal with `autocrank source verify-excerpt <source> <slug>`. Excerpt verification is **human-only**: agents leave new excerpts in `draft` or `ocr_unverified` status (unless an exact arXiv `.tex` theorem environment match auto-verifies them), and `source verify-excerpt` rejects non-TTY and agent shells.
+
+---
+
+## 2. Two-tier conventions (`conventions.toml`)
+
+Keep notation consistent across the whole workspace while letting individual threads specialize:
+
+- **Workspace-root conventions (`conventions.toml`):** symbols inherited by every thread (for example your base field $F$, Galois tower $L \supset K \supset F$, or reductive group $G$). Add them with `autocrank convention add --shared ...` or in the **Conventions** tab.
+- **Thread-local conventions (`threads/<thread>/conventions.toml`):** symbols specific to one thread, or explicit overrides of a shared key (marked `overrides shared`).
+
+Attach `--source-notation` to map awkward paper symbols back to your workspace notation. Every convention linked to a card hashes `(symbol, definition, source_notation)` into that card's Merkle hash and renders in the right rail, the **Conventions** ledger, and every prompt packet.
 
 ![Two-tier Conventions ledger showing shared workspace conventions and thread conventions with inline Edit controls](./images/conventions-ledger.png)
 
 ---
 
-## 3. Keep rough work in scratch, then promote to typed cards
+## 3. Scratch notes, typed cards, wiki-links, and statement locks
 
-Keep rough hunches, partial sketches, and reading notes in `threads/<thread>/notes/scratch.md` or inside a card's unhashed `## Notes` section. Once something is concrete, create a typed card under `threads/<thread>/cards/`:
+Keep rough hunches, partial sketches, and reading reminders in `threads/<thread>/notes/scratch.md` or inside a card's unhashed `## Notes` section. Once an object or claim is concrete, create a typed card under `threads/<thread>/cards/` with `autocrank new-card` (or the Workbench left-rail form):
 
-- **`definition`** (`## Definition`): multi-paragraph setups, ambient assumptions, and constructions. Downstream cards referencing it hash its definition into their Merkle hash; editing the definition stales downstream proofs automatically without requiring a proof or referee pass on the definition itself.
-  ```bash
-  autocrank new-card kottwitz-rigidification "Kottwitz cocycle triples and place-wise Galois action" \
-    --kind definition --slug kottwitz-rigidification-setup
-  ```
-- **`claim`** (default, `## Statement` + `## Proof`): theorems, lemmas, propositions, and corollaries that require checks, proof, and blind referee review.
-  ```bash
-  autocrank new-card kottwitz-rigidification "Lemma 8.2(13) [p. 83] — Norm transfer commutes with Galois twist" \
-    --slug transfer-twist-commutation
-  ```
-- **`example`** (`## Example`): worked concrete examples, toy models, or broad computational tables with bound runnable scripts. Excluded from the proof queue unless a bound check fails.
-  ```bash
-  autocrank new-card kottwitz-rigidification "Worked example: faithful D4 torus action and non-coboundary 2-cocycle" \
-    --kind example --slug nonabelian-d4-faithful-action-example
-  ```
+- **`definition` (`DEF`, `## Definition`):** multi-paragraph setups and constructions. Downstream cards referencing it hash its definition automatically; editing it stales downstream proofs without requiring a proof or referee pass on the definition itself.
+- **`claim` (`CLAIM`, default, `## Statement` + `## Proof`):** theorems, lemmas, propositions, and corollaries that enter the proof frontier (`autocrank next`), take bound checks, and require blind referee review.
+- **`example` (`EX`, `## Example`):** worked examples, toy models, or computational tables with bound runnable scripts. Excluded from the proof queue unless a bound check fails.
 
-Keep card titles in clean prose (put dense formulas inside `## Statement` / `## Definition` / `## Example`). Cross-reference cards and excerpts anywhere in prose with nLab-style wiki-links (`[[transfer-twist-commutation]]`, `[[other-thread/card]]`, `[[slug|custom label]]`, `[[kott5#lemma-8-2]]`) — math spans like `$\mathbb{Z}_p[[T]]$` and code spans are skipped automatically. Wire local or **cross-thread** dependencies (`other-thread/card`), conventions, and excerpts with `autocrank link`:
-
-```bash
-autocrank link shim2-formalism rigidified-weil-group-functoriality \
-  --dep shimura-datum-conventions \
-  --dep kottwitz-rigidification/transfer-twist-commutation \
-  --conv base_field --conv gal_total \
-  --source shim2
-```
+Keep card titles in plain prose and put dense formulas in the body. Cross-reference cards and excerpts anywhere in prose with nLab-style wiki-links (`[[slug]]`, `[[other-thread/slug]]`, `[[slug|label]]`, `[[source#excerpt]]`) — math spans like `$\mathbb{Z}_p[[T]]$` and code spans are skipped automatically. Wire local or cross-thread `deps`, `sources`, and `conventions` via `autocrank link` (or the Workbench **Premises** / **Notation** tabs).
 
 ### Lock fixed statements against silent drift
 
-When you want a theorem or definition statement frozen while an agent develops or refines its proof (so the agent cannot silently weaken hypotheses to make a proof go through), lock it:
-
-```bash
-autocrank lock-statement kottwitz-rigidification transfer-twist-commutation
-```
-
-The canonical statement hash is stored inside CLI-owned `.evidence/` (blocked from direct agent edits by hooks). Editing `## Proof` or `## Notes` keeps the lock intact; editing `## Statement` immediately flags `LOCK BROKEN`, fails `autocrank check`, and raises the card to priority #1 in `autocrank next` until you revert the change or explicitly run `autocrank lock-statement <thread> <card> --unlock`.
+Once a theorem or definition statement is settled, lock it with `autocrank lock-statement <thread> <card>` (or **Lock statement** in the Workbench). `autocrank` records the canonical statement hash inside `.evidence/`. Editing `## Proof` or `## Notes` keeps the lock intact; changing `## Statement` or `kind` flags `LOCK!`, fails `autocrank check`, and jumps the card to priority #1 in `autocrank next` until you revert the change or explicitly run the human-only `autocrank lock-statement <thread> <card> --unlock`.
 
 ---
 
-## 4. Work the bottom-up frontier, log dead ends, and falsify first
+## 4. Bottom-up frontier, dead ends, and bound checks
 
-At any point, ask `autocrank` what is actually unblocked at the bottom of your DAG:
-
-```bash
-autocrank next
-autocrank next --thread kottwitz-rigidification --json
-```
-
-`autocrank next` sorts unblocked active work strictly by priority:
+Run `autocrank next` (or `autocrank next --thread <slug> --json`) to list unblocked active leaves sorted strictly by priority:
 
 1. Broken cards (failed checks, falsified verdicts, broken statement locks, cycles, missing deps)
 2. Unblocked claims with an open blind-referee `GAP`
@@ -132,88 +85,37 @@ autocrank next --thread kottwitz-rigidification --json
 4. Unblocked `Needs referee` claims
 5. Unblocked `Untested` leaves
 
-Ties break by `unblocks_count` descending — the leaf that unblocks the most downstream cards across the whole workspace comes first.
+Ties break by `unblocks_count` descending so the leaf that unblocks the most downstream cards comes first.
 
-Before writing a proof, map candidate strategies and log dead ends or paper typos in `routes.toml` so future sessions do not re-walk refuted paths:
-
-```bash
-autocrank route add kottwitz-rigidification \
-  "Strict commutation on raw representatives" \
-  --status dead_end \
-  --obstacle "False on raw representatives; the two sides differ by conjugation by A(sigma, u)." \
-  --claim transfer-twist-commutation
-```
+Before writing a proof, map candidate strategies and log refuted attempts or paper typos in `routes.toml` (`autocrank route add/set`) so future sessions do not re-walk dead ends.
 
 ![Routes and dead-end board tracking active strategies and refuted approaches](./images/routes-board.png)
 
-Then bind falsification scripts and/or Lean 4 formal proofs in the card's frontmatter (`+++ ... +++`):
+Bind runnable scripts in the card frontmatter (`[[checks]]`, see [CLI reference § Common recipes](./cli-reference.md#common-recipes)) and run them with `autocrank run-check <thread> <card>`:
 
-```toml
-[[checks]]
-id = "lean-lemma-8-2-13"
-kind = "formal_proof"
-path = "checks/Lemma8_2_13.lean"
-target = "Kott5.Lemma8213Context.lemma_8_2_13_full"
+- **`falsification`** — actively tries to break the claim on small, boundary, or non-abelian cases with non-trivial actions. A failing `falsification` check marks the card `FAIL` (`Falsified`).
+- **`sanity`** — auxiliary check or worked-example computation (marks an `EX` card `OK` when passing or `FAIL` when failing; never upgrades a `CLAIM` card's epistemic state).
+- **`formal_proof`** — runs Lean 4, appends `#check` and `#print axioms` on `target`, and fails if `sorryAx` or any custom axiom outside `{propext, Classical.choice, Quot.sound}` appears. Set `fresh_checker = true` plus `module = "MyModule"` to also replay through `leanchecker --fresh`.
 
-[[checks]]
-id = "py-nonabelian-s3-d4"
-kind = "falsification"
-path = "checks/verify_lemma_8_2_13.py"
-```
-
-Run them and write receipts into `.evidence/`:
-
-```bash
-autocrank run-check kottwitz-rigidification transfer-twist-commutation
-autocrank check
-```
-
-Check kinds have distinct meanings:
-
-- `falsification` — actively tries to break a claim on small, boundary, or non-abelian cases with non-trivial actions and non-degenerate inputs. A failing `falsification` check marks the card `Falsified`.
-- `sanity` — auxiliary check or worked-example computation (never upgrades a `claim` card's epistemic state; marks an `example` card `Example (checked)` when passing or `Example (check failed)` when failing).
-- `formal_proof` — runs Lean 4, appends `#check` and `#print axioms` on `target`, and fails if `sorryAx` or any custom axiom outside `{propext, Classical.choice, Quot.sound}` appears. Set `fresh_checker = true` plus `module = "MyModule"` to also replay through `leanchecker --fresh`.
-
-For long proofs or publishable drafts, keep a normal LaTeX/Typst file and point the card at it with `proof_file = "notes/my_proof.tex"`. `autocrank` hashes the `.tex` file, compiles it with `-no-shell-escape` (`autocrank compile-pdf`), and renders the PDF inline.
+For long proofs or paper drafts, keep a normal `.tex` or `.typ` file and point the card at it with `proof_file = "notes/my_proof.tex"`. `autocrank` hashes the file, compiles it with `-no-shell-escape` (`autocrank compile-pdf`), and renders the PDF inline.
 
 ---
 
-## 5. Run a blind referee audit (including check-script source & second opinions)
+## 5. Blind refereeing, second opinions, and human sign-off
 
-Never grade a proof inside the same chat that drafted it. Run deterministic pre-checks first (`autocrank referee precheck`), then run a fresh zero-history referee (see [Agents](./agents.md)).
+Never grade a proof inside the chat that drafted it. Run deterministic pre-checks first (`autocrank referee precheck`), then run a fresh zero-history referee (`autocrank referee run` or **Copy blind referee prompt** into a fresh chat — see [Agents](./agents.md)).
 
 When `autocrank` builds a blind referee prompt (`autocrank prompt referee <thread> <card>`), it automatically:
 
 - Strips unhashed `## Notes` and route history so the referee grades only the hashed mathematics.
-- Inlines every declared bound check script's **source code with line numbers** (including `UNRUN` and `STALE` checks, up to 20 KB per file) so the referee catches subtle bugs like trivial group actions, coboundary-only inputs, or vacuous Lean hypotheses.
-- Inlines cross-thread upstream statements alongside any conventions from those upstream threads.
-- Requires structured sub-check fields (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE` = `PASS | FAIL | N/A`) inside `autocrank-verdict` and mechanically demotes `VERDICT: PASS` to `GAP` whenever any sub-check is `FAIL` (or `CRITICAL_ERRORS` / `GAPS` is non-empty).
-- Records SHA-256 hashes of every bound check script inside the referee verdict receipt — if you later edit a check script without touching the proof, `autocrank` flags a non-staling warning (`Check script modified since last referee pass`) without invalidating downstream proofs.
+- Inlines every declared bound check script's **source code with line numbers** (including `UNRUN` and `STALE` checks, up to 20 KB per file) so the referee catches trivial actions, coboundary-only inputs, or vacuous Lean hypotheses.
+- Inlines cross-thread upstream statements alongside conventions from those upstream threads.
+- Requires structured sub-checks (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE` = `PASS | FAIL | N/A`) inside `autocrank-verdict` and mechanically demotes `VERDICT: PASS` to `GAP` if any sub-check is `FAIL` (or if `CRITICAL_ERRORS` / `GAPS` is non-empty).
+- Records SHA-256 hashes of every bound check script in the receipt — editing a check script later without changing the proof raises a non-staling warning (`Check script modified since last referee pass`) without invalidating downstream proofs.
 
-### Second-opinion multi-verdict passes and scoped fixes
+### Second opinions, scoped fixes, sign-off, and standalone manuscripts
 
-- **Get a second opinion on the same revision:** run `autocrank referee run <thread> <card> --driver <other-driver> [--model <m>] [--effort high|max]` (or open **Get second opinion** in the Workbench `Audit` tab). Independent passes on the same `claim_hash` are preserved in `.evidence/` and aggregated conservatively (`FAIL > GAP > PASS`), so a second opinion catches missed defects and never erases an unresolved `GAP` or `FAIL` on an unchanged revision. Editing the card produces a new Merkle hash and starts a fresh pass list.
-- **Close gaps cheaply:** generate a pre-packed scoped fixer prompt with `autocrank prompt fix <thread> <card>` (bundles the card, all non-PASS referee reports, linked conventions, upstream statements, excerpts, and numbered check scripts into turn 1 while skipping thread-wide frontier bloat).
-
----
-
-## 6. Sign off, waive non-blocking gaps, and audit the standalone manuscript
-
-Once you have checked the proof yourself, record human sign-off with `autocrank verify <thread> <card> --note "..."` (or use **Verify (human sign-off)** in the Workbench `Audit` tab).
-
-If a referee raises a `GAP` you judge to be a false positive or an intentional assumption, you can waive that exact finding explicitly:
-
-```bash
-autocrank verify <thread> <card> --waive-gap --note "Boundary case p=2 excluded by ambient assumption"
-```
-
-Waivers bind to the exact `finding_hash` of that `GAP` report: any newer or different `GAP` automatically invalidates the waiver, and `FAIL` verdicts can never be waived.
-
-Before sharing or submitting a full `.tex` or `.typ` writeup, run standalone manuscript seam verification:
-
-```bash
-autocrank manuscript precheck <thread> notes/paper.tex
-autocrank manuscript verify <thread> notes/paper.tex --driver <driver> [--model <m>] [--effort high]
-```
-
-Manuscript verification audits the standalone document with zero card side context and splits findings into `MUST_FIX` vs `IGNORABLE`. Inspect local per-run token usage across referee, fix, cook, and manuscript passes anytime with `autocrank stats [--thread <slug>] [--json]`.
+- **Second opinions on the same revision:** Run `autocrank referee run` with a second driver/model (or open **Get second opinion** in the Workbench `Audit` tab). Independent passes on the same `claim_hash` accumulate conservatively under `FAIL > GAP > PASS`, so a later `PASS` never erases an unresolved `GAP` or `FAIL` on unchanged text.
+- **Cheap gap repair:** Run `autocrank prompt fix <thread> <card>` to print a pre-packed fixer prompt containing the card, all non-PASS referee reports, linked conventions, upstream statements, excerpts, and numbered check scripts without thread-wide frontier bloat.
+- **Human sign-off and GAP waivers:** Once you check the proof yourself, record sign-off with `autocrank verify <thread> <card> --note "..."` (or **Verify (human sign-off)** in the `Audit` tab). To explicitly waive a false-positive or intentional `GAP`, pass `--waive-gap` with a non-empty `--note` (bound to that report's exact `finding_hash`; any new or different `GAP` invalidates the waiver, and `FAIL` is never waivable).
+- **Standalone manuscript seam check:** Before sharing or submitting a full `.tex` or `.typ` writeup, run `autocrank manuscript precheck` and `autocrank manuscript verify` to audit the standalone paper with zero card side context (`MUST_FIX` vs `IGNORABLE`). Inspect local per-run token totals anytime with `autocrank stats`.

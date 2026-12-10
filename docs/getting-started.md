@@ -4,9 +4,23 @@
 
 Each `autocrank` workspace is a self-contained Git repository — either a single paper decompilation or a broader research space with one shared `library/` and multiple `threads/`.
 
-## 1. Start a new project (one command)
+## 1. Install `autocrank` and start a workspace
 
-### With Nix (NixOS, Linux, macOS)
+### Prebuilt binary (macOS, Linux, WSL — fastest)
+
+Download the matching release archive (`aarch64`/`x86_64` macOS or static `musl` Linux), verify its `SHA256SUMS` digest, and install into `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/main/install.sh | sh
+autocrank init my-research --theme balmer
+cd my-research
+```
+
+Override the install folder with `AUTOCRANK_INSTALL_DIR=/usr/local/bin` or pin a release with `AUTOCRANK_VERSION=v0.1.0`. On Windows, run inside WSL2 (the Linux `musl` binary runs without extra system libraries).
+
+When `nix` is not on `PATH` (or you pass `--no-nix`), `init` skips `flake.nix` and `.envrc`. Your workspace uses whatever `python3`, `elan`/`lean`, `sage`, `gp`, or `pdflatex` is already installed on your machine.
+
+### With Nix (isolated per-project toolchain on NixOS, Linux, macOS)
 
 You do not need to install `autocrank` globally. Run `init` once via `nix run`, and each project pins its own isolated `autocrank`, Python, Sage, PARI/GP, and Lean 4 toolchain in its own `flake.nix`:
 
@@ -14,13 +28,6 @@ You do not need to install `autocrank` globally. Run `init` once via `nix run`, 
 nix run github:ptem/autocrank -- init my-research --tools python,lean4 --theme balmer
 cd my-research
 ```
-
-In one step, `autocrank init`:
-- Creates `my-research/` and infers the project name from the folder name (override with `--name`).
-- Writes `flake.nix` (`mkResearchShell` with your `--tools`) and a 1-line `.envrc` (`use flake`).
-- Writes `project.toml` with `lean = ["lean"]` for standalone Lean 4 files (or `["lake", "env", "lean"]` if a `lakefile.lean` / `lakefile.toml` already exists) and auto-detected default drivers preferring installed subscription CLIs (`claude-code`, `codex-cli`, `agy-cli`, `gemini-cli`) over metered API keys.
-- Scaffolds `README.md` (collaborator quickstart), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `.gitignore` (ignoring `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `library/blobs/`, `library/cache/`, `drivers.toml`, `.lake/`), and the initial thread under `threads/main/`.
-- Runs `git init -b main` (if not already inside a Git repo) and stages `flake.nix` so Nix sees it immediately.
 
 Then activate the project's isolated shell:
 
@@ -34,17 +41,24 @@ Then activate the project's isolated shell:
   ```
 - **With plain `nix develop`:** run `nix develop` (or `nix develop --command autocrank serve`).
 
-### Without Nix (macOS / Linux / WSL)
+### From source (Cargo)
 
-Install Rust (2024 edition), install the single binary, and initialize a clean non-Nix repo:
+Requires Rust 1.87+ (2024 edition) via [rustup.rs](https://rustup.rs):
 
 ```bash
-cargo install --git https://github.com/ptem/autocrank
+cargo install --git https://github.com/ptem/autocrank --locked
 autocrank init my-research --theme balmer
 cd my-research
 ```
 
-When `nix` is not on `PATH` (or you pass `--no-nix`), `init` skips `flake.nix` and `.envrc` completely. Your workspace uses whatever `python3`, `elan`/`lean`, `sage`, `gp`, or `pdflatex` is installed on your machine. Install `poppler-utils` (`pdftoppm` and `pdftotext`) for PDF page rendering and text indexing.
+### What `autocrank init` creates
+
+In one step, `autocrank init`:
+- Creates `my-research/` and infers the project name from the folder name (override with `--name`).
+- Writes `flake.nix` (`mkResearchShell` with your `--tools`) and a 1-line `.envrc` (`use flake`) when `nix` is on `PATH` (or `--nix`/`--tools` is passed).
+- Writes `project.toml` with `lean = ["lean"]` for standalone Lean 4 files (or `["lake", "env", "lean"]` if a `lakefile.lean` / `lakefile.toml` already exists) and auto-detected default drivers preferring installed subscription CLIs (`claude-code`, `codex-cli`, `agy-cli`, `gemini-cli`) over metered API keys.
+- Scaffolds `README.md` (collaborator quickstart), `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`, `.gitignore` (ignoring `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `library/blobs/`, `library/cache/`, `drivers.toml`, `.lake/`), and the initial thread under `threads/main/`.
+- Runs `git init -b main` (if not already inside a Git repo) and stages `flake.nix` (if created) so Nix sees it immediately.
 
 ## 2. Verification modes and workspace layout
 
@@ -88,13 +102,15 @@ threads/<thread>/
 
 `.gitignore` ignores `.direnv/`, `.autocrank/`, `.autocrank-worktrees/`, `.ledger/`, `drivers.toml`, `library/blobs/`, `library/cache/`, `.lake/`, and build artifacts — **not** `.claude/` or `.agents/`. Collaborators get the exact same skills and hooks on `git clone`.
 
-## 3. Check your environment and customize math tools
+## 3. Check your environment and optional math tools
 
-Run `autocrank doctor` to inspect available CLI agents, API keys (including a warning if `ANTHROPIC_API_KEY` is exported alongside `claude`, which overrides Claude Pro/Max subscription OAuth), PDF tools (`pdftotext`, `pdftoppm`), and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`):
+You do not need any external math tools or AI CLIs to start editing cards and viewing KaTeX proofs in the browser. When you want PDF page rendering, computational checks, or Lean 4 formal proofs, run:
 
 ```bash
 autocrank doctor
 ```
+
+`autocrank doctor` checks installed CLI agents, API keys (warning if `ANTHROPIC_API_KEY` is exported alongside `claude`, which overrides Claude Pro/Max subscription OAuth), PDF tools (`pdftotext`, `pdftoppm`), and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`), and prints grouped, OS-specific install commands for anything missing (or tells you which keys to add to `flake.nix` inside a Nix workspace).
 
 To add or change Nix tools later, edit the `tools = [ ... ]` list in `flake.nix`:
 
@@ -117,14 +133,18 @@ sh = ["bash"]
 lean = ["lean"]
 ```
 
-## 4. Start the local workbench
+## 4. Start the local workbench and daily loop
 
 ```bash
 autocrank serve
 ```
 
-Open `http://127.0.0.1:8765` in your browser (pass `--port 8766` if running a second project alongside it), and open your project folder directly in Claude Code, OpenAI Codex, or Antigravity.
+Open `http://127.0.0.1:8765` in your browser (pass `--port 8766` if running a second project alongside it).
+
+Most sessions follow a short 4-step loop: **Orient** (`autocrank next` or Board **Frontier (`F`)**) → **Work the math** (cards, conventions, checks, statement locks) → **Audit & sign off** (blind referee + side-by-side PDF excerpt checks + human verify) → **Wrap up** (`## Notes`, `autocrank check`, `autocrank sync`).
+
+You can run that loop with zero AI, hand-draft proofs while using agents only for checks/formalization, paste **Copy card context** / **Copy blind referee prompt** into any web chatbot, keep a coding agent open beside the browser, or drive everything headless from the CLI.
 
 Joining an existing team repository instead of starting a new one? See [Team workflow & sharing](./sharing.md#2-joining-an-existing-math-repository-collaborator-quickstart).
 
-Next: pick your workflow in [Workflows](./workflows.md), or see how Claude Code, OpenAI Codex, and Antigravity interact with the repo in [Agents](./agents.md).
+Next: read the full 4-step loop and five ways to work in [Workflows](./workflows.md), or see how coding agents and web chatbots interact with the repo in [Agents](./agents.md).

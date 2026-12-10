@@ -30,7 +30,7 @@ Most real math work mixes reading dense papers with pushing past them into new c
 
 - [Getting started](./getting-started.md) — install `autocrank`, initialize a workspace, and wire up Python, Sage, or Lean 4.
 - [Cards & sources](./cards.md) — direct guide to Thread cards (`CLAIM`, `DEF`, `EX`), Library cards (`SRC`), states, visual cues, and automation vs human-only actions.
-- [Workflows](./workflows.md) — step-by-step guide through ingesting papers, notation maps, multi-thread cards, checks, and blind audits.
+- [Workflows](./workflows.md) — the 4-step daily loop, five ways to work (from zero AI to coding agents), reading papers, checks, and blind audits.
 - [Agents](./agents.md) — point Claude Code, OpenAI Codex, or Antigravity at your math repo using built-in skills and hooks.
 - [Workbench](./workbench.md) — tour of the 16:9 browser UI, Crank Board DAG view, keyboard shortcuts, Library verifier, and themes.
 - [Team workflow & sharing](./sharing.md) — set up a shared math repo, onboard collaborators, sync via `autocrank sync` / `/sync` (with conflict resolution screenshots), add PR CI, export static HTML, or host `--read-only`.

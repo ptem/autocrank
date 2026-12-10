@@ -30,6 +30,15 @@ At the same time, a good chunk of research work is mechanical enough to automate
 
 ## Quick start
 
+Prebuilt binary (macOS, Linux, WSL — verifies `SHA256SUMS` and installs to `~/.local/bin`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/main/install.sh | sh
+autocrank init my-research
+cd my-research
+autocrank serve
+```
+
 With Nix (isolated project shell):
 
 ```bash
@@ -39,16 +48,9 @@ direnv allow          # or: nix develop
 autocrank serve
 ```
 
-Without Nix (macOS / Linux):
+To build from source instead (requires Rust 1.87+), run `cargo install --git https://github.com/ptem/autocrank --locked`. Run `autocrank doctor` anytime to see OS-specific install commands for optional PDF, Python, Sage, PARI/GP, or Lean 4 tools.
 
-```bash
-cargo install --git https://github.com/ptem/autocrank
-autocrank init my-research
-cd my-research
-autocrank serve
-```
-
-Open `http://127.0.0.1:8765`, pull in a paper or create a card, and open the folder in your editor or coding agent:
+Open `http://127.0.0.1:8765`, pull in a paper or create a card, and work by hand, with a web chatbot, or with a coding agent:
 
 ```bash
 autocrank source add 2401.12345          # arXiv ID, URL, or local PDF
@@ -70,17 +72,17 @@ Library source verifier (side-by-side comparison of transcribed `SRC` excerpts a
   <img alt="autocrank Library" src="./docs/images/library-verifier.png" width="960" />
 </p>
 
-If you work with a coding agent (Claude Code, OpenAI Codex, Antigravity, Gemini CLI, or pi), `autocrank init` adds `AGENTS.md`, skills, and edit hooks to your repo. You also get an optional Cook / Swarm tab when you want to batch several unblocked frontier cards in parallel.
+You can work entirely by hand, paste **Copy card context** or **Copy blind referee prompt** from any card into a plain web chatbot, or open the repo in a coding agent (Claude Code, OpenAI Codex, Antigravity, Gemini CLI, or pi) — `autocrank init` adds `AGENTS.md`, skills, and edit hooks automatically. Once a project has several unblocked frontier cards, an optional **Cook / Swarm** tab lets you batch them in isolated worktrees.
 
 ## Docs
 
 Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocrank/)** (source in [`docs/`](./docs/index.md)):
 
 - [Overview](./docs/index.md)
-- [Getting started](./docs/getting-started.md): Nix and `direnv`, non-Nix install, and math tools
+- [Getting started](./docs/getting-started.md): prebuilt binaries, Nix and `direnv`, `cargo` install, and optional math tools
 - [Cards & sources](./docs/cards.md): Thread cards (`CLAIM`, `DEF`, `EX`), Library cards (`SRC`), states, and manual vs automated actions
-- [Workflows](./docs/workflows.md): reading papers, formalizing steps, and proving new results
-- [Working with agents](./docs/agents.md): Claude Code, OpenAI Codex, Antigravity, Gemini CLI, and worker permissions
+- [Workflows](./docs/workflows.md): the 4-step daily loop, five ways to work, reading papers, checks, and blind audits
+- [Working with agents](./docs/agents.md): Claude Code, OpenAI Codex, Antigravity, Gemini CLI, web chatbots, and worker permissions
 - [The web workbench](./docs/workbench.md): Board, Workbench, Library verifier, Stats, and themes
 - [Team workflow & sharing](./docs/sharing.md): collaborator setup, `autocrank sync`, CI, and static HTML export
 - [CLI reference](./docs/cli-reference.md)

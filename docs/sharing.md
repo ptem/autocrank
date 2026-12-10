@@ -17,12 +17,13 @@ This page covers:
 One person initializes the math repository once and pushes it to GitHub (or any Git host):
 
 ```bash
-# With Nix (pins autocrank + Python/Lean/Sage/PARI in flake.nix):
-nix run github:ptem/autocrank -- init my-math-project --tools python,lean4 --theme balmer
+# Prebuilt binary (macOS / Linux / WSL):
+curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/main/install.sh | sh
+autocrank init my-math-project --theme balmer
 cd my-math-project
 
-# Or without Nix (after `cargo install --git https://github.com/ptem/autocrank`):
-autocrank init my-math-project --theme balmer
+# Or with Nix (pins autocrank + Python/Lean/Sage/PARI in flake.nix):
+nix run github:ptem/autocrank -- init my-math-project --tools python,lean4 --theme balmer
 cd my-math-project
 ```
 
@@ -65,7 +66,26 @@ What stays out of Git (already in `.gitignore`): `.direnv/`, `.autocrank/`, `.au
 
 Clone your team's math repository directly (not `ptem/autocrank`).
 
-### Option A: With Nix (Linux / NixOS / macOS)
+### Option A: Prebuilt binary (macOS / Linux / WSL — fastest)
+
+1. Install `autocrank` once (verifies `SHA256SUMS` and installs into `~/.local/bin`; Windows users run inside WSL2):
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/main/install.sh | sh
+   ```
+   *(To build from source instead, run `cargo install --git https://github.com/ptem/autocrank --locked` with Rust 1.87+.)*
+2. Clone the math repo, check optional tools, and re-hydrate its sources:
+   ```bash
+   git clone git@github.com:<org>/my-math-project.git
+   cd my-math-project
+   autocrank doctor         # prints OS-specific install commands for missing PDF/math tools
+   autocrank source fetch
+   autocrank check
+   autocrank serve
+   ```
+
+`flake.nix` and `.envrc` sit inertly on non-Nix machines — you can ignore them completely.
+
+### Option B: With Nix (Linux / NixOS / macOS)
 
 ```bash
 git clone git@github.com:<org>/my-math-project.git
@@ -77,24 +97,6 @@ autocrank serve
 ```
 
 `direnv allow` (with `nix-direnv`) or `nix develop` gives you the exact pinned `autocrank`, Python, Lean 4, Sage, and `poppler-utils` versions from the repo's `flake.nix`.
-
-### Option B: Without Nix (macOS / Linux / WSL)
-
-1. Install `autocrank` once (requires Rust 2024 edition via [rustup.rs](https://rustup.rs)):
-   ```bash
-   cargo install --git https://github.com/ptem/autocrank
-   ```
-   Install `poppler-utils` (`brew install poppler` on macOS, `apt install poppler-utils` on Debian/Ubuntu) for PDF page rendering and search, plus whichever math runners the project uses (`python3`, `elan`/`lean`, `sage`, `gp`).
-2. Clone the math repo and re-hydrate its sources:
-   ```bash
-   git clone git@github.com:<org>/my-math-project.git
-   cd my-math-project
-   autocrank source fetch
-   autocrank check
-   autocrank serve
-   ```
-
-`flake.nix` and `.envrc` sit inertly on non-Nix machines — you can ignore them completely.
 
 ### First 2 minutes in a cloned workspace
 
@@ -167,7 +169,7 @@ Other workbench routes redirect straight to `/sync` while a merge conflict is op
 
 ### Gate pull requests with GitHub Actions CI (and optional static Crank Board)
 
-Drop this workflow into `.github/workflows/autocrank.yml` inside your **math repository** to run `autocrank check` on every PR (blocking cycles, broken statement locks, missing deps, and malformed frontmatter) and export a browsable static HTML workbench + Crank Board:
+Drop this workflow into `.github/workflows/autocrank.yml` inside your **math repository** to run `autocrank check` on every PR (blocking cycles, broken statement locks, missing deps, and malformed frontmatter) and export a browsable static HTML workbench + Crank Board. Using the pinned prebuilt Linux binary runs in ~10–15 seconds instead of compiling Rust from scratch:
 
 ```yaml
 name: autocrank check
@@ -179,13 +181,16 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Install autocrank
-        run: cargo install --git https://github.com/ptem/autocrank --locked
+        env:
+          AUTOCRANK_VERSION: v0.1.0
+          AUTOCRANK_INSTALL_DIR: ${{ runner.temp }}/autocrank-bin
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/v0.1.0/install.sh | sh
+          echo "$AUTOCRANK_INSTALL_DIR" >> "$GITHUB_PATH"
       - name: Verify DAG, links, and statement locks
         run: autocrank check
       - name: Export static workbench & Crank Board
@@ -196,7 +201,7 @@ jobs:
           path: ./site
 ```
 
-*(If your math repository has `flake.nix`, you can swap the Rust install steps for `DeterminateSystems/nix-installer-action` + `nix develop --command autocrank check` so CI uses the exact pinned version from `flake.lock`.)*
+Pinning `AUTOCRANK_VERSION` (and the matching `install.sh` tag) keeps new upstream releases from silently changing your repository's CI behavior. *(If your math repository has `flake.nix`, you can instead use `DeterminateSystems/nix-installer-action` + `nix develop --command autocrank check` so CI uses the exact version locked in `flake.lock`.)*
 
 ---
 
@@ -217,9 +222,16 @@ autocrank export --out ./site --include-pdfs
 Every internal link uses relative paths, so the bundle works:
 
 - Opened straight from disk (`file:///.../site/index.html`) after zipping and sending to a collaborator.
-- Hosted on GitHub Pages, Cloudflare Pages, or any static file server under any URL subpath.
+- Downloaded as a private **GitHub Actions artifact** from the CI workflow above (gated behind your GitHub repo permissions).
+- Hosted on GitHub Pages, Cloudflare Pages, GitLab Pages, or any static file server under any URL subpath.
 
 Static exports strip all mutating forms, editor panes, and cook routes.
+
+**Hosting privacy caveats for unpublished work:**
+
+- **GitHub Pages is always public on Free, Pro, and Team plans:** GitHub Free blocks Pages on private repositories, and Pro/Team plans still serve `.github.io` URLs publicly on the open web (private Pages access control requires GitHub Enterprise Cloud). Do not deploy unpublished private research to GitHub Pages.
+- **Cloudflare Pages + Cloudflare Access** hosts private GitHub repositories on the free tier with login gating (up to 50 users), with two caveats: Cloudflare Zero Trust Free requires a payment method on file, and turning on Access Policy inside Pages settings protects **preview deployments only** (`*.<project>.pages.dev`) — your production `<project>.pages.dev` URL stays public unless you also create an Access application for it in the Zero Trust dashboard.
+- **GitLab Pages** supports private access control ("Only project members") directly in project settings.
 
 ---
 
