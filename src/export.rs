@@ -492,8 +492,11 @@ mod tests {
         )
         .unwrap();
 
+        // Include a Definition card to ensure static export omits live copy buttons on all kinds.
+        crate::workspace::create_card(dir.path(), "t1", "d1", "Base Def", CardKind::Definition)
+            .unwrap();
         let stats = export_static_site(dir.path(), out.path(), true).unwrap();
-        assert!(stats.pages >= 9);
+        assert!(stats.pages >= 10);
         assert!(stats.assets >= 25);
         assert_eq!(stats.pdfs, 2);
 
@@ -504,6 +507,12 @@ mod tests {
         assert!(c2_exported.contains(">Lemma 8.2</a>"));
         assert!(c2_exported.contains("wikilink-broken"));
         assert!(c2_exported.contains("$\\mathbb{Z}_p[[T]]$"));
+        assert!(!c2_exported.contains("/context-prompt"));
+        assert!(!c2_exported.contains("/referee-prompt"));
+
+        let d1_exported = fs::read_to_string(out.path().join("t/t1/c/d1/index.html")).unwrap();
+        assert!(!d1_exported.contains("/context-prompt"));
+        assert!(!d1_exported.contains("/referee-prompt"));
 
         let mut html_files = Vec::new();
         collect_html_files(out.path(), &mut html_files);

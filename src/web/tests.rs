@@ -280,6 +280,48 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
     assert!(html.contains(r#"href="/library/book-1990/e/proposition-2""#));
     assert!(html.contains("Read excerpt inline"));
     assert!(html.contains("Open side-by-side PDF verifier"));
+
+    // Verify nested parens in upstream blocker reason (`stale (edited)`) stay balanced
+    let ws_stale = Workspace::load(dir.path()).unwrap();
+    ws_stale
+        .save_evidence(
+            "t1",
+            "base-lemma",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Pass,
+                    claim_hash: "old-hash".into(),
+                    reviewer: "blind-ref".into(),
+                    driver: None,
+                    model: None,
+                    effort: None,
+                    notes: "ok".into(),
+                    recorded_at: chrono::Utc::now(),
+                    check_file_hashes: std::collections::BTreeMap::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ws_stale = Workspace::load(dir.path()).unwrap();
+    let ws_eval = evaluate_workspace(&ws_stale);
+    let html_stale = views::render_claim_workbench(
+        &ws_stale,
+        &ws_stale.threads["t1"],
+        &ws_eval,
+        &crate::drivers::DriversFile::default(),
+        Some("main-thm"),
+        "all",
+        false,
+        None,
+        None,
+        AccessMode::LocalEdit,
+        "tok",
+    );
+    assert!(
+        html_stale.contains("(stale (edited))"),
+        "expected balanced `(stale (edited))` in upstream blocker"
+    );
 }
 
 #[tokio::test]
@@ -841,6 +883,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
 
     // Blind referee prompt endpoint returns text/plain without unhashed Notes
     let rp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/t/t1/c/c1/referee-prompt")
@@ -850,13 +893,44 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         .await
         .unwrap();
     assert_eq!(rp.status(), StatusCode::OK);
+    assert_eq!(
+        rp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
     let body =
         String::from_utf8(rp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(body.contains("## Statement"));
     assert!(body.contains("CRITICAL_ERRORS:"));
     assert!(!body.contains("PRIVATE_NOTE_NOT_FOR_REFEREE"));
 
-    // Actions box with zero runnable drivers omits dead select dropdown and shows copy button
+    // Context prompt endpoint returns text/plain WITH unhashed Notes and zero CLI-agent instructions
+    let cp = app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1/context-prompt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cp.status(), StatusCode::OK);
+    assert_eq!(
+        cp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let ctx_body =
+        String::from_utf8(cp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(ctx_body.contains("# autocrank card context: `t1/c1`"));
+    assert!(ctx_body.contains("PRIVATE_NOTE_NOT_FOR_REFEREE"));
+    assert!(!ctx_body.contains("Next unblocked frontier"));
+    assert!(!ctx_body.contains("CRITICAL_ERRORS:"));
+
+    // Actions box with zero runnable drivers omits dead select dropdown and shows both copy buttons
+    create_card(root, "t1", "d1", "Base Setup", CardKind::Definition).unwrap();
     let ws = Workspace::load(root).unwrap();
     let td = &ws.threads["t1"];
     let ws_eval = evaluate_workspace(&ws);
@@ -884,8 +958,67 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         "tok",
     );
     assert!(html_none.contains("Copy blind referee prompt"));
+    assert!(html_none.contains("Copy card context"));
+    assert!(html_none.contains("/t/t1/c/c1/context-prompt"));
     assert!(!html_none.contains("name=\"driver\""));
     assert!(!html_none.contains("missing-cli"));
+
+    // Definition cards also render Copy card context (in LocalEdit and ReadOnly), omitted in StaticExport
+    let html_def = views::render_claim_workbench(
+        &ws,
+        td,
+        &ws_eval,
+        &empty_drivers,
+        Some("d1"),
+        "all",
+        false,
+        None,
+        None,
+        AccessMode::LocalEdit,
+        "tok",
+    );
+    assert!(html_def.contains("Copy card context"));
+    assert!(html_def.contains("/t/t1/c/d1/context-prompt"));
+    assert!(!html_def.contains("/t/t1/c/d1/referee-prompt"));
+
+    let html_ro_claim = views::render_claim_workbench(
+        &ws,
+        td,
+        &ws_eval,
+        &empty_drivers,
+        Some("c1"),
+        "all",
+        false,
+        None,
+        None,
+        AccessMode::ReadOnly,
+        "",
+    );
+    assert!(html_ro_claim.contains("Copy card context"));
+    assert!(html_ro_claim.contains("Copy blind referee prompt"));
+    assert!(
+        !html_ro_claim
+            .to_ascii_lowercase()
+            .contains("method=\"post\"")
+    );
+
+    let html_static = views::render_claim_workbench(
+        &ws,
+        td,
+        &ws_eval,
+        &empty_drivers,
+        Some("c1"),
+        "all",
+        false,
+        None,
+        None,
+        AccessMode::StaticExport {
+            include_pdfs: false,
+        },
+        "",
+    );
+    assert!(!html_static.contains("Copy card context"));
+    assert!(!html_static.contains("Copy blind referee prompt"));
 
     // Actions box with a runnable driver renders the select dropdown with ONLY runnable drivers
     empty_drivers.drivers.insert(
@@ -912,6 +1045,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
     assert!(html_some.contains("local-sh (CLI)"));
     assert!(!html_some.contains("missing-cli"));
     assert!(html_some.contains("Copy blind referee prompt"));
+    assert!(html_some.contains("Copy card context"));
 }
 
 #[tokio::test]

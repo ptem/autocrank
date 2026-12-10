@@ -520,16 +520,17 @@ pub fn render_claim_panes(
             } else {
                 String::new()
             };
+            let reason_raw = rest.trim_start_matches(dep_raw).trim();
+            let reason_inner = reason_raw
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(reason_raw);
             format!(
                 r#"Upstream: {prefix}<a href="/t/{dt_slug}/c/{did}">{dt}</a> ({reason})"#,
                 dt_slug = escape_html(dep_t),
                 did = escape_html(dep_c),
                 dt = escape_html(dep_title),
-                reason = escape_html(
-                    rest.trim_start_matches(dep_raw)
-                        .trim()
-                        .trim_matches(|c| c == '(' || c == ')')
-                )
+                reason = escape_html(reason_inner)
             )
         } else if let Some((prefix, sid)) = entry.message.split_once(" source: ") {
             let href = if ws.library.index.sources.contains_key(sid) {
@@ -621,6 +622,9 @@ pub fn render_claim_panes(
     } else {
         crate::settings::load_effective_settings(ws).default_referee_driver
     };
+    let copy_context_btn = format!(
+        r#"<button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/context-prompt', 'Copied context')">Copy card context</button>"#
+    );
     if !mode.is_read_only() {
         let csrf_e = escape_html(csrf_token);
         let lock_inline_html = if st.statement_lock_broken {
@@ -691,9 +695,14 @@ pub fn render_claim_panes(
                 )
             };
             actions_block.push_str(&format!(
-                r#"<div class="rr-def-strip">
-  <span>Definition &middot; no proof required</span>
-  {lock_btn_html}
+                r#"<div class="rr-actions">
+  <div class="rr-actions-meta">
+    <span class="muted">Definition &middot; no proof required</span>
+    {lock_btn_html}
+  </div>
+  <div class="rr-actions-meta">
+    {copy_context_btn}
+  </div>
 </div>"#
             ));
         } else {
@@ -734,8 +743,11 @@ pub fn render_claim_panes(
     <button type="submit"{ref_btn_cls}{ref_btn_title}>{ref_btn_lbl}</button>
   </form>
   <div class="rr-actions-meta">
-    <button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
+    {copy_context_btn}
     {lock_inline_html}
+  </div>
+  <div class="rr-actions-meta">
+    <button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt', 'Copied blind prompt')">Copy blind referee prompt</button>
   </div>
 </div>"#
                 ));
@@ -747,14 +759,36 @@ pub fn render_claim_panes(
                 };
                 actions_block.push_str(&format!(
                     r#"<div class="rr-actions">
-  <button type="button"{copy_btn_cls} onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt')">Copy blind referee prompt</button>
+  <button type="button"{copy_btn_cls} onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt', 'Copied blind prompt')">Copy blind referee prompt</button>
   <div class="rr-actions-meta">
-    <span class="muted">Or run <code>/autocrank-referee</code></span>
+    {copy_context_btn}
     {lock_inline_html}
   </div>
 </div>"#
                 ));
             }
+        }
+    } else if !mode.is_static_export() {
+        // Live `--read-only` server: keep zero mutating forms while letting readers copy
+        // card context (and blind referee prompt on Claim/Example cards) for external chats.
+        if doc.frontmatter.kind == CardKind::Definition {
+            actions_block.push_str(&format!(
+                r#"<div class="rr-actions">
+  <div class="rr-actions-meta">
+    <span class="muted">Definition &middot; no proof required</span>
+    {copy_context_btn}
+  </div>
+</div>"#
+            ));
+        } else {
+            actions_block.push_str(&format!(
+                r#"<div class="rr-actions">
+  <div class="rr-actions-meta">
+    {copy_context_btn}
+    <button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt', 'Copied blind prompt')">Copy blind referee prompt</button>
+  </div>
+</div>"#
+            ));
         }
     }
 

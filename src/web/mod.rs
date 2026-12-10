@@ -314,6 +314,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/t/{thread}/c/{claim}/referee-prompt",
             get(workbench::referee_prompt_handler),
         )
+        .route(
+            "/t/{thread}/c/{claim}/context-prompt",
+            get(workbench::context_prompt_handler),
+        )
         .route("/t/{thread}/notes", get(notes::notes_handler))
         .route("/t/{thread}/routes", get(routes::routes_handler))
         .route("/t/{thread}/ledger", get(ledger::ledger_handler))

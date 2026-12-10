@@ -822,9 +822,10 @@ pub fn page_shell(
         setTimeout(function () {{ el.textContent = orig; }}, 1100);
       }}).catch(function () {{}});
     }}
-    function copyRefereePrompt(btn, url) {{
+    function copyRefereePrompt(btn, url, copiedLabel) {{
       if (!btn || typeof fetch !== "function") return;
       var orig = btn.textContent;
+      var doneLabel = copiedLabel || "Copied blind prompt";
       btn.textContent = "Loading...";
       fetch(url, {{ cache: "no-store" }})
         .then(function (r) {{ if (!r.ok) throw new Error("fetch failed"); return r.text(); }})
@@ -842,7 +843,7 @@ pub fn page_shell(
           document.body.removeChild(ta);
         }})
         .then(function () {{
-          btn.textContent = "Copied blind prompt";
+          btn.textContent = doneLabel;
           setTimeout(function () {{ btn.textContent = orig; }}, 1600);
         }})
         .catch(function () {{

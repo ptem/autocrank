@@ -17,6 +17,7 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 
 const MAX_INLINED_CHECK_BYTES: usize = 20_480;
+const MAX_INLINED_PROOF_FILE_BYTES: usize = 32_768;
 
 /// Set in child CLI driver environments launched by `cook`/`swarm` workers.
 /// When `"1"`, `autocrank run-check` executes bound checks in dry-run mode (without mutating
@@ -944,6 +945,7 @@ pub fn runnable_drivers(drivers: &DriversFile) -> Vec<(&str, &DriverConfig)> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptRole {
+    Context,
     Scout,
     Falsify,
     Develop,
@@ -954,12 +956,15 @@ pub enum PromptRole {
 impl PromptRole {
     pub fn from_str(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
+            "context" => Ok(Self::Context),
             "scout" => Ok(Self::Scout),
             "falsify" => Ok(Self::Falsify),
             "develop" => Ok(Self::Develop),
             "fix" | "fixer" => Ok(Self::Fix),
             "referee" => Ok(Self::Referee),
-            _ => bail!("unknown role `{s}` (expected scout | falsify | develop | fix | referee)"),
+            _ => bail!(
+                "unknown role `{s}` (expected context | scout | falsify | develop | fix | referee)"
+            ),
         }
     }
 }
@@ -978,11 +983,28 @@ pub fn compose_prompt(
     let ws_eval = evaluate_workspace(ws);
     let eval = &ws_eval.threads[thread_slug];
 
+    if matches!(role, PromptRole::Fix | PromptRole::Context) && claim_id.is_none() {
+        let lbl = if role == PromptRole::Context {
+            "context"
+        } else {
+            "fix"
+        };
+        bail!("prompt role `{lbl}` requires a target `<claim>` id");
+    }
+
     let mut out = String::new();
-    out.push_str(&format!(
-        "# autocrank task: {:?} on thread `{}`\n\n",
-        role, thread.slug
-    ));
+    if role == PromptRole::Context {
+        let cid = claim_id.unwrap_or_default();
+        out.push_str(&format!(
+            "# autocrank card context: `{}/{}`\n\n",
+            thread.slug, cid
+        ));
+    } else {
+        out.push_str(&format!(
+            "# autocrank task: {:?} on thread `{}`\n\n",
+            role, thread.slug
+        ));
+    }
     out.push_str(&format!(
         "**Thread question:** {}\n",
         thread.config.question
@@ -992,26 +1014,23 @@ pub fn compose_prompt(
         thread.config.mode
     ));
 
-    if role == PromptRole::Fix && claim_id.is_none() {
-        bail!("prompt role `fix` requires a target `<claim>` id");
-    }
-
     let eff_convs = ws.effective_conventions(thread_slug);
-    let linked_convs: Option<BTreeSet<&str>> = if role == PromptRole::Fix
-        && let Some(cid) = claim_id
-        && let Some(cl) = thread.claims.get(cid)
-        && !cl.frontmatter.conventions.is_empty()
-    {
-        Some(
-            cl.frontmatter
-                .conventions
-                .iter()
-                .map(String::as_str)
-                .collect(),
-        )
-    } else {
-        None
-    };
+    let linked_convs: Option<BTreeSet<&str>> =
+        if matches!(role, PromptRole::Fix | PromptRole::Context)
+            && let Some(cid) = claim_id
+            && let Some(cl) = thread.claims.get(cid)
+            && !cl.frontmatter.conventions.is_empty()
+        {
+            Some(
+                cl.frontmatter
+                    .conventions
+                    .iter()
+                    .map(String::as_str)
+                    .collect(),
+            )
+        } else {
+            None
+        };
     if !eff_convs.is_empty() {
         let filtered: Vec<_> = eff_convs
             .iter()
@@ -1047,8 +1066,11 @@ pub fn compose_prompt(
     }
 
     // Inject bottom-up frontier & route board for exploratory/proving roles, never for Referee
-    // (keep the referee blind to search-history bias) and omit frontier bloat for scoped Fix runs.
-    if !matches!(role, PromptRole::Referee | PromptRole::Fix) {
+    // (keep the referee blind to search-history bias) and omit frontier bloat for scoped Fix/Context packets.
+    if !matches!(
+        role,
+        PromptRole::Referee | PromptRole::Fix | PromptRole::Context
+    ) {
         let frontier = compute_next_frontier(ws, &ws_eval, Some(thread_slug));
         if !frontier.is_empty() {
             out.push_str("## Next unblocked frontier (work bottom-up)\n");
@@ -1067,27 +1089,40 @@ pub fn compose_prompt(
         }
     }
     if role != PromptRole::Referee && !thread.routes.routes.is_empty() {
-        out.push_str("## Thread routes & dead ends (do not repeat refuted paths)\n");
-        for (rid, r) in &thread.routes.routes {
-            out.push_str(&format!("- `{rid}` [{}] **{}**", r.status.label(), r.title));
-            if !r.summary.trim().is_empty() {
-                out.push_str(&format!(" — {}", r.summary.trim()));
-            }
-            if !r.obstacle.trim().is_empty() {
-                out.push_str(&format!(
-                    "\n  Obstacle/counterexample: {}",
-                    r.obstacle.trim()
-                ));
-            }
-            if !r.revisit_when.trim().is_empty() {
-                out.push_str(&format!("\n  Revisit when: {}", r.revisit_when.trim()));
-            }
-            if !r.claims.is_empty() {
-                out.push_str(&format!("\n  Cards: {}", r.claims.join(", ")));
+        let matching_routes: Vec<_> = thread
+            .routes
+            .routes
+            .iter()
+            .filter(|(_, r)| {
+                if role != PromptRole::Context {
+                    return true;
+                }
+                r.claims.is_empty() || claim_id.is_some_and(|cid| r.claims.iter().any(|c| c == cid))
+            })
+            .collect();
+        if !matching_routes.is_empty() {
+            out.push_str("## Thread routes & dead ends (do not repeat refuted paths)\n");
+            for (rid, r) in matching_routes {
+                out.push_str(&format!("- `{rid}` [{}] **{}**", r.status.label(), r.title));
+                if !r.summary.trim().is_empty() {
+                    out.push_str(&format!(" — {}", r.summary.trim()));
+                }
+                if !r.obstacle.trim().is_empty() {
+                    out.push_str(&format!(
+                        "\n  Obstacle/counterexample: {}",
+                        r.obstacle.trim()
+                    ));
+                }
+                if !r.revisit_when.trim().is_empty() {
+                    out.push_str(&format!("\n  Revisit when: {}", r.revisit_when.trim()));
+                }
+                if !r.claims.is_empty() {
+                    out.push_str(&format!("\n  Cards: {}", r.claims.join(", ")));
+                }
+                out.push('\n');
             }
             out.push('\n');
         }
-        out.push('\n');
     }
 
     if let Some(cid) = claim_id {
@@ -1145,9 +1180,24 @@ pub fn compose_prompt(
             && let Ok(p) = safe_join(&thread.dir, pf)
             && let Ok(tex) = fs::read_to_string(&p)
         {
+            let trimmed = tex.trim();
+            let body = if role == PromptRole::Context
+                && trimmed.len() > MAX_INLINED_PROOF_FILE_BYTES
+            {
+                let mut end = MAX_INLINED_PROOF_FILE_BYTES;
+                while end > 0 && !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!(
+                    "{}\n% ... [truncated external proof_file after {MAX_INLINED_PROOF_FILE_BYTES} bytes of {} total]",
+                    &trimmed[..end],
+                    trimmed.len()
+                )
+            } else {
+                trimmed.to_string()
+            };
             out.push_str(&format!(
-                "### External proof file (`{pf}`)\n```latex\n{}\n```\n\n",
-                tex.trim()
+                "### External proof file (`{pf}`)\n```latex\n{body}\n```\n\n",
             ));
         }
 
@@ -1208,6 +1258,29 @@ pub fn compose_prompt(
                     }
                     out.push('\n');
                 }
+            }
+        }
+
+        if role == PromptRole::Context {
+            let mut used_by = Vec::new();
+            for (ot_slug, ot_data) in &ws.threads {
+                for (oc_id, oc_doc) in &ot_data.claims {
+                    if ot_slug == thread_slug && oc_id == cid {
+                        continue;
+                    }
+                    if oc_doc
+                        .frontmatter
+                        .deps
+                        .iter()
+                        .any(|raw| parse_card_ref(ot_slug, raw) == (thread_slug, cid))
+                    {
+                        let disp = CardKey::new(ot_slug, oc_id).display_for(thread_slug);
+                        used_by.push(format!("`{disp}`"));
+                    }
+                }
+            }
+            if !used_by.is_empty() {
+                out.push_str(&format!("**Used by:** {}\n\n", used_by.join(", ")));
             }
         }
 
@@ -1346,6 +1419,20 @@ pub fn compose_prompt(
                         if let Some(ref ax) = rec.lean_axioms {
                             out.push_str(&format!("  Lean axioms: {ax:?}\n"));
                         }
+                        if role == PromptRole::Context {
+                            if !rec.stderr_tail.trim().is_empty() {
+                                out.push_str(&format!(
+                                    "  stderr tail:\n  ```text\n  {}\n  ```\n",
+                                    rec.stderr_tail.trim().replace('\n', "\n  ")
+                                ));
+                            }
+                            if !rec.passed && !rec.stdout_tail.trim().is_empty() {
+                                out.push_str(&format!(
+                                    "  stdout tail:\n  ```text\n  {}\n  ```\n",
+                                    rec.stdout_tail.trim().replace('\n', "\n  ")
+                                ));
+                            }
+                        }
                     }
                     None => {
                         out.push_str(&format!(
@@ -1356,7 +1443,10 @@ pub fn compose_prompt(
                         ));
                     }
                 }
-                if matches!(role, PromptRole::Referee | PromptRole::Fix) {
+                if matches!(
+                    role,
+                    PromptRole::Referee | PromptRole::Fix | PromptRole::Context
+                ) {
                     match safe_join(&thread.dir, &spec.path)
                         .and_then(|p| Ok(fs::read_to_string(p)?))
                     {
@@ -1381,11 +1471,11 @@ pub fn compose_prompt(
             out.push('\n');
         }
 
-        // Inject prior referee bug report(s) into Fix/Develop/Falsify prompts so revisions address all findings.
+        // Inject prior referee bug report(s) into Fix/Develop/Falsify/Context prompts so revisions address all findings.
         if let Some(ev) = ev_opt
             && matches!(
                 role,
-                PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify
+                PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify | PromptRole::Context
             )
         {
             let non_pass: Vec<&RefereeRecord> = ev
@@ -1393,7 +1483,7 @@ pub fn compose_prompt(
                 .into_iter()
                 .filter(|r| r.verdict != RefereeVerdict::Pass)
                 .collect();
-            for r in non_pass {
+            for r in &non_pass {
                 let fresh = if st.matches_receipt_hash(&r.claim_hash) {
                     "current hash"
                 } else {
@@ -1405,6 +1495,22 @@ pub fn compose_prompt(
                     r.meta_summary(),
                     fresh,
                     r.notes.trim()
+                ));
+            }
+            if role == PromptRole::Context
+                && non_pass.is_empty()
+                && let Some(r) = ev.referee.as_ref()
+            {
+                let fresh = if st.matches_receipt_hash(&r.claim_hash) {
+                    "current hash"
+                } else {
+                    "prior hash"
+                };
+                out.push_str(&format!(
+                    "### Latest blind referee verdict\n- {} by {} ({})\n\n",
+                    r.verdict,
+                    r.meta_summary(),
+                    fresh
                 ));
             }
         }
@@ -1425,6 +1531,14 @@ pub fn compose_prompt(
     }
 
     match role {
+        PromptRole::Context => {
+            out.push_str(
+                "## Context notes\n\
+                 Self-contained card context exported from `autocrank` (statement/definition, proof, working notes, \
+                 linked conventions, upstream premises, cited excerpts, bound checks, and logged dead ends).\n\
+                 Follow the linked conventions above, preserve all stated hypotheses, and avoid repeating logged dead ends.\n",
+            );
+        }
         PromptRole::Scout => {
             out.push_str(
                 "## Instructions (Scout)\n\
@@ -4065,6 +4179,95 @@ mod tests {
             !Path::new(out).exists(),
             "isolated referee tempdir should be cleaned up on drop"
         );
+    }
+
+    #[test]
+    fn context_prompt_includes_notes_used_by_check_stderr_scoped_routes_and_caps_proof_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_card(root, "t1", "def1", "Base Def", CardKind::Definition)
+            .unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Target Lemma", CardKind::Claim).unwrap();
+        crate::workspace::create_card(root, "t1", "c2", "Downstream", CardKind::Claim).unwrap();
+
+        fs::write(
+            root.join("threads/t1/checks/fail_check.py"),
+            "raise SystemExit('bad bound at n=3')\n",
+        )
+        .unwrap();
+        let huge_tex = "x".repeat(MAX_INLINED_PROOF_FILE_BYTES + 2048);
+        fs::write(root.join("threads/t1/notes/big.tex"), &huge_tex).unwrap();
+
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Target Lemma\"\ndeps = [\"def1\"]\nproof_file = \"notes/big.tex\"\n\n[[checks]]\nid = \"py-bound\"\nkind = \"falsification\"\npath = \"checks/fail_check.py\"\n+++\n\n## Statement\n\nFor $n \\ge 1$, $f(n) > 0$.\n\n## Proof\n\nSee external file.\n\n## Notes\n\n? Check sign when $n=3$.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c2.md"),
+            "+++\ntitle = \"Downstream\"\ndeps = [\"c1\"]\n+++\n\n## Statement\n\nFollows from c1.\n\n## Proof\n\nTrivial.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/routes.toml"),
+            "[routes.r_card]\ntitle = \"Card route\"\nstatus = \"dead_end\"\nobstacle = \"Fails at n=3\"\nclaims = [\"c1\"]\n\n[routes.r_global]\ntitle = \"Global route\"\nstatus = \"active\"\nclaims = []\n\n[routes.r_other]\ntitle = \"Unrelated route\"\nstatus = \"dead_end\"\nclaims = [\"c2\"]\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let h1 = evaluate_workspace(&ws0)
+            .card("t1", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        ws0.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                checks: BTreeMap::from([(
+                    "py-bound".into(),
+                    CheckReceipt {
+                        check_id: "py-bound".into(),
+                        kind: CheckKind::Falsification,
+                        claim_hash: h1,
+                        file_hash: "abc".into(),
+                        passed: false,
+                        exit_code: 1,
+                        duration_ms: 5,
+                        ran_at: chrono::Utc::now(),
+                        stdout_tail: "checking n=3".into(),
+                        stderr_tail: "AssertionError: counterexample n=3".into(),
+                        lean_axioms: None,
+                        lean_signature: None,
+                    },
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        assert!(compose_prompt(&ws, "t1", None, PromptRole::Context).is_err());
+
+        let ctx = compose_prompt(&ws, "t1", Some("c1"), PromptRole::Context).unwrap();
+        assert!(ctx.contains("# autocrank card context: `t1/c1`"));
+        assert!(ctx.contains("? Check sign when $n=3$."));
+        assert!(ctx.contains("**Used by:** `c2`"));
+        assert!(ctx.contains("Card route"));
+        assert!(ctx.contains("Global route"));
+        assert!(!ctx.contains("Unrelated route"));
+        assert!(!ctx.contains("Next unblocked frontier"));
+        assert!(ctx.contains("AssertionError: counterexample n=3"));
+        assert!(ctx.contains("checking n=3"));
+        assert!(ctx.contains("raise SystemExit('bad bound at n=3')"));
+        assert!(ctx.contains("truncated external proof_file after"));
+        assert!(!ctx.contains("Edit ONLY `threads/"));
+
+        // Definition card also gets clean context with Used by
+        let def_ctx = compose_prompt(&ws, "t1", Some("def1"), PromptRole::Context).unwrap();
+        assert!(def_ctx.contains("# autocrank card context: `t1/def1`"));
+        assert!(def_ctx.contains("**Used by:** `c1`"));
     }
 
     #[test]

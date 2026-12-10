@@ -399,7 +399,38 @@ pub async fn referee_prompt_handler(
     }
     match compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee) {
         Ok(prompt) => Ok((
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            prompt,
+        )
+            .into_response()),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+    }
+}
+
+pub async fn context_prompt_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
+    }
+    let ws = load_ws(&state)?;
+    let td = require_thread(&ws, &thread)?;
+    if !td.claims.contains_key(&claim) {
+        if !state.mode.is_read_only() && state.root.join(".git/MERGE_HEAD").is_file() {
+            return Err(Redirect::temporary("/sync").into_response());
+        }
+        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
+    }
+    match compose_prompt(&ws, &thread, Some(&claim), PromptRole::Context) {
+        Ok(prompt) => Ok((
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
             prompt,
         )
             .into_response()),
