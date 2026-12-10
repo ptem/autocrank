@@ -2077,6 +2077,7 @@ mod tests {
                     notes: "ok".into(),
                     recorded_at: Utc::now(),
                     check_file_hashes: check_hashes,
+                    unanchored_quote: false,
                 }),
                 referee_passes: Vec::new(),
                 human_signoff: Some(HumanSignoff {
@@ -2170,6 +2171,7 @@ mod tests {
                     notes: "ok".into(),
                     recorded_at: chrono::Utc::now(),
                     check_file_hashes: BTreeMap::new(),
+                    unanchored_quote: false,
                 }),
                 ..Default::default()
             },
@@ -2541,6 +2543,7 @@ mod tests {
                     notes: "ok".into(),
                     recorded_at: Utc::now(),
                     check_file_hashes: BTreeMap::new(),
+                    unanchored_quote: false,
                 }),
                 ..Default::default()
             },
@@ -2570,6 +2573,7 @@ mod tests {
                     notes: "Missing lemma".into(),
                     recorded_at: Utc::now(),
                     check_file_hashes: BTreeMap::new(),
+                    unanchored_quote: false,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: h1,
@@ -2602,6 +2606,7 @@ mod tests {
             notes: "Missing lemma".into(),
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         };
         let gap_fp = gap_rec.finding_hash();
         ws3.save_evidence(
@@ -2643,6 +2648,7 @@ mod tests {
                     notes: "Different deeper gap in step 2".into(),
                     recorded_at: Utc::now(),
                     check_file_hashes: BTreeMap::new(),
+                    unanchored_quote: false,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: st4.merkle_hash.clone(),
@@ -2674,6 +2680,7 @@ mod tests {
             notes: "Counterexample at n = 2".into(),
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         };
         let fail_fp = fail_rec.finding_hash();
         ws5.save_evidence(
@@ -2897,6 +2904,7 @@ mod tests {
             notes: "Gaps: missing edge case.".into(),
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         });
         ev_gap.human_signoff = Some(HumanSignoff {
             claim_hash: h_a4,
@@ -2954,6 +2962,7 @@ mod tests {
             notes: "Abstain reason: Requires external Magma computation.".into(),
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         });
         ws0.save_evidence("t1", "lem1", &ev).unwrap();
 

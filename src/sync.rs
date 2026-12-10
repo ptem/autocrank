@@ -2934,6 +2934,7 @@ mod tests {
                     notes: "Gaps: Alice gap.".into(),
                     recorded_at: Utc::now(),
                     check_file_hashes: BTreeMap::new(),
+                    unanchored_quote: false,
                 },
                 Some("SA".into()),
                 None,

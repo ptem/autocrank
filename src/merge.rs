@@ -863,6 +863,7 @@ mod tests {
             notes: "looks good".into(),
             recorded_at: Utc::now() + Duration::seconds(60),
             check_file_hashes: cur_files.clone(),
+            unanchored_quote: false,
         });
 
         let mut theirs = EvidenceFile::default();
@@ -880,6 +881,7 @@ mod tests {
             notes: "Step 3 is missing bound".into(),
             recorded_at: Utc::now(),
             check_file_hashes: cur_files.clone(),
+            unanchored_quote: false,
         });
 
         let MergeOutcome::Clean(merged) = merge_evidence_3way(
@@ -916,6 +918,7 @@ mod tests {
                 notes: "Fatal counterexample".into(),
                 recorded_at: Utc::now(),
                 check_file_hashes: cur_files.clone(),
+                unanchored_quote: false,
             }),
             ..Default::default()
         };
@@ -1051,6 +1054,7 @@ mod tests {
             summary: "Missing bound.".into(),
             git_sha: Some("sha1".into()),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         };
         let e2 = RefereeHistoryEntry {
             claim_hash: "H2".into(),
@@ -1065,6 +1069,7 @@ mod tests {
             summary: "Clean.".into(),
             git_sha: Some("sha2".into()),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         };
         let s1 = StatementHistoryEntry {
             from_statement_hash: None,

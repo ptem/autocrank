@@ -674,6 +674,10 @@ pub struct RefereeRecord {
     /// SHA-256 of each bound check script at the moment the blind referee recorded this verdict.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub check_file_hashes: BTreeMap<String, String>,
+    /// `true` when a `GAP` or `FAIL` verdict lacked a verified anchored quote from the blind
+    /// referee packet after the bounded quote-repair retry or fallback.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unanchored_quote: bool,
 }
 
 impl RefereeRecord {
@@ -920,6 +924,8 @@ pub struct RefereeHistoryEntry {
     /// SHA-256 of each bound check script at the moment this blind referee pass ran.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub check_file_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unanchored_quote: bool,
 }
 
 impl RefereeHistoryEntry {
@@ -948,6 +954,7 @@ impl RefereeHistoryEntry {
             summary,
             git_sha,
             check_file_hashes: rec.check_file_hashes.clone(),
+            unanchored_quote: rec.unanchored_quote,
         }
     }
 
@@ -965,6 +972,7 @@ impl RefereeHistoryEntry {
             .then_with(|| self.git_sha.cmp(&other.git_sha))
             .then_with(|| self.summary.cmp(&other.summary))
             .then_with(|| self.check_file_hashes.cmp(&other.check_file_hashes))
+            .then_with(|| self.unanchored_quote.cmp(&other.unanchored_quote))
     }
 }
 
@@ -1479,6 +1487,7 @@ mod tests {
             notes: notes.into(),
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         }
     }
 

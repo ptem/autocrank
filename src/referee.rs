@@ -16,14 +16,93 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 
 const MAX_INLINED_CHECK_BYTES: usize = 20_480;
 const MAX_CHECK_DIFF_BYTES: usize = 8_192;
 const MAX_INLINED_PROOF_FILE_BYTES: usize = 32_768;
+const MAX_QUOTE_RETRY_CORPUS_BYTES: usize = 24_000;
+const QUOTE_RETRY_MAX_SECS: u64 = 90;
+const QUOTE_RETRY_MIN_REMAINING_SECS: u64 = 15;
 
-pub const REFEREE_SYSTEM_PROMPT: &str = "You are a blind, adversarial mathematical referee auditing a single self-contained claim packet. Do NOT attempt to invoke tools, read files, or inspect external context—everything you need is inlined in the user prompt. Report only concrete mathematical errors, logical gaps, unverified or mismatched excerpts, and deficient check scripts, and end with the exact fenced `autocrank-verdict` block.";
+pub const REFEREE_SYSTEM_PROMPT: &str = "You are a blind, adversarial mathematical referee auditing a single self-contained claim packet. Do NOT attempt to invoke tools, read files, or inspect external context—everything you need is inlined in the user prompt with section line anchors ([S:N], [P:N], [PF:N], [DEP:N], [CONV:N], [EX:N], [CHK:N], [DIFF:N]). Report only concrete mathematical errors, logical gaps, unverified or mismatched excerpts, and deficient or circular check scripts, grounding every CRITICAL_ERRORS and GAPS item in an exact [SECTION:LINE] anchor and verbatim quoted snippet from the packet, and end with the exact fenced `autocrank-verdict` block.";
+
+const AUDIT_SECTION_ORDER: &[&str] = &["S", "P", "PF", "DEP", "CONV", "EX", "CHK", "DIFF"];
+
+/// Monotonic line-anchored index of every auditable line in a blind referee prompt packet.
+/// Keys are uppercase section tags (`S`, `P`, `PF`, `DEP`, `CONV`, `EX`, `CHK`, `DIFF`), and
+/// `sections[tag][i]` stores the unprefixed text of line `i + 1` (anchor `[<TAG>:<i+1>]`).
+#[derive(Debug, Clone, Default)]
+pub struct AuditCorpus {
+    sections: BTreeMap<&'static str, Vec<String>>,
+}
+
+impl AuditCorpus {
+    pub fn is_empty(&self) -> bool {
+        self.sections.values().all(Vec::is_empty)
+    }
+
+    #[cfg(test)]
+    pub fn section_lines(&self, tag: &str) -> Option<&[String]> {
+        self.sections.get(tag).map(Vec::as_slice)
+    }
+
+    fn push_line(&mut self, tag: &'static str, line: &str) -> String {
+        let vec = self.sections.entry(tag).or_default();
+        vec.push(line.to_string());
+        format!("[{tag}:{}] {line}", vec.len())
+    }
+
+    fn push_multiline(&mut self, tag: &'static str, text: &str) -> String {
+        let mut out = String::new();
+        for line in text.lines() {
+            out.push_str(&self.push_line(tag, line));
+            out.push('\n');
+        }
+        out
+    }
+
+    fn push_truncated_source(&mut self, tag: &'static str, raw: &str, max_bytes: usize) -> String {
+        let total_bytes = raw.len();
+        let (slice, truncated) = if total_bytes > max_bytes {
+            let mut cut = max_bytes;
+            while cut > 0 && !raw.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            (&raw[..cut], true)
+        } else {
+            (raw, false)
+        };
+        let mut out = self.push_multiline(tag, slice);
+        if truncated {
+            out.push_str(&format!(
+                "... [truncated after {max_bytes} bytes of {total_bytes} total bytes]\n"
+            ));
+        }
+        out
+    }
+
+    /// Compact anchored packet excerpt for stateless `quote_retry` calls so the model can look
+    /// up exact `[SECTION:LINE]` numbers and copy verbatim snippets without re-reading files.
+    fn render_reference_snippet(&self, max_bytes: usize) -> String {
+        let mut out = String::new();
+        for &tag in AUDIT_SECTION_ORDER {
+            let Some(lines) = self.sections.get(tag) else {
+                continue;
+            };
+            for (idx, line) in lines.iter().enumerate() {
+                let row = format!("[{tag}:{}] {line}\n", idx + 1);
+                if out.len() + row.len() > max_bytes {
+                    out.push_str("... [remaining anchored lines truncated]\n");
+                    return out;
+                }
+                out.push_str(&row);
+            }
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptRole {
@@ -286,6 +365,7 @@ fn render_check_modified_section(
     claim_id: &str,
     st: &DerivedClaimState,
     explicit_before_sha: Option<&str>,
+    mut corpus: Option<&mut AuditCorpus>,
 ) -> Option<String> {
     let claim = thread.claims.get(claim_id)?;
     let ev = thread.evidence.get(claim_id)?;
@@ -326,9 +406,14 @@ fn render_check_modified_section(
 
     for (id, prior_hash) in &removed {
         let short = &prior_hash[..8.min(prior_hash.len())];
-        out.push_str(&format!(
-            "- **Removed bound check `{id}`** (previous sha256 `{short}` is no longer declared on this card).\n"
-        ));
+        let line = format!(
+            "**Removed bound check `{id}`** (previous sha256 `{short}` is no longer declared on this card)."
+        );
+        if let Some(c) = corpus.as_deref_mut() {
+            out.push_str(&format!("- {}\n", c.push_line("DIFF", &line)));
+        } else {
+            out.push_str(&format!("- {line}\n"));
+        }
     }
     if !removed.is_empty() && !modified.is_empty() {
         out.push('\n');
@@ -374,15 +459,25 @@ fn render_check_modified_section(
             let cur_txt = String::from_utf8_lossy(&cur_b);
             let diff = render_unified_diff(display_path, &old_txt, &cur_txt, MAX_CHECK_DIFF_BYTES);
             if !diff.is_empty() {
+                let rendered_diff = if let Some(c) = corpus.as_deref_mut() {
+                    c.push_multiline("DIFF", &diff)
+                } else {
+                    diff
+                };
                 out.push_str(&format!(
-                    "### Modified check `{id}` (`{display_path}`, `{p_short}` -> `{c_short}`)\n```diff\n{diff}```\n\n"
+                    "### Modified check `{id}` (`{display_path}`, `{p_short}` -> `{c_short}`)\n```diff\n{rendered_diff}```\n\n"
                 ));
                 continue;
             }
         }
-        out.push_str(&format!(
-            "- **Modified check `{id}`** (`{display_path}`): sha256 changed `{p_short}` -> `{c_short}` (prior revision unavailable at a hash-verified git commit; audit the full inlined check source carefully).\n\n"
-        ));
+        let fallback = format!(
+            "**Modified check `{id}`** (`{display_path}`): sha256 changed `{p_short}` -> `{c_short}` (prior revision unavailable at a hash-verified git commit; audit the full inlined check source carefully)."
+        );
+        if let Some(c) = corpus.as_deref_mut() {
+            out.push_str(&format!("- {}\n\n", c.push_line("DIFF", &fallback)));
+        } else {
+            out.push_str(&format!("- {fallback}\n\n"));
+        }
     }
 
     Some(out)
@@ -395,16 +490,70 @@ pub fn compose_prompt(
     claim_id: Option<&str>,
     role: PromptRole,
 ) -> Result<String> {
-    compose_prompt_inner(ws, thread_slug, claim_id, role, None)
+    Ok(compose_prompt_with_corpus(ws, thread_slug, claim_id, role, None)?.0)
 }
 
-fn compose_prompt_inner(
+/// Compose a blind referee prompt packet together with its monotonic line-anchored `AuditCorpus`.
+pub fn compose_referee_packet(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: &str,
+    explicit_check_diff_base: Option<&str>,
+) -> Result<(String, AuditCorpus)> {
+    compose_prompt_with_corpus(
+        ws,
+        thread_slug,
+        Some(claim_id),
+        PromptRole::Referee,
+        explicit_check_diff_base,
+    )
+}
+
+fn push_anchored_bullet(
+    out: &mut String,
+    corpus: Option<&mut AuditCorpus>,
+    tag: &'static str,
+    text: &str,
+    bullet_prefix: &str,
+    cont_prefix: &str,
+) {
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return;
+    };
+    match corpus {
+        Some(c) => {
+            out.push_str(bullet_prefix);
+            out.push_str(&c.push_line(tag, first));
+            out.push('\n');
+            for rest in lines {
+                out.push_str(cont_prefix);
+                out.push_str(&c.push_line(tag, rest));
+                out.push('\n');
+            }
+        }
+        None => {
+            out.push_str(bullet_prefix);
+            out.push_str(first);
+            out.push('\n');
+            for rest in lines {
+                out.push_str(cont_prefix);
+                out.push_str(rest);
+                out.push('\n');
+            }
+        }
+    }
+}
+
+fn compose_prompt_with_corpus(
     ws: &Workspace,
     thread_slug: &str,
     claim_id: Option<&str>,
     role: PromptRole,
     explicit_check_diff_base: Option<&str>,
-) -> Result<String> {
+) -> Result<(String, AuditCorpus)> {
+    let mut corpus = AuditCorpus::default();
+    let use_anchors = role == PromptRole::Referee;
     let thread = ws
         .threads
         .get(thread_slug)
@@ -485,10 +634,15 @@ fn compose_prompt_inner(
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| format!(" [source notation: {}]", s.trim()))
                     .unwrap_or_default();
-                out.push_str(&format!(
-                    "- `{k}` ({}): {}{scope}{src}\n",
-                    cv.symbol, cv.definition
-                ));
+                let entry = format!("`{k}` ({}): {}{scope}{src}", cv.symbol, cv.definition);
+                push_anchored_bullet(
+                    &mut out,
+                    use_anchors.then_some(&mut corpus),
+                    "CONV",
+                    &entry,
+                    "- ",
+                    "  ",
+                );
             }
             out.push('\n');
         }
@@ -591,9 +745,14 @@ fn compose_prompt_inner(
             out.push_str(&format!("**Active flags:** {}\n\n", st.taints.join("; ")));
         }
         if role == PromptRole::Referee {
-            if let Some(diff_sec) =
-                render_check_modified_section(ws, thread, cid, st, explicit_check_diff_base)
-            {
+            if let Some(diff_sec) = render_check_modified_section(
+                ws,
+                thread,
+                cid,
+                st,
+                explicit_check_diff_base,
+                Some(&mut corpus),
+            ) {
                 out.push_str(&diff_sec);
             }
         } else if st.check_modified_since_referee {
@@ -609,12 +768,12 @@ fn compose_prompt_inner(
                 CardKind::Example => "Example",
                 CardKind::Claim => "Statement",
             };
+            let stmt_anchored = corpus.push_multiline("S", claim.statement_section.trim());
+            let proof_anchored = corpus.push_multiline("P", claim.proof_section.trim());
             out.push_str("```markdown\n");
             out.push_str(&format!(
-                "# {}\n\n## {stmt_heading}\n\n{}\n\n## Proof\n\n{}\n",
+                "# {}\n\n## {stmt_heading}\n\n{stmt_anchored}\n## Proof\n\n{proof_anchored}",
                 claim.frontmatter.title,
-                claim.statement_section.trim(),
-                claim.proof_section.trim()
             ));
             out.push_str("```\n\n");
         } else {
@@ -643,9 +802,16 @@ fn compose_prompt_inner(
             } else {
                 trimmed.to_string()
             };
-            out.push_str(&format!(
-                "### External proof file (`{pf}`)\n```latex\n{body}\n```\n\n",
-            ));
+            if use_anchors {
+                let pf_anchored = corpus.push_multiline("PF", &body);
+                out.push_str(&format!(
+                    "### External proof file (`{pf}`)\n```latex\n{pf_anchored}```\n\n",
+                ));
+            } else {
+                out.push_str(&format!(
+                    "### External proof file (`{pf}`)\n```latex\n{body}\n```\n\n",
+                ));
+            }
         }
 
         if !claim.frontmatter.deps.is_empty() {
@@ -661,20 +827,27 @@ fn compose_prompt_inner(
                         }
                     }
                     project_deps.push(format!(
-                        "- `{disp}` ({} | {} | hash `{}`): {}\n",
+                        "`{disp}` ({} | {} | hash `{}`): {}",
                         dc.frontmatter.kind.label(),
                         dst.label,
                         dst.short_hash,
-                        dc.statement_section
+                        dc.statement_section.trim()
                     ));
                 } else {
-                    project_deps.push(format!("- `{disp}` [MISSING]\n"));
+                    project_deps.push(format!("`{disp}` [MISSING]"));
                 }
             }
             if !project_deps.is_empty() {
                 out.push_str("### Upstream dependencies\n");
                 for l in &project_deps {
-                    out.push_str(l);
+                    push_anchored_bullet(
+                        &mut out,
+                        use_anchors.then_some(&mut corpus),
+                        "DEP",
+                        l,
+                        "- ",
+                        "  ",
+                    );
                 }
                 out.push('\n');
             }
@@ -693,15 +866,22 @@ fn compose_prompt_inner(
                             .map(|s| format!(" [source notation: {}]", s.trim()))
                             .unwrap_or_default();
                         lines.push(format!(
-                            "- [from thread `{other_t}`] `{ck}` ({}): {}{src}\n",
+                            "[from thread `{other_t}`] `{ck}` ({}): {}{src}",
                             cv.symbol, cv.definition
                         ));
                     }
                 }
                 if !lines.is_empty() {
                     out.push_str("### Cross-thread upstream conventions\n");
-                    for l in lines {
-                        out.push_str(&l);
+                    for l in &lines {
+                        push_anchored_bullet(
+                            &mut out,
+                            use_anchors.then_some(&mut corpus),
+                            "CONV",
+                            l,
+                            "- ",
+                            "  ",
+                        );
                     }
                     out.push('\n');
                 }
@@ -738,19 +918,35 @@ fn compose_prompt_inner(
             for raw_ref in &claim.frontmatter.sources {
                 let (sid, ex_opt) = parse_source_ref(raw_ref);
                 if let Some(s) = thread.sources.sources.get(sid) {
-                    out.push_str(&format!(
-                        "- `{raw_ref}` [{}]: {} ({})\n",
+                    let meta = format!(
+                        "`{raw_ref}` [{}]: {} ({})",
                         s.provenance.label(),
                         s.citation,
                         s.ref_note
-                    ));
+                    );
+                    push_anchored_bullet(
+                        &mut out,
+                        use_anchors.then_some(&mut corpus),
+                        "EX",
+                        &meta,
+                        "- ",
+                        "  ",
+                    );
                 } else if let Some(ls) = ws.library.index.sources.get(sid) {
-                    out.push_str(&format!(
-                        "- `{raw_ref}` [{}]: {} ({})\n",
+                    let meta = format!(
+                        "`{raw_ref}` [{}]: {} ({})",
                         ls.provenance.label(),
                         ls.citation,
                         ls.ref_note
-                    ));
+                    );
+                    push_anchored_bullet(
+                        &mut out,
+                        use_anchors.then_some(&mut corpus),
+                        "EX",
+                        &meta,
+                        "- ",
+                        "  ",
+                    );
                 }
                 if let Some(ex_slug) = ex_opt
                     && let Some(ex) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug))
@@ -766,9 +962,16 @@ fn compose_prompt_inner(
                             .get(&cur_sid)
                             .and_then(|m| m.get(&cur_slug))
                         else {
-                            out.push_str(&format!(
-                                "  > Context excerpt `{cur_sid}#{cur_slug}` [MISSING]\n"
-                            ));
+                            let missing =
+                                format!("Context excerpt `{cur_sid}#{cur_slug}` [MISSING]");
+                            push_anchored_bullet(
+                                &mut out,
+                                use_anchors.then_some(&mut corpus),
+                                "EX",
+                                &missing,
+                                "  > ",
+                                "  > ",
+                            );
                             continue;
                         };
                         for ck in &cur_ex.frontmatter.conventions {
@@ -793,11 +996,21 @@ fn compose_prompt_inner(
                         } else {
                             cur_ex.body.trim()
                         };
-                        out.push_str(&format!(
-                            "  > {role_tag} `{cur_sid}#{cur_slug}` ({}, status={status_tag}{suspect_tag}):\n  > {}\n",
-                            cur_ex.frontmatter.title,
-                            excerpt_text.replace('\n', "\n  > ")
-                        ));
+                        let ex_hdr = format!(
+                            "{role_tag} `{cur_sid}#{cur_slug}` ({}, status={status_tag}{suspect_tag}):",
+                            cur_ex.frontmatter.title
+                        );
+                        if use_anchors {
+                            out.push_str(&format!("  > {}\n", corpus.push_line("EX", &ex_hdr)));
+                            for line in excerpt_text.lines() {
+                                out.push_str(&format!("  > {}\n", corpus.push_line("EX", line)));
+                            }
+                        } else {
+                            out.push_str(&format!(
+                                "  > {ex_hdr}\n  > {}\n",
+                                excerpt_text.replace('\n', "\n  > ")
+                            ));
+                        }
                         for raw_ctx in &cur_ex.frontmatter.context {
                             let (csid, cex) = resolve_excerpt_context_ref(&cur_sid, raw_ctx);
                             if seen_excerpts.insert((csid.to_string(), cex.to_string())) {
@@ -823,18 +1036,22 @@ fn compose_prompt_inner(
                             .filter(|s| !s.trim().is_empty())
                             .map(|s| format!(" [source notation: {}]", s.trim()))
                             .unwrap_or_default();
-                        conv_lines.push(format!(
-                            "- `{ck}` ({}): {}{src}\n",
-                            cv.symbol, cv.definition
-                        ));
+                        conv_lines.push(format!("`{ck}` ({}): {}{src}", cv.symbol, cv.definition));
                     } else {
-                        conv_lines.push(format!("- `{ck}` [MISSING SHARED CONVENTION]\n"));
+                        conv_lines.push(format!("`{ck}` [MISSING SHARED CONVENTION]"));
                     }
                 }
                 if !conv_lines.is_empty() {
                     out.push_str("### Shared conventions referenced by cited excerpts\n");
-                    for l in conv_lines {
-                        out.push_str(&l);
+                    for l in &conv_lines {
+                        push_anchored_bullet(
+                            &mut out,
+                            use_anchors.then_some(&mut corpus),
+                            "CONV",
+                            l,
+                            "- ",
+                            "  ",
+                        );
                     }
                     out.push('\n');
                 }
@@ -851,20 +1068,44 @@ fn compose_prompt_inner(
                             thread, spec, rec, st,
                         );
                         let fresh = if current { "current" } else { "STALE" };
-                        out.push_str(&format!(
-                            "- `{}` (`{}`, {}, {}): passed={} (exit {})\n",
+                        let status_line = format!(
+                            "`{}` (`{}`, {}, {}): passed={} (exit {})",
                             spec.id,
                             spec.path,
                             spec.kind.label(),
                             fresh,
                             rec.passed,
                             rec.exit_code
-                        ));
+                        );
+                        push_anchored_bullet(
+                            &mut out,
+                            use_anchors.then_some(&mut corpus),
+                            "CHK",
+                            &status_line,
+                            "- ",
+                            "  ",
+                        );
                         if let Some(ref sig) = rec.lean_signature {
-                            out.push_str(&format!("  Lean signature: `{sig}`\n"));
+                            let sig_line = format!("Lean signature: `{sig}`");
+                            push_anchored_bullet(
+                                &mut out,
+                                use_anchors.then_some(&mut corpus),
+                                "CHK",
+                                &sig_line,
+                                "  ",
+                                "  ",
+                            );
                         }
                         if let Some(ref ax) = rec.lean_axioms {
-                            out.push_str(&format!("  Lean axioms: {ax:?}\n"));
+                            let ax_line = format!("Lean axioms: {ax:?}");
+                            push_anchored_bullet(
+                                &mut out,
+                                use_anchors.then_some(&mut corpus),
+                                "CHK",
+                                &ax_line,
+                                "  ",
+                                "  ",
+                            );
                         }
                         if role == PromptRole::Context {
                             if !rec.stderr_tail.trim().is_empty() {
@@ -882,12 +1123,20 @@ fn compose_prompt_inner(
                         }
                     }
                     None => {
-                        out.push_str(&format!(
-                            "- `{}` (`{}`, {}, UNRUN): no receipt recorded yet\n",
+                        let unrun_line = format!(
+                            "`{}` (`{}`, {}, UNRUN): no receipt recorded yet",
                             spec.id,
                             spec.path,
                             spec.kind.label()
-                        ));
+                        );
+                        push_anchored_bullet(
+                            &mut out,
+                            use_anchors.then_some(&mut corpus),
+                            "CHK",
+                            &unrun_line,
+                            "- ",
+                            "  ",
+                        );
                     }
                 }
                 if matches!(
@@ -899,18 +1148,31 @@ fn compose_prompt_inner(
                     {
                         Ok(src_code) => {
                             let lang = fence_lang_for_path(&spec.path);
-                            out.push_str(&format!(
-                                "\n#### Check script source: `{}` (`{}`)\n```{lang}\n{}```\n",
-                                spec.id,
-                                spec.path,
+                            let rendered_src = if use_anchors {
+                                corpus.push_truncated_source(
+                                    "CHK",
+                                    &src_code,
+                                    MAX_INLINED_CHECK_BYTES,
+                                )
+                            } else {
                                 format_numbered_source(&src_code)
+                            };
+                            out.push_str(&format!(
+                                "\n#### Check script source: `{}` (`{}`)\n```{lang}\n{rendered_src}```\n",
+                                spec.id, spec.path,
                             ));
                         }
                         Err(e) => {
-                            out.push_str(&format!(
-                                "  > [MISSING/UNREADABLE CHECK FILE `{}`: {e}]\n",
-                                spec.path
-                            ));
+                            let missing =
+                                format!("[MISSING/UNREADABLE CHECK FILE `{}`: {e}]", spec.path);
+                            push_anchored_bullet(
+                                &mut out,
+                                use_anchors.then_some(&mut corpus),
+                                "CHK",
+                                &missing,
+                                "  > ",
+                                "  > ",
+                            );
                         }
                     }
                 }
@@ -1045,7 +1307,8 @@ fn compose_prompt_inner(
                  1. **Step-by-step logical validity (`PROOF_AUDIT`):** flag every unjustified leap, handwave, sign/normalization slip, or circular step. Mark `PROOF_AUDIT: FAIL` if any logical defect, unjustified transition, or unexplained unused hypothesis is found.\n\
                  2. **Unused-hypothesis audit:** list every assumption stated in `## Statement`. If any assumption is never used in `## Proof`, judge whether it is genuinely redundant or signals a missing argument/gap.\n\
                  3. **External citation & definition expansion (`EXCERPT_COVERAGE`):** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses (including any inlined context excerpts and `source_notation` mappings) match this thread's conventions and ambient objects. Mark `EXCERPT_COVERAGE: FAIL` if any load-bearing cited source lacks a pinned `#excerpt`, is flagged `[SUSPECT]`, or mismatches how the proof invokes it. Do NOT fail `EXCERPT_COVERAGE` solely because a pinned excerpt has `status=draft` or `status=ocr_unverified`—human PDF verification is tracked separately; audit the excerpt's stated hypotheses and application on its merits (use `N/A` only when no external sources are cited).\n\
-                 4. **Bound checks & Lean signatures (`CHECK_AUDIT`):** inspect the actual inlined check script source code above (do not trust exit codes alone!). Verify that Python/CAS falsification scripts exercise non-trivial group/module actions, non-coboundary/non-degenerate inputs, and actually test the stated formula rather than a tautology or hardcoded instance; if Lean is present, verify that the Lean statement matches the prose statement without vacuous/unsatisfiable hypotheses, hardcoded bridges, or `sorry`/custom axioms, and flag any `UNRUN` or `STALE` checks. Mark `CHECK_AUDIT: FAIL` if any bound check is tautological, degenerate, mismatched, `UNRUN`/`STALE`, or incomplete (use `N/A` only when no checks are bound).\n\n\
+                 4. **Bound checks & Lean signatures (`CHECK_AUDIT`):** inspect the actual inlined check script source code above (do not trust exit codes alone!). Actively hunt for **oracle circularity and degenerate testing**: flag scripts that compute both sides of an assertion from the proof's own derived formula instead of an independent ground-truth definition, construct inputs backward from expected outputs, test only trivial/abelian/diagonal/coboundary/small hardcoded instances, swallow exceptions or skip assertions on failure, or omit boundary/non-trivial cases. If Lean is present, verify that the Lean statement matches the prose statement without vacuous/unsatisfiable hypotheses, hardcoded bridges, or `sorry`/custom axioms, and flag any `UNRUN` or `STALE` checks. Mark `CHECK_AUDIT: FAIL` if any bound check is circular, tautological, degenerate, mismatched, `UNRUN`/`STALE`, or incomplete (use `N/A` only when no checks are bound).\n\n\
+                 **Anchored-quote requirement (`GAP` / `FAIL`):** every auditable line above carries a monotonic section anchor (`[S:N]`, `[P:N]`, `[PF:N]`, `[DEP:N]`, `[CONV:N]`, `[EX:N]`, `[CHK:N]`, `[DIFF:N]`). Every item in `CRITICAL_ERRORS` and `GAPS` MUST cite its exact `[SECTION:LINE]` (or `[SECTION:A-B]`) anchor paired with a verbatim `\"quoted snippet\"` copied from that line (e.g., `[P:4] \"multiplying both sides by $n > 0$\"` or `[CHK:12] \"assert True\"`). Findings without verified anchored quotes are flagged as unanchored.\n\
                  Strict verdict rule: return `PASS` ONLY if `CRITICAL_ERRORS` and `GAPS` are both `none`, AND none of `PROOF_AUDIT`, `CHECK_AUDIT`, or `EXCERPT_COVERAGE` is `FAIL` or `ABSTAIN`. Return `ABSTAIN` (with a concrete `ABSTAIN_REASON:`) ONLY when you genuinely cannot verify the proof from this self-contained packet (e.g., an essential definition or computation is missing, or verification requires an external CAS/Lean computation not provided here) and you have found no concrete `CRITICAL_ERRORS` or `GAPS`.\n\
                  End your response with this exact fenced verdict block so autocrank can record it:\n\
                  ```autocrank-verdict\n\
@@ -1053,8 +1316,8 @@ fn compose_prompt_inner(
                  PROOF_AUDIT: PASS | FAIL | ABSTAIN\n\
                  CHECK_AUDIT: PASS | FAIL | ABSTAIN | N/A\n\
                  EXCERPT_COVERAGE: PASS | FAIL | ABSTAIN | N/A\n\
-                 CRITICAL_ERRORS: none | <critical logical errors, false implications, invalid theorem uses>\n\
-                 GAPS: none | <missing steps, unjustified transitions, unexplained unused hypotheses>\n\
+                 CRITICAL_ERRORS: none | <[SECTION:LINE] \"verbatim quote\" — concrete logical error>\n\
+                 GAPS: none | <[SECTION:LINE] \"verbatim quote\" — missing step or weak/circular check>\n\
                  ABSTAIN_REASON: none | <required when VERDICT is ABSTAIN: concrete reason verification is impossible from this packet>\n\
                  UNUSED_HYPOTHESES: none | <any hypothesis in Statement not used in Proof>\n\
                  SUMMARY: <concise technical findings>\n\
@@ -1063,7 +1326,7 @@ fn compose_prompt_inner(
         }
     }
 
-    Ok(out)
+    Ok((out, corpus))
 }
 
 /// Append explicit automated-worker guardrails to a `cook`/`swarm` dev/falsify/fix prompt so
@@ -1089,6 +1352,7 @@ pub enum RefereeInvokeResult {
     Parsed {
         verdict: RefereeVerdict,
         notes: String,
+        unanchored_quote: bool,
         invocation: DriverInvocation,
     },
     ParseFailed {
@@ -1098,7 +1362,7 @@ pub enum RefereeInvokeResult {
 }
 
 /// Run a blind referee driver call and parse the fenced verdict block, performing at most one
-/// lightweight formatting-repair retry if the initial response omits a parseable `VERDICT:` line.
+/// lightweight retry (either formatting-repair OR anchored-quote repair, never both).
 #[cfg(test)]
 pub async fn invoke_referee_with_retry(
     driver: &DriverConfig,
@@ -1106,41 +1370,203 @@ pub async fn invoke_referee_with_retry(
     cwd: &Path,
     opts: &InvokeOptions,
 ) -> Result<RefereeInvokeResult> {
-    invoke_referee_with_retry_streaming(driver, prompt, cwd, opts, None, None).await
+    invoke_referee_with_retry_streaming(driver, prompt, cwd, opts, None, None, None, None).await
 }
 
-/// Like `invoke_referee_with_retry`, streaming compact runner progress into `log_tx` and honoring
-/// `cancel_rx` during both initial audit and formatting-repair retry.
+fn is_cancelled(cancel_rx: Option<&watch::Receiver<bool>>) -> bool {
+    cancel_rx.is_some_and(|rx| *rx.borrow())
+}
+
+fn merge_retry_invocation(base: &mut DriverInvocation, retry: DriverInvocation) {
+    base.requests.extend(retry.requests);
+    base.wall_ms += retry.wall_ms;
+    if base.model.is_none() {
+        base.model = retry.model;
+    }
+}
+
+/// Like `invoke_referee_with_retry`, streaming compact runner progress into `log_tx`, honoring
+/// `cancel_rx`, managing `step_timeout` internally so a timed-out `quote_retry` never discards
+/// an already-parsed Call #1 verdict, and sharing a strict 1-retry budget between `parse_retry`
+/// and `quote_retry` (both executed at `EffortLevel::Low`).
+#[allow(clippy::too_many_arguments)]
 pub async fn invoke_referee_with_retry_streaming(
     driver: &DriverConfig,
     prompt: &str,
     cwd: &Path,
     opts: &InvokeOptions,
+    corpus: Option<&AuditCorpus>,
+    step_timeout: Option<Duration>,
     log_tx: Option<&broadcast::Sender<String>>,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<RefereeInvokeResult> {
-    let mut inv =
-        invoke_driver_with_options_streaming(driver, prompt, cwd, opts, log_tx, cancel_rx.clone())
-            .await?;
-    if let Ok((verdict, notes)) = parse_referee_output(&inv.text) {
-        return Ok(RefereeInvokeResult::Parsed {
-            verdict,
-            notes,
-            invocation: inv,
-        });
+    let started = Instant::now();
+    let call1_fut =
+        invoke_driver_with_options_streaming(driver, prompt, cwd, opts, log_tx, cancel_rx.clone());
+    let mut inv = match step_timeout {
+        Some(dur) => match tokio::time::timeout(dur, call1_fut).await {
+            Ok(res) => res?,
+            Err(_) => bail!("referee step timed out"),
+        },
+        None => call1_fut.await?,
+    };
+
+    let mut retry_opts = opts.clone();
+    retry_opts.effort = Some(EffortLevel::Low);
+
+    if let Ok(parsed1) = parse_referee_output_detailed(&inv.text) {
+        let Some(c) = corpus.filter(|c| !c.is_empty()) else {
+            return Ok(RefereeInvokeResult::Parsed {
+                verdict: parsed1.verdict,
+                notes: parsed1.notes,
+                unanchored_quote: false,
+                invocation: inv,
+            });
+        };
+        if verify_anchored_quotes(&parsed1, c) {
+            return Ok(RefereeInvokeResult::Parsed {
+                verdict: parsed1.verdict,
+                notes: parsed1.notes,
+                unanchored_quote: false,
+                invocation: inv,
+            });
+        }
+        if is_cancelled(cancel_rx.as_ref()) {
+            bail!("referee cancelled");
+        }
+        let retry_timeout = match step_timeout {
+            Some(total) => {
+                let rem = total.saturating_sub(started.elapsed());
+                if rem < Duration::from_secs(QUOTE_RETRY_MIN_REMAINING_SECS) {
+                    inv.policy_flags.push("quote_retry_skipped_timeout".into());
+                    return Ok(RefereeInvokeResult::Parsed {
+                        verdict: parsed1.verdict,
+                        notes: parsed1.notes,
+                        unanchored_quote: true,
+                        invocation: inv,
+                    });
+                }
+                rem.min(Duration::from_secs(QUOTE_RETRY_MAX_SECS))
+            }
+            None => Duration::from_secs(QUOTE_RETRY_MAX_SECS),
+        };
+
+        let prior: String = inv.text.chars().take(6000).collect();
+        let ref_lines = c.render_reference_snippet(MAX_QUOTE_RETRY_CORPUS_BYTES);
+        let quote_repair_prompt = format!(
+            "Your previous referee verdict (`{v1}`) lacked verified anchored quotes from the blind packet for its `CRITICAL_ERRORS`/`GAPS` findings.\n\
+             Re-emit ONLY the exact fenced `autocrank-verdict` block below, grounding EVERY non-empty item in `CRITICAL_ERRORS` and `GAPS` with its exact `[SECTION:LINE]` anchor and a verbatim `\"quoted snippet\"` copied from the anchored packet lines below.\n\
+             Do NOT downgrade or soften your verdict (`VERDICT` must stay at least `{v1}` severity).\n\
+             ```autocrank-verdict\n\
+             VERDICT: PASS | GAP | FAIL | ABSTAIN\n\
+             PROOF_AUDIT: PASS | FAIL | ABSTAIN\n\
+             CHECK_AUDIT: PASS | FAIL | ABSTAIN | N/A\n\
+             EXCERPT_COVERAGE: PASS | FAIL | ABSTAIN | N/A\n\
+             CRITICAL_ERRORS: none | <[SECTION:LINE] \"verbatim quote\" — finding>\n\
+             GAPS: none | <[SECTION:LINE] \"verbatim quote\" — finding>\n\
+             ABSTAIN_REASON: none | <required if ABSTAIN>\n\
+             UNUSED_HYPOTHESES: none | <items>\n\
+             SUMMARY: <concise summary>\n\
+             ```\n\n\
+             Previous audit text:\n{prior}\n\n\
+             Anchored packet lines:\n{ref_lines}",
+            v1 = parsed1.verdict,
+        );
+        inv.policy_flags.push("quote_retry".into());
+        let retry_fut = invoke_driver_with_options_streaming(
+            driver,
+            &quote_repair_prompt,
+            cwd,
+            &retry_opts,
+            log_tx,
+            cancel_rx.clone(),
+        );
+        match tokio::time::timeout(retry_timeout, retry_fut).await {
+            Ok(Ok(retry_inv)) => {
+                let retry_text = retry_inv.text.clone();
+                merge_retry_invocation(&mut inv, retry_inv);
+                if let Ok(parsed2) = parse_referee_output_detailed(&retry_text) {
+                    if parsed2.verdict.severity() < parsed1.verdict.severity() {
+                        inv.policy_flags
+                            .push("quote_retry_downgrade_blocked".into());
+                        return Ok(RefereeInvokeResult::Parsed {
+                            verdict: parsed1.verdict,
+                            notes: parsed1.notes,
+                            unanchored_quote: true,
+                            invocation: inv,
+                        });
+                    }
+                    if verify_anchored_quotes(&parsed2, c) {
+                        return Ok(RefereeInvokeResult::Parsed {
+                            verdict: parsed2.verdict,
+                            notes: parsed2.notes,
+                            unanchored_quote: false,
+                            invocation: inv,
+                        });
+                    }
+                }
+                inv.policy_flags.push("quote_retry_fallback".into());
+                return Ok(RefereeInvokeResult::Parsed {
+                    verdict: parsed1.verdict,
+                    notes: parsed1.notes,
+                    unanchored_quote: true,
+                    invocation: inv,
+                });
+            }
+            Ok(Err(e)) => {
+                if is_cancelled(cancel_rx.as_ref()) {
+                    return Err(e);
+                }
+                inv.policy_flags.push("quote_retry_fallback".into());
+                return Ok(RefereeInvokeResult::Parsed {
+                    verdict: parsed1.verdict,
+                    notes: parsed1.notes,
+                    unanchored_quote: true,
+                    invocation: inv,
+                });
+            }
+            Err(_) => {
+                inv.policy_flags.push("quote_retry_fallback".into());
+                return Ok(RefereeInvokeResult::Parsed {
+                    verdict: parsed1.verdict,
+                    notes: parsed1.notes,
+                    unanchored_quote: true,
+                    invocation: inv,
+                });
+            }
+        }
     }
+
+    if is_cancelled(cancel_rx.as_ref()) {
+        bail!("referee cancelled");
+    }
+    let parse_retry_timeout = match step_timeout {
+        Some(total) => {
+            let rem = total.saturating_sub(started.elapsed());
+            if rem < Duration::from_secs(5) {
+                inv.policy_flags.push("parse_retry_failed".into());
+                let raw_text = inv.text.clone();
+                return Ok(RefereeInvokeResult::ParseFailed {
+                    raw_text,
+                    invocation: inv,
+                });
+            }
+            Some(rem)
+        }
+        None => None,
+    };
 
     let prior: String = inv.text.chars().take(6000).collect();
     let repair_prompt = format!(
         "Your previous referee audit omitted the required `autocrank-verdict` block (or omitted `ABSTAIN_REASON:` for `VERDICT: ABSTAIN`). \
-         Re-express ONLY the exact findings from your audit below in this exact fenced block (do not change your findings):\n\
+         Re-express ONLY the exact findings from your audit below in this exact fenced block (do not change your findings, and preserve `[SECTION:LINE] \"verbatim quote\"` anchors on every item in `CRITICAL_ERRORS` and `GAPS`):\n\
          ```autocrank-verdict\n\
          VERDICT: PASS | GAP | FAIL | ABSTAIN\n\
          PROOF_AUDIT: PASS | FAIL | ABSTAIN\n\
          CHECK_AUDIT: PASS | FAIL | ABSTAIN | N/A\n\
          EXCERPT_COVERAGE: PASS | FAIL | ABSTAIN | N/A\n\
-         CRITICAL_ERRORS: none | <items>\n\
-         GAPS: none | <items>\n\
+         CRITICAL_ERRORS: none | <[SECTION:LINE] \"verbatim quote\" — finding>\n\
+         GAPS: none | <[SECTION:LINE] \"verbatim quote\" — finding>\n\
          ABSTAIN_REASON: none | <required if ABSTAIN>\n\
          UNUSED_HYPOTHESES: none | <items>\n\
          SUMMARY: <concise summary>\n\
@@ -1148,18 +1574,39 @@ pub async fn invoke_referee_with_retry_streaming(
          Previous audit text:\n{prior}\n"
     );
     inv.policy_flags.push("parse_retry".into());
-    let retry_inv =
-        invoke_driver_with_options_streaming(driver, &repair_prompt, cwd, opts, log_tx, cancel_rx)
-            .await?;
-    inv.requests.extend(retry_inv.requests);
-    inv.wall_ms += retry_inv.wall_ms;
-    if inv.model.is_none() {
-        inv.model = retry_inv.model;
-    }
-    if let Ok((verdict, notes)) = parse_referee_output(&retry_inv.text) {
+    let retry_fut = invoke_driver_with_options_streaming(
+        driver,
+        &repair_prompt,
+        cwd,
+        &retry_opts,
+        log_tx,
+        cancel_rx,
+    );
+    let retry_inv = match parse_retry_timeout {
+        Some(dur) => match tokio::time::timeout(dur, retry_fut).await {
+            Ok(res) => res?,
+            Err(_) => {
+                inv.policy_flags.push("parse_retry_failed".into());
+                let raw_text = inv.text.clone();
+                return Ok(RefereeInvokeResult::ParseFailed {
+                    raw_text,
+                    invocation: inv,
+                });
+            }
+        },
+        None => retry_fut.await?,
+    };
+    let retry_text = retry_inv.text.clone();
+    merge_retry_invocation(&mut inv, retry_inv);
+    if let Ok(parsed2) = parse_referee_output_detailed(&retry_text) {
+        // Shared 1-retry budget: never fire a third call for quote repair after `parse_retry`.
+        let unanchored_quote = corpus
+            .filter(|c| !c.is_empty())
+            .is_some_and(|c| !verify_anchored_quotes(&parsed2, c));
         return Ok(RefereeInvokeResult::Parsed {
-            verdict,
-            notes,
+            verdict: parsed2.verdict,
+            notes: parsed2.notes,
+            unanchored_quote,
             invocation: inv,
         });
     }
@@ -1230,11 +1677,24 @@ impl SubcheckStatus {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ParsedRefereeOutput {
+    pub verdict: RefereeVerdict,
+    pub notes: String,
+    pub critical_lines: Vec<String>,
+    pub gap_lines: Vec<String>,
+}
+
 /// Parse a fenced `autocrank-verdict` block (or plain `VERDICT: PASS|GAP|FAIL|ABSTAIN` line) from LLM/HITL output.
 /// Deterministically enforces verdict consistency: non-empty `CRITICAL_ERRORS` forces `FAIL`,
 /// non-empty `GAPS` or any `FAIL` sub-check demotes `PASS`/`ABSTAIN` to `GAP`, any `ABSTAIN`
 /// sub-check demotes `PASS` to `ABSTAIN`, and `VERDICT: ABSTAIN` requires a concrete `ABSTAIN_REASON:`.
 pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
+    let parsed = parse_referee_output_detailed(text)?;
+    Ok((parsed.verdict, parsed.notes))
+}
+
+pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> {
     let block = if let Some(start) = text.find("```autocrank-verdict") {
         let after = &text[start + "```autocrank-verdict".len()..];
         if let Some(end) = after.find("```") {
@@ -1448,7 +1908,315 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     } else {
         parts.join("\n")
     };
-    Ok((verdict, notes))
+    Ok(ParsedRefereeOutput {
+        verdict,
+        notes,
+        critical_lines,
+        gap_lines,
+    })
+}
+
+fn match_anchor_tag(rest: &str) -> Option<(&'static str, usize)> {
+    const TAGS: &[&str] = &["DIFF", "CONV", "DEP", "CHK", "EX", "PF", "S", "P"];
+    for &tag in TAGS {
+        if rest.len() > tag.len()
+            && rest.is_char_boundary(tag.len())
+            && rest[..tag.len()].eq_ignore_ascii_case(tag)
+            && rest.as_bytes()[tag.len()] == b':'
+        {
+            return Some((tag, tag.len()));
+        }
+    }
+    None
+}
+
+fn parse_ascii_usize_prefix(s: &str) -> Option<(usize, usize)> {
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let val = s[..digits].parse::<usize>().ok()?;
+    Some((val, digits))
+}
+
+fn extract_anchors(text: &str) -> Vec<(usize, usize, &'static str, usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < text.len() {
+        if !text.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok && let Some((tag, tlen)) = match_anchor_tag(&text[i..]) {
+            let after_colon = i + tlen + 1;
+            if let Some((start_ln, d1)) = parse_ascii_usize_prefix(&text[after_colon..]) {
+                let mut end_idx = after_colon + d1;
+                let mut end_ln = start_ln;
+                let rem = &text[end_idx..];
+                let range_rest = rem.strip_prefix('-').map(|r| (1usize, r)).or_else(|| {
+                    rem.strip_prefix('\u{2013}')
+                        .map(|r| ('\u{2013}'.len_utf8(), r))
+                });
+                if let Some((dash_len, after_dash)) = range_rest
+                    && let Some((ln2, d2)) = parse_ascii_usize_prefix(after_dash)
+                {
+                    end_ln = ln2;
+                    end_idx += dash_len + d2;
+                }
+                let next_ok = end_idx >= text.len() || !bytes[end_idx].is_ascii_alphanumeric();
+                if next_ok && start_ln >= 1 && end_ln >= start_ln {
+                    out.push((i, end_idx, tag, start_ln, end_ln));
+                    i = end_idx;
+                    continue;
+                }
+            }
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+fn is_pure_anchor_token(s: &str) -> bool {
+    let inner = s
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
+    let anchors = extract_anchors(inner);
+    anchors.len() == 1 && anchors[0].0 == 0 && anchors[0].1 == inner.len()
+}
+
+fn extract_quoted_snippets(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut idx = 0;
+    while idx < chars.len() {
+        let (start_byte, ch) = chars[idx];
+        let close = match ch {
+            '"' => Some('"'),
+            '\u{201c}' => Some('\u{201d}'),
+            '`' => Some('`'),
+            '\'' => {
+                let prev_alnum = idx > 0 && chars[idx - 1].1.is_ascii_alphanumeric();
+                if prev_alnum { None } else { Some('\'') }
+            }
+            _ => None,
+        };
+        let Some(end_ch) = close else {
+            idx += 1;
+            continue;
+        };
+        let mut j = idx + 1;
+        let mut buf = String::new();
+        let mut found_end = None;
+        while j < chars.len() {
+            let (b_pos, c) = chars[j];
+            if ch == '"' && c == '\\' && j + 1 < chars.len() && chars[j + 1].1 == '"' {
+                buf.push('"');
+                j += 2;
+                continue;
+            }
+            if c == '\n' {
+                break;
+            }
+            if c == end_ch {
+                if ch == '\'' {
+                    let next_alnum = j + 1 < chars.len() && chars[j + 1].1.is_ascii_alphanumeric();
+                    if next_alnum {
+                        buf.push(c);
+                        j += 1;
+                        continue;
+                    }
+                }
+                found_end = Some((b_pos + c.len_utf8(), j));
+                break;
+            }
+            buf.push(c);
+            j += 1;
+        }
+        if let Some((end_byte, end_j)) = found_end {
+            let trimmed = buf.trim();
+            let min_raw_ok = if ch == '\'' {
+                trimmed.chars().count() >= 6
+            } else {
+                !trimmed.is_empty()
+            };
+            if min_raw_ok && !(ch == '`' && is_pure_anchor_token(trimmed)) {
+                out.push((start_byte, end_byte, trimmed.to_string()));
+            }
+            idx = end_j + 1;
+        } else {
+            idx += 1;
+        }
+    }
+    out
+}
+
+fn normalize_quote_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = true;
+    for c in s.chars() {
+        let mapped = match c {
+            '\u{201c}' | '\u{201d}' => '"',
+            '\u{2018}' | '\u{2019}' => '\'',
+            _ => c,
+        };
+        if mapped.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_line_marker(line: &str) -> &str {
+    let t = line.trim_start();
+    if let Some(rest) = t.strip_prefix('>') {
+        rest.trim_start()
+    } else if let Some(rest) = t.strip_prefix('+').or_else(|| t.strip_prefix('-')) {
+        rest.trim_start()
+    } else {
+        t
+    }
+}
+
+fn ordered_segments_match(haystack: &str, segs: &[String]) -> bool {
+    let mut pos = 0usize;
+    for seg in segs {
+        if let Some(rel) = haystack[pos..].find(seg.as_str()) {
+            pos += rel + seg.len();
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn quote_matches_anchor(
+    corpus: &AuditCorpus,
+    tag: &'static str,
+    start_ln: usize,
+    end_ln: usize,
+    raw_quote: &str,
+) -> bool {
+    let Some(lines) = corpus.sections.get(tag) else {
+        return false;
+    };
+    if start_ln == 0 || start_ln > lines.len() || end_ln < start_ln {
+        return false;
+    }
+    let clamped_end = end_ln.min(lines.len());
+    let min_cited_len = lines[start_ln - 1..clamped_end]
+        .iter()
+        .filter_map(|l| {
+            let n = normalize_quote_text(strip_line_marker(l)).chars().count();
+            (n > 0).then_some(n)
+        })
+        .min()
+        .unwrap_or(10);
+
+    let normalized_full = normalize_quote_text(raw_quote);
+    let segs: Vec<String> = normalized_full
+        .split('\u{2026}')
+        .flat_map(|part| part.split("..."))
+        .map(normalize_quote_text)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        return false;
+    }
+    let total_chars: usize = segs.iter().map(|s| s.chars().count()).sum();
+    let required_chars = if min_cited_len >= 4 {
+        min_cited_len.clamp(4, 10)
+    } else {
+        min_cited_len
+    };
+    if required_chars == 0 || total_chars < required_chars {
+        return false;
+    }
+
+    let lo = start_ln.saturating_sub(2).max(1);
+    let hi = clamped_end.saturating_add(2).min(lines.len());
+    let window_raw = normalize_quote_text(&lines[lo - 1..hi].join(" "));
+    if ordered_segments_match(&window_raw, &segs) {
+        return true;
+    }
+    let window_stripped = normalize_quote_text(
+        &lines[lo - 1..hi]
+            .iter()
+            .map(|l| strip_line_marker(l))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    if ordered_segments_match(&window_stripped, &segs) {
+        return true;
+    }
+    let stripped_segs: Vec<String> = segs
+        .iter()
+        .map(|s| normalize_quote_text(strip_line_marker(s)))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let stripped_chars: usize = stripped_segs.iter().map(|s| s.chars().count()).sum();
+    stripped_chars >= required_chars && ordered_segments_match(&window_stripped, &stripped_segs)
+}
+
+fn section_has_verified_anchor(corpus: &AuditCorpus, lines: &[String]) -> bool {
+    let text = lines.join("\n");
+    let anchors = extract_anchors(&text);
+    if anchors.is_empty() {
+        return false;
+    }
+    let quotes = extract_quoted_snippets(&text);
+    if quotes.is_empty() {
+        return false;
+    }
+    for (a_start, a_end, tag, start_ln, end_ln) in anchors {
+        for (q_start, q_end, snippet) in &quotes {
+            let dist = if *q_start >= a_end {
+                q_start - a_end
+            } else if a_start >= *q_end {
+                a_start - q_end
+            } else {
+                0
+            };
+            if dist <= 500 && quote_matches_anchor(corpus, tag, start_ln, end_ln, snippet) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verify that `GAP`/`FAIL` verdicts with textual findings ground each non-empty finding section
+/// (`CRITICAL_ERRORS`, `GAPS`) in at least one valid `[SECTION:LINE]` anchor + verbatim quote
+/// from `corpus`. Skips `PASS`, `ABSTAIN`, empty corpora, and pure sub-check status demotions
+/// where both `CRITICAL_ERRORS` and `GAPS` are empty.
+pub fn verify_anchored_quotes(parsed: &ParsedRefereeOutput, corpus: &AuditCorpus) -> bool {
+    if corpus.is_empty() || !matches!(parsed.verdict, RefereeVerdict::Gap | RefereeVerdict::Fail) {
+        return true;
+    }
+    let has_critical = !is_empty_finding_field(&parsed.critical_lines);
+    let has_gaps = !is_empty_finding_field(&parsed.gap_lines);
+    if !has_critical && !has_gaps {
+        return true;
+    }
+    if has_critical && !section_has_verified_anchor(corpus, &parsed.critical_lines) {
+        return false;
+    }
+    if has_gaps && !section_has_verified_anchor(corpus, &parsed.gap_lines) {
+        return false;
+    }
+    true
 }
 
 /// Immutable snapshot of the card revision audited by a single blind referee pass.
@@ -1485,6 +2253,7 @@ pub struct PreparedRefereePass {
     pub snapshot: RefereeTargetSnapshot,
     pub precheck: PrecheckReport,
     pub prompt: String,
+    pub corpus: AuditCorpus,
 }
 
 /// Stage-1 result of preparing a blind referee pass.
@@ -1683,6 +2452,7 @@ pub fn record_manual_referee_pass(
             notes,
             recorded_at: Utc::now(),
             check_file_hashes: snapshot.check_file_hashes,
+            unanchored_quote: false,
         },
         snapshot.legacy_merkle_hash.as_deref(),
         Some(snapshot.statement_hash),
@@ -1738,6 +2508,7 @@ pub async fn prepare_referee_pass_with_diff_base(
             notes: notes.clone(),
             recorded_at: Utc::now(),
             check_file_hashes: snapshot.check_file_hashes.clone(),
+            unanchored_quote: false,
         };
         let recorded =
             persist_referee_record(&ws.root, &snapshot, rec, evidence_lock, false).await?;
@@ -1748,17 +2519,12 @@ pub async fn prepare_referee_pass_with_diff_base(
             recorded,
         });
     }
-    let prompt = compose_prompt_inner(
-        ws,
-        thread,
-        Some(claim),
-        PromptRole::Referee,
-        explicit_check_diff_base,
-    )?;
+    let (prompt, corpus) = compose_referee_packet(ws, thread, claim, explicit_check_diff_base)?;
     Ok(RefereePrep::Ready(PreparedRefereePass {
         snapshot,
         precheck,
         prompt,
+        corpus,
     }))
 }
 
@@ -1778,27 +2544,24 @@ pub async fn execute_prepared_referee_pass(
         cook_worker: true,
         system_prompt: None,
     };
-    let invoke_fut = invoke_referee_with_retry_streaming(
+    let invoke_res = invoke_referee_with_retry_streaming(
         opts.driver,
         &prepared.prompt,
         opts.ws_root,
         &invoke_opts,
+        Some(&prepared.corpus),
+        opts.step_timeout,
         opts.log_tx,
         opts.cancel_rx.clone(),
-    );
-    let invoke_res = match opts.step_timeout {
-        Some(dur) => match tokio::time::timeout(dur, invoke_fut).await {
-            Ok(res) => res,
-            Err(_) => bail!("referee step timed out"),
-        },
-        None => invoke_fut.await,
-    };
-    let (verdict, notes, inv) = match invoke_res {
+    )
+    .await;
+    let (verdict, notes, unanchored_quote, inv) = match invoke_res {
         Ok(RefereeInvokeResult::Parsed {
             verdict,
             notes,
+            unanchored_quote,
             invocation,
-        }) => (verdict, notes, invocation),
+        }) => (verdict, notes, unanchored_quote, invocation),
         Ok(RefereeInvokeResult::ParseFailed {
             raw_text,
             invocation,
@@ -1855,6 +2618,7 @@ pub async fn execute_prepared_referee_pass(
         notes: notes.clone(),
         recorded_at: Utc::now(),
         check_file_hashes: prepared.snapshot.check_file_hashes.clone(),
+        unanchored_quote,
     };
     let recorded = persist_referee_record(
         opts.ws_root,
@@ -2037,8 +2801,8 @@ mod tests {
         let ws = Workspace::load(dir.path()).unwrap();
         let rp = compose_prompt(&ws, "t2", Some("app"), PromptRole::Referee).unwrap();
         assert!(rp.contains("`py-check` (`checks/test_nonabelian.py`, falsification, UNRUN)"));
-        assert!(rp.contains("1 | def check():"));
-        assert!(rp.contains("2 |     assert 2 + 2 == 4"));
+        assert!(rp.contains("[CHK:2] def check():"));
+        assert!(rp.contains("[CHK:3]     assert 2 + 2 == 4"));
         assert!(rp.contains("`t1/base`"));
         assert!(rp.contains("[from thread `t1`] `alpha_c`"));
         assert!(rp.contains("T1-only cocycle normalization"));
@@ -2166,6 +2930,7 @@ mod tests {
         let RefereeInvokeResult::Parsed {
             verdict: v,
             notes,
+            unanchored_quote,
             invocation: inv,
         } = rt
             .block_on(invoke_referee_with_retry(
@@ -2179,6 +2944,7 @@ mod tests {
             panic!("expected Parsed after formatting retry");
         };
         assert_eq!(v, RefereeVerdict::Pass);
+        assert!(!unanchored_quote);
         assert!(notes.contains("Recovered on retry."));
         assert_eq!(inv.requests.len(), 2);
         assert_eq!(inv.requests[0].input_tokens, 400);
@@ -2238,6 +3004,7 @@ mod tests {
             notes: "Gaps: Check script is tautological.".into(),
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         });
         ev.record_referee_pass(RefereeRecord {
             verdict: RefereeVerdict::Gap,
@@ -2250,6 +3017,7 @@ mod tests {
             notes: "Gaps: Boundary case p=2 missing.".into(),
             recorded_at: Utc::now() + chrono::Duration::seconds(5),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         });
         ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -2707,6 +3475,7 @@ mod tests {
             notes: "Gaps: H1 needed justification.".into(),
             recorded_at: Utc::now() - chrono::Duration::seconds(5),
             check_file_hashes: snap_h1.check_file_hashes.clone(),
+            unanchored_quote: false,
         };
         let sum_h1 = rt
             .block_on(persist_referee_record(root, &snap_h1, rec_h1, None, true))
@@ -2863,5 +3632,336 @@ mod tests {
         let (v_dem, notes_dem) = parse_referee_output(pass_abst).unwrap();
         assert_eq!(v_dem, RefereeVerdict::Abstain);
         assert!(notes_dem.contains("Abstain reason:"));
+    }
+
+    #[test]
+    fn audit_corpus_and_quote_verifier_cover_all_sections_and_edge_cases() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_thread(root, "t2", "T2", "Q2", VerificationMode::Hybrid).unwrap();
+        crate::workspace::add_convention(
+            root,
+            "t1",
+            "alpha",
+            "$\\alpha$",
+            "Thread 1 normalization",
+            None,
+            None,
+        )
+        .unwrap();
+        crate::workspace::add_convention(
+            root,
+            "t2",
+            "beta",
+            "$\\beta$",
+            "Thread 2 normalization",
+            None,
+            None,
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/base.md"),
+            "+++\ntitle = \"Base\"\nconventions = [\"alpha\"]\n+++\n\n## Statement\n\nEvery positive integer satisfies $n \\ge 1$.\nSecond line of upstream statement.\n\n## Proof\n\nDirect.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t2/notes/ext_proof.tex"),
+            "\\begin{proof}\nBy induction on $n$, the base case holds.\n\\end{proof}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t2/checks/chk.py"),
+            "def test_it():\n    assert True\ntest_it()\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t2/cards/app.md"),
+            "+++\ntitle = \"App\"\ndeps = [\"t1/base\"]\nconventions = [\"beta\"]\nproof_file = \"notes/ext_proof.tex\"\n[[checks]]\nid = \"py1\"\nkind = \"falsification\"\npath = \"checks/chk.py\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nFirst line of inline proof.\nSecond line multiplying both sides by $n > 0$ yields $n^2 \\ge n$.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let (prompt, corpus) = compose_referee_packet(&ws, "t2", "app", None).unwrap();
+        assert!(prompt.contains("[S:1] For all $n \\ge 1$, $n^2 \\ge n$."));
+        assert!(prompt.contains("[P:2] Second line multiplying both sides by $n > 0$"));
+        assert!(prompt.contains("[PF:2] By induction on $n$, the base case holds."));
+        assert!(prompt.contains("[DEP:1]"));
+        assert!(prompt.contains("[DEP:2] Second line of upstream statement."));
+        assert!(prompt.contains("[CONV:1]"));
+        assert!(prompt.contains("[CONV:2]"));
+        assert!(prompt.contains("[CHK:3]     assert True"));
+        assert!(prompt.contains("oracle circularity"));
+        assert_eq!(corpus.section_lines("S").unwrap().len(), 1);
+        assert_eq!(corpus.section_lines("P").unwrap().len(), 2);
+        assert_eq!(corpus.section_lines("PF").unwrap().len(), 3);
+        assert_eq!(corpus.section_lines("DEP").unwrap().len(), 2);
+        assert_eq!(corpus.section_lines("CONV").unwrap().len(), 2);
+
+        // Valid anchored quote with exact match, ellipsis, en-dash range, and ±2 within-section tolerance
+        let ok_gap = parse_referee_output_detailed(
+            "```autocrank-verdict\nVERDICT: GAP\nGAPS: [P:1–2] \"First line ... multiplying both sides by $n > 0$\" misses $n=0$.\nSUMMARY: Gap.\n```",
+        )
+        .unwrap();
+        assert!(verify_anchored_quotes(&ok_gap, &corpus));
+
+        // Short real check line (`assert True`, 11 chars) matches CHK:3
+        let ok_chk = parse_referee_output_detailed(
+            "```autocrank-verdict\nVERDICT: GAP\nGAPS: [CHK:3] `assert True` is tautological.\nSUMMARY: Tautology.\n```",
+        )
+        .unwrap();
+        assert!(verify_anchored_quotes(&ok_chk, &corpus));
+
+        // Cross-section spoofing (`assert True` cited under [S:1]) is rejected
+        let spoof = parse_referee_output_detailed(
+            "```autocrank-verdict\nVERDICT: GAP\nGAPS: [S:1] \"assert True\" is wrong.\nSUMMARY: Spoof.\n```",
+        )
+        .unwrap();
+        assert!(!verify_anchored_quotes(&spoof, &corpus));
+
+        // Trivial short quote ("the" / "$n$") on a long line is rejected
+        let trivial = parse_referee_output_detailed(
+            "```autocrank-verdict\nVERDICT: GAP\nGAPS: [P:2] \"line\" is unclear.\nSUMMARY: Vague.\n```",
+        )
+        .unwrap();
+        assert!(!verify_anchored_quotes(&trivial, &corpus));
+
+        // Pure status-only demotion (CHECK_AUDIT: FAIL, CRITICAL_ERRORS/GAPS both none) is exempt
+        let status_only = parse_referee_output_detailed(
+            "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: FAIL\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Check needs work.\n```",
+        )
+        .unwrap();
+        assert_eq!(status_only.verdict, RefereeVerdict::Gap);
+        assert!(verify_anchored_quotes(&status_only, &corpus));
+
+        // PASS and ABSTAIN are exempt
+        let abst = parse_referee_output_detailed(
+            "```autocrank-verdict\nVERDICT: ABSTAIN\nABSTAIN_REASON: External table missing.\nSUMMARY: Abstain.\n```",
+        )
+        .unwrap();
+        assert!(verify_anchored_quotes(&abst, &corpus));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quote_retry_repairs_blocks_downgrades_preserves_call1_and_shares_retry_budget() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nMultiplying both sides of $n \\ge 1$ by $n > 0$ gives $n^2 \\ge n$.\n",
+        )
+        .unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let (prompt, corpus) = compose_referee_packet(&ws, "t1", "c1", None).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let opts = InvokeOptions {
+            role: DriverRole::Referee,
+            model: None,
+            effort: Some(EffortLevel::High),
+            no_session_persistence: false,
+            cook_worker: false,
+            system_prompt: None,
+        };
+        let mk_drv = |name: &str, body: &str| -> DriverConfig {
+            let p = root.join(name);
+            fs::write(&p, body).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            DriverConfig::Cli {
+                cmd: vec![p.to_string_lossy().to_string()],
+                stdin_prompt: true,
+                model_family: None,
+            }
+        };
+
+        // 1. Unanchored GAP -> quote_retry supplies verified anchor+quote -> accepted cleanly
+        let s1 = root.join("s1.txt");
+        let p2_dump = root.join("s1_retry_prompt.txt");
+        let drv1 = mk_drv(
+            "drv1.sh",
+            &format!(
+                "#!/bin/sh\nif [ ! -f \"{s}\" ]; then\n  cat >/dev/null\n  echo 1 > \"{s}\"\n  printf 'VERDICT: GAP\\nGAPS: Missing sign justification.\\nSUMMARY: Gap.\\n'\nelse\n  cat > \"{dump}\"\n  printf 'VERDICT: GAP\\nGAPS: [P:1] \"Multiplying both sides of $n \\\\ge 1$\" misses sign.\\nSUMMARY: Anchored gap.\\n'\nfi\n",
+                s = s1.display(),
+                dump = p2_dump.display(),
+            ),
+        );
+        let RefereeInvokeResult::Parsed {
+            verdict: v1,
+            notes: n1,
+            unanchored_quote: u1,
+            invocation: inv1,
+        } = rt
+            .block_on(invoke_referee_with_retry_streaming(
+                &drv1,
+                &prompt,
+                root,
+                &opts,
+                Some(&corpus),
+                Some(Duration::from_secs(30)),
+                None,
+                None,
+            ))
+            .unwrap()
+        else {
+            panic!("expected Parsed");
+        };
+        assert_eq!(v1, RefereeVerdict::Gap);
+        assert!(!u1, "repaired anchored GAP must clear unanchored_quote");
+        assert!(n1.contains("Anchored gap."));
+        assert!(inv1.policy_flags.contains(&"quote_retry".to_string()));
+        assert!(
+            fs::read_to_string(&p2_dump)
+                .unwrap()
+                .contains("[P:1] Multiplying both sides")
+        );
+
+        // 2. Unanchored GAP -> quote_retry attempts downgrade to PASS -> blocked, falls back to Call #1 GAP
+        let s2 = root.join("s2.txt");
+        let drv2 = mk_drv(
+            "drv2.sh",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{s}\" ]; then\n  echo 1 > \"{s}\"\n  printf 'VERDICT: GAP\\nGAPS: Unanchored gap finding.\\nSUMMARY: Call 1 gap.\\n'\nelse\n  printf 'VERDICT: PASS\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Actually fine.\\n'\nfi\n",
+                s = s2.display(),
+            ),
+        );
+        let RefereeInvokeResult::Parsed {
+            verdict: v2,
+            notes: n2,
+            unanchored_quote: u2,
+            invocation: inv2,
+        } = rt
+            .block_on(invoke_referee_with_retry_streaming(
+                &drv2,
+                &prompt,
+                root,
+                &opts,
+                Some(&corpus),
+                Some(Duration::from_secs(30)),
+                None,
+                None,
+            ))
+            .unwrap()
+        else {
+            panic!("expected Parsed");
+        };
+        assert_eq!(v2, RefereeVerdict::Gap);
+        assert!(u2);
+        assert!(n2.contains("Call 1 gap."));
+        assert!(
+            inv2.policy_flags
+                .contains(&"quote_retry_downgrade_blocked".to_string())
+        );
+
+        // 3. Unanchored FAIL -> quote_retry attempts downgrade to ABSTAIN -> blocked, keeps Call #1 FAIL
+        let s3 = root.join("s3.txt");
+        let drv3 = mk_drv(
+            "drv3.sh",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{s}\" ]; then\n  echo 1 > \"{s}\"\n  printf 'VERDICT: FAIL\\nCRITICAL_ERRORS: Unanchored counterexample.\\nSUMMARY: Call 1 fail.\\n'\nelse\n  printf 'VERDICT: ABSTAIN\\nABSTAIN_REASON: Not sure.\\nSUMMARY: Downgraded.\\n'\nfi\n",
+                s = s3.display(),
+            ),
+        );
+        let RefereeInvokeResult::Parsed {
+            verdict: v3,
+            unanchored_quote: u3,
+            invocation: inv3,
+            ..
+        } = rt
+            .block_on(invoke_referee_with_retry_streaming(
+                &drv3,
+                &prompt,
+                root,
+                &opts,
+                Some(&corpus),
+                Some(Duration::from_secs(30)),
+                None,
+                None,
+            ))
+            .unwrap()
+        else {
+            panic!("expected Parsed");
+        };
+        assert_eq!(v3, RefereeVerdict::Fail);
+        assert!(u3);
+        assert!(
+            inv3.policy_flags
+                .contains(&"quote_retry_downgrade_blocked".to_string())
+        );
+
+        // 4. Unanchored GAP -> quote_retry errors out -> preserves Call #1 GAP with unanchored_quote = true
+        let s4 = root.join("s4.txt");
+        let drv4 = mk_drv(
+            "drv4.sh",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{s}\" ]; then\n  echo 1 > \"{s}\"\n  printf 'VERDICT: GAP\\nGAPS: Missing lemma.\\nSUMMARY: Call 1 preserved.\\n'\nelse\n  echo 'provider error' >&2\n  exit 1\nfi\n",
+                s = s4.display(),
+            ),
+        );
+        let RefereeInvokeResult::Parsed {
+            verdict: v4,
+            notes: n4,
+            unanchored_quote: u4,
+            invocation: inv4,
+        } = rt
+            .block_on(invoke_referee_with_retry_streaming(
+                &drv4,
+                &prompt,
+                root,
+                &opts,
+                Some(&corpus),
+                Some(Duration::from_secs(30)),
+                None,
+                None,
+            ))
+            .unwrap()
+        else {
+            panic!("expected Parsed");
+        };
+        assert_eq!(v4, RefereeVerdict::Gap);
+        assert!(u4);
+        assert!(n4.contains("Call 1 preserved."));
+        assert!(
+            inv4.policy_flags
+                .contains(&"quote_retry_fallback".to_string())
+        );
+
+        // 5. Shared 1-retry budget: Call #1 unparseable -> parse_retry returns unanchored GAP -> NO 3rd call!
+        let s5 = root.join("s5_count.txt");
+        let drv5 = mk_drv(
+            "drv5.sh",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{s}\"\nCNT=$(wc -l < \"{s}\")\nif [ \"$CNT\" -eq 1 ]; then\n  echo 'No structured block.'\nelse\n  printf 'VERDICT: GAP\\nGAPS: Unanchored after parse retry.\\nSUMMARY: Call 2.\\n'\nfi\n",
+                s = s5.display(),
+            ),
+        );
+        let RefereeInvokeResult::Parsed {
+            verdict: v5,
+            unanchored_quote: u5,
+            invocation: inv5,
+            ..
+        } = rt
+            .block_on(invoke_referee_with_retry_streaming(
+                &drv5,
+                &prompt,
+                root,
+                &opts,
+                Some(&corpus),
+                Some(Duration::from_secs(30)),
+                None,
+                None,
+            ))
+            .unwrap()
+        else {
+            panic!("expected Parsed");
+        };
+        assert_eq!(v5, RefereeVerdict::Gap);
+        assert!(u5);
+        assert_eq!(fs::read_to_string(&s5).unwrap().lines().count(), 2);
+        assert!(inv5.policy_flags.contains(&"parse_retry".to_string()));
+        assert!(!inv5.policy_flags.contains(&"quote_retry".to_string()));
     }
 }

@@ -367,19 +367,25 @@ The referee MUST run in a fresh zero-history process or subagent and see ONLY th
      `autocrank referee run <thread> <claim> --driver <driver>` (this spawns a fresh zero-history subprocess).
    - **Harness-native (Claude Code / OpenAI Codex / Antigravity without separate CLI):**
      a. Generate the blind prompt packet (automatically strips unhashed `## Notes` and route history,
-        and inlines bound check script sources with line numbers plus cross-thread upstream conventions):
+        tags every auditable line with section anchors `[S:N]`, `[P:N]`, `[PF:N]`, `[DEP:N]`,
+        `[CONV:N]`, `[EX:N]`, `[CHK:N]`, `[DIFF:N]`, and inlines bound check scripts plus cross-thread
+        upstream conventions):
         `autocrank prompt referee <thread> <card>`
      b. Spawn a **fresh, zero-history, read-only subagent** and paste the ENTIRE prompt packet inline
         into the subagent's initial prompt. Explicitly forbid tool calls: tell the subagent that all
-        relevant statements, proofs, conventions, excerpts, and numbered check scripts are already
+        relevant statements, proofs, conventions, excerpts, and anchored check scripts are already
         inlined, so it MUST complete the audit in a single turn with zero tool calls and end with the
-        fenced `autocrank-verdict` block (including `PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE`,
-        `CRITICAL_ERRORS`, `GAPS`, `UNUSED_HYPOTHESES`, and `SUMMARY`). Do not give it our scratch
+        fenced `autocrank-verdict` block (including `VERDICT: PASS | GAP | FAIL | ABSTAIN`,
+        `PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE`, `CRITICAL_ERRORS`, `GAPS`, `ABSTAIN_REASON`,
+        `UNUSED_HYPOTHESES`, and `SUMMARY`). Require every finding in `CRITICAL_ERRORS` and `GAPS` to
+        cite its `[SECTION:LINE]` anchor and a verbatim `"quoted snippet"` from the packet, and audit
+        check scripts for oracle circularity or degenerate/hardcoded inputs. Do not give it our scratch
         notes or chat history.
      c. Pipe the subagent's verdict output directly into:
         `autocrank referee record <thread> <card> --reviewer "<model-or-harness>"`
 3. Never rewrite the proof inside the referee step. If the verdict is `GAP` or `FAIL`, present the
-   concrete defects so the author or a separate development turn can address them.
+   concrete defects so the author or a separate development turn can address them. If the verdict is
+   `ABSTAIN`, pause for human review of the missing definition, excerpt, or external computation.
 "#
 }
 

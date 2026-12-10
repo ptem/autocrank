@@ -2542,7 +2542,7 @@ mod tests {
         std::fs::write(
             &ref_gap,
             format!(
-                "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{rc}\"\nprintf 'VERDICT: GAP\\nPROOF_AUDIT: FAIL\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: Still missing step.\\nSUMMARY: Gap.\\n'\n",
+                "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{rc}\"\nprintf 'VERDICT: GAP\\nPROOF_AUDIT: FAIL\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: [P:1] \"State B proof by direct definition.\" still missing step.\\nSUMMARY: Gap.\\n'\n",
                 rc = ref_counter.display()
             ),
         )
@@ -2701,7 +2701,7 @@ mod tests {
         write_exe(
             &so_gap,
             &format!(
-                "#!/bin/sh\ncat > \"{}\"\necho 1 >> \"{}\"\nprintf 'VERDICT: GAP\\nPROOF_AUDIT: GAP\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: Edge case missing.\\nSUMMARY: Second opinion caught gap.\\n'\n",
+                "#!/bin/sh\ncat > \"{}\"\necho 1 >> \"{}\"\nprintf 'VERDICT: GAP\\nPROOF_AUDIT: GAP\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: [P:1] \"multiplying both sides by $n > 0$\" misses edge case.\\nSUMMARY: Second opinion caught gap.\\n'\n",
                 so_prompt_dump.display(),
                 so_called.display()
             ),
@@ -2782,6 +2782,7 @@ mod tests {
                 notes: "Gaps: legacy gap.".into(),
                 recorded_at: Utc::now() - chrono::Duration::seconds(60),
                 check_file_hashes: BTreeMap::new(),
+                unanchored_quote: false,
             }),
             ..Default::default()
         };

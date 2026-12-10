@@ -3623,6 +3623,7 @@ EOF
             notes: "Clean.".into(),
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         });
         ws0.save_evidence("t1", "c1", &br_ev).unwrap();
         run_git_raw(root, &["add", ".evidence"]).await.unwrap();
@@ -3689,6 +3690,7 @@ EOF
             notes: "Gaps: prior gap.".into(),
             recorded_at: Utc::now() - chrono::Duration::seconds(30),
             check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
         });
         ws0.save_evidence("t1", "c1", &ev).unwrap();
 

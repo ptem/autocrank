@@ -194,6 +194,7 @@ mod tests {
                     notes: "ok".into(),
                     recorded_at: Utc::now(),
                     check_file_hashes: Default::default(),
+                    unanchored_quote: false,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: good_hash,
@@ -221,6 +222,7 @@ mod tests {
                     notes: "counterexample".into(),
                     recorded_at: Utc::now(),
                     check_file_hashes: Default::default(),
+                    unanchored_quote: false,
                 }),
                 ..Default::default()
             },

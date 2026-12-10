@@ -977,11 +977,16 @@ pub fn render_claim_panes(
                     RefereeVerdict::Gap | RefereeVerdict::Abstain => "warning",
                     RefereeVerdict::Fail => "error",
                 };
+                let unanch = if p.unanchored_quote {
+                    r#" &middot; <span class="rr-status-inline warning" title="Referee finding lacked a verified line anchor and verbatim quote from the blind packet">unanchored quote</span>"#
+                } else {
+                    ""
+                };
                 ref_html.push_str(&format!(
                     r#"<div class="rr-subform">
   <div class="rr-verdict-head">
     <span class="rr-status-inline {p_cls}"><span class="rr-dot {p_cls}"></span>Pass #{n}: {v}</span>
-    <span class="small muted">{meta}</span>
+    <span class="small muted">{meta}{unanch}</span>
   </div>
   <div class="rr-verdict-notes">{notes}</div>
 </div>"#,
@@ -992,10 +997,15 @@ pub fn render_claim_panes(
                 ));
             }
         } else {
+            let unanch = if r.unanchored_quote {
+                r#" &middot; <span class="rr-status-inline warning" title="Referee finding lacked a verified line anchor and verbatim quote from the blind packet">unanchored quote</span>"#
+            } else {
+                ""
+            };
             ref_html.push_str(&format!(
                 r#"<div class="rr-verdict-head">
   <span class="rr-status-inline {v_cls}"><span class="rr-dot {v_cls}"></span>{verdict_heading}</span>
-  <span class="small muted">{}</span>
+  <span class="small muted">{}{unanch}</span>
 </div>
 <div class="rr-verdict-notes">{}</div>"#,
                 escape_html(&r.meta_summary()),

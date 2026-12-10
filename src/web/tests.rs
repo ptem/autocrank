@@ -299,6 +299,7 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
                     notes: "ok".into(),
                     recorded_at: chrono::Utc::now(),
                     check_file_hashes: std::collections::BTreeMap::new(),
+                    unanchored_quote: false,
                 }),
                 ..Default::default()
             },
@@ -1914,6 +1915,7 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
                 notes: "Summary line.\nGaps: (1) Descent modulo Delta_L is unproved.\nUnused hypotheses: none.".into(),
                 recorded_at: chrono::Utc::now(),
                 check_file_hashes: std::collections::BTreeMap::new(),
+                unanchored_quote: false,
             }),
             ..Default::default()
         },
@@ -1934,6 +1936,7 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
                 notes: "Deterministic pre-check blocked referee run before invoking LLM:\n- [HANDWAVE_PHRASE] Proof uses \"by a standard argument\".".into(),
                 recorded_at: chrono::Utc::now(),
                 check_file_hashes: std::collections::BTreeMap::new(),
+                unanchored_quote: false,
             }),
             ..Default::default()
         },
@@ -2129,6 +2132,7 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
                 notes: "Critical errors: Counterexample at n=2.".into(),
                 recorded_at: chrono::Utc::now(),
                 check_file_hashes: std::collections::BTreeMap::new(),
+                unanchored_quote: false,
             }),
             ..Default::default()
         },
@@ -2335,6 +2339,7 @@ async fn second_opinion_multi_verdict_and_effort_settings_render() {
         notes: "Initial pass clean.".into(),
         recorded_at: t0,
         check_file_hashes: std::collections::BTreeMap::new(),
+        unanchored_quote: false,
     });
     ev.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Gap,
@@ -2347,6 +2352,7 @@ async fn second_opinion_multi_verdict_and_effort_settings_render() {
         notes: "Gaps: Boundary case p=2 omitted.".into(),
         recorded_at: t0 + chrono::Duration::seconds(5),
         check_file_hashes: std::collections::BTreeMap::new(),
+        unanchored_quote: false,
     });
     ws.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -2439,6 +2445,7 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
         notes: "Verified.".into(),
         recorded_at: chrono::Utc::now(),
         check_file_hashes: std::collections::BTreeMap::new(),
+        unanchored_quote: false,
     });
     ws.save_evidence("t1", "c1", &ev1).unwrap();
 
@@ -2454,6 +2461,7 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
         notes: "Missing edge case.".into(),
         recorded_at: chrono::Utc::now(),
         check_file_hashes: std::collections::BTreeMap::new(),
+        unanchored_quote: false,
     });
     ws.save_evidence("t2", "c2", &ev2).unwrap();
 
@@ -2768,6 +2776,7 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
         recorded_at: chrono::Utc::now(),
         notes: "PASS".into(),
         check_file_hashes: BTreeMap::new(),
+        unanchored_quote: false,
     });
     fs::create_dir_all(root.join(".evidence/t1")).unwrap();
     fs::write(
@@ -4050,6 +4059,7 @@ provenance = "abstract_only"
                     notes: "ok".into(),
                     recorded_at: chrono::Utc::now(),
                     check_file_hashes: std::collections::BTreeMap::new(),
+                    unanchored_quote: false,
                 }),
                 ..Default::default()
             },
@@ -4300,6 +4310,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         notes: "Gaps: old gap.".into(),
         recorded_at: t0,
         check_file_hashes: BTreeMap::new(),
+        unanchored_quote: false,
     });
     ev.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Pass,
@@ -4312,6 +4323,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         notes: "Clean.".into(),
         recorded_at: t0 + chrono::Duration::seconds(10),
         check_file_hashes: BTreeMap::new(),
+        unanchored_quote: false,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -4353,6 +4365,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         notes: "Confirmed.".into(),
         recorded_at: t0 + chrono::Duration::seconds(20),
         check_file_hashes: BTreeMap::new(),
+        unanchored_quote: false,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -4385,6 +4398,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         notes: "Ok A.".into(),
         recorded_at: t0,
         check_file_hashes: BTreeMap::new(),
+        unanchored_quote: false,
     });
     ev_unk.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Pass,
@@ -4397,6 +4411,7 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         notes: "Ok B.".into(),
         recorded_at: t0 + chrono::Duration::seconds(5),
         check_file_hashes: BTreeMap::new(),
+        unanchored_quote: false,
     });
     ws0.save_evidence("t1", "c1", &ev_unk).unwrap();
     let r3 = app
@@ -4479,6 +4494,7 @@ async fn verify_blocks_empty_note_on_abstain_and_surfaces_abstain_across_views()
         notes: "Abstain reason: External table not inlined.".into(),
         recorded_at: chrono::Utc::now(),
         check_file_hashes: BTreeMap::new(),
+        unanchored_quote: false,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -4593,9 +4609,41 @@ async fn verify_blocks_empty_note_on_abstain_and_surfaces_abstain_across_views()
         .unwrap();
     assert_eq!(r_ok.status(), StatusCode::SEE_OTHER);
     let saved = Workspace::load(root).unwrap().load_evidence("t1", "c1");
-    let hs = saved.human_signoff.unwrap();
+    let hs = saved.human_signoff.as_ref().unwrap();
     assert!(
         hs.had_override_warnings
             .contains(&"referee abstained on current hash".to_string())
     );
+
+    // 5. Workbench Audit tab surfaces subtle `unanchored quote` indicator when a pass lacked verified quotes.
+    let mut ev_unanch = saved;
+    if let Some(ref mut r) = ev_unanch.referee {
+        r.verdict = RefereeVerdict::Gap;
+        r.unanchored_quote = true;
+    }
+    ev_unanch.referee_passes.clear();
+    Workspace::load(root)
+        .unwrap()
+        .save_evidence("t1", "c1", &ev_unanch)
+        .unwrap();
+    let app2 = build_router(state);
+    let unanch_html = String::from_utf8(
+        app2.oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(unanch_html.contains("unanchored quote"));
 }
