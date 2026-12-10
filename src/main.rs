@@ -206,7 +206,7 @@ enum Commands {
     },
     /// Export a self-contained prompt packet for HITL paste or piping into an agent CLI
     Prompt {
-        /// Role: scout | falsify | develop | fix | referee
+        /// Role: context | scout | falsify | develop | fix | referee
         role: String,
         thread: String,
         claim: Option<String>,
@@ -1592,6 +1592,8 @@ async fn main() -> Result<()> {
                 );
             }
             println!("\nMath, PDF, & VCS tools:");
+            let mut missing_tools: std::collections::BTreeSet<&str> =
+                std::collections::BTreeSet::new();
             for bin in [
                 "git",
                 "pdftotext",
@@ -1607,12 +1609,16 @@ async fn main() -> Result<()> {
             ] {
                 match find_executable(bin) {
                     Some(p) => println!("  [ok]      {bin:<12} -> {}", p.display()),
-                    None => println!("  [missing] {bin:<12}"),
+                    None => {
+                        println!("  [missing] {bin:<12}");
+                        missing_tools.insert(bin);
+                    }
                 }
             }
             let (rec_dev, rec_ref) = detect_default_drivers();
             println!("\nRecommended drivers on this machine: dev=`{rec_dev}`, referee=`{rec_ref}`");
 
+            let mut has_nix_flake = false;
             if let Ok(root) = resolve_root(cli.root.clone())
                 && let Ok(ws) = Workspace::load(&root)
                 && let Ok(drivers) = load_drivers(&root)
@@ -1688,6 +1694,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 if root.join("flake.nix").is_file() && find_executable("nix").is_some() {
+                    has_nix_flake = true;
                     let missing_runners: Vec<String> = ws
                         .config
                         .runners
@@ -1713,6 +1720,17 @@ async fn main() -> Result<()> {
                             );
                         }
                     }
+                }
+            }
+            let install_hints = format_doctor_install_hints(
+                &missing_tools,
+                cfg!(target_os = "macos"),
+                has_nix_flake,
+            );
+            if !install_hints.is_empty() {
+                println!("\nInstall hints (only install the tools your project needs):");
+                for hint in install_hints {
+                    println!("  {hint}");
                 }
             }
         }
@@ -2714,4 +2732,139 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn format_doctor_install_hints(
+    missing: &std::collections::BTreeSet<&str>,
+    is_macos: bool,
+    has_nix_flake: bool,
+) -> Vec<String> {
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    if has_nix_flake {
+        return vec![
+            "Nix flake detected: add optional tools to `tools = [ ... ]` in `flake.nix`, then run `direnv allow` or `nix develop`."
+                .to_string(),
+        ];
+    }
+    let mut hints = Vec::new();
+    if missing.contains("git") {
+        hints.push(if is_macos {
+            "Git (required):             xcode-select --install   # or: brew install git".into()
+        } else {
+            "Git (required):             sudo apt install git".into()
+        });
+    }
+    if missing.contains("pdftotext") || missing.contains("pdftoppm") {
+        hints.push(if is_macos {
+            "PDF search/render (rec.):   brew install poppler".into()
+        } else {
+            "PDF search/render (rec.):   sudo apt install poppler-utils   # dnf: poppler-utils | pacman: poppler".into()
+        });
+    }
+    if missing.contains("python3") {
+        hints.push(if is_macos {
+            "Python checks (optional):   brew install python".into()
+        } else {
+            "Python checks (optional):   sudo apt install python3".into()
+        });
+    }
+    if missing.contains("lean") || missing.contains("lake") || missing.contains("leanchecker") {
+        hints.push(if is_macos {
+            "Lean 4 (optional):          brew install elan-init   # or: curl https://elan.lean-lang.org/elan-init.sh -sSf | sh".into()
+        } else {
+            "Lean 4 (optional):          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh".into()
+        });
+    }
+    if missing.contains("gp") {
+        hints.push(if is_macos {
+            "PARI/GP (optional):         brew install pari".into()
+        } else {
+            "PARI/GP (optional):         sudo apt install pari-gp".into()
+        });
+    }
+    if missing.contains("sage") {
+        hints.push(if is_macos {
+            "SageMath (optional):        brew install --cask sage".into()
+        } else {
+            "SageMath (optional):        conda create -n sage -c conda-forge sage   # (not in Ubuntu 24.04 apt; or use Nix)".into()
+        });
+    }
+    if missing.contains("pdflatex") {
+        hints.push(if is_macos {
+            "LaTeX PDFs (optional):      brew install --cask basictex".into()
+        } else {
+            "LaTeX PDFs (optional):      sudo apt install texlive-latex-base".into()
+        });
+    }
+    if missing.contains("typst") {
+        hints.push(if is_macos {
+            "Typst PDFs (optional):      brew install typst".into()
+        } else {
+            "Typst PDFs (optional):      snap install typst   # or: cargo install --locked typst-cli".into()
+        });
+    }
+    hints
+}
+
+#[cfg(test)]
+mod doctor_tests {
+    use super::format_doctor_install_hints;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn doctor_hints_group_tools_accurately_per_os_and_defer_on_nix_flake() {
+        let missing: BTreeSet<&str> = [
+            "pdftotext",
+            "pdftoppm",
+            "lean",
+            "lake",
+            "leanchecker",
+            "gp",
+            "sage",
+            "pdflatex",
+            "typst",
+        ]
+        .into_iter()
+        .collect();
+
+        let mac = format_doctor_install_hints(&missing, true, false);
+        assert_eq!(
+            mac.iter().filter(|h| h.contains("poppler")).count(),
+            1,
+            "pdftotext + pdftoppm should group into one poppler hint"
+        );
+        assert_eq!(
+            mac.iter().filter(|h| h.contains("elan")).count(),
+            1,
+            "lean + lake + leanchecker should group into one elan hint"
+        );
+        assert!(mac.iter().any(|h| h.contains("brew install --cask sage")));
+        assert!(
+            mac.iter()
+                .any(|h| h.contains("brew install --cask basictex"))
+        );
+        assert!(mac.iter().any(|h| h.contains("brew install pari")));
+
+        let linux = format_doctor_install_hints(&missing, false, false);
+        assert!(
+            linux
+                .iter()
+                .any(|h| h.contains("apt install poppler-utils"))
+        );
+        assert!(linux.iter().any(|h| h.contains("apt install pari-gp")));
+        assert!(
+            !linux.iter().any(|h| h.contains("apt install sagemath")),
+            "sagemath is removed from Ubuntu 24.04 apt"
+        );
+        assert!(
+            !linux.iter().any(|h| h.contains("apt install typst")),
+            "typst is not in Ubuntu 24.04 apt"
+        );
+
+        let nix = format_doctor_install_hints(&missing, false, true);
+        assert_eq!(nix.len(), 1);
+        assert!(nix[0].contains("flake.nix"));
+    }
 }
