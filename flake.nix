@@ -59,7 +59,9 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
           };
-          # Tests that spawn git or bind sockets work cleanly in the Nix build sandbox.
+          # Tests that spawn git or bind localhost sockets (e.g. `autocrank serve --port 0`)
+          # require Darwin local loopback access in the Nix macOS sandbox.
+          __darwinAllowLocalNetworking = true;
           nativeBuildInputs = [ pkgs.git ];
         };
         default = autocrank;
@@ -71,7 +73,7 @@
           nativeBuildInputs = [ pkgs.rustfmt ];
         } ''
           cd ${self}
-          rustfmt --edition 2024 --check src/*.rs src/web/*.rs tests/*.rs
+          rustfmt --edition 2024 --check src/*.rs src/web/*.rs src/web/views/*.rs src/web/handlers/*.rs tests/*.rs
           mkdir -p $out
         '';
         clippy = pkgs.rustPlatform.buildRustPackage {
