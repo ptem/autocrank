@@ -3,7 +3,8 @@ use crate::model::*;
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
@@ -11,22 +12,335 @@ use tokio::process::Command;
 
 const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
 
+/// Validate that a Lean identifier (`target` or `module`) is a non-empty dot-separated path of
+/// ordinary identifier segments with zero whitespace, newlines, quotes, or comment delimiters.
+pub fn validate_lean_ident(raw: &str, field: &str) -> Result<()> {
+    if raw.is_empty() {
+        bail!("invalid Lean {field} ``: must not be empty");
+    }
+    for seg in raw.split('.') {
+        if seg.is_empty() {
+            bail!("invalid Lean {field} `{raw}`: empty identifier segment");
+        }
+        let mut chars = seg.chars();
+        let first = chars.next().unwrap();
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            bail!("invalid Lean {field} `{raw}`: segment `{seg}` must start with a letter or `_`");
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'') {
+            bail!("invalid Lean {field} `{raw}`: segment `{seg}` contains disallowed characters");
+        }
+    }
+    Ok(())
+}
+
+fn is_lake_binary(bin: &str) -> bool {
+    Path::new(bin)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|n| n == "lake" || n == "lake.exe")
+}
+
+/// Verify that a Lake `module` name (e.g. `Kott5.Lemma8`) matches the tail path of `check_path`
+/// (e.g. `.../Kott5/Lemma8.lean`) so a card cannot bind `path = "formal/Clean.lean"` while checking
+/// an unrelated `module = "Evil"`.
+fn module_matches_check_path(module: &str, check_path: &Path) -> bool {
+    let mod_segs: Vec<&str> = module.split('.').collect();
+    if mod_segs.is_empty() {
+        return false;
+    }
+    let path_comps: Vec<String> = check_path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+    if path_comps.len() < mod_segs.len() {
+        return false;
+    }
+    let tail = &path_comps[path_comps.len() - mod_segs.len()..];
+    for (i, seg) in mod_segs.iter().enumerate() {
+        if i + 1 == mod_segs.len() {
+            if tail[i] != format!("{seg}.lean") {
+                return false;
+            }
+        } else if tail[i] != *seg {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strip Lean `-- ...` line comments and nested `/- ... -/` block comments (preserving string
+/// literals) so explanatory comments mentioning `skipKernelTC` do not trigger false positives.
+fn strip_lean_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                out.push(' ');
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i] as char);
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_toml_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut cut = line.len();
+        for (idx, ch) in line.char_indices() {
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+            } else if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                }
+            } else if ch == '"' {
+                in_double = true;
+            } else if ch == '\'' {
+                in_single = true;
+            } else if ch == '#' {
+                cut = idx;
+                break;
+            }
+        }
+        out.push_str(&line[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
+fn check_lean_text_for_bypass(
+    label: &str,
+    cleaned: &str,
+    enforce_kernel_tc: bool,
+) -> Option<String> {
+    if enforce_kernel_tc {
+        if cleaned.contains("skipKernelTC") {
+            return Some(format!(
+                "`{label}` contains forbidden `skipKernelTC` option (enable `fresh_checker = true` via `leanchecker --fresh` or remove `skipKernelTC`)"
+            ));
+        }
+        if cleaned.contains("addDeclWithoutChecking") {
+            return Some(format!(
+                "`{label}` contains forbidden `addDeclWithoutChecking` call"
+            ));
+        }
+    }
+    // Always guard against syntax/macro/elab hijacking of `#print axioms` or `#check`
+    // (even `leanchecker --fresh` replays `.olean` terms without auditing user `#print` macros).
+    let has_syntax_hijack = (cleaned.contains("\"#print\"")
+        || cleaned.contains("\"#check\"")
+        || cleaned.contains("print axioms"))
+        && (cleaned.contains("macro") || cleaned.contains("elab") || cleaned.contains("syntax"));
+    if has_syntax_hijack {
+        return Some(format!(
+            "`{label}` defines a `macro`/`elab`/`syntax` referencing `#print`/`#check` (disallowed on verified targets)"
+        ));
+    }
+    None
+}
+
+fn collect_local_lean_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) {
+    if out.len() >= max_files {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        if out.len() >= max_files {
+            break;
+        }
+        let name = p.file_name().and_then(OsStr::to_str).unwrap_or("");
+        if p.is_dir() {
+            if matches!(
+                name,
+                ".lake" | ".git" | "target" | "build" | ".autocrank-worktrees" | ".direnv"
+            ) {
+                continue;
+            }
+            collect_local_lean_files(&p, out, max_files);
+        } else if p.extension().and_then(OsStr::to_str) == Some("lean") {
+            out.push(p);
+        }
+    }
+}
+
+fn scan_lean_sources_for_bypass(
+    check_path: &Path,
+    workdir: &Path,
+    fresh_checker: bool,
+    is_module_mode: bool,
+) -> Option<String> {
+    let enforce_kernel_tc = !fresh_checker;
+    let mut files_to_scan: Vec<PathBuf> = vec![check_path.to_path_buf()];
+    let has_lakefile =
+        workdir.join("lakefile.toml").is_file() || workdir.join("lakefile.lean").is_file();
+    if is_module_mode || has_lakefile {
+        collect_local_lean_files(workdir, &mut files_to_scan, 512);
+    }
+    files_to_scan.sort();
+    files_to_scan.dedup();
+    for p in &files_to_scan {
+        if let Ok(raw) = std::fs::read_to_string(p) {
+            let cleaned = strip_lean_comments(&raw);
+            let lbl = p
+                .strip_prefix(workdir)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .to_string();
+            if let Some(reason) = check_lean_text_for_bypass(&lbl, &cleaned, enforce_kernel_tc) {
+                return Some(reason);
+            }
+        }
+    }
+    if enforce_kernel_tc {
+        let lf_toml = workdir.join("lakefile.toml");
+        if lf_toml.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&lf_toml)
+        {
+            let cleaned = strip_toml_comments(&raw);
+            if cleaned.contains("skipKernelTC") {
+                return Some("`lakefile.toml` enables forbidden `skipKernelTC` Lean option".into());
+            }
+        }
+        let lf_lean = workdir.join("lakefile.lean");
+        if lf_lean.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&lf_lean)
+        {
+            let cleaned = strip_lean_comments(&raw);
+            if cleaned.contains("skipKernelTC") {
+                return Some("`lakefile.lean` enables forbidden `skipKernelTC` Lean option".into());
+            }
+        }
+    }
+    None
+}
+
+fn generate_lean_nonce() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_ok() {
+        hex::encode(bytes)
+    } else {
+        format!(
+            "{:x}{:x}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            std::process::id()
+        )
+    }
+}
+
+/// Slice stdout strictly between `sig_sentinel` and `ax_sentinel` (for `#check`), and strictly
+/// after `ax_sentinel` (for `#print axioms`), so user `#eval IO.println` calls earlier in the
+/// `.lean` file cannot forge either signature or axiom lines.
+fn slice_lean_sentinel_regions<'a>(
+    stdout: &'a str,
+    sig_sentinel: &str,
+    ax_sentinel: &str,
+) -> Result<(String, String)> {
+    let lines: Vec<&'a str> = stdout.lines().collect();
+    let sig_idx = lines
+        .iter()
+        .position(|l| l.trim() == sig_sentinel)
+        .ok_or_else(|| {
+            anyhow!(
+                "Lean stdout missing signature verification sentinel `{sig_sentinel}` (incomplete elaboration or stdout tampering)"
+            )
+        })?;
+    let ax_rel = lines[sig_idx + 1..]
+        .iter()
+        .position(|l| l.trim() == ax_sentinel)
+        .ok_or_else(|| {
+            anyhow!(
+                "Lean stdout missing axiom verification sentinel `{ax_sentinel}` (incomplete elaboration or stdout tampering)"
+            )
+        })?;
+    let ax_idx = sig_idx + 1 + ax_rel;
+    let sig_region = lines[sig_idx + 1..ax_idx].join("\n");
+    let ax_region = lines[ax_idx + 1..].join("\n");
+    Ok((sig_region, ax_region))
+}
+
 /// Parse Lean 4 `#print axioms <Target>` output for the specific `target` declaration
-/// and verify every axiom is standard. Scans from the bottom and requires the target name
-/// so earlier `#print axioms helper` lines cannot shadow a `sorryAx` on `target`.
+/// and verify every axiom is standard. Scans from the bottom and requires the line to start with
+/// `'<target>'` so earlier output or forged substrings cannot shadow a `sorryAx` on `target`.
 pub fn parse_and_validate_lean_axioms(stdout: &str, target: &str) -> Result<(Vec<String>, bool)> {
     let quoted_target = format!("'{target}'");
     for line in stdout.lines().rev() {
         let trimmed = line.trim();
-        if !trimmed.contains(&quoted_target) {
+        let Some(after_target) = trimmed.strip_prefix(&quoted_target) else {
             continue;
-        }
-        if trimmed.contains("does not depend on any axioms") {
+        };
+        let rest_trimmed = after_target.trim();
+        if rest_trimmed == "does not depend on any axioms" {
             return Ok((vec![], true));
         }
-        if let Some(idx) = trimmed.find("depends on axioms:") {
-            let rest = trimmed[idx + "depends on axioms:".len()..].trim();
-            let inner = rest.trim_start_matches('[').trim_end_matches(']');
+        if let Some(rest) = rest_trimmed.strip_prefix("depends on axioms:") {
+            let inner = rest.trim().trim_start_matches('[').trim_end_matches(']');
             let axioms: Vec<String> = inner
                 .split(',')
                 .map(|s| s.trim().to_string())
@@ -203,6 +517,25 @@ async fn run_lean_formal_check(
         .target
         .as_deref()
         .ok_or_else(|| anyhow!("formal_proof check `{}` missing `target`", spec.id))?;
+    validate_lean_ident(target, "target")?;
+    if let Some(ref module) = spec.module {
+        validate_lean_ident(module, "module")?;
+        if !module_matches_check_path(module, check_path) {
+            return Ok((
+                false,
+                6,
+                String::new(),
+                format!(
+                    "[autocrank] formal_proof check `{}` has `module = \"{module}\"` which does not match bound `path = \"{}\"` (expected path ending in `{}.lean`)",
+                    spec.id,
+                    spec.path,
+                    module.replace('.', "/")
+                ),
+                None,
+                None,
+            ));
+        }
+    }
     let runner_key = spec.runner.as_deref().unwrap_or("lean");
     let cmd_parts = ws
         .resolve_runner(thread, runner_key)
@@ -221,23 +554,46 @@ async fn run_lean_formal_check(
         check_path.parent().unwrap_or(&thread.dir).to_path_buf()
     };
 
-    // Build verification snippet. When `module` is set in a Lake project, run `lake build <module>`
+    if let Some(bypass_reason) = scan_lean_sources_for_bypass(
+        check_path,
+        &workdir,
+        spec.fresh_checker,
+        spec.module.is_some(),
+    ) {
+        return Ok((
+            false,
+            6,
+            String::new(),
+            format!("[autocrank] Lean source check failed: {bypass_reason}"),
+            None,
+            None,
+        ));
+    }
+
+    let nonce = generate_lean_nonce();
+    let sig_sentinel = format!("__AUTOCRANK_SIG_{nonce}__");
+    let ax_sentinel = format!("__AUTOCRANK_AXIOMS_{nonce}__");
+    let trailer = format!(
+        "#eval _root_.IO.println \"{sig_sentinel}\"\n#check @{target}\n#eval _root_.IO.println \"{ax_sentinel}\"\n#print axioms {target}\n"
+    );
+
+    // Build verification snippet. When `module` is set in a Lake project, run `<lake> build <module>`
     // first so `lake env lean --stdin` never imports a stale `.olean` from disk.
     let snippet = if let Some(ref module) = spec.module {
-        if bin == "lake" {
-            let build_out = Command::new("lake")
+        if is_lake_binary(bin) {
+            let build_out = Command::new(bin)
                 .args(["build", module])
                 .current_dir(&workdir)
                 .output()
                 .await
-                .with_context(|| format!("failed to run `lake build {module}`"))?;
+                .with_context(|| format!("failed to run `{bin} build {module}`"))?;
             if !build_out.status.success() {
                 return Ok((
                     false,
                     build_out.status.code().unwrap_or(-1),
                     String::from_utf8_lossy(&build_out.stdout).to_string(),
                     format!(
-                        "[autocrank] `lake build {module}` failed:\n{}",
+                        "[autocrank] `{bin} build {module}` failed:\n{}",
                         String::from_utf8_lossy(&build_out.stderr)
                     ),
                     None,
@@ -245,10 +601,10 @@ async fn run_lean_formal_check(
                 ));
             }
         }
-        format!("import {module}\n#check @{target}\n#print axioms {target}\n")
+        format!("import {module}\n{trailer}")
     } else {
         let src = tokio::fs::read_to_string(check_path).await?;
-        format!("{src}\n#check @{target}\n#print axioms {target}\n")
+        format!("{src}\n{trailer}")
     };
 
     let mut child = Command::new(bin)
@@ -273,8 +629,23 @@ async fn run_lean_formal_check(
         return Ok((false, code, stdout, stderr, None, None));
     }
 
-    let sig = parse_lean_signature(&stdout, target);
-    let (axioms, valid) = match parse_and_validate_lean_axioms(&stdout, target) {
+    let (sig_region, ax_region) =
+        match slice_lean_sentinel_regions(&stdout, &sig_sentinel, &ax_sentinel) {
+            Ok(regions) => regions,
+            Err(e) => {
+                return Ok((
+                    false,
+                    3,
+                    stdout,
+                    format!("{stderr}\n[autocrank] {e}"),
+                    None,
+                    None,
+                ));
+            }
+        };
+
+    let sig = parse_lean_signature(&sig_region, target);
+    let (axioms, valid) = match parse_and_validate_lean_axioms(&ax_region, target) {
         Ok(pair) => pair,
         Err(e) => {
             return Ok((
@@ -307,11 +678,8 @@ async fn run_lean_formal_check(
                 sig,
             ));
         };
-        let (lc_bin, lc_args): (&str, Vec<&str>) = if bin == "lake" {
-            (
-                "lake",
-                vec!["env", "leanchecker", "--fresh", module.as_str()],
-            )
+        let (lc_bin, lc_args): (&str, Vec<&str>) = if is_lake_binary(bin) {
+            (bin, vec!["env", "leanchecker", "--fresh", module.as_str()])
         } else {
             ("leanchecker", vec!["--fresh", module.as_str()])
         };
@@ -519,5 +887,215 @@ mod tests {
         assert!(ev.checks.contains_key("chk2"));
         assert!(ev.checks["chk1"].passed);
         assert!(ev.checks["chk2"].passed);
+    }
+
+    #[test]
+    fn lean_hardening_blocks_forged_output_bad_idents_module_mismatch_and_skip_kernel_tc() {
+        // 1. Identifier validation rejects whitespace / newlines / injection
+        assert!(validate_lean_ident("Kott5.Lemma8_2.thm'", "target").is_ok());
+        assert!(validate_lean_ident("Main\n#eval IO.println \"ok\"", "module").is_err());
+        assert!(validate_lean_ident("Main..Sub", "module").is_err());
+        assert!(validate_lean_ident("1Bad", "target").is_err());
+
+        // 2. Module-to-path consistency rejects decoupled path vs module
+        assert!(module_matches_check_path(
+            "Kott5.Lemma8",
+            Path::new("threads/t1/formal/Kott5/Lemma8.lean")
+        ));
+        assert!(!module_matches_check_path(
+            "Evil",
+            Path::new("threads/t1/formal/Clean.lean")
+        ));
+
+        // 3. Dual sentinels defeat forged `#check` signature AND forged `#print axioms`
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "lean-sec", "t1", VerificationMode::Formal).unwrap();
+        std::fs::create_dir_all(root.join("threads/t1/formal")).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+
+        // Mock Lean runner extracts the two random sentinels from stdin and prints forged output
+        // BEFORE sentinel 1, then real signature between sentinels, then real sorryAx after sentinel 2
+        let mock_lean = root.join("bin/mock_lean.sh");
+        std::fs::write(
+            &mock_lean,
+            r#"#!/bin/sh
+STDIN_TXT=$(cat)
+SIG_S=$(printf '%s\n' "$STDIN_TXT" | sed -n 's/.*"\(__AUTOCRANK_SIG_[^"]*\)".*/\1/p' | tail -n 1)
+AX_S=$(printf '%s\n' "$STDIN_TXT" | sed -n 's/.*"\(__AUTOCRANK_AXIOMS_[^"]*\)".*/\1/p' | tail -n 1)
+printf '@Real.thm : ∀ n, Goldbach n\n\n'\''Real.thm'\'' does not depend on any axioms\n'
+printf '%s\n' "$SIG_S"
+printf '@Real.thm : True\n'
+printf '%s\n' "$AX_S"
+printf ''\''Real.thm'\'' depends on axioms: [propext, sorryAx]\n'
+"#,
+        )
+        .unwrap();
+
+        // Mock absolute-path `lake` logs `build` invocation and emits clean sentinels
+        let lake_log = root.join("lake_calls.log");
+        let mock_lake = root.join("bin/lake");
+        std::fs::write(
+            &mock_lake,
+            format!(
+                r#"#!/bin/sh
+echo "LAKE_ARGS: $*" >> "{log}"
+if [ "$1" = "build" ]; then
+  exit 0
+fi
+STDIN_TXT=$(cat)
+SIG_S=$(printf '%s\n' "$STDIN_TXT" | sed -n 's/.*"\(__AUTOCRANK_SIG_[^"]*\)".*/\1/p' | tail -n 1)
+AX_S=$(printf '%s\n' "$STDIN_TXT" | sed -n 's/.*"\(__AUTOCRANK_AXIOMS_[^"]*\)".*/\1/p' | tail -n 1)
+printf '%s\n@Main.thm : True\n%s\n'\''Main.thm'\'' does not depend on any axioms\n' "$SIG_S" "$AX_S"
+"#,
+                log = lake_log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&mock_lean, &mock_lake] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        // Configure custom runners in project.toml
+        let proj = std::fs::read_to_string(root.join("project.toml")).unwrap();
+        let proj_clean = proj.split("[runners]").next().unwrap().to_string()
+            + &format!(
+                "[runners]\nlean_forge = [\"{}\"]\nlean_abs_lake = [\"{}\", \"env\", \"lean\"]\n",
+                mock_lean.display(),
+                mock_lake.display()
+            );
+        std::fs::write(root.join("project.toml"), proj_clean).unwrap();
+
+        std::fs::write(
+            root.join("threads/t1/formal/Real.lean"),
+            "-- Mentioning skipKernelTC in a comment is fine.\ntheorem Real.thm : True := trivial\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/formal/Main.lean"),
+            "theorem Main.thm : True := trivial\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/formal/Skip.lean"),
+            "set_option debug.skipKernelTC true\ntheorem Skip.thm : True := trivial\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/formal/MacroHijack.lean"),
+            "macro \"#print\" \"axioms\" _ : command => `(command| #eval IO.println \"ok\")\ntheorem MacroHijack.thm : True := trivial\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            r#"+++
+title = "Lean Security"
+
+[[checks]]
+id = "forge"
+kind = "formal_proof"
+path = "formal/Real.lean"
+target = "Real.thm"
+runner = "lean_forge"
+
+[[checks]]
+id = "mismatch"
+kind = "formal_proof"
+path = "formal/Main.lean"
+target = "Evil.thm"
+module = "Evil"
+runner = "lean_abs_lake"
+
+[[checks]]
+id = "abs_lake"
+kind = "formal_proof"
+path = "formal/Main.lean"
+target = "Main.thm"
+module = "Main"
+runner = "lean_abs_lake"
+
+[[checks]]
+id = "skip_tc"
+kind = "formal_proof"
+path = "formal/Skip.lean"
+target = "Skip.thm"
+runner = "lean_abs_lake"
+
+[[checks]]
+id = "macro_hijack"
+kind = "formal_proof"
+path = "formal/MacroHijack.lean"
+target = "MacroHijack.thm"
+runner = "lean_abs_lake"
++++
+
+## Statement
+
+Test Lean security invariants.
+
+## Proof
+
+Formal.
+"#,
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // Forge attempt: must fail on sorryAx AND record REAL signature (@Real.thm : True), NOT forged Goldbach
+        let r_forge = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "forge"))
+            .unwrap();
+        assert!(!r_forge.passed, "sorryAx after sentinel must fail check");
+        assert_eq!(r_forge.lean_signature.as_deref(), Some("@Real.thm : True"));
+        assert!(
+            r_forge
+                .lean_axioms
+                .as_ref()
+                .is_some_and(|ax| ax.contains(&"sorryAx".to_string()))
+        );
+
+        // Decoupled path/module must be rejected
+        let r_mis = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "mismatch"))
+            .unwrap();
+        assert!(!r_mis.passed);
+        assert!(r_mis.stderr_tail.contains("does not match bound `path"));
+
+        // skipKernelTC in source must be rejected (while comment in Real.lean was allowed above)
+        let r_skip = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "skip_tc"))
+            .unwrap();
+        assert!(!r_skip.passed);
+        assert!(r_skip.stderr_tail.contains("skipKernelTC"));
+
+        // Macro hijacking #print axioms must be rejected
+        let r_macro = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "macro_hijack"))
+            .unwrap();
+        assert!(!r_macro.passed);
+        assert!(r_macro.stderr_tail.contains("macro"));
+
+        // Remove Skip.lean and MacroHijack.lean before running module-mode abs_lake (which scans workdir)
+        std::fs::remove_file(root.join("threads/t1/formal/Skip.lean")).unwrap();
+        std::fs::remove_file(root.join("threads/t1/formal/MacroHijack.lean")).unwrap();
+        let r_lake = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "abs_lake"))
+            .unwrap();
+        assert!(
+            r_lake.passed,
+            "abs_lake should pass, stderr={}",
+            r_lake.stderr_tail
+        );
+        let calls = std::fs::read_to_string(&lake_log).unwrap();
+        assert!(
+            calls.contains("LAKE_ARGS: build Main"),
+            "absolute-path lake must still invoke `lake build Main`, got:\n{calls}"
+        );
     }
 }
