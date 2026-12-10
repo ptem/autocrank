@@ -1,68 +1,86 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/autocrank-wordmark-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./assets/brand/autocrank-wordmark-light.svg" />
-    <img alt="autocrank" src="./assets/brand/autocrank-wordmark-light.svg" width="320" />
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/autocrank-wordmark-dark-animated.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/brand/autocrank-wordmark-light-animated.svg" />
+    <img alt="autocrank" src="./assets/brand/autocrank-wordmark-light-animated.svg" width="320" />
   </picture>
 </p>
 
-A local notebook and browser workbench for working through hard math papers and developing new proofs — with Python, Lean 4, and your own coding agent (Claude Code, OpenAI Codex, Antigravity, etc.).
+`autocrank` is a local CLI and browser workbench for (a) understanding complex math papers and (b) developing your own proofs. Functional with any combination of working by hand, scripting tools, or coding agents.
 
-Everything is plain Markdown, TOML, and code inside a normal Git folder. No cloud account, no database, works offline.
-
-<p align="center">
-  <img alt="autocrank workbench showing a card, rendered math, Lean 4 and Python checks, statement lock, and upstream blockers" src="./docs/images/workbench-balmer-dark.png" width="960" />
-</p>
+Inside your project's git repo, `autocrank` hashes every claim with its dependencies, conventions, and sources. You can lock statements to prevent claims from weakening. Proofs can utilize blind refereeing, check scripts, and formalization for verification, and will be marked stale by upstream changes to prevent gaps in logic.
 
 <p align="center">
-  <img alt="autocrank Crank Board showing a multi-thread dependency DAG with cross-thread wires, upstream cone highlight, and blast-radius inspector" src="./docs/images/crank-board-workspace.png" width="960" />
+  <img alt="autocrank Board" src="./docs/images/crank-board-workspace.png" width="960" />
 </p>
 
 ## Why it exists
 
-Long math projects fall apart in boring, predictable ways: you change a sign in lemma 2 and forget lemma 5 (or another thread) depended on it, you lose track of which paper notation maps to yours, or an agent silently weakens a theorem statement or signs off on its own shaky proof.
+Reading inscrutable research papers can be exhausting and verifying that a hard argument is sound has only gotten harder, especially with the advent of slop papers. On its own, an LLM summary hides dropped hypotheses. A successful Lean compilation means little if someone or something quietly slipped in an unstated assumption three files upstream or weakened your conjecture.
 
-`autocrank` keeps the bookkeeping honest:
+At the same time, a good chunk of research work is mechanical enough to automate: index chasing, counterexample scripts, special case checks, and formalizing routine lemmas. The problem is keeping that automation from rotting the rest of your (and your collaborators') hard work.
 
-- **Changes stale downstream proofs across threads automatically.** Organize work into `definition`, `claim`, and `example` cards with workspace-wide dependencies (`other-thread/card`), shared `conventions.toml`, and nLab-style `[[slug]]` wiki-links. Edit a definition, statement, proof, or notation entry, and everything depending on it marks itself stale. Scratch notes (`## Notes` and `notes/scratch.md`) stay unhashed.
-- **Lock statements and keep excerpt verification human-only.** Run `autocrank lock-statement` (or click **Lock statement**) to pin a card's statement hash inside CLI-owned `.evidence/`. `autocrank source verify-excerpt` requires an interactive human TTY (or clicking Verify in the browser **Library**) and rejects agent shells, so agents cannot self-verify transcriptions.
-- **Checks and locked-down blind reviews come from real runs.** Bind Python, Sage, PARI/GP, or Lean 4 scripts to any card. Built-in CLI referees run single-turn and locked down (for Claude Code: zero repo tools, strict MCP, empty setting sources, short system prompt, `DISABLE_PROMPT_CACHING=1`, configurable `--effort` and `--model`, preserving Pro/Max OAuth), inline every bound check script with line numbers, enforce `PROOF_AUDIT` / `CHECK_AUDIT` / `EXCERPT_COVERAGE` sub-checks, and support conservative **second-opinion** multi-verdict passes (`FAIL > GAP > PASS`). Genuine non-blocking `GAP`s can be explicitly waived via finding-bound human sign-off (`--waive-gap`; `FAIL` can never be waived).
-- **See the whole dependency graph and next frontier.** `autocrank next` computes the bottom-up unblocked frontier; the offline **Board** view (`/graph` and `/t/{thread}/graph`) lays out every thread left-to-right with red blocker strings, 1-click card links, live in-place **Run referee** status lights, upstream cone / blast-radius highlighting, an inline KaTeX preview drawer, and frontier highlighting.
-- **Read dense PDFs and share token/progress stats.** Pull in arXiv papers or PDF URLs, render dense pages as images, keep a two-tier notation glossary mapped back to the paper, tune themes/effort/preview width in two-tier `/settings`, and open `/stats` (next to **Settings**) or run `autocrank stats` to screenshot or copy Markdown/JSON summaries of workspace progress and gitignored `.ledger/runs/` token counts.
-- **Works with the agent you already use.** Each project ships built-in instructions, skills, pre-packed scoped `fix` prompts, and fast hooks for Claude Code, OpenAI Codex, and Antigravity. Open the project folder in your agent, keep the browser open beside it, and watch changes sync live.
-- **Easy to share.** Collaborate over Git via `autocrank sync` / `/sync`, export the whole project (including interactive Crank Boards and resolved `[[slug]]` links) as a standalone offline HTML site, or run a `--read-only` web view.
+## How it works
+
+- You split a project into small cards (`CLAIM`, `DEF`, `EX`), and `autocrank` hashes each card with its dependencies, linked notation (`conventions.toml`), and cited excerpts. When you edit a definition or sign convention, `autocrank` marks downstream cards `STALE` or `DEPS`. You keep rough scratch work in `## Notes` and `scratch.md` outside the hash.
+- You store external papers in the Library as `SRC` excerpts tied to exact pages. Cite a theorem as accepted truth, or unpack its proof into `CLAIM` cards to audit it yourself. An agent can transcribe an excerpt as `draft`, and only you can mark it verified against the original source.
+- You lock fixed theorem statements (`autocrank lock-statement`) so an agent cannot weaken what it is trying to prove. `autocrank` blocks agent shells from running human signoff or excerpt verification.
+- You bind computation or verification scripts to any card, and `autocrank` writes JSON receipts under `.evidence/` tied to the exact card hash. When you run a blind referee, it starts in a fresh process with no prior chat history and reads both your proof and the check script source.
+- You can export a static offline Crank Board (or run `autocrank serve --read-only`) so collaborators see which frontier cards are open before they clone. When working with a group, `autocrank sync` merges Git history, TOML registries, and `.evidence/` receipts conservatively.
 
 ## Quick start
 
-### With Nix (isolated per project)
+With Nix (isolated project shell):
 
 ```bash
-nix run github:ptem/autocrank -- init my-research --tools python,lean4 --theme balmer
+nix run github:ptem/autocrank -- init my-research --tools python,lean4
 cd my-research
 direnv allow          # or: nix develop
 autocrank serve
 ```
 
-### Without Nix (macOS / Linux)
+Without Nix (macOS / Linux):
 
 ```bash
 cargo install --git https://github.com/ptem/autocrank
-autocrank init my-research --theme balmer
+autocrank init my-research
 cd my-research
 autocrank serve
 ```
 
-Open `http://127.0.0.1:8765`, then open `my-research` in Claude Code, OpenAI Codex, or Antigravity.
+Open `http://127.0.0.1:8765`, pull in a paper or create a card, and open the folder in your editor or coding agent:
+
+```bash
+autocrank source add 2401.12345          # arXiv ID, URL, or local PDF
+autocrank new-card main "Base lemma"
+autocrank next                           # list unblocked frontier cards
+```
+
+## Views
+
+Card Workbench (Markdown and KaTeX, bound Lean 4 and Python checks, statement locks, and blind referee verdicts):
+
+<p align="center">
+  <img alt="autocrank Workbench" src="./docs/images/workbench-balmer-dark.png" width="960" />
+</p>
+
+Library source verifier (side-by-side comparison of transcribed `SRC` excerpts against the source page):
+
+<p align="center">
+  <img alt="autocrank Library" src="./docs/images/library-verifier.png" width="960" />
+</p>
+
+If you work with a coding agent (Claude Code, OpenAI Codex, Antigravity, Gemini CLI, or pi), `autocrank init` adds `AGENTS.md`, skills, and edit hooks to your repo. You also get an optional Cook / Swarm tab when you want to batch several unblocked frontier cards in parallel.
 
 ## Docs
 
-Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocrank/)** (and in [`docs/`](./docs/index.md)):
+Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocrank/)** (source in [`docs/`](./docs/index.md)):
 
 - [Overview](./docs/index.md)
-- [Getting started](./docs/getting-started.md) — Nix + `direnv`, non-Nix install, and math tools
-- [Cards & sources](./docs/cards.md) — Thread cards (`CLAIM`, `DEF`, `EX`), Library cards (`SRC`), states, and automation vs manual controls
-- [Workflows](./docs/workflows.md) — reading papers, formalizing steps, and proving new results in one loop
-- [Working with agents](./docs/agents.md) — pointing Claude Code, OpenAI Codex, and Antigravity at your math repo
-- [The web workbench](./docs/workbench.md) — Crank Board DAG audit view, shortcuts, live sync, Library verifier, and themes
-- [Team workflow & sharing](./docs/sharing.md) — shared math repo setup, collaborator onboarding, PR CI, static HTML export, and `--read-only` hosting
+- [Getting started](./docs/getting-started.md): Nix and `direnv`, non-Nix install, and math tools
+- [Cards & sources](./docs/cards.md): Thread cards (`CLAIM`, `DEF`, `EX`), Library cards (`SRC`), states, and manual vs automated actions
+- [Workflows](./docs/workflows.md): reading papers, formalizing steps, and proving new results
+- [Working with agents](./docs/agents.md): Claude Code, OpenAI Codex, Antigravity, Gemini CLI, and worker permissions
+- [The web workbench](./docs/workbench.md): Board, Workbench, Library verifier, Stats, and themes
+- [Team workflow & sharing](./docs/sharing.md): collaborator setup, `autocrank sync`, CI, and static HTML export
 - [CLI reference](./docs/cli-reference.md)
