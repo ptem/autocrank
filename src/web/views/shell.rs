@@ -1373,7 +1373,7 @@ pub fn page_shell(
     window.autocrankClassifySwarm = function (run) {{
       if (!run || !Array.isArray(run.cards) || !run.cards.length) return null;
       var cards = run.cards;
-      var activeCt = 0, doneCt = 0, landedCt = 0, passedCt = 0;
+      var activeCt = 0, doneCt = 0, landedCt = 0, passedCt = 0, reviewCt = 0;
       var gapCt = 0, conflictCt = 0, falsifiedCt = 0, failedCt = 0, cancelledCt = 0;
       for (var i = 0; i < cards.length; i++) {{
         var p = cards[i] && cards[i].phase;
@@ -1383,6 +1383,7 @@ pub fn page_shell(
           doneCt++;
           if (p === "landed") landedCt++;
           else if (p === "passed") passedCt++;
+          else if (p === "review_required") reviewCt++;
           else if (p === "gap") gapCt++;
           else if (p === "conflict") conflictCt++;
           else if (p === "falsified") falsifiedCt++;
@@ -1412,6 +1413,7 @@ pub fn page_shell(
       var summary = [];
       if (landedCt > 0) summary.push(landedCt + " landed");
       if (passedCt > 0) summary.push(passedCt + " passed");
+      if (reviewCt > 0) summary.push(reviewCt + " review");
       if (falsifiedCt > 0) summary.push(falsifiedCt + " falsified");
       if (failedCt > 0) summary.push(failedCt + " failed");
       if (gapCt > 0) summary.push(gapCt + " gap");
@@ -1420,8 +1422,9 @@ pub fn page_shell(
       if (failedCt > 0 || falsifiedCt > 0) {{
         return {{ tone: "error", churning: false, title: "Swarm failed", meta: summary.join(" · ") }};
       }}
-      if (gapCt > 0 || conflictCt > 0) {{
-        return {{ tone: "warning", churning: false, title: "Swarm finished · needs attention", meta: summary.join(" · ") }};
+      if (reviewCt > 0 || gapCt > 0 || conflictCt > 0) {{
+        var warnTitle = reviewCt > 0 ? "Swarm finished · review required" : "Swarm finished · needs attention";
+        return {{ tone: "warning", churning: false, title: warnTitle, meta: summary.join(" · ") }};
       }}
       return {{
         tone: "muted",

@@ -1483,6 +1483,14 @@ pub fn render_graph_page(
         <button type="button" id="cb-swarm-log-close" class="cb-modal-close" aria-label="Close log">&times;</button>
       </div>
     </div>
+    <div id="cb-swarm-review" class="cb-swarm-review" hidden>
+      <div class="cb-swarm-review-head">Auto-land paused for human review</div>
+      <ul id="cb-swarm-review-reasons" class="cb-swarm-review-reasons"></ul>
+      <details id="cb-swarm-review-diff-wrap" class="cb-swarm-review-diff-wrap" hidden>
+        <summary>Inspect branch diff</summary>
+        <pre id="cb-swarm-review-diff" class="cb-swarm-review-diff"></pre>
+      </details>
+    </div>
     <pre id="cb-swarm-log" class="cb-swarm-log"></pre>
   </div>
 </div>"#
@@ -3192,6 +3200,10 @@ pub fn render_graph_page(
   var swarmDiscardBtn = document.getElementById("cb-swarm-discard-btn");
   var swarmLogClose = document.getElementById("cb-swarm-log-close");
   var swarmLogPre = document.getElementById("cb-swarm-log");
+  var swarmReviewBox = document.getElementById("cb-swarm-review");
+  var swarmReviewReasons = document.getElementById("cb-swarm-review-reasons");
+  var swarmReviewDiffWrap = document.getElementById("cb-swarm-review-diff-wrap");
+  var swarmReviewDiff = document.getElementById("cb-swarm-review-diff");
 
   var swarmRun = DATA.swarmRun || null;
   var swarmPollTimer = null;
@@ -3206,6 +3218,7 @@ pub fn render_graph_page(
     checking: "Checking",
     refereeing: "Refereeing",
     passed: "Passed",
+    review_required: "Review",
     landed: "Landed",
     gap: "Gap",
     falsified: "Falsified",
@@ -3215,10 +3228,33 @@ pub fn render_graph_page(
   }};
   function swarmPhaseTone(phase) {{
     if (phase === "landed" || phase === "passed") return "success";
-    if (phase === "gap" || phase === "conflict") return "warning";
+    if (phase === "review_required" || phase === "gap" || phase === "conflict") return "warning";
     if (phase === "falsified" || phase === "failed") return "error";
     if (phase === "cancelled" || phase === "queued") return "muted";
     return "primary";
+  }}
+  function syncSwarmReviewBox(cardObj) {{
+    if (!swarmReviewBox || !swarmReviewReasons) return;
+    var reasons = (cardObj && Array.isArray(cardObj.review_reasons)) ? cardObj.review_reasons : [];
+    if (!reasons.length) {{
+      swarmReviewBox.hidden = true;
+      swarmReviewReasons.textContent = "";
+      if (swarmReviewDiffWrap) swarmReviewDiffWrap.hidden = true;
+      if (swarmReviewDiff) swarmReviewDiff.textContent = "";
+      return;
+    }}
+    swarmReviewBox.hidden = false;
+    swarmReviewReasons.textContent = "";
+    reasons.forEach(function (r) {{
+      var li = document.createElement("li");
+      li.textContent = r;
+      swarmReviewReasons.appendChild(li);
+    }});
+    if (swarmReviewDiffWrap && swarmReviewDiff) {{
+      var d = cardObj.review_diff || "";
+      swarmReviewDiffWrap.hidden = !d;
+      swarmReviewDiff.textContent = d;
+    }}
   }}
   function isSwarmPhaseActive(phase) {{
     return phase === "queued" || phase === "falsifying" || phase === "developing" || phase === "checking" || phase === "refereeing";
@@ -3243,6 +3279,7 @@ pub fn render_graph_page(
     }}
     if (swarmLandBtn) swarmLandBtn.hidden = !cardObj.can_land;
     if (swarmDiscardBtn) swarmDiscardBtn.hidden = !cardObj.can_discard;
+    syncSwarmReviewBox(cardObj);
     if (!same) {{
       closeSwarmStream();
       swarmLogPre.textContent = "";
@@ -3346,6 +3383,7 @@ pub fn render_graph_page(
       }}
       if (swarmLandBtn) swarmLandBtn.hidden = !selectedCardObj.can_land;
       if (swarmDiscardBtn) swarmDiscardBtn.hidden = !selectedCardObj.can_discard;
+      syncSwarmReviewBox(selectedCardObj);
     }}
     syncRefLights();
   }}

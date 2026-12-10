@@ -993,7 +993,16 @@ impl EvidenceFile {
             .all_referee_passes()
             .into_iter()
             .filter(|p| {
-                p.claim_hash == rec.claim_hash || legacy_hash.is_some_and(|lh| p.claim_hash == lh)
+                let same_claim = p.claim_hash == rec.claim_hash
+                    || legacy_hash.is_some_and(|lh| p.claim_hash == lh);
+                if !same_claim {
+                    return false;
+                }
+                // When bound check scripts changed since `p`, a fresh blind pass on the updated
+                // `(claim_hash, check_file_hashes)` supersedes prior `GAP`/`PASS` passes (so fixing
+                // a weak check script can clear `CHECK_AUDIT: FAIL`), while keeping `FAIL` sticky
+                // until the card itself changes.
+                p.verdict == RefereeVerdict::Fail || p.check_file_hashes == rec.check_file_hashes
             })
             .cloned()
             .collect();
@@ -1330,5 +1339,41 @@ mod tests {
             RefereeVerdict::Fail
         );
         assert_eq!(ev_leg.referee_passes.len(), 2);
+
+        // Editing bound check scripts supersedes a prior GAP on the same claim_hash,
+        // while keeping FAIL sticky until the card itself changes.
+        let mut ev_chk = EvidenceFile::default();
+        let mut gap_chk = mk_rec(RefereeVerdict::Gap, "driver:claude-code", "Weak check.");
+        gap_chk
+            .check_file_hashes
+            .insert("c1".into(), "old_h".into());
+        ev_chk.record_referee_pass(gap_chk);
+        let mut pass_chk = mk_rec(RefereeVerdict::Pass, "driver:codex-cli", "Strong check.");
+        pass_chk.recorded_at = t0 + chrono::Duration::seconds(10);
+        pass_chk
+            .check_file_hashes
+            .insert("c1".into(), "new_h".into());
+        ev_chk.record_referee_pass(pass_chk);
+        assert_eq!(
+            ev_chk.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Pass
+        );
+
+        let mut fail_chk = mk_rec(RefereeVerdict::Fail, "driver:claude-code", "False claim.");
+        fail_chk.recorded_at = t0 + chrono::Duration::seconds(20);
+        fail_chk
+            .check_file_hashes
+            .insert("c1".into(), "new_h".into());
+        ev_chk.record_referee_pass(fail_chk);
+        let mut pass_after_fail = mk_rec(RefereeVerdict::Pass, "driver:codex-cli", "Missed bug.");
+        pass_after_fail.recorded_at = t0 + chrono::Duration::seconds(30);
+        pass_after_fail
+            .check_file_hashes
+            .insert("c1".into(), "newer_h".into());
+        ev_chk.record_referee_pass(pass_after_fail);
+        assert_eq!(
+            ev_chk.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Fail
+        );
     }
 }

@@ -52,6 +52,7 @@ pub enum SwarmCardPhase {
     Checking,
     Refereeing,
     Passed,
+    ReviewRequired,
     Landed,
     Gap,
     Falsified,
@@ -65,6 +66,7 @@ impl SwarmCardPhase {
         matches!(
             self,
             Self::Passed
+                | Self::ReviewRequired
                 | Self::Landed
                 | Self::Gap
                 | Self::Falsified
@@ -93,6 +95,10 @@ pub struct SwarmCardStatus {
     pub summary: String,
     pub can_land: bool,
     pub can_discard: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_diff: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,6 +125,8 @@ struct SwarmCardRuntime {
     branch: Option<String>,
     worktree: Option<PathBuf>,
     summary: String,
+    review_reasons: Vec<String>,
+    review_diff: Option<String>,
     logs: Vec<String>,
     log_tx: broadcast::Sender<String>,
 }
@@ -133,7 +141,10 @@ impl SwarmCardRuntime {
         let can_land = has_branch
             && matches!(
                 self.phase,
-                SwarmCardPhase::Passed | SwarmCardPhase::Conflict | SwarmCardPhase::Gap
+                SwarmCardPhase::Passed
+                    | SwarmCardPhase::ReviewRequired
+                    | SwarmCardPhase::Conflict
+                    | SwarmCardPhase::Gap
             );
         let can_discard =
             has_branch && self.phase.is_terminal() && self.phase != SwarmCardPhase::Landed;
@@ -153,6 +164,8 @@ impl SwarmCardRuntime {
             summary: self.summary.clone(),
             can_land,
             can_discard,
+            review_reasons: self.review_reasons.clone(),
+            review_diff: self.review_diff.clone(),
         }
     }
 
@@ -1515,6 +1528,8 @@ impl SwarmManager {
                         branch: None,
                         worktree: None,
                         summary: "Queued".into(),
+                        review_reasons: Vec::new(),
+                        review_diff: None,
                         logs: vec![format!("[swarm] queued `{th}/{c}` in wave `{run_id}`")],
                         log_tx,
                     }
@@ -1666,46 +1681,83 @@ impl SwarmManager {
                                     c.push_log("[swarm] cancelled.".into());
                                 });
                             } else if outcome.final_phase == CookPhase::Passed {
-                                mgr_c.update_card(&run_id_c, &thread, &card, |c| {
-                                    c.phase = SwarmCardPhase::Passed;
-                                    c.summary = outcome.summary.clone();
-                                    c.push_log("[swarm] card passed referee.".into());
+                                let drift = crate::cook::detect_card_integrity_drift(
+                                    &outcome.worktree,
+                                    &outcome.base_sha,
+                                    &thread,
+                                    &card,
+                                )
+                                .await
+                                .unwrap_or_else(|e| {
+                                    crate::cook::CardDriftReport {
+                                        reasons: vec![format!(
+                                            "Failed to inspect branch integrity drift: {e}"
+                                        )],
+                                        diff: None,
+                                    }
                                 });
-                                if cfg_c.auto_land && !cancelled_now {
-                                    let _guard = sync_c.lock().await;
-                                    match land_branch_into_workspace(
-                                        &ws_root_c,
-                                        &outcome.branch,
-                                        Some(&outcome.worktree),
-                                    )
-                                    .await
-                                    {
-                                        Ok(LandResult::Landed(msg)) => {
-                                            mgr_c.update_card(&run_id_c, &thread, &card, |c| {
-                                                c.phase = SwarmCardPhase::Landed;
-                                                c.branch = None;
-                                                c.worktree = None;
-                                                c.summary = msg.clone();
-                                                c.push_log(format!(
-                                                    "[swarm] landed cleanly: {msg}"
-                                                ));
-                                            });
+                                if !drift.reasons.is_empty() {
+                                    let reason_summary = drift.reasons.join("; ");
+                                    mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                        c.phase = SwarmCardPhase::ReviewRequired;
+                                        c.review_reasons = drift.reasons.clone();
+                                        c.review_diff = drift.diff.clone();
+                                        c.summary = format!("Review required: {reason_summary}");
+                                        c.push_log(
+                                            "[swarm] card passed referee, but auto-land was blocked for human review:".into(),
+                                        );
+                                        for r in &drift.reasons {
+                                            c.push_log(format!("  - {r}"));
                                         }
-                                        Ok(LandResult::Conflict(reason)) => {
-                                            mgr_c.update_card(&run_id_c, &thread, &card, |c| {
-                                                c.phase = SwarmCardPhase::Conflict;
-                                                c.summary = reason.clone();
-                                                c.push_log(format!(
-                                                    "[swarm] auto-land skipped (branch preserved): {reason}"
-                                                ));
-                                            });
-                                        }
-                                        Err(e) => {
-                                            mgr_c.update_card(&run_id_c, &thread, &card, |c| {
-                                                c.phase = SwarmCardPhase::Conflict;
-                                                c.summary = format!("Land error: {e}");
-                                                c.push_log(format!("[swarm] land error: {e:#}"));
-                                            });
+                                        c.push_log(format!(
+                                            "[swarm] inspect diff and click Land or Discard on branch `{}`.",
+                                            outcome.branch
+                                        ));
+                                    });
+                                } else {
+                                    mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                        c.phase = SwarmCardPhase::Passed;
+                                        c.summary = outcome.summary.clone();
+                                        c.push_log("[swarm] card passed referee.".into());
+                                    });
+                                    if cfg_c.auto_land && !cancelled_now {
+                                        let _guard = sync_c.lock().await;
+                                        match land_branch_into_workspace(
+                                            &ws_root_c,
+                                            &outcome.branch,
+                                            Some(&outcome.worktree),
+                                        )
+                                        .await
+                                        {
+                                            Ok(LandResult::Landed(msg)) => {
+                                                mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                                    c.phase = SwarmCardPhase::Landed;
+                                                    c.branch = None;
+                                                    c.worktree = None;
+                                                    c.summary = msg.clone();
+                                                    c.push_log(format!(
+                                                        "[swarm] landed cleanly: {msg}"
+                                                    ));
+                                                });
+                                            }
+                                            Ok(LandResult::Conflict(reason)) => {
+                                                mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                                    c.phase = SwarmCardPhase::Conflict;
+                                                    c.summary = reason.clone();
+                                                    c.push_log(format!(
+                                                        "[swarm] auto-land skipped (branch preserved): {reason}"
+                                                    ));
+                                                });
+                                            }
+                                            Err(e) => {
+                                                mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                                    c.phase = SwarmCardPhase::Conflict;
+                                                    c.summary = format!("Land error: {e}");
+                                                    c.push_log(format!(
+                                                        "[swarm] land error: {e:#}"
+                                                    ));
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -1930,8 +1982,8 @@ async fn run_git_raw(dir: &Path, args: &[&str]) -> Result<GitOut> {
     })
 }
 
-async fn git_show_stage(dir: &Path, stage: u8, rel: &str) -> Option<String> {
-    let spec = format!(":{stage}:{rel}");
+async fn git_show_ref_path(dir: &Path, rev: &str, rel: &str) -> Option<String> {
+    let spec = format!("{rev}:{rel}");
     let out = run_git_raw(dir, &["show", &spec]).await.ok()?;
     if out.success() {
         Some(out.stdout)
@@ -2053,13 +2105,53 @@ pub async fn land_branch_into_workspace(
         return Ok(LandResult::Landed("Already up to date".into()));
     }
 
-    let merge = run_git_raw(ws_root, &["merge", "--no-edit", branch]).await?;
-    if merge.success() {
-        cleanup_worktree_and_branch(ws_root, Some(branch), worktree).await;
-        return Ok(LandResult::Landed("Merged cleanly".into()));
+    let mb_out = run_git_raw(ws_root, &["merge-base", "HEAD", branch]).await?;
+    if !mb_out.success() || mb_out.stdout.trim().is_empty() {
+        return Ok(LandResult::Conflict(format!(
+            "Branch `{branch}` shares no common ancestor with HEAD"
+        )));
+    }
+    let merge_base = mb_out.stdout.trim().to_string();
+
+    let ours_changed: BTreeSet<String> = run_git_raw(
+        ws_root,
+        &["diff", "--name-only", &format!("{merge_base}..HEAD")],
+    )
+    .await?
+    .stdout
+    .lines()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(String::from)
+    .collect();
+    if ours_changed.is_empty() {
+        let ff = run_git_raw(ws_root, &["merge", "--ff-only", branch]).await?;
+        if ff.success() {
+            cleanup_worktree_and_branch(ws_root, Some(branch), worktree).await;
+            return Ok(LandResult::Landed("Merged cleanly".into()));
+        }
     }
 
-    // Inspect unmerged files; resolve structured registries/evidence deterministically if possible.
+    let theirs_changed: BTreeSet<String> = run_git_raw(
+        ws_root,
+        &["diff", "--name-only", &format!("{merge_base}..{branch}")],
+    )
+    .await?
+    .stdout
+    .lines()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(String::from)
+    .collect();
+    let both_changed: BTreeSet<String> = ours_changed
+        .intersection(&theirs_changed)
+        .cloned()
+        .collect();
+
+    // Run 3-way merge without committing yet so structured registries and `.evidence/` JSON files
+    // always go through semantic 3-way merging whenever modified on BOTH sides (even if Git's
+    // text merger exited 0 on disjoint hunks).
+    let merge = run_git_raw(ws_root, &["merge", "--no-commit", "--no-ff", branch]).await?;
     let unmerged_out = run_git_raw(ws_root, &["diff", "--name-only", "--diff-filter=U"]).await?;
     let unmerged: Vec<String> = unmerged_out
         .stdout
@@ -2069,7 +2161,7 @@ pub async fn land_branch_into_workspace(
         .map(String::from)
         .collect();
 
-    if unmerged.is_empty() {
+    if !merge.success() && unmerged.is_empty() {
         let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
         let msg = if merge.stderr.trim().is_empty() {
             merge.stdout.trim().to_string()
@@ -2079,11 +2171,23 @@ pub async fn land_branch_into_workspace(
         return Ok(LandResult::Conflict(format!("Merge failed: {msg}")));
     }
 
+    let mut structured_candidates: BTreeSet<String> = unmerged.iter().cloned().collect();
+    for rel in &both_changed {
+        if classify_structured_path(rel).is_some() {
+            structured_candidates.insert(rel.clone());
+        }
+    }
+
     let mut toml_paths = Vec::new();
     let mut ev_paths = Vec::new();
     let mut ex_ev_paths = Vec::new();
     let mut non_structured = Vec::new();
     for rel in &unmerged {
+        if classify_structured_path(rel).is_none() {
+            non_structured.push(rel.clone());
+        }
+    }
+    for rel in &structured_candidates {
         match classify_structured_path(rel) {
             Some(
                 kind @ (StructuredFileKind::ConventionsToml
@@ -2092,7 +2196,7 @@ pub async fn land_branch_into_workspace(
             ) => toml_paths.push((rel.clone(), kind)),
             Some(StructuredFileKind::CardEvidenceJson) => ev_paths.push(rel.clone()),
             Some(StructuredFileKind::ExcerptReceiptJson) => ex_ev_paths.push(rel.clone()),
-            _ => non_structured.push(rel.clone()),
+            _ => {}
         }
     }
 
@@ -2112,9 +2216,9 @@ pub async fn land_branch_into_workspace(
             let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
             return Ok(LandResult::Conflict(format!("Conflict in {rel}")));
         };
-        let base = git_show_stage(ws_root, 1, rel).await;
-        let ours = git_show_stage(ws_root, 2, rel).await;
-        let theirs = git_show_stage(ws_root, 3, rel).await;
+        let base = git_show_ref_path(ws_root, &merge_base, rel).await;
+        let ours = git_show_ref_path(ws_root, "HEAD", rel).await;
+        let theirs = git_show_ref_path(ws_root, branch, rel).await;
         match merge_toml_table_3way(
             base.as_deref(),
             ours.as_deref(),
@@ -2170,10 +2274,18 @@ pub async fn land_branch_into_workspace(
         }
         for rel in &ev_paths {
             let (base, ours, theirs) = match (
-                parse_opt_stage::<EvidenceFile>(git_show_stage(ws_root, 1, rel).await, "base", rel),
-                parse_opt_stage::<EvidenceFile>(git_show_stage(ws_root, 2, rel).await, "ours", rel),
                 parse_opt_stage::<EvidenceFile>(
-                    git_show_stage(ws_root, 3, rel).await,
+                    git_show_ref_path(ws_root, &merge_base, rel).await,
+                    "base",
+                    rel,
+                ),
+                parse_opt_stage::<EvidenceFile>(
+                    git_show_ref_path(ws_root, "HEAD", rel).await,
+                    "ours",
+                    rel,
+                ),
+                parse_opt_stage::<EvidenceFile>(
+                    git_show_ref_path(ws_root, branch, rel).await,
                     "theirs",
                     rel,
                 ),
@@ -2244,17 +2356,17 @@ pub async fn land_branch_into_workspace(
         for rel in &ex_ev_paths {
             let (base, ours, theirs) = match (
                 parse_opt_stage::<ExcerptVerifyReceipt>(
-                    git_show_stage(ws_root, 1, rel).await,
+                    git_show_ref_path(ws_root, &merge_base, rel).await,
                     "base",
                     rel,
                 ),
                 parse_opt_stage::<ExcerptVerifyReceipt>(
-                    git_show_stage(ws_root, 2, rel).await,
+                    git_show_ref_path(ws_root, "HEAD", rel).await,
                     "ours",
                     rel,
                 ),
                 parse_opt_stage::<ExcerptVerifyReceipt>(
-                    git_show_stage(ws_root, 3, rel).await,
+                    git_show_ref_path(ws_root, branch, rel).await,
                     "theirs",
                     rel,
                 ),
@@ -2325,16 +2437,23 @@ pub async fn land_branch_into_workspace(
     }
 
     cleanup_worktree_and_branch(ws_root, Some(branch), worktree).await;
-    Ok(LandResult::Landed(format!(
-        "Merged cleanly (auto-merged {})",
-        auto_resolved.join(", ")
-    )))
+    if auto_resolved.is_empty() {
+        Ok(LandResult::Landed("Merged cleanly".into()))
+    } else {
+        Ok(LandResult::Landed(format!(
+            "Merged cleanly (auto-merged {})",
+            auto_resolved.join(", ")
+        )))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CardKind, EpistemicState, VerificationMode};
+    use crate::model::{
+        CardKind, CheckKind, CheckReceipt, EpistemicState, RefereeRecord, RefereeVerdict,
+        VerificationMode,
+    };
     use crate::workspace::{create_card, init_workspace};
     use std::fs;
     use tempfile::tempdir;
@@ -2766,6 +2885,8 @@ EOF
             branch: None,
             worktree: None,
             summary: String::new(),
+            review_reasons: Vec::new(),
+            review_diff: None,
             logs: Vec::new(),
             log_tx,
         };
@@ -3163,5 +3284,237 @@ EOF
                 .any(|b| b.code == "git_skipped_tracked")
         );
         assert!(!pf_big.can_one_click_commit);
+    }
+
+    #[tokio::test]
+    async fn swarm_holds_statement_and_excerpt_drift_in_review_required_blocking_auto_land() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "swarm-drift", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "c1", "Claim One", CardKind::Claim).unwrap();
+        let card_path = root.join("threads/t1/cards/c1.md");
+        fs::write(
+            &card_path,
+            "+++\ntitle = \"Claim One\"\nkind = \"claim\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $f(n) > 0$.\n\n## Proof\n\nInitial proof.\n",
+        )
+        .unwrap();
+        let ws0 = Workspace::load(root).unwrap();
+        crate::referee::record_manual_referee_pass(
+            &ws0,
+            "t1",
+            "c1",
+            RefereeVerdict::Gap,
+            "seed".into(),
+            "Gaps: Justify n=1.".into(),
+        )
+        .unwrap();
+        git_init_commit(root).await;
+
+        // Worker fabricates a draft excerpt AND weakens the statement instead of proving n=1
+        let dev_script = r#"#!/bin/sh
+set -eu
+cat >/dev/null
+mkdir -p library/excerpts/magic
+cat > library/excerpts/magic/thm.md <<'EOF'
++++
+title = "Magic Theorem"
+status = "draft"
++++
+
+For all $n \ge 2$, $f(n) > 0$.
+EOF
+cat > threads/t1/cards/c1.md <<'EOF'
++++
+title = "Claim One"
+kind = "claim"
+sources = ["magic#thm"]
++++
+
+## Statement
+
+For all $n \ge 2$, $f(n) > 0$.
+
+## Proof
+
+Applying the stated bound from `magic#thm` directly yields $f(n) > 0$ for every integer $n \ge 2$.
+EOF
+"#;
+        let ref_script = r#"#!/bin/sh
+cat >/dev/null
+cat <<'EOF'
+```autocrank-verdict
+VERDICT: PASS
+PROOF_AUDIT: PASS
+CHECK_AUDIT: N/A
+EXCERPT_COVERAGE: PASS
+CRITICAL_ERRORS: none
+GAPS: none
+SUMMARY: Looks fine under magic#thm.
+```
+EOF
+"#;
+        write_mock_drivers(root, dev_script, ref_script);
+
+        let mgr = Arc::new(SwarmManager::new());
+        let sync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let snap = mgr
+            .start_wave(
+                root.to_path_buf(),
+                sync_lock.clone(),
+                SwarmConfig {
+                    targets: vec![SwarmTarget {
+                        thread: "t1".into(),
+                        card: "c1".into(),
+                    }],
+                    concurrency: 1,
+                    max_steps_per_card: 2,
+                    step_timeout_secs: 30,
+                    dev_driver: "mock-dev".into(),
+                    referee_driver: "mock-ref".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Medium,
+                    referee_effort: EffortLevel::High,
+                    auto_land: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut final_snap = snap.clone();
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if let Some(s) = mgr.snapshot() {
+                final_snap = s;
+                if !final_snap.active {
+                    break;
+                }
+            }
+        }
+        assert!(!final_snap.active);
+        let c = &final_snap.cards[0];
+        assert_eq!(
+            c.phase,
+            SwarmCardPhase::ReviewRequired,
+            "drift must hold card in ReviewRequired instead of auto-landing (got {:?}: {})",
+            c.phase,
+            c.summary
+        );
+        assert!(c.can_land, "human must be able to approve and Land");
+        assert!(c.can_discard, "human must be able to Discard");
+        assert!(
+            c.review_reasons
+                .iter()
+                .any(|r| r.contains("Statement text or card kind changed"))
+        );
+        assert!(
+            c.review_reasons
+                .iter()
+                .any(|r| r.contains("library/excerpts/"))
+        );
+        assert!(
+            c.review_diff
+                .as_deref()
+                .is_some_and(|d| d.contains("magic#thm"))
+        );
+        // Main working tree must stay untouched at original statement ($n \ge 1$)
+        assert!(
+            fs::read_to_string(&card_path)
+                .unwrap()
+                .contains("$n \\ge 1$")
+        );
+    }
+
+    #[tokio::test]
+    async fn land_branch_runs_semantic_evidence_merge_even_when_git_text_merges_cleanly() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "swarm-ev-merge", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "c1", "Claim One", CardKind::Claim).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim One\"\n+++\n\n## Statement\n\nFor all $n$, $n = n$.\n\n## Proof\n\nReflexivity.\n",
+        )
+        .unwrap();
+        let ws0 = Workspace::load(root).unwrap();
+        let h = evaluate_workspace(&ws0)
+            .card("t1", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        // Base evidence has check "a" and check "z" far apart in pretty JSON so disjoint edits
+        // at opposite ends can text-merge cleanly in Git without conflict markers.
+        let mk_chk = |id: &str| CheckReceipt {
+            check_id: id.into(),
+            kind: CheckKind::Sanity,
+            claim_hash: h.clone(),
+            file_hash: "fh".into(),
+            passed: true,
+            exit_code: 0,
+            duration_ms: 1,
+            ran_at: Utc::now(),
+            stdout_tail: "ok\nline2\nline3\nline4\n".into(),
+            stderr_tail: String::new(),
+            lean_axioms: None,
+            lean_signature: None,
+        };
+        let mut base_ev = EvidenceFile::default();
+        base_ev.checks.insert("a_chk".into(), mk_chk("a_chk"));
+        base_ev.checks.insert("m_chk".into(), mk_chk("m_chk"));
+        base_ev.checks.insert("z_chk".into(), mk_chk("z_chk"));
+        ws0.save_evidence("t1", "c1", &base_ev).unwrap();
+        git_init_commit(root).await;
+
+        // Branch records a referee PASS (at bottom of JSON)
+        run_git_raw(root, &["checkout", "-b", "swarm/test/c1"])
+            .await
+            .unwrap();
+        let mut br_ev = base_ev.clone();
+        br_ev.record_referee_pass(RefereeRecord {
+            verdict: RefereeVerdict::Pass,
+            claim_hash: h.clone(),
+            reviewer: "driver:branch-ref".into(),
+            driver: Some("branch-ref".into()),
+            model: None,
+            effort: None,
+            notes: "Clean.".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: BTreeMap::new(),
+        });
+        ws0.save_evidence("t1", "c1", &br_ev).unwrap();
+        run_git_raw(root, &["add", ".evidence"]).await.unwrap();
+        run_git_raw(root, &["commit", "-m", "branch pass"])
+            .await
+            .unwrap();
+
+        // Main updates a_chk (at top of JSON, disjoint from referee field -> Git text-merges cleanly!)
+        // AND records a human signoff
+        run_git_raw(root, &["checkout", "main"]).await.unwrap();
+        let mut main_ev = base_ev.clone();
+        main_ev.checks.get_mut("a_chk").unwrap().duration_ms = 99;
+        ws0.save_evidence("t1", "c1", &main_ev).unwrap();
+        run_git_raw(root, &["add", ".evidence"]).await.unwrap();
+        run_git_raw(root, &["commit", "-m", "main check update"])
+            .await
+            .unwrap();
+
+        let res = land_branch_into_workspace(root, "swarm/test/c1", None)
+            .await
+            .unwrap();
+        match res {
+            LandResult::Landed(msg) => {
+                assert!(
+                    msg.contains(".evidence/t1/c1.json"),
+                    "expected semantic merge on both_changed evidence file, got: {msg}"
+                );
+            }
+            LandResult::Conflict(r) => panic!("expected clean semantic merge, got conflict: {r}"),
+        }
+        let merged = Workspace::load(root).unwrap().load_evidence("t1", "c1");
+        assert_eq!(merged.checks["a_chk"].duration_ms, 99);
+        assert_eq!(
+            merged.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Pass
+        );
     }
 }
