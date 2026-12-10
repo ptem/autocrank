@@ -1106,7 +1106,7 @@ pub fn compose_prompt(
             st.label
         ));
         if !st.taints.is_empty() {
-            out.push_str(&format!("**Active taints:** {}\n\n", st.taints.join("; ")));
+            out.push_str(&format!("**Active flags:** {}\n\n", st.taints.join("; ")));
         }
         if st.check_modified_since_referee {
             out.push_str(

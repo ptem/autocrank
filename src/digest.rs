@@ -57,7 +57,7 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
             out.push('\n');
         }
 
-        out.push_str("| Card | Kind | Lifecycle | Derived state | Hash | Referee | Taints |\n");
+        out.push_str("| Card | Kind | Lifecycle | Derived state | Hash | Referee | Flags |\n");
         out.push_str("|---|---|---|---|---|---|---|\n");
         for (cid, doc) in &td.claims {
             let st = &eval.states[cid];

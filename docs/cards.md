@@ -46,7 +46,7 @@ Every Thread card uses the same three-slot layout on the Board and in the Workbe
 
 1. **Top slot (identity and status):** kind tag (`CLAIM`, `DEF`, `EX`), optional Frontier rank (`#1`, `#2`, ...) or statement lock icon, and a monospace status code on the right. Clean cards stay visually quiet (a green dot only, or `✓` after human sign-off).
 2. **Middle slot (title):** up to two lines of plain prose. Put formulas in `## Statement`, not the title.
-3. **Bottom slot (telemetry):** passing check counts (`1/1 chk`), referee passes (`1 pass`), downstream uses (`2 uses`), or active issue counts (`1 sgn`, `1 inh`, `2 blk`).
+3. **Bottom slot (telemetry):** passing check counts (`1/1 chk`), referee passes (`1 pass`), downstream uses (`2 uses`), or active issue counts (`1 sgn`, `1 cav`, `1 inh`, `2 blk`).
 
 ![Workbench three-column view showing DEF, EX, and CLAIM Thread cards in the left rail, a GAP claim in the center pane, and separated Blockers and Human Sign-off panels in the right Audit rail](./images/cards-workbench-anatomy.png)
 
@@ -68,17 +68,19 @@ Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|de
 
 | Card code | Header code | Tone | Border | Meaning | How it clears |
 | --- | --- | --- | --- | --- | --- |
-| `● ✓` | `VER` | Green | Top rule | Clean human-verified card with no active taints. | — |
-| `●` | `PASS` | Green | Top rule | Clean blind-referee pass on current hash (no taints). | — |
-| `●` | `FORMAL` | Green | Top rule | Passing `formal_proof` (Lean 4) with clean axioms and no taints. | — |
+| `● ✓` | `VER` | Green | Top rule | Clean human-verified card with no active flags. | — |
+| `●` | `PASS` | Green | Top rule | Clean blind-referee pass on current hash (no active flags). | — |
+| `●` | `FORMAL` | Green | Top rule | Passing `formal_proof` (Lean 4) with clean axioms and no active flags. | — |
 | `●` | `OK` | Green | Top rule | Clean `DEF` card, or clean `EX` card with passing checks. | — |
-| `● SGN` | `SGN` | Amber | Top rule | Refereed or verified card carrying only **human sign-off taint** (unverified `SRC` excerpt or scanned PDF). **Agents stay unblocked.** | Human verifies the cited `SRC` excerpt (no referee re-run needed). |
-| `● TAINT` | `TAINT` | Amber | Top rule | Passing `CLAIM`, `DEF`, or `EX` carrying a provenance caveat or upstream non-sign-off taint. | Resolve the cited upstream defect or caveat. |
+| `● SRC?` | `SRC?` | Amber | Top rule | Locally passing `CLAIM`, `DEF`, or `EX` waiting on a cited source — either human excerpt sign-off (`1 sgn` / `1 inh`, **agents stay unblocked**) or weak source provenance (`1 cav`, e.g. `abstract_only` or `unrefereed_preprint`). | Human verifies the cited `SRC` excerpt in Library (no referee re-run needed), or upgrades weak source provenance. |
+| `● DEPS` | `DEPS` | Amber | Top rule | Locally passing card waiting on an upstream `dep` that is not clean yet. | Resolve the cited upstream card. |
+| `● LEAN?` | `LEAN?` | Amber | Top rule | Human-verified card in a `formal`-mode thread missing a passing Lean `formal_proof` check. | Bind and pass a Lean 4 `formal_proof` check. |
 | `● STALE` | `STALE` | Amber | Top rule | Body, premise, convention, or bound check changed after the last pass. | Re-run checks and blind referee (`referee run`). |
 | `● UNREF` | `UNREF` | Amber | Top rule | Bound checks passed on the current hash, but no blind referee has reviewed it yet. | Run a blind referee (`referee run`). |
 | `○ DRAFT` | `DRAFT` | Muted | Top rule | Untested `CLAIM` with no current check or referee pass. | Write proof, run checks, and run blind referee. |
 | `○ UNCK` | `UNCK` | Muted | Top rule | `EX` card whose bound checks have not run on the current hash. | Run checks (`run-check`). |
-| `● GAP` | `GAP` | Red | **4-sided red** | Blind referee returned `GAP` (missing step or justification) or pre-check blocked the proof. | Fix the proof and re-run referee, or explicitly waive via `verify --waive-gap`. |
+| `● GAP` | `GAP` | Red | **4-sided red** | Blind referee returned `GAP` (missing step or justification), an unwaived gap remains on a signed-off card, or pre-check blocked the proof. | Fix the proof and re-run referee, or explicitly waive via `verify --waive-gap`. |
+| `● LINK` | `LINK` | Red | **4-sided red** | Direct broken reference on this card (missing `dep`, missing `#excerpt`, missing source, or undefined convention). | Fix the broken slug or add the missing target. |
 | `● FAIL` | `FAIL` | Red | **4-sided red** | Blind referee returned `FAIL` or a bound check exited non-zero. **Never waivable.** | Fix the error, re-run checks, and obtain a clean referee pass. |
 | `● LOCK!` | `LOCK!` | Red | **4-sided red** | Statement or `kind` changed while statement-locked. | Revert the edit or run `lock-statement --unlock`. |
 | `● SUSP` | `SUSP` | Red | **4-sided red** | Card (or an ancestor) cites a `SUSP` suspect Library card. | Human clears the suspect flag or card removes the citation. |
@@ -151,10 +153,10 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 
 | Card code | Header code | Tone | Border | Meaning | Effect on downstream Thread cards and automation |
 | --- | --- | --- | --- | --- | --- |
-| `●` | `VER` | Green | Left rule | Verified by exact arXiv `.tex` match (`OpenedTex`) or human check against the PDF (`HumanVerified`), bound by a receipt in `.evidence/_excerpts/`. | Clean. Zero taint on downstream cards. |
-| `● DRAFT` | `DRAFT` | Amber | Left rule | Newly added excerpt not yet verified against the PDF. | Adds non-blocking **human sign-off taint** (`SGN`). **Agents stay unblocked.** |
-| `● OCR` | `OCR` | Amber | Left rule | Transcribed from rendered PDF page images (`ocr_unverified`), awaiting human check. | Adds non-blocking **human sign-off taint** (`SGN`). **Agents stay unblocked.** |
-| `● MOD` | `MOD` | Amber | Left rule | Marked `verified` earlier, but the verbatim body changed after its `.evidence/_excerpts/` receipt was written. | Treated as unverified (`SGN` sign-off taint) until re-verified by a human. |
+| `●` | `VER` | Green | Left rule | Verified by exact arXiv `.tex` match (`OpenedTex`) or human check against the PDF (`HumanVerified`), bound by a receipt in `.evidence/_excerpts/`. | Clean. Zero downstream flag on citing cards. |
+| `● DRAFT` | `DRAFT` | Amber | Left rule | Newly added excerpt not yet verified against the PDF. | Marks citing cards `SRC?` (`sgn`, non-blocking). **Agents stay unblocked.** |
+| `● OCR` | `OCR` | Amber | Left rule | Transcribed from rendered PDF page images (`ocr_unverified`), awaiting human check. | Marks citing cards `SRC?` (`sgn`, non-blocking). **Agents stay unblocked.** |
+| `● MOD` | `MOD` | Amber | Left rule | Marked `verified` earlier, but the verbatim body changed after its `.evidence/_excerpts/` receipt was written. | Treated as unverified (`SRC?` / `sgn`) until re-verified by a human. |
 | `● SUSP` | `SUSP` | Red | **4-sided red** | Flagged suspect (`suspect = true`) because the published result or transcription may contain a mathematical error. | **Hard blocker.** Always shown on the Board (even with `Sources` off) and **pauses downstream Frontier and Swarm** until a human clears the flag. |
 
 ---
@@ -167,12 +169,12 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 
 1. **Agent Frontier (`autocrank next`, `cook`, `swarm`):**
    - Pulls active `CLAIM` Thread cards with structural work (`DRAFT`, `STALE`, `UNREF`, `GAP`, `FAIL`, `LOCK!`, failed checks) whose upstream dependencies have no structural blockers and no `SUSP` suspect Library cards.
-   - **Ignores passive human sign-off taint (`SGN`).** If a lemma passed its checks and blind referee while citing an `OCR` or `DRAFT` Library card, agents treat it as ready upstream context and keep proving downstream claims.
+   - **Ignores passive human source sign-off (`SRC?` / `sgn`).** If a lemma passed its checks and blind referee while citing an `OCR` or `DRAFT` Library card, agents treat it as ready upstream context and keep proving downstream claims.
    - **Stops at `SUSP` suspect sources.** If an agent or human flags a cited Library card as suspect, every downstream Thread card pauses and stays out of `next` and `swarm` until a human clears the flag or the dependency changes.
 
-2. **Human Sign-off Queue (**Sign-off (`V`)** on Board and Library `Todo` / `Susp` filters):**
+2. **Human Sign-off Queue (**Sign-off (`V`)** on Board, Workbench `Sign-off` filter, and Library `Todo` / `Susp` filters):**
    - Lists root Library cards that need human review, ordered with `SUSP` suspect sources first and then by downstream blast radius.
-   - Verifying an unchanged `DRAFT` or `OCR` Library card clears `SGN` taint across every downstream Thread card immediately **without re-running blind referees**, because `autocrank` hashes excerpt text independently of its verification status.
+   - Verifying an unchanged `DRAFT` or `OCR` Library card clears `SRC?` (`sgn`) across every downstream Thread card immediately **without re-running blind referees**, because `autocrank` hashes excerpt text independently of its verification status.
 
 ![Human sign-off queue modal on the Board listing a suspect source with Clear suspect and draft or OCR excerpts with Open PDF verifier and Mark verified controls](./images/cards-signoff-modal.png)
 

@@ -908,7 +908,7 @@ pub fn render_stats_markdown(
         String::new()
     };
     out.push_str(&format!(
-        "- **Workspace:** {} active cards ({} claims, {} defs, {} examples{suspect_note}) — **{} / {}** ({clean_pct:.0}%) claims clean green, {} passed (tainted), {} gap, {} falsified/broken, {} pending verification\n",
+        "- **Workspace:** {} active cards ({} claims, {} defs, {} examples{suspect_note}) — **{} / {}** ({clean_pct:.0}%) claims clean green, {} passed (flagged), {} gap, {} falsified/broken, {} pending verification\n",
         ws_stats.active_cards,
         ws_stats.claims,
         ws_stats.definitions,
@@ -967,7 +967,7 @@ pub fn render_stats_markdown(
     if ws_stats.per_thread.len() > 1 {
         out.push_str(
             "\n#### Per-thread breakdown\n\n\
-             | Thread | Mode | Cards | Clean green | Tainted | Gaps | Checks | Runs | Tokens |\n\
+             | Thread | Mode | Cards | Clean green | Flagged | Gaps | Checks | Runs | Tokens |\n\
              | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
         );
         for tr in &ws_stats.per_thread {

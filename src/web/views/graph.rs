@@ -118,7 +118,7 @@ fn render_excerpt_signoff_row(
       <a class="btn primary" href="/library/{s}" target="_blank" rel="noopener">Open source &#8599;</a>
     </div>
   </div>
-  <div class="cb-modal-row-meta small muted"><code>{s}</code> &middot; Pin and verify a <code>#excerpt</code> from this source to clear source taint.</div>
+  <div class="cb-modal-row-meta small muted"><code>{s}</code> &middot; Pin and verify a <code>#excerpt</code> from this source to clear source sign-off.</div>
 </div>"#,
             prov = escape_html(ls.provenance.label()),
             cit = escape_html(&ls.citation),
@@ -399,7 +399,7 @@ fn render_signoff_queue_modal(
         .unwrap_or_else(|| "all threads".to_string());
     let mut out = format!(
         r#"<div class="cb-modal-summary">
-  <div class="small muted tabular"><strong>{} root(s)</strong> in {scope_lbl} &middot; Ordered by suspect sources first, then downstream blast radius. Verifying an excerpt clears sign-off taint across every downstream card without re-running referees.</div>
+  <div class="small muted tabular"><strong>{} root(s)</strong> in {scope_lbl} &middot; Ordered by suspect sources first, then downstream blast radius. Verifying an excerpt clears source sign-off across every downstream card without re-running referees.</div>
 </div>"#,
         queue.len(),
     );
@@ -1646,7 +1646,7 @@ pub fn render_graph_page(
         <div class="cb-legend-items">
           <span><i class="cb-dot dot-blocker"></i>Blocker / Gap / Broken</span>
           <span><i class="cb-dot dot-clean"></i>Clean / Verified</span>
-          <span><i class="cb-dot dot-warn"></i>Stale / Tainted</span>
+          <span><i class="cb-dot dot-warn"></i>Stale / Deps / Source</span>
           <span><i class="cb-dot dot-muted"></i>Untested</span>
           {live_ref_legend}
           <span>Dashed = cross-thread</span>

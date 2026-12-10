@@ -14,7 +14,7 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank stats [--thread <slug>] [--json]` | Summarize local driver invocations, raw token counts (`input`, `cache_write`, `cache_read`, `output`), latency, and outcome counts from gitignored `.ledger/runs/` grouped by `(task, model, effort)`. |
 | `autocrank check [--thread <slug>]` | Validate schemas, links, shared/thread conventions, excerpts, statement locks, and workspace-wide DAG acyclicity. Exits non-zero on errors. |
 | `autocrank next [--thread <slug>] [--json]` | Print the deterministic bottom-up frontier of unblocked actionable cards (Broken → RefereeGap → Stale → NeedsReferee → Untested, ties broken by transitive `unblocks_count`). |
-| `autocrank status [--thread <slug>] [--json]` | Print derived epistemic states, card kind tags (`[DEF]`/`[EX]`), short Merkle hashes, statement lock status, lifecycle, and active taints. |
+| `autocrank status [--thread <slug>] [--json]` | Print derived epistemic states, card kind tags (`[DEF]`/`[EX]`), short Merkle hashes, statement lock status, lifecycle, and active flags. |
 | `autocrank context <thread> [card]` | Print a compact orientation dump for a thread (including top `next` frontier and shared conventions) or single card (matches slug or unique title substring). |
 | `autocrank digest [--thread <slug>]` | Generate a deterministic Markdown summary of validated card states. |
 

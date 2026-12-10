@@ -166,13 +166,84 @@ pub fn render_claim_panes(
     } else {
         ""
     };
-    let head_taint_meta = if st.taints.is_empty() {
+    let head_flag_meta = if st.taint_entries.is_empty() {
         String::new()
     } else {
-        format!(
-            r#"<span class="meta-sep">|</span><span class="mono t-warn">Tainted: {}</span>"#,
-            st.taints.len()
-        )
+        let mut suspect_n = 0usize;
+        let mut broken_n = 0usize;
+        let mut gap_n = 0usize;
+        let mut formal_n = 0usize;
+        let mut upstream_n = 0usize;
+        let mut signoff_n = 0usize;
+        let mut caveat_n = 0usize;
+        for te in &st.taint_entries {
+            match te.category {
+                TaintCategory::SuspectSource => suspect_n += 1,
+                TaintCategory::HumanSignoff => signoff_n += 1,
+                TaintCategory::Caveat => caveat_n += 1,
+                TaintCategory::Structural => {
+                    if !te.direct {
+                        upstream_n += 1;
+                    } else if te.message == "open referee gap on current hash" {
+                        gap_n += 1;
+                    } else if te.message == "formal thread missing passing formal_proof check" {
+                        formal_n += 1;
+                    } else if te.message.starts_with("missing ")
+                        || te.message.starts_with("undefined ")
+                    {
+                        broken_n += 1;
+                    } else if te.message != "statement lock broken"
+                        && te.message != "dependency cycle"
+                        && te.message != "formal check added or modified since last referee pass"
+                    {
+                        upstream_n += 1;
+                    }
+                }
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if suspect_n > 0 {
+            parts.push(format!("{suspect_n} suspect"));
+        }
+        if broken_n > 0 {
+            parts.push(if broken_n == 1 {
+                "1 broken ref".to_string()
+            } else {
+                format!("{broken_n} broken refs")
+            });
+        }
+        if gap_n > 0 {
+            parts.push(format!("{gap_n} open gap"));
+        }
+        if formal_n > 0 {
+            parts.push("missing Lean".to_string());
+        }
+        if upstream_n > 0 {
+            parts.push(format!("{upstream_n} upstream"));
+        }
+        if signoff_n > 0 {
+            parts.push(format!("{signoff_n} sign-off"));
+        }
+        if caveat_n > 0 {
+            parts.push(if caveat_n == 1 {
+                "1 source caveat".to_string()
+            } else {
+                format!("{caveat_n} source caveats")
+            });
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            let tone_cls = if suspect_n > 0 || broken_n > 0 || gap_n > 0 {
+                "t-err"
+            } else {
+                "t-warn"
+            };
+            format!(
+                r#"<span class="meta-sep">|</span><span class="mono {tone_cls}">{}</span>"#,
+                escape_html(&parts.join(" · "))
+            )
+        }
     };
     let head_tele_right = if tele_right.is_empty() {
         String::new()
@@ -260,7 +331,7 @@ pub fn render_claim_panes(
       <span class="mono t-mute">{tele_left_esc}{head_tele_right}</span>
       <span class="meta-sep">|</span>
       <span class="mono t-sub"><code class="copy-slug" title="Click to copy {slug}/{cid}" onclick="copyAutocrankRef(this, '{slug}/{cid}')">{slug}/{cid}</code> &middot; <code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
-      {head_taint_meta}{head_lock_meta}
+      {head_flag_meta}{head_lock_meta}
     </div>
   </div>
   <div id="sync-banner" class="sync-banner">
@@ -377,6 +448,7 @@ pub fn render_claim_panes(
         }
     }
     let mut signoff_items: Vec<String> = Vec::new();
+    let mut caveat_items: Vec<String> = Vec::new();
     for entry in &st.taint_entries {
         if entry.message == "statement lock broken" {
             continue;
@@ -483,9 +555,14 @@ pub fn render_claim_panes(
             TaintCategory::SuspectSource => {
                 blocker_items.push((true, html));
             }
-            TaintCategory::HumanSignoff | TaintCategory::Caveat => {
+            TaintCategory::HumanSignoff => {
                 if !signoff_items.contains(&html) {
                     signoff_items.push(html);
+                }
+            }
+            TaintCategory::Caveat => {
+                if !caveat_items.contains(&html) {
+                    caveat_items.push(html);
                 }
             }
         }
@@ -522,6 +599,19 @@ pub fn render_claim_panes(
   <div class="rr-blocker-list">{rows}</div>
 </div>"#,
             n = signoff_items.len(),
+        ));
+    }
+    if !caveat_items.is_empty() {
+        let rows: String = caveat_items
+            .iter()
+            .map(|html| format!(r#"<div class="rr-signoff-line">{html}</div>"#))
+            .collect();
+        blockers_block.push_str(&format!(
+            r#"<div class="rr-pinned-signoff">
+  <div class="rr-head-row"><h2>Source caveats</h2><span class="small muted tabular">{n} &middot; provenance</span></div>
+  <div class="rr-blocker-list">{rows}</div>
+</div>"#,
+            n = caveat_items.len(),
         ));
     }
 
@@ -911,18 +1001,18 @@ pub fn render_claim_panes(
                 .iter()
                 .any(|t| t != "open referee gap on current hash")
             {
-                other_warns.push("upstream/source taint present");
+                other_warns.push("upstream or source flags present");
             }
             let warn_box = if has_open_gap && other_warns.is_empty() {
                 r#"<div class="rr-blocker-line">Open referee gap on this revision. Check the box below with a reason to waive it and unblock downstream cards.</div>"#.to_string()
             } else if has_open_gap {
                 format!(
-                    r#"<div class="rr-blocker-line">Open referee gap plus {}. Waiving clears only the gap; other taints stay until resolved.</div>"#,
+                    r#"<div class="rr-blocker-line">Open referee gap plus {}. Waiving clears only the gap; other flags stay until resolved.</div>"#,
                     other_warns.join(", ")
                 )
             } else if !other_warns.is_empty() {
                 format!(
-                    r#"<div class="rr-blocker-line">Override: {}. Status stays tainted until cleared.</div>"#,
+                    r#"<div class="rr-blocker-line">Override: {}. Card stays flagged until cleared.</div>"#,
                     other_warns.join(", ")
                 )
             } else {

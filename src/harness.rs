@@ -221,7 +221,7 @@ Stay read-only during orientation unless the user asks for an edit.
    instead of reading every card file by hand.
 4. Check `threads/<thread>/routes.toml` and any open `?` questions in `threads/<thread>/notes/scratch.md`.
 5. Report concisely:
-   - Current epistemic state of active cards and any structural/taint blockers.
+   - Current epistemic state of active cards and any blockers or flags.
    - Logged dead ends or source errata so we do not repeat refuted work.
    - The single highest-leverage next action (e.g. falsify, formal check, blind referee, or decompile next section).
 "#

@@ -240,8 +240,8 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
     let st_clean = run_ac(root, &["status"]);
     let st_clean_out = String::from_utf8_lossy(&st_clean.stdout);
     assert!(
-        !st_clean_out.contains("TAINT:"),
-        "verified excerpt should clear scanned_pdf taint, got:\n{st_clean_out}"
+        !st_clean_out.contains("FLAGS:"),
+        "verified excerpt should clear scanned_pdf flag, got:\n{st_clean_out}"
     );
 
     // 3. Run falsification check & deterministic pre-check

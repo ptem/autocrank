@@ -946,7 +946,7 @@ async fn main() -> Result<()> {
                             extras.push("CHECK MODIFIED".to_string());
                         }
                         if !st.taints.is_empty() {
-                            extras.push(format!("TAINT: {}", st.taints.join("; ")));
+                            extras.push(format!("FLAGS: {}", st.taints.join("; ")));
                         }
                         let tail = if extras.is_empty() {
                             "clean".to_string()

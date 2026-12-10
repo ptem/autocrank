@@ -665,6 +665,55 @@ fn collect_excerpt_taints(
     }
 }
 
+fn flagged_reason_and_tone(
+    taint_entries: &[TaintEntry],
+    has_failed_check: bool,
+) -> (&'static str, BadgeTone) {
+    if has_failed_check {
+        return ("check failed", BadgeTone::Error);
+    }
+    if taint_entries
+        .iter()
+        .any(|t| t.category == TaintCategory::SuspectSource)
+    {
+        return ("suspect source", BadgeTone::Error);
+    }
+    if taint_entries.iter().any(|t| {
+        t.category == TaintCategory::Structural
+            && t.direct
+            && t.message == "open referee gap on current hash"
+    }) {
+        return ("open gap", BadgeTone::Error);
+    }
+    if taint_entries.iter().any(|t| {
+        t.category == TaintCategory::Structural
+            && t.direct
+            && (t.message.starts_with("missing ") || t.message.starts_with("undefined "))
+    }) {
+        return ("broken ref", BadgeTone::Error);
+    }
+    if taint_entries.iter().any(|t| {
+        t.category == TaintCategory::Structural
+            && t.direct
+            && t.message == "formal thread missing passing formal_proof check"
+    }) {
+        return ("missing formal", BadgeTone::Warning);
+    }
+    if taint_entries
+        .iter()
+        .any(|t| t.category == TaintCategory::Structural)
+    {
+        return ("upstream", BadgeTone::Warning);
+    }
+    if taint_entries
+        .iter()
+        .any(|t| t.category == TaintCategory::HumanSignoff)
+    {
+        return ("sign-off", BadgeTone::Warning);
+    }
+    ("source caveat", BadgeTone::Warning)
+}
+
 fn derive_card(
     ws: &Workspace,
     key: &CardKey,
@@ -1138,16 +1187,17 @@ fn derive_card(
 
     let taints: Vec<String> = taint_entries.iter().map(|e| e.message.clone()).collect();
 
-    // NEVER render a green badge if any taint, failed check, or broken statement lock exists!
-    let tainted = !taint_entries.is_empty() || has_failed_check;
+    // NEVER render a green badge if any flag, failed check, or broken statement lock exists!
+    let flagged = !taint_entries.is_empty() || has_failed_check;
+    let (flag_reason, flag_tone) = flagged_reason_and_tone(&taint_entries, has_failed_check);
     let (mut label, mut tone, mut is_clean_green) = match state {
         EpistemicState::Definition => {
             if statement_lock_broken {
                 ("Definition (lock broken)".into(), BadgeTone::Error, false)
             } else if has_failed_check {
                 ("Definition (check failed)".into(), BadgeTone::Error, false)
-            } else if tainted {
-                ("Definition (tainted)".into(), BadgeTone::Warning, false)
+            } else if flagged {
+                (format!("Definition ({flag_reason})"), flag_tone, false)
             } else {
                 ("Definition".into(), BadgeTone::Primary, false)
             }
@@ -1155,8 +1205,8 @@ fn derive_card(
         EpistemicState::Example => {
             if statement_lock_broken {
                 ("Example (lock broken)".into(), BadgeTone::Error, false)
-            } else if tainted {
-                ("Example (tainted)".into(), BadgeTone::Warning, false)
+            } else if flagged {
+                (format!("Example ({flag_reason})"), flag_tone, false)
             } else if has_any_passed_check {
                 ("Example (checked)".into(), BadgeTone::Primary, false)
             } else {
@@ -1176,22 +1226,22 @@ fn derive_card(
         EpistemicState::Untested => ("Untested".into(), BadgeTone::Muted, false),
         EpistemicState::Cycle => ("Dependency cycle".into(), BadgeTone::Error, false),
         EpistemicState::RefereedPass => {
-            if tainted {
-                ("Refereed (tainted)".into(), BadgeTone::Warning, false)
+            if flagged {
+                (format!("Refereed ({flag_reason})"), flag_tone, false)
             } else {
                 ("Refereed pass".into(), BadgeTone::Primary, false)
             }
         }
         EpistemicState::FormalProved => {
-            if tainted {
-                ("Formal (tainted)".into(), BadgeTone::Warning, false)
+            if flagged {
+                (format!("Formal ({flag_reason})"), flag_tone, false)
             } else {
                 ("Formal proved".into(), BadgeTone::Success, true)
             }
         }
         EpistemicState::HumanVerified => {
-            if tainted {
-                ("Verified (tainted)".into(), BadgeTone::Warning, false)
+            if flagged {
+                (format!("Verified ({flag_reason})"), flag_tone, false)
             } else if has_passed_formal && referee_gap_waived {
                 (
                     "Verified (formal + human, gap waived)".into(),
@@ -1916,7 +1966,7 @@ mod tests {
         assert_eq!(st.state, EpistemicState::HumanVerified);
         assert!(!st.is_clean_green);
         assert_eq!(st.tone, BadgeTone::Warning);
-        assert_eq!(st.label, "Verified (tainted)");
+        assert_eq!(st.label, "Verified (source caveat)");
     }
 
     #[test]

@@ -3845,3 +3845,184 @@ async fn unattended_worker_consent_gates_swarm_cook_and_persists_in_repo_setting
         serde_json::from_slice(&r_pf2.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(pf_json2["allow_unattended_workers"], true);
 }
+
+#[tokio::test]
+async fn actionable_badges_signoff_filter_and_separated_source_caveats_render() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "flag-ui", "t1", VerificationMode::Hybrid).unwrap();
+
+    // Register two library sources: one LocalPdf (with draft excerpt) and one AbstractOnly (caveat).
+    fs::write(
+        root.join("library/index.toml"),
+        r#"[sources.p-pdf]
+citation = "Paper A"
+provenance = "local_pdf"
+
+[sources.p-abs]
+citation = "Paper B (abstract only)"
+provenance = "abstract_only"
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("library/excerpts/p-pdf")).unwrap();
+    fs::write(
+        root.join("library/excerpts/p-pdf/lem1.md"),
+        "+++\ntitle = \"Lemma 1\"\npages = \"2\"\nstatus = \"draft\"\n+++\n\nStatement.\n",
+    )
+    .unwrap();
+
+    // Root card cites BOTH the draft excerpt (HumanSignoff) and abstract_only source (Caveat).
+    fs::write(
+        root.join("threads/t1/cards/root-lem.md"),
+        "+++\ntitle = \"Root Lemma\"\nsources = [\"p-pdf#lem1\", \"p-abs\"]\n+++\n\n## Statement\n$1=1$.\n\n## Proof\nTrivial.\n",
+    )
+    .unwrap();
+    // Downstream card inherits both; should NOT appear in direct-root Sign-off sidebar filter.
+    fs::write(
+        root.join("threads/t1/cards/down-lem.md"),
+        "+++\ntitle = \"Downstream Lemma\"\ndeps = [\"root-lem\"]\n+++\n\n## Statement\n$2=2$.\n\n## Proof\nBy root.\n",
+    )
+    .unwrap();
+
+    // Pass blind referee on both so both render as locally-passing SRC? cards.
+    let ws = Workspace::load(root).unwrap();
+    let ev = crate::merkle::evaluate_workspace(&ws);
+    for cid in ["root-lem", "down-lem"] {
+        let h = ev.card("t1", cid).unwrap().merkle_hash.clone();
+        ws.save_evidence(
+            "t1",
+            cid,
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Pass,
+                    claim_hash: h,
+                    reviewer: "blind-ref".into(),
+                    driver: None,
+                    model: None,
+                    effort: None,
+                    notes: "ok".into(),
+                    recorded_at: chrono::Utc::now(),
+                    check_file_hashes: std::collections::BTreeMap::new(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let canon = root.canonicalize().unwrap();
+    let st = Arc::new(AppState::new(
+        canon,
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(st);
+
+    // 1. Workbench card view on root-lem: separated panels + granular header breakdown, no "Tainted:"
+    let r_wb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/root-lem?filter=signoff")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wb.status(), StatusCode::OK);
+    let wb_html = String::from_utf8(
+        r_wb.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(wb_html.contains("1 sign-off · 1 source caveat"));
+    assert!(!wb_html.contains("Tainted:"));
+    assert!(wb_html.contains("<h2>Human sign-off</h2>"));
+    assert!(wb_html.contains("<h2>Source caveats</h2>"));
+    assert!(wb_html.contains(">Sign-off</a>"));
+    // Direct-root Sign-off sidebar filter includes root-lem and excludes inherited-only down-lem.
+    assert!(wb_html.contains(r#"data-card-key="t1/root-lem""#));
+    assert!(!wb_html.contains(r#"data-card-key="t1/down-lem""#));
+
+    // Legacy ?filter=stale alias maps cleanly to the same direct-root Sign-off filter.
+    let r_legacy = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/root-lem?filter=stale")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let legacy_html = String::from_utf8(
+        r_legacy
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(legacy_html.contains(r#"data-card-key="t1/root-lem""#));
+    assert!(!legacy_html.contains(r#"data-card-key="t1/down-lem""#));
+
+    // 2. Board uses SRC? badge and updated legend, never TAINT
+    let r_board = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let board_html = String::from_utf8(
+        r_board
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(board_html.contains("SRC?"));
+    assert!(board_html.contains("Stale / Deps / Source"));
+    assert!(!board_html.contains("Stale / Tainted"));
+
+    // 3. Stats page renders Flagged instead of Tainted
+    let r_stats = app
+        .oneshot(
+            Request::builder()
+                .uri("/stats")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let stats_html = String::from_utf8(
+        r_stats
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(stats_html.contains("2 flagged"));
+    assert!(!stats_html.contains("2 tainted"));
+}

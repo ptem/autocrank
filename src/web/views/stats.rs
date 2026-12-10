@@ -58,7 +58,7 @@ fn render_advanced_sections(
         (
             "Claim states",
             format!(
-                "{} formal · {} human · {} refereed · {} tainted",
+                "{} formal · {} human · {} refereed · {} flagged",
                 ws_stats.formal_proved,
                 ws_stats.human_verified,
                 ws_stats.refereed_pass,
@@ -243,7 +243,7 @@ fn render_advanced_sections(
           <th>Mode</th>
           <th class="num">Cards</th>
           <th class="num">Clean green</th>
-          <th class="num">Tainted</th>
+          <th class="num">Flagged</th>
           <th class="num">Gaps</th>
           <th class="num">Checks</th>
           <th class="num">Runs</th>
@@ -519,7 +519,7 @@ pub fn render_stats_page(
         format!(
             r#"<div class="stats-bar" aria-label="Claim progress breakdown">{}{}{}{}</div>"#,
             seg(clean, "success", "clean green"),
-            seg(warn, "warning", "gap, stale, or tainted"),
+            seg(warn, "warning", "gap, stale, or flagged"),
             seg(fail, "error", "falsified or cycle"),
             seg(rest, "muted", "untested or awaiting referee"),
         )
@@ -558,7 +558,7 @@ pub fn render_stats_page(
         let pct = (ws_stats.clean_green as f64 * 100.0) / ws_stats.claims as f64;
         if ws_stats.passed_tainted > 0 {
             format!(
-                "of {} ({pct:.0}% · {} tainted)",
+                "of {} ({pct:.0}% · {} flagged)",
                 ws_stats.claims, ws_stats.passed_tainted
             )
         } else {

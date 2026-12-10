@@ -1062,10 +1062,46 @@ impl DerivedClaimState {
             .any(|t| t.category == TaintCategory::Structural)
     }
 
+    pub fn has_direct_unwaived_gap(&self) -> bool {
+        self.taint_entries.iter().any(|t| {
+            t.category == TaintCategory::Structural
+                && t.direct
+                && t.message == "open referee gap on current hash"
+        })
+    }
+
+    pub fn has_direct_broken_ref(&self) -> bool {
+        self.taint_entries.iter().any(|t| {
+            t.category == TaintCategory::Structural
+                && t.direct
+                && (t.message.starts_with("missing ") || t.message.starts_with("undefined "))
+        })
+    }
+
+    pub fn has_direct_missing_formal(&self) -> bool {
+        self.taint_entries.iter().any(|t| {
+            t.category == TaintCategory::Structural
+                && t.direct
+                && t.message == "formal thread missing passing formal_proof check"
+        })
+    }
+
+    pub fn has_upstream_structural_taint(&self) -> bool {
+        self.taint_entries
+            .iter()
+            .any(|t| t.category == TaintCategory::Structural && !t.direct)
+    }
+
     pub fn has_suspect_taint(&self) -> bool {
         self.taint_entries
             .iter()
             .any(|t| t.category == TaintCategory::SuspectSource)
+    }
+
+    pub fn has_direct_suspect_taint(&self) -> bool {
+        self.taint_entries
+            .iter()
+            .any(|t| t.category == TaintCategory::SuspectSource && t.direct)
     }
 
     pub fn has_blocking_taint(&self) -> bool {
@@ -1090,6 +1126,20 @@ impl DerivedClaimState {
         self.taint_entries
             .iter()
             .filter(|t| t.category == TaintCategory::HumanSignoff && !t.direct)
+            .count()
+    }
+
+    pub fn direct_caveat_count(&self) -> usize {
+        self.taint_entries
+            .iter()
+            .filter(|t| t.category == TaintCategory::Caveat && t.direct)
+            .count()
+    }
+
+    pub fn inherited_caveat_count(&self) -> usize {
+        self.taint_entries
+            .iter()
+            .filter(|t| t.category == TaintCategory::Caveat && !t.direct)
             .count()
     }
 }

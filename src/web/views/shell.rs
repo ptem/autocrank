@@ -1607,7 +1607,9 @@ pub(super) fn render_left_rail(
                             | EpistemicState::Falsified
                     ),
                     "verified" => st.is_clean_green,
-                    "stale" => st.state == EpistemicState::Stale || !st.taints.is_empty(),
+                    "signoff" | "stale" => {
+                        st.direct_human_signoff_count() > 0 || st.has_direct_suspect_taint()
+                    }
                     _ => true,
                 };
                 keep.then(|| (id.clone(), None))
@@ -1782,14 +1784,18 @@ pub(super) fn render_left_rail(
       <a href="/t/{slug}?filter=frontier{inact_q}" class="{f_fr}" title="Unblocked next-step frontier ({fr_n})">Frontier</a>
       <a href="/t/{slug}?filter=attention{inact_q}" class="{f_att}">Todo</a>
       <a href="/t/{slug}?filter=verified{inact_q}" class="{f_ver}">Clean</a>
-      <a href="/t/{slug}?filter=stale{inact_q}" class="{f_st}">Taint</a>
+      <a href="/t/{slug}?filter=signoff{inact_q}" class="{f_sgn}" title="Direct root cards needing human source sign-off or suspect review">Sign-off</a>
     </div>"#,
             f_all = if filter == "all" { "active" } else { "" },
             f_fr = if filter == "frontier" { "active" } else { "" },
             fr_n = frontier_items.len(),
             f_att = if filter == "attention" { "active" } else { "" },
             f_ver = if filter == "verified" { "active" } else { "" },
-            f_st = if filter == "stale" { "active" } else { "" },
+            f_sgn = if filter == "signoff" || filter == "stale" {
+                "active"
+            } else {
+                ""
+            },
         )
     };
 

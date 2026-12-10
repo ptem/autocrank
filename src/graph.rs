@@ -30,6 +30,45 @@ pub struct CardStatusGlyph {
     pub human_verified: bool,
 }
 
+fn flagged_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
+    if st.has_direct_unwaived_gap() {
+        CardStatusGlyph {
+            tone: "err",
+            quiet_code: "GAP",
+            header_code: "GAP",
+            human_verified: false,
+        }
+    } else if st.has_direct_broken_ref() {
+        CardStatusGlyph {
+            tone: "err",
+            quiet_code: "LINK",
+            header_code: "LINK",
+            human_verified: false,
+        }
+    } else if st.has_direct_missing_formal() {
+        CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "LEAN?",
+            header_code: "LEAN?",
+            human_verified: false,
+        }
+    } else if st.has_upstream_structural_taint() || st.has_structural_taint() {
+        CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "DEPS",
+            header_code: "DEPS",
+            human_verified: false,
+        }
+    } else {
+        CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "SRC?",
+            header_code: "SRC?",
+            human_verified: false,
+        }
+    }
+}
+
 pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
     if st.statement_lock_broken {
         return CardStatusGlyph {
@@ -88,22 +127,8 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
                     header_code: "VER",
                     human_verified: true,
                 }
-            } else if (st.direct_human_signoff_count() + st.inherited_human_signoff_count()) > 0
-                && !st.has_blocking_taint()
-            {
-                CardStatusGlyph {
-                    tone: "warn",
-                    quiet_code: "SGN",
-                    header_code: "SGN",
-                    human_verified: false,
-                }
             } else {
-                CardStatusGlyph {
-                    tone: "warn",
-                    quiet_code: "TAINT",
-                    header_code: "TAINT",
-                    human_verified: false,
-                }
+                flagged_status_glyph(st)
             }
         }
         EpistemicState::FormalProved => {
@@ -115,12 +140,7 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
                     human_verified: false,
                 }
             } else {
-                CardStatusGlyph {
-                    tone: "warn",
-                    quiet_code: "TAINT",
-                    header_code: "TAINT",
-                    human_verified: false,
-                }
+                flagged_status_glyph(st)
             }
         }
         EpistemicState::RefereedPass => {
@@ -131,22 +151,8 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
                     header_code: "PASS",
                     human_verified: false,
                 }
-            } else if (st.direct_human_signoff_count() + st.inherited_human_signoff_count()) > 0
-                && !st.has_blocking_taint()
-            {
-                CardStatusGlyph {
-                    tone: "warn",
-                    quiet_code: "SGN",
-                    header_code: "SGN",
-                    human_verified: false,
-                }
             } else {
-                CardStatusGlyph {
-                    tone: "warn",
-                    quiet_code: "TAINT",
-                    header_code: "TAINT",
-                    human_verified: false,
-                }
+                flagged_status_glyph(st)
             }
         }
         EpistemicState::NeedsReferee => CardStatusGlyph {
@@ -164,22 +170,12 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
                     human_verified: false,
                 }
             } else {
-                CardStatusGlyph {
-                    tone: "warn",
-                    quiet_code: "TAINT",
-                    header_code: "TAINT",
-                    human_verified: false,
-                }
+                flagged_status_glyph(st)
             }
         }
         EpistemicState::Example => {
             if !st.taints.is_empty() {
-                CardStatusGlyph {
-                    tone: "warn",
-                    quiet_code: "TAINT",
-                    header_code: "TAINT",
-                    human_verified: false,
-                }
+                flagged_status_glyph(st)
             } else if st.label.contains("checked") {
                 CardStatusGlyph {
                     tone: "ok",
@@ -369,12 +365,18 @@ pub fn card_slot_telemetry(
 
     let direct_sgn = st.direct_human_signoff_count();
     let inh_sgn = st.inherited_human_signoff_count();
+    let direct_cav = st.direct_caveat_count();
+    let inh_cav = st.inherited_caveat_count();
     let (foot_right, foot_right_tone) = if blocker_count > 0 {
         (format!("{blocker_count} blk"), "t-err")
     } else if direct_sgn > 0 {
         (format!("{direct_sgn} sgn"), "t-warn")
     } else if inh_sgn > 0 {
         (format!("{inh_sgn} inh"), "t-sub")
+    } else if direct_cav > 0 {
+        (format!("{direct_cav} cav"), "t-warn")
+    } else if inh_cav > 0 {
+        (format!("{inh_cav} inh"), "t-sub")
     } else {
         (String::new(), "t-sub")
     };
@@ -526,13 +528,7 @@ fn source_node_id(raw_ref: &str) -> String {
 }
 
 fn card_severity(st: &DerivedClaimState) -> EdgeSeverity {
-    if st.statement_lock_broken
-        || st.has_failed_check
-        || matches!(
-            st.state,
-            EpistemicState::Falsified | EpistemicState::Cycle | EpistemicState::RefereeGap
-        )
-    {
+    if card_status_glyph(st).tone == "err" {
         EdgeSeverity::Blocker
     } else if st.is_clean_green
         || (st.state == EpistemicState::RefereedPass && st.taints.is_empty())
@@ -1745,5 +1741,171 @@ mod tests {
             card_slot_telemetry(td, doc, st, Some(&ev), 0, 1);
         assert_eq!(foot_left_fail, "0/1 chk");
         assert!(left_err_fail);
+    }
+
+    #[test]
+    fn actionable_status_glyphs_and_wire_severity_cover_all_flag_causes() {
+        let base_state = |state: EpistemicState, kind: CardKind, entries: Vec<TaintEntry>| {
+            let taints = entries.iter().map(|e| e.message.clone()).collect();
+            DerivedClaimState {
+                merkle_hash: "abcdef1234567".into(),
+                legacy_merkle_hash: None,
+                short_hash: "abcdef1".into(),
+                statement_hash: "1111111".into(),
+                kind,
+                state,
+                label: String::new(),
+                tone: BadgeTone::Warning,
+                is_clean_green: false,
+                taints,
+                taint_entries: entries,
+                diagnostics: vec![],
+                referee_current: true,
+                referee_stale: false,
+                human_current: state == EpistemicState::HumanVerified,
+                human_stale: false,
+                referee_gap_waived: false,
+                has_passed_falsification: false,
+                has_passed_formal: state == EpistemicState::FormalProved,
+                has_failed_check: false,
+                statement_locked: false,
+                statement_lock_broken: false,
+                check_modified_since_referee: false,
+            }
+        };
+
+        let mk_entry = |category: TaintCategory, msg: &str, direct: bool| TaintEntry {
+            category,
+            message: msg.into(),
+            direct,
+            origin: (!direct).then(|| "t1/up".into()),
+            excerpt_ref: None,
+        };
+
+        // 1. Direct unwaived gap on HumanVerified -> red GAP + Blocker wire
+        let st_gap = base_state(
+            EpistemicState::HumanVerified,
+            CardKind::Claim,
+            vec![mk_entry(
+                TaintCategory::Structural,
+                "open referee gap on current hash",
+                true,
+            )],
+        );
+        let g_gap = card_status_glyph(&st_gap);
+        assert_eq!((g_gap.tone, g_gap.header_code), ("err", "GAP"));
+        assert_eq!(card_severity(&st_gap), EdgeSeverity::Blocker);
+
+        // 2. Direct broken ref on Definition -> red LINK + Blocker wire
+        let st_link = base_state(
+            EpistemicState::Definition,
+            CardKind::Definition,
+            vec![mk_entry(
+                TaintCategory::Structural,
+                "undefined convention: foo",
+                true,
+            )],
+        );
+        let g_link = card_status_glyph(&st_link);
+        assert_eq!((g_link.tone, g_link.header_code), ("err", "LINK"));
+        assert_eq!(card_severity(&st_link), EdgeSeverity::Blocker);
+
+        // 3. Direct missing Lean check in formal thread -> amber LEAN?
+        let st_lean = base_state(
+            EpistemicState::HumanVerified,
+            CardKind::Claim,
+            vec![mk_entry(
+                TaintCategory::Structural,
+                "formal thread missing passing formal_proof check",
+                true,
+            )],
+        );
+        let g_lean = card_status_glyph(&st_lean);
+        assert_eq!((g_lean.tone, g_lean.header_code), ("warn", "LEAN?"));
+        assert_eq!(card_severity(&st_lean), EdgeSeverity::Warn);
+
+        // 4. Inherited upstream structural -> amber DEPS
+        let st_deps = base_state(
+            EpistemicState::RefereedPass,
+            CardKind::Claim,
+            vec![mk_entry(
+                TaintCategory::Structural,
+                "upstream lem-a (stale)",
+                false,
+            )],
+        );
+        let g_deps = card_status_glyph(&st_deps);
+        assert_eq!((g_deps.tone, g_deps.header_code), ("warn", "DEPS"));
+
+        // 5. HumanSignoff on FormalProved, Definition, Example -> amber SRC? (never TAINT!)
+        for (state, kind) in [
+            (EpistemicState::FormalProved, CardKind::Claim),
+            (EpistemicState::Definition, CardKind::Definition),
+            (EpistemicState::Example, CardKind::Example),
+        ] {
+            let st_sgn = base_state(
+                state,
+                kind,
+                vec![mk_entry(
+                    TaintCategory::HumanSignoff,
+                    "draft excerpt: kott5#lem-1",
+                    true,
+                )],
+            );
+            let g_sgn = card_status_glyph(&st_sgn);
+            assert_eq!((g_sgn.tone, g_sgn.header_code), ("warn", "SRC?"));
+        }
+
+        // 6. SuspectSource -> red SUSP + Blocker wire
+        let st_susp = base_state(
+            EpistemicState::Untested,
+            CardKind::Claim,
+            vec![mk_entry(
+                TaintCategory::SuspectSource,
+                "suspect source: kott5#lem-1",
+                true,
+            )],
+        );
+        let g_susp = card_status_glyph(&st_susp);
+        assert_eq!((g_susp.tone, g_susp.header_code), ("err", "SUSP"));
+        assert_eq!(card_severity(&st_susp), EdgeSeverity::Blocker);
+
+        // 7. Direct & inherited Caveat -> amber SRC? + non-empty footer slot (1 cav / 1 inh)
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace(dir.path(), "cav-tel", "t1", VerificationMode::Hybrid).unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/lem-c.md"),
+            "+++\ntitle = \"Lemma C\"\n+++\n\n## Statement\nOk.\n\n## Proof\nOk.\n",
+        )
+        .unwrap();
+        let ws = Workspace::load(dir.path()).unwrap();
+        let td = &ws.threads["t1"];
+        let doc = &td.claims["lem-c"];
+
+        let st_cav_dir = base_state(
+            EpistemicState::RefereedPass,
+            CardKind::Claim,
+            vec![mk_entry(
+                TaintCategory::Caveat,
+                "abstract_only source: p1",
+                true,
+            )],
+        );
+        assert_eq!(card_status_glyph(&st_cav_dir).header_code, "SRC?");
+        let (_, r_dir, _, t_dir) = card_slot_telemetry(td, doc, &st_cav_dir, None, 0, 0);
+        assert_eq!((r_dir.as_str(), t_dir), ("1 cav", "t-warn"));
+
+        let st_cav_inh = base_state(
+            EpistemicState::RefereedPass,
+            CardKind::Claim,
+            vec![mk_entry(
+                TaintCategory::Caveat,
+                "abstract_only source: p1",
+                false,
+            )],
+        );
+        assert_eq!(card_status_glyph(&st_cav_inh).header_code, "SRC?");
+        let (_, r_inh, _, t_inh) = card_slot_telemetry(td, doc, &st_cav_inh, None, 0, 0);
+        assert_eq!((r_inh.as_str(), t_inh), ("1 inh", "t-sub"));
     }
 }

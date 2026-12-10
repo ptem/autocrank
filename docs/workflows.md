@@ -22,7 +22,7 @@ autocrank source add ./local-scan.pdf --id reiner
 
 - For arXiv papers, `autocrank` downloads metadata, the PDF, and the raw `.tex` source.
 - For born-digital PDFs, it builds a page-indexed text cache for offline `autocrank source search`.
-- For scanned PDFs (no extractable text), it marks provenance `scanned_pdf`, tainting citations until you verify an excerpt side by side against the page image.
+- For scanned PDFs (no extractable text), it marks provenance `scanned_pdf`, flagging citations (`SRC?`) until you verify an excerpt side by side against the page image.
 
 Because `pdftotext` scrambles stacked subscripts and cocycle indices, render dense pages to PNG and inspect them visually (or let your multimodal agent read the PNGs directly):
 

@@ -1540,7 +1540,7 @@ pub fn render_thread_context(
             doc.frontmatter.lifecycle
         ));
         if !st.taints.is_empty() {
-            out.push_str(&format!("Blockers/Taints: {}\n", st.taints.join("; ")));
+            out.push_str(&format!("Blockers/Flags: {}\n", st.taints.join("; ")));
         }
         if st.check_modified_since_referee {
             out.push_str("Warning: bound check script modified since last blind referee pass.\n");
@@ -1750,13 +1750,13 @@ pub fn render_thread_context(
         } else {
             ""
         };
-        let taint = if st.taints.is_empty() {
+        let flags = if st.taints.is_empty() {
             String::new()
         } else {
-            format!(" | TAINT: {}", st.taints.join("; "))
+            format!(" | FLAGS: {}", st.taints.join("; "))
         };
         out.push_str(&format!(
-            "- {kind_tag}`{id}` [{} | {}] {}{lock_tag}{taint}\n",
+            "- {kind_tag}`{id}` [{} | {}] {}{lock_tag}{flags}\n",
             st.label, st.short_hash, doc.frontmatter.title
         ));
         let (_, _, notes_sec) = split_body_sections(&doc.body);
