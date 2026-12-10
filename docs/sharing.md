@@ -183,7 +183,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install autocrank
         env:
           AUTOCRANK_VERSION: v0.1.0
@@ -195,7 +195,7 @@ jobs:
         run: autocrank check
       - name: Export static workbench & Crank Board
         run: autocrank export --out ./site
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: autocrank-site
           path: ./site
