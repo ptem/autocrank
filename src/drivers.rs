@@ -321,12 +321,18 @@ pub fn prepare_cli_invocation(
             }
         }
         "codex" => {
-            if opts.role == DriverRole::Referee
-                && !has_cli_flag(&args, "--sandbox")
-                && !has_cli_flag(&args, "-s")
-            {
-                insert_before_trailing_dash(&mut args, &["--sandbox".into(), "read-only".into()]);
-                policy_flags.push("sandbox_read_only".into());
+            if opts.role == DriverRole::Referee {
+                if !has_cli_flag(&args, "--sandbox") && !has_cli_flag(&args, "-s") {
+                    insert_before_trailing_dash(
+                        &mut args,
+                        &["--sandbox".into(), "read-only".into()],
+                    );
+                    policy_flags.push("sandbox_read_only".into());
+                }
+                if !has_cli_flag(&args, "--skip-git-repo-check") {
+                    insert_before_trailing_dash(&mut args, &["--skip-git-repo-check".into()]);
+                    policy_flags.push("skip_git_repo_check".into());
+                }
             } else if opts.role == DriverRole::Dev
                 && !has_cli_flag(&args, "--sandbox")
                 && !has_cli_flag(&args, "-s")
@@ -2032,8 +2038,33 @@ pub async fn invoke_driver_with_options_streaming(
                 std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
             let prep = prepare_cli_invocation(cmd, *stdin_prompt, opts, anthropic_key_set)?;
             let family = detect_cli_family(&prep.bin);
-            let mut command = Command::new(&prep.bin);
-            command.args(&prep.args).current_dir(cwd).kill_on_drop(true);
+            // Isolate blind referees in an empty tempdir so tool-capable CLIs (`codex`, `gemini`,
+            // `agy`, etc.) cannot read workspace `## Notes`, `routes.toml`, or `.evidence/`.
+            // Declared before `child` so Rust drops `child` (`kill_on_drop`) before removing the dir.
+            let isolated_dir = if opts.role == DriverRole::Referee {
+                Some(
+                    tempfile::Builder::new()
+                        .prefix("autocrank-referee-")
+                        .tempdir()
+                        .context("failed to create isolated tempdir for blind referee")?,
+                )
+            } else {
+                None
+            };
+            let resolved_bin = {
+                let bp = Path::new(&prep.bin);
+                if isolated_dir.is_some() && bp.is_relative() && bp.components().count() > 1 {
+                    cwd.join(bp)
+                } else {
+                    bp.to_path_buf()
+                }
+            };
+            let effective_cwd = isolated_dir.as_ref().map(|d| d.path()).unwrap_or(cwd);
+            let mut command = Command::new(&resolved_bin);
+            command
+                .args(&prep.args)
+                .current_dir(effective_cwd)
+                .kill_on_drop(true);
             if !prep.env_overrides.iter().any(|(k, _)| k == "PATH") {
                 let exe_dir = std::env::current_exe()
                     .ok()
@@ -3973,12 +4004,66 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--sandbox", "read-only"])
         );
+        assert!(prep_codex.args.iter().any(|a| a == "--skip-git-repo-check"));
         assert!(prep_codex.args.windows(2).any(|w| w == ["-m", "sonnet"]));
         assert!(
             prep_codex
                 .args
                 .iter()
                 .any(|a| a == "model_reasoning_effort=\"high\"")
+        );
+    }
+
+    #[test]
+    fn blind_referee_runs_in_empty_isolated_tempdir_and_resolves_relative_bin() {
+        let ws_dir = tempdir().unwrap();
+        fs::write(ws_dir.path().join("secret-notes.txt"), "do not read").unwrap();
+        let script_dir = ws_dir.path().join("bin");
+        fs::create_dir_all(&script_dir).unwrap();
+        let script = script_dir.join("ref_cwd_probe.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\ncat >/dev/null\nif [ -f secret-notes.txt ]; then\n  echo LEAKED\nelse\n  pwd\nfi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let drv = DriverConfig::Cli {
+            cmd: vec!["./bin/ref_cwd_probe.sh".into()],
+            stdin_prompt: true,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ref_opts = InvokeOptions {
+            role: DriverRole::Referee,
+            model: None,
+            effort: None,
+            no_session_persistence: true,
+            cook_worker: true,
+        };
+        let inv = rt
+            .block_on(invoke_driver_with_options(
+                &drv,
+                "audit prompt",
+                ws_dir.path(),
+                &ref_opts,
+            ))
+            .unwrap();
+        let out = inv.text.trim();
+        assert_ne!(out, "LEAKED", "blind referee must not see workspace files");
+        assert_ne!(
+            Path::new(out),
+            ws_dir.path(),
+            "blind referee cwd must be an isolated tempdir"
+        );
+        assert!(
+            !Path::new(out).exists(),
+            "isolated referee tempdir should be cleaned up on drop"
         );
     }
 

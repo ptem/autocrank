@@ -336,8 +336,10 @@ pub fn detect_out_of_scope_files(
 ) -> Vec<String> {
     let target_card = format!("threads/{thread}/cards/{claim}.md");
     let checks_prefix = format!("threads/{thread}/checks/");
+    let formal_prefix = format!("threads/{thread}/formal/");
     let routes_path = format!("threads/{thread}/routes.toml");
     let thread_conv = format!("threads/{thread}/conventions.toml");
+    let thread_sources = format!("threads/{thread}/sources.toml");
     let proof_rel =
         proof_file.map(|pf| format!("threads/{thread}/{}", pf.trim_start_matches("./")));
     let check_rels: Vec<String> = declared_check_paths
@@ -354,13 +356,16 @@ pub fn detect_out_of_scope_files(
             }
             let in_scope = p == target_card
                 || p.starts_with(&checks_prefix)
+                || p.starts_with(&formal_prefix)
                 || check_rels.iter().any(|cp| cp == p)
                 || proof_rel.as_deref() == Some(p)
                 || p == routes_path
                 || p == thread_conv
+                || p == thread_sources
                 || p == "conventions.toml"
                 || p == "library/index.toml"
-                || p.starts_with("library/excerpts/");
+                || p.starts_with("library/excerpts/")
+                || p.starts_with(".evidence/_excerpts/");
             !in_scope
         })
         .cloned()
@@ -370,6 +375,7 @@ pub fn detect_out_of_scope_files(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PorcelainEntry {
     path: String,
+    orig_path: Option<String>,
     untracked: bool,
 }
 
@@ -382,12 +388,18 @@ fn parse_porcelain_z(raw: &str) -> Vec<PorcelainEntry> {
         }
         let xy = &rec[..2];
         let path = rec[3..].to_string();
-        if xy.contains('R') || xy.contains('C') {
-            let _ = parts.next();
-        }
+        let orig_path = if xy.contains('R') || xy.contains('C') {
+            parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
         if !path.is_empty() {
             entries.push(PorcelainEntry {
                 path,
+                orig_path,
                 untracked: xy == "??",
             });
         }
@@ -416,8 +428,10 @@ async fn list_porcelain_paths(worktree: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Stage and commit tracked changes plus in-scope untracked files, while leaving stray
-/// untracked helper files (e.g. `rewrite.py`) unstaged so they never pollute the branch.
+/// Stage and commit ONLY in-scope changes. Stray untracked helper files (e.g. `rewrite.py`)
+/// remain unstaged on disk, while out-of-scope tracked/staged edits (including renames from
+/// out-of-scope paths) are unstaged and reverted to `HEAD` so they neither enter the commit
+/// nor poison subsequent `Workspace::load` / Merkle / blind-referee steps.
 #[allow(clippy::too_many_arguments)]
 async fn stage_and_commit_worker_changes(
     wt_dir: &Path,
@@ -433,50 +447,73 @@ async fn stage_and_commit_worker_changes(
     if entries.is_empty() {
         return;
     }
-    let active_ws = post_ws.unwrap_or(fallback_ws);
-    let card_doc = active_ws
+    let post_doc = post_ws
+        .and_then(|ws| ws.threads.get(thread))
+        .and_then(|t| t.claims.get(claim));
+    let fallback_doc = fallback_ws
         .threads
         .get(thread)
-        .and_then(|t| t.claims.get(claim))
-        .or_else(|| {
-            fallback_ws
-                .threads
-                .get(thread)
-                .and_then(|t| t.claims.get(claim))
-        });
-    let check_paths: Vec<String> = card_doc
-        .map(|d| {
-            d.frontmatter
-                .checks
-                .iter()
-                .map(|c| c.path.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    let proof_file = card_doc.and_then(|d| d.frontmatter.proof_file.as_deref());
+        .and_then(|t| t.claims.get(claim));
+    let mut check_paths_set = std::collections::BTreeSet::new();
+    for doc in [fallback_doc, post_doc].into_iter().flatten() {
+        for c in &doc.frontmatter.checks {
+            check_paths_set.insert(c.path.clone());
+        }
+    }
+    let proof_file = post_doc
+        .and_then(|d| d.frontmatter.proof_file.as_deref())
+        .or_else(|| fallback_doc.and_then(|d| d.frontmatter.proof_file.as_deref()));
+    if let Some(fb_pf) = fallback_doc.and_then(|d| d.frontmatter.proof_file.as_deref())
+        && Some(fb_pf) != proof_file
+    {
+        check_paths_set.insert(fb_pf.to_string());
+    }
+    let check_paths: Vec<String> = check_paths_set.into_iter().collect();
 
-    let changed: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+    let mut all_paths = Vec::new();
+    for e in &entries {
+        all_paths.push(e.path.clone());
+        if let Some(ref op) = e.orig_path {
+            all_paths.push(op.clone());
+        }
+    }
     let stray: std::collections::BTreeSet<String> =
-        detect_out_of_scope_files(&changed, thread, claim, &check_paths, proof_file)
+        detect_out_of_scope_files(&all_paths, thread, claim, &check_paths, proof_file)
             .into_iter()
             .collect();
 
     let mut untracked_stray = Vec::new();
-    let mut tracked_stray = Vec::new();
-    let mut in_scope_untracked = Vec::new();
-    let mut has_tracked_changes = false;
+    let mut tracked_stray = std::collections::BTreeSet::new();
+    let mut stray_rename_targets = Vec::new();
+    let mut in_scope_paths = std::collections::BTreeSet::new();
 
     for e in &entries {
         if e.untracked {
             if stray.contains(&e.path) {
                 untracked_stray.push(e.path.clone());
             } else {
-                in_scope_untracked.push(e.path.clone());
+                in_scope_paths.insert(e.path.clone());
+            }
+            continue;
+        }
+        let path_stray = stray.contains(&e.path);
+        let orig_stray = e.orig_path.as_ref().is_some_and(|op| stray.contains(op));
+        if path_stray || orig_stray {
+            if path_stray {
+                tracked_stray.insert(e.path.clone());
+            } else if orig_stray {
+                // Rename/copy from an out-of-scope source into an in-scope destination.
+                stray_rename_targets.push(e.path.clone());
+            }
+            if let Some(ref op) = e.orig_path
+                && orig_stray
+            {
+                tracked_stray.insert(op.clone());
             }
         } else {
-            has_tracked_changes = true;
-            if stray.contains(&e.path) {
-                tracked_stray.push(e.path.clone());
+            in_scope_paths.insert(e.path.clone());
+            if let Some(ref op) = e.orig_path {
+                in_scope_paths.insert(op.clone());
             }
         }
     }
@@ -491,29 +528,47 @@ async fn stage_and_commit_worker_changes(
         );
     }
     if !tracked_stray.is_empty() {
+        let stray_list: Vec<&str> = tracked_stray.iter().map(String::as_str).collect();
         emit(
             log_tx,
             format!(
-                "[cook] [warn] {role_lbl} step touched out-of-scope tracked file(s): {}",
-                tracked_stray.join(", ")
+                "[cook] [warn] {role_lbl} step touched out-of-scope tracked file(s); reverting: {}",
+                stray_list.join(", ")
             ),
         );
+        for p in tracked_stray.iter().chain(stray_rename_targets.iter()) {
+            let _ = run_git(wt_dir, &["reset", "-q", "HEAD", "--", p]).await;
+            let in_head = Command::new("git")
+                .args(["cat-file", "-e", &format!("HEAD:{p}")])
+                .current_dir(wt_dir)
+                .output()
+                .await
+                .is_ok_and(|o| o.status.success());
+            if in_head {
+                let _ = run_git(wt_dir, &["checkout", "HEAD", "--", p]).await;
+            } else if stray_rename_targets.contains(p) {
+                let _ = std::fs::remove_file(wt_dir.join(p));
+            }
+        }
     }
 
-    if has_tracked_changes {
-        let _ = run_git(wt_dir, &["add", "-u"]).await;
-    }
-    if !in_scope_untracked.is_empty() {
-        let mut add_args: Vec<&str> = Vec::with_capacity(in_scope_untracked.len() + 2);
+    if !in_scope_paths.is_empty() {
+        let mut add_args: Vec<&str> = Vec::with_capacity(in_scope_paths.len() + 2);
         add_args.push("add");
         add_args.push("--");
-        for p in &in_scope_untracked {
+        for p in &in_scope_paths {
             add_args.push(p.as_str());
         }
         let _ = run_git(wt_dir, &add_args).await;
-    }
-    if has_tracked_changes || !in_scope_untracked.is_empty() {
-        let _ = run_git(wt_dir, &["commit", "-m", commit_msg]).await;
+        let has_staged = Command::new("git")
+            .args(["diff", "--cached", "--quiet"])
+            .current_dir(wt_dir)
+            .status()
+            .await
+            .is_ok_and(|s| !s.success());
+        if has_staged {
+            let _ = run_git(wt_dir, &["commit", "-m", commit_msg]).await;
+        }
     }
 }
 
@@ -1439,18 +1494,22 @@ mod tests {
             vec![
                 PorcelainEntry {
                     path: "threads/t1/cards/c1.md".into(),
+                    orig_path: None,
                     untracked: false,
                 },
                 PorcelainEntry {
                     path: "rewrite.py".into(),
+                    orig_path: None,
                     untracked: true,
                 },
                 PorcelainEntry {
                     path: "dir/file with space.txt".into(),
+                    orig_path: None,
                     untracked: true,
                 },
                 PorcelainEntry {
                     path: "new name.md".into(),
+                    orig_path: Some("old name.md".into()),
                     untracked: false,
                 },
             ]
@@ -1541,6 +1600,107 @@ mod tests {
             logs.iter()
                 .any(|l| l.contains("left out-of-scope untracked file(s) unstaged: rewrite.py")),
             "expected unstaged stray warning, got: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn stage_and_commit_reverts_tracked_stray_and_out_of_scope_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
+        crate::workspace::create_card(root, "t1", "other", "Other", CardKind::Claim).unwrap();
+        crate::workspace::create_card(root, "t1", "moved", "Moved", CardKind::Claim).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "initial"]);
+
+        let orig_other = std::fs::read_to_string(root.join("threads/t1/cards/other.md")).unwrap();
+        let orig_moved = std::fs::read_to_string(root.join("threads/t1/cards/moved.md")).unwrap();
+        let ws0 = Workspace::load(root).unwrap();
+
+        // Worker edits target card + legitimate formal helper, pre-stages an out-of-scope card,
+        // and tries to `git mv` another card into `checks/`.
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Target\"\n+++\n\n## Statement\n\nUpdated.\n\n## Proof\n\nDone.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/formal/Helper.lean"),
+            "theorem h : True := trivial\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/other.md"),
+            "TAMPERED OTHER CARD\n",
+        )
+        .unwrap();
+        git(&["add", "threads/t1/cards/other.md"]);
+        git(&[
+            "mv",
+            "threads/t1/cards/moved.md",
+            "threads/t1/checks/stolen.md",
+        ]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = broadcast::channel::<String>(16);
+        rt.block_on(async {
+            let ws_post = Workspace::load(root).ok();
+            stage_and_commit_worker_changes(
+                root,
+                "t1",
+                "c1",
+                "develop",
+                "cook(t1): develop c1",
+                &ws0,
+                ws_post.as_ref(),
+                &Some(tx),
+            )
+            .await;
+        });
+
+        let committed = git(&["show", "--name-only", "--pretty=format:", "HEAD"]);
+        assert!(committed.contains("threads/t1/cards/c1.md"));
+        assert!(committed.contains("threads/t1/formal/Helper.lean"));
+        assert!(
+            !committed.contains("threads/t1/cards/other.md"),
+            "pre-staged stray card must NOT be committed:\n{committed}"
+        );
+        assert!(
+            !committed.contains("threads/t1/cards/moved.md")
+                && !committed.contains("threads/t1/checks/stolen.md"),
+            "out-of-scope rename must NOT be committed:\n{committed}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("threads/t1/cards/other.md")).unwrap(),
+            orig_other,
+            "tracked stray card must be reverted on disk"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("threads/t1/cards/moved.md")).unwrap(),
+            orig_moved,
+            "renamed out-of-scope card must be restored on disk"
+        );
+        assert!(
+            !root.join("threads/t1/checks/stolen.md").exists(),
+            "stolen rename destination must be removed"
         );
     }
 }

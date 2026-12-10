@@ -505,7 +505,7 @@ pub async fn verify_manuscript(
         model: model_override.map(|s| s.to_string()),
         effort: Some(effort),
         no_session_persistence: true,
-        cook_worker: false,
+        cook_worker: true,
     };
     let inv = invoke_driver_with_options(cfg, &prompt, &ws.root, &invoke_opts).await?;
     let parsed = parse_manuscript_verdict(&inv.text)?;
