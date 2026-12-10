@@ -2163,6 +2163,24 @@ input[type="text"].settings-hex-input {
   border-radius: var(--radius);
   padding: 22px 24px 24px;
 }
+.stats-audit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.stats-audit-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
 .stats-frame-head {
   display: flex;
   align-items: baseline;

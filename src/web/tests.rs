@@ -549,6 +549,7 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
         "/t/t1/routes",
         "/t/t1/ledger",
         "/t/t1/runs",
+        "/stats?t=t1",
         "/library",
         "/library/book-1990",
         "/library/book-1990/e/theorem-1",
@@ -2591,8 +2592,14 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
     assert!(html_all.contains(r#"href="/stats?t=t1""#));
     assert!(html_all.contains("Copy Markdown"));
     assert!(html_all.contains("Copy JSON"));
+    assert!(html_all.contains("Copy Audit Markdown"));
+    assert!(html_all.contains("Copy Audit JSON"));
     assert!(html_all.contains(r#"id="stats-md-payload""#));
     assert!(html_all.contains(r#"id="stats-json-payload""#));
+    assert!(html_all.contains(r#"id="stats-audit-md-payload""#));
+    assert!(html_all.contains(r#"id="stats-audit-json-payload""#));
+    assert!(html_all.contains("Hand-off audit"));
+    assert!(html_all.contains("math_merkle_root"));
     assert!(html_all.contains("Epistemic progress"));
     assert!(html_all.contains("Driver &amp; token ledger"));
     assert!(html_all.contains("claude-opus-4-6"));

@@ -1644,3 +1644,93 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
         "expected .autocrank/ in .git/info/exclude:\n{exclude}"
     );
 }
+
+#[test]
+fn e2e_audit_dossier_markdown_json_and_strict_gates() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init",
+            "--name",
+            "audit-e2e",
+            "--thread",
+            "main",
+            "--mode",
+            "hybrid",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    fs::create_dir_all(root.join("threads/main/checks")).unwrap();
+    write_exec_script(
+        &root.join("threads/main/checks/ok.sh"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    fs::write(
+        root.join("threads/main/cards/c1.md"),
+        "+++\ntitle = \"Main Theorem\"\n[[checks]]\nid = \"ok\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor all integers $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying by $n > 0$ gives $n^2 \\ge n$.\n",
+    )
+    .unwrap();
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "init"]);
+
+    // 1. Default `audit` exits 0 even with open untested claim; `--strict` exits non-zero.
+    let md_out = run_ac(root, &["audit"]);
+    assert!(md_out.status.success());
+    let md_txt = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md_txt.contains("# Audit Dossier: `audit-e2e` (all)"));
+    assert!(md_txt.contains("Math Merkle root:"));
+    assert!(md_txt.contains("## 0. Integrity & Open Blockers"));
+    assert!(!md_txt.contains(&root.display().to_string()));
+
+    let strict_fail = run_ac(root, &["audit", "main", "--strict"]);
+    assert!(!strict_fail.status.success());
+
+    let unknown_thread = run_ac(root, &["audit", "--thread", "nope"]);
+    assert!(!unknown_thread.status.success());
+
+    // 2. Run bound check + record clean PASS -> `--strict` exits 0 and `--json` is valid JSON!
+    assert!(run_ac(root, &["run-check", "main", "c1"]).status.success());
+    let rec = run_ac(
+        root,
+        &[
+            "referee",
+            "record",
+            "main",
+            "c1",
+            "--verdict",
+            "PASS",
+            "--reviewer",
+            "driver:claude-code",
+            "--notes",
+            "Verified.",
+        ],
+    );
+    assert!(
+        rec.status.success(),
+        "referee record failed: {}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+    let json_strict_ok = run_ac(root, &["audit", "--thread", "main", "--json", "--strict"]);
+    assert!(
+        json_strict_ok.status.success(),
+        "expected audit --strict exit 0 on clean refereed card:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&json_strict_ok.stdout),
+        String::from_utf8_lossy(&json_strict_ok.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_strict_ok.stdout).expect("valid audit JSON");
+    assert_eq!(parsed["strict_failed"], false);
+    assert_eq!(parsed["counts"]["total_active_claims"], 1);
+    assert_eq!(parsed["counts"]["tier_4_clean_refereed_pass"], 1);
+    assert_eq!(
+        parsed["git"]["dirty"], true,
+        "uncommitted .evidence/ must trigger dirty"
+    );
+}

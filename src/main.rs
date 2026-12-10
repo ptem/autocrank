@@ -1,3 +1,4 @@
+mod audit;
 mod cook;
 mod digest;
 mod drivers;
@@ -259,6 +260,20 @@ enum Commands {
     Digest {
         #[arg(long)]
         thread: Option<String>,
+    },
+    /// Generate a Merkle-bound hand-off audit dossier (Markdown or JSON)
+    Audit {
+        /// Optional thread slug (positional)
+        thread: Option<String>,
+        /// Restrict audit to a single thread slug
+        #[arg(long = "thread", conflicts_with = "thread")]
+        thread_flag: Option<String>,
+        /// Emit machine-readable JSON audit report
+        #[arg(long)]
+        json: bool,
+        /// Exit non-zero if any structural/integrity error or open Section (0) blocker exists
+        #[arg(long)]
+        strict: bool,
     },
     /// Run a bounded unattended cook loop on an isolated git worktree
     Cook {
@@ -2737,6 +2752,32 @@ async fn main() -> Result<()> {
                 print!(
                     "{}",
                     ledger::render_stats_table(&summary, thread.as_deref())
+                );
+            }
+        }
+        Commands::Audit {
+            thread,
+            thread_flag,
+            json,
+            strict,
+        } => {
+            let root = resolve_root(cli.root)?;
+            let ws = Workspace::load(&root)?;
+            let ws_eval = evaluate_workspace(&ws);
+            let drivers = load_drivers(&ws.root).unwrap_or_default();
+            let thread_filter = thread.or(thread_flag);
+            let report =
+                audit::build_audit_report(&ws, &ws_eval, &drivers, thread_filter.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", audit::render_audit_markdown(&report));
+            }
+            if strict && report.strict_failed {
+                bail!(
+                    "audit --strict failed: {} structural/integrity error(s) and {} open claim blocker(s)",
+                    report.integrity_errors.len(),
+                    report.open_blockers.len()
                 );
             }
         }

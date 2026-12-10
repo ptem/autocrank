@@ -90,14 +90,33 @@ pub fn ledger_runs_dir(ws_root: &Path) -> PathBuf {
     ws_root.join(".ledger").join("runs")
 }
 
-/// Ensures `.ledger/` is listed in `.git/info/exclude` (local-only ignore) so existing repos
-/// never show `.ledger/runs/*.json` as untracked in `git status`.
-pub fn ensure_ledger_git_exclude(ws_root: &Path) {
-    let info_dir = ws_root.join(".git").join("info");
-    if !info_dir.is_dir() {
-        return;
+fn resolve_git_info_exclude(ws_root: &Path) -> Option<PathBuf> {
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(ws_root)
+        .args(["rev-parse", "--git-path", "info/exclude"])
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !raw.is_empty() {
+            let p = PathBuf::from(&raw);
+            return Some(if p.is_absolute() { p } else { ws_root.join(p) });
+        }
     }
-    let exclude = info_dir.join("exclude");
+    let info_dir = ws_root.join(".git").join("info");
+    info_dir.is_dir().then(|| info_dir.join("exclude"))
+}
+
+/// Ensures `.ledger/` is listed in the repo's local git `info/exclude` (including linked worktrees
+/// and workspace subdirectories) so `.ledger/runs/*.json` never pollutes `git status`.
+pub fn ensure_ledger_git_exclude(ws_root: &Path) {
+    let Some(exclude) = resolve_git_info_exclude(ws_root) else {
+        return;
+    };
+    if let Some(parent) = exclude.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let existing = fs::read_to_string(&exclude).unwrap_or_default();
     if existing.lines().any(|l| l.trim() == ".ledger/") {
         return;

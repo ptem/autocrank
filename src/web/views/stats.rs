@@ -1,11 +1,12 @@
 use super::shell::{AccessMode, page_shell};
+use crate::audit::{AuditReport, render_audit_markdown};
 use crate::ledger::{
     AdvancedLedgerStats, LEDGER_SCHEMA_VERSION, StatsShareSnapshot, WorkspaceProgressStats,
     compute_advanced_ledger_stats, format_duration_ms, format_tokens, load_run_ledger,
     render_stats_markdown, summarize_ledger,
 };
 use crate::markdown::escape_html;
-use crate::merkle::evaluate_workspace;
+use crate::merkle::WorkspaceEvaluation;
 use crate::workspace::{ThreadData, Workspace};
 use chrono::Utc;
 use std::collections::BTreeMap;
@@ -443,6 +444,8 @@ fn render_advanced_sections(
 pub fn render_stats_page(
     ws: &Workspace,
     td: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    audit_report: Option<&AuditReport>,
     scope_thread_only: bool,
     detailed_view: bool,
     csrf_token: &str,
@@ -455,8 +458,7 @@ pub fn render_stats_page(
     };
 
     let entries = load_run_ledger(&ws.root, thread_filter);
-    let ws_eval = evaluate_workspace(ws);
-    let ws_stats = WorkspaceProgressStats::compute(ws, &ws_eval, thread_filter, &entries);
+    let ws_stats = WorkspaceProgressStats::compute(ws, ws_eval, thread_filter, &entries);
     let summary = summarize_ledger(&entries);
     let advanced = compute_advanced_ledger_stats(&entries, &summary, &ws_stats);
 
@@ -811,6 +813,44 @@ pub fn render_stats_page(
         )
     };
 
+    let (audit_bar_html, audit_scripts_html) = if let Some(rep) = audit_report {
+        let audit_md = render_audit_markdown(rep);
+        let audit_md_payload =
+            safe_script_json(&serde_json::to_string(&audit_md).unwrap_or_else(|_| "\"\"".into()));
+        let audit_json_payload =
+            safe_script_json(&serde_json::to_string_pretty(rep).unwrap_or_else(|_| "{}".into()));
+        let blocker_ct = rep.integrity_errors.len() + rep.open_blockers.len();
+        let status_tone = if blocker_ct > 0 { "warning" } else { "success" };
+        let blocker_lbl = if blocker_ct == 1 {
+            "1 open blocker".to_string()
+        } else {
+            format!("{blocker_ct} open blockers")
+        };
+        let bar = format!(
+            r#"<div class="stats-audit-bar" aria-label="Hand-off audit dossier">
+      <div class="stats-audit-meta">
+        <span class="rr-status-inline {status_tone}"><span class="rr-dot {status_tone}"></span>Hand-off audit</span>
+        <span class="small muted tabular">{hv}/{total} human-verified &middot; {blocker_lbl} &middot; commit <code>{git}</code> &middot; root <code>{root}</code></span>
+      </div>
+      <div class="stats-actions">
+        <button type="button" title="Copy Merkle-bound hand-off audit dossier (Markdown)" onclick="copyStatsPayload(this, 'stats-audit-md-payload', true)">Copy Audit Markdown</button>
+        <button type="button" title="Copy Merkle-bound hand-off audit dossier (JSON)" onclick="copyStatsPayload(this, 'stats-audit-json-payload', false)">Copy Audit JSON</button>
+      </div>
+    </div>"#,
+            hv = rep.counts.tier_2_clean_human_verified,
+            total = rep.counts.total_active_claims,
+            git = escape_html(&rep.git.summary),
+            root = escape_html(&rep.short_math_root),
+        );
+        let scripts = format!(
+            r#"<script type="application/json" id="stats-audit-md-payload">{audit_md_payload}</script>
+  <script type="application/json" id="stats-audit-json-payload">{audit_json_payload}</script>"#
+        );
+        (bar, scripts)
+    } else {
+        (String::new(), String::new())
+    };
+
     let body = format!(
         r#"<main class="stats-shell">
   <div class="stats-inner">
@@ -884,11 +924,13 @@ pub fn render_stats_page(
       {advanced_html}
     </section>
 
+    {audit_bar_html}
     {copy_hint}
     {recent_html}
   </div>
   <script type="application/json" id="stats-md-payload">{md_script_payload}</script>
   <script type="application/json" id="stats-json-payload">{json_script_payload}</script>
+  {audit_scripts_html}
   <script>
     function copyStatsPayload(btn, id, unwrapJsonString) {{
       var el = document.getElementById(id);

@@ -1391,15 +1391,8 @@ pub struct FrontierItem {
     pub suggested_action: String,
 }
 
-/// Compute the deterministic bottom-up actionable frontier across the workspace (or a single thread).
-/// Priority: Broken > Unblocked RefereeGap > Unblocked Stale > Unblocked NeedsReferee > Unblocked Untested.
-/// Ties break by transitive downstream `unblocks_count` descending, then `(thread, card)` ascending.
-pub fn compute_next_frontier(
-    ws: &Workspace,
-    eval: &WorkspaceEvaluation,
-    thread_filter: Option<&str>,
-) -> Vec<FrontierItem> {
-    // 1. Build reverse adjacency across the whole workspace for transitive unblocks_count.
+/// Build workspace-wide reverse dependency adjacency map (`upstream -> [active downstream cards]`).
+pub fn build_reverse_adjacency(ws: &Workspace) -> BTreeMap<CardKey, Vec<CardKey>> {
     let mut rev_adj: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
         for (c_id, doc) in &td.claims {
@@ -1416,28 +1409,50 @@ pub fn compute_next_frontier(
             }
         }
     }
+    rev_adj
+}
 
-    let count_downstream = |start: &CardKey| -> usize {
-        let mut seen = BTreeSet::new();
-        let mut q = VecDeque::new();
-        if let Some(nbrs) = rev_adj.get(start) {
+/// Collect every unique active downstream card transitively reachable from `seeds` via `rev_adj`
+/// (excluding the seeds themselves unless reachable via a cycle).
+pub fn collect_downstream_cards(
+    rev_adj: &BTreeMap<CardKey, Vec<CardKey>>,
+    seeds: impl IntoIterator<Item = CardKey>,
+) -> BTreeSet<CardKey> {
+    let mut seen = BTreeSet::new();
+    let mut q = VecDeque::new();
+    for start in seeds {
+        if let Some(nbrs) = rev_adj.get(&start) {
             for n in nbrs {
                 if seen.insert(n.clone()) {
                     q.push_back(n.clone());
                 }
             }
         }
-        while let Some(cur) = q.pop_front() {
-            if let Some(nbrs) = rev_adj.get(&cur) {
-                for n in nbrs {
-                    if seen.insert(n.clone()) {
-                        q.push_back(n.clone());
-                    }
+    }
+    while let Some(cur) = q.pop_front() {
+        if let Some(nbrs) = rev_adj.get(&cur) {
+            for n in nbrs {
+                if seen.insert(n.clone()) {
+                    q.push_back(n.clone());
                 }
             }
         }
-        seen.len()
-    };
+    }
+    seen
+}
+
+/// Compute the deterministic bottom-up actionable frontier across the workspace (or a single thread).
+/// Priority: Broken > Unblocked RefereeGap > Unblocked Stale > Unblocked NeedsReferee > Unblocked Untested.
+/// Ties break by transitive downstream `unblocks_count` descending, then `(thread, card)` ascending.
+pub fn compute_next_frontier(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread_filter: Option<&str>,
+) -> Vec<FrontierItem> {
+    // 1. Build reverse adjacency across the whole workspace for transitive unblocks_count.
+    let rev_adj = build_reverse_adjacency(ws);
+    let count_downstream =
+        |start: &CardKey| -> usize { collect_downstream_cards(&rev_adj, [start.clone()]).len() };
 
     // Helper: is an upstream card (and its own ancestors) ready so downstream claims are unblocked?
     fn is_upstream_tree_ready(
@@ -1776,44 +1791,9 @@ pub fn compute_signoff_queue(
     eval: &WorkspaceEvaluation,
     thread_filter: Option<&str>,
 ) -> Vec<SignoffItem> {
-    let mut rev_adj: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
-    for (t_slug, td) in &ws.threads {
-        for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active {
-                continue;
-            }
-            let me = CardKey::new(t_slug, c_id);
-            for raw_dep in &doc.frontmatter.deps {
-                let (dt, dc) = parse_card_ref(t_slug, raw_dep);
-                rev_adj
-                    .entry(CardKey::new(dt, dc))
-                    .or_default()
-                    .push(me.clone());
-            }
-        }
-    }
-
-    let count_downstream = |start: &CardKey| -> usize {
-        let mut seen = BTreeSet::new();
-        let mut q = VecDeque::new();
-        if let Some(nbrs) = rev_adj.get(start) {
-            for n in nbrs {
-                if seen.insert(n.clone()) {
-                    q.push_back(n.clone());
-                }
-            }
-        }
-        while let Some(cur) = q.pop_front() {
-            if let Some(nbrs) = rev_adj.get(&cur) {
-                for n in nbrs {
-                    if seen.insert(n.clone()) {
-                        q.push_back(n.clone());
-                    }
-                }
-            }
-        }
-        seen.len()
-    };
+    let rev_adj = build_reverse_adjacency(ws);
+    let count_downstream =
+        |start: &CardKey| -> usize { collect_downstream_cards(&rev_adj, [start.clone()]).len() };
 
     let mut items = Vec::new();
     for (t_slug, td) in &ws.threads {

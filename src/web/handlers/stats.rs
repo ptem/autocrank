@@ -1,7 +1,11 @@
+use crate::audit::build_audit_report;
+use crate::drivers::load_drivers;
+use crate::merkle::evaluate_workspace;
 use crate::web::views;
 use crate::web::{AppState, load_ws, require_default_thread, require_thread};
 use axum::{
     extract::{Query, State},
+    http::StatusCode,
     response::{Html, IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -23,6 +27,7 @@ pub async fn stats_page_handler(
         Some(slug) if ws.threads.contains_key(slug) => require_thread(&ws, slug)?,
         _ => require_default_thread(&ws)?,
     };
+    let td_slug = td.slug.clone();
     let scope_thread_only = q
         .scope
         .as_deref()
@@ -31,7 +36,36 @@ pub async fn stats_page_handler(
         .detail
         .as_deref()
         .is_some_and(|d| d.eq_ignore_ascii_case("full") || d.eq_ignore_ascii_case("detailed"));
-    let html =
-        views::render_stats_page(&ws, td, scope_thread_only, detailed_view, &state.csrf_token);
+    let csrf = state.csrf_token.clone();
+
+    let html = tokio::task::spawn_blocking(move || {
+        let ws_eval = evaluate_workspace(&ws);
+        let drivers = load_drivers(&ws.root).unwrap_or_default();
+        let thread_filter = if scope_thread_only {
+            Some(td_slug.as_str())
+        } else {
+            None
+        };
+        let audit_report = build_audit_report(&ws, &ws_eval, &drivers, thread_filter).ok();
+        let td = &ws.threads[&td_slug];
+        views::render_stats_page(
+            &ws,
+            td,
+            &ws_eval,
+            audit_report.as_ref(),
+            scope_thread_only,
+            detailed_view,
+            &csrf,
+        )
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("stats task failed: {e}"),
+        )
+            .into_response()
+    })?;
+
     Ok(Html(html).into_response())
 }
