@@ -770,6 +770,11 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
             "Blocked by autocrank hook: `autocrank source suspect --clear` is human-only. Leave suspect flags for the repository owner to clear in an interactive terminal or `autocrank serve`.\n",
         );
     }
+    if low.contains("lock-statement") && low.contains("--unlock") {
+        return Some(
+            "Blocked by autocrank hook: `autocrank lock-statement --unlock` is human-only. Ask the repository owner to unlock the statement in an interactive terminal or `autocrank serve`.\n",
+        );
+    }
     // Block `autocrank verify <thread> <claim>` (human-only sign-off), while allowing `manuscript verify`.
     let tokens: Vec<&str> = low.split_whitespace().collect();
     for win in tokens.windows(2) {
@@ -1392,6 +1397,26 @@ mod tests {
         assert_eq!(
             evaluate_hook(EditHookEvent::ClaudePre, &launder_prov, root).exit_code,
             2
+        );
+
+        // ClaudePreBash blocks `lock-statement --unlock` in any flag order, while allowing initial lock
+        let unlock_bash = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "command": "autocrank --root /tmp/x lock-statement --unlock main c1" }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePreBash, &unlock_bash, root).exit_code,
+            2
+        );
+        let initial_lock_bash = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "command": "autocrank lock-statement main c1" }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePreBash, &initial_lock_bash, root).exit_code,
+            0
         );
     }
 }

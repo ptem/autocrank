@@ -1064,11 +1064,16 @@ pub async fn resolve_sync_conflict(
         bail!("no active sync merge in progress");
     }
     let full = safe_join(root, rel_path)?;
-    let stage = match side {
-        ConflictSide::Mine => 2,
-        ConflictSide::Theirs => 3,
+    let (stage, fallback_ref) = match side {
+        ConflictSide::Mine => (2, "HEAD"),
+        ConflictSide::Theirs => (3, "MERGE_HEAD"),
     };
-    let content_opt = git_show_opt(root, &format!(":{stage}:{rel_path}")).await;
+    let content_opt = match git_show_opt(root, &format!(":{stage}:{rel_path}")).await {
+        Some(text) => Some(text),
+        // Deferred structured conflicts (e.g. `both_changed` evidence files merged to stage 0
+        // by git before semantic/parse checks rejected them) lack `:2:`/`:3:` index entries.
+        None => git_show_opt(root, &format!("{fallback_ref}:{rel_path}")).await,
+    };
     let action = match content_opt {
         Some(text) => {
             if let Some(parent) = full.parent() {
@@ -1398,7 +1403,10 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
             continue;
         };
         if let Ok(doc) = crate::workspace::parse_claim_file(&card_raw) {
-            let cur_sh = crate::merkle::compute_statement_hash(&doc.statement_section);
+            let cur_sh = crate::merkle::compute_card_statement_hash(
+                doc.frontmatter.kind,
+                &doc.statement_section,
+            );
             if cur_sh != locked_hash {
                 broken.insert(format!("{thread}/{card}"));
             }
@@ -1608,15 +1616,41 @@ async fn resolve_deferred_evidence(
         let theirs_txt = git_show_opt(root, &format!("{target_ref}:{path}")).await;
         let full = safe_join(root, path)?;
 
+        fn parse_opt_json<T: serde::de::DeserializeOwned>(
+            raw: &Option<String>,
+            stage: &str,
+            path: &str,
+        ) -> std::result::Result<Option<T>, String> {
+            match raw.as_deref() {
+                None => Ok(None),
+                Some(s) => serde_json::from_str::<T>(s)
+                    .map(Some)
+                    .map_err(|e| format!("unparseable {stage} JSON in `{path}`: {e}")),
+            }
+        }
+
         match kind {
             StructuredFileKind::CardEvidenceJson => {
-                let parse_ev = |raw: &Option<String>| -> Option<EvidenceFile> {
-                    raw.as_deref()
-                        .and_then(|s| serde_json::from_str::<EvidenceFile>(s).ok())
+                let (b, o, t) = match (
+                    parse_opt_json::<EvidenceFile>(&base_txt, "base", path),
+                    parse_opt_json::<EvidenceFile>(&ours_txt, "ours", path),
+                    parse_opt_json::<EvidenceFile>(&theirs_txt, "theirs", path),
+                ) {
+                    (Ok(b), Ok(o), Ok(t)) => (b, o, t),
+                    (rb, ro, rt) => {
+                        let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        remaining_conflicts.push(SyncConflict {
+                            path: path.clone(),
+                            reason: reasons.join("; "),
+                            has_ours: ours_txt.is_some(),
+                            has_theirs: theirs_txt.is_some(),
+                        });
+                        continue;
+                    }
                 };
-                let b = parse_ev(&base_txt);
-                let o = parse_ev(&ours_txt);
-                let t = parse_ev(&theirs_txt);
 
                 let (cur_merkle, cur_legacy, cur_checks) =
                     extract_card_hashes_for_evidence(path, ws_post.as_ref(), eval_post.as_ref());
@@ -1653,13 +1687,26 @@ async fn resolve_deferred_evidence(
                 }
             }
             StructuredFileKind::ManuscriptReceiptJson => {
-                let parse_ms = |raw: &Option<String>| -> Option<ManuscriptVerifyReceipt> {
-                    raw.as_deref()
-                        .and_then(|s| serde_json::from_str::<ManuscriptVerifyReceipt>(s).ok())
+                let (b, o, t) = match (
+                    parse_opt_json::<ManuscriptVerifyReceipt>(&base_txt, "base", path),
+                    parse_opt_json::<ManuscriptVerifyReceipt>(&ours_txt, "ours", path),
+                    parse_opt_json::<ManuscriptVerifyReceipt>(&theirs_txt, "theirs", path),
+                ) {
+                    (Ok(b), Ok(o), Ok(t)) => (b, o, t),
+                    (rb, ro, rt) => {
+                        let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        remaining_conflicts.push(SyncConflict {
+                            path: path.clone(),
+                            reason: reasons.join("; "),
+                            has_ours: ours_txt.is_some(),
+                            has_theirs: theirs_txt.is_some(),
+                        });
+                        continue;
+                    }
                 };
-                let b = parse_ms(&base_txt);
-                let o = parse_ms(&ours_txt);
-                let t = parse_ms(&theirs_txt);
 
                 let rel_ms = o
                     .as_ref()
@@ -1706,13 +1753,26 @@ async fn resolve_deferred_evidence(
                 }
             }
             StructuredFileKind::ExcerptReceiptJson => {
-                let parse_ex = |raw: &Option<String>| -> Option<ExcerptVerifyReceipt> {
-                    raw.as_deref()
-                        .and_then(|s| serde_json::from_str::<ExcerptVerifyReceipt>(s).ok())
+                let (b, o, t) = match (
+                    parse_opt_json::<ExcerptVerifyReceipt>(&base_txt, "base", path),
+                    parse_opt_json::<ExcerptVerifyReceipt>(&ours_txt, "ours", path),
+                    parse_opt_json::<ExcerptVerifyReceipt>(&theirs_txt, "theirs", path),
+                ) {
+                    (Ok(b), Ok(o), Ok(t)) => (b, o, t),
+                    (rb, ro, rt) => {
+                        let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        remaining_conflicts.push(SyncConflict {
+                            path: path.clone(),
+                            reason: reasons.join("; "),
+                            has_ours: ours_txt.is_some(),
+                            has_theirs: theirs_txt.is_some(),
+                        });
+                        continue;
+                    }
                 };
-                let b = parse_ex(&base_txt);
-                let o = parse_ex(&ours_txt);
-                let t = parse_ex(&theirs_txt);
                 let cur_body_hash = path
                     .strip_prefix(".evidence/_excerpts/")
                     .and_then(|rest| rest.split_once('/'))
@@ -2625,6 +2685,112 @@ mod tests {
                 !st.overlap_paths.iter().any(|p| p == "conventions.toml"),
                 "auto-merged conventions.toml must not trigger conflict overlap warning"
             );
+        });
+    }
+
+    #[test]
+    fn sync_locked_definition_enforces_broken_lock_and_evidence_parse_errors_fail_closed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            let opts = SyncOptions {
+                skip_source_fetch: true,
+                ..Default::default()
+            };
+
+            // 1. Alice creates and locks a `definition` card and pushes.
+            crate::workspace::create_card(
+                &alice,
+                "main",
+                "def-ring",
+                "Admissible ring",
+                crate::model::CardKind::Definition,
+            )
+            .unwrap();
+            let ws_a = crate::workspace::Workspace::load(&alice).unwrap();
+            crate::workspace::lock_card_statement(&ws_a, "main", "def-ring", false).unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Bob pulls the locked definition, then mutates its body -> sync MUST refuse push
+            // (previously broken_locks_in_ref miscomputed Definition hashes and skipped the gate).
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { .. }
+            ));
+            let bob_def = bob.join("threads/main/cards/def-ring.md");
+            let orig_def = fs::read_to_string(&bob_def).unwrap();
+            fs::write(
+                &bob_def,
+                orig_def.replace("Give the precise setup", "Quietly altered definition"),
+            )
+            .unwrap();
+            let res_broken = run_sync(&bob, &opts).await;
+            assert!(
+                res_broken.is_err(),
+                "breaking a locked definition must block sync without --allow-broken-lock, got {res_broken:?}"
+            );
+            let err_msg = format!("{:#}", res_broken.unwrap_err());
+            assert!(
+                err_msg.contains("def-ring") || err_msg.contains("lock"),
+                "expected broken-lock error message, got: {err_msg}"
+            );
+            fs::write(&bob_def, &orig_def).unwrap();
+
+            // 2. Forward-compatible extra fields on EvidenceFile survive sync, while corrupt JSON
+            // yields a Conflict (never `git rm`) and `resolve_sync_conflict(..., Mine)` keeps ours.
+            let alice_ev = alice.join(".evidence/main/c1.json");
+            fs::create_dir_all(alice_ev.parent().unwrap()).unwrap();
+            fs::write(
+                &alice_ev,
+                "{\n  \"checks\": {},\n  \"referee\": null,\n  \"human_signoff\": null,\n  \"future_history\": [{\"v\": 1}]\n}\n",
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { .. }
+            ));
+            let bob_ev_path = bob.join(".evidence/main/c1.json");
+            let bob_ev: EvidenceFile =
+                serde_json::from_str(&fs::read_to_string(&bob_ev_path).unwrap()).unwrap();
+            assert!(bob_ev.extra.contains_key("future_history"));
+
+            // Now Alice pushes corrupt JSON via raw git while Bob edits locked_statement_hash
+            // cleanly -> Bob's sync must conflict instead of deleting, and resolve Mine must
+            // preserve Bob's valid JSON.
+            fs::write(&alice_ev, "{ invalid json").unwrap();
+            run_git_ok(&alice, &["add", ".evidence/main/c1.json"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["commit", "-m", "corrupt evidence"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["push", "origin", "main"], None)
+                .await
+                .unwrap();
+            let ws_b = crate::workspace::Workspace::load(&bob).unwrap();
+            crate::workspace::lock_card_statement(&ws_b, "main", "c1", false).unwrap();
+            let bob_valid = fs::read_to_string(&bob_ev_path).unwrap();
+            let res_corrupt = run_sync(&bob, &opts).await.unwrap();
+            assert!(
+                matches!(res_corrupt, SyncOutcome::Conflicts { ref conflicts, .. } if conflicts.iter().any(|c| c.path == ".evidence/main/c1.json")),
+                "expected conflict on corrupt remote evidence JSON, got {res_corrupt:?}"
+            );
+            let msg = resolve_sync_conflict(&bob, ".evidence/main/c1.json", ConflictSide::Mine)
+                .await
+                .unwrap();
+            assert!(
+                msg.contains("Kept your version"),
+                "expected Mine version kept, got: {msg}"
+            );
+            assert!(bob_ev_path.is_file());
+            assert_eq!(fs::read_to_string(&bob_ev_path).unwrap(), bob_valid);
         });
     }
 }

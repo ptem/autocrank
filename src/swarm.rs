@@ -2156,16 +2156,41 @@ pub async fn land_branch_into_workspace(
     if !ev_paths.is_empty() || !ex_ev_paths.is_empty() {
         let ws_post = Workspace::load(ws_root).ok();
         let eval_post = ws_post.as_ref().map(evaluate_workspace);
+        fn parse_opt_stage<T: serde::de::DeserializeOwned>(
+            raw: Option<String>,
+            stage: &str,
+            rel: &str,
+        ) -> std::result::Result<Option<T>, String> {
+            match raw {
+                None => Ok(None),
+                Some(s) => serde_json::from_str::<T>(&s)
+                    .map(Some)
+                    .map_err(|e| format!("unparseable {stage} JSON in `{rel}`: {e}")),
+            }
+        }
         for rel in &ev_paths {
-            let base: Option<EvidenceFile> = git_show_stage(ws_root, 1, rel)
-                .await
-                .and_then(|s| serde_json::from_str(&s).ok());
-            let ours: Option<EvidenceFile> = git_show_stage(ws_root, 2, rel)
-                .await
-                .and_then(|s| serde_json::from_str(&s).ok());
-            let theirs: Option<EvidenceFile> = git_show_stage(ws_root, 3, rel)
-                .await
-                .and_then(|s| serde_json::from_str(&s).ok());
+            let (base, ours, theirs) = match (
+                parse_opt_stage::<EvidenceFile>(git_show_stage(ws_root, 1, rel).await, "base", rel),
+                parse_opt_stage::<EvidenceFile>(git_show_stage(ws_root, 2, rel).await, "ours", rel),
+                parse_opt_stage::<EvidenceFile>(
+                    git_show_stage(ws_root, 3, rel).await,
+                    "theirs",
+                    rel,
+                ),
+            ) {
+                (Ok(b), Ok(o), Ok(t)) => (b, o, t),
+                (rb, ro, rt) => {
+                    let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
+                    return Ok(LandResult::Conflict(format!(
+                        "Evidence parse error in {rel}: {}",
+                        reasons.join("; ")
+                    )));
+                }
+            };
             let mut cur_hash: Option<String> = None;
             let mut cur_legacy: Option<String> = None;
             let mut cur_check_hashes: BTreeMap<String, String> = BTreeMap::new();
@@ -2217,15 +2242,36 @@ pub async fn land_branch_into_workspace(
             }
         }
         for rel in &ex_ev_paths {
-            let base: Option<ExcerptVerifyReceipt> = git_show_stage(ws_root, 1, rel)
-                .await
-                .and_then(|s| serde_json::from_str(&s).ok());
-            let ours: Option<ExcerptVerifyReceipt> = git_show_stage(ws_root, 2, rel)
-                .await
-                .and_then(|s| serde_json::from_str(&s).ok());
-            let theirs: Option<ExcerptVerifyReceipt> = git_show_stage(ws_root, 3, rel)
-                .await
-                .and_then(|s| serde_json::from_str(&s).ok());
+            let (base, ours, theirs) = match (
+                parse_opt_stage::<ExcerptVerifyReceipt>(
+                    git_show_stage(ws_root, 1, rel).await,
+                    "base",
+                    rel,
+                ),
+                parse_opt_stage::<ExcerptVerifyReceipt>(
+                    git_show_stage(ws_root, 2, rel).await,
+                    "ours",
+                    rel,
+                ),
+                parse_opt_stage::<ExcerptVerifyReceipt>(
+                    git_show_stage(ws_root, 3, rel).await,
+                    "theirs",
+                    rel,
+                ),
+            ) {
+                (Ok(b), Ok(o), Ok(t)) => (b, o, t),
+                (rb, ro, rt) => {
+                    let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
+                    return Ok(LandResult::Conflict(format!(
+                        "Excerpt receipt parse error in {rel}: {}",
+                        reasons.join("; ")
+                    )));
+                }
+            };
             let cur_body_hash = rel
                 .strip_prefix(".evidence/_excerpts/")
                 .and_then(|rest| rest.split_once('/'))

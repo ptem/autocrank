@@ -267,8 +267,8 @@ impl ExcerptVerifyMethod {
 
 /// Content-bound verification receipt stored in `.evidence/_excerpts/<source>/<slug>.json`.
 /// Any edit to `verbatim_body` changes `body_hash` and immediately invalidates verification.
+/// Unknown future fields are preserved in `extra` for forward-compatible mixed-version sync.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExcerptVerifyReceipt {
     pub source_id: String,
     pub excerpt_slug: String,
@@ -276,6 +276,8 @@ pub struct ExcerptVerifyReceipt {
     pub body_hash: String,
     pub method: ExcerptVerifyMethod,
     pub verified_at: DateTime<Utc>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -884,8 +886,15 @@ pub struct HumanSignoff {
     pub waived_referee_gap_hash: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+const KNOWN_EVIDENCE_KEYS: &[&str] = &[
+    "checks",
+    "referee",
+    "referee_passes",
+    "human_signoff",
+    "locked_statement_hash",
+];
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct EvidenceFile {
     #[serde(default)]
     pub checks: BTreeMap<String, CheckReceipt>,
@@ -901,6 +910,56 @@ pub struct EvidenceFile {
     /// Optional SHA-256 of canonicalized `statement_section` locked against silent agent drift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked_statement_hash: Option<String>,
+    /// Preserved unknown fields from newer `autocrank` versions for forward-compatible round-trips.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for EvidenceFile {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawEvidenceFile {
+            #[serde(default)]
+            checks: BTreeMap<String, CheckReceipt>,
+            #[serde(default)]
+            referee: Option<RefereeRecord>,
+            #[serde(default)]
+            referee_passes: Vec<RefereeRecord>,
+            #[serde(default)]
+            human_signoff: Option<HumanSignoff>,
+            #[serde(default)]
+            locked_statement_hash: Option<String>,
+            #[serde(flatten, default)]
+            extra: BTreeMap<String, serde_json::Value>,
+        }
+
+        let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        // Refuse non-empty foreign JSON objects (e.g. ManuscriptVerifyReceipt or typoed fields)
+        // that contain zero recognized EvidenceFile keys, while allowing forward-compatible extra
+        // fields on genuine EvidenceFile payloads.
+        if !map.is_empty()
+            && !map
+                .keys()
+                .any(|k| KNOWN_EVIDENCE_KEYS.contains(&k.as_str()))
+        {
+            return Err(serde::de::Error::custom(
+                "unrecognized EvidenceFile JSON object (no known evidence fields present)",
+            ));
+        }
+        let raw: RawEvidenceFile = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(serde::de::Error::custom)?;
+        Ok(EvidenceFile {
+            checks: raw.checks,
+            referee: raw.referee,
+            referee_passes: raw.referee_passes,
+            human_signoff: raw.human_signoff,
+            locked_statement_hash: raw.locked_statement_hash,
+            extra: raw.extra,
+        })
+    }
 }
 
 impl EvidenceFile {

@@ -15,13 +15,22 @@ pub struct LibraryData {
     pub excerpts: BTreeMap<String, BTreeMap<String, ExcerptDoc>>,
     /// Map of `source_id -> (excerpt_slug -> ExcerptVerifyReceipt)` loaded from `.evidence/_excerpts/`.
     pub excerpt_receipts: BTreeMap<String, BTreeMap<String, ExcerptVerifyReceipt>>,
+    /// `(source_id, excerpt_slug)` pairs whose `.evidence/_excerpts/` receipt file exists on disk
+    /// but failed to parse (kept distinct from absent receipts in legacy repos so we fail closed).
+    pub invalid_excerpt_receipts: BTreeSet<(String, String)>,
     pub parse_errors: Vec<String>,
 }
 
 impl LibraryData {
+    /// True iff `.evidence/_excerpts/<source_id>/<excerpt_slug>.json` exists on disk but failed to parse.
+    pub fn has_invalid_excerpt_receipt(&self, source_id: &str, excerpt_slug: &str) -> bool {
+        self.invalid_excerpt_receipts
+            .contains(&(source_id.to_string(), excerpt_slug.to_string()))
+    }
+
     /// True iff `source_id#excerpt_slug` is effectively verified:
-    /// `frontmatter.status == Verified` AND (if a `.evidence/_excerpts/` receipt exists)
-    /// its `body_hash` still matches `sha256(canonicalize_text(&doc.verbatim_body))`.
+    /// `frontmatter.status == Verified`, its `.evidence/_excerpts/` receipt is not corrupt, AND
+    /// (if a receipt exists) its `body_hash` still matches `sha256(canonicalize_text(&doc.verbatim_body))`.
     pub fn is_excerpt_verified(&self, source_id: &str, excerpt_slug: &str) -> bool {
         let Some(ex) = self
             .excerpts
@@ -31,6 +40,9 @@ impl LibraryData {
             return false;
         };
         if ex.frontmatter.status != ExcerptStatus::Verified {
+            return false;
+        }
+        if self.has_invalid_excerpt_receipt(source_id, excerpt_slug) {
             return false;
         }
         if let Some(rec) = self
@@ -242,9 +254,12 @@ pub fn load_library(root: &Path) -> LibraryData {
                         Ok(rec) => {
                             map.insert(slug, rec);
                         }
-                        Err(e) => data
-                            .parse_errors
-                            .push(format!(".evidence/_excerpts/{src_id}/{slug}.json: {e}")),
+                        Err(e) => {
+                            data.invalid_excerpt_receipts
+                                .insert((src_id.clone(), slug.clone()));
+                            data.parse_errors
+                                .push(format!(".evidence/_excerpts/{src_id}/{slug}.json: {e}"));
+                        }
                     }
                 }
             }
@@ -275,6 +290,7 @@ pub fn write_excerpt_verify_receipt(
         body_hash: excerpt_body_hash(verbatim_body),
         method,
         verified_at: Utc::now(),
+        extra: BTreeMap::new(),
     };
     let path = dir.join(format!("{excerpt_slug}.json"));
     let tmp = path.with_extension("json.tmp");
@@ -309,7 +325,7 @@ pub fn backfill_excerpt_receipts(root: &Path) -> Result<usize> {
                 .excerpt_receipts
                 .get(src_id)
                 .is_some_and(|m| m.contains_key(ex_slug));
-            if !has_receipt {
+            if !has_receipt && !lib.has_invalid_excerpt_receipt(src_id, ex_slug) {
                 write_excerpt_verify_receipt(
                     root,
                     src_id,
@@ -1738,6 +1754,7 @@ pub const AGENT_ENV_VARS: &[&str] = &[
     "ANTIGRAVITY_AGENT",
     "CURSOR_AGENT",
     "OPENCODE",
+    "AUTOCRANK_COOK_WORKER",
 ];
 
 /// Enforce that a human-only CLI gate (`source verify-excerpt`, `source suspect --clear`, `verify`)
@@ -1755,7 +1772,7 @@ where
             {
                 bail!(
                     "refusing to run `{action}` from an agent shell (`{var}` is set).\n\
-                     This sign-off is human-only: run it yourself in an interactive terminal or `autocrank serve`."
+                     This sign-off is human-only: run it yourself in a regular interactive terminal (outside this agent/IDE) or `autocrank serve`."
                 );
             }
         }
@@ -2571,5 +2588,35 @@ mod tests {
             "tampered verbatim body must invalidate verification receipt"
         );
         assert!(lib_after.is_excerpt_receipt_stale("arxiv-test", &s_ok));
+
+        // 10. Forward-compatible extra fields preserve on round-trip, while corrupt receipts fail
+        // closed (not verified, card-tainted, and never overwritten by backfill_excerpt_receipts).
+        let rec_path = dir.path().join(format!(
+            ".evidence/_excerpts/arxiv-test/{s_short_lemma}.json"
+        ));
+        let mut rec_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&rec_path).unwrap()).unwrap();
+        rec_val["future_signed_by"] = serde_json::json!("Alice");
+        fs::write(&rec_path, serde_json::to_string_pretty(&rec_val).unwrap()).unwrap();
+        let lib_fwd = load_library(dir.path());
+        assert!(lib_fwd.is_excerpt_verified("arxiv-test", &s_short_lemma));
+        assert_eq!(
+            lib_fwd.excerpt_receipts["arxiv-test"][&s_short_lemma]
+                .extra
+                .get("future_signed_by"),
+            Some(&serde_json::json!("Alice"))
+        );
+
+        let corrupt_content = "{ not valid json";
+        fs::write(&rec_path, corrupt_content).unwrap();
+        let lib_bad = load_library(dir.path());
+        assert!(lib_bad.has_invalid_excerpt_receipt("arxiv-test", &s_short_lemma));
+        assert!(!lib_bad.is_excerpt_verified("arxiv-test", &s_short_lemma));
+        assert_eq!(backfill_excerpt_receipts(dir.path()).unwrap(), 0);
+        assert_eq!(
+            fs::read_to_string(&rec_path).unwrap(),
+            corrupt_content,
+            "backfill must never overwrite an unreadable receipt file"
+        );
     }
 }

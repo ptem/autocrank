@@ -376,7 +376,14 @@ pub fn run_referee_prechecks(
         if let Some(ex_id) = ex_slug
             && let Some(ex) = ws.library.excerpts.get(src_id).and_then(|m| m.get(ex_id))
         {
-            if ws.library.is_excerpt_receipt_stale(src_id, ex_id) {
+            if ws.library.has_invalid_excerpt_receipt(src_id, ex_id) {
+                report.warnings.push(PrecheckFinding {
+                    code: "excerpt_receipt_invalid",
+                    message: format!(
+                        "Cited excerpt `{src_id}#{ex_id}` has an unreadable verification receipt under `.evidence/_excerpts/` (repair or re-verify against the source PDF)."
+                    ),
+                });
+            } else if ws.library.is_excerpt_receipt_stale(src_id, ex_id) {
                 report.warnings.push(PrecheckFinding {
                     code: "excerpt_modified_after_verify",
                     message: format!(

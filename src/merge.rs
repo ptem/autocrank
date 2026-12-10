@@ -482,6 +482,46 @@ fn pick_human_signoff(
 /// Hash-aware, epistemically conservative 3-way merger for `.evidence/<thread>/<card>.json`.
 /// Must run AFTER card and check-script merges so `current_merkle_hash`, `legacy_merkle_hash`,
 /// and `current_check_hashes` reflect the post-merge workspace state.
+fn merge_extra_json_maps(
+    base: &BTreeMap<String, serde_json::Value>,
+    ours: &BTreeMap<String, serde_json::Value>,
+    theirs: &BTreeMap<String, serde_json::Value>,
+) -> std::result::Result<BTreeMap<String, serde_json::Value>, Vec<String>> {
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    for m in [base, ours, theirs] {
+        for k in m.keys() {
+            keys.insert(k);
+        }
+    }
+    let mut merged = BTreeMap::new();
+    let mut conflicts = Vec::new();
+    for k in keys {
+        let bv = base.get(k);
+        let ov = ours.get(k);
+        let tv = theirs.get(k);
+        if ov == tv {
+            if let Some(v) = ov {
+                merged.insert(k.clone(), v.clone());
+            }
+        } else if ov == bv {
+            if let Some(v) = tv {
+                merged.insert(k.clone(), v.clone());
+            }
+        } else if tv == bv {
+            if let Some(v) = ov {
+                merged.insert(k.clone(), v.clone());
+            }
+        } else {
+            conflicts.push(format!("conflicting extra receipt field `{k}`"));
+        }
+    }
+    if conflicts.is_empty() {
+        Ok(merged)
+    } else {
+        Err(conflicts)
+    }
+}
+
 pub fn merge_evidence_3way(
     base: Option<&EvidenceFile>,
     ours: Option<&EvidenceFile>,
@@ -506,6 +546,7 @@ pub fn merge_evidence_3way(
             && a.checks
                 .iter()
                 .all(|(k, v)| check_eq(Some(v), c.checks.get(k)))
+            && a.extra == c.extra
     };
     if let (Some(o), None) = (ours, theirs) {
         if base.is_some_and(|bv| ev_eq(o, bv)) {
@@ -604,12 +645,19 @@ pub fn merge_evidence_3way(
         };
     };
 
+    // 5. Merge preserved future extra fields conservatively key-by-key.
+    let merged_extra = match merge_extra_json_maps(&b.extra, &o.extra, &t.extra) {
+        Ok(m) => m,
+        Err(reasons) => return MergeOutcome::Conflict { reasons },
+    };
+
     MergeOutcome::Clean(EvidenceFile {
         checks: merged_checks,
         referee: merged_referee,
         referee_passes: merged_referee_passes,
         human_signoff: merged_signoff,
         locked_statement_hash: merged_lock,
+        extra: merged_extra,
     })
 }
 
@@ -696,6 +744,7 @@ fn excerpt_receipt_eq(a: Option<&ExcerptVerifyReceipt>, b: Option<&ExcerptVerify
                 && x.body_hash == y.body_hash
                 && x.method == y.method
                 && x.verified_at == y.verified_at
+                && x.extra == y.extra
         }
         _ => false,
     }
@@ -732,26 +781,31 @@ pub fn merge_excerpt_receipt_3way(
             None => MergeOutcome::Deleted,
         };
     };
+    let empty_extra = BTreeMap::new();
+    let b_extra = base.map(|x| &x.extra).unwrap_or(&empty_extra);
+    let merged_extra = match merge_extra_json_maps(b_extra, &o.extra, &t.extra) {
+        Ok(m) => m,
+        Err(reasons) => return MergeOutcome::Conflict { reasons },
+    };
     let oc = current_body_hash.is_some_and(|h| o.body_hash == h);
     let tc = current_body_hash.is_some_and(|h| t.body_hash == h);
-    if oc && !tc {
-        return MergeOutcome::Clean(o.clone());
-    }
-    if tc && !oc {
-        return MergeOutcome::Clean(t.clone());
-    }
-    if oc && tc && o.method != t.method {
-        return if o.method == ExcerptVerifyMethod::HumanVerified {
-            MergeOutcome::Clean(o.clone())
+    let mut winner = if oc && !tc {
+        o.clone()
+    } else if tc && !oc {
+        t.clone()
+    } else if oc && tc && o.method != t.method {
+        if o.method == ExcerptVerifyMethod::HumanVerified {
+            o.clone()
         } else {
-            MergeOutcome::Clean(t.clone())
-        };
-    }
-    if t.verified_at > o.verified_at {
-        MergeOutcome::Clean(t.clone())
+            t.clone()
+        }
+    } else if t.verified_at > o.verified_at {
+        t.clone()
     } else {
-        MergeOutcome::Clean(o.clone())
-    }
+        o.clone()
+    };
+    winner.extra = merged_extra;
+    MergeOutcome::Clean(winner)
 }
 
 #[cfg(test)]

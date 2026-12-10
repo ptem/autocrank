@@ -28,7 +28,9 @@ pub fn sha256_file(path: &Path) -> Option<String> {
 
 /// Canonical SHA-256 of a `claim` card's mathematical statement (`## Statement`),
 /// used by `autocrank lock-statement` to detect unauthorized statement drift.
-pub fn compute_statement_hash(statement: &str) -> String {
+/// Internal helper: all callers must use `compute_card_statement_hash` so `CardKind`
+/// changes always break an active lock.
+fn compute_statement_hash(statement: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"autocrank-statement-v1\n");
     hasher.update(canonicalize_text(statement).as_bytes());
@@ -580,7 +582,21 @@ fn collect_excerpt_taints(
         );
     }
 
-    if ws.library.is_excerpt_receipt_stale(sid, ex_slug) {
+    if ws.library.has_invalid_excerpt_receipt(sid, ex_slug) {
+        diagnostics.push(format!(
+            "library excerpt `{sid}#{ex_slug}` has unreadable verification receipt"
+        ));
+        push_taint_entry(
+            taint_entries,
+            TaintEntry {
+                category: TaintCategory::HumanSignoff,
+                message: format!("unreadable receipt: {sid}#{ex_slug}"),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+            },
+        );
+    } else if ws.library.is_excerpt_receipt_stale(sid, ex_slug) {
         diagnostics.push(format!(
             "library excerpt `{sid}#{ex_slug}` modified after verification"
         ));
@@ -2032,6 +2048,7 @@ mod tests {
                     waived_referee_gap_hash: None,
                 }),
                 locked_statement_hash: None,
+                extra: BTreeMap::new(),
             },
         )
         .unwrap();

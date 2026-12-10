@@ -787,8 +787,32 @@ async fn main() -> Result<()> {
             card,
             unlock,
         } => {
+            if unlock {
+                check_human_only_gate(
+                    "lock-statement --unlock",
+                    std::io::stdin().is_terminal(),
+                    |k| std::env::var(k).ok(),
+                )?;
+            }
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
+            if !unlock
+                && let Some(td) = ws.threads.get(&thread)
+                && let Some(doc) = td.claims.get(&card)
+            {
+                let cur_sh = merkle::compute_card_statement_hash(
+                    doc.frontmatter.kind,
+                    &doc.statement_section,
+                );
+                let existing = ws.load_evidence(&thread, &card).locked_statement_hash;
+                if existing.as_deref().is_some_and(|old| old != cur_sh) {
+                    check_human_only_gate(
+                        "lock-statement (re-lock modified statement)",
+                        std::io::stdin().is_terminal(),
+                        |k| std::env::var(k).ok(),
+                    )?;
+                }
+            }
             match lock_card_statement(&ws, &thread, &card, unlock)? {
                 Some(h) => println!(
                     "Locked statement on `{thread}/{card}` (statement hash {})",

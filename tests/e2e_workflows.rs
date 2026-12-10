@@ -1160,13 +1160,59 @@ fn e2e_cards_shared_conventions_cross_thread_lock_and_next_frontier() {
     let arr2: serde_json::Value = serde_json::from_slice(&next_broken.stdout).unwrap();
     assert_eq!(arr2[0]["reason"], "broken");
 
-    // Unlock restores clean check
+    // Non-TTY / agent shells must NOT be able to unlock or silently re-lock a broken statement lock
+    let unlock_denied = run_ac(root, &["lock-statement", "t1", "base-lemma", "--unlock"]);
+    assert!(!unlock_denied.status.success());
     assert!(
-        run_ac(root, &["lock-statement", "t1", "base-lemma", "--unlock"])
+        String::from_utf8_lossy(&unlock_denied.stderr).contains("interactive terminal"),
+        "expected human-only TTY error on unlock, got: {}",
+        String::from_utf8_lossy(&unlock_denied.stderr)
+    );
+
+    let relock_denied = run_ac(root, &["lock-statement", "t1", "base-lemma"]);
+    assert!(!relock_denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&relock_denied.stderr).contains("interactive terminal"),
+        "expected human-only TTY error on broken-lock re-lock, got: {}",
+        String::from_utf8_lossy(&relock_denied.stderr)
+    );
+
+    let mut cook_cmd = Command::new(bin_path());
+    for var in [
+        "CLAUDECODE",
+        "CLAUDE_CODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CODEX_CI",
+        "CODEX_SANDBOX",
+        "GEMINI_CLI",
+        "ANTIGRAVITY_AGENT",
+        "CURSOR_AGENT",
+        "OPENCODE",
+    ] {
+        cook_cmd.env_remove(var);
+    }
+    let cook_env_denied = cook_cmd
+        .args(["lock-statement", "t1", "base-lemma", "--unlock"])
+        .current_dir(root)
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(!cook_env_denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&cook_env_denied.stderr).contains("AUTOCRANK_COOK_WORKER"),
+        "expected AUTOCRANK_COOK_WORKER gate error, got: {}",
+        String::from_utf8_lossy(&cook_env_denied.stderr)
+    );
+
+    // Reverting the statement restores clean check and idempotent lock-statement still succeeds
+    fs::write(&bp, &raw).unwrap();
+    assert!(run_ac(root, &["check"]).status.success());
+    assert!(
+        run_ac(root, &["lock-statement", "t1", "base-lemma"])
             .status
             .success()
     );
-    assert!(run_ac(root, &["check"]).status.success());
 }
 
 #[test]
