@@ -765,7 +765,9 @@ Mathematics research workspace managed by [autocrank](https://ptem.github.io/aut
 
 {nix_block}
 ```bash
-cargo install --git https://github.com/ptem/autocrank
+# Install prebuilt binary (or from source: cargo install --git https://github.com/ptem/autocrank --locked)
+curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/main/install.sh | sh
+autocrank doctor         # optional OS-specific install hints for PDF/math tools
 autocrank source fetch
 autocrank check
 autocrank serve
@@ -777,7 +779,7 @@ Open `http://127.0.0.1:8765` (click **Board** for the full dependency DAG at `/g
 
 Open this repository directly in your agent (keep `autocrank serve` open beside it for live sync):
 
-- **Claude Code:** run `claude` in this folder (`/autocrank-orient`, `/autocrank-decompile`, `/autocrank-referee`; hooks in `.claude/settings.json` run automatically).
+- **Claude Code:** run `claude` in this folder (`/autocrank-orient`, `/autocrank-ingest`, `/autocrank-decompile`, `/autocrank-referee`; hooks in `.claude/settings.json` run automatically).
 - **OpenAI Codex:** run `codex` (or open this folder in the Codex app); reads `AGENTS.md` and `.agents/skills/` automatically.
 - **Antigravity:** open this folder directly; reads `AGENTS.md`, `.agents/skills/`, and `.agents/hooks.json`.
 
@@ -1925,6 +1927,7 @@ mod tests {
         assert!(flake.contains("\"python\" \"lean4\""));
         let readme = fs::read_to_string(d_nix.path().join("README.md")).unwrap();
         assert!(readme.contains("# shimura-lab"));
+        assert!(readme.contains("install.sh"));
         assert!(readme.contains("autocrank source fetch"));
         assert!(readme.contains("OpenAI Codex"));
         assert!(readme.contains("direnv allow"));
