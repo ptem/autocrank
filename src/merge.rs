@@ -1,7 +1,7 @@
 use crate::manuscript::{ManuscriptVerdict, ManuscriptVerifyReceipt};
 use crate::model::{
     CheckReceipt, EvidenceFile, ExcerptVerifyMethod, ExcerptVerifyReceipt, HumanSignoff,
-    RefereeRecord, RefereeVerdict,
+    RefereeRecord, sort_and_dedup_referee_history, sort_and_dedup_statement_history,
 };
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -299,54 +299,8 @@ fn check_eq(a: Option<&CheckReceipt>, b: Option<&CheckReceipt>) -> bool {
     }
 }
 
-fn referee_eq(a: Option<&RefereeRecord>, b: Option<&RefereeRecord>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => {
-            x.verdict == y.verdict
-                && x.claim_hash == y.claim_hash
-                && x.reviewer == y.reviewer
-                && x.driver == y.driver
-                && x.model == y.model
-                && x.effort == y.effort
-                && x.notes == y.notes
-                && x.recorded_at == y.recorded_at
-                && x.check_file_hashes == y.check_file_hashes
-        }
-        _ => false,
-    }
-}
-
 fn referee_passes_eq(a: &EvidenceFile, b: &EvidenceFile) -> bool {
-    let ap = a.all_referee_passes();
-    let bp = b.all_referee_passes();
-    ap.len() == bp.len()
-        && ap
-            .iter()
-            .zip(bp.iter())
-            .all(|(x, y)| referee_eq(Some(x), Some(y)))
-}
-
-fn signoff_eq(a: Option<&HumanSignoff>, b: Option<&HumanSignoff>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => {
-            x.claim_hash == y.claim_hash
-                && x.note == y.note
-                && x.signed_at == y.signed_at
-                && x.had_override_warnings == y.had_override_warnings
-                && x.waived_referee_gap_hash == y.waived_referee_gap_hash
-        }
-        _ => false,
-    }
-}
-
-fn referee_severity(v: RefereeVerdict) -> u8 {
-    match v {
-        RefereeVerdict::Fail => 3,
-        RefereeVerdict::Gap => 2,
-        RefereeVerdict::Pass => 1,
-    }
+    a.all_referee_passes() == b.all_referee_passes()
 }
 
 fn manuscript_severity(v: ManuscriptVerdict) -> u8 {
@@ -434,10 +388,7 @@ fn merge_referee_passes(
     all.sort_by_key(|p| p.recorded_at);
     let mut deduped: Vec<RefereeRecord> = Vec::new();
     for pass in all {
-        if !deduped
-            .iter()
-            .any(|existing| referee_eq(Some(existing), Some(&pass)))
-        {
+        if !deduped.contains(&pass) {
             deduped.push(pass);
         }
     }
@@ -445,8 +396,9 @@ fn merge_referee_passes(
     let governing = deduped
         .iter()
         .max_by(|a, b| {
-            referee_severity(a.verdict)
-                .cmp(&referee_severity(b.verdict))
+            a.verdict
+                .severity()
+                .cmp(&b.verdict.severity())
                 .then_with(|| a.recorded_at.cmp(&b.recorded_at))
         })
         .cloned();
@@ -539,9 +491,11 @@ pub fn merge_evidence_3way(
     // Clean modify/delete check: if one side deleted the receipt and the other did not modify it.
     let ev_eq = |a: &EvidenceFile, c: &EvidenceFile| -> bool {
         a.locked_statement_hash == c.locked_statement_hash
-            && referee_eq(a.referee.as_ref(), c.referee.as_ref())
+            && a.referee == c.referee
             && referee_passes_eq(a, c)
-            && signoff_eq(a.human_signoff.as_ref(), c.human_signoff.as_ref())
+            && a.referee_history == c.referee_history
+            && a.statement_history == c.statement_history
+            && a.human_signoff == c.human_signoff
             && a.checks.len() == c.checks.len()
             && a.checks
                 .iter()
@@ -601,22 +555,22 @@ pub fn merge_evidence_3way(
 
     // 2. Merge `referee` and `referee_passes` (preserving concurrent independent passes conservatively).
     let (merged_referee, merged_referee_passes) =
-        if referee_eq(o.referee.as_ref(), t.referee.as_ref()) && referee_passes_eq(o, t) {
+        if o.referee == t.referee && referee_passes_eq(o, t) {
             (o.referee.clone(), o.referee_passes.clone())
-        } else if referee_eq(o.referee.as_ref(), b.referee.as_ref()) && referee_passes_eq(o, b) {
+        } else if o.referee == b.referee && referee_passes_eq(o, b) {
             (t.referee.clone(), t.referee_passes.clone())
-        } else if referee_eq(t.referee.as_ref(), b.referee.as_ref()) && referee_passes_eq(t, b) {
+        } else if t.referee == b.referee && referee_passes_eq(t, b) {
             (o.referee.clone(), o.referee_passes.clone())
         } else {
             merge_referee_passes(o, t, current_merkle_hash, legacy_merkle_hash)
         };
 
     // 3. Merge `human_signoff`.
-    let merged_signoff = if signoff_eq(o.human_signoff.as_ref(), t.human_signoff.as_ref()) {
+    let merged_signoff = if o.human_signoff == t.human_signoff {
         o.human_signoff.clone()
-    } else if signoff_eq(o.human_signoff.as_ref(), b.human_signoff.as_ref()) {
+    } else if o.human_signoff == b.human_signoff {
         t.human_signoff.clone()
-    } else if signoff_eq(t.human_signoff.as_ref(), b.human_signoff.as_ref()) {
+    } else if t.human_signoff == b.human_signoff {
         o.human_signoff.clone()
     } else if let (Some(oh), Some(th)) = (&o.human_signoff, &t.human_signoff) {
         Some(pick_human_signoff(
@@ -645,7 +599,24 @@ pub fn merge_evidence_3way(
         };
     };
 
-    // 5. Merge preserved future extra fields conservatively key-by-key.
+    // 5. Append-only union-dedup of `referee_history` (with legacy backfill when a side has not
+    // yet migrated to `referee_history` and the other side has).
+    let mut merged_referee_history =
+        if !o.referee_history.is_empty() || !t.referee_history.is_empty() {
+            let mut combined = o.effective_referee_history();
+            combined.extend(t.effective_referee_history());
+            combined
+        } else {
+            Vec::new()
+        };
+    sort_and_dedup_referee_history(&mut merged_referee_history);
+
+    // 6. Append-only union-dedup of `statement_history`.
+    let mut merged_statement_history = o.statement_history.clone();
+    merged_statement_history.extend(t.statement_history.iter().cloned());
+    sort_and_dedup_statement_history(&mut merged_statement_history);
+
+    // 7. Merge preserved future extra fields conservatively key-by-key.
     let merged_extra = match merge_extra_json_maps(&b.extra, &o.extra, &t.extra) {
         Ok(m) => m,
         Err(reasons) => return MergeOutcome::Conflict { reasons },
@@ -655,6 +626,8 @@ pub fn merge_evidence_3way(
         checks: merged_checks,
         referee: merged_referee,
         referee_passes: merged_referee_passes,
+        referee_history: merged_referee_history,
+        statement_history: merged_statement_history,
         human_signoff: merged_signoff,
         locked_statement_hash: merged_lock,
         extra: merged_extra,
@@ -812,6 +785,9 @@ pub fn merge_excerpt_receipt_3way(
 mod tests {
     use super::*;
     use crate::model::CheckKind;
+    use crate::model::{
+        RefereeHistoryEntry, RefereeVerdict, StatementAction, StatementHistoryEntry,
+    };
     use chrono::{Duration, Utc};
 
     fn mk_check(
@@ -882,6 +858,7 @@ mod tests {
             reviewer: "alice-ref".into(),
             driver: Some("claude-code".into()),
             model: Some("sonnet".into()),
+            model_family: Some("anthropic".into()),
             effort: Some("high".into()),
             notes: "looks good".into(),
             recorded_at: Utc::now() + Duration::seconds(60),
@@ -898,6 +875,7 @@ mod tests {
             reviewer: "bob-ref".into(),
             driver: Some("codex-cli".into()),
             model: Some("o3".into()),
+            model_family: Some("openai".into()),
             effort: Some("high".into()),
             notes: "Step 3 is missing bound".into(),
             recorded_at: Utc::now(),
@@ -933,6 +911,7 @@ mod tests {
                 reviewer: "r-legacy".into(),
                 driver: None,
                 model: None,
+                model_family: None,
                 effort: None,
                 notes: "Fatal counterexample".into(),
                 recorded_at: Utc::now(),
@@ -1054,5 +1033,101 @@ mod tests {
             Some(StructuredFileKind::ExcerptReceiptJson)
         );
         assert_eq!(classify_structured_path("threads/main/cards/c1.md"), None);
+    }
+
+    #[test]
+    fn evidence_merger_unions_histories_commutatively_and_preserves_modify_delete() {
+        let t0 = Utc::now();
+        let e1 = RefereeHistoryEntry {
+            claim_hash: "H1".into(),
+            statement_hash: Some("S1".into()),
+            verdict: RefereeVerdict::Gap,
+            reviewer: "driver:claude-code".into(),
+            driver: Some("claude-code".into()),
+            model: Some("sonnet".into()),
+            model_family: Some("anthropic".into()),
+            effort: Some("high".into()),
+            recorded_at: t0,
+            summary: "Missing bound.".into(),
+            git_sha: Some("sha1".into()),
+            check_file_hashes: BTreeMap::new(),
+        };
+        let e2 = RefereeHistoryEntry {
+            claim_hash: "H2".into(),
+            statement_hash: Some("S1".into()),
+            verdict: RefereeVerdict::Pass,
+            reviewer: "driver:codex-cli".into(),
+            driver: Some("codex-cli".into()),
+            model: Some("o3".into()),
+            model_family: Some("openai".into()),
+            effort: Some("high".into()),
+            recorded_at: t0, // deliberately tied timestamp
+            summary: "Clean.".into(),
+            git_sha: Some("sha2".into()),
+            check_file_hashes: BTreeMap::new(),
+        };
+        let s1 = StatementHistoryEntry {
+            from_statement_hash: None,
+            to_statement_hash: "S1".into(),
+            recorded_at: t0,
+            action: StatementAction::Lock,
+            reason: None,
+            fidelity: None,
+            git_sha: Some("sha1".into()),
+        };
+        let s2 = StatementHistoryEntry {
+            from_statement_hash: Some("S1".into()),
+            to_statement_hash: "S2".into(),
+            recorded_at: t0, // deliberately tied timestamp
+            action: StatementAction::AcceptedRevision,
+            reason: Some("Tightened hypothesis".into()),
+            fidelity: None,
+            git_sha: Some("sha2".into()),
+        };
+
+        let ours = EvidenceFile {
+            referee_history: vec![e1.clone()],
+            statement_history: vec![s1.clone()],
+            ..Default::default()
+        };
+        let theirs = EvidenceFile {
+            referee_history: vec![e1.clone(), e2.clone()],
+            statement_history: vec![s2.clone()],
+            ..Default::default()
+        };
+        let cur_files = BTreeMap::new();
+        let MergeOutcome::Clean(m_ot) = merge_evidence_3way(
+            None,
+            Some(&ours),
+            Some(&theirs),
+            Some("H2"),
+            None,
+            &cur_files,
+        ) else {
+            panic!("expected clean merge");
+        };
+        let MergeOutcome::Clean(m_to) = merge_evidence_3way(
+            None,
+            Some(&theirs),
+            Some(&ours),
+            Some("H2"),
+            None,
+            &cur_files,
+        ) else {
+            panic!("expected clean commutative merge");
+        };
+        assert_eq!(m_ot.referee_history.len(), 2);
+        assert_eq!(m_ot.statement_history.len(), 2);
+        assert_eq!(m_ot.referee_history, m_to.referee_history);
+        assert_eq!(m_ot.statement_history, m_to.statement_history);
+
+        // Modify/delete check: adding statement_history on ours vs deleting on theirs MUST NOT delete.
+        let base = EvidenceFile::default();
+        let MergeOutcome::Clean(kept) =
+            merge_evidence_3way(Some(&base), Some(&ours), None, Some("H2"), None, &cur_files)
+        else {
+            panic!("expected modified history to survive remote deletion");
+        };
+        assert_eq!(kept.statement_history, vec![s1]);
     }
 }

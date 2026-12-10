@@ -634,7 +634,7 @@ impl std::fmt::Display for RefereeVerdict {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckReceipt {
     pub check_id: String,
     pub kind: CheckKind,
@@ -652,7 +652,7 @@ pub struct CheckReceipt {
     pub lean_signature: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefereeRecord {
     pub verdict: RefereeVerdict,
     pub claim_hash: String,
@@ -661,6 +661,8 @@ pub struct RefereeRecord {
     pub driver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     pub notes: String,
@@ -872,7 +874,7 @@ fn truncate_finding_text(input: &str, max_chars: usize) -> String {
     format!("{head}…")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HumanSignoff {
     pub claim_hash: String,
     pub note: String,
@@ -886,10 +888,135 @@ pub struct HumanSignoff {
     pub waived_referee_gap_hash: Option<String>,
 }
 
+/// Compact append-only audit entry persisted across card revisions in `.evidence/<t>/<c>.json`.
+/// Excludes `precheck:deterministic` so deterministic blockers cannot pollute attempt counts
+/// or overwrite prior `check_file_hashes` baselines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefereeHistoryEntry {
+    pub claim_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_hash: Option<String>,
+    pub verdict: RefereeVerdict,
+    pub reviewer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub recorded_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    /// SHA-256 of each bound check script at the moment this blind referee pass ran.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub check_file_hashes: BTreeMap<String, String>,
+}
+
+impl RefereeHistoryEntry {
+    pub fn is_precheck(&self) -> bool {
+        self.reviewer == "precheck:deterministic"
+    }
+
+    pub fn from_record(
+        rec: &RefereeRecord,
+        statement_hash: Option<String>,
+        git_sha: Option<String>,
+    ) -> Self {
+        let summary = rec
+            .lead_finding(300)
+            .unwrap_or_else(|| truncate_finding_text(rec.notes.trim(), 300));
+        Self {
+            claim_hash: rec.claim_hash.clone(),
+            statement_hash,
+            verdict: rec.verdict,
+            reviewer: rec.reviewer.clone(),
+            driver: rec.driver.clone(),
+            model: rec.model.clone(),
+            model_family: rec.model_family.clone(),
+            effort: rec.effort.clone(),
+            recorded_at: rec.recorded_at,
+            summary,
+            git_sha,
+            check_file_hashes: rec.check_file_hashes.clone(),
+        }
+    }
+
+    pub fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
+        self.recorded_at
+            .cmp(&other.recorded_at)
+            .then_with(|| self.claim_hash.cmp(&other.claim_hash))
+            .then_with(|| self.verdict.severity().cmp(&other.verdict.severity()))
+            .then_with(|| self.reviewer.cmp(&other.reviewer))
+            .then_with(|| self.driver.cmp(&other.driver))
+            .then_with(|| self.model.cmp(&other.model))
+            .then_with(|| self.model_family.cmp(&other.model_family))
+            .then_with(|| self.effort.cmp(&other.effort))
+            .then_with(|| self.statement_hash.cmp(&other.statement_hash))
+            .then_with(|| self.git_sha.cmp(&other.git_sha))
+            .then_with(|| self.summary.cmp(&other.summary))
+            .then_with(|| self.check_file_hashes.cmp(&other.check_file_hashes))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatementAction {
+    Lock,
+    Relock,
+    Unlock,
+    AcceptedRevision,
+    FidelityCheck,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementHistoryEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_statement_hash: Option<String>,
+    pub to_statement_hash: String,
+    pub recorded_at: DateTime<Utc>,
+    pub action: StatementAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+}
+
+impl StatementHistoryEntry {
+    pub fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
+        self.recorded_at
+            .cmp(&other.recorded_at)
+            .then_with(|| self.action.cmp(&other.action))
+            .then_with(|| self.to_statement_hash.cmp(&other.to_statement_hash))
+            .then_with(|| self.from_statement_hash.cmp(&other.from_statement_hash))
+            .then_with(|| self.reason.cmp(&other.reason))
+            .then_with(|| self.fidelity.cmp(&other.fidelity))
+            .then_with(|| self.git_sha.cmp(&other.git_sha))
+    }
+}
+
+pub fn sort_and_dedup_referee_history(entries: &mut Vec<RefereeHistoryEntry>) {
+    entries.retain(|e| !e.is_precheck());
+    entries.sort_by(RefereeHistoryEntry::cmp_total);
+    entries.dedup();
+}
+
+pub fn sort_and_dedup_statement_history(entries: &mut Vec<StatementHistoryEntry>) {
+    entries.sort_by(StatementHistoryEntry::cmp_total);
+    entries.dedup();
+}
+
 const KNOWN_EVIDENCE_KEYS: &[&str] = &[
     "checks",
     "referee",
     "referee_passes",
+    "referee_history",
+    "statement_history",
     "human_signoff",
     "locked_statement_hash",
 ];
@@ -905,6 +1032,12 @@ pub struct EvidenceFile {
     /// `referee` always mirrors the governing strictest verdict (`FAIL > GAP > PASS`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referee_passes: Vec<RefereeRecord>,
+    /// Append-only audit trail of non-precheck blind referee passes across all revisions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referee_history: Vec<RefereeHistoryEntry>,
+    /// Append-only audit trail of statement lock, relock, unlock, accepted revision, and fidelity events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statement_history: Vec<StatementHistoryEntry>,
     #[serde(default)]
     pub human_signoff: Option<HumanSignoff>,
     /// Optional SHA-256 of canonicalized `statement_section` locked against silent agent drift.
@@ -928,6 +1061,10 @@ impl<'de> Deserialize<'de> for EvidenceFile {
             referee: Option<RefereeRecord>,
             #[serde(default)]
             referee_passes: Vec<RefereeRecord>,
+            #[serde(default)]
+            referee_history: Vec<RefereeHistoryEntry>,
+            #[serde(default)]
+            statement_history: Vec<StatementHistoryEntry>,
             #[serde(default)]
             human_signoff: Option<HumanSignoff>,
             #[serde(default)]
@@ -955,6 +1092,8 @@ impl<'de> Deserialize<'de> for EvidenceFile {
             checks: raw.checks,
             referee: raw.referee,
             referee_passes: raw.referee_passes,
+            referee_history: raw.referee_history,
+            statement_history: raw.statement_history,
             human_signoff: raw.human_signoff,
             locked_statement_hash: raw.locked_statement_hash,
             extra: raw.extra,
@@ -975,20 +1114,122 @@ impl EvidenceFile {
         }
     }
 
+    /// Returns the non-precheck referee audit history across revisions, falling back to
+    /// current `all_referee_passes()` for legacy `.evidence/` files recorded before
+    /// `referee_history` existed.
+    pub fn effective_referee_history(&self) -> Vec<RefereeHistoryEntry> {
+        if !self.referee_history.is_empty() {
+            let mut out: Vec<RefereeHistoryEntry> = self
+                .referee_history
+                .iter()
+                .filter(|h| !h.is_precheck())
+                .cloned()
+                .collect();
+            sort_and_dedup_referee_history(&mut out);
+            out
+        } else {
+            let mut out: Vec<RefereeHistoryEntry> = self
+                .all_referee_passes()
+                .into_iter()
+                .filter(|p| !p.is_precheck())
+                .map(|p| RefereeHistoryEntry::from_record(p, None, None))
+                .collect();
+            sort_and_dedup_referee_history(&mut out);
+            out
+        }
+    }
+
+    /// True if any non-precheck blind referee pass in this card's audit history (including
+    /// legacy `referee` / `referee_passes` when `referee_history` is empty) returned `GAP` or `FAIL`.
+    #[cfg(test)]
+    pub fn has_prior_non_precheck_rejection(&self) -> bool {
+        self.effective_referee_history()
+            .iter()
+            .any(|h| matches!(h.verdict, RefereeVerdict::Gap | RefereeVerdict::Fail))
+    }
+
+    /// Backfill `referee_history` from legacy `referee` / `referee_passes` ONLY when
+    /// `referee_history` is empty (so re-stamped canonical receipts never duplicate an
+    /// immutable legacy-hash history entry).
+    pub fn backfill_referee_history_from_current(&mut self) {
+        if !self.referee_history.is_empty() {
+            return;
+        }
+        let legacy: Vec<RefereeHistoryEntry> = self
+            .all_referee_passes()
+            .into_iter()
+            .filter(|p| !p.is_precheck())
+            .map(|p| RefereeHistoryEntry::from_record(p, None, None))
+            .collect();
+        if !legacy.is_empty() {
+            self.referee_history = legacy;
+            sort_and_dedup_referee_history(&mut self.referee_history);
+        }
+    }
+
+    /// Append a non-precheck audit to `referee_history` without mutating `referee`/`referee_passes`.
+    /// Used when an in-flight referee pass completes after a newer revision already has receipts.
+    pub fn append_referee_history(
+        &mut self,
+        rec: &RefereeRecord,
+        statement_hash: Option<String>,
+        git_sha: Option<String>,
+    ) {
+        self.backfill_referee_history_from_current();
+        if rec.is_precheck() {
+            return;
+        }
+        self.referee_history.push(RefereeHistoryEntry::from_record(
+            rec,
+            statement_hash,
+            git_sha,
+        ));
+        sort_and_dedup_referee_history(&mut self.referee_history);
+    }
+
+    /// Append an event to `statement_history` (union-deduped and sorted chronologically).
+    pub fn append_statement_history(&mut self, entry: StatementHistoryEntry) {
+        self.statement_history.push(entry);
+        sort_and_dedup_statement_history(&mut self.statement_history);
+    }
+
     /// Record a new referee pass. Independent passes on the same logical revision (`claim_hash`
     /// or its read-time `legacy_hash`) are preserved and aggregated conservatively
     /// (`FAIL > GAP > PASS`, breaking ties by latest `recorded_at`) so a second opinion can catch
     /// missed defects and never erases an unresolved `GAP`/`FAIL` on an unchanged proof revision.
     #[cfg(test)]
     pub fn record_referee_pass(&mut self, rec: RefereeRecord) {
-        self.record_referee_pass_with_legacy(rec, None);
+        self.record_referee_pass_with_context(rec, None, None, None);
     }
 
+    #[cfg(test)]
     pub fn record_referee_pass_with_legacy(
         &mut self,
         rec: RefereeRecord,
         legacy_hash: Option<&str>,
     ) {
+        self.record_referee_pass_with_context(rec, legacy_hash, None, None);
+    }
+
+    pub fn record_referee_pass_with_context(
+        &mut self,
+        rec: RefereeRecord,
+        legacy_hash: Option<&str>,
+        statement_hash: Option<String>,
+        git_sha: Option<String>,
+    ) {
+        // Backfill legacy pre-history receipts BEFORE dropping old-hash entries from `referee`,
+        // even when `rec` is a deterministic precheck blocker on a newer hash.
+        self.backfill_referee_history_from_current();
+        if !rec.is_precheck() {
+            self.referee_history.push(RefereeHistoryEntry::from_record(
+                &rec,
+                statement_hash,
+                git_sha,
+            ));
+            sort_and_dedup_referee_history(&mut self.referee_history);
+        }
+
         let mut passes: Vec<RefereeRecord> = self
             .all_referee_passes()
             .into_iter()
@@ -1223,6 +1464,7 @@ mod tests {
             reviewer: reviewer.into(),
             driver: None,
             model: None,
+            model_family: None,
             effort: None,
             notes: notes.into(),
             recorded_at: Utc::now(),
@@ -1375,5 +1617,65 @@ mod tests {
             ev_chk.referee.as_ref().unwrap().verdict,
             RefereeVerdict::Fail
         );
+    }
+
+    #[test]
+    fn referee_history_backfills_legacy_excludes_prechecks_and_deserializes() {
+        let t0 = Utc::now();
+        // Legacy pre-history file with GAP on H1 and empty referee_history.
+        let mut legacy_ev = EvidenceFile::default();
+        let mut h1_gap = mk_rec(RefereeVerdict::Gap, "driver:claude-code", "Gaps: step 2.");
+        h1_gap.claim_hash = "H1".into();
+        h1_gap.recorded_at = t0;
+        h1_gap.check_file_hashes.insert("c1".into(), "F1".into());
+        legacy_ev.referee = Some(h1_gap);
+        assert!(legacy_ev.referee_history.is_empty());
+        assert!(legacy_ev.has_prior_non_precheck_rejection());
+
+        // Deterministic precheck blocker on H2 must backfill H1 GAP into referee_history
+        // BEFORE overwriting ev.referee, and must NEVER append itself to referee_history.
+        let mut pre = mk_rec(RefereeVerdict::Gap, "precheck:deterministic", "TODO found");
+        pre.claim_hash = "H2".into();
+        pre.recorded_at = t0 + chrono::Duration::seconds(10);
+        pre.check_file_hashes.insert("c1".into(), "F2".into());
+        legacy_ev.record_referee_pass_with_context(pre, None, Some("S2".into()), None);
+        assert_eq!(legacy_ev.referee_history.len(), 1);
+        assert_eq!(legacy_ev.referee_history[0].claim_hash, "H1");
+        assert_eq!(
+            legacy_ev.referee_history[0]
+                .check_file_hashes
+                .get("c1")
+                .map(String::as_str),
+            Some("F1")
+        );
+
+        // Next real pass on H3 appends cleanly without duplicating H1.
+        let mut h3_pass = mk_rec(RefereeVerdict::Pass, "driver:claude-code", "Clean.");
+        h3_pass.claim_hash = "H3".into();
+        h3_pass.recorded_at = t0 + chrono::Duration::seconds(20);
+        h3_pass.check_file_hashes.insert("c1".into(), "F2".into());
+        legacy_ev.record_referee_pass_with_context(
+            h3_pass,
+            None,
+            Some("S2".into()),
+            Some("deadbeef".into()),
+        );
+        assert_eq!(legacy_ev.referee_history.len(), 2);
+        assert_eq!(legacy_ev.referee_history[1].claim_hash, "H3");
+        assert_eq!(
+            legacy_ev.referee_history[1].statement_hash.as_deref(),
+            Some("S2")
+        );
+        assert_eq!(
+            legacy_ev.referee_history[1].git_sha.as_deref(),
+            Some("deadbeef")
+        );
+        assert!(legacy_ev.has_prior_non_precheck_rejection());
+
+        // KNOWN_EVIDENCE_KEYS accepts objects containing only referee_history or statement_history.
+        let hist_only: EvidenceFile = serde_json::from_str(r#"{"referee_history":[]}"#).unwrap();
+        assert!(hist_only.referee_history.is_empty());
+        let stmt_only: EvidenceFile = serde_json::from_str(r#"{"statement_history":[]}"#).unwrap();
+        assert!(stmt_only.statement_history.is_empty());
     }
 }

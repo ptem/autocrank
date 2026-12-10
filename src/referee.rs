@@ -1085,8 +1085,11 @@ pub struct RefereeTargetSnapshot {
     pub claim: String,
     pub claim_hash: String,
     pub short_hash: String,
+    pub statement_hash: String,
     pub legacy_merkle_hash: Option<String>,
     pub check_file_hashes: BTreeMap<String, String>,
+    /// `HEAD` SHA when the card and its math-relevant cone had zero uncommitted changes at snapshot time.
+    pub git_sha: Option<String>,
 }
 
 /// Summary returned after persisting a referee verdict into `.evidence/`.
@@ -1104,7 +1107,7 @@ pub struct RecordedRefereeSummary {
 }
 
 /// Ready-to-run blind referee pass after pre-checks passed and the stripped prompt was built.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreparedRefereePass {
     pub snapshot: RefereeTargetSnapshot,
     pub precheck: PrecheckReport,
@@ -1180,13 +1183,18 @@ fn snapshot_target(
         .get(claim)
         .ok_or_else(|| anyhow!("missing evaluation for `{thread}/{claim}`"))?;
     let precheck = run_referee_prechecks(ws, td, eval, claim);
+    let statement_hash =
+        crate::merkle::compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
+    let git_sha = crate::workspace::git_head_if_card_cone_clean(ws, thread, claim);
     let snapshot = RefereeTargetSnapshot {
         thread: thread.to_string(),
         claim: claim.to_string(),
         claim_hash: st.merkle_hash.clone(),
         short_hash: st.short_hash.clone(),
+        statement_hash,
         legacy_merkle_hash: st.legacy_merkle_hash.clone(),
         check_file_hashes: current_check_file_hashes(td, doc),
+        git_sha,
     };
     Ok((snapshot, precheck))
 }
@@ -1238,6 +1246,14 @@ async fn persist_referee_record(
                 .any(|r| st.matches_receipt_hash(&r.claim_hash))
         });
     if has_newer_receipt {
+        if !record.is_precheck() {
+            ev.append_referee_history(
+                &record,
+                Some(snapshot.statement_hash.clone()),
+                snapshot.git_sha.clone(),
+            );
+            ws_now.save_evidence(&snapshot.thread, &snapshot.claim, &ev)?;
+        }
         let governing_verdict = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
         let pass_count = ev.all_referee_passes().len();
         return Ok(RecordedRefereeSummary {
@@ -1250,7 +1266,12 @@ async fn persist_referee_record(
             skipped_clobber: true,
         });
     }
-    ev.record_referee_pass_with_legacy(record, snapshot.legacy_merkle_hash.as_deref());
+    ev.record_referee_pass_with_context(
+        record,
+        snapshot.legacy_merkle_hash.as_deref(),
+        Some(snapshot.statement_hash.clone()),
+        snapshot.git_sha.clone(),
+    );
     ws_now.save_evidence(&snapshot.thread, &snapshot.claim, &ev)?;
     let governing_verdict = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
     let pass_count = ev.all_referee_passes().len();
@@ -1277,19 +1298,22 @@ pub fn record_manual_referee_pass(
     let (snapshot, _) = snapshot_target(ws, thread, claim)?;
     let td = &ws.threads[thread];
     let mut ev = td.evidence.get(claim).cloned().unwrap_or_default();
-    ev.record_referee_pass_with_legacy(
+    ev.record_referee_pass_with_context(
         RefereeRecord {
             verdict,
             claim_hash: snapshot.claim_hash.clone(),
             reviewer,
             driver: None,
             model: None,
+            model_family: None,
             effort: None,
             notes,
             recorded_at: Utc::now(),
             check_file_hashes: snapshot.check_file_hashes,
         },
         snapshot.legacy_merkle_hash.as_deref(),
+        Some(snapshot.statement_hash),
+        snapshot.git_sha,
     );
     ws.save_evidence(thread, claim, &ev)?;
     let governing_verdict = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
@@ -1324,6 +1348,7 @@ pub async fn prepare_referee_pass(
             reviewer: "precheck:deterministic".into(),
             driver: None,
             model: None,
+            model_family: None,
             effort: None,
             notes: notes.clone(),
             recorded_at: Utc::now(),
@@ -1431,6 +1456,7 @@ pub async fn execute_prepared_referee_pass(
         reviewer: format!("driver:{}", opts.driver_name),
         driver: Some(opts.driver_name.to_string()),
         model: inv.model.clone().or_else(|| opts.model.clone()),
+        model_family: None,
         effort: Some(opts.effort.as_str().to_string()),
         notes: notes.clone(),
         recorded_at: Utc::now(),
@@ -1811,6 +1837,7 @@ mod tests {
             reviewer: "driver:claude-code".into(),
             driver: Some("claude-code".into()),
             model: Some("sonnet".into()),
+            model_family: None,
             effort: Some("high".into()),
             notes: "Gaps: Check script is tautological.".into(),
             recorded_at: Utc::now(),
@@ -1822,6 +1849,7 @@ mod tests {
             reviewer: "driver:codex-cli".into(),
             driver: Some("codex-cli".into()),
             model: Some("o3".into()),
+            model_family: None,
             effort: Some("high".into()),
             notes: "Gaps: Boundary case p=2 missing.".into(),
             recorded_at: Utc::now() + chrono::Duration::seconds(5),
@@ -2204,5 +2232,99 @@ mod tests {
             1,
             "cancelled retry must not log a completed ledger run"
         );
+    }
+
+    #[test]
+    fn skipped_clobber_and_manual_record_preserve_referee_history_and_cone_git_sha() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        let card_path = root.join("threads/t1/cards/c1.md");
+        fs::write(
+            &card_path,
+            "+++\ntitle = \"Clean card\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ yields $n^2 \\ge n$ directly.\n",
+        )
+        .unwrap();
+
+        // Initialize git repo and commit the card so git_head_if_card_cone_clean resolves HEAD.
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        // Dirty .evidence/ and a stray untracked file in root must NOT poison cone git_sha.
+        fs::write(root.join("stray_notes.tmp"), "scratch\n").unwrap();
+        let ws1 = Workspace::load(root).unwrap();
+        let (snap_h1, _) = snapshot_target(&ws1, "t1", "c1").unwrap();
+        assert_eq!(snap_h1.git_sha.as_deref(), Some(head_sha.as_str()));
+
+        // Edit card without committing -> H2 has git_sha = None.
+        fs::write(
+            &card_path,
+            "+++\ntitle = \"Clean card\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, we have $n - 1 \\ge 0$ and multiplying by $n > 0$ gives $n^2 - n \\ge 0$.\n",
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let sum_h2 = record_manual_referee_pass(
+            &ws2,
+            "t1",
+            "c1",
+            RefereeVerdict::Pass,
+            "manual:alice".into(),
+            "Checked H2.".into(),
+        )
+        .unwrap();
+        assert!(!sum_h2.skipped_clobber);
+
+        // Now stale in-flight H1 finishes after H2 was already recorded -> skipped_clobber = true,
+        // ev.referee stays on H2 PASS, AND H1 GAP is still preserved in referee_history with git_sha.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rec_h1 = RefereeRecord {
+            verdict: RefereeVerdict::Gap,
+            claim_hash: snap_h1.claim_hash.clone(),
+            reviewer: "driver:slow-ref".into(),
+            driver: Some("slow-ref".into()),
+            model: None,
+            model_family: None,
+            effort: None,
+            notes: "Gaps: H1 needed justification.".into(),
+            recorded_at: Utc::now() - chrono::Duration::seconds(5),
+            check_file_hashes: snap_h1.check_file_hashes.clone(),
+        };
+        let sum_h1 = rt
+            .block_on(persist_referee_record(root, &snap_h1, rec_h1, None, true))
+            .unwrap();
+        assert!(sum_h1.skipped_clobber);
+
+        let ws3 = Workspace::load(root).unwrap();
+        let ev = ws3.load_evidence("t1", "c1");
+        assert_eq!(ev.referee.as_ref().unwrap().claim_hash, sum_h2.claim_hash);
+        assert_eq!(ev.referee.as_ref().unwrap().verdict, RefereeVerdict::Pass);
+        assert_eq!(ev.referee_history.len(), 2);
+        assert_eq!(ev.referee_history[0].claim_hash, snap_h1.claim_hash);
+        assert_eq!(ev.referee_history[0].verdict, RefereeVerdict::Gap);
+        assert_eq!(
+            ev.referee_history[0].git_sha.as_deref(),
+            Some(head_sha.as_str())
+        );
+        assert_eq!(ev.referee_history[1].claim_hash, sum_h2.claim_hash);
+        assert_eq!(ev.referee_history[1].git_sha, None);
     }
 }

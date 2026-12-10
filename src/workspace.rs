@@ -1,9 +1,11 @@
 use crate::library::{LibraryData, load_library};
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
-use std::collections::BTreeMap;
+use chrono::Utc;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct ThreadData {
@@ -1413,6 +1415,184 @@ pub fn add_shared_convention(
     )
 }
 
+/// Normalize a path relative to `base_dir` into a `/`-separated path relative to `ws_root`,
+/// stripping `.` segments and rejecting escapes outside `ws_root`.
+pub fn normalize_repo_rel_path(ws_root: &Path, base_dir: &Path, rel: &str) -> Option<String> {
+    let joined = safe_join(base_dir, rel).ok()?;
+    let canon_root = ws_root
+        .canonicalize()
+        .unwrap_or_else(|_| ws_root.to_path_buf());
+    let stripped = joined
+        .strip_prefix(&canon_root)
+        .or_else(|_| joined.strip_prefix(ws_root))
+        .ok()?;
+    let mut parts = Vec::new();
+    for comp in stripped.components() {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().to_string()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn git_rev_parse_head(root: &Path) -> Option<String> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() { None } else { Some(sha) }
+}
+
+fn git_path_in_head(root: &Path, rel_path: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "-e", &format!("HEAD:{rel_path}")])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Returns `Some(HEAD_sha)` when `rel_path` is tracked in `HEAD` and has zero staged, unstaged,
+/// or untracked changes relative to `HEAD`.
+pub fn git_head_if_file_clean(root: &Path, rel_path: &str) -> Option<String> {
+    let head = git_rev_parse_head(root)?;
+    if !git_path_in_head(root, rel_path) {
+        return None;
+    }
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            rel_path,
+        ])
+        .output()
+        .ok()?;
+    if status.status.success() && status.stdout.is_empty() {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+/// Returns `Some(HEAD_sha)` when `threads/<thread>/cards/<card_id>.md` is tracked in `HEAD`
+/// and every math-relevant path in its transitive dependency/excerpt/check cone (excluding
+/// `.evidence/` and `routes.toml`) has zero uncommitted or untracked changes.
+pub fn git_head_if_card_cone_clean(ws: &Workspace, thread: &str, card_id: &str) -> Option<String> {
+    let head = git_rev_parse_head(&ws.root)?;
+    let card_rel = format!("threads/{thread}/cards/{card_id}.md");
+    if !git_path_in_head(&ws.root, &card_rel) {
+        return None;
+    }
+
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for global in [
+        "project.toml",
+        "conventions.toml",
+        "library/index.toml",
+        "lakefile.toml",
+        "lakefile.lean",
+        "lean-toolchain",
+    ] {
+        paths.insert(global.to_string());
+    }
+
+    let mut visited_cards: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut visited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut queue: Vec<(String, String)> = vec![(thread.to_string(), card_id.to_string())];
+
+    while let Some((t, c)) = queue.pop() {
+        if !visited_cards.insert((t.clone(), c.clone())) {
+            continue;
+        }
+        paths.insert(format!("threads/{t}/thread.toml"));
+        paths.insert(format!("threads/{t}/conventions.toml"));
+        paths.insert(format!("threads/{t}/sources.toml"));
+        paths.insert(format!("threads/{t}/cards/{c}.md"));
+        paths.insert(format!("threads/{t}/checks"));
+        paths.insert(format!("threads/{t}/formal"));
+
+        let Some(td) = ws.threads.get(&t) else {
+            continue;
+        };
+        let Some(doc) = td.claims.get(&c) else {
+            continue;
+        };
+        if let Some(ref pf) = doc.frontmatter.proof_file
+            && let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, pf)
+        {
+            paths.insert(rel);
+        }
+        for spec in &doc.frontmatter.checks {
+            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, &spec.path) {
+                paths.insert(rel);
+            }
+        }
+        let mut ex_queue: Vec<(String, String)> = Vec::new();
+        for raw_src in &doc.frontmatter.sources {
+            let (src_id, ex_opt) = crate::library::parse_source_ref(raw_src);
+            if let Some(ex_slug) = ex_opt {
+                ex_queue.push((src_id.to_string(), ex_slug.to_string()));
+            }
+        }
+        while let Some((src_id, ex_slug)) = ex_queue.pop() {
+            if !visited_excerpts.insert((src_id.clone(), ex_slug.clone())) {
+                continue;
+            }
+            paths.insert(format!("library/excerpts/{src_id}/{ex_slug}.md"));
+            if let Some(ex_doc) = ws
+                .library
+                .excerpts
+                .get(&src_id)
+                .and_then(|m| m.get(&ex_slug))
+            {
+                for ctx in &ex_doc.frontmatter.context {
+                    let (cs, ce) = crate::library::parse_source_ref(ctx);
+                    let target_ex = ce.unwrap_or(ctx.as_str());
+                    let target_src = if ce.is_some() { cs } else { src_id.as_str() };
+                    ex_queue.push((target_src.to_string(), target_ex.to_string()));
+                }
+            }
+        }
+        for raw_dep in &doc.frontmatter.deps {
+            let (dt, dc) = crate::merkle::parse_card_ref(&t, raw_dep);
+            queue.push((dt.to_string(), dc.to_string()));
+        }
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(&ws.root)
+        .args(["status", "--porcelain=v1", "--untracked-files=all", "--"]);
+    for p in &paths {
+        cmd.arg(p);
+    }
+    let status = cmd.output().ok()?;
+    if status.status.success() && status.stdout.is_empty() {
+        Some(head)
+    } else {
+        None
+    }
+}
+
 /// Lock or unlock a card's canonical statement hash inside CLI-owned `.evidence/<thread>/<card>.json`.
 /// Returns `Ok(Some(statement_hash))` when locked, or `Ok(None)` when unlocked.
 pub fn lock_card_statement(
@@ -1430,18 +1610,47 @@ pub fn lock_card_statement(
         .get(card_id)
         .ok_or_else(|| anyhow!("unknown card `{thread}/{card_id}`"))?;
     let mut ev = ws.load_evidence(thread, card_id);
+    let cur_sh =
+        crate::merkle::compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
+    let card_rel = format!("threads/{thread}/cards/{card_id}.md");
     if unlock {
-        ev.locked_statement_hash = None;
+        let Some(old_sh) = ev.locked_statement_hash.take() else {
+            return Ok(None);
+        };
+        let git_sha = git_head_if_file_clean(&ws.root, &card_rel);
+        ev.append_statement_history(StatementHistoryEntry {
+            from_statement_hash: Some(old_sh),
+            to_statement_hash: cur_sh,
+            recorded_at: Utc::now(),
+            action: StatementAction::Unlock,
+            reason: None,
+            fidelity: None,
+            git_sha,
+        });
         ws.save_evidence(thread, card_id, &ev)?;
         Ok(None)
     } else {
-        let sh = crate::merkle::compute_card_statement_hash(
-            doc.frontmatter.kind,
-            &doc.statement_section,
-        );
-        ev.locked_statement_hash = Some(sh.clone());
+        if ev.locked_statement_hash.as_deref() == Some(cur_sh.as_str()) {
+            return Ok(Some(cur_sh));
+        }
+        let old_sh = ev.locked_statement_hash.replace(cur_sh.clone());
+        let action = if old_sh.is_some() {
+            StatementAction::Relock
+        } else {
+            StatementAction::Lock
+        };
+        let git_sha = git_head_if_file_clean(&ws.root, &card_rel);
+        ev.append_statement_history(StatementHistoryEntry {
+            from_statement_hash: old_sh,
+            to_statement_hash: cur_sh.clone(),
+            recorded_at: Utc::now(),
+            action,
+            reason: None,
+            fidelity: None,
+            git_sha,
+        });
         ws.save_evidence(thread, card_id, &ev)?;
-        Ok(Some(sh))
+        Ok(Some(cur_sh))
     }
 }
 
@@ -2045,5 +2254,76 @@ mod tests {
         let (dev4, ref_d4) = detect_default_drivers_from(&[], &[]);
         assert_eq!(dev4, "claude-code");
         assert_eq!(ref_d4, "claude-code");
+    }
+
+    #[test]
+    fn lock_card_statement_records_history_and_skips_noops() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        let card = root.join("threads/t1/cards/c1.md");
+        fs::write(
+            &card,
+            "+++\ntitle = \"Lock target\"\n+++\n\n## Statement\n\nVersion one statement.\n\n## Proof\n\nProof text.\n",
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        // Unlocking an already-unlocked card is a no-op.
+        assert_eq!(lock_card_statement(&ws1, "t1", "c1", true).unwrap(), None);
+        assert!(ws1.load_evidence("t1", "c1").statement_history.is_empty());
+
+        // Initial lock records Lock (from: None -> S1).
+        let s1 = lock_card_statement(&ws1, "t1", "c1", false)
+            .unwrap()
+            .unwrap();
+        // Repeated lock on unchanged statement is a no-op.
+        let ws1b = Workspace::load(root).unwrap();
+        assert_eq!(
+            lock_card_statement(&ws1b, "t1", "c1", false).unwrap(),
+            Some(s1.clone())
+        );
+        let ev1 = ws1b.load_evidence("t1", "c1");
+        assert_eq!(ev1.statement_history.len(), 1);
+        assert_eq!(ev1.statement_history[0].action, StatementAction::Lock);
+        assert_eq!(ev1.statement_history[0].from_statement_hash, None);
+        assert_eq!(ev1.statement_history[0].to_statement_hash, s1);
+
+        // Mutate statement -> relock records Relock (Some(S1) -> S2).
+        fs::write(
+            &card,
+            "+++\ntitle = \"Lock target\"\n+++\n\n## Statement\n\nVersion two statement.\n\n## Proof\n\nProof text.\n",
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let s2 = lock_card_statement(&ws2, "t1", "c1", false)
+            .unwrap()
+            .unwrap();
+        assert_ne!(s1, s2);
+        let ev2 = ws2.load_evidence("t1", "c1");
+        assert_eq!(ev2.statement_history.len(), 2);
+        assert_eq!(ev2.statement_history[1].action, StatementAction::Relock);
+        assert_eq!(
+            ev2.statement_history[1].from_statement_hash.as_deref(),
+            Some(s1.as_str())
+        );
+        assert_eq!(ev2.statement_history[1].to_statement_hash, s2);
+
+        // Mutate again while locked, then unlock -> Unlock records (Some(S2) -> S3).
+        fs::write(
+            &card,
+            "+++\ntitle = \"Lock target\"\n+++\n\n## Statement\n\nVersion three statement.\n\n## Proof\n\nProof text.\n",
+        )
+        .unwrap();
+        let ws3 = Workspace::load(root).unwrap();
+        assert_eq!(lock_card_statement(&ws3, "t1", "c1", true).unwrap(), None);
+        let ev3 = ws3.load_evidence("t1", "c1");
+        assert_eq!(ev3.statement_history.len(), 3);
+        assert_eq!(ev3.statement_history[2].action, StatementAction::Unlock);
+        assert_eq!(
+            ev3.statement_history[2].from_statement_hash.as_deref(),
+            Some(s2.as_str())
+        );
+        assert_ne!(ev3.statement_history[2].to_statement_hash, s2);
     }
 }

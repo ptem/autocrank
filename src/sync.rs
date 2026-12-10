@@ -1978,18 +1978,49 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
             }
         }
 
+        // Include any `.evidence/` or receipt files modified on BOTH sides (even if Git's
+        // textual 3-way merge succeeded without conflict markers before pausing on a card
+        // conflict) so semantic 3-way evidence/history merging always runs with post-resolution hashes.
+        let mb = run_git_raw(root, &["merge-base", "HEAD", "MERGE_HEAD"], None)
+            .await
+            .ok()
+            .filter(|o| o.success())
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_else(|| "HEAD".into());
+        if mb != "HEAD"
+            && let (Ok(ours_diff), Ok(theirs_diff)) = (
+                run_git_ok(root, &["diff", "--name-only", &format!("{mb}..HEAD")], None).await,
+                run_git_ok(
+                    root,
+                    &["diff", "--name-only", &format!("{mb}..MERGE_HEAD")],
+                    None,
+                )
+                .await,
+            )
+        {
+            let ours_set: BTreeSet<&str> = ours_diff.lines().collect();
+            for p in theirs_diff.lines() {
+                if !ours_set.contains(p) {
+                    continue;
+                }
+                if let Some(
+                    kind @ (StructuredFileKind::CardEvidenceJson
+                    | StructuredFileKind::ManuscriptReceiptJson
+                    | StructuredFileKind::ExcerptReceiptJson),
+                ) = classify_structured_path(p)
+                    && !deferred_evidence.iter().any(|(existing, _)| existing == p)
+                {
+                    deferred_evidence.push((p.to_string(), kind));
+                }
+            }
+        }
+
         // Now resolve any deferred `.evidence/` files using the freshly reconciled card hashes!
         if !deferred_evidence.is_empty() {
             let target_ref = saved
                 .as_ref()
                 .map(|s| s.target_ref.as_str())
                 .unwrap_or("MERGE_HEAD");
-            let mb = run_git_raw(root, &["merge-base", "HEAD", "MERGE_HEAD"], None)
-                .await
-                .ok()
-                .filter(|o| o.success())
-                .map(|o| o.stdout.trim().to_string())
-                .unwrap_or_else(|| "HEAD".into());
             let mut ev_conflicts = Vec::new();
             resolve_deferred_evidence(
                 root,
@@ -2291,7 +2322,10 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CardKind, VerificationMode};
+    use crate::model::{
+        CardKind, CheckKind, CheckReceipt, RefereeRecord, RefereeVerdict, StatementAction,
+        StatementHistoryEntry, VerificationMode,
+    };
     use crate::workspace::{
         add_shared_convention, create_card, init_workspace, lock_card_statement,
     };
@@ -2791,6 +2825,168 @@ mod tests {
             );
             assert!(bob_ev_path.is_file());
             assert_eq!(fs::read_to_string(&bob_ev_path).unwrap(), bob_valid);
+        });
+    }
+
+    #[test]
+    fn sync_conflict_resume_merges_both_changed_evidence_history() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let bare = dir.path().join("origin.git");
+            let alice = dir.path().join("alice");
+            let bob = dir.path().join("bob");
+            fs::create_dir_all(&bare).unwrap();
+            run_git_ok(&bare, &["init", "--bare", "-b", "main"], None)
+                .await
+                .unwrap();
+
+            init_workspace(&alice, "demo", "main", VerificationMode::Hybrid).unwrap();
+            create_card(&alice, "main", "c1", "Card 1", CardKind::Claim).unwrap();
+            fs::write(
+                alice.join("threads/main/cards/c1.md"),
+                "+++\ntitle = \"Card 1\"\n+++\n\n## Statement\n\nOriginal statement.\n\n## Proof\n\nOriginal proof.\n",
+            )
+            .unwrap();
+            let ws_a0 = crate::workspace::Workspace::load(&alice).unwrap();
+            let mut base_ev = EvidenceFile::default();
+            base_ev.checks.insert(
+                "a_chk".into(),
+                CheckReceipt {
+                    check_id: "a_chk".into(),
+                    kind: CheckKind::Sanity,
+                    claim_hash: "H0".into(),
+                    file_hash: "F0".into(),
+                    passed: true,
+                    exit_code: 0,
+                    duration_ms: 10,
+                    ran_at: Utc::now(),
+                    stdout_tail: String::new(),
+                    stderr_tail: String::new(),
+                    lean_axioms: None,
+                    lean_signature: None,
+                },
+            );
+            ws_a0.save_evidence("main", "c1", &base_ev).unwrap();
+
+            run_git_ok(&alice, &["init", "-b", "main"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["config", "user.name", "Alice"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["config", "user.email", "alice@test"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["add", "."], None).await.unwrap();
+            run_git_ok(&alice, &["commit", "-m", "initial"], None)
+                .await
+                .unwrap();
+            run_git_ok(
+                &alice,
+                &["remote", "add", "origin", bare.to_str().unwrap()],
+                None,
+            )
+            .await
+            .unwrap();
+            run_git_ok(&alice, &["push", "-u", "origin", "main"], None)
+                .await
+                .unwrap();
+
+            run_git_ok(
+                dir.path(),
+                &["clone", bare.to_str().unwrap(), bob.to_str().unwrap()],
+                None,
+            )
+            .await
+            .unwrap();
+            run_git_ok(&bob, &["config", "user.name", "Bob"], None)
+                .await
+                .unwrap();
+            run_git_ok(&bob, &["config", "user.email", "bob@test"], None)
+                .await
+                .unwrap();
+
+            // Both Alice and Bob edit the same line of c1.md (causing a card conflict) AND both
+            // update disjoint regions of .evidence/main/c1.json (Alice updates checks.a_chk,
+            // Bob appends statement_history) so Git text-merges .evidence/main/c1.json cleanly!
+            let alice_card = alice.join("threads/main/cards/c1.md");
+            let bob_card = bob.join("threads/main/cards/c1.md");
+            fs::write(
+                &alice_card,
+                fs::read_to_string(&alice_card)
+                    .unwrap()
+                    .replace("Original proof.", "Alice proof edit."),
+            )
+            .unwrap();
+            let ws_a1 = crate::workspace::Workspace::load(&alice).unwrap();
+            let mut ev_a = ws_a1.load_evidence("main", "c1");
+            ev_a.checks.get_mut("a_chk").unwrap().duration_ms = 55;
+            ev_a.append_referee_history(
+                &RefereeRecord {
+                    verdict: RefereeVerdict::Gap,
+                    claim_hash: "HA".into(),
+                    reviewer: "driver:alice-ref".into(),
+                    driver: Some("alice-ref".into()),
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    notes: "Gaps: Alice gap.".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: BTreeMap::new(),
+                },
+                Some("SA".into()),
+                None,
+            );
+            ws_a1.save_evidence("main", "c1", &ev_a).unwrap();
+            let opts = SyncOptions::default();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            fs::write(
+                &bob_card,
+                fs::read_to_string(&bob_card)
+                    .unwrap()
+                    .replace("Original proof.", "Bob proof edit."),
+            )
+            .unwrap();
+            let ws_b1 = crate::workspace::Workspace::load(&bob).unwrap();
+            let mut ev_b = ws_b1.load_evidence("main", "c1");
+            ev_b.append_statement_history(StatementHistoryEntry {
+                from_statement_hash: None,
+                to_statement_hash: "SB".into(),
+                recorded_at: Utc::now(),
+                action: StatementAction::Lock,
+                reason: None,
+                fidelity: None,
+                git_sha: None,
+            });
+            ws_b1.save_evidence("main", "c1", &ev_b).unwrap();
+
+            // First sync pauses on c1.md conflict.
+            let paused = run_sync(&bob, &opts).await.unwrap();
+            assert!(matches!(paused, SyncOutcome::Conflicts { .. }));
+            assert!(bob.join(".git/MERGE_HEAD").is_file());
+
+            // Resolve c1.md conflict and resume sync -> semantic 3-way evidence merge MUST still
+            // run on both_changed `.evidence/main/c1.json`, preserving BOTH Alice's referee_history
+            // and Bob's statement_history!
+            resolve_sync_conflict(&bob, "threads/main/cards/c1.md", ConflictSide::Mine)
+                .await
+                .unwrap();
+            let resumed = run_sync(&bob, &opts).await.unwrap();
+            assert!(
+                matches!(resumed, SyncOutcome::Synced { .. }),
+                "expected clean resume sync, got {resumed:?}"
+            );
+            let ws_b2 = crate::workspace::Workspace::load(&bob).unwrap();
+            let merged_ev = ws_b2.load_evidence("main", "c1");
+            assert_eq!(merged_ev.referee_history.len(), 1);
+            assert_eq!(merged_ev.referee_history[0].claim_hash, "HA");
+            assert_eq!(merged_ev.statement_history.len(), 1);
+            assert_eq!(merged_ev.statement_history[0].to_statement_hash, "SB");
         });
     }
 }

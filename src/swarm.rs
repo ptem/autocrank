@@ -9,9 +9,13 @@ use crate::merge::{
     merge_excerpt_receipt_3way, merge_toml_table_3way,
 };
 use crate::merkle::{
-    compute_next_frontier, current_check_file_hashes, evaluate_workspace, parse_card_ref,
+    compute_card_statement_hash, compute_next_frontier, current_check_file_hashes,
+    evaluate_workspace, parse_card_ref,
 };
-use crate::model::{CardKind, CheckKind, EffortLevel, EvidenceFile, ExcerptVerifyReceipt};
+use crate::model::{
+    CardKind, CheckKind, EffortLevel, EvidenceFile, ExcerptVerifyReceipt, StatementAction,
+    StatementHistoryEntry,
+};
 use crate::workspace::{Workspace, find_executable, is_valid_slug, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -1871,8 +1875,51 @@ impl SwarmManager {
         };
 
         let _guard = sync_lock.lock().await;
+        let pre_sh = Workspace::load(ws_root).ok().and_then(|ws| {
+            ws.card(thread, card)
+                .map(|d| compute_card_statement_hash(d.frontmatter.kind, &d.statement_section))
+        });
         match land_branch_into_workspace(ws_root, &branch, worktree.as_deref()).await? {
             LandResult::Landed(msg) => {
+                if let Ok(ws_post) = Workspace::load(ws_root)
+                    && let Some(doc_post) = ws_post.card(thread, card)
+                {
+                    let post_sh = compute_card_statement_hash(
+                        doc_post.frontmatter.kind,
+                        &doc_post.statement_section,
+                    );
+                    if pre_sh.is_some() && pre_sh.as_deref() != Some(post_sh.as_str()) {
+                        let landed_sha = run_git_raw(ws_root, &["rev-parse", "HEAD"])
+                            .await
+                            .ok()
+                            .filter(|o| o.success())
+                            .map(|o| o.stdout.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let mut ev = ws_post.load_evidence(thread, card);
+                        ev.append_statement_history(StatementHistoryEntry {
+                            from_statement_hash: pre_sh,
+                            to_statement_hash: post_sh,
+                            recorded_at: Utc::now(),
+                            action: StatementAction::AcceptedRevision,
+                            reason: Some(format!("Swarm branch `{branch}` landed after review")),
+                            fidelity: None,
+                            git_sha: landed_sha,
+                        });
+                        ws_post.save_evidence(thread, card, &ev)?;
+                        let ev_rel = format!(".evidence/{thread}/{card}.json");
+                        let _ = run_git_raw(ws_root, &["add", "--", &ev_rel]).await;
+                        let commit_msg =
+                            format!("Record accepted statement revision for {thread}/{card}");
+                        let commit_out =
+                            run_git_raw(ws_root, &["commit", "-m", &commit_msg]).await?;
+                        if !commit_out.success() {
+                            bail!(
+                                "failed to commit accepted statement revision for `{thread}/{card}`: {}",
+                                commit_out.stderr.trim()
+                            );
+                        }
+                    }
+                }
                 self.update_card(run_id, thread, card, |c| {
                     c.phase = SwarmCardPhase::Landed;
                     c.branch = None;
@@ -3476,6 +3523,7 @@ EOF
             reviewer: "driver:branch-ref".into(),
             driver: Some("branch-ref".into()),
             model: None,
+            model_family: None,
             effort: None,
             notes: "Clean.".into(),
             recorded_at: Utc::now(),
