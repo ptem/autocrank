@@ -30,7 +30,7 @@ At the same time, a good chunk of research work is mechanical enough to automate
 
 ## Quick start
 
-Prebuilt binary (macOS, Linux, WSL — verifies `SHA256SUMS` and installs to `~/.local/bin`):
+Prebuilt binary (macOS, Linux, WSL; verifies `SHA256SUMS` and installs to `~/.local/bin`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/main/install.sh | sh
@@ -72,7 +72,7 @@ Library source verifier (side-by-side comparison of transcribed `SRC` excerpts a
   <img alt="autocrank Library" src="./docs/images/library-verifier.png" width="960" />
 </p>
 
-You can work entirely by hand, paste **Copy card context** or **Copy blind referee prompt** from any card into a plain web chatbot, or open the repo in a coding agent (Claude Code, OpenAI Codex, Antigravity, Gemini CLI, or pi) — `autocrank init` adds `AGENTS.md`, skills, and edit hooks automatically. Once a project has several unblocked frontier cards, an optional **Cook / Swarm** tab lets you batch them in isolated worktrees.
+You can work entirely by hand, paste **Copy card context** or **Copy blind referee prompt** from any card into a plain web chatbot, or open the repo in a coding agent (Claude Code, OpenAI Codex, Antigravity, Gemini CLI, or pi). `autocrank init` adds `AGENTS.md`, skills, and edit hooks automatically. Once a project has several unblocked frontier cards, an optional **Cook / Swarm** tab lets you batch them in isolated worktrees.
 
 ## Docs
 

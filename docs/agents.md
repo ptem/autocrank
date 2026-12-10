@@ -89,7 +89,7 @@ In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-
 Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank next`, `autocrank status`, and `autocrank context <thread> [card]`, checks `routes.toml` and open `?` questions in `notes/scratch.md`, and recommends the next concrete unblocked step without editing files.
 
 ### `autocrank-ingest`
-Default workflow for background papers taken as fact: registers the PDF or arXiv source, adds workspace-root shared `conventions.toml` entries (`--source-notation`) and optional `DEF` cards, captures verbatim `SRC` excerpts with `--context`, `--conv`, and unhashed `## Notes` (leaving them `draft`/`ocr_unverified` for human verification), and optionally adds `EX` sanity checks — creating zero `claim` cards.
+Default workflow for background papers taken as fact: registers the PDF or arXiv source, adds workspace-root shared `conventions.toml` entries (`--source-notation`) and optional `DEF` cards, captures verbatim `SRC` excerpts with `--context`, `--conv`, and unhashed `## Notes` (leaving them `draft`/`ocr_unverified` for human verification), and optionally adds `EX` sanity checks. Creates zero `claim` cards.
 
 ### `autocrank-decompile`
 Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding shared or thread `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs (leaving them `draft`/`ocr_unverified` for owner verification — agents never call `source verify-excerpt` or set `status = "verified"`), creating atomic prose-titled `definition`, `claim`, and `example` cards (`autocrank new-card`), wiring local or cross-thread dependencies, locking fixed statements (`autocrank lock-statement`), binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
@@ -121,7 +121,7 @@ Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq
 
 ## 6. Using web chatbots and blind refereeing without API keys
 
-You do not need an Anthropic or OpenAI API key — or even a coding-agent CLI — to discuss cards or run blind referee passes:
+You do not need an Anthropic or OpenAI API key, or a coding-agent CLI, to discuss cards or run blind referee passes:
 
 - **Discuss or draft a card in any web chatbot (ChatGPT, Claude.ai, Gemini web):** click **Copy card context** in the Workbench right-rail **Actions** box (backed by `GET /t/{thread}/c/{claim}/context-prompt`, or run `autocrank prompt context <thread> <card>`). It is available on every card kind (including `DEF`) and in live `--read-only` mode, and packs scoped conventions, the full card plus `## Notes`, upstream premises, cited excerpts, bound check results and sources, prior referee reports, and logged routes into one clipboard paste.
 - **Run a blind referee inside Claude Code, Codex, or Antigravity:** invoke `autocrank-referee` (runs a fresh `codex exec -` / `claude -p` subprocess or spawns a fresh read-only subagent with only the stripped referee packet).

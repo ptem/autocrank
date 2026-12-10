@@ -6,7 +6,7 @@ Each `autocrank` workspace is a self-contained Git repository — either a singl
 
 ## 1. Install `autocrank` and start a workspace
 
-### Prebuilt binary (macOS, Linux, WSL — fastest)
+### Prebuilt binary (macOS, Linux, WSL; fastest)
 
 Download the matching release archive (`aarch64`/`x86_64` macOS or static `musl` Linux), verify its `SHA256SUMS` digest, and install into `~/.local/bin`:
 

@@ -66,7 +66,7 @@ What stays out of Git (already in `.gitignore`): `.direnv/`, `.autocrank/`, `.au
 
 Clone your team's math repository directly (not `ptem/autocrank`).
 
-### Option A: Prebuilt binary (macOS / Linux / WSL — fastest)
+### Prebuilt binary (macOS, Linux, WSL; fastest)
 
 1. Install `autocrank` once (verifies `SHA256SUMS` and installs into `~/.local/bin`; Windows users run inside WSL2):
    ```bash
@@ -85,7 +85,7 @@ Clone your team's math repository directly (not `ptem/autocrank`).
 
 `flake.nix` and `.envrc` sit inertly on non-Nix machines — you can ignore them completely.
 
-### Option B: With Nix (Linux / NixOS / macOS)
+### With Nix (Linux, NixOS, macOS)
 
 ```bash
 git clone git@github.com:<org>/my-math-project.git
@@ -169,7 +169,7 @@ Other workbench routes redirect straight to `/sync` while a merge conflict is op
 
 ### Gate pull requests with GitHub Actions CI (and optional static Crank Board)
 
-Drop this workflow into `.github/workflows/autocrank.yml` inside your **math repository** to run `autocrank check` on every PR (blocking cycles, broken statement locks, missing deps, and malformed frontmatter) and export a browsable static HTML workbench + Crank Board. Using the pinned prebuilt Linux binary runs in ~10–15 seconds instead of compiling Rust from scratch:
+Drop this workflow into `.github/workflows/autocrank.yml` inside your **math repository** to run `autocrank check` on every PR (blocking cycles, broken statement locks, missing deps, and malformed frontmatter) and export a browsable static HTML workbench + Crank Board. Using the pinned prebuilt Linux binary runs in about 10 to 15 seconds instead of compiling Rust from scratch:
 
 ```yaml
 name: autocrank check
@@ -230,7 +230,7 @@ Static exports strip all mutating forms, editor panes, and cook routes.
 **Hosting privacy caveats for unpublished work:**
 
 - **GitHub Pages is always public on Free, Pro, and Team plans:** GitHub Free blocks Pages on private repositories, and Pro/Team plans still serve `.github.io` URLs publicly on the open web (private Pages access control requires GitHub Enterprise Cloud). Do not deploy unpublished private research to GitHub Pages.
-- **Cloudflare Pages + Cloudflare Access** hosts private GitHub repositories on the free tier with login gating (up to 50 users), with two caveats: Cloudflare Zero Trust Free requires a payment method on file, and turning on Access Policy inside Pages settings protects **preview deployments only** (`*.<project>.pages.dev`) — your production `<project>.pages.dev` URL stays public unless you also create an Access application for it in the Zero Trust dashboard.
+- **Cloudflare Pages + Cloudflare Access** hosts private GitHub repositories on the free tier with login gating (up to 50 users), with two caveats: Cloudflare Zero Trust Free requires a payment method on file, and turning on Access Policy inside Pages settings protects **preview deployments only** (`*.<project>.pages.dev`). Your production `<project>.pages.dev` URL stays public unless you also create an Access application for it in the Zero Trust dashboard.
 - **GitLab Pages** supports private access control ("Only project members") directly in project settings.
 
 ---

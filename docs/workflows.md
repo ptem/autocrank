@@ -25,9 +25,9 @@ You can adopt as much or as little automation as fits the problem:
 
 1. **Manual / shared lab workstation (zero AI):** Edit cards in the browser Workbench or your own editor, run local Python/Sage/PARI/Lean scripts, lock statements, check PDF excerpts side by side in **Library**, and sync with collaborators through `/sync`.
 2. **Ideate by hand, automate checks and formalization:** Write definitions, statements, and proof sketches yourself, lock the statements with `autocrank lock-statement`, and bring an agent in only to write falsification scripts, chase index algebra, or formalize finished steps in Lean 4.
-3. **Plain web chatbot (ChatGPT, Claude.ai, Gemini web — zero CLI install):** Open any card in the Workbench and click **Copy card context** in the right rail. That copies a self-contained packet (scoped conventions, full card plus `## Notes`, upstream premises, cited excerpts, bound check results and sources, prior referee reports, and logged routes) ready to paste into a browser chat. When the proof is ready for review, open a *fresh* chat, click **Copy blind referee prompt** (which strips `## Notes` and routes), and paste the returned `autocrank-verdict` block into the right-rail **Record manual referee verdict** drawer.
+3. **Plain web chatbot (ChatGPT, Claude.ai, Gemini web; zero CLI install):** Open any card in the Workbench and click **Copy card context** in the right rail. That copies a self-contained packet (scoped conventions, full card plus `## Notes`, upstream premises, cited excerpts, bound check results and sources, prior referee reports, and logged routes) ready to paste into a browser chat. When the proof is ready for review, open a *fresh* chat, click **Copy blind referee prompt** (which strips `## Notes` and routes), and paste the returned `autocrank-verdict` block into the right-rail **Record manual referee verdict** drawer.
 4. **Coding agent beside the browser (`Claude Code`, `OpenAI Codex`, `Antigravity`, `Gemini CLI`, `pi`):** Open your math repo directly in your agent and keep `autocrank serve` open beside it. Edits, check receipts, and referee verdicts refresh live without clobbering unsaved browser text (see [Agents](./agents.md)).
-5. **Headless CLI and optional batch mode:** Drive the full loop from a terminal (`next`, `context`, `run-check`, `referee run`, `verify`, `sync`). Once a project already has several unblocked frontier cards, `autocrank cook` and Board **Swarm** offer an optional isolated-worktree batch mode — useful when you have a multi-card queue to grind through, never required to use `autocrank`.
+5. **Headless CLI and optional batch mode:** Drive the full loop from a terminal (`next`, `context`, `run-check`, `referee run`, `verify`, `sync`). Once a project already has several unblocked frontier cards, `autocrank cook` and Board **Swarm** offer an optional isolated-worktree batch mode. It is useful for grinding through a multi-card queue, never required to use `autocrank`.
 
 ---
 
@@ -67,7 +67,7 @@ Keep rough hunches, partial sketches, and reading reminders in `threads/<thread>
 - **`claim` (`CLAIM`, default, `## Statement` + `## Proof`):** theorems, lemmas, propositions, and corollaries that enter the proof frontier (`autocrank next`), take bound checks, and require blind referee review.
 - **`example` (`EX`, `## Example`):** worked examples, toy models, or computational tables with bound runnable scripts. Excluded from the proof queue unless a bound check fails.
 
-Keep card titles in plain prose and put dense formulas in the body. Cross-reference cards and excerpts anywhere in prose with nLab-style wiki-links (`[[slug]]`, `[[other-thread/slug]]`, `[[slug|label]]`, `[[source#excerpt]]`) — math spans like `$\mathbb{Z}_p[[T]]$` and code spans are skipped automatically. Wire local or cross-thread `deps`, `sources`, and `conventions` via `autocrank link` (or the Workbench **Premises** / **Notation** tabs).
+Keep card titles in plain prose and put dense formulas in the body. Cross-reference cards and excerpts anywhere in prose with nLab-style wiki-links (`[[slug]]`, `[[other-thread/slug]]`, `[[slug|label]]`, `[[source#excerpt]]`). Math spans like `$\mathbb{Z}_p[[T]]$` and code spans are skipped automatically. Wire local or cross-thread `deps`, `sources`, and `conventions` via `autocrank link` (or the Workbench **Premises** / **Notation** tabs).
 
 ### Lock fixed statements against silent drift
 
@@ -93,9 +93,9 @@ Before writing a proof, map candidate strategies and log refuted attempts or pap
 
 Bind runnable scripts in the card frontmatter (`[[checks]]`, see [CLI reference § Common recipes](./cli-reference.md#common-recipes)) and run them with `autocrank run-check <thread> <card>`:
 
-- **`falsification`** — actively tries to break the claim on small, boundary, or non-abelian cases with non-trivial actions. A failing `falsification` check marks the card `FAIL` (`Falsified`).
-- **`sanity`** — auxiliary check or worked-example computation (marks an `EX` card `OK` when passing or `FAIL` when failing; never upgrades a `CLAIM` card's epistemic state).
-- **`formal_proof`** — runs Lean 4, appends `#check` and `#print axioms` on `target`, and fails if `sorryAx` or any custom axiom outside `{propext, Classical.choice, Quot.sound}` appears. Set `fresh_checker = true` plus `module = "MyModule"` to also replay through `leanchecker --fresh`.
+- **`falsification`:** actively tries to break the claim on small, boundary, or non-abelian cases with non-trivial actions. A failing `falsification` check marks the card `FAIL` (`Falsified`).
+- **`sanity`:** auxiliary check or worked-example computation (marks an `EX` card `OK` when passing or `FAIL` when failing; never upgrades a `CLAIM` card's epistemic state).
+- **`formal_proof`:** runs Lean 4, appends `#check` and `#print axioms` on `target`, and fails if `sorryAx` or any custom axiom outside `{propext, Classical.choice, Quot.sound}` appears. Set `fresh_checker = true` plus `module = "MyModule"` to also replay through `leanchecker --fresh`.
 
 For long proofs or paper drafts, keep a normal `.tex` or `.typ` file and point the card at it with `proof_file = "notes/my_proof.tex"`. `autocrank` hashes the file, compiles it with `-no-shell-escape` (`autocrank compile-pdf`), and renders the PDF inline.
 
@@ -103,7 +103,7 @@ For long proofs or paper drafts, keep a normal `.tex` or `.typ` file and point t
 
 ## 5. Blind refereeing, second opinions, and human sign-off
 
-Never grade a proof inside the chat that drafted it. Run deterministic pre-checks first (`autocrank referee precheck`), then run a fresh zero-history referee (`autocrank referee run` or **Copy blind referee prompt** into a fresh chat — see [Agents](./agents.md)).
+Never grade a proof inside the chat that drafted it. Run deterministic pre-checks first (`autocrank referee precheck`), then run a fresh zero-history referee (`autocrank referee run` or **Copy blind referee prompt** into a fresh chat; see [Agents](./agents.md)).
 
 When `autocrank` builds a blind referee prompt (`autocrank prompt referee <thread> <card>`), it automatically:
 
@@ -111,7 +111,7 @@ When `autocrank` builds a blind referee prompt (`autocrank prompt referee <threa
 - Inlines every declared bound check script's **source code with line numbers** (including `UNRUN` and `STALE` checks, up to 20 KB per file) so the referee catches trivial actions, coboundary-only inputs, or vacuous Lean hypotheses.
 - Inlines cross-thread upstream statements alongside conventions from those upstream threads.
 - Requires structured sub-checks (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE` = `PASS | FAIL | N/A`) inside `autocrank-verdict` and mechanically demotes `VERDICT: PASS` to `GAP` if any sub-check is `FAIL` (or if `CRITICAL_ERRORS` / `GAPS` is non-empty).
-- Records SHA-256 hashes of every bound check script in the receipt — editing a check script later without changing the proof raises a non-staling warning (`Check script modified since last referee pass`) without invalidating downstream proofs.
+- Records SHA-256 hashes of every bound check script in the receipt. Editing a check script later without changing the proof raises a non-staling warning (`Check script modified since last referee pass`) without invalidating downstream proofs.
 
 ### Second opinions, scoped fixes, sign-off, and standalone manuscripts
 
