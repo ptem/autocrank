@@ -2746,11 +2746,11 @@ mod tests {
 
         // Blind referee prompt receives verbatim_body, transitive context excerpt, and shared source_notation,
         // while EXCLUDING unhashed ## Notes!
-        let prompt = crate::drivers::compose_prompt(
+        let prompt = crate::referee::compose_prompt(
             &ws_notes,
             "t1",
             Some("our-a4"),
-            crate::drivers::PromptRole::Referee,
+            crate::referee::PromptRole::Referee,
         )
         .unwrap();
         assert!(prompt.contains("polynomial $F_{3,b}(q)$ is unimodal"));

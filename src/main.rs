@@ -12,6 +12,7 @@ mod merge;
 mod merkle;
 mod model;
 mod prechecks;
+mod referee;
 mod runners;
 mod settings;
 mod swarm;
@@ -27,10 +28,7 @@ use std::path::PathBuf;
 
 use crate::cook::{CookOptions, run_cook};
 use crate::digest::render_digest;
-use crate::drivers::{
-    COOK_WORKER_ENV, DriverConfig, DriverRole, InvokeOptions, PromptRole, compose_prompt,
-    detect_cli_family, invoke_referee_with_retry, load_drivers, parse_referee_output,
-};
+use crate::drivers::{COOK_WORKER_ENV, DriverConfig, detect_cli_family, load_drivers};
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
     add_arxiv_source, add_local_pdf, add_url_pdf, attach_local_pdf, backfill_excerpt_receipts,
@@ -44,11 +42,15 @@ use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks, verify_manuscript,
 };
 use crate::merkle::{
-    compute_next_frontier, compute_signoff_queue, current_check_file_hashes, evaluate_workspace,
-    sha256_file,
+    compute_next_frontier, compute_signoff_queue, evaluate_workspace, sha256_file,
 };
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
+use crate::referee::{
+    PromptRole, RefereeExecOptions, RefereeExecResult, RefereePrep, compose_prompt,
+    execute_prepared_referee_pass, parse_referee_output, prepare_referee_pass,
+    record_manual_referee_pass,
+};
 use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
@@ -1061,244 +1063,208 @@ async fn main() -> Result<()> {
             let (pdf, _) = compile_pdf(&ws, &thread, &source).await?;
             println!("Compiled PDF: {}", pdf.display());
         }
-        Commands::Referee { action } => {
-            match action {
-                RefereeAction::Precheck { thread, claim } => {
-                    let root = resolve_root(cli.root)?;
-                    let ws = Workspace::load(&root)?;
-                    let td = ws
-                        .threads
-                        .get(&thread)
-                        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                    let ws_eval = evaluate_workspace(&ws);
-                    let eval = &ws_eval.threads[&thread];
-                    let rep = run_referee_prechecks(&ws, td, eval, &claim);
-                    for b in &rep.blockers {
-                        eprintln!("[BLOCKER:{}] {}", b.code, b.message);
-                    }
-                    for w in &rep.warnings {
-                        println!("[WARN:{}] {}", w.code, w.message);
-                    }
-                    if rep.has_blockers() {
-                        bail!(
-                            "referee pre-check failed with {} blocker(s)",
-                            rep.blockers.len()
-                        );
-                    }
-                    println!(
-                        "OK: referee pre-check passed for `{thread}/{claim}` ({} warning(s)).",
-                        rep.warnings.len()
+        Commands::Referee { action } => match action {
+            RefereeAction::Precheck { thread, claim } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                let ws_eval = evaluate_workspace(&ws);
+                let eval = &ws_eval.threads[&thread];
+                let rep = run_referee_prechecks(&ws, td, eval, &claim);
+                for b in &rep.blockers {
+                    eprintln!("[BLOCKER:{}] {}", b.code, b.message);
+                }
+                for w in &rep.warnings {
+                    println!("[WARN:{}] {}", w.code, w.message);
+                }
+                if rep.has_blockers() {
+                    bail!(
+                        "referee pre-check failed with {} blocker(s)",
+                        rep.blockers.len()
                     );
                 }
-                RefereeAction::Record {
-                    thread,
-                    claim,
-                    verdict,
-                    reviewer,
-                    notes,
-                } => {
-                    if std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1") {
-                        println!(
-                            "[autocrank] skipped `referee record` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not record referee verdicts or touch `.evidence/`; exit now so the harness runs bound checks and a fresh blind referee."
-                        );
-                        return Ok(());
-                    }
-                    let root = resolve_root(cli.root)?;
-                    let ws = Workspace::load(&root)?;
-                    let td = ws
-                        .threads
-                        .get(&thread)
-                        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                    let Some(doc) = td.claims.get(&claim) else {
-                        bail!("unknown card `{thread}/{claim}`");
-                    };
-                    let raw_notes = match notes {
-                        Some(n) => n,
-                        None => {
-                            let mut buf = String::new();
-                            std::io::stdin().read_to_string(&mut buf)?;
-                            buf
-                        }
-                    };
-                    let (v, parsed_notes) = match verdict {
-                        Some(vs) => {
-                            let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
-                                anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL)")
-                            })?;
-                            (parsed_v, raw_notes.trim().to_string())
-                        }
-                        None => parse_referee_output(&raw_notes)?,
-                    };
-                    let ws_eval = evaluate_workspace(&ws);
-                    let st_card = ws_eval
-                        .card(&thread, &claim)
-                        .ok_or_else(|| anyhow!("missing evaluation for `{thread}/{claim}`"))?;
-                    let claim_hash = st_card.merkle_hash.clone();
-                    let check_file_hashes = current_check_file_hashes(td, doc);
-                    let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                    ev.record_referee_pass_with_legacy(
-                        RefereeRecord {
-                            verdict: v,
-                            claim_hash: claim_hash.clone(),
-                            reviewer,
-                            driver: None,
-                            model: None,
-                            effort: None,
-                            notes: parsed_notes,
-                            recorded_at: Utc::now(),
-                            check_file_hashes,
-                        },
-                        st_card.legacy_merkle_hash.as_deref(),
-                    );
-                    ws.save_evidence(&thread, &claim, &ev)?;
-                    let gov = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(v);
-                    let pass_cnt = ev.all_referee_passes().len();
-                    let pass_note = if pass_cnt > 1 {
-                        format!(" (governing={gov} across {pass_cnt} passes)")
-                    } else {
-                        String::new()
-                    };
+                println!(
+                    "OK: referee pre-check passed for `{thread}/{claim}` ({} warning(s)).",
+                    rep.warnings.len()
+                );
+            }
+            RefereeAction::Record {
+                thread,
+                claim,
+                verdict,
+                reviewer,
+                notes,
+            } => {
+                if std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1") {
                     println!(
-                        "Recorded referee verdict `{v}` for `{thread}/{claim}` on hash {}{pass_note}",
-                        &claim_hash[..7.min(claim_hash.len())]
+                        "[autocrank] skipped `referee record` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not record referee verdicts or touch `.evidence/`; exit now so the harness runs bound checks and a fresh blind referee."
                     );
+                    return Ok(());
                 }
-                RefereeAction::Run {
-                    thread,
-                    claim,
-                    driver,
-                    model,
-                    effort,
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                if !td.claims.contains_key(&claim) {
+                    bail!("unknown card `{thread}/{claim}`");
+                }
+                let raw_notes = match notes {
+                    Some(n) => n,
+                    None => {
+                        let mut buf = String::new();
+                        std::io::stdin().read_to_string(&mut buf)?;
+                        buf
+                    }
+                };
+                let (v, parsed_notes) = match verdict {
+                    Some(vs) => {
+                        let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
+                            anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL)")
+                        })?;
+                        (parsed_v, raw_notes.trim().to_string())
+                    }
+                    None => parse_referee_output(&raw_notes)?,
+                };
+                let rec =
+                    record_manual_referee_pass(&ws, &thread, &claim, v, reviewer, parsed_notes)?;
+                let pass_note = if rec.pass_count > 1 {
+                    format!(
+                        " (governing={} across {} passes)",
+                        rec.governing_verdict, rec.pass_count
+                    )
+                } else {
+                    String::new()
+                };
+                println!(
+                    "Recorded referee verdict `{v}` for `{thread}/{claim}` on hash {}{pass_note}",
+                    rec.short_hash
+                );
+            }
+            RefereeAction::Run {
+                thread,
+                claim,
+                driver,
+                model,
+                effort,
+                skip_prechecks,
+            } => {
+                if std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1") {
+                    println!(
+                        "[autocrank] skipped `referee run` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not run nested referees or spawn referee subagents; exit now so the harness runs bound checks and a fresh blind referee."
+                    );
+                    return Ok(());
+                }
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let prepared = match prepare_referee_pass(
+                    &ws,
+                    &thread,
+                    &claim,
                     skip_prechecks,
-                } => {
-                    if std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1") {
-                        println!(
-                            "[autocrank] skipped `referee run` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not run nested referees or spawn referee subagents; exit now so the harness runs bound checks and a fresh blind referee."
-                        );
-                        return Ok(());
-                    }
-                    let root = resolve_root(cli.root)?;
-                    let ws = Workspace::load(&root)?;
-                    let td = ws
-                        .threads
-                        .get(&thread)
-                        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                    let Some(doc) = td.claims.get(&claim) else {
-                        bail!("unknown card `{thread}/{claim}`");
-                    };
-                    let ws_eval = evaluate_workspace(&ws);
-                    let eval = &ws_eval.threads[&thread];
-                    let claim_hash = eval.states[&claim].merkle_hash.clone();
-                    let check_file_hashes = current_check_file_hashes(td, doc);
-
-                    let pre = run_referee_prechecks(&ws, td, eval, &claim);
-                    for w in &pre.warnings {
-                        eprintln!("[precheck:warn:{}] {}", w.code, w.message);
-                    }
-                    if !skip_prechecks && pre.has_blockers() {
-                        let notes = pre.format_blocker_notes();
-                        let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                        ev.record_referee_pass_with_legacy(
-                            RefereeRecord {
-                                verdict: RefereeVerdict::Gap,
-                                claim_hash: claim_hash.clone(),
-                                reviewer: "precheck:deterministic".into(),
-                                driver: None,
-                                model: None,
-                                effort: None,
-                                notes: notes.clone(),
-                                recorded_at: Utc::now(),
-                                check_file_hashes,
-                            },
-                            eval.states[&claim].legacy_merkle_hash.as_deref(),
-                        );
-                        ws.save_evidence(&thread, &claim, &ev)?;
+                    None,
+                )
+                .await?
+                {
+                    RefereePrep::BlockedByPrecheck {
+                        snapshot,
+                        precheck,
+                        notes,
+                        ..
+                    } => {
+                        for w in &precheck.warnings {
+                            eprintln!("[precheck:warn:{}] {}", w.code, w.message);
+                        }
                         println!(
                             "Pre-check blocked LLM referee on `{thread}/{claim}` (hash {}); recorded GAP:\n{notes}",
-                            &claim_hash[..7.min(claim_hash.len())]
+                            snapshot.short_hash
                         );
                         return Ok(());
                     }
+                    RefereePrep::Ready(p) => {
+                        for w in &p.precheck.warnings {
+                            eprintln!("[precheck:warn:{}] {}", w.code, w.message);
+                        }
+                        p
+                    }
+                };
 
-                    let eff = crate::settings::load_effective_settings(&ws);
-                    let driver_name = driver
-                        .or(eff.default_referee_driver)
-                        .unwrap_or_else(|| "claude-code".into());
-                    let eff_level = match effort.as_deref() {
+                let eff = crate::settings::load_effective_settings(&ws);
+                let driver_name = driver
+                    .or(eff.default_referee_driver)
+                    .unwrap_or_else(|| "claude-code".into());
+                let eff_level = match effort.as_deref() {
                     Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!("invalid `--effort` value `{raw}` (expected low | medium | high | max)")
+                        anyhow!(
+                            "invalid `--effort` value `{raw}` (expected low | medium | high | max)"
+                        )
                     })?,
                     None => eff.default_referee_effort,
                 };
-                    let drivers = load_drivers(&root)?;
-                    let drv = drivers
-                        .drivers
-                        .get(&driver_name)
-                        .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
-                    let prompt = compose_prompt(&ws, &thread, Some(&claim), PromptRole::Referee)?;
-                    let invoke_opts = InvokeOptions {
-                        role: DriverRole::Referee,
-                        model,
-                        effort: Some(eff_level),
-                        no_session_persistence: true,
-                        cook_worker: true,
-                    };
-                    let (v, notes, inv) =
-                        invoke_referee_with_retry(drv, &prompt, &root, &invoke_opts).await?;
-                    for w in &inv.warnings {
-                        eprintln!("[warn] {w}");
-                    }
-                    let outcome_str = v.to_string();
-                    let ledger_entry = ledger::build_ledger_entry(
-                        "referee",
-                        "referee",
-                        &thread,
-                        Some(&claim),
-                        Some(&claim_hash),
-                        Some(&claim_hash),
-                        &driver_name,
-                        Some(eff_level.as_str()),
-                        &outcome_str,
-                        &inv,
+                let drivers = load_drivers(&root)?;
+                let drv = drivers
+                    .drivers
+                    .get(&driver_name)
+                    .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
+                let exec_opts = RefereeExecOptions {
+                    ws_root: &root,
+                    ledger_root: &root,
+                    driver_name: &driver_name,
+                    driver: drv,
+                    model,
+                    effort: eff_level,
+                    step_timeout: None,
+                    log_tx: None,
+                    cancel_rx: None,
+                    evidence_lock: None,
+                };
+                let RefereeExecResult::Completed(out) =
+                    execute_prepared_referee_pass(prepared, &exec_opts).await?
+                else {
+                    unreachable!("CLI referee run has no cancellation channel");
+                };
+                for w in &out.invocation.warnings {
+                    eprintln!("[warn] {w}");
+                }
+                if out.skipped_clobber {
+                    eprintln!(
+                        "[warn] card changed to a newer revision with existing referee receipt(s) while pass ran on {}; preserved newer receipt(s) in .evidence/",
+                        out.snapshot.short_hash
                     );
-                    ledger::record_run_ledger_best_effort(&root, &ledger_entry);
-                    let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-                    ev.record_referee_pass_with_legacy(
-                        RefereeRecord {
-                            verdict: v,
-                            claim_hash: claim_hash.clone(),
-                            reviewer: format!("driver:{driver_name}"),
-                            driver: Some(driver_name.clone()),
-                            model: inv.model.clone(),
-                            effort: Some(eff_level.as_str().to_string()),
-                            notes: notes.clone(),
-                            recorded_at: Utc::now(),
-                            check_file_hashes,
-                        },
-                        eval.states[&claim].legacy_merkle_hash.as_deref(),
-                    );
-                    ws.save_evidence(&thread, &claim, &ev)?;
-                    let gov = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(v);
-                    let pass_cnt = ev.all_referee_passes().len();
-                    let pass_note = if pass_cnt > 1 {
-                        format!(" | governing={gov} ({pass_cnt} passes)")
-                    } else {
-                        String::new()
-                    };
-                    let model_tag = inv
-                        .model
-                        .as_deref()
-                        .map(|m| format!(", model={m}"))
-                        .unwrap_or_default();
-                    println!(
-                        "Referee ({driver_name}, {}, effort={eff_level}{model_tag}, {}ms) verdict: {v} on {}{pass_note}\n{notes}",
-                        inv.harness,
-                        inv.wall_ms,
-                        &claim_hash[..7]
+                } else if out.changed_during_run {
+                    eprintln!(
+                        "[warn] card changed while referee ran; recorded {} against audited hash {} (now Stale)",
+                        out.verdict, out.snapshot.short_hash
                     );
                 }
+                let pass_note = if out.pass_count > 1 {
+                    format!(
+                        " | governing={} ({} passes)",
+                        out.governing_verdict, out.pass_count
+                    )
+                } else {
+                    String::new()
+                };
+                let model_tag = out
+                    .invocation
+                    .model
+                    .as_deref()
+                    .map(|m| format!(", model={m}"))
+                    .unwrap_or_default();
+                println!(
+                    "Referee ({driver_name}, {}, effort={eff_level}{model_tag}, {}ms) verdict: {} on {}{pass_note}\n{}",
+                    out.invocation.harness,
+                    out.invocation.wall_ms,
+                    out.verdict,
+                    out.snapshot.short_hash,
+                    out.notes
+                );
             }
-        }
+        },
         Commands::Verify {
             thread,
             claim,

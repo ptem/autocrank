@@ -1,11 +1,14 @@
 use crate::drivers::{
-    DriverConfig, DriverRole, InvokeOptions, PromptRole, append_cook_worker_instructions,
-    compose_prompt, invoke_driver_with_options_streaming, invoke_referee_with_retry_streaming,
+    DriverConfig, DriverRole, InvokeOptions, invoke_driver_with_options_streaming,
     is_driver_runnable, load_drivers,
 };
-use crate::merkle::{compute_next_frontier, current_check_file_hashes, evaluate_workspace};
+use crate::merkle::{compute_next_frontier, evaluate_workspace};
 use crate::model::*;
-use crate::prechecks::run_referee_prechecks;
+use crate::referee::{
+    PromptRole, RefereeExecOptions, RefereeExecResult, RefereePrep,
+    append_cook_worker_instructions, compose_prompt, execute_prepared_referee_pass,
+    prepare_referee_pass,
+};
 use crate::runners::run_bound_check;
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
@@ -990,13 +993,16 @@ pub async fn run_cook_with_hooks(
             break;
         }
 
-        // 2. Scoped fix (if RefereeGap) or develop step (if Stale)
+        // 2. Scoped fix (if RefereeGap / Falsified) or develop step (if Stale)
         let before_develop_hash = eval.states[&target_claim].merkle_hash.clone();
         if matches!(
             cur_state,
-            EpistemicState::RefereeGap | EpistemicState::Stale
+            EpistemicState::RefereeGap | EpistemicState::Falsified | EpistemicState::Stale
         ) {
-            let role = if cur_state == EpistemicState::RefereeGap {
+            let role = if matches!(
+                cur_state,
+                EpistemicState::RefereeGap | EpistemicState::Falsified
+            ) {
                 PromptRole::Fix
             } else {
                 PromptRole::Develop
@@ -1161,84 +1167,62 @@ pub async fn run_cook_with_hooks(
 
         // 4. Deterministic referee pre-checks before paying for an LLM referee call
         let ws_ref = Workspace::load(&wt_dir)?;
-        let ws_ref_eval = evaluate_workspace(&ws_ref);
-        let ref_eval = &ws_ref_eval.threads[&opts.thread];
-        let claim_hash = ref_eval.states[&target_claim].merkle_hash.clone();
-        let ref_check_hashes = current_check_file_hashes(
-            &ws_ref.threads[&opts.thread],
-            &ws_ref.threads[&opts.thread].claims[&target_claim],
-        );
-        let pre = run_referee_prechecks(
+        let prepared_ref = match prepare_referee_pass(
             &ws_ref,
-            &ws_ref.threads[&opts.thread],
-            ref_eval,
+            &opts.thread,
             &target_claim,
-        );
-        if pre.has_blockers() {
-            let notes = pre.format_blocker_notes();
-            emit(
-                &log_tx,
-                format!(
-                    "[cook] pre-check blocked LLM referee on `{target_claim}` ({} blocker(s))",
-                    pre.blockers.len()
-                ),
-            );
-            for b in &pre.blockers {
-                emit(&log_tx, format!("  [precheck:{}] {}", b.code, b.message));
-            }
-            let mut ev = ws_ref.threads[&opts.thread]
-                .evidence
-                .get(&target_claim)
-                .cloned()
-                .unwrap_or_default();
-            ev.record_referee_pass_with_legacy(
-                RefereeRecord {
-                    verdict: RefereeVerdict::Gap,
-                    claim_hash,
-                    reviewer: "precheck:deterministic".into(),
-                    driver: None,
-                    model: None,
-                    effort: None,
-                    notes,
-                    recorded_at: Utc::now(),
-                    check_file_hashes: ref_check_hashes,
-                },
-                ref_eval.states[&target_claim].legacy_merkle_hash.as_deref(),
-            );
-            ws_ref.save_evidence(&opts.thread, &target_claim, &ev)?;
-            let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
-            let _ = run_git(
-                &wt_dir,
-                &[
-                    "commit",
-                    "-m",
-                    &format!("precheck({}): GAP on {target_claim}", opts.thread),
-                ],
-            )
-            .await;
-            final_phase = CookPhase::Gap;
-            summary = format!("Pre-check blocked ({} blocker(s))", pre.blockers.len());
-            let stag_key = (
-                target_claim.clone(),
-                ev.referee
-                    .as_ref()
-                    .map(|r| r.claim_hash.clone())
-                    .unwrap_or_default(),
-                "precheck:gap".to_string(),
-            );
-            if last_stagnation_key.as_ref() == Some(&stag_key) {
+            false,
+            None,
+        )
+        .await?
+        {
+            RefereePrep::BlockedByPrecheck {
+                precheck,
+                recorded,
+                ..
+            } => {
                 emit(
                     &log_tx,
                     format!(
-                        "[cook] stagnation detected: consecutive steps on `{target_claim}` repeated pre-check blocker on unchanged hash {}; stopping early to preserve quota.",
-                        &stag_key.1[..7.min(stag_key.1.len())]
+                        "[cook] pre-check blocked LLM referee on `{target_claim}` ({} blocker(s))",
+                        precheck.blockers.len()
                     ),
                 );
-                break;
+                for b in &precheck.blockers {
+                    emit(&log_tx, format!("  [precheck:{}] {}", b.code, b.message));
+                }
+                let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
+                let _ = run_git(
+                    &wt_dir,
+                    &[
+                        "commit",
+                        "-m",
+                        &format!("precheck({}): GAP on {target_claim}", opts.thread),
+                    ],
+                )
+                .await;
+                final_phase = CookPhase::Gap;
+                summary = format!("Pre-check blocked ({} blocker(s))", precheck.blockers.len());
+                let stag_key = (
+                    target_claim.clone(),
+                    recorded.claim_hash,
+                    "precheck:gap".to_string(),
+                );
+                if last_stagnation_key.as_ref() == Some(&stag_key) {
+                    emit(
+                        &log_tx,
+                        format!(
+                            "[cook] stagnation detected: consecutive steps on `{target_claim}` repeated pre-check blocker on unchanged hash {}; stopping early to preserve quota.",
+                            &stag_key.1[..7.min(stag_key.1.len())]
+                        ),
+                    );
+                    break;
+                }
+                last_stagnation_key = Some(stag_key);
+                continue;
             }
-            last_stagnation_key = Some(stag_key);
-            continue;
-        }
+            RefereePrep::Ready(p) => p,
+        };
 
         if is_cancelled(&cancel_rx) {
             emit(&log_tx, "[cook] cancelled before referee pass.".into());
@@ -1258,84 +1242,34 @@ pub async fn run_cook_with_hooks(
             &log_tx,
             format!(
                 "[cook] invoking fresh-context referee ({}) on hash {} ...",
-                opts.referee_driver,
-                &claim_hash[..7.min(claim_hash.len())]
+                opts.referee_driver, prepared_ref.snapshot.short_hash
             ),
         );
-        let ref_prompt = compose_prompt(
-            &ws_ref,
-            &opts.thread,
-            Some(&target_claim),
-            PromptRole::Referee,
-        )?;
-        let ref_opts = InvokeOptions {
-            role: DriverRole::Referee,
+        let exec_opts = RefereeExecOptions {
+            ws_root: &wt_dir,
+            ledger_root: ws_root,
+            driver_name: &opts.referee_driver,
+            driver: &ref_drv,
             model: opts.referee_model.clone(),
-            effort: Some(opts.referee_effort),
-            no_session_persistence: true,
-            cook_worker: true,
+            effort: opts.referee_effort,
+            step_timeout: Some(step_dur),
+            log_tx: log_tx.as_ref(),
+            cancel_rx: cancel_rx.clone(),
+            evidence_lock: None,
         };
-        let (verdict, notes, ref_inv) = match timeout(
-            step_dur,
-            invoke_referee_with_retry_streaming(
-                &ref_drv,
-                &ref_prompt,
-                &wt_dir,
-                &ref_opts,
-                log_tx.as_ref(),
-                cancel_rx.clone(),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) if is_cancelled(&cancel_rx) => {
+        let out = match execute_prepared_referee_pass(prepared_ref, &exec_opts).await? {
+            RefereeExecResult::Completed(o) => o,
+            RefereeExecResult::Cancelled => {
                 emit(&log_tx, "[cook] cancelled during referee step.".into());
                 final_phase = CookPhase::Stopped;
                 summary = "Cancelled".into();
                 break;
             }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => bail!("referee step timed out"),
         };
-        for w in &ref_inv.warnings {
+        for w in &out.invocation.warnings {
             emit(&log_tx, format!("[warn] {w}"));
         }
-        let verdict_str = verdict.to_string();
-        let ref_ledger = crate::ledger::build_ledger_entry(
-            "referee",
-            "referee",
-            &opts.thread,
-            Some(&target_claim),
-            Some(&claim_hash),
-            Some(&claim_hash),
-            &opts.referee_driver,
-            Some(opts.referee_effort.as_str()),
-            &verdict_str,
-            &ref_inv,
-        );
-        crate::ledger::record_run_ledger_best_effort(ws_root, &ref_ledger);
-
-        let mut ev = ws_ref.threads[&opts.thread]
-            .evidence
-            .get(&target_claim)
-            .cloned()
-            .unwrap_or_default();
-        ev.record_referee_pass_with_legacy(
-            RefereeRecord {
-                verdict,
-                claim_hash,
-                reviewer: format!("driver:{}", opts.referee_driver),
-                driver: Some(opts.referee_driver.clone()),
-                model: ref_inv.model.clone().or_else(|| opts.referee_model.clone()),
-                effort: Some(opts.referee_effort.as_str().to_string()),
-                notes: notes.clone(),
-                recorded_at: Utc::now(),
-                check_file_hashes: ref_check_hashes,
-            },
-            ref_eval.states[&target_claim].legacy_merkle_hash.as_deref(),
-        );
-        ws_ref.save_evidence(&opts.thread, &target_claim, &ev)?;
+        let verdict = out.governing_verdict;
         let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
         let _ = run_git(
             &wt_dir,
@@ -1346,10 +1280,20 @@ pub async fn run_cook_with_hooks(
             ],
         )
         .await;
-        emit(
-            &log_tx,
-            format!("[cook] referee verdict on `{target_claim}`: {verdict}"),
-        );
+        if out.verdict != out.governing_verdict {
+            emit(
+                &log_tx,
+                format!(
+                    "[cook] referee verdict on `{target_claim}`: {} (governing={})",
+                    out.verdict, out.governing_verdict
+                ),
+            );
+        } else {
+            emit(
+                &log_tx,
+                format!("[cook] referee verdict on `{target_claim}`: {verdict}"),
+            );
+        }
 
         if verdict == RefereeVerdict::Fail {
             emit(
@@ -1378,10 +1322,7 @@ pub async fn run_cook_with_hooks(
         }
         let stag_key = (
             target_claim.clone(),
-            ev.referee
-                .as_ref()
-                .map(|r| r.claim_hash.clone())
-                .unwrap_or_default(),
+            out.snapshot.claim_hash,
             format!("referee:{verdict}"),
         );
         if last_stagnation_key.as_ref() == Some(&stag_key) {

@@ -1,14 +1,13 @@
 use super::FlashQuery;
-use crate::drivers::{
-    DriverRole, InvokeOptions, PromptRole, compose_prompt, invoke_referee_with_retry_streaming,
-    load_drivers, parse_referee_output,
-};
+use crate::drivers::load_drivers;
 use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
-use crate::merkle::{
-    compute_next_frontier, current_check_file_hashes, evaluate_workspace, sha256_bytes,
-};
+use crate::merkle::{compute_next_frontier, evaluate_workspace, sha256_bytes};
 use crate::model::*;
-use crate::prechecks::run_referee_prechecks;
+use crate::referee::{
+    PromptRole, RefereeExecOptions, RefereeExecResult, RefereePrep, compose_prompt,
+    execute_prepared_referee_pass, parse_referee_output, prepare_referee_pass,
+    record_manual_referee_pass,
+};
 use crate::runners::run_bound_check;
 use crate::web::views;
 use crate::web::{
@@ -766,70 +765,57 @@ pub async fn run_referee_handler(
                 return;
             }
         };
-        let Some(td) = ws.threads.get(&thread_bg) else {
-            append_job_line(
-                &state_bg,
-                &jid_bg,
-                format!("[error] unknown thread `{thread_bg}`"),
-            );
-            return;
-        };
-        let ws_eval_pre = evaluate_workspace(&ws);
-        let eval_pre = &ws_eval_pre.threads[&thread_bg];
-        let pre = run_referee_prechecks(&ws, td, eval_pre, &claim_bg);
-        let check_hashes_pre = td
-            .claims
-            .get(&claim_bg)
-            .map(|doc| current_check_file_hashes(td, doc))
-            .unwrap_or_default();
-        for w in &pre.warnings {
-            append_job_line(
-                &state_bg,
-                &jid_bg,
-                format!("[precheck:warn:{}] {}", w.code, w.message),
-            );
-        }
-        if pre.has_blockers() {
-            let notes = pre.format_blocker_notes();
-            for b in &pre.blockers {
-                append_job_line(
-                    &state_bg,
-                    &jid_bg,
-                    format!("[precheck:blocker:{}] {}", b.code, b.message),
-                );
-            }
-            let _guard = state_bg.evidence_lock.lock().await;
-            if let Some(st) = eval_pre.states.get(&claim_bg) {
-                let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
-                ev.record_referee_pass_with_legacy(
-                    RefereeRecord {
-                        verdict: RefereeVerdict::Gap,
-                        claim_hash: st.merkle_hash.clone(),
-                        reviewer: "precheck:deterministic".into(),
-                        driver: None,
-                        model: None,
-                        effort: None,
-                        notes,
-                        recorded_at: Utc::now(),
-                        check_file_hashes: check_hashes_pre,
-                    },
-                    st.legacy_merkle_hash.as_deref(),
-                );
-                if let Err(e) = ws.save_evidence(&thread_bg, &claim_bg, &ev) {
-                    append_job_line(&state_bg, &jid_bg, format!("[error] save evidence: {e:#}"));
-                    return;
+        let prepared = match prepare_referee_pass(
+            &ws,
+            &thread_bg,
+            &claim_bg,
+            false,
+            Some(&state_bg.evidence_lock),
+        )
+        .await
+        {
+            Ok(RefereePrep::BlockedByPrecheck {
+                snapshot, precheck, ..
+            }) => {
+                for w in &precheck.warnings {
+                    append_job_line(
+                        &state_bg,
+                        &jid_bg,
+                        format!("[precheck:warn:{}] {}", w.code, w.message),
+                    );
+                }
+                for b in &precheck.blockers {
+                    append_job_line(
+                        &state_bg,
+                        &jid_bg,
+                        format!("[precheck:blocker:{}] {}", b.code, b.message),
+                    );
                 }
                 append_job_line(
                     &state_bg,
                     &jid_bg,
                     format!(
                         "[done] verdict=GAP (blocked by pre-check on {})",
-                        st.short_hash
+                        snapshot.short_hash
                     ),
                 );
+                return;
             }
-            return;
-        }
+            Ok(RefereePrep::Ready(p)) => {
+                for w in &p.precheck.warnings {
+                    append_job_line(
+                        &state_bg,
+                        &jid_bg,
+                        format!("[precheck:warn:{}] {}", w.code, w.message),
+                    );
+                }
+                p
+            }
+            Err(e) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] {e:#}"));
+                return;
+            }
+        };
 
         let drivers = match load_drivers(&state_bg.root) {
             Ok(d) => d,
@@ -846,34 +832,8 @@ pub async fn run_referee_handler(
             );
             return;
         };
-        let Some(prompt_merkle_hash) = eval_pre
-            .states
-            .get(&claim_bg)
-            .map(|st| st.merkle_hash.clone())
-        else {
-            append_job_line(
-                &state_bg,
-                &jid_bg,
-                format!("[error] unknown card `{thread_bg}/{claim_bg}`"),
-            );
-            return;
-        };
-        let prompt = match compose_prompt(&ws, &thread_bg, Some(&claim_bg), PromptRole::Referee) {
-            Ok(p) => p,
-            Err(e) => {
-                append_job_line(&state_bg, &jid_bg, format!("[error] prompt build: {e:#}"));
-                return;
-            }
-        };
         let eff_settings = crate::settings::load_effective_settings(&ws);
         let eff_level = effort_bg.unwrap_or(eff_settings.default_referee_effort);
-        let invoke_opts = InvokeOptions {
-            role: DriverRole::Referee,
-            model: model_bg.clone(),
-            effort: Some(eff_level),
-            no_session_persistence: true,
-            cook_worker: true,
-        };
         let (ref_tx, mut ref_rx) = tokio::sync::broadcast::channel::<String>(256);
         let state_stream = state_bg.clone();
         let jid_stream = jid_bg.clone();
@@ -886,114 +846,72 @@ pub async fn run_referee_handler(
                 }
             }
         });
-        let ref_res = invoke_referee_with_retry_streaming(
-            &drv,
-            &prompt,
-            &state_bg.root,
-            &invoke_opts,
-            Some(&ref_tx),
-            None,
-        )
-        .await;
+        let exec_opts = RefereeExecOptions {
+            ws_root: &state_bg.root,
+            ledger_root: &state_bg.root,
+            driver_name: &driver_bg,
+            driver: &drv,
+            model: model_bg,
+            effort: eff_level,
+            step_timeout: None,
+            log_tx: Some(&ref_tx),
+            cancel_rx: None,
+            evidence_lock: Some(&state_bg.evidence_lock),
+        };
+        let ref_res = execute_prepared_referee_pass(prepared, &exec_opts).await;
         drop(ref_tx);
         let _ = stream_pump.await;
         match ref_res {
-            Ok((verdict, notes, inv)) => {
-                for w in &inv.warnings {
+            Ok(RefereeExecResult::Completed(out)) => {
+                for w in &out.invocation.warnings {
                     append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
                 }
-                let verdict_str = verdict.to_string();
-                let ledger_entry = crate::ledger::build_ledger_entry(
-                    "referee",
-                    "referee",
-                    &thread_bg,
-                    Some(&claim_bg),
-                    Some(&prompt_merkle_hash),
-                    Some(&prompt_merkle_hash),
-                    &driver_bg,
-                    Some(eff_level.as_str()),
-                    &verdict_str,
-                    &inv,
-                );
-                crate::ledger::record_run_ledger_best_effort(&state_bg.root, &ledger_entry);
-                let _guard = state_bg.evidence_lock.lock().await;
-                let ws_now = match Workspace::load(&state_bg.root) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        append_job_line(&state_bg, &jid_bg, format!("[error] reload: {e:#}"));
-                        return;
-                    }
-                };
-                if let Some(td) = ws_now.threads.get(&thread_bg) {
-                    let ws_eval_now = evaluate_workspace(&ws_now);
-                    let eval = &ws_eval_now.threads[&thread_bg];
-                    let changed_during_run = eval
-                        .states
-                        .get(&claim_bg)
-                        .is_some_and(|st| st.merkle_hash != prompt_merkle_hash);
-                    let legacy_now = eval
-                        .states
-                        .get(&claim_bg)
-                        .and_then(|st| st.legacy_merkle_hash.as_deref());
-                    let mut ev = td.evidence.get(&claim_bg).cloned().unwrap_or_default();
-                    ev.record_referee_pass_with_legacy(
-                        RefereeRecord {
-                            verdict,
-                            claim_hash: prompt_merkle_hash.clone(),
-                            reviewer: format!("driver:{driver_bg}"),
-                            driver: Some(driver_bg.clone()),
-                            model: inv.model.clone().or_else(|| model_bg.clone()),
-                            effort: Some(eff_level.as_str().to_string()),
-                            notes: notes.clone(),
-                            recorded_at: Utc::now(),
-                            check_file_hashes: check_hashes_pre,
-                        },
-                        legacy_now,
-                    );
-                    if let Err(e) = ws_now.save_evidence(&thread_bg, &claim_bg, &ev) {
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!("[error] save evidence: {e:#}"),
-                        );
-                        return;
-                    }
-                    let short = &prompt_merkle_hash[..7.min(prompt_merkle_hash.len())];
-                    if changed_during_run {
-                        append_job_line(
-                            &state_bg,
-                            &jid_bg,
-                            format!(
-                                "[warn] card changed while referee ran; recorded {verdict} against audited hash {short} (now Stale)"
-                            ),
-                        );
-                    }
-                    let gov = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
-                    let pass_cnt = ev.all_referee_passes().len();
-                    let pass_note = if pass_cnt > 1 {
-                        format!(" (governing={gov} across {pass_cnt} passes)")
-                    } else {
-                        String::new()
-                    };
+                let short = &out.snapshot.short_hash;
+                if out.skipped_clobber {
                     append_job_line(
                         &state_bg,
                         &jid_bg,
                         format!(
-                            "[referee] verdict={verdict} bound to {short}{pass_note} [effort={eff_level}, {}ms]",
-                            inv.wall_ms
+                            "[warn] card changed to a newer revision with existing referee receipt(s) while pass ran on {short}; preserved newer receipt(s) in .evidence/"
                         ),
                     );
-                    for line in notes.lines().take(25) {
-                        append_job_line(&state_bg, &jid_bg, format!("  {line}"));
-                    }
-                    append_job_line(&state_bg, &jid_bg, format!("[done] verdict={verdict}"));
-                    return;
+                } else if out.changed_during_run {
+                    append_job_line(
+                        &state_bg,
+                        &jid_bg,
+                        format!(
+                            "[warn] card changed while referee ran; recorded {} against audited hash {short} (now Stale)",
+                            out.verdict
+                        ),
+                    );
+                }
+                let pass_note = if out.pass_count > 1 {
+                    format!(
+                        " (governing={} across {} passes)",
+                        out.governing_verdict, out.pass_count
+                    )
+                } else {
+                    String::new()
+                };
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!(
+                        "[referee] verdict={} bound to {short}{pass_note} [effort={eff_level}, {}ms]",
+                        out.verdict, out.invocation.wall_ms
+                    ),
+                );
+                for line in out.notes.lines().take(25) {
+                    append_job_line(&state_bg, &jid_bg, format!("  {line}"));
                 }
                 append_job_line(
                     &state_bg,
                     &jid_bg,
-                    "[error] claim disappeared before save".into(),
+                    format!("[done] verdict={}", out.verdict),
                 );
+            }
+            Ok(RefereeExecResult::Cancelled) => {
+                append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
             }
             Err(e) => {
                 append_job_line(&state_bg, &jid_bg, format!("[error] driver failed: {e:#}"));
@@ -1217,9 +1135,9 @@ pub async fn record_referee_handler(
     let _guard = state.evidence_lock.lock().await;
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
-    let Some(doc) = td.claims.get(&claim) else {
+    if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
-    };
+    }
     let (verdict, notes) = if form.verdict.eq_ignore_ascii_case("AUTO") {
         parse_referee_output(&form.notes)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?
@@ -1230,27 +1148,15 @@ pub async fn record_referee_handler(
         (v, form.notes.trim().to_string())
     };
 
-    let ws_eval = evaluate_workspace(&ws);
-    let eval = &ws_eval.threads[&thread];
-    let claim_hash = eval.states[&claim].merkle_hash.clone();
-    let check_file_hashes = current_check_file_hashes(td, doc);
-    let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-    ev.record_referee_pass_with_legacy(
-        RefereeRecord {
-            verdict,
-            claim_hash,
-            reviewer: form.reviewer.trim().to_string(),
-            driver: None,
-            model: None,
-            effort: None,
-            notes,
-            recorded_at: Utc::now(),
-            check_file_hashes,
-        },
-        eval.states[&claim].legacy_merkle_hash.as_deref(),
-    );
-    ws.save_evidence(&thread, &claim, &ev)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    record_manual_referee_pass(
+        &ws,
+        &thread,
+        &claim,
+        verdict,
+        form.reviewer.trim().to_string(),
+        notes,
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
     Ok(Redirect::to(&format!(
         "/t/{thread}/c/{claim}?msg=Referee%20verdict%20recorded"
     ))
