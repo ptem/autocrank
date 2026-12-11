@@ -2949,6 +2949,7 @@ pub async fn land_branch_into_workspace_with_options(
             let mut cur_hash: Option<String> = None;
             let mut cur_legacy: Option<String> = None;
             let mut cur_check_hashes: BTreeMap<String, String> = BTreeMap::new();
+            let mut cur_card_kind: Option<crate::model::CardKind> = None;
             if let Some(rest) = rel.strip_prefix(".evidence/")
                 && let Some((th, fname)) = rest.split_once('/')
                 && let Some(cid) = fname.strip_suffix(".json")
@@ -2959,6 +2960,7 @@ pub async fn land_branch_into_workspace_with_options(
                 cur_legacy = st.legacy_merkle_hash.clone();
                 if let (Some(td), Some(doc)) = (ws_p.threads.get(th), ws_p.card(th, cid)) {
                     cur_check_hashes = current_check_file_hashes(td, doc);
+                    cur_card_kind = Some(doc.frontmatter.kind);
                 }
             }
             match merge_evidence_3way(
@@ -2968,6 +2970,7 @@ pub async fn land_branch_into_workspace_with_options(
                 cur_hash.as_deref(),
                 cur_legacy.as_deref(),
                 &cur_check_hashes,
+                cur_card_kind,
             ) {
                 MergeOutcome::Clean(merged) => {
                     let abs = ws_root.join(rel);

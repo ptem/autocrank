@@ -1247,6 +1247,7 @@ fn compose_prompt_with_corpus(
         }
 
         let ev_opt = thread.evidence.get(cid);
+        let mut shown_failing_receipts: Vec<&CheckReceipt> = Vec::new();
         if !claim.frontmatter.checks.is_empty() {
             out.push_str("### Bound checks & receipts\n");
             for spec in &claim.frontmatter.checks {
@@ -1295,18 +1296,25 @@ fn compose_prompt_with_corpus(
                                 "  ",
                             );
                         }
-                        if role == PromptRole::Context {
-                            if !rec.stderr_tail.trim().is_empty() {
-                                out.push_str(&format!(
-                                    "  stderr tail:\n  ```text\n  {}\n  ```\n",
-                                    rec.stderr_tail.trim().replace('\n', "\n  ")
+                        let show_tails = role == PromptRole::Context
+                            || (!rec.passed
+                                && matches!(
+                                    role,
+                                    PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify
                                 ));
+                        if show_tails {
+                            if !rec.passed {
+                                shown_failing_receipts.push(rec);
+                            }
+                            if !rec.stderr_tail.trim().is_empty() {
+                                let fenced = fence_markdown_block("text", rec.stderr_tail.trim())
+                                    .replace('\n', "\n  ");
+                                out.push_str(&format!("  stderr tail:\n  {fenced}\n"));
                             }
                             if !rec.passed && !rec.stdout_tail.trim().is_empty() {
-                                out.push_str(&format!(
-                                    "  stdout tail:\n  ```text\n  {}\n  ```\n",
-                                    rec.stdout_tail.trim().replace('\n', "\n  ")
-                                ));
+                                let fenced = fence_markdown_block("text", rec.stdout_tail.trim())
+                                    .replace('\n', "\n  ");
+                                out.push_str(&format!("  stdout tail:\n  {fenced}\n"));
                             }
                         }
                     }
@@ -1366,6 +1374,69 @@ fn compose_prompt_with_corpus(
                 }
             }
             out.push('\n');
+        }
+
+        // Inject preserved prior check failure history (counterexamples & errors) into dev/context
+        // roles ONLY (strictly omitted from blind Referee, Fidelity, and Scout prompts).
+        if let Some(ev) = ev_opt
+            && matches!(
+                role,
+                PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify | PromptRole::Context
+            )
+        {
+            let prior_failures: Vec<&CheckFailureEntry> = ev
+                .check_failure_history
+                .iter()
+                .rev()
+                .filter(|entry| {
+                    !shown_failing_receipts
+                        .iter()
+                        .any(|r| entry.matches_receipt(r))
+                })
+                .collect();
+            if !prior_failures.is_empty() {
+                out.push_str(&format!(
+                    "### Prior check failure history ({} recorded)\n",
+                    prior_failures.len()
+                ));
+                for entry in prior_failures.iter().take(5) {
+                    let stmt_lbl = match entry.statement_hash.as_deref() {
+                        Some(s) if s == st.statement_hash => "current stmt".to_string(),
+                        Some(s) => format!("prior stmt {}", &s[..7.min(s.len())]),
+                        None => "stmt unknown".to_string(),
+                    };
+                    let git_lbl = entry
+                        .git_sha
+                        .as_deref()
+                        .map(|g| format!(", git {}", &g[..7.min(g.len())]))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "- `{}` ({}, exit {}, {}, {}{})\n",
+                        entry.check_id,
+                        entry.kind.label(),
+                        entry.exit_code,
+                        entry.ran_at.format("%Y-%m-%d %H:%M UTC"),
+                        stmt_lbl,
+                        git_lbl
+                    ));
+                    if let Some(ref ax) = entry.lean_axioms {
+                        out.push_str(&format!("  Lean axioms: {ax:?}\n"));
+                    }
+                    if let Some(combined) =
+                        format_check_output_tails(&entry.stdout_tail, &entry.stderr_tail)
+                    {
+                        let fenced = fence_markdown_block("text", &combined).replace('\n', "\n  ");
+                        out.push_str(&format!("  {fenced}\n"));
+                    }
+                }
+                if prior_failures.len() > 5 {
+                    out.push_str(&format!(
+                        "- ... and {} earlier failure(s) preserved in `.evidence/`\n",
+                        prior_failures.len() - 5
+                    ));
+                }
+                out.push('\n');
+            }
         }
 
         // Inject prior referee bug report(s) into Fix/Develop/Falsify/Context prompts so revisions address all findings.
@@ -5795,6 +5866,92 @@ mod tests {
         assert!(
             !dev_prompt.contains("## Next unblocked frontier"),
             "targeted non-frontier Develop prompt should omit unrelated frontier list: {dev_prompt}"
+        );
+    }
+
+    #[test]
+    fn check_failure_history_is_visible_to_dev_context_and_strictly_hidden_from_blind_referee() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        crate::workspace::init_workspace(root, "chk-vis", "t1", VerificationMode::Hybrid).unwrap();
+        // Card with ZERO declared [[checks]] (simulating a previously removed failing check)
+        // plus a preserved check_failure_history entry!
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Revised Lemma\"\n+++\n\n## Statement\n\nFor all $n \\ge 5$, $P(n)$.\n\n## Proof\n\nComplete proof.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let mut ev = EvidenceFile::default();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let rec = CheckReceipt {
+            check_id: "removed_cx".into(),
+            kind: CheckKind::Falsification,
+            claim_hash: "H_OLD".into(),
+            file_hash: "F_OLD".into(),
+            passed: false,
+            exit_code: 1,
+            duration_ms: 9,
+            ran_at: t0,
+            stdout_tail: "```\nsecret counterexample n=4\n```".into(),
+            stderr_tail: String::new(),
+            lean_axioms: None,
+            lean_signature: None,
+        };
+        ev.record_check_receipt(
+            rec,
+            CardKind::Claim,
+            Some("S_OLD_HASH".into()),
+            Some("abc123456".into()),
+        );
+        ws0.save_evidence("t1", "c1", &ev).unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        // Blind Referee and Scout MUST NOT see check_failure_history!
+        let ref_prompt = compose_prompt(&ws, "t1", Some("c1"), PromptRole::Referee).unwrap();
+        assert!(
+            !ref_prompt.contains("secret counterexample n=4")
+                && !ref_prompt.contains("Prior check failure history"),
+            "blind referee leaked check_failure_history:\n{ref_prompt}"
+        );
+        let scout_prompt = compose_prompt(&ws, "t1", Some("c1"), PromptRole::Scout).unwrap();
+        assert!(
+            !scout_prompt.contains("secret counterexample n=4"),
+            "scout leaked check_failure_history:\n{scout_prompt}"
+        );
+
+        // Context, Fix, Develop, Falsify, and CLI `context` MUST all surface it (even when [[checks]] is empty),
+        // with dynamic 4-backtick fencing around embedded triple backticks!
+        for role in [
+            PromptRole::Context,
+            PromptRole::Fix,
+            PromptRole::Develop,
+            PromptRole::Falsify,
+        ] {
+            let p = compose_prompt(&ws, "t1", Some("c1"), role).unwrap();
+            assert!(
+                p.contains("Prior check failure history (1 recorded)"),
+                "role {role:?} missing failure history header:\n{p}"
+            );
+            assert!(
+                p.contains("secret counterexample n=4"),
+                "role {role:?} missing counterexample output:\n{p}"
+            );
+            assert!(
+                p.contains("````text"),
+                "role {role:?} must upgrade backtick fence when output contains ```:\n{p}"
+            );
+        }
+
+        let ctx_txt = crate::workspace::render_thread_context(&ws, "t1", Some("c1")).unwrap();
+        assert!(
+            ctx_txt.contains("#### Prior Check Failures (1)")
+                && ctx_txt.contains("secret counterexample n=4")
+                && ctx_txt.contains("prior stmt S_OLD_H"),
+            "context output missing preserved check failure:\n{ctx_txt}"
         );
     }
 }

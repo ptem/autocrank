@@ -6143,3 +6143,192 @@ async fn dead_end_cards_morphing_migration_merkle_referee_board_and_stats() {
             .any(|f| f.card == "main-thm" && f.reason == crate::merkle::FrontierReason::Broken)
     );
 }
+
+#[tokio::test]
+async fn workbench_check_failure_memory_empty_output_readonly_export_and_dead_end_capture() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    init_workspace(root, "wb-cx", "t1", VerificationMode::Hybrid).unwrap();
+    std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+    std::fs::write(root.join("threads/t1/checks/cx.sh"), "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Main Claim\"\n\n[[checks]]\nid = \"cx\"\nkind = \"falsification\"\npath = \"checks/cx.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $P(n)$.\n\n## Proof\n\nDraft.\n",
+    )
+    .unwrap();
+
+    let mk_router = |mode: AccessMode, csrf: &str| {
+        let st = Arc::new(AppState {
+            root: root.canonicalize().unwrap(),
+            mode,
+            csrf_token: csrf.into(),
+            allowed_hosts: vec!["127.0.0.1:8765".into()],
+            evidence_lock: AsyncMutex::new(()),
+            sync_lock: Arc::new(AsyncMutex::new(())),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            active_referees: Mutex::new(HashMap::new()),
+            swarm: Arc::new(crate::swarm::SwarmManager::new()),
+            last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
+        });
+        build_router(st)
+    };
+    let fetch_html = |router: axum::Router, uri: &'static str| async move {
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+
+    // 1. Clean card (unrun, zero failure history): zero history drawer and zero capture forms.
+    let csrf = "cx-csrf-token";
+    let app = mk_router(AccessMode::LocalEdit, csrf);
+    let html_clean = fetch_html(app.clone(), "/t/t1/c/c1").await;
+    assert!(!html_clean.contains("rr-check-failure-history"));
+    assert!(!html_clean.contains("rr-cx-capture"));
+
+    // 2. Failing check with EMPTY stdout/stderr still renders Output <details> + Log dead end form.
+    let ws1 = Workspace::load(root).unwrap();
+    let r_empty = crate::runners::run_bound_check(&ws1, "t1", "c1", "cx")
+        .await
+        .unwrap();
+    assert!(!r_empty.passed);
+    let html_fail = fetch_html(app.clone(), "/t/t1/c/c1").await;
+    assert!(
+        html_fail.contains("(no stdout/stderr captured)"),
+        "empty failing check must still render Output details"
+    );
+    assert!(
+        html_fail.contains("class=\"rr-cx-capture\""),
+        "empty failing check must still render Log dead end capture form"
+    );
+    // Active failing check must NOT be duplicated inside Prior check failures!
+    assert!(
+        !html_fail.contains("rr-check-failure-history"),
+        "currently displayed failing check must not duplicate in Prior check failures"
+    );
+
+    // 3. Record a second failure containing triple backticks, then pass the check:
+    // Prior check failures (2) renders collapsed with capture form in mutable mode.
+    std::fs::write(
+        root.join("threads/t1/checks/cx.sh"),
+        "#!/bin/sh\nprintf '```\\n## Notes\\ncx $n=4$\\n```\\n' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let ws2 = Workspace::load(root).unwrap();
+    let _ = crate::runners::run_bound_check(&ws2, "t1", "c1", "cx")
+        .await
+        .unwrap();
+    std::fs::write(
+        root.join("threads/t1/checks/cx.sh"),
+        "#!/bin/sh\necho 'all ok'\nexit 0\n",
+    )
+    .unwrap();
+    let ws3 = Workspace::load(root).unwrap();
+    let r_pass = crate::runners::run_bound_check(&ws3, "t1", "c1", "cx")
+        .await
+        .unwrap();
+    assert!(r_pass.passed);
+
+    let html_pass = fetch_html(app.clone(), "/t/t1/c/c1").await;
+    assert!(html_pass.contains("id=\"rr-check-failure-history\""));
+    assert!(html_pass.contains("Prior check failures (2)"));
+    assert!(html_pass.contains("class=\"rr-cx-capture\""));
+    assert!(html_pass.contains("cx $n=4$"));
+
+    // 4. Read-only mode and StaticExport show Prior check failures with ZERO POST forms!
+    let ro_app = mk_router(AccessMode::ReadOnly, "");
+    let html_ro = fetch_html(ro_app, "/t/t1/c/c1").await;
+    assert!(html_ro.contains("Prior check failures (2)"));
+    assert!(!html_ro.contains("rr-cx-capture"));
+    assert!(!html_ro.contains("<form"));
+
+    let export_dir = tmp.path().join("site");
+    crate::export::export_static_site(root, &export_dir, false).unwrap();
+    let exp_html = std::fs::read_to_string(export_dir.join("t/t1/c/c1/index.html")).unwrap();
+    assert!(exp_html.contains("Prior check failures (2)"));
+    assert!(!exp_html.contains("<form"));
+
+    // 5. Submitting a dynamically fenced obstruction containing triple backticks + CRLF to
+    // POST /t/t1/cards/new-dead-end creates a valid DEAD card with clean section splitting and 0 KaTeX errors.
+    let fenced_obs = format!(
+        "Check `cx` failed (exit 1).\r\n\r\n{}",
+        crate::model::fence_markdown_block("text", "```\r\n## Notes\r\ncx $unclosed_math\r\n```")
+    );
+    let pct_encode = |s: &str| -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    };
+    let body_form = format!(
+        "csrf={}&source_card=c1&relation=target&title=Counterexample+from+cx&approach=Tested&obstruction={}",
+        pct_encode(csrf),
+        pct_encode(&fenced_obs)
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/cards/new-dead-end")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body_form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let loc = resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        loc.starts_with("/t/t1/c/counterexample-from-cx"),
+        "loc={loc}"
+    );
+
+    let ws_after = Workspace::load(root).unwrap();
+    let dead_doc = ws_after.card("t1", "counterexample-from-cx").unwrap();
+    assert_eq!(dead_doc.frontmatter.kind, CardKind::DeadEnd);
+    assert_eq!(dead_doc.frontmatter.targets, vec!["c1".to_string()]);
+    assert!(dead_doc.proof_section.contains("````text"));
+    assert!(
+        !dead_doc.proof_section.contains('\r'),
+        "CRLF must be normalized on disk"
+    );
+    assert!(
+        dead_doc.proof_section.contains("## Notes") && dead_doc.raw_text.ends_with("## Notes\n\n"),
+        "embedded `## Notes` inside fenced obstruction must stay inside fenced Obstruction, not hijack trailing Notes"
+    );
+    let lint_issues = crate::markdown::lint_katex_markdown(&dead_doc.proof_section);
+    assert!(
+        lint_issues.is_empty(),
+        "fenced obstruction with unclosed `$` must not trigger KaTeX lint errors: {lint_issues:?}"
+    );
+}

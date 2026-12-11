@@ -1652,7 +1652,7 @@ async fn resolve_deferred_evidence(
                     }
                 };
 
-                let (cur_merkle, cur_legacy, cur_checks) =
+                let (cur_merkle, cur_legacy, cur_checks, cur_kind) =
                     extract_card_hashes_for_evidence(path, ws_post.as_ref(), eval_post.as_ref());
                 match merge_evidence_3way(
                     b.as_ref(),
@@ -1661,6 +1661,7 @@ async fn resolve_deferred_evidence(
                     cur_merkle.as_deref(),
                     cur_legacy.as_deref(),
                     &cur_checks,
+                    cur_kind,
                 ) {
                     MergeOutcome::Clean(merged) => {
                         if let Some(parent) = full.parent() {
@@ -1821,27 +1822,35 @@ fn extract_card_hashes_for_evidence(
     ev_path: &str,
     ws: Option<&Workspace>,
     eval: Option<&WorkspaceEvaluation>,
-) -> (Option<String>, Option<String>, BTreeMap<String, String>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    BTreeMap<String, String>,
+    Option<crate::model::CardKind>,
+) {
     let Some(rest) = ev_path.strip_prefix(".evidence/") else {
-        return (None, None, BTreeMap::new());
+        return (None, None, BTreeMap::new(), None);
     };
     let parts: Vec<&str> = rest.split('/').collect();
     if parts.len() != 2 || !parts[1].ends_with(".json") {
-        return (None, None, BTreeMap::new());
+        return (None, None, BTreeMap::new(), None);
     }
     let thread = parts[0];
     let card = parts[1].trim_end_matches(".json");
     let st_opt = eval.and_then(|e| e.card(thread, card));
     let merkle = st_opt.map(|st| st.merkle_hash.clone());
     let legacy = st_opt.and_then(|st| st.legacy_merkle_hash.clone());
-    let checks = ws
+    let (checks, card_kind) = ws
         .and_then(|w| {
             let td = w.threads.get(thread)?;
             let doc = td.claims.get(card)?;
-            Some(current_check_file_hashes(td, doc))
+            Some((
+                current_check_file_hashes(td, doc),
+                Some(doc.frontmatter.kind),
+            ))
         })
-        .unwrap_or_default();
-    (merkle, legacy, checks)
+        .unwrap_or_else(|| (BTreeMap::new(), None));
+    (merkle, legacy, checks, card_kind)
 }
 
 async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog) {

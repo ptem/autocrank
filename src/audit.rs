@@ -253,6 +253,17 @@ pub struct CheckKindCounts {
     pub stale_or_unrun: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditCheckFailureItem {
+    pub card: String,
+    pub check_id: String,
+    pub kind: String,
+    pub exit_code: i32,
+    pub ran_at: String,
+    pub same_statement: bool,
+    pub excerpt: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuditChecksSummary {
     pub formal: CheckKindCounts,
@@ -260,6 +271,10 @@ pub struct AuditChecksSummary {
     pub sanity: CheckKindCounts,
     pub claims_without_checks: Vec<String>,
     pub non_standard_lean_axioms: Vec<String>,
+    #[serde(default)]
+    pub recorded_failure_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub historical_failures: Vec<AuditCheckFailureItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1193,6 +1208,57 @@ pub fn build_audit_report(
             }
         }
 
+        // Preserve check failure / counterexample memory across all active cards (including
+        // definitions, examples, and prior claim failures on dead ends).
+        if let Some(ev) = ev_opt
+            && !ev.check_failure_history.is_empty()
+        {
+            checks_summary.recorded_failure_count += ev.check_failure_history.len();
+            for entry in ev.check_failure_history.iter().rev() {
+                let mut raw_excerpt = if !entry.stderr_tail.trim().is_empty() {
+                    entry.stderr_tail.trim().to_string()
+                } else if !entry.stdout_tail.trim().is_empty() {
+                    entry.stdout_tail.trim().to_string()
+                } else {
+                    String::new()
+                };
+                if let Some(ref axioms) = entry.lean_axioms {
+                    let non_std: Vec<&str> = axioms
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|a| !STANDARD_LEAN_AXIOMS.contains(a))
+                        .collect();
+                    if !non_std.is_empty() {
+                        let ax_note = format!("non-standard axioms: {}", non_std.join(", "));
+                        if raw_excerpt.is_empty() {
+                            raw_excerpt = ax_note;
+                        } else {
+                            raw_excerpt = format!("{ax_note}; {raw_excerpt}");
+                        }
+                    }
+                }
+                let sanitized = sanitize_audit_text(&ws.root, &raw_excerpt);
+                let single_line = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+                let excerpt = if single_line.is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    crate::model::truncate_finding_text(&single_line, 160)
+                };
+                checks_summary
+                    .historical_failures
+                    .push(AuditCheckFailureItem {
+                        card: key.to_string(),
+                        check_id: entry.check_id.clone(),
+                        kind: entry.kind.label().to_string(),
+                        exit_code: entry.exit_code,
+                        ran_at: entry.ran_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                        same_statement: entry.statement_hash.as_deref()
+                            == Some(st.statement_hash.as_str()),
+                        excerpt,
+                    });
+            }
+        }
+
         match doc.frontmatter.kind {
             CardKind::Definition => {
                 counts.active_definitions += 1;
@@ -1775,6 +1841,35 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
             ck.claims_without_checks.join("`, `")
         ));
     }
+    if ck.recorded_failure_count > 0 {
+        out.push_str(&format!(
+            "- **Recorded check failures / counterexamples ({}):**\n",
+            ck.recorded_failure_count
+        ));
+        for item in ck.historical_failures.iter().take(10) {
+            let stmt_tag = if item.same_statement {
+                "current stmt"
+            } else {
+                "prior stmt"
+            };
+            out.push_str(&format!(
+                "  - `{}` · `{}` ({}, exit {}, {}, {}): {}\n",
+                item.card,
+                item.check_id,
+                item.kind,
+                item.exit_code,
+                item.ran_at,
+                stmt_tag,
+                item.excerpt
+            ));
+        }
+        if ck.historical_failures.len() > 10 {
+            out.push_str(&format!(
+                "  - ... (+{} more in JSON)\n",
+                ck.historical_failures.len() - 10
+            ));
+        }
+    }
 
     out
 }
@@ -2216,5 +2311,76 @@ mod tests {
             !lines.iter().any(|l| l.contains("clean check")),
             "clean unchanged-hash H -> H (fidelity=equivalent) should be omitted: {lines:?}"
         );
+    }
+
+    #[test]
+    fn audit_report_records_sanitized_single_line_check_failure_history_across_card_kinds() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        init_workspace(root, "audit-cx", "t1", VerificationMode::Hybrid).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/ex1.md"),
+            "+++\ntitle = \"Worked Example\"\nkind = \"example\"\n+++\n\n## Example\n\nToy case.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let mut ev = EvidenceFile::default();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let abs_leak = format!(
+            "{}/threads/t1/checks/toy.py:42\n## Injected Heading\ncounterexample n=3",
+            root.display()
+        );
+        ev.record_check_receipt(
+            CheckReceipt {
+                check_id: "toy".into(),
+                kind: CheckKind::Falsification,
+                claim_hash: "H1".into(),
+                file_hash: "F1".into(),
+                passed: false,
+                exit_code: 1,
+                duration_ms: 4,
+                ran_at: t0,
+                stdout_tail: abs_leak,
+                stderr_tail: String::new(),
+                lean_axioms: Some(vec!["propext".into(), "sorryAx".into()]),
+                lean_signature: None,
+            },
+            CardKind::Example,
+            Some("OLD_STMT".into()),
+            None,
+        );
+        ws0.save_evidence("t1", "ex1", &ev).unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+        let drivers = crate::drivers::DriversFile::default();
+        let report = build_audit_report(&ws, &eval, &drivers, Some("t1")).unwrap();
+        assert_eq!(report.checks_summary.recorded_failure_count, 1);
+        assert_eq!(report.checks_summary.historical_failures.len(), 1);
+        let item = &report.checks_summary.historical_failures[0];
+        assert_eq!(item.card, "t1/ex1");
+        assert!(!item.same_statement);
+        assert!(
+            !item.excerpt.contains(&root.display().to_string()),
+            "workspace path leaked into audit excerpt: {}",
+            item.excerpt
+        );
+        assert!(
+            !item.excerpt.contains('\n'),
+            "multiline excerpt must be collapsed: {}",
+            item.excerpt
+        );
+        assert!(
+            item.excerpt.contains("sorryAx") && item.excerpt.contains("counterexample n=3"),
+            "expected axiom + stdout fallback in excerpt: {}",
+            item.excerpt
+        );
+
+        let md = render_audit_markdown(&report);
+        assert!(md.contains("Recorded check failures / counterexamples (1)"));
+        assert!(!md.contains("\n## Injected Heading"));
     }
 }

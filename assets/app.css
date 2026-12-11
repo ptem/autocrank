@@ -1678,6 +1678,39 @@ tr[id^="conv-"]:target {
   max-height: 180px;
   overflow: auto;
 }
+.rr-cx-item {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.rr-cx-item:first-of-type {
+  margin-top: 6px;
+  padding-top: 0;
+  border-top: 0;
+}
+.rr-cx-head {
+  font-size: 12px;
+  line-height: 1.4;
+}
+.rr-cx-capture {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.rr-cx-capture input[type="text"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--ctrl-h-sm);
+  font-size: 12px;
+  padding: 0 8px;
+}
+.rr-cx-capture button {
+  height: var(--ctrl-h-sm);
+  padding: 0 9px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
 .rr-verdict-head {
   display: flex;
   align-items: center;

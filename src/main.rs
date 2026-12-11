@@ -1301,6 +1301,17 @@ async fn main() -> Result<()> {
             let cook_worker = std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1");
             let mut any_failed = false;
             for cid in ids {
+                let prev_failing = if cook_worker {
+                    None
+                } else {
+                    ws.load_evidence(&thread, &claim)
+                        .checks
+                        .get(&cid)
+                        .filter(|p| {
+                            !p.passed && !is_dead_end_cx_witness(doc.frontmatter.kind, p.kind)
+                        })
+                        .cloned()
+                };
                 let rec = if cook_worker {
                     execute_bound_check(&ws, &thread, &claim, &cid).await?
                 } else {
@@ -1327,6 +1338,16 @@ async fn main() -> Result<()> {
                         ""
                     }
                 );
+                if let Some(ref prev) = prev_failing {
+                    let prev_e = CheckFailureEntry::from_receipt(prev, None, None);
+                    let cur_e = CheckFailureEntry::from_receipt(&rec, None, None);
+                    if rec.passed || !prev_e.same_failure_payload(&cur_e) {
+                        println!(
+                            "  (preserved prior failing receipt for `{}` in .evidence/ check_failure_history)",
+                            rec.check_id
+                        );
+                    }
+                }
                 if let Some(ref ax) = rec.lean_axioms {
                     println!("  Lean axioms: {ax:?}");
                 }
@@ -1337,6 +1358,11 @@ async fn main() -> Result<()> {
                     any_failed = true;
                     if !rec.stderr_tail.trim().is_empty() {
                         eprintln!("{}", rec.stderr_tail.trim());
+                    }
+                    if !cook_worker && rec.kind == CheckKind::Falsification {
+                        println!(
+                            "  Hint: counterexample saved in .evidence/ check_failure_history; to prune this approach, run: autocrank new-card {thread} \"<title>\" --kind dead_end --target {claim}"
+                        );
                     }
                 }
             }

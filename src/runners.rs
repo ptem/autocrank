@@ -1,6 +1,6 @@
-use crate::merkle::{evaluate_workspace, sha256_file};
+use crate::merkle::{compute_card_statement_hash, evaluate_workspace, sha256_file};
 use crate::model::*;
-use crate::workspace::{Workspace, safe_join};
+use crate::workspace::{Workspace, git_head_if_card_cone_clean, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::ffi::OsStr;
@@ -294,6 +294,17 @@ fn generate_lean_nonce() -> String {
     }
 }
 
+fn strip_lean_sentinels(stdout: &str, sig_sentinel: &str, ax_sentinel: &str) -> String {
+    stdout
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t != sig_sentinel && t != ax_sentinel
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Slice stdout strictly between `sig_sentinel` and `ax_sentinel` (for `#check`), and strictly
 /// after `ax_sentinel` (for `#print axioms`), so user `#eval IO.println` calls earlier in the
 /// `.lean` file cannot forge either signature or axiom lines.
@@ -308,7 +319,7 @@ fn slice_lean_sentinel_regions<'a>(
         .position(|l| l.trim() == sig_sentinel)
         .ok_or_else(|| {
             anyhow!(
-                "Lean stdout missing signature verification sentinel `{sig_sentinel}` (incomplete elaboration or stdout tampering)"
+                "Lean stdout missing signature verification sentinel (incomplete elaboration or stdout tampering)"
             )
         })?;
     let ax_rel = lines[sig_idx + 1..]
@@ -316,7 +327,7 @@ fn slice_lean_sentinel_regions<'a>(
         .position(|l| l.trim() == ax_sentinel)
         .ok_or_else(|| {
             anyhow!(
-                "Lean stdout missing axiom verification sentinel `{ax_sentinel}` (incomplete elaboration or stdout tampering)"
+                "Lean stdout missing axiom verification sentinel (incomplete elaboration or stdout tampering)"
             )
         })?;
     let ax_idx = sig_idx + 1 + ax_rel;
@@ -490,12 +501,32 @@ pub async fn run_bound_check(
     claim_id: &str,
     check_id: &str,
 ) -> Result<CheckReceipt> {
+    let (card_kind, statement_hash) = ws
+        .threads
+        .get(thread_slug)
+        .and_then(|t| t.claims.get(claim_id))
+        .map(|doc| {
+            (
+                doc.frontmatter.kind,
+                Some(compute_card_statement_hash(
+                    doc.frontmatter.kind,
+                    &doc.statement_section,
+                )),
+            )
+        })
+        .unwrap_or((CardKind::Claim, None));
+
     let receipt = execute_bound_check(ws, thread_slug, claim_id, check_id).await?;
+    let git_sha = if !receipt.passed && !is_dead_end_cx_witness(card_kind, receipt.kind) {
+        git_head_if_card_cone_clean(ws, thread_slug, claim_id)
+    } else {
+        None
+    };
 
     // Re-read fresh evidence from disk so running multiple bound checks on the same claim
     // sequentially on one Workspace handle never clobbers earlier check receipts.
     let mut ev = ws.load_evidence(thread_slug, claim_id);
-    ev.checks.insert(receipt.check_id.clone(), receipt.clone());
+    ev.record_check_receipt(receipt.clone(), card_kind, statement_hash, git_sha);
     ws.save_evidence(thread_slug, claim_id, &ev)?;
     Ok(receipt)
 }
@@ -625,8 +656,9 @@ async fn run_lean_formal_check(
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
+    let clean_stdout = strip_lean_sentinels(&stdout, &sig_sentinel, &ax_sentinel);
     if code != 0 {
-        return Ok((false, code, stdout, stderr, None, None));
+        return Ok((false, code, clean_stdout, stderr, None, None));
     }
 
     let (sig_region, ax_region) =
@@ -636,7 +668,7 @@ async fn run_lean_formal_check(
                 return Ok((
                     false,
                     3,
-                    stdout,
+                    clean_stdout,
                     format!("{stderr}\n[autocrank] {e}"),
                     None,
                     None,
@@ -651,7 +683,7 @@ async fn run_lean_formal_check(
             return Ok((
                 false,
                 3,
-                stdout,
+                clean_stdout,
                 format!("{stderr}\n[autocrank] {e}"),
                 None,
                 sig,
@@ -660,7 +692,7 @@ async fn run_lean_formal_check(
     };
 
     if !valid {
-        return Ok((false, 2, stdout, stderr, Some(axioms), sig));
+        return Ok((false, 2, clean_stdout, stderr, Some(axioms), sig));
     }
 
     // Optional independent fresh-environment kernel replay via `leanchecker --fresh <module>`.
@@ -669,7 +701,7 @@ async fn run_lean_formal_check(
             return Ok((
                 false,
                 4,
-                stdout,
+                clean_stdout,
                 format!(
                     "{stderr}\n[autocrank] `fresh_checker = true` requires `module` to be set on formal_proof check `{}`",
                     spec.id
@@ -694,7 +726,7 @@ async fn run_lean_formal_check(
                 return Ok((
                     false,
                     5,
-                    stdout,
+                    clean_stdout,
                     format!(
                         "{stderr}\n[autocrank] failed to spawn `{lc_bin} {}`: {e} (install `leanchecker` or disable `fresh_checker`)",
                         lc_args.join(" ")
@@ -710,7 +742,7 @@ async fn run_lean_formal_check(
             return Ok((
                 false,
                 lc_out.status.code().unwrap_or(5),
-                format!("{stdout}\n{lc_stdout}"),
+                format!("{clean_stdout}\n{lc_stdout}"),
                 format!(
                     "{stderr}\n[autocrank] `leanchecker --fresh {module}` failed:\n{lc_stderr}"
                 ),
@@ -719,11 +751,11 @@ async fn run_lean_formal_check(
             ));
         }
         let combined_out =
-            format!("{stdout}\n[autocrank] leanchecker --fresh {module}: OK\n{lc_stdout}");
+            format!("{clean_stdout}\n[autocrank] leanchecker --fresh {module}: OK\n{lc_stdout}");
         return Ok((true, 0, combined_out, stderr, Some(axioms), sig));
     }
 
-    Ok((true, 0, stdout, stderr, Some(axioms), sig))
+    Ok((true, 0, clean_stdout, stderr, Some(axioms), sig))
 }
 
 /// Opt-in LaTeX / Typst compilation to PDF (strictly confined to workspace; `-no-shell-escape`).
@@ -1098,5 +1130,107 @@ Formal.
             calls.contains("LAKE_ARGS: build Main"),
             "absolute-path lake must still invoke `lake build Main`, got:\n{calls}"
         );
+        // Lean sentinel stripping: neither sorryAx failure output nor missing-sentinel errors leak random nonces.
+        assert!(
+            !r_forge.stdout_tail.contains("__AUTOCRANK_SIG_")
+                && !r_forge.stdout_tail.contains("__AUTOCRANK_AXIOMS_"),
+            "Lean sentinel lines must be stripped from stdout_tail: {}",
+            r_forge.stdout_tail
+        );
+        let miss_err = slice_lean_sentinel_regions(
+            "plain lean output",
+            "__AUTOCRANK_SIG_deadbeef__",
+            "__AUTOCRANK_AXIOMS_deadbeef__",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !miss_err.contains("deadbeef"),
+            "error leaked random nonce: {miss_err}"
+        );
+    }
+
+    #[test]
+    fn run_bound_check_preserves_failure_history_across_fix_and_skips_dead_end_cx() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        crate::workspace::init_workspace(root, "chk-mem", "t1", VerificationMode::Hybrid).unwrap();
+        std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+
+        let chk_path = root.join("threads/t1/checks/cx.sh");
+        std::fs::write(
+            &chk_path,
+            "#!/bin/sh\necho 'counterexample n=4' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n\n[[checks]]\nid = \"cx\"\nkind = \"falsification\"\npath = \"checks/cx.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $P(n)$.\n\n## Proof\n\nDraft.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/d1.md"),
+            "+++\ntitle = \"Dead Branch\"\nkind = \"dead_end\"\ntargets = [\"c1\"]\n\n[[checks]]\nid = \"cx\"\nkind = \"falsification\"\npath = \"checks/cx.sh\"\nrunner = \"sh\"\n+++\n\n## Approach\n\nTry $n=4$.\n\n## Obstruction\n\nFails.\n",
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ws1 = Workspace::load(root).unwrap();
+        let r1 = rt
+            .block_on(run_bound_check(&ws1, "t1", "c1", "cx"))
+            .unwrap();
+        assert!(!r1.passed);
+        // Re-running unchanged failure deduplicates cleanly to 1 history entry.
+        let r1b = rt
+            .block_on(run_bound_check(&ws1, "t1", "c1", "cx"))
+            .unwrap();
+        assert!(!r1b.passed);
+        let ev1 = Workspace::load(root).unwrap().load_evidence("t1", "c1");
+        assert_eq!(ev1.check_failure_history.len(), 1);
+        assert!(ev1.check_failure_history[0].statement_hash.is_some());
+        assert_eq!(
+            ev1.check_failure_history[0].stderr_tail,
+            "counterexample n=4"
+        );
+
+        // Strengthen statement and fix check to pass: earlier counterexample stays preserved!
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n\n[[checks]]\nid = \"cx\"\nkind = \"falsification\"\npath = \"checks/cx.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor all $n \\ge 5$, $P(n)$.\n\n## Proof\n\nRevised.\n",
+        )
+        .unwrap();
+        std::fs::write(&chk_path, "#!/bin/sh\necho 'all n>=5 ok'\nexit 0\n").unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let r2 = rt
+            .block_on(run_bound_check(&ws2, "t1", "c1", "cx"))
+            .unwrap();
+        assert!(r2.passed);
+        let ev2 = Workspace::load(root).unwrap().load_evidence("t1", "c1");
+        assert!(ev2.checks["cx"].passed);
+        assert_eq!(ev2.check_failure_history.len(), 1);
+        assert_eq!(
+            ev2.check_failure_history[0].stderr_tail,
+            "counterexample n=4"
+        );
+        assert_ne!(
+            ev2.check_failure_history[0].statement_hash.as_deref(),
+            Some(
+                crate::merkle::compute_card_statement_hash(
+                    CardKind::Claim,
+                    &ws2.threads["t1"].claims["c1"].statement_section
+                )
+                .as_str()
+            )
+        );
+
+        // Dead-end CX WITNESS check does not populate check_failure_history.
+        std::fs::write(&chk_path, "#!/bin/sh\necho 'witness' >&2\nexit 1\n").unwrap();
+        let ws3 = Workspace::load(root).unwrap();
+        let rd = rt
+            .block_on(run_bound_check(&ws3, "t1", "d1", "cx"))
+            .unwrap();
+        assert!(!rd.passed);
+        let ev_dead = Workspace::load(root).unwrap().load_evidence("t1", "d1");
+        assert!(ev_dead.check_failure_history.is_empty());
     }
 }

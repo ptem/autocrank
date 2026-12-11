@@ -888,7 +888,51 @@ pub fn render_claim_panes(
     }
 
     // Tab 1: Audit (Bound checks + Referee & sign-off + Lifecycle)
+    let make_dead_end_capture_form = |check_id: &str,
+                                      exit_code: i32,
+                                      stmt_tag: &str,
+                                      output_opt: Option<&str>,
+                                      axioms_opt: Option<&[String]>|
+     -> String {
+        if mode.is_read_only() || doc.frontmatter.kind == CardKind::DeadEnd {
+            return String::new();
+        }
+        let default_title = format!("Counterexample from {check_id}");
+        let approach = format!("Tested statement ({stmt_tag}) with bound check `{check_id}`.");
+        let obstruction = match output_opt {
+            Some(txt) if !txt.trim().is_empty() => format!(
+                "Check `{check_id}` failed (exit {exit_code}).\n\n{}",
+                fence_markdown_block("text", txt)
+            ),
+            _ => match axioms_opt {
+                Some(ax) if !ax.is_empty() => format!(
+                    "Check `{check_id}` failed (exit {exit_code}; axioms: `{}`).",
+                    ax.join(", ")
+                ),
+                _ => format!(
+                    "Check `{check_id}` failed (exit {exit_code}; no stdout/stderr captured)."
+                ),
+            },
+        };
+        format!(
+            r#"<form method="post" action="/t/{slug}/cards/new-dead-end" class="rr-cx-capture">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="source_card" value="{cid}" />
+  <input type="hidden" name="relation" value="target" />
+  <input type="hidden" name="approach" value="{approach}" />
+  <input type="hidden" name="obstruction" value="{obstruction}" />
+  <input type="text" name="title" value="{default_title}" aria-label="Dead-end title" required />
+  <button type="submit">Log dead end</button>
+</form>"#,
+            csrf = escape_html(csrf_token),
+            approach = escape_html(&approach),
+            obstruction = escape_html(&obstruction),
+            default_title = escape_html(&default_title),
+        )
+    };
+
     let mut checks_html = String::new();
+    let mut shown_failing_receipts: Vec<&CheckReceipt> = Vec::new();
     for ch in &doc.frontmatter.checks {
         let rec = ev.and_then(|e| e.checks.get(&ch.id));
         let kind_label = match ch.kind {
@@ -963,23 +1007,46 @@ pub fn render_claim_panes(
             })
             .unwrap_or_default();
         let tail_block = rec
-            .filter(|r| !r.stdout_tail.trim().is_empty() || !r.stderr_tail.trim().is_empty())
-            .map(|r| {
-                let txt = if r.stderr_tail.trim().is_empty() {
-                    r.stdout_tail.trim().to_string()
-                } else {
-                    format!(
-                        "{}\n--- stderr ---\n{}",
-                        r.stdout_tail.trim(),
-                        r.stderr_tail.trim()
-                    )
+            .and_then(|r| {
+                let out_opt = format_check_output_tails(&r.stdout_tail, &r.stderr_tail);
+                let is_non_cx_fail =
+                    !r.passed && !is_dead_end_cx_witness(doc.frontmatter.kind, r.kind);
+                if is_non_cx_fail {
+                    shown_failing_receipts.push(r);
+                }
+                let show_capture = is_non_cx_fail
+                    && !mode.is_read_only()
+                    && doc.frontmatter.kind != CardKind::DeadEnd;
+                if out_opt.is_none() && !show_capture {
+                    return None;
+                }
+                let body_html = match out_opt.as_deref() {
+                    Some(txt) => format!(r#"<pre class="rr-code-pre">{}</pre>"#, escape_html(txt)),
+                    None => {
+                        r#"<div class="small muted" style="margin-top:6px">(no stdout/stderr captured)</div>"#
+                            .to_string()
+                    }
                 };
-                format!(
-                    r#"<details class="rr-subform"><summary class="small muted">Output (exit {}, {}ms)</summary><pre class="rr-code-pre">{}</pre></details>"#,
-                    r.exit_code,
-                    r.duration_ms,
-                    escape_html(&txt)
-                )
+                let capture_html = if show_capture {
+                    let stmt_tag = if is_check_receipt_current_for_state(td, ch, r, st) {
+                        "current stmt"
+                    } else {
+                        "prior/stale check"
+                    };
+                    make_dead_end_capture_form(
+                        &r.check_id,
+                        r.exit_code,
+                        stmt_tag,
+                        out_opt.as_deref(),
+                        r.lean_axioms.as_deref(),
+                    )
+                } else {
+                    String::new()
+                };
+                Some(format!(
+                    r#"<details class="rr-subform"><summary class="small muted">Output (exit {}, {}ms)</summary>{body_html}{capture_html}</details>"#,
+                    r.exit_code, r.duration_ms
+                ))
             })
             .unwrap_or_default();
 
@@ -1003,6 +1070,90 @@ pub fn render_claim_panes(
     }
     if checks_html.is_empty() {
         checks_html.push_str(r#"<div class="small muted">No checks bound in frontmatter.</div>"#);
+    }
+
+    if let Some(ev_doc) = ev {
+        const MAX_WB_CHECK_FAILURES: usize = 20;
+        let prior_failures: Vec<&CheckFailureEntry> = ev_doc
+            .check_failure_history
+            .iter()
+            .rev()
+            .filter(|entry| {
+                !shown_failing_receipts
+                    .iter()
+                    .any(|r| entry.matches_receipt(r))
+            })
+            .collect();
+        if !prior_failures.is_empty() {
+            let mut hist_items = String::new();
+            for entry in prior_failures.iter().take(MAX_WB_CHECK_FAILURES) {
+                let stmt_lbl = match entry.statement_hash.as_deref() {
+                    Some(s) if s == st.statement_hash => "current stmt".to_string(),
+                    Some(s) => format!("prior stmt {}", &s[..7.min(s.len())]),
+                    None => "stmt unknown".to_string(),
+                };
+                let git_lbl = entry
+                    .git_sha
+                    .as_deref()
+                    .map(|g| format!(" &middot; git {}", escape_html(&g[..7.min(g.len())])))
+                    .unwrap_or_default();
+                let ax_html = entry
+                    .lean_axioms
+                    .as_ref()
+                    .map(|ax| {
+                        let disp = if ax.is_empty() {
+                            "none".to_string()
+                        } else {
+                            ax.join(", ")
+                        };
+                        format!(
+                            r#"<div class="rr-check-path">Axioms: <code>{}</code></div>"#,
+                            escape_html(&disp)
+                        )
+                    })
+                    .unwrap_or_default();
+                let out_opt = format_check_output_tails(&entry.stdout_tail, &entry.stderr_tail);
+                let pre_html = match out_opt.as_deref() {
+                    Some(txt) => format!(r#"<pre class="rr-code-pre">{}</pre>"#, escape_html(txt)),
+                    None => {
+                        r#"<div class="small muted" style="margin-top:4px">(no stdout/stderr captured)</div>"#
+                            .to_string()
+                    }
+                };
+                let capture_html = make_dead_end_capture_form(
+                    &entry.check_id,
+                    entry.exit_code,
+                    &stmt_lbl,
+                    out_opt.as_deref(),
+                    entry.lean_axioms.as_deref(),
+                );
+                hist_items.push_str(&format!(
+                    r#"<div class="rr-cx-item">
+  <div class="rr-cx-head"><strong><code>{cid_e}</code></strong> <span class="small muted">({kind} &middot; exit {exit} &middot; {ran_at} &middot; {stmt}{git})</span></div>
+  {ax_html}{pre_html}{capture_html}
+</div>"#,
+                    cid_e = escape_html(&entry.check_id),
+                    kind = escape_html(entry.kind.label()),
+                    exit = entry.exit_code,
+                    ran_at = escape_html(&entry.ran_at.format("%Y-%m-%d %H:%M UTC").to_string()),
+                    stmt = escape_html(&stmt_lbl),
+                    git = git_lbl,
+                ));
+            }
+            if prior_failures.len() > MAX_WB_CHECK_FAILURES {
+                hist_items.push_str(&format!(
+                    r#"<div class="small muted" style="margin-top:6px">Showing newest {MAX_WB_CHECK_FAILURES} of {} recorded failures (full history in <code>.evidence/</code>).</div>"#,
+                    prior_failures.len()
+                ));
+            }
+            checks_html.push_str(&format!(
+                r#"<details class="rr-subform" id="rr-check-failure-history">
+  <summary class="small muted">Prior check failures ({})</summary>
+  {hist_items}
+</details>"#,
+                prior_failures.len()
+            ));
+        }
     }
 
     let mut ref_html = String::new();

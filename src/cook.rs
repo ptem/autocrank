@@ -2652,6 +2652,55 @@ pub async fn detect_unauthorized_evidence_tampering(
                     "Unauthorized change to human-only `statement_history` actions in `{rel}`"
                 ));
             }
+            let erased_check_failure = base_ev.check_failure_history.iter().any(|be| {
+                !branch_ev
+                    .check_failure_history
+                    .iter()
+                    .any(|ce| ce.same_failure_payload(be))
+            });
+            if erased_check_failure {
+                findings.push(format!(
+                    "Unauthorized removal of `check_failure_history` entries in `{rel}`"
+                ));
+            }
+            if base_ev.checks.values().any(|r| !r.passed) {
+                let resolved_base_kind = match rest
+                    .strip_suffix(".json")
+                    .and_then(|s| s.split_once('/'))
+                    .map(|(th, cid)| format!("threads/{th}/cards/{cid}.md"))
+                {
+                    Some(card_rel) => {
+                        run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{card_rel}")])
+                            .await
+                            .ok()
+                            .and_then(|raw| crate::workspace::split_frontmatter(&raw).ok())
+                            .map(|(fm, _)| fm.kind)
+                    }
+                    None => None,
+                };
+                for (cid, base_rec) in &base_ev.checks {
+                    if base_rec.passed
+                        || resolved_base_kind
+                            .is_some_and(|k| crate::model::is_dead_end_cx_witness(k, base_rec.kind))
+                    {
+                        continue;
+                    }
+                    let base_entry = CheckFailureEntry::from_receipt(base_rec, None, None);
+                    let kept_in_checks = branch_ev
+                        .checks
+                        .get(cid)
+                        .is_some_and(|br| !br.passed && base_entry.matches_receipt(br));
+                    let kept_in_history = branch_ev
+                        .check_failure_history
+                        .iter()
+                        .any(|e| e.matches_receipt(base_rec));
+                    if !kept_in_checks && !kept_in_history {
+                        findings.push(format!(
+                            "Unauthorized removal of failing check receipt `{cid}` in `{rel}` without preserving it in `check_failure_history`"
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -4227,6 +4276,137 @@ mod tests {
                 .any(|e| e.action == StatementAction::AcceptedRevision),
             "expected AcceptedRevision entry in statement_history: {:?}",
             ev_post.statement_history
+        );
+    }
+
+    #[test]
+    fn detect_unauthorized_evidence_tampering_blocks_check_failure_erasure_and_legacy_wipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        crate::workspace::init_workspace(root, "cook-tamper-chk", "t1", VerificationMode::Hybrid)
+            .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\n$P$.\n\n## Proof\n\nDraft.\n",
+        )
+        .unwrap();
+
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mk_chk = |passed: bool, err: &str, ran_at: chrono::DateTime<Utc>| CheckReceipt {
+            check_id: "cx".into(),
+            kind: CheckKind::Falsification,
+            claim_hash: "H1".into(),
+            file_hash: "F1".into(),
+            passed,
+            exit_code: if passed { 0 } else { 1 },
+            duration_ms: 5,
+            ran_at,
+            stdout_tail: String::new(),
+            stderr_tail: err.into(),
+            lean_axioms: None,
+            lean_signature: None,
+        };
+
+        // Base commit has a legacy failing receipt (checks["cx"].passed = false, empty history).
+        let ws0 = Workspace::load(root).unwrap();
+        let mut base_ev = EvidenceFile::default();
+        base_ev
+            .checks
+            .insert("cx".into(), mk_chk(false, "counterexample n=4", t0));
+        ws0.save_evidence("t1", "c1", &base_ev).unwrap();
+
+        let git_sync = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_sync(root, &["init", "-b", "main"]);
+        git_sync(root, &["config", "user.name", "Test"]);
+        git_sync(root, &["config", "user.email", "test@example.com"]);
+        git_sync(root, &["add", "."]);
+        git_sync(root, &["commit", "-m", "base legacy failure"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // Branch 1: rogue worker overwrites checks["cx"] with PASS without preserving history -> BLOCKED!
+        git_sync(root, &["checkout", "-b", "cook/t1/wipe"]);
+        let mut wiped = EvidenceFile::default();
+        wiped.checks.insert(
+            "cx".into(),
+            mk_chk(true, "", t0 + chrono::Duration::seconds(10)),
+        );
+        ws0.save_evidence("t1", "c1", &wiped).unwrap();
+        git_sync(root, &["add", ".evidence"]);
+        git_sync(root, &["commit", "-m", "rogue wipe"]);
+        let f_wipe = rt
+            .block_on(detect_unauthorized_evidence_tampering(
+                root,
+                "main",
+                "cook/t1/wipe",
+            ))
+            .unwrap();
+        assert!(
+            f_wipe
+                .iter()
+                .any(|m| m.contains("without preserving it in `check_failure_history`")),
+            "expected legacy wipe to be caught: {f_wipe:?}"
+        );
+
+        // Branch 2: legitimate record_check_receipt preserves base failure in history -> ALLOWED!
+        git_sync(root, &["checkout", "main"]);
+        git_sync(root, &["checkout", "-b", "cook/t1/legit"]);
+        let mut legit = base_ev.clone();
+        legit.record_check_receipt(
+            mk_chk(true, "", t0 + chrono::Duration::seconds(20)),
+            CardKind::Claim,
+            Some("S2".into()),
+            None,
+        );
+        ws0.save_evidence("t1", "c1", &legit).unwrap();
+        git_sync(root, &["add", ".evidence"]);
+        git_sync(root, &["commit", "-m", "legit pass preserving failure"]);
+        let f_legit = rt
+            .block_on(detect_unauthorized_evidence_tampering(
+                root,
+                "main",
+                "cook/t1/legit",
+            ))
+            .unwrap();
+        assert!(
+            f_legit.is_empty(),
+            "legitimate preserved pass should have zero findings: {f_legit:?}"
+        );
+
+        // Branch 3 (based on cook/t1/legit): erasing check_failure_history -> BLOCKED!
+        git_sync(root, &["checkout", "-b", "cook/t1/erase-hist"]);
+        let mut erased = legit.clone();
+        erased.check_failure_history.clear();
+        ws0.save_evidence("t1", "c1", &erased).unwrap();
+        git_sync(root, &["add", ".evidence"]);
+        git_sync(root, &["commit", "-m", "erase history"]);
+        let f_erase = rt
+            .block_on(detect_unauthorized_evidence_tampering(
+                root,
+                "cook/t1/legit",
+                "cook/t1/erase-hist",
+            ))
+            .unwrap();
+        assert!(
+            f_erase
+                .iter()
+                .any(|m| m.contains("Unauthorized removal of `check_failure_history`")),
+            "expected history erasure to be caught: {f_erase:?}"
         );
     }
 }

@@ -866,7 +866,7 @@ fn extract_labeled_section(raw: &str, prefix_lower: &str) -> Option<String> {
     }
 }
 
-fn truncate_finding_text(input: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_finding_text(input: &str, max_chars: usize) -> String {
     let collapsed: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
     let chars: Vec<char> = collapsed.chars().collect();
     if chars.len() <= max_chars || max_chars < 4 {
@@ -1032,6 +1032,171 @@ impl StatementHistoryEntry {
     }
 }
 
+pub const CHECK_FAILURE_TAIL_BYTES: usize = 1200;
+
+/// True when a check on `card_kind` is an expected counterexample witness (`CX WITNESS`)
+/// rather than a failing claim/definition/example check.
+pub fn is_dead_end_cx_witness(card_kind: CardKind, check_kind: CheckKind) -> bool {
+    card_kind == CardKind::DeadEnd && check_kind == CheckKind::Falsification
+}
+
+/// Trim whitespace and keep at most the trailing `max_bytes` bytes on a UTF-8 char boundary.
+pub fn tail_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut start = trimmed.len() - max_bytes;
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &trimmed[start..])
+}
+
+/// Combine non-empty check stdout/stderr streams cleanly without leading separator artifacts.
+pub fn format_check_output_tails(stdout_tail: &str, stderr_tail: &str) -> Option<String> {
+    let out = stdout_tail.trim();
+    let err = stderr_tail.trim();
+    match (out.is_empty(), err.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(out.to_string()),
+        (true, false) => Some(err.to_string()),
+        (false, false) => Some(format!("{out}\n--- stderr ---\n{err}")),
+    }
+}
+
+/// Wrap `body` in a CommonMark backtick fence guaranteed to be strictly longer than any
+/// consecutive backtick run inside `body`, normalizing `\r\n` to `\n`.
+pub fn fence_markdown_block(lang: &str, body: &str) -> String {
+    let norm = body.replace("\r\n", "\n");
+    let trimmed = norm.trim_end_matches('\n');
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in trimmed.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run.max(2) + 1);
+    if trimmed.is_empty() {
+        format!("{fence}{lang}\n{fence}")
+    } else {
+        format!("{fence}{lang}\n{trimmed}\n{fence}")
+    }
+}
+
+/// Compact append-only record of a failing check run (counterexample, sanity failure, or Lean
+/// error) preserved in `.evidence/<t>/<c>.json` so re-running a check never silently erases the
+/// failure that motivated a hypothesis or proof change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFailureEntry {
+    pub check_id: String,
+    pub kind: CheckKind,
+    pub claim_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_hash: Option<String>,
+    pub file_hash: String,
+    pub exit_code: i32,
+    pub ran_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stdout_tail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stderr_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lean_axioms: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+}
+
+impl CheckFailureEntry {
+    pub fn from_receipt(
+        rec: &CheckReceipt,
+        statement_hash: Option<String>,
+        git_sha: Option<String>,
+    ) -> Self {
+        Self {
+            check_id: rec.check_id.clone(),
+            kind: rec.kind,
+            claim_hash: rec.claim_hash.clone(),
+            statement_hash,
+            file_hash: rec.file_hash.clone(),
+            exit_code: rec.exit_code,
+            ran_at: rec.ran_at,
+            stdout_tail: tail_utf8_bytes(&rec.stdout_tail, CHECK_FAILURE_TAIL_BYTES),
+            stderr_tail: tail_utf8_bytes(&rec.stderr_tail, CHECK_FAILURE_TAIL_BYTES),
+            lean_axioms: rec.lean_axioms.clone(),
+            git_sha,
+        }
+    }
+
+    pub fn same_failure_payload(&self, other: &Self) -> bool {
+        self.check_id == other.check_id
+            && self.kind == other.kind
+            && self.claim_hash == other.claim_hash
+            && self.file_hash == other.file_hash
+            && self.exit_code == other.exit_code
+            && self.stdout_tail == other.stdout_tail
+            && self.stderr_tail == other.stderr_tail
+            && self.lean_axioms == other.lean_axioms
+    }
+
+    /// True if this entry represents the same failing run as `rec`, tolerating `claim_hash`
+    /// rewriting performed by `restamp_legacy_receipts` when every non-hash run field (including
+    /// `ran_at`) matches identically.
+    pub fn matches_receipt(&self, rec: &CheckReceipt) -> bool {
+        let cand = Self::from_receipt(rec, None, None);
+        if self.same_failure_payload(&cand) {
+            return true;
+        }
+        self.check_id == cand.check_id
+            && self.kind == cand.kind
+            && self.file_hash == cand.file_hash
+            && self.exit_code == cand.exit_code
+            && self.ran_at == cand.ran_at
+            && self.stdout_tail == cand.stdout_tail
+            && self.stderr_tail == cand.stderr_tail
+            && self.lean_axioms == cand.lean_axioms
+    }
+
+    fn cmp_payload_key(&self, other: &Self) -> std::cmp::Ordering {
+        self.check_id
+            .cmp(&other.check_id)
+            .then_with(|| self.kind.label().cmp(other.kind.label()))
+            .then_with(|| self.claim_hash.cmp(&other.claim_hash))
+            .then_with(|| self.file_hash.cmp(&other.file_hash))
+            .then_with(|| self.exit_code.cmp(&other.exit_code))
+            .then_with(|| self.stdout_tail.cmp(&other.stdout_tail))
+            .then_with(|| self.stderr_tail.cmp(&other.stderr_tail))
+            .then_with(|| self.lean_axioms.cmp(&other.lean_axioms))
+    }
+
+    pub fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
+        self.ran_at
+            .cmp(&other.ran_at)
+            .then_with(|| self.cmp_payload_key(other))
+            .then_with(|| self.statement_hash.cmp(&other.statement_hash))
+            .then_with(|| self.git_sha.cmp(&other.git_sha))
+    }
+}
+
+pub fn sort_and_dedup_check_failure_history(entries: &mut Vec<CheckFailureEntry>) {
+    // Group identical failure payloads together first, ordering the preferred survivor
+    // (present statement_hash, present git_sha, earliest ran_at) first within each group.
+    entries.sort_by(|a, b| {
+        a.cmp_payload_key(b)
+            .then_with(|| a.statement_hash.is_none().cmp(&b.statement_hash.is_none()))
+            .then_with(|| a.git_sha.is_none().cmp(&b.git_sha.is_none()))
+            .then_with(|| a.cmp_total(b))
+    });
+    entries.dedup_by(|later, earlier| earlier.same_failure_payload(later));
+    entries.sort_by(CheckFailureEntry::cmp_total);
+}
+
 pub fn sort_and_dedup_referee_history(entries: &mut Vec<RefereeHistoryEntry>) {
     entries.retain(|e| !e.is_precheck());
     entries.sort_by(RefereeHistoryEntry::cmp_total);
@@ -1045,6 +1210,7 @@ pub fn sort_and_dedup_statement_history(entries: &mut Vec<StatementHistoryEntry>
 
 const KNOWN_EVIDENCE_KEYS: &[&str] = &[
     "checks",
+    "check_failure_history",
     "referee",
     "referee_passes",
     "referee_history",
@@ -1057,6 +1223,10 @@ const KNOWN_EVIDENCE_KEYS: &[&str] = &[
 pub struct EvidenceFile {
     #[serde(default)]
     pub checks: BTreeMap<String, CheckReceipt>,
+    /// Append-only compact history of failing check runs (counterexamples, sanity failures, Lean
+    /// errors) preserved across re-runs so overwritten failures are never lost silently.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_failure_history: Vec<CheckFailureEntry>,
     #[serde(default)]
     pub referee: Option<RefereeRecord>,
     /// Independent blind-referee passes recorded on the same `claim_hash` (e.g. second opinions
@@ -1090,6 +1260,8 @@ impl<'de> Deserialize<'de> for EvidenceFile {
             #[serde(default)]
             checks: BTreeMap<String, CheckReceipt>,
             #[serde(default)]
+            check_failure_history: Vec<CheckFailureEntry>,
+            #[serde(default)]
             referee: Option<RefereeRecord>,
             #[serde(default)]
             referee_passes: Vec<RefereeRecord>,
@@ -1122,6 +1294,7 @@ impl<'de> Deserialize<'de> for EvidenceFile {
             .map_err(serde::de::Error::custom)?;
         Ok(EvidenceFile {
             checks: raw.checks,
+            check_failure_history: raw.check_failure_history,
             referee: raw.referee,
             referee_passes: raw.referee_passes,
             referee_history: raw.referee_history,
@@ -1226,6 +1399,49 @@ impl EvidenceFile {
     pub fn append_statement_history(&mut self, entry: StatementHistoryEntry) {
         self.statement_history.push(entry);
         sort_and_dedup_statement_history(&mut self.statement_history);
+    }
+
+    /// Persist a new `CheckReceipt` while preserving any overwritten or newly recorded non-`CX WITNESS`
+    /// failing run in `check_failure_history` (restamp-aware and payload-deduplicated).
+    /// Returns `true` when an existing failing non-`CX WITNESS` receipt for the same `check_id`
+    /// was overwritten by a distinct run.
+    pub fn record_check_receipt(
+        &mut self,
+        receipt: CheckReceipt,
+        card_kind: CardKind,
+        statement_hash: Option<String>,
+        git_sha: Option<String>,
+    ) -> bool {
+        let mut overwrote_prior_failure = false;
+        if let Some(prev) = self.checks.get(&receipt.check_id)
+            && !prev.passed
+            && !is_dead_end_cx_witness(card_kind, prev.kind)
+        {
+            let prev_entry = CheckFailureEntry::from_receipt(prev, None, None);
+            let new_entry = CheckFailureEntry::from_receipt(&receipt, None, None);
+            overwrote_prior_failure =
+                receipt.passed || !prev_entry.same_failure_payload(&new_entry);
+            if !self
+                .check_failure_history
+                .iter()
+                .any(|e| e.matches_receipt(prev))
+            {
+                self.check_failure_history.push(prev_entry);
+            }
+        }
+        if !receipt.passed && !is_dead_end_cx_witness(card_kind, receipt.kind) {
+            self.check_failure_history
+                .push(CheckFailureEntry::from_receipt(
+                    &receipt,
+                    statement_hash,
+                    git_sha,
+                ));
+        }
+        if !self.check_failure_history.is_empty() {
+            sort_and_dedup_check_failure_history(&mut self.check_failure_history);
+        }
+        self.checks.insert(receipt.check_id.clone(), receipt);
+        overwrote_prior_failure
     }
 
     /// Record a new referee pass. Independent passes on the same logical revision (`claim_hash`
@@ -1777,5 +1993,161 @@ mod tests {
             ev_sev.referee.as_ref().unwrap().verdict,
             RefereeVerdict::Gap
         );
+    }
+
+    #[test]
+    fn check_failure_history_preserves_dedups_restamps_and_excludes_cx_witness() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mk_chk = |claim_hash: &str,
+                      file_hash: &str,
+                      passed: bool,
+                      exit_code: i32,
+                      out: &str,
+                      err: &str,
+                      ran_at: DateTime<Utc>| CheckReceipt {
+            check_id: "small_cases".into(),
+            kind: CheckKind::Falsification,
+            claim_hash: claim_hash.into(),
+            file_hash: file_hash.into(),
+            passed,
+            exit_code,
+            duration_ms: 12,
+            ran_at,
+            stdout_tail: out.into(),
+            stderr_tail: err.into(),
+            lean_axioms: None,
+            lean_signature: None,
+        };
+
+        // 1. Legacy failing receipt (no check_failure_history yet) is backfilled when overwritten by PASS.
+        let mut legacy = EvidenceFile::default();
+        legacy.checks.insert(
+            "small_cases".into(),
+            mk_chk("H1", "F1", false, 1, "", "Counterexample n=4", t0),
+        );
+        let overwrote = legacy.record_check_receipt(
+            mk_chk(
+                "H2",
+                "F1",
+                true,
+                0,
+                "all passed",
+                "",
+                t0 + chrono::Duration::seconds(30),
+            ),
+            CardKind::Claim,
+            Some("S2".into()),
+            None,
+        );
+        assert!(overwrote);
+        assert!(legacy.checks["small_cases"].passed);
+        assert_eq!(legacy.check_failure_history.len(), 1);
+        assert_eq!(legacy.check_failure_history[0].claim_hash, "H1");
+        assert_eq!(
+            legacy.check_failure_history[0].stderr_tail,
+            "Counterexample n=4"
+        );
+
+        // 2. Non-adjacent identical failure payloads collapse while preferring richer metadata.
+        let mut ev = EvidenceFile::default();
+        let f_a1 = mk_chk("H1", "F1", false, 1, "", "cx n=4", t0);
+        let f_b = mk_chk(
+            "H1",
+            "F2",
+            false,
+            1,
+            "",
+            "cx n=6",
+            t0 + chrono::Duration::seconds(10),
+        );
+        let f_a2 = mk_chk(
+            "H1",
+            "F1",
+            false,
+            1,
+            "",
+            "cx n=4",
+            t0 + chrono::Duration::seconds(20),
+        );
+        ev.record_check_receipt(f_a1, CardKind::Claim, None, None);
+        ev.record_check_receipt(f_b, CardKind::Claim, Some("S1".into()), None);
+        ev.record_check_receipt(
+            f_a2,
+            CardKind::Claim,
+            Some("S1".into()),
+            Some("abc1234".into()),
+        );
+        assert_eq!(ev.check_failure_history.len(), 2);
+        let a_entry = ev
+            .check_failure_history
+            .iter()
+            .find(|e| e.stderr_tail == "cx n=4")
+            .unwrap();
+        assert_eq!(a_entry.statement_hash.as_deref(), Some("S1"));
+        assert_eq!(a_entry.git_sha.as_deref(), Some("abc1234"));
+
+        // 3. Restamp simulation: rewriting ev.checks["small_cases"].claim_hash from L -> C must NOT
+        // create a ghost duplicate when the next run passes!
+        let mut ev_restamp = EvidenceFile::default();
+        let leg_fail = mk_chk("LEGACY_L", "F1", false, 1, "", "cx legacy", t0);
+        ev_restamp.record_check_receipt(
+            leg_fail,
+            CardKind::Claim,
+            Some("S_L".into()),
+            Some("deadbeef".into()),
+        );
+        assert_eq!(ev_restamp.check_failure_history.len(), 1);
+        ev_restamp.checks.get_mut("small_cases").unwrap().claim_hash = "CANON_C".into();
+        assert!(
+            ev_restamp.check_failure_history[0].matches_receipt(&ev_restamp.checks["small_cases"])
+        );
+        ev_restamp.record_check_receipt(
+            mk_chk(
+                "H_NEW",
+                "F1",
+                true,
+                0,
+                "ok",
+                "",
+                t0 + chrono::Duration::seconds(40),
+            ),
+            CardKind::Claim,
+            Some("S_NEW".into()),
+            None,
+        );
+        assert_eq!(
+            ev_restamp.check_failure_history.len(),
+            1,
+            "restamped receipt must not spawn ghost duplicate: {:?}",
+            ev_restamp.check_failure_history
+        );
+        assert_eq!(ev_restamp.check_failure_history[0].claim_hash, "LEGACY_L");
+
+        // 4. DeadEnd + Falsification (CX WITNESS) is excluded from check_failure_history.
+        let mut dead_ev = EvidenceFile::default();
+        let dead_overwrote = dead_ev.record_check_receipt(
+            mk_chk("HD1", "FD1", false, 1, "", "expected witness", t0),
+            CardKind::DeadEnd,
+            Some("SD1".into()),
+            None,
+        );
+        assert!(!dead_overwrote);
+        assert!(dead_ev.check_failure_history.is_empty());
+
+        // 5. KNOWN_EVIDENCE_KEYS accepts check_failure_history-only payloads, and helpers stay safe.
+        let only_hist: EvidenceFile =
+            serde_json::from_str(r#"{"check_failure_history":[]}"#).unwrap();
+        assert!(only_hist.check_failure_history.is_empty());
+        assert_eq!(
+            format_check_output_tails("", "  Traceback err  ").as_deref(),
+            Some("Traceback err")
+        );
+        assert_eq!(format_check_output_tails("  ", "\n"), None);
+        let fenced = fence_markdown_block("text", "line 1\r\n```\r\n## Notes\r\n```");
+        assert!(fenced.starts_with("````text\n"));
+        assert!(fenced.ends_with("\n````"));
+        assert!(!fenced.contains('\r'));
     }
 }

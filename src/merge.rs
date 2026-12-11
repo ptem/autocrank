@@ -1,7 +1,9 @@
 use crate::manuscript::{ManuscriptVerdict, ManuscriptVerifyReceipt};
 use crate::model::{
-    CheckReceipt, EvidenceFile, ExcerptVerifyMethod, ExcerptVerifyReceipt, HumanSignoff,
-    RefereeRecord, sort_and_dedup_referee_history, sort_and_dedup_statement_history,
+    CardKind, CheckFailureEntry, CheckReceipt, EvidenceFile, ExcerptVerifyMethod,
+    ExcerptVerifyReceipt, HumanSignoff, RefereeRecord, is_dead_end_cx_witness,
+    sort_and_dedup_check_failure_history, sort_and_dedup_referee_history,
+    sort_and_dedup_statement_history,
 };
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -481,6 +483,7 @@ pub fn merge_evidence_3way(
     current_merkle_hash: Option<&str>,
     legacy_merkle_hash: Option<&str>,
     current_check_hashes: &BTreeMap<String, String>,
+    card_kind: Option<CardKind>,
 ) -> MergeOutcome<EvidenceFile> {
     if ours.is_none() && theirs.is_none() {
         return MergeOutcome::Deleted;
@@ -495,6 +498,7 @@ pub fn merge_evidence_3way(
             && referee_passes_eq(a, c)
             && a.referee_history == c.referee_history
             && a.statement_history == c.statement_history
+            && a.check_failure_history == c.check_failure_history
             && a.human_signoff == c.human_signoff
             && a.checks.len() == c.checks.len()
             && a.checks
@@ -526,30 +530,30 @@ pub fn merge_evidence_3way(
         }
     }
     let mut merged_checks = BTreeMap::new();
-    for cid in check_ids {
-        let bv = b.checks.get(cid);
-        let ov = o.checks.get(cid);
-        let tv = t.checks.get(cid);
+    for cid in &check_ids {
+        let bv = b.checks.get(*cid);
+        let ov = o.checks.get(*cid);
+        let tv = t.checks.get(*cid);
         if check_eq(ov, tv) {
             if let Some(r) = ov {
-                merged_checks.insert(cid.clone(), r.clone());
+                merged_checks.insert((*cid).clone(), r.clone());
             }
         } else if check_eq(ov, bv) {
             if let Some(r) = tv {
-                merged_checks.insert(cid.clone(), r.clone());
+                merged_checks.insert((*cid).clone(), r.clone());
             }
         } else if check_eq(tv, bv) {
             if let Some(r) = ov {
-                merged_checks.insert(cid.clone(), r.clone());
+                merged_checks.insert((*cid).clone(), r.clone());
             }
         } else if let (Some(or), Some(tr)) = (ov, tv) {
-            let cur_fh = current_check_hashes.get(cid).map(String::as_str);
+            let cur_fh = current_check_hashes.get(*cid).map(String::as_str);
             merged_checks.insert(
-                cid.clone(),
+                (*cid).clone(),
                 pick_check_receipt(or, tr, current_merkle_hash, legacy_merkle_hash, cur_fh),
             );
         } else if let Some(r) = ov.or(tv) {
-            merged_checks.insert(cid.clone(), r.clone());
+            merged_checks.insert((*cid).clone(), r.clone());
         }
     }
 
@@ -616,7 +620,46 @@ pub fn merge_evidence_3way(
     merged_statement_history.extend(t.statement_history.iter().cloned());
     sort_and_dedup_statement_history(&mut merged_statement_history);
 
-    // 7. Merge preserved future extra fields conservatively key-by-key.
+    // 7. Append-only union-dedup of `check_failure_history`, plus commutative restamp-aware
+    // backfill of any legacy failing non-`CX WITNESS` check receipt displaced during the merge.
+    let mut merged_check_failure_history = o.check_failure_history.clone();
+    merged_check_failure_history.extend(t.check_failure_history.iter().cloned());
+    let is_cx_witness =
+        |r: &CheckReceipt| card_kind.is_some_and(|k| is_dead_end_cx_witness(k, r.kind));
+    let mut maybe_backfill = |r: &CheckReceipt| {
+        if r.passed || is_cx_witness(r) {
+            return;
+        }
+        if !merged_check_failure_history
+            .iter()
+            .any(|e| e.matches_receipt(r))
+        {
+            merged_check_failure_history.push(CheckFailureEntry::from_receipt(r, None, None));
+        }
+    };
+    for cid in &check_ids {
+        let ov = o.checks.get(*cid);
+        let tv = t.checks.get(*cid);
+        let chosen = merged_checks.get(*cid);
+        if let (Some(or), Some(tr)) = (ov, tv)
+            && !or.passed
+            && !tr.passed
+            && !check_eq(ov, tv)
+        {
+            // Both sides recorded distinct failures: backfill both so tied timestamps stay strictly commutative.
+            maybe_backfill(or);
+            maybe_backfill(tr);
+            continue;
+        }
+        for cand in [ov, tv].into_iter().flatten() {
+            if !cand.passed && !check_eq(Some(cand), chosen) {
+                maybe_backfill(cand);
+            }
+        }
+    }
+    sort_and_dedup_check_failure_history(&mut merged_check_failure_history);
+
+    // 8. Merge preserved future extra fields conservatively key-by-key.
     let merged_extra = match merge_extra_json_maps(&b.extra, &o.extra, &t.extra) {
         Ok(m) => m,
         Err(reasons) => return MergeOutcome::Conflict { reasons },
@@ -624,6 +667,7 @@ pub fn merge_evidence_3way(
 
     MergeOutcome::Clean(EvidenceFile {
         checks: merged_checks,
+        check_failure_history: merged_check_failure_history,
         referee: merged_referee,
         referee_passes: merged_referee_passes,
         referee_history: merged_referee_history,
@@ -891,6 +935,7 @@ mod tests {
             Some("H1"),
             None,
             &cur_files,
+            None,
         ) else {
             panic!("expected clean evidence merge");
         };
@@ -929,6 +974,7 @@ mod tests {
             Some("H1"),
             Some("H1_LEGACY"),
             &cur_files,
+            None,
         ) else {
             panic!("expected clean legacy+canonical merge");
         };
@@ -954,7 +1000,8 @@ mod tests {
                 Some(&lock_b),
                 Some("H1"),
                 None,
-                &cur_files
+                &cur_files,
+                None,
             ),
             MergeOutcome::Conflict { .. }
         ));
@@ -967,6 +1014,7 @@ mod tests {
             Some("H1"),
             None,
             &cur_files,
+            None,
         ) else {
             panic!("expected single-side lock to merge cleanly");
         };
@@ -1108,6 +1156,7 @@ mod tests {
             Some("H2"),
             None,
             &cur_files,
+            None,
         ) else {
             panic!("expected clean merge");
         };
@@ -1118,6 +1167,7 @@ mod tests {
             Some("H2"),
             None,
             &cur_files,
+            None,
         ) else {
             panic!("expected clean commutative merge");
         };
@@ -1128,11 +1178,131 @@ mod tests {
 
         // Modify/delete check: adding statement_history on ours vs deleting on theirs MUST NOT delete.
         let base = EvidenceFile::default();
-        let MergeOutcome::Clean(kept) =
-            merge_evidence_3way(Some(&base), Some(&ours), None, Some("H2"), None, &cur_files)
-        else {
+        let MergeOutcome::Clean(kept) = merge_evidence_3way(
+            Some(&base),
+            Some(&ours),
+            None,
+            Some("H2"),
+            None,
+            &cur_files,
+            None,
+        ) else {
             panic!("expected modified history to survive remote deletion");
         };
         assert_eq!(kept.statement_history, vec![s1]);
+    }
+
+    #[test]
+    fn evidence_merger_preserves_check_failure_history_commutatively_with_legacy_and_restamp() {
+        let cur_files = BTreeMap::from([("cx".to_string(), "F2".to_string())]);
+
+        // 1. Legacy failing receipt on `ours` (empty check_failure_history) displaced by current passing receipt on `theirs`.
+        let mut legacy_fail_side = EvidenceFile::default();
+        legacy_fail_side
+            .checks
+            .insert("cx".into(), mk_check("cx", "H1", "F1", false, 0));
+        let mut fixed_pass_side = EvidenceFile::default();
+        fixed_pass_side
+            .checks
+            .insert("cx".into(), mk_check("cx", "H2", "F2", true, 60));
+
+        let MergeOutcome::Clean(m_ot) = merge_evidence_3way(
+            None,
+            Some(&legacy_fail_side),
+            Some(&fixed_pass_side),
+            Some("H2"),
+            None,
+            &cur_files,
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean merge");
+        };
+        let MergeOutcome::Clean(m_to) = merge_evidence_3way(
+            None,
+            Some(&fixed_pass_side),
+            Some(&legacy_fail_side),
+            Some("H2"),
+            None,
+            &cur_files,
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean commutative merge");
+        };
+        assert!(m_ot.checks["cx"].passed);
+        assert_eq!(m_ot.check_failure_history.len(), 1);
+        assert_eq!(m_ot.check_failure_history[0].claim_hash, "H1");
+        assert_eq!(m_ot.check_failure_history, m_to.check_failure_history);
+
+        // 2. DeadEnd CX WITNESS displaced receipt is NOT falsely backfilled.
+        let MergeOutcome::Clean(m_dead) = merge_evidence_3way(
+            None,
+            Some(&legacy_fail_side),
+            Some(&fixed_pass_side),
+            Some("H2"),
+            None,
+            &cur_files,
+            Some(CardKind::DeadEnd),
+        ) else {
+            panic!("expected clean dead-end merge");
+        };
+        assert!(m_dead.check_failure_history.is_empty());
+
+        // 3. Restamped failing receipt on `ours` (checks.claim_hash = C, history = L) vs passing `theirs`: zero ghost duplicates!
+        let mut restamp_side = EvidenceFile::default();
+        let orig_fail = mk_check("cx", "LEGACY_L", "F1", false, 0);
+        restamp_side.record_check_receipt(
+            orig_fail,
+            CardKind::Claim,
+            Some("S_L".into()),
+            Some("aaa1111".into()),
+        );
+        restamp_side.checks.get_mut("cx").unwrap().claim_hash = "CANON_C".into();
+        let MergeOutcome::Clean(m_rs) = merge_evidence_3way(
+            None,
+            Some(&restamp_side),
+            Some(&fixed_pass_side),
+            Some("H2"),
+            None,
+            &cur_files,
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean restamp merge");
+        };
+        assert_eq!(
+            m_rs.check_failure_history.len(),
+            1,
+            "restamped receipt must not duplicate on merge: {:?}",
+            m_rs.check_failure_history
+        );
+        assert_eq!(m_rs.check_failure_history[0].claim_hash, "LEGACY_L");
+
+        // 4. Remote deletion of check receipt + modify/delete of evidence file both preserve failures.
+        let MergeOutcome::Clean(m_del_chk) = merge_evidence_3way(
+            Some(&legacy_fail_side),
+            Some(&legacy_fail_side),
+            Some(&EvidenceFile::default()),
+            Some("H2"),
+            None,
+            &cur_files,
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean remote check delete merge");
+        };
+        assert!(!m_del_chk.checks.contains_key("cx"));
+        assert_eq!(m_del_chk.check_failure_history.len(), 1);
+
+        let base_empty = EvidenceFile::default();
+        let MergeOutcome::Clean(m_keep_file) = merge_evidence_3way(
+            Some(&base_empty),
+            Some(&restamp_side),
+            None,
+            Some("H2"),
+            None,
+            &cur_files,
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected added check_failure_history to survive remote file deletion");
+        };
+        assert_eq!(m_keep_file.check_failure_history.len(), 1);
     }
 }

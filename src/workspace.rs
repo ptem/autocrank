@@ -1369,15 +1369,17 @@ pub fn create_dead_end_card(
         pdf_file: None,
         checks: Vec::new(),
     };
-    let app_txt = if approach.trim().is_empty() {
+    let app_norm = approach.replace("\r\n", "\n");
+    let app_txt = if app_norm.trim().is_empty() {
         "Describe the strategy or branch attempted here."
     } else {
-        approach.trim()
+        app_norm.trim()
     };
-    let obs_txt = if obstruction.trim().is_empty() {
+    let obs_norm = obstruction.replace("\r\n", "\n");
+    let obs_txt = if obs_norm.trim().is_empty() {
         "Record the concrete obstruction or counterexample here."
     } else {
-        obstruction.trim()
+        obs_norm.trim()
     };
     let content = format!(
         "+++\n{}+++\n\n## Approach\n\n{app_txt}\n\n## Obstruction\n\n{obs_txt}\n\n## Notes\n\n",
@@ -2800,9 +2802,29 @@ pub fn render_thread_context(
             ));
         }
 
+        let ev_opt = td.evidence.get(cid);
+        let mut shown_failing_receipts: Vec<&CheckReceipt> = Vec::new();
+        let slice_tail = |raw: &str, max_lines: usize, max_bytes: usize| -> String {
+            let trimmed = raw.trim();
+            let lines: Vec<&str> = trimmed.lines().collect();
+            let tail_lines = if lines.len() > max_lines {
+                lines[lines.len() - max_lines..].join("\n")
+            } else {
+                trimmed.to_string()
+            };
+            if tail_lines.len() <= max_bytes {
+                tail_lines
+            } else {
+                let mut start = tail_lines.len() - max_bytes;
+                while start < tail_lines.len() && !tail_lines.is_char_boundary(start) {
+                    start += 1;
+                }
+                format!("...{}", &tail_lines[start..])
+            }
+        };
+
         if !doc.frontmatter.checks.is_empty() {
             out.push_str("\n### Bound Checks\n");
-            let ev_opt = td.evidence.get(cid);
             for spec in &doc.frontmatter.checks {
                 let rec_opt = ev_opt.and_then(|e| e.checks.get(&spec.id));
                 match rec_opt {
@@ -2847,36 +2869,79 @@ pub fn render_thread_context(
                             out.push_str(&format!("  axioms: {ax_disp}\n"));
                         }
                         if !rec.passed {
-                            let slice_tail = |raw: &str| -> String {
-                                let trimmed = raw.trim();
-                                let lines: Vec<&str> = trimmed.lines().collect();
-                                let tail_lines = if lines.len() > 15 {
-                                    lines[lines.len() - 15..].join("\n")
-                                } else {
-                                    trimmed.to_string()
-                                };
-                                if tail_lines.len() <= 800 {
-                                    tail_lines
-                                } else {
-                                    let mut start = tail_lines.len() - 800;
-                                    while start < tail_lines.len()
-                                        && !tail_lines.is_char_boundary(start)
-                                    {
-                                        start += 1;
-                                    }
-                                    format!("...{}", &tail_lines[start..])
-                                }
-                            };
+                            shown_failing_receipts.push(rec);
                             if !rec.stderr_tail.trim().is_empty() {
-                                let t = slice_tail(&rec.stderr_tail).replace('\n', "\n    ");
+                                let t =
+                                    slice_tail(&rec.stderr_tail, 15, 800).replace('\n', "\n    ");
                                 out.push_str(&format!("  stderr_tail:\n    {t}\n"));
                             }
                             if !rec.stdout_tail.trim().is_empty() {
-                                let t = slice_tail(&rec.stdout_tail).replace('\n', "\n    ");
+                                let t =
+                                    slice_tail(&rec.stdout_tail, 15, 800).replace('\n', "\n    ");
                                 out.push_str(&format!("  stdout_tail:\n    {t}\n"));
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if let Some(ev) = ev_opt {
+            let prior_failures: Vec<&CheckFailureEntry> = ev
+                .check_failure_history
+                .iter()
+                .rev()
+                .filter(|entry| {
+                    !shown_failing_receipts
+                        .iter()
+                        .any(|r| entry.matches_receipt(r))
+                })
+                .collect();
+            if !prior_failures.is_empty() {
+                out.push_str(&format!(
+                    "\n#### Prior Check Failures ({})\n",
+                    prior_failures.len()
+                ));
+                for entry in prior_failures.iter().take(5) {
+                    let stmt_lbl = match entry.statement_hash.as_deref() {
+                        Some(s) if s == st.statement_hash => "current stmt".to_string(),
+                        Some(s) => format!("prior stmt {}", &s[..7.min(s.len())]),
+                        None => "stmt unknown".to_string(),
+                    };
+                    let git_lbl = entry
+                        .git_sha
+                        .as_deref()
+                        .map(|g| format!(", git {}", &g[..7.min(g.len())]))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "- `{}` ({}, exit {}, {}, {}{})\n",
+                        entry.check_id,
+                        entry.kind.label(),
+                        entry.exit_code,
+                        entry.ran_at.format("%Y-%m-%d %H:%M UTC"),
+                        stmt_lbl,
+                        git_lbl
+                    ));
+                    if let Some(ref axioms) = entry.lean_axioms {
+                        let ax_disp = if axioms.is_empty() {
+                            "none".to_string()
+                        } else {
+                            axioms.join(", ")
+                        };
+                        out.push_str(&format!("  axioms: {ax_disp}\n"));
+                    }
+                    if let Some(combined) =
+                        format_check_output_tails(&entry.stdout_tail, &entry.stderr_tail)
+                    {
+                        let t = slice_tail(&combined, 10, 500).replace('\n', "\n    ");
+                        out.push_str(&format!("  output:\n    {t}\n"));
+                    }
+                }
+                if prior_failures.len() > 5 {
+                    out.push_str(&format!(
+                        "- ... and {} earlier failure(s) preserved in `.evidence/`\n",
+                        prior_failures.len() - 5
+                    ));
                 }
             }
         }
