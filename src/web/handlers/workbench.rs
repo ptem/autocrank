@@ -1145,7 +1145,15 @@ pub async fn record_referee_handler(
         let Some(v) = RefereeVerdict::parse(&form.verdict) else {
             return Err((StatusCode::BAD_REQUEST, "Invalid verdict").into_response());
         };
-        (v, form.notes.trim().to_string())
+        let trimmed = form.notes.trim().to_string();
+        if v == RefereeVerdict::Abstain && trimmed.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "An ABSTAIN verdict requires a concrete written reason.",
+            )
+                .into_response());
+        }
+        (v, trimmed)
     };
 
     record_manual_referee_pass(
@@ -1221,6 +1229,13 @@ pub async fn verify_claim_handler(
                 )
                     .into_response());
             }
+            Some(r) if r.verdict == RefereeVerdict::Abstain => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Cannot waive an ABSTAIN verdict with waive_gap; sign off with a written note instead.",
+                )
+                    .into_response());
+            }
             Some(r) if r.verdict == RefereeVerdict::Gap => {
                 if form.note.trim().is_empty() {
                     return Err((
@@ -1254,9 +1269,18 @@ pub async fn verify_claim_handler(
     }
     if !st.referee_current {
         warnings.push("no current referee pass".into());
+    } else if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Abstain) {
+        warnings.push("referee abstained on current hash".into());
     }
     if st.has_failed_check {
         warnings.push("failed check present".into());
+    }
+    if !warnings.is_empty() && form.note.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Override reason required ({}).", warnings.join(", ")),
+        )
+            .into_response());
     }
     ev.human_signoff = Some(HumanSignoff {
         claim_hash: st.merkle_hash.clone(),

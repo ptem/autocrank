@@ -632,7 +632,7 @@ enum RefereeAction {
     Record {
         thread: String,
         claim: String,
-        /// PASS | GAP | FAIL (omit to auto-parse from stdin)
+        /// PASS | GAP | FAIL | ABSTAIN (omit to auto-parse from stdin)
         #[arg(long)]
         verdict: Option<String>,
         #[arg(long, default_value = "manual-hitl")]
@@ -877,17 +877,27 @@ async fn main() -> Result<()> {
                     for (i, s) in signoff.iter().take(10).enumerate() {
                         let tag = if s.is_suspect {
                             "suspect source"
+                        } else if s.is_abstained {
+                            "referee abstained"
                         } else {
                             "draft excerpts"
                         };
+                        let detail = if s.is_abstained {
+                            s.abstain_reason
+                                .as_deref()
+                                .map(|r| format!("reason: {r}"))
+                                .unwrap_or_else(|| "human review required".into())
+                        } else {
+                            format!("{} direct", s.direct_count.max(s.suspect_excerpts.len()))
+                        };
                         println!(
-                            "  {}. [{}] {}/{} ({}) | {} direct · blocks clean green on {} downstream",
+                            "  {}. [{}] {}/{} ({}) | {} · blocks clean green on {} downstream",
                             i + 1,
                             tag,
                             s.thread,
                             s.card,
                             s.title,
-                            s.direct_count.max(s.suspect_excerpts.len()),
+                            detail,
                             s.blast_radius
                         );
                     }
@@ -1134,9 +1144,15 @@ async fn main() -> Result<()> {
                 let (v, parsed_notes) = match verdict {
                     Some(vs) => {
                         let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
-                            anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL)")
+                            anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL | ABSTAIN)")
                         })?;
-                        (parsed_v, raw_notes.trim().to_string())
+                        let trimmed = raw_notes.trim().to_string();
+                        if parsed_v == RefereeVerdict::Abstain && trimmed.is_empty() {
+                            bail!(
+                                "`--verdict ABSTAIN` requires a concrete non-empty reason in `--notes` or stdin"
+                            );
+                        }
+                        (parsed_v, trimmed)
                     }
                     None => parse_referee_output(&raw_notes)?,
                 };
@@ -1316,6 +1332,11 @@ async fn main() -> Result<()> {
                     Some(r) if r.verdict == RefereeVerdict::Fail => {
                         bail!("cannot waive a FAIL referee verdict; fix the error first");
                     }
+                    Some(r) if r.verdict == RefereeVerdict::Abstain => {
+                        bail!(
+                            "cannot waive an ABSTAIN verdict with `--waive-gap`; sign off directly with `--note \"...\"` explaining your human verification"
+                        );
+                    }
                     Some(r) if r.verdict == RefereeVerdict::Gap => {
                         if note.trim().is_empty() {
                             bail!(
@@ -1343,6 +1364,8 @@ async fn main() -> Result<()> {
             }
             if !st.referee_current {
                 warnings.push("no current referee pass".into());
+            } else if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Abstain) {
+                warnings.push("referee abstained on current hash".into());
             }
             if st.has_failed_check {
                 warnings.push("failed check present".into());

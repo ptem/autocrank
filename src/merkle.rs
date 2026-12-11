@@ -1157,6 +1157,23 @@ fn derive_card(
             },
         );
     }
+    if kind == CardKind::Claim
+        && human_current
+        && referee_current
+        && referee.is_some_and(|r| r.verdict == RefereeVerdict::Abstain)
+        && human.is_some_and(|h| h.note.trim().is_empty())
+    {
+        push_taint_entry(
+            &mut taint_entries,
+            TaintEntry {
+                category: TaintCategory::Structural,
+                message: "referee abstained (sign-off note required)".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            },
+        );
+    }
 
     // Compute raw epistemic state based on CardKind
     let state = match kind {
@@ -1190,6 +1207,10 @@ fn derive_card(
                 EpistemicState::FormalProved
             } else if referee_current && referee.is_some_and(|r| r.verdict == RefereeVerdict::Gap) {
                 EpistemicState::RefereeGap
+            } else if referee_current
+                && referee.is_some_and(|r| r.verdict == RefereeVerdict::Abstain)
+            {
+                EpistemicState::RefereeAbstain
             } else if referee_current && referee.is_some_and(|r| r.verdict == RefereeVerdict::Pass)
             {
                 EpistemicState::RefereedPass
@@ -1238,6 +1259,7 @@ fn derive_card(
         }
         EpistemicState::Stale => ("Stale (edited)".into(), BadgeTone::Warning, false),
         EpistemicState::RefereeGap => ("Referee gap".into(), BadgeTone::Warning, false),
+        EpistemicState::RefereeAbstain => ("Referee abstained".into(), BadgeTone::Warning, false),
         EpistemicState::NeedsReferee => ("Needs referee".into(), BadgeTone::Warning, false),
         EpistemicState::Untested => ("Untested".into(), BadgeTone::Muted, false),
         EpistemicState::Cycle => ("Dependency cycle".into(), BadgeTone::Error, false),
@@ -1735,6 +1757,10 @@ pub struct SignoffItem {
     pub title: String,
     pub kind: CardKind,
     pub is_suspect: bool,
+    #[serde(default)]
+    pub is_abstained: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstain_reason: Option<String>,
     pub suspect_excerpts: Vec<(String, String)>,
     pub direct_excerpts: Vec<(String, String)>,
     pub direct_count: usize,
@@ -1821,7 +1847,16 @@ pub fn compute_signoff_queue(
             direct_excerpts.dedup();
             let direct_count = st.direct_human_signoff_count();
             let is_suspect = !suspect_excerpts.is_empty();
-            if !is_suspect && direct_count == 0 {
+            let is_abstained = st.state == EpistemicState::RefereeAbstain;
+            let abstain_reason = if is_abstained {
+                td.evidence
+                    .get(c_id)
+                    .and_then(|e| e.referee.as_ref())
+                    .and_then(|r| r.lead_finding(160))
+            } else {
+                None
+            };
+            if !is_suspect && !is_abstained && direct_count == 0 {
                 continue;
             }
             let key = CardKey::new(t_slug, c_id);
@@ -1831,6 +1866,8 @@ pub fn compute_signoff_queue(
                 title: doc.frontmatter.title.clone(),
                 kind: doc.frontmatter.kind,
                 is_suspect,
+                is_abstained,
+                abstain_reason,
                 suspect_excerpts,
                 direct_excerpts,
                 direct_count,
@@ -1840,8 +1877,9 @@ pub fn compute_signoff_queue(
     }
 
     items.sort_by(|a, b| {
-        b.is_suspect
-            .cmp(&a.is_suspect)
+        (b.is_suspect || b.is_abstained)
+            .cmp(&(a.is_suspect || a.is_abstained))
+            .then_with(|| b.is_suspect.cmp(&a.is_suspect))
             .then_with(|| b.blast_radius.cmp(&a.blast_radius))
             .then_with(|| b.direct_count.cmp(&a.direct_count))
             .then_with(|| a.thread.cmp(&b.thread))
@@ -2880,5 +2918,83 @@ mod tests {
             st6.taint_entries
         );
         assert_eq!(st6.direct_human_signoff_count(), 0);
+    }
+
+    #[test]
+    fn referee_abstain_excludes_frontier_surfaces_in_signoff_and_blocks_empty_human_note() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/lem1.md"),
+            "+++\ntitle = \"Hard Lemma\"\n+++\n\n## Statement\n\nStatement 1.\n\n## Proof\n\nLong proof.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/lem2.md"),
+            "+++\ntitle = \"Downstream\"\ndeps = [\"lem1\"]\n+++\n\n## Statement\n\nStatement 2.\n\n## Proof\n\nUses lem1.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let h1 = evaluate_workspace(&ws0)
+            .card("t1", "lem1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        let mut ev = EvidenceFile::default();
+        ev.record_referee_pass(RefereeRecord {
+            verdict: RefereeVerdict::Abstain,
+            claim_hash: h1.clone(),
+            reviewer: "driver:claude-code".into(),
+            driver: Some("claude-code".into()),
+            model: None,
+            model_family: Some("anthropic".into()),
+            effort: None,
+            notes: "Abstain reason: Requires external Magma computation.".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: BTreeMap::new(),
+        });
+        ws0.save_evidence("t1", "lem1", &ev).unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        let eval1 = evaluate_workspace(&ws1);
+        assert_eq!(
+            eval1.card("t1", "lem1").unwrap().state,
+            EpistemicState::RefereeAbstain
+        );
+        // Excluded from agent Frontier (prevents Swarm/cook churn)
+        let frontier = compute_next_frontier(&ws1, &eval1, Some("t1"));
+        assert!(
+            frontier.is_empty(),
+            "abstained root and its blocked downstream must stay out of agent frontier: {frontier:?}"
+        );
+        // Surfaced in human sign-off queue with blast_radius = 1
+        let signoff = compute_signoff_queue(&ws1, &eval1, Some("t1"));
+        assert_eq!(signoff.len(), 1);
+        assert_eq!(signoff[0].card, "lem1");
+        assert!(signoff[0].is_abstained);
+        assert_eq!(signoff[0].blast_radius, 1);
+        assert_eq!(
+            signoff[0].abstain_reason.as_deref(),
+            Some("Requires external Magma computation.")
+        );
+
+        // Defense-in-depth: empty-note human sign-off on ABSTAIN receives Structural taint.
+        ev.human_signoff = Some(HumanSignoff {
+            claim_hash: h1,
+            note: String::new(),
+            signed_at: Utc::now(),
+            had_override_warnings: Vec::new(),
+            waived_referee_gap_hash: None,
+        });
+        ws1.save_evidence("t1", "lem1", &ev).unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let st2 = evaluate_workspace(&ws2).card("t1", "lem1").unwrap().clone();
+        assert!(!st2.is_clean_green);
+        assert!(st2.taint_entries.iter().any(|t| {
+            t.category == TaintCategory::Structural
+                && t.message == "referee abstained (sign-off note required)"
+        }));
     }
 }

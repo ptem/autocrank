@@ -1046,15 +1046,16 @@ fn compose_prompt_inner(
                  2. **Unused-hypothesis audit:** list every assumption stated in `## Statement`. If any assumption is never used in `## Proof`, judge whether it is genuinely redundant or signals a missing argument/gap.\n\
                  3. **External citation & definition expansion (`EXCERPT_COVERAGE`):** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses (including any inlined context excerpts and `source_notation` mappings) match this thread's conventions and ambient objects. Mark `EXCERPT_COVERAGE: FAIL` if any load-bearing cited source lacks a pinned `#excerpt`, is flagged `[SUSPECT]`, or mismatches how the proof invokes it. Do NOT fail `EXCERPT_COVERAGE` solely because a pinned excerpt has `status=draft` or `status=ocr_unverified`—human PDF verification is tracked separately; audit the excerpt's stated hypotheses and application on its merits (use `N/A` only when no external sources are cited).\n\
                  4. **Bound checks & Lean signatures (`CHECK_AUDIT`):** inspect the actual inlined check script source code above (do not trust exit codes alone!). Verify that Python/CAS falsification scripts exercise non-trivial group/module actions, non-coboundary/non-degenerate inputs, and actually test the stated formula rather than a tautology or hardcoded instance; if Lean is present, verify that the Lean statement matches the prose statement without vacuous/unsatisfiable hypotheses, hardcoded bridges, or `sorry`/custom axioms, and flag any `UNRUN` or `STALE` checks. Mark `CHECK_AUDIT: FAIL` if any bound check is tautological, degenerate, mismatched, `UNRUN`/`STALE`, or incomplete (use `N/A` only when no checks are bound).\n\n\
-                 Strict verdict rule: return `PASS` ONLY if `CRITICAL_ERRORS` and `GAPS` are both `none`, AND none of `PROOF_AUDIT`, `CHECK_AUDIT`, or `EXCERPT_COVERAGE` is `FAIL`.\n\
+                 Strict verdict rule: return `PASS` ONLY if `CRITICAL_ERRORS` and `GAPS` are both `none`, AND none of `PROOF_AUDIT`, `CHECK_AUDIT`, or `EXCERPT_COVERAGE` is `FAIL` or `ABSTAIN`. Return `ABSTAIN` (with a concrete `ABSTAIN_REASON:`) ONLY when you genuinely cannot verify the proof from this self-contained packet (e.g., an essential definition or computation is missing, or verification requires an external CAS/Lean computation not provided here) and you have found no concrete `CRITICAL_ERRORS` or `GAPS`.\n\
                  End your response with this exact fenced verdict block so autocrank can record it:\n\
                  ```autocrank-verdict\n\
-                 VERDICT: PASS | GAP | FAIL\n\
-                 PROOF_AUDIT: PASS | FAIL\n\
-                 CHECK_AUDIT: PASS | FAIL | N/A\n\
-                 EXCERPT_COVERAGE: PASS | FAIL | N/A\n\
+                 VERDICT: PASS | GAP | FAIL | ABSTAIN\n\
+                 PROOF_AUDIT: PASS | FAIL | ABSTAIN\n\
+                 CHECK_AUDIT: PASS | FAIL | ABSTAIN | N/A\n\
+                 EXCERPT_COVERAGE: PASS | FAIL | ABSTAIN | N/A\n\
                  CRITICAL_ERRORS: none | <critical logical errors, false implications, invalid theorem uses>\n\
                  GAPS: none | <missing steps, unjustified transitions, unexplained unused hypotheses>\n\
+                 ABSTAIN_REASON: none | <required when VERDICT is ABSTAIN: concrete reason verification is impossible from this packet>\n\
                  UNUSED_HYPOTHESES: none | <any hypothesis in Statement not used in Proof>\n\
                  SUMMARY: <concise technical findings>\n\
                  ```\n",
@@ -1131,15 +1132,16 @@ pub async fn invoke_referee_with_retry_streaming(
 
     let prior: String = inv.text.chars().take(6000).collect();
     let repair_prompt = format!(
-        "Your previous referee audit omitted the required `autocrank-verdict` block. \
+        "Your previous referee audit omitted the required `autocrank-verdict` block (or omitted `ABSTAIN_REASON:` for `VERDICT: ABSTAIN`). \
          Re-express ONLY the exact findings from your audit below in this exact fenced block (do not change your findings):\n\
          ```autocrank-verdict\n\
-         VERDICT: PASS | GAP | FAIL\n\
-         PROOF_AUDIT: PASS | FAIL\n\
-         CHECK_AUDIT: PASS | FAIL | N/A\n\
-         EXCERPT_COVERAGE: PASS | FAIL | N/A\n\
+         VERDICT: PASS | GAP | FAIL | ABSTAIN\n\
+         PROOF_AUDIT: PASS | FAIL | ABSTAIN\n\
+         CHECK_AUDIT: PASS | FAIL | ABSTAIN | N/A\n\
+         EXCERPT_COVERAGE: PASS | FAIL | ABSTAIN | N/A\n\
          CRITICAL_ERRORS: none | <items>\n\
          GAPS: none | <items>\n\
+         ABSTAIN_REASON: none | <required if ABSTAIN>\n\
          UNUSED_HYPOTHESES: none | <items>\n\
          SUMMARY: <concise summary>\n\
          ```\n\n\
@@ -1196,6 +1198,7 @@ fn is_empty_finding_field(lines: &[String]) -> bool {
 enum SubcheckStatus {
     Pass,
     Fail,
+    Abstain,
     Na,
 }
 
@@ -1211,6 +1214,7 @@ impl SubcheckStatus {
         match token.to_ascii_uppercase().as_str() {
             "PASS" | "OK" => Some(Self::Pass),
             "FAIL" | "FAILED" => Some(Self::Fail),
+            "ABSTAIN" | "UNVERIFIABLE" | "ABSTAINED" => Some(Self::Abstain),
             "N/A" | "NA" | "NONE" => Some(Self::Na),
             _ => None,
         }
@@ -1220,15 +1224,16 @@ impl SubcheckStatus {
         match self {
             Self::Pass => "PASS",
             Self::Fail => "FAIL",
+            Self::Abstain => "ABSTAIN",
             Self::Na => "N/A",
         }
     }
 }
 
-/// Parse a fenced `autocrank-verdict` block (or plain `VERDICT: PASS|GAP|FAIL` line) from LLM/HITL output.
+/// Parse a fenced `autocrank-verdict` block (or plain `VERDICT: PASS|GAP|FAIL|ABSTAIN` line) from LLM/HITL output.
 /// Deterministically enforces verdict consistency: non-empty `CRITICAL_ERRORS` forces `FAIL`,
-/// and non-empty `GAPS` or any failing structured sub-check (`PROOF_AUDIT`, `CHECK_AUDIT`,
-/// `EXCERPT_COVERAGE`) demotes `PASS` to `GAP` so an LLM cannot sneak a `PASS` past its own findings.
+/// non-empty `GAPS` or any `FAIL` sub-check demotes `PASS`/`ABSTAIN` to `GAP`, any `ABSTAIN`
+/// sub-check demotes `PASS` to `ABSTAIN`, and `VERDICT: ABSTAIN` requires a concrete `ABSTAIN_REASON:`.
 pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     let block = if let Some(start) = text.find("```autocrank-verdict") {
         let after = &text[start + "```autocrank-verdict".len()..];
@@ -1246,6 +1251,7 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
         None,
         CriticalErrors,
         Gaps,
+        AbstainReason,
         UnusedHypotheses,
         Summary,
     }
@@ -1256,6 +1262,7 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     let mut excerpt_coverage: Option<SubcheckStatus> = None;
     let mut critical_lines = Vec::new();
     let mut gap_lines = Vec::new();
+    let mut abstain_lines = Vec::new();
     let mut unused_lines = Vec::new();
     let mut summary_lines = Vec::new();
     let mut active = Field::None;
@@ -1296,6 +1303,12 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
             if !rest.is_empty() {
                 gap_lines.push(rest.to_string());
             }
+        } else if upper.starts_with("ABSTAIN_REASON:") || upper.starts_with("ABSTAIN REASON:") {
+            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
+            active = Field::AbstainReason;
+            if !rest.is_empty() {
+                abstain_lines.push(rest.to_string());
+            }
         } else if upper.starts_with("UNUSED_HYPOTHESES:") || upper.starts_with("UNUSED HYPOTHESES:")
         {
             let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
@@ -1313,6 +1326,7 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
             match active {
                 Field::CriticalErrors => critical_lines.push(line.to_string()),
                 Field::Gaps => gap_lines.push(line.to_string()),
+                Field::AbstainReason => abstain_lines.push(line.to_string()),
                 Field::UnusedHypotheses => unused_lines.push(line.to_string()),
                 Field::Summary => summary_lines.push(line.to_string()),
                 Field::None => {}
@@ -1321,22 +1335,26 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     }
 
     let mut verdict = verdict.ok_or_else(|| {
-        anyhow!("could not parse `VERDICT: PASS | GAP | FAIL` from referee output")
+        anyhow!("could not parse `VERDICT: PASS | GAP | FAIL | ABSTAIN` from referee output")
     })?;
 
     let has_critical = !is_empty_finding_field(&critical_lines);
     let has_gaps = !is_empty_finding_field(&gap_lines);
+    let mut has_abstain_reason = !is_empty_finding_field(&abstain_lines);
     let has_unused = !is_empty_finding_field(&unused_lines);
 
     let mut failed_subchecks = Vec::new();
-    if proof_audit == Some(SubcheckStatus::Fail) {
-        failed_subchecks.push("PROOF_AUDIT");
-    }
-    if check_audit == Some(SubcheckStatus::Fail) {
-        failed_subchecks.push("CHECK_AUDIT");
-    }
-    if excerpt_coverage == Some(SubcheckStatus::Fail) {
-        failed_subchecks.push("EXCERPT_COVERAGE");
+    let mut abstained_subchecks = Vec::new();
+    for (name, st_opt) in [
+        ("PROOF_AUDIT", proof_audit),
+        ("CHECK_AUDIT", check_audit),
+        ("EXCERPT_COVERAGE", excerpt_coverage),
+    ] {
+        match st_opt {
+            Some(SubcheckStatus::Fail) => failed_subchecks.push(name),
+            Some(SubcheckStatus::Abstain) => abstained_subchecks.push(name),
+            _ => {}
+        }
     }
 
     let mut guard_note: Option<String> = None;
@@ -1345,29 +1363,49 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
             "[autocrank guard: demoted {verdict} -> FAIL because CRITICAL_ERRORS is non-empty]"
         ));
         verdict = RefereeVerdict::Fail;
-    } else if (has_gaps || !failed_subchecks.is_empty()) && verdict == RefereeVerdict::Pass {
+    } else if (has_gaps || !failed_subchecks.is_empty())
+        && matches!(verdict, RefereeVerdict::Pass | RefereeVerdict::Abstain)
+    {
+        let prior_v = verdict;
         guard_note = Some(match (has_gaps, failed_subchecks.is_empty()) {
             (true, true) => {
-                "[autocrank guard: demoted PASS -> GAP because GAPS is non-empty]".to_string()
+                format!("[autocrank guard: demoted {prior_v} -> GAP because GAPS is non-empty]")
             }
             (false, false) => format!(
-                "[autocrank guard: demoted PASS -> GAP because sub-check(s) failed: {}]",
+                "[autocrank guard: demoted {prior_v} -> GAP because sub-check(s) failed: {}]",
                 failed_subchecks.join(", ")
             ),
             (true, false) => format!(
-                "[autocrank guard: demoted PASS -> GAP because GAPS is non-empty and sub-check(s) failed: {}]",
+                "[autocrank guard: demoted {prior_v} -> GAP because GAPS is non-empty and sub-check(s) failed: {}]",
                 failed_subchecks.join(", ")
             ),
             (false, true) => unreachable!(),
         });
         verdict = RefereeVerdict::Gap;
+    } else if !abstained_subchecks.is_empty() && verdict == RefereeVerdict::Pass {
+        guard_note = Some(format!(
+            "[autocrank guard: demoted PASS -> ABSTAIN because sub-check(s) abstained: {}]",
+            abstained_subchecks.join(", ")
+        ));
+        if !has_abstain_reason {
+            abstain_lines.push(format!(
+                "Sub-check(s) marked ABSTAIN: {}",
+                abstained_subchecks.join(", ")
+            ));
+            has_abstain_reason = true;
+        }
+        verdict = RefereeVerdict::Abstain;
+    }
+
+    if verdict == RefereeVerdict::Abstain && !has_abstain_reason {
+        bail!("`VERDICT: ABSTAIN` requires a concrete non-empty `ABSTAIN_REASON:`");
     }
 
     let mut parts = Vec::new();
     if let Some(g) = guard_note {
         parts.push(g);
     }
-    if !failed_subchecks.is_empty() {
+    if !failed_subchecks.is_empty() || !abstained_subchecks.is_empty() {
         let mut sc = Vec::new();
         if let Some(s) = proof_audit {
             sc.push(format!("PROOF_AUDIT={}", s.label()));
@@ -1391,6 +1429,12 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     }
     if has_gaps {
         parts.push(format!("Gaps: {}", gap_lines.join("\n").trim()));
+    }
+    if has_abstain_reason {
+        parts.push(format!(
+            "Abstain reason: {}",
+            abstain_lines.join("\n").trim()
+        ));
     }
     if has_unused {
         parts.push(format!(
@@ -1774,7 +1818,7 @@ pub async fn execute_prepared_referee_pass(
             crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
             let preview: String = raw_text.trim().chars().take(240).collect();
             bail!(
-                "blind referee output omitted parseable `VERDICT: PASS | GAP | FAIL` after formatting retry (token usage logged; `.evidence/` unchanged): {preview}"
+                "blind referee output omitted parseable `VERDICT: PASS | GAP | FAIL | ABSTAIN` after formatting retry (token usage logged; `.evidence/` unchanged): {preview}"
             );
         }
         Err(_) if opts.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) => {
@@ -2789,5 +2833,35 @@ mod tests {
         assert!(!prompt_so.contains("current derived state:"));
         assert!(prompt_so.contains("CHECK_MODIFIED"));
         assert!(prompt_so.contains("+assert True"));
+    }
+
+    #[test]
+    fn parse_referee_output_enforces_abstain_reason_and_consistency_rules() {
+        // 1. Valid ABSTAIN / UNVERIFIABLE with concrete ABSTAIN_REASON parses cleanly.
+        let ok_raw = "```autocrank-verdict\nVERDICT: UNVERIFIABLE\nPROOF_AUDIT: ABSTAIN\nCHECK_AUDIT: N/A\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS: none\nGAPS: none\nABSTAIN_REASON: Requires 40-page case split not inlined in packet.\nSUMMARY: Cannot verify without auxiliary table.\n```";
+        let (v, notes) = parse_referee_output(ok_raw).unwrap();
+        assert_eq!(v, RefereeVerdict::Abstain);
+        assert!(notes.contains("Abstain reason: Requires 40-page case split"));
+
+        // 2. ABSTAIN with missing/trivial ABSTAIN_REASON fails parsing (triggers repair).
+        let blank_raw = "```autocrank-verdict\nVERDICT: ABSTAIN\nPROOF_AUDIT: ABSTAIN\nABSTAIN_REASON: none\nSUMMARY: Hard.\n```";
+        assert!(parse_referee_output(blank_raw).is_err());
+
+        // 3. ABSTAIN with concrete GAPS or failed sub-check upgrades to GAP.
+        let abst_gap = "```autocrank-verdict\nVERDICT: ABSTAIN\nPROOF_AUDIT: ABSTAIN\nCHECK_AUDIT: FAIL\nCRITICAL_ERRORS: none\nGAPS: Step 2 omits finiteness.\nABSTAIN_REASON: Too long.\nSUMMARY: Found a gap.\n```";
+        let (v_gap, notes_gap) = parse_referee_output(abst_gap).unwrap();
+        assert_eq!(v_gap, RefereeVerdict::Gap);
+        assert!(notes_gap.contains("ABSTAIN -> GAP"));
+
+        // 4. ABSTAIN with CRITICAL_ERRORS upgrades to FAIL.
+        let abst_fail = "```autocrank-verdict\nVERDICT: ABSTAIN\nCRITICAL_ERRORS: Counterexample at n=2.\nABSTAIN_REASON: Unclear.\nSUMMARY: Broken.\n```";
+        let (v_fail, _) = parse_referee_output(abst_fail).unwrap();
+        assert_eq!(v_fail, RefereeVerdict::Fail);
+
+        // 5. PASS with PROOF_AUDIT: ABSTAIN demotes to ABSTAIN and synthesizes reason.
+        let pass_abst = "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: ABSTAIN\nCHECK_AUDIT: PASS\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Probably ok.\n```";
+        let (v_dem, notes_dem) = parse_referee_output(pass_abst).unwrap();
+        assert_eq!(v_dem, RefereeVerdict::Abstain);
+        assert!(notes_dem.contains("Abstain reason:"));
     }
 }

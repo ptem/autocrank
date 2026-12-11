@@ -465,6 +465,24 @@ fn render_signoff_queue_modal(
                 ));
             }
         }
+        if item.is_abstained {
+            let reason_txt = item
+                .abstain_reason
+                .as_deref()
+                .map(escape_html)
+                .unwrap_or_else(|| "Referee abstained; human verification required.".into());
+            rows.push(format!(
+                r#"<div class="cb-modal-row">
+  <div class="cb-modal-row-main">
+    <span class="badge warning">ABSTAIN</span>
+    <span class="small">{reason_txt}</span>
+  </div>
+  <a href="/t/{t}/c/{c}" class="btn-link small">Inspect &amp; sign off</a>
+</div>"#,
+                t = escape_html(&item.thread),
+                c = escape_html(&item.card),
+            ));
+        }
         if rows.is_empty() {
             continue;
         }
@@ -517,7 +535,9 @@ pub fn render_card_preview_drawer(
         && st.referee_current
         && matches!(
             r.verdict,
-            crate::model::RefereeVerdict::Fail | crate::model::RefereeVerdict::Gap
+            crate::model::RefereeVerdict::Fail
+                | crate::model::RefereeVerdict::Gap
+                | crate::model::RefereeVerdict::Abstain
         )
         && let Some(lead) = r.lead_finding(200)
     {
@@ -525,10 +545,15 @@ pub fn render_card_preview_drawer(
             "Pre-check"
         } else if r.verdict == crate::model::RefereeVerdict::Fail {
             "Referee FAIL"
+        } else if r.verdict == crate::model::RefereeVerdict::Abstain {
+            "Referee ABSTAIN"
         } else {
             "Referee GAP"
         };
-        blockers.push((true, format!("{prefix}: {lead}")));
+        blockers.push((
+            r.verdict != crate::model::RefereeVerdict::Abstain,
+            format!("{prefix}: {lead}"),
+        ));
     }
     if st.check_modified_since_referee {
         blockers.push((
@@ -2469,7 +2494,7 @@ pub fn render_graph_page(
           inspRefBtn.removeAttribute("title");
         }} else if (info.unchangedRefBlocked) {{
           inspRefBtn.textContent = "Re-run referee";
-          inspRefBtn.setAttribute("title", "Current revision already has a referee gap or fail — expand ## Proof, split a helper lemma, or pin a verified #excerpt before re-running");
+          inspRefBtn.setAttribute("title", "Current revision already has a referee gap, abstain, or fail — expand ## Proof, split a helper lemma, pin a verified #excerpt, or sign off before re-running");
         }} else {{
           inspRefBtn.textContent = "Run referee";
           inspRefBtn.removeAttribute("title");
@@ -2734,7 +2759,7 @@ pub fn render_graph_page(
       if (info.blockers && info.blockers.length > 0) {{
         inspBlockers.className = "cb-insp-blockers cb-insp-err";
         var firstB = info.blockers[0] || "";
-        var hasPrefix = /^(Referee gap:|Pre-check blocked:|Referee FAIL:)/.test(firstB);
+        var hasPrefix = /^(Referee gap:|Pre-check blocked:|Referee FAIL:|Referee ABSTAIN:)/.test(firstB);
         inspBlockers.textContent = (hasPrefix ? "" : "Blockers: ") + info.blockers.slice(0, 3).join(" · ");
       }} else if (info.frontierRank) {{
         inspBlockers.className = "cb-insp-blockers cb-insp-frontier";
@@ -3247,6 +3272,7 @@ pub fn render_graph_page(
     review_required: "Review",
     landed: "Landed",
     gap: "Gap",
+    abstained: "Abstained",
     falsified: "Falsified",
     conflict: "Conflict",
     failed: "Failed",
@@ -3254,7 +3280,7 @@ pub fn render_graph_page(
   }};
   function swarmPhaseTone(phase) {{
     if (phase === "landed" || phase === "passed") return "success";
-    if (phase === "review_required" || phase === "gap" || phase === "conflict") return "warning";
+    if (phase === "review_required" || phase === "gap" || phase === "abstained" || phase === "conflict") return "warning";
     if (phase === "falsified" || phase === "failed") return "error";
     if (phase === "cancelled" || phase === "queued") return "muted";
     return "primary";

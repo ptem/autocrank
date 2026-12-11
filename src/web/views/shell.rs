@@ -1374,7 +1374,7 @@ pub fn page_shell(
       if (!run || !Array.isArray(run.cards) || !run.cards.length) return null;
       var cards = run.cards;
       var activeCt = 0, doneCt = 0, landedCt = 0, passedCt = 0, reviewCt = 0;
-      var gapCt = 0, conflictCt = 0, falsifiedCt = 0, failedCt = 0, cancelledCt = 0;
+      var gapCt = 0, abstainedCt = 0, conflictCt = 0, falsifiedCt = 0, failedCt = 0, cancelledCt = 0;
       for (var i = 0; i < cards.length; i++) {{
         var p = cards[i] && cards[i].phase;
         if (p === "queued" || p === "falsifying" || p === "developing" || p === "checking" || p === "refereeing") {{
@@ -1385,6 +1385,7 @@ pub fn page_shell(
           else if (p === "passed") passedCt++;
           else if (p === "review_required") reviewCt++;
           else if (p === "gap") gapCt++;
+          else if (p === "abstained") abstainedCt++;
           else if (p === "conflict") conflictCt++;
           else if (p === "falsified") falsifiedCt++;
           else if (p === "failed") failedCt++;
@@ -1417,12 +1418,13 @@ pub fn page_shell(
       if (falsifiedCt > 0) summary.push(falsifiedCt + " falsified");
       if (failedCt > 0) summary.push(failedCt + " failed");
       if (gapCt > 0) summary.push(gapCt + " gap");
+      if (abstainedCt > 0) summary.push(abstainedCt + " abstained");
       if (conflictCt > 0) summary.push(conflictCt + " conflict");
       if (cancelledCt > 0 && cancelledCt < cards.length) summary.push(cancelledCt + " cancelled");
       if (failedCt > 0 || falsifiedCt > 0) {{
         return {{ tone: "error", churning: false, title: "Swarm failed", meta: summary.join(" · ") }};
       }}
-      if (reviewCt > 0 || gapCt > 0 || conflictCt > 0) {{
+      if (reviewCt > 0 || gapCt > 0 || abstainedCt > 0 || conflictCt > 0) {{
         var warnTitle = reviewCt > 0 ? "Swarm finished · review required" : "Swarm finished · needs attention";
         return {{ tone: "warning", churning: false, title: warnTitle, meta: summary.join(" · ") }};
       }}
@@ -1607,12 +1609,15 @@ pub(super) fn render_left_rail(
                         EpistemicState::Untested
                             | EpistemicState::NeedsReferee
                             | EpistemicState::RefereeGap
+                            | EpistemicState::RefereeAbstain
                             | EpistemicState::Stale
                             | EpistemicState::Falsified
                     ),
                     "verified" => st.is_clean_green,
                     "signoff" | "stale" => {
-                        st.direct_human_signoff_count() > 0 || st.has_direct_suspect_taint()
+                        st.direct_human_signoff_count() > 0
+                            || st.has_direct_suspect_taint()
+                            || st.state == EpistemicState::RefereeAbstain
                     }
                     _ => true,
                 };
@@ -1665,6 +1670,7 @@ pub(super) fn render_left_rail(
                         st.state,
                         EpistemicState::Falsified
                             | EpistemicState::RefereeGap
+                            | EpistemicState::RefereeAbstain
                             | EpistemicState::Cycle
                     ),
             )

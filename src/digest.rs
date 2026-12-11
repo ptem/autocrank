@@ -107,6 +107,7 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
                             EpistemicState::Untested
                                 | EpistemicState::NeedsReferee
                                 | EpistemicState::RefereeGap
+                                | EpistemicState::RefereeAbstain
                                 | EpistemicState::Stale
                                 | EpistemicState::Falsified
                                 | EpistemicState::Cycle

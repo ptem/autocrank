@@ -4450,3 +4450,152 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
     assert!(board_html.contains(r#"id="cb-swarm-so""#));
     assert!(board_html.contains(r#"id="cb-swarm-so-extra""#));
 }
+
+#[tokio::test]
+async fn verify_blocks_empty_note_on_abstain_and_surfaces_abstain_across_views() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+    fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Abstained Claim\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $P(n)$ holds.\n\n## Proof\n\nVerified by external table.\n",
+    )
+    .unwrap();
+    let ws0 = Workspace::load(root).unwrap();
+    let h = evaluate_workspace(&ws0)
+        .card("t1", "c1")
+        .unwrap()
+        .merkle_hash
+        .clone();
+    let mut ev = EvidenceFile::default();
+    ev.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Abstain,
+        claim_hash: h,
+        reviewer: "driver:claude-code".into(),
+        driver: Some("claude-code".into()),
+        model: None,
+        model_family: Some("anthropic".into()),
+        effort: None,
+        notes: "Abstain reason: External table not inlined.".into(),
+        recorded_at: chrono::Utc::now(),
+        check_file_hashes: BTreeMap::new(),
+    });
+    ws0.save_evidence("t1", "c1", &ev).unwrap();
+
+    let canon = root.canonicalize().unwrap();
+    let state = Arc::new(AppState::new(
+        canon,
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(state.clone());
+
+    // 1. Workbench renders Referee ABSTAIN blocker, Sign-off tab includes c1, preview drawer shows ABSTAIN.
+    let wb_html = String::from_utf8(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/c/c1?filter=signoff")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(wb_html.contains("Referee ABSTAIN:"));
+    assert!(wb_html.contains("External table not inlined."));
+    assert!(wb_html.contains("referee abstained on current hash"));
+
+    let drawer_html = String::from_utf8(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/c/c1/preview-drawer")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(drawer_html.contains("Referee ABSTAIN: External table not inlined."));
+    assert!(!drawer_html.contains("Clean on current revision."));
+
+    // 2. POST /verify with empty note on ABSTAIN MUST fail with 400!
+    let r_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/verify")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={}&note=", state.csrf_token)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_empty.status(), StatusCode::BAD_REQUEST);
+
+    // 3. POST /verify with waive_gap=1 on ABSTAIN MUST fail with 400!
+    let r_waive = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/verify")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={}&waive_gap=1&note=checked",
+                    state.csrf_token
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_waive.status(), StatusCode::BAD_REQUEST);
+
+    // 4. POST /verify with non-empty note succeeds and records override warning.
+    let r_ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/verify")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={}&note=Checked+table+by+hand",
+                    state.csrf_token
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::SEE_OTHER);
+    let saved = Workspace::load(root).unwrap().load_evidence("t1", "c1");
+    let hs = saved.human_signoff.unwrap();
+    assert!(
+        hs.had_override_warnings
+            .contains(&"referee abstained on current hash".to_string())
+    );
+}

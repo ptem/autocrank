@@ -601,6 +601,7 @@ pub struct NoteDoc {
 #[serde(rename_all = "UPPERCASE")]
 pub enum RefereeVerdict {
     Pass,
+    Abstain,
     Gap,
     Fail,
 }
@@ -609,6 +610,7 @@ impl RefereeVerdict {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_uppercase().as_str() {
             "PASS" => Some(Self::Pass),
+            "ABSTAIN" | "UNVERIFIABLE" | "ABSTAINED" => Some(Self::Abstain),
             "GAP" => Some(Self::Gap),
             "FAIL" => Some(Self::Fail),
             _ => None,
@@ -618,8 +620,9 @@ impl RefereeVerdict {
     pub fn severity(self) -> u8 {
         match self {
             Self::Pass => 1,
-            Self::Gap => 2,
-            Self::Fail => 3,
+            Self::Abstain => 2,
+            Self::Gap => 3,
+            Self::Fail => 4,
         }
     }
 }
@@ -628,6 +631,7 @@ impl std::fmt::Display for RefereeVerdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RefereeVerdict::Pass => write!(f, "PASS"),
+            RefereeVerdict::Abstain => write!(f, "ABSTAIN"),
             RefereeVerdict::Gap => write!(f, "GAP"),
             RefereeVerdict::Fail => write!(f, "FAIL"),
         }
@@ -750,6 +754,7 @@ impl RefereeRecord {
         let primary_prefix = match self.verdict {
             RefereeVerdict::Fail => Some("critical errors:"),
             RefereeVerdict::Gap => Some("gaps:"),
+            RefereeVerdict::Abstain => Some("abstain reason:"),
             RefereeVerdict::Pass => None,
         };
         if let Some(prefix) = primary_prefix
@@ -816,6 +821,7 @@ fn extract_labeled_section(raw: &str, prefix_lower: &str) -> Option<String> {
             if t.is_empty()
                 || lower.starts_with("critical errors:")
                 || lower.starts_with("gaps:")
+                || lower.starts_with("abstain reason:")
                 || lower.starts_with("unused hypotheses:")
                 || lower.starts_with("summary:")
             {
@@ -1029,7 +1035,7 @@ pub struct EvidenceFile {
     pub referee: Option<RefereeRecord>,
     /// Independent blind-referee passes recorded on the same `claim_hash` (e.g. second opinions
     /// from another driver, model, or effort level). Populated when 2+ passes exist on a hash;
-    /// `referee` always mirrors the governing strictest verdict (`FAIL > GAP > PASS`).
+    /// `referee` always mirrors the governing strictest verdict (`FAIL > GAP > ABSTAIN > PASS`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referee_passes: Vec<RefereeRecord>,
     /// Append-only audit trail of non-precheck blind referee passes across all revisions.
@@ -1140,11 +1146,15 @@ impl EvidenceFile {
     }
 
     /// True if any non-precheck blind referee pass in this card's audit history (including
-    /// legacy `referee` / `referee_passes` when `referee_history` is empty) returned `GAP` or `FAIL`.
+    /// legacy `referee` / `referee_passes` when `referee_history` is empty) returned `GAP`, `FAIL`,
+    /// or `ABSTAIN`.
     pub fn has_prior_non_precheck_rejection(&self) -> bool {
-        self.effective_referee_history()
-            .iter()
-            .any(|h| matches!(h.verdict, RefereeVerdict::Gap | RefereeVerdict::Fail))
+        self.effective_referee_history().iter().any(|h| {
+            matches!(
+                h.verdict,
+                RefereeVerdict::Gap | RefereeVerdict::Fail | RefereeVerdict::Abstain
+            )
+        })
     }
 
     /// Backfill `referee_history` from legacy `referee` / `referee_passes` ONLY when
@@ -1194,7 +1204,7 @@ impl EvidenceFile {
 
     /// Record a new referee pass. Independent passes on the same logical revision (`claim_hash`
     /// or its read-time `legacy_hash`) are preserved and aggregated conservatively
-    /// (`FAIL > GAP > PASS`, breaking ties by latest `recorded_at`) so a second opinion can catch
+    /// (`FAIL > GAP > ABSTAIN > PASS`, breaking ties by latest `recorded_at`) so a second opinion can catch
     /// missed defects and never erases an unresolved `GAP`/`FAIL` on an unchanged proof revision.
     #[cfg(test)]
     pub fn record_referee_pass(&mut self, rec: RefereeRecord) {
@@ -1279,6 +1289,7 @@ pub enum EpistemicState {
     Falsified,
     NeedsReferee,
     RefereeGap,
+    RefereeAbstain,
     RefereedPass,
     FormalProved,
     HumanVerified,
@@ -1676,5 +1687,41 @@ mod tests {
         assert!(hist_only.referee_history.is_empty());
         let stmt_only: EvidenceFile = serde_json::from_str(r#"{"statement_history":[]}"#).unwrap();
         assert!(stmt_only.statement_history.is_empty());
+
+        // Severity ordering: Fail(4) > Gap(3) > Abstain(2) > Pass(1).
+        let mut ev_sev = EvidenceFile::default();
+        let mut p1 = mk_rec(RefereeVerdict::Pass, "driver:a", "Clean.");
+        p1.recorded_at = t0;
+        let mut p2 = mk_rec(
+            RefereeVerdict::Abstain,
+            "driver:b",
+            "Abstain reason: Needs external CAS table.",
+        );
+        p2.recorded_at = t0 + chrono::Duration::seconds(5);
+        ev_sev.record_referee_pass(p1);
+        ev_sev.record_referee_pass(p2.clone());
+        assert_eq!(
+            ev_sev.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Abstain
+        );
+        assert_eq!(
+            ev_sev
+                .referee
+                .as_ref()
+                .unwrap()
+                .lead_finding(120)
+                .as_deref(),
+            Some("Needs external CAS table.")
+        );
+        assert!(ev_sev.has_prior_non_precheck_rejection());
+
+        // GAP beats ABSTAIN so a concrete fixable gap is never masked by a weaker abstention.
+        let mut p3 = mk_rec(RefereeVerdict::Gap, "driver:c", "Gaps: missing bound.");
+        p3.recorded_at = t0 + chrono::Duration::seconds(10);
+        ev_sev.record_referee_pass(p3);
+        assert_eq!(
+            ev_sev.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Gap
+        );
     }
 }

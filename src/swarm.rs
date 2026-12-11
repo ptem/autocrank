@@ -62,6 +62,7 @@ pub enum SwarmCardPhase {
     ReviewRequired,
     Landed,
     Gap,
+    Abstained,
     Falsified,
     Conflict,
     Failed,
@@ -76,6 +77,7 @@ impl SwarmCardPhase {
                 | Self::ReviewRequired
                 | Self::Landed
                 | Self::Gap
+                | Self::Abstained
                 | Self::Falsified
                 | Self::Conflict
                 | Self::Failed
@@ -152,6 +154,7 @@ impl SwarmCardRuntime {
                     | SwarmCardPhase::ReviewRequired
                     | SwarmCardPhase::Conflict
                     | SwarmCardPhase::Gap
+                    | SwarmCardPhase::Abstained
             );
         let can_discard =
             has_branch && self.phase.is_terminal() && self.phase != SwarmCardPhase::Landed;
@@ -1675,6 +1678,7 @@ impl SwarmManager {
                             CookPhase::Refereeing => SwarmCardPhase::Refereeing,
                             CookPhase::Passed => SwarmCardPhase::Passed,
                             CookPhase::Gap => SwarmCardPhase::Gap,
+                            CookPhase::Abstained => SwarmCardPhase::Abstained,
                             CookPhase::Falsified => SwarmCardPhase::Falsified,
                             CookPhase::Stopped => SwarmCardPhase::Cancelled,
                         };
@@ -1825,6 +1829,19 @@ impl SwarmManager {
                                     c.push_log(format!(
                                         "[swarm] falsified (branch `{}` preserved): {}",
                                         outcome.branch, outcome.summary
+                                    ));
+                                });
+                            } else if outcome.final_phase == CookPhase::Abstained {
+                                mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                    c.phase = SwarmCardPhase::Abstained;
+                                    c.summary = if outcome.summary.is_empty() {
+                                        "Referee abstained (human review needed)".into()
+                                    } else {
+                                        outcome.summary.clone()
+                                    };
+                                    c.push_log(format!(
+                                        "[swarm] referee abstained (branch `{}` preserved; click Land to pull edits for human review): {}",
+                                        outcome.branch, c.summary
                                     ));
                                 });
                             } else {

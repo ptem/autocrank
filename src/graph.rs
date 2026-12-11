@@ -102,6 +102,14 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
             human_verified: false,
         };
     }
+    if st.state == EpistemicState::RefereeAbstain {
+        return CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "ABST",
+            header_code: "ABST",
+            human_verified: false,
+        };
+    }
     if st.has_suspect_taint() {
         return CardStatusGlyph {
             tone: "err",
@@ -199,6 +207,7 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
             human_verified: false,
         },
         EpistemicState::RefereeGap
+        | EpistemicState::RefereeAbstain
         | EpistemicState::Falsified
         | EpistemicState::Stale
         | EpistemicState::Cycle => unreachable!(),
@@ -540,7 +549,7 @@ fn card_severity(st: &DerivedClaimState) -> EdgeSeverity {
         EdgeSeverity::Clean
     } else if matches!(
         st.state,
-        EpistemicState::Stale | EpistemicState::NeedsReferee
+        EpistemicState::Stale | EpistemicState::NeedsReferee | EpistemicState::RefereeAbstain
     ) || !st.taints.is_empty()
         || st.check_modified_since_referee
     {
@@ -917,7 +926,9 @@ pub fn build_dag_layout(
             && !st.check_modified_since_referee
             && matches!(
                 st.state,
-                EpistemicState::RefereeGap | EpistemicState::Falsified
+                EpistemicState::RefereeGap
+                    | EpistemicState::RefereeAbstain
+                    | EpistemicState::Falsified
             );
         let mut blockers = Vec::new();
         if st.statement_lock_broken {
@@ -958,6 +969,13 @@ pub fn build_dag_layout(
                 None => blockers.push("Open blind-referee gap".into()),
             }
         }
+        if st.state == EpistemicState::RefereeAbstain {
+            let msg = ref_rec
+                .and_then(|r| r.lead_finding(140))
+                .map(|l| format!("Referee ABSTAIN: {l}"))
+                .unwrap_or_else(|| "Referee abstained (human review needed)".into());
+            blockers.push(msg);
+        }
         if st.check_modified_since_referee {
             blockers.push("Check script modified since last referee pass".into());
         }
@@ -985,6 +1003,7 @@ pub fn build_dag_layout(
                 EpistemicState::RefereedPass
                     | EpistemicState::FormalProved
                     | EpistemicState::HumanVerified
+                    | EpistemicState::RefereeAbstain
             ) || st
                 .taint_entries
                 .iter()

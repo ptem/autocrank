@@ -156,6 +156,7 @@ pub fn render_claim_panes(
                         st.state,
                         EpistemicState::Falsified
                             | EpistemicState::RefereeGap
+                            | EpistemicState::RefereeAbstain
                             | EpistemicState::Cycle
                     ),
             ),
@@ -372,7 +373,7 @@ pub fn render_claim_panes(
         && !st.check_modified_since_referee
         && matches!(
             st.state,
-            EpistemicState::RefereeGap | EpistemicState::Falsified
+            EpistemicState::RefereeGap | EpistemicState::RefereeAbstain | EpistemicState::Falsified
         );
     if st.state == EpistemicState::Falsified {
         if st.referee_current
@@ -443,6 +444,20 @@ pub fn render_claim_panes(
                     ));
                 }
             }
+        } else if st.state == EpistemicState::RefereeAbstain {
+            let detail = ref_rec
+                .and_then(|r| r.lead_finding(160))
+                .map(|l| escape_html(&l))
+                .unwrap_or_else(|| {
+                    "referee abstained because the claim could not be verified from the packet alone."
+                        .into()
+                });
+            blocker_items.push((
+                false,
+                format!(
+                    r#"<strong>Referee ABSTAIN:</strong> {detail} <button type="button" class="rr-jump-link" onclick="jumpToRefereeReport()">Full report &darr;</button><div class="rr-blocker-cue">Add missing context/definitions/checks, or verify directly with a written human sign-off note.</div>"#
+                ),
+            ));
         } else if !st.referee_current && !st.human_current && st.state != EpistemicState::Falsified
         {
             blocker_items.push((false, "No referee pass on the current revision yet.".into()));
@@ -932,7 +947,7 @@ pub fn render_claim_panes(
         }
         let v_cls = match r.verdict {
             RefereeVerdict::Pass => "success",
-            RefereeVerdict::Gap => "warning",
+            RefereeVerdict::Gap | RefereeVerdict::Abstain => "warning",
             RefereeVerdict::Fail => "error",
         };
         let passes = ev.map(|e| e.all_referee_passes()).unwrap_or_default();
@@ -959,7 +974,7 @@ pub fn render_claim_panes(
             for (idx, p) in passes.iter().enumerate() {
                 let p_cls = match p.verdict {
                     RefereeVerdict::Pass => "success",
-                    RefereeVerdict::Gap => "warning",
+                    RefereeVerdict::Gap | RefereeVerdict::Abstain => "warning",
                     RefereeVerdict::Fail => "error",
                 };
                 ref_html.push_str(&format!(
@@ -1097,6 +1112,8 @@ pub fn render_claim_panes(
             let mut other_warns = Vec::new();
             if !st.referee_current {
                 other_warns.push("no current referee pass");
+            } else if ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Abstain) {
+                other_warns.push("referee abstained on current hash");
             }
             if st.has_failed_check {
                 other_warns.push("a bound check failed");
@@ -1223,6 +1240,7 @@ pub fn render_claim_panes(
     <select name="verdict">
       <option value="PASS">PASS</option>
       <option value="GAP">GAP</option>
+      <option value="ABSTAIN">ABSTAIN</option>
       <option value="FAIL">FAIL</option>
       <option value="AUTO">Auto-parse pasted verdict</option>
     </select>

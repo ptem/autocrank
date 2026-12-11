@@ -334,6 +334,7 @@ pub struct WorkspaceProgressStats {
     pub human_verified: usize,
     pub formal_proved: usize,
     pub referee_gap: usize,
+    pub referee_abstain: usize,
     pub waived_gaps: usize,
     pub falsified: usize,
     pub stale: usize,
@@ -480,6 +481,9 @@ impl WorkspaceProgressStats {
                             EpistemicState::RefereeGap => {
                                 s.referee_gap += 1;
                                 tr.referee_gap += 1;
+                            }
+                            EpistemicState::RefereeAbstain => {
+                                s.referee_abstain += 1;
                             }
                             EpistemicState::Falsified | EpistemicState::Cycle => {
                                 s.falsified += 1;
@@ -658,6 +662,7 @@ pub struct AdvancedLedgerStats {
     pub referee_runs: usize,
     pub referee_pass: usize,
     pub referee_gap: usize,
+    pub referee_abstain: usize,
     pub referee_fail: usize,
     pub referee_other: usize,
     pub referee_retries: usize,
@@ -685,6 +690,7 @@ pub fn compute_advanced_ledger_stats(
     let mut referee_runs = 0usize;
     let mut referee_pass = 0usize;
     let mut referee_gap = 0usize;
+    let mut referee_abstain = 0usize;
     let mut referee_fail = 0usize;
     let mut referee_other = 0usize;
     let mut referee_retries = 0usize;
@@ -724,6 +730,7 @@ pub fn compute_advanced_ledger_stats(
             match e.raw_outcome.to_ascii_uppercase().as_str() {
                 "PASS" => referee_pass += 1,
                 "GAP" => referee_gap += 1,
+                "ABSTAIN" | "UNVERIFIABLE" => referee_abstain += 1,
                 "FAIL" => referee_fail += 1,
                 _ => referee_other += 1,
             }
@@ -859,6 +866,7 @@ pub fn compute_advanced_ledger_stats(
         referee_runs,
         referee_pass,
         referee_gap,
+        referee_abstain,
         referee_fail,
         referee_other,
         referee_retries,
@@ -916,7 +924,7 @@ pub fn render_stats_markdown(
         ws_stats.clean_green,
         ws_stats.claims,
         ws_stats.passed_tainted,
-        ws_stats.referee_gap,
+        ws_stats.referee_gap + ws_stats.referee_abstain,
         ws_stats.falsified + ws_stats.broken_locks,
         ws_stats.stale + ws_stats.untested + ws_stats.needs_referee,
     ));
@@ -1021,12 +1029,21 @@ pub fn render_stats_markdown(
     if advanced.referee_runs > 0 {
         let rr = advanced.referee_runs as f64;
         out.push_str(&format!(
-            "- **Referee signal ({} runs):** {} PASS ({:.0}%) · {} GAP ({:.0}%) · {} FAIL ({:.0}%){} · {} parse retries\n",
+            "- **Referee signal ({} runs):** {} PASS ({:.0}%) · {} GAP ({:.0}%){} · {} FAIL ({:.0}%){} · {} retries\n",
             advanced.referee_runs,
             advanced.referee_pass,
             (advanced.referee_pass as f64 * 100.0) / rr,
             advanced.referee_gap,
             (advanced.referee_gap as f64 * 100.0) / rr,
+            if advanced.referee_abstain > 0 {
+                format!(
+                    " · {} ABSTAIN ({:.0}%)",
+                    advanced.referee_abstain,
+                    (advanced.referee_abstain as f64 * 100.0) / rr
+                )
+            } else {
+                String::new()
+            },
             advanced.referee_fail,
             (advanced.referee_fail as f64 * 100.0) / rr,
             if advanced.referee_other > 0 {
@@ -1384,7 +1401,7 @@ mod tests {
         assert!(md.contains("formal (Lean) 1/1 · falsification 2/2"));
         assert!(md.contains("**Wall time:** total 10.0s · avg 5.0s · p50 4.2s · p95 5.8s"));
         assert!(md.contains("**Referee signal (2 runs):** 1 PASS (50%) · 1 GAP (50%)"));
-        assert!(md.contains("1 parse retries"));
+        assert!(md.contains("1 retries"));
         assert!(md.contains("| referee | `claude-opus-4-6` | high | 2 | 3 |"));
         assert!(md.contains("#### Task efficiency & latency"));
         assert!(md.contains("#### Top card hotspots"));

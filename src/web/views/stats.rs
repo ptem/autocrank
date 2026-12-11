@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 fn outcome_tone(outcome: &str) -> &'static str {
     match outcome.to_ascii_uppercase().as_str() {
         "PASS" | "OK" => "success",
-        "GAP" | "NEEDS_REVISION" => "warning",
+        "GAP" | "ABSTAIN" | "UNVERIFIABLE" | "NEEDS_REVISION" => "warning",
         "FAIL" | "ERROR" => "error",
         _ => "muted",
     }
@@ -23,7 +23,15 @@ fn render_outcome_dots(outcomes: &BTreeMap<String, usize>) -> String {
     if outcomes.is_empty() {
         return r#"<span class="muted">&mdash;</span>"#.to_string();
     }
-    let order = ["PASS", "GAP", "FAIL", "NEEDS_REVISION", "ok", "error"];
+    let order = [
+        "PASS",
+        "GAP",
+        "ABSTAIN",
+        "FAIL",
+        "NEEDS_REVISION",
+        "ok",
+        "error",
+    ];
     let mut keys: Vec<&String> = outcomes.keys().collect();
     keys.sort_by_key(|k| {
         order
@@ -143,10 +151,18 @@ fn render_advanced_sections(
         ));
         if advanced.referee_runs > 0 {
             let rr = advanced.referee_runs as f64;
+            let abst_part = if advanced.referee_abstain > 0 {
+                format!(
+                    " · {:.0}% ABSTAIN",
+                    (advanced.referee_abstain as f64 * 100.0) / rr
+                )
+            } else {
+                String::new()
+            };
             right_rows.push((
                 "Referee signal",
                 format!(
-                    "{:.0}% PASS · {:.0}% GAP · {:.0}% FAIL · {} retries",
+                    "{:.0}% PASS · {:.0}% GAP{abst_part} · {:.0}% FAIL · {} retries",
                     (advanced.referee_pass as f64 * 100.0) / rr,
                     (advanced.referee_gap as f64 * 100.0) / rr,
                     (advanced.referee_fail as f64 * 100.0) / rr,
@@ -502,6 +518,7 @@ pub fn render_stats_page(
         let fail = ws_stats.falsified;
         let warn = ws_stats
             .referee_gap
+            .saturating_add(ws_stats.referee_abstain)
             .saturating_add(ws_stats.stale)
             .saturating_add(ws_stats.passed_tainted);
         let rest = ws_stats
@@ -532,7 +549,7 @@ pub fn render_stats_page(
     } else {
         ""
     };
-    let gap_tone = if ws_stats.referee_gap > 0 {
+    let gap_tone = if ws_stats.referee_gap + ws_stats.referee_abstain > 0 {
         "warning"
     } else {
         ""

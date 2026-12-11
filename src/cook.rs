@@ -32,6 +32,7 @@ pub enum CookPhase {
     Refereeing,
     Passed,
     Gap,
+    Abstained,
     Falsified,
     Stopped,
 }
@@ -1275,6 +1276,17 @@ pub async fn run_cook_with_hooks(
         {
             last_refereed_sha.insert(target_claim.clone(), base_sha.clone());
         }
+        if opts.claim.is_some() && cur_state == EpistemicState::RefereeAbstain {
+            emit(
+                &log_tx,
+                format!(
+                    "[cook] target `{target_claim}` is in RefereeAbstain on the current revision; halting for human review instead of retrying."
+                ),
+            );
+            final_phase = CookPhase::Abstained;
+            summary = "Referee abstained (human review needed)".into();
+            break;
+        }
         if opts.claim.is_some()
             && matches!(
                 cur_state,
@@ -1941,6 +1953,33 @@ pub async fn run_cook_with_hooks(
                 "Second-opinion referee returned FAIL".into()
             } else {
                 "Referee returned FAIL".into()
+            };
+            break;
+        }
+        if verdict == RefereeVerdict::Abstain {
+            let reason = Workspace::load(&wt_dir)
+                .ok()
+                .and_then(|w| w.load_evidence(&opts.thread, &target_claim).referee)
+                .and_then(|r| r.lead_finding(160));
+            let prefix = if second_opinion_ran {
+                "Second-opinion referee abstained"
+            } else {
+                "Referee abstained"
+            };
+            emit(
+                &log_tx,
+                format!(
+                    "[cook] HALT: {prefix} on `{target_claim}` (human review needed){}.",
+                    reason
+                        .as_deref()
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default()
+                ),
+            );
+            final_phase = CookPhase::Abstained;
+            summary = match reason {
+                Some(r) => format!("{prefix}: {r}"),
+                None => format!("{prefix} (human review needed)"),
             };
             break;
         }
@@ -2850,5 +2889,119 @@ mod tests {
             .expect("expected DriverStepError on second-opinion failure");
         assert_eq!(dse.driver, "so-429");
         assert_eq!(dse.model.as_deref(), Some("gpt-5.4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cook_halts_immediately_on_referee_abstain_without_retrying() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        crate::workspace::init_workspace(root, "abstain-test", "t1", VerificationMode::Hybrid)
+            .unwrap();
+        std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+        std::fs::write(root.join("threads/t1/checks/c1.sh"), "exit 0\n").unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Abstain target\"\nkind = \"claim\"\n\n[[checks]]\nid = \"ok\"\nrunner = \"sh\"\npath = \"checks/c1.sh\"\nkind = \"falsification\"\n+++\n\n## Statement\nFor all $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\nApply the regularity theorem from the cited external source directly to $n \\ge 1$ to obtain $n^2 - n = n(n-1) \\ge 0$.\n",
+        )
+        .unwrap();
+
+        let ws_init = Workspace::load(root).unwrap();
+        rt.block_on(crate::runners::run_bound_check(&ws_init, "t1", "c1", "ok"))
+            .unwrap();
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test User"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let dev_count = root.join("dev-count");
+        let ref_count = root.join("ref-count");
+        let dev_bin = root.join("dev.sh");
+        let ref_bin = root.join("ref.sh");
+        let write_exe = |p: &Path, body: &str| {
+            std::fs::write(p, body).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(p, perms).unwrap();
+        };
+        write_exe(
+            &dev_bin,
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{}\"\n",
+                dev_count.display()
+            ),
+        );
+        write_exe(
+            &ref_bin,
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{}\"\nprintf 'VERDICT: ABSTAIN\\nPROOF_AUDIT: ABSTAIN\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: ABSTAIN\\nCRITICAL_ERRORS: none\\nGAPS: none\\nABSTAIN_REASON: Cited external excerpt omits required regularity hypothesis.\\nSUMMARY: Needs human inspection of source.\\n'\n",
+                ref_count.display()
+            ),
+        );
+        std::fs::write(
+            root.join("drivers.toml"),
+            format!(
+                "[drivers.dev-mock]\nkind = \"cli\"\ncmd = [\"{}\"]\n\n[drivers.ref-abstain]\nkind = \"cli\"\ncmd = [\"{}\"]\n",
+                dev_bin.display(),
+                ref_bin.display()
+            ),
+        )
+        .unwrap();
+
+        let out = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: Some("c1".into()),
+                    max_steps: 3,
+                    step_timeout_secs: 30,
+                    dev_driver: "dev-mock".into(),
+                    referee_driver: "ref-abstain".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::High,
+                    referee_effort: EffortLevel::High,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(out.final_phase, CookPhase::Abstained);
+        assert!(
+            !dev_count.exists(),
+            "cook must halt immediately on ABSTAIN without invoking dev"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ref_count).unwrap().lines().count(),
+            1
+        );
+        let ev = Workspace::load(&out.worktree)
+            .unwrap()
+            .load_evidence("t1", "c1");
+        assert_eq!(
+            ev.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Abstain
+        );
     }
 }
