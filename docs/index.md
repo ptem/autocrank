@@ -6,7 +6,7 @@
 
 Everything lives in plain Markdown, TOML, and code files inside a normal Git repo. There is no hosted backend, no database, and no Node runtime. The tool builds as one Rust binary and bundles HTMX and KaTeX offline.
 
-![autocrank workbench in dark mode showing a Kottwitz cohomology card, Lean 4 and Python checks, statement lock, and upstream blockers](./images/workbench-balmer-dark.png)
+![autocrank workbench in dark mode showing a spectral-gap card, Lean 4 and Python checks, statement lock, and Audit history](./images/workbench-dark.png)
 
 ## The mental model in 60 seconds
 
@@ -16,11 +16,11 @@ Most math projects break down in the same way: you edit a definition in lemma 2,
 
 1. **Every card gets a workspace-wide Merkle hash.** Cards live under `threads/<thread>/cards/*.md` with `kind = "claim"` (default), `"definition"`, or `"example"`. `autocrank` hashes `## Statement` (or `## Definition` / `## Example`), `## Proof`, optional external `proof_file`, referenced shared or thread conventions, cited excerpts, and upstream card hashes — including cross-thread dependencies (`other-thread/card`). Cross-reference cards and excerpts anywhere in prose using nLab-style `[[slug]]` wiki-links (leaving math spans like `$\mathbb{Z}_p[[T]]$` untouched).
 2. **Working notes stay unhashed.** Anything under `## Notes` (or inside `notes/scratch.md`) is outside the hash. You can jot down intuition, open `?` questions, or paper typos without invalidating verdicts.
-3. **Status comes from CLI receipts, never hand-edited badges.** Check runs, blind referee verdicts (including independent **second-opinion** passes aggregated conservatively under `FAIL > GAP > PASS`), statement locks, and human sign-offs (with optional finding-bound `--waive-gap` waivers; `FAIL` is never waivable) live as JSON receipts under `.evidence/`, bound to the exact card hash they tested. Edit a premise, and downstream cards automatically turn `Stale`.
+3. **Status comes from CLI receipts, never hand-edited badges.** Check runs, blind referee verdicts (including independent **second-opinion** passes aggregated conservatively under `FAIL > GAP > ABSTAIN > PASS`), statement locks, and human sign-offs (with optional finding-bound `--waive-gap` waivers; `FAIL` is never waivable) live as JSON receipts under `.evidence/`, bound to the exact card hash they tested. Edit a premise, and downstream cards automatically turn `Stale`.
 4. **Upstream issues propagate downstream and excerpt verification stays human-only.** If an upstream claim has an open referee gap, a broken statement lock, a failed check, or an unverified excerpt or scanned PDF, downstream cards stay flagged (`DEPS` or `SRC?`) instead of turning green. Agents leave newly transcribed excerpts `draft`/`ocr_unverified` and cannot invoke `source verify-excerpt` (which requires a real human TTY or browser click). Definitions hash into downstream cards cleanly without requiring a proof of their own.
 5. **Audit the whole graph bottom-up and measure token usage locally.** `autocrank next` lists the unblocked leaves ready for work, the **Board** view (`/graph` and `/t/{thread}/graph`) plots the workspace DAG left-to-right with red blocker strings, 1-click card links, live in-place referee runs, and click-to-pin upstream cones/blast radii, and `autocrank stats` summarizes raw per-run token counts captured locally in gitignored `.ledger/runs/`.
 
-![Multi-thread Crank Board showing kottwitz-rigidification and shim2-formalism swimlanes, dashed cross-thread edges, pinned upstream cone + downstream blast radius, and the balanced footer with in-place Run referee controls](./images/crank-board-workspace.png)
+![Multi-thread Crank Board showing character-sums, spectral-gap, and random-walks swimlanes, dashed cross-thread edges, pinned upstream cone and downstream blast radius, and the preview drawer with in-place Run referee controls](./images/crank-board-workspace.png)
 
 ## One continuous research loop
 

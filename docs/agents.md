@@ -92,7 +92,7 @@ Use at the start of any fresh chat so the agent does not burn context reading ev
 Default workflow for background papers taken as fact: registers the PDF or arXiv source, adds workspace-root shared `conventions.toml` entries (`--source-notation`) and optional `DEF` cards, captures verbatim `SRC` excerpts with `--context`, `--conv`, and unhashed `## Notes` (leaving them `draft`/`ocr_unverified` for human verification), and optionally adds `EX` sanity checks. Creates zero `claim` cards.
 
 ### `autocrank-decompile`
-Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding shared or thread `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs (leaving them `draft`/`ocr_unverified` for owner verification — agents never call `source verify-excerpt` or set `status = "verified"`), creating atomic prose-titled `definition`, `claim`, and `example` cards (`autocrank new-card`), wiring local or cross-thread dependencies, locking fixed statements (`autocrank lock-statement`), binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
+Walks the agent through paper decompilation: ingesting a PDF or arXiv paper, rendering dense pages with `source render-page`, reading the PNGs visually, adding shared or thread `conventions.toml` entries with `--source-notation`, saving verbatim excerpts via single-quoted `--stdin` heredocs (leaving them `draft`/`ocr_unverified` for owner verification; agents never call `source verify-excerpt` or set `status = "verified"`), promoting excerpts into audited `claim` cards via `autocrank card from-excerpt` or creating atomic prose-titled `definition`, `claim`, and `example` cards (`autocrank new-card`), wiring local or cross-thread dependencies, locking fixed statements (`autocrank lock-statement`), binding Python falsification + Lean 4 proofs, and logging printed paper typos in `## Notes`.
 
 ### `autocrank-referee`
 Runs a strict blind adversarial audit without confirmation bias:
@@ -100,9 +100,9 @@ Runs a strict blind adversarial audit without confirmation bias:
 1. Runs zero-token deterministic pre-checks (`autocrank referee precheck <thread> <card>`), blocking broken statement locks, stubs, and handwaves, and warning on unverified excerpts or unlinked convention macros.
 2. Never grades a proof inside the chat that drafted it. If a CLI or API driver is configured (for example `claude-code`, `codex-cli`, or `gemini-cli`), it runs `autocrank referee run <thread> <card> --driver <driver> [--model <m>] [--effort <e>]`.
    - For `claude-code`, `autocrank` invokes `claude -p` locked down and single-turn: `--tools "" --strict-mcp-config --disable-slash-commands --setting-sources "" --system-prompt <short> --output-format json --no-session-persistence`, passes `--effort` (default `high`) and optional `--model`, and sets `DISABLE_PROMPT_CACHING=1` (avoiding wasted 1.25× cache writes on 1-turn calls). It never passes `--bare` (which breaks Claude Pro/Max subscription OAuth) and warns if `ANTHROPIC_API_KEY` is exported in the shell.
-   - For `codex-cli`, `autocrank` passes `--sandbox read-only --skip-git-repo-check` plus effort/model flags; all blind CLI referees spawn in an isolated empty temporary directory so they cannot read workspace `## Notes`, `routes.toml`, or `.evidence/`. For malformed outputs missing `VERDICT:`, `autocrank` performs at most one lightweight formatting-repair retry.
-   - `parse_referee_output` enforces structured sub-checks (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE`) and mechanically demotes `VERDICT: PASS` to `GAP` if any sub-check is `FAIL`.
-3. Otherwise (harness-native fallback), it calls `autocrank prompt referee <thread> <card>` — which automatically strips unhashed `## Notes` and route history, **inlines the actual bound check script source code with line numbers** (including `UNRUN` and `STALE` checks), and inlines cross-thread upstream conventions — pastes the entire packet inline into a fresh zero-history read-only subagent with tool calls forbidden (completing in 1 turn), and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
+   - For `codex-cli`, `autocrank` passes `--sandbox read-only --skip-git-repo-check` plus effort/model flags; all blind CLI referees spawn in an isolated empty temporary directory so they cannot read workspace `## Notes`, `routes.toml`, or `.evidence/`. Malformed outputs or unanchored `GAP`/`FAIL` findings share a strict 1-retry budget at `EffortLevel::Low` (without allowing a retry to soften a prior verdict).
+   - `parse_referee_output` enforces structured sub-checks (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE`), accepts explicit `ABSTAIN` (requiring a concrete `ABSTAIN_REASON:`), checks anchored `[SECTION:LINE]` quotes against the exact packet corpus, and mechanically demotes `VERDICT: PASS` to `GAP` or `ABSTAIN` when any sub-check fails or abstains.
+3. Otherwise (harness-native fallback), it calls `autocrank prompt referee <thread> <card>` (which strips unhashed `## Notes` and route history, inlines anchored bound check script sources plus unified `CHECK_MODIFIED` diffs, and inlines cross-thread upstream conventions), pastes the entire packet inline into a fresh zero-history read-only subagent with tool calls forbidden (completing in 1 turn), and pipes the returned fenced `autocrank-verdict` block into `autocrank referee record`.
 
 ---
 
@@ -111,7 +111,7 @@ Runs a strict blind adversarial audit without confirmation bias:
 Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq` or Python required). They check `PATH` first, then fall back to `direnv exec` if `.direnv/` already exists (~50 ms cached; never invokes slow `nix develop` on file edits, and no-ops cleanly otherwise):
 
 - **Claude Code (`PreToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-pre-edit` blocks direct edits under `.evidence/` AND blocks edits setting `status = "verified"` under `library/excerpts/` with exit code `2`.
-- **Claude Code (`PreToolUse` on `Bash`):** `autocrank hook claude-pre-bash` blocks `autocrank source verify-excerpt`, `autocrank source suspect --clear`, `autocrank verify`, `autocrank lock-statement --unlock`, and shell mutations targeting `.evidence/` or `library/excerpts/` with exit code `2`.
+- **Claude Code (`PreToolUse` on `Bash`):** `autocrank hook claude-pre-bash` blocks `autocrank source verify-excerpt`, `autocrank source suspect --clear`, `autocrank verify`, `autocrank lock-statement --unlock`, `autocrank card set-kind` downgrades off `claim` (fail-closed allowlist permitting only literal promotions to `claim`), and shell mutations targeting `.evidence/` or `library/excerpts/` with exit code `2`.
 - **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, `conventions.toml`, or `project.toml`, surfacing schema, link, cycle, or broken statement-lock errors immediately.
 - **Antigravity (`PostToolUse` on file edit/write tools):** `autocrank hook agy-post-edit` returns `{}` when clean, or returns `overwriteResult` with exact diagnostics if `.evidence/` was edited or `autocrank check` fails.
 
@@ -183,12 +183,13 @@ model = "qwen2.5:32b"
 max_tokens = 4096
 ```
 
-Unattended `cook` and Board **Swarm** run inside isolated git worktrees under `.autocrank-worktrees/`, enforce a per-step timeout, use the pre-packed scoped `fix` prompt on `RefereeGap`, run bound checks plus a locked-down fresh-context referee after every step, block both `.evidence/` tampering and excerpt self-verification, keep out-of-scope stray files unstaged, and stop early if consecutive steps make no progress:
+Unattended `cook` and Board **Swarm** run inside isolated git worktrees under `.autocrank-worktrees/`, enforce a per-step timeout, use the pre-packed scoped `fix` prompt on `RefereeGap` and `Falsified`, run bound checks plus a locked-down fresh-context referee after every step (with optional cross-family `--second-opinion-driver` verification when a card passes after prior `GAP`/`FAIL` attempts), halt immediately on `ABSTAIN` or `A -> B -> A` oscillation, block `.evidence/`, `sources.toml`, and excerpt tampering, revert unrelated tracked edits, and pause Swarm auto-landing in **Review** (`ReviewRequired`) whenever a worker alters a card's statement, kind, conventions, sources, excerpts, bound checks, or helper files (offering an opt-in **Check statement fidelity** button right beside **Land branch** / **Discard branch**):
 
 ```bash
 autocrank cook --thread main --max-steps 4 \
   --dev-driver claude-code --dev-effort high \
-  --referee-driver codex-cli --referee-effort high
+  --referee-driver codex-cli --referee-effort high \
+  --second-opinion-driver gemini-cli
 ```
 
 ### CLI permissions, what each mode needs, and how to manage them

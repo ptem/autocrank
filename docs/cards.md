@@ -60,7 +60,7 @@ Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|de
 | `definition` | `DEF` | `## Definition` | Optional (`sanity` or `formal_proof`) | Not required | Supported (`lock-statement`) | Hashes cleanly into downstream `deps`. Does not enter Frontier unless it has a structural blocker or failed check. |
 | `example` | `EX` | `## Example` | Recommended (`sanity` or `falsification`) | Not required | Supported (`lock-statement`) | Runs toy models or concrete calculations. Clean (`OK`) after its bound checks pass, or `UNCK` before checks run. |
 
-**Notes on statement locks:** `autocrank lock-statement <thread> <card>` records the SHA-256 hash of `kind` plus `## Statement` (or `## Definition` / `## Example`) inside `.evidence/`. If anyone edits the locked text or changes `kind` without unlocking first, the card turns `LOCK!` (red) and blocks verification.
+**Notes on statement locks and kind conversions:** `autocrank lock-statement <thread> <card>` records the SHA-256 hash of `kind` plus `## Statement` (or `## Definition` / `## Example`) inside `.evidence/`. If anyone edits the locked text or changes `kind` without unlocking first, the card turns `LOCK!` (red) and blocks verification. Use `autocrank card set-kind <thread> <card> <claim|definition|example>` (or the Workbench **Kind** control) to convert a card safely: it rewrites the first non-fenced primary heading while preserving suffixes and `## Notes`, refuses locked cards, requires `--force` before converting a `claim` with existing proof text or `proof_file`, and restricts `claim` downgrades to humans. To turn an ingested Library `SRC` excerpt into an audited `CLAIM` card without circular `sources` citations or `suspect` deadlocks, run `autocrank card from-excerpt <thread> <source>#<excerpt>` (which records `audited_excerpt` separately from `sources`).
 
 ### Thread card states
 
@@ -80,6 +80,7 @@ Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|de
 | `○ DRAFT` | `DRAFT` | Muted | Top rule | Untested `CLAIM` with no current check or referee pass. | Write proof, run checks, and run blind referee. |
 | `○ UNCK` | `UNCK` | Muted | Top rule | `EX` card whose bound checks have not run on the current hash. | Run checks (`run-check`). |
 | `● GAP` | `GAP` | Red | **4-sided red** | Blind referee returned `GAP` (missing step or justification), an unwaived gap remains on a signed-off card, or pre-check blocked the proof. | Fix the proof and re-run referee, or explicitly waive via `verify --waive-gap`. |
+| `● ABST` | `ABST` | Amber | Top rule | Blind referee returned `ABSTAIN` (with concrete `ABSTAIN_REASON:`) because verification is impossible from the self-contained packet alone. Halts `cook` and holds Swarm branches for human review. | Add the missing definition or computation and re-run referee, or sign off with an explicit non-empty override `--note` (cannot use `--waive-gap`). |
 | `● LINK` | `LINK` | Red | **4-sided red** | Direct broken reference on this card (missing `dep`, missing `#excerpt`, missing source, or undefined convention). | Fix the broken slug or add the missing target. |
 | `● FAIL` | `FAIL` | Red | **4-sided red** | Blind referee returned `FAIL` or a bound check exited non-zero. **Never waivable.** | Fix the error, re-run checks, and obtain a clean referee pass. |
 | `● LOCK!` | `LOCK!` | Red | **4-sided red** | Statement or `kind` changed while statement-locked. | Revert the edit or run `lock-statement --unlock`. |
@@ -87,7 +88,7 @@ Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|de
 | `● CYCLE` | `CYCLE` | Red | **4-sided red** | Dependency cycle in `deps`. | Break the cycle in frontmatter `deps`. |
 | `◌ REF` / `COOK` | Live | Blue | Animated top sweep | Active background referee, `cook`, or `swarm` job running on this card. | Updates automatically when the run finishes. |
 
-**Multi-pass aggregation:** When a card receives multiple referee passes on the same Merkle hash (for example via **Get second opinion**), `autocrank` keeps every pass and uses the strictest verdict under `FAIL > GAP > PASS`. A later `PASS` on the same unchanged text never erases an earlier `GAP` or `FAIL`.
+**Multi-pass aggregation and history:** When a card receives multiple referee passes on the same Merkle hash (for example via **Get second opinion**), `autocrank` keeps every pass and uses the strictest verdict under `FAIL > GAP > ABSTAIN > PASS`. A later `PASS` on the same unchanged text never erases an earlier `GAP`, `ABSTAIN`, or `FAIL`. Receipts in `.evidence/` also retain append-only `referee_history` and `statement_history` logs (merged commutatively on `autocrank sync`) for the `autocrank audit` hand-off dossier.
 
 ### Lifecycle states
 
@@ -185,6 +186,9 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 | Create or edit Thread cards (`CLAIM`, `DEF`, `EX`) | `new-card`, file edit, Workbench | Allowed | Allowed | Statements locked via `lock-statement` fail check (`LOCK!`) if edited. |
 | Run checks (`python`, `sage`, `gp`, `lean`) | `run-check`, Workbench **Run** | Allowed | Allowed | CLI writes `.evidence/` receipt bound to claim hash + script hash. |
 | Run blind referee audit | `referee run`, Board **Run referee**, `cook`, `swarm` | Allowed (must run in fresh zero-history process) | Allowed | Built-in CLI referees run locked down; never self-referee in the authoring chat. |
+| Run opt-in statement fidelity check | `referee fidelity`, Workbench **Statement fidelity check**, Swarm **Check statement fidelity** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Runs blind (`DriverRole::Referee`, proofs/notes stripped) and logs `StatementAction::FidelityCheck` without altering `EpistemicState`. |
+| Convert card kind (`definition`/`example` to `claim`) | `card set-kind <t> <c> claim`, Workbench **Kind** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Refuses locked cards; preserves heading suffixes and `## Notes`. |
+| **Convert card kind (`claim` to `definition`/`example`)** | `card set-kind <t> <c> definition\|example [--force]`, Workbench **Kind** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, fail-closed `claude-pre-bash` allowlist, and `--force` proof-preservation guard. |
 | Run automated build loops | `next`, `cook`, `swarm` | Allowed | Allowed | Respects structural blockers, `SUSP` pauses, and worktree tamper guards. |
 | Add Library papers and `draft`/`ocr_unverified` `SRC` cards | `source add`, `source add-excerpt` | Allowed | Allowed | Auto-verifies only on exact `OpenedTex` theorem environment match. |
 | Flag a Library `SRC` card as suspect | `source suspect <source> <slug>`, Library **Flag as suspect** | Allowed (recommended when an error is spotted) | Allowed | Sets `suspect = true` and pauses downstream Frontier/Swarm. |

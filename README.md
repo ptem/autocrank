@@ -63,7 +63,7 @@ autocrank next                           # list unblocked frontier cards
 Card Workbench (Markdown and KaTeX, bound Lean 4 and Python checks, statement locks, and blind referee verdicts):
 
 <p align="center">
-  <img alt="autocrank Workbench" src="./docs/images/workbench-balmer-dark.png" width="960" />
+  <img alt="autocrank Workbench" src="./docs/images/workbench-dark.png" width="960" />
 </p>
 
 Library source verifier (side-by-side comparison of transcribed `SRC` excerpts against the source page):

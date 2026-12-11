@@ -38,7 +38,7 @@ Register papers with `autocrank source add <arxiv-id|https://...pdf|local.pdf|di
 Decide how you are using a paper before creating cards:
 
 - **Taking a paper's theorems as given (`/autocrank-ingest`):** Keep each cited result once as a Library `SRC` excerpt under `library/excerpts/<source>/`, link prerequisite `context` excerpts and shared root `conventions`, and cite `source#slug` directly from any thread. Do not copy accepted background theorems into `CLAIM` cards.
-- **Checking or formalizing a paper's proofs (`/autocrank-decompile`):** Keep the original statements as `SRC` anchors in the Library, then unpack the paper's definitions, calculations, and lemmas into `DEF`, `EX`, and `CLAIM` cards inside a thread so you can bind checks and run blind referees on every step.
+- **Checking or formalizing a paper's proofs (`/autocrank-decompile`):** Keep the original statements as `SRC` anchors in the Library, then unpack the paper's definitions, calculations, and lemmas into `DEF`, `EX`, and `CLAIM` cards inside a thread so you can bind checks and run blind referees on every step. To promote a single ingested excerpt straight into an audited `CLAIM` card, run `autocrank card from-excerpt <thread> <source>#<excerpt> [--lock]`: it records `audited_excerpt` separately from `sources` (preventing circular citations and `suspect` deadlocks), seeds `## Statement`, copies root and transitive context conventions, and links prerequisite `context` excerpts in `sources`.
 
 Because `pdftotext` scrambles stacked subscripts and cocycle indices, render dense pages to PNG (`autocrank source render-page <source> <pages> --dpi 180`) and read the images directly. Save verbatim excerpts via `autocrank source add-excerpt --stdin <<'EOF'` so your shell never eats TeX backslashes (exact command recipes live in [CLI reference § Common recipes](./cli-reference.md#common-recipes)).
 
@@ -69,9 +69,11 @@ Keep rough hunches, partial sketches, and reading reminders in `threads/<thread>
 
 Keep card titles in plain prose and put dense formulas in the body. Cross-reference cards and excerpts anywhere in prose with nLab-style wiki-links (`[[slug]]`, `[[other-thread/slug]]`, `[[slug|label]]`, `[[source#excerpt]]`). Math spans like `$\mathbb{Z}_p[[T]]$` and code spans are skipped automatically. Wire local or cross-thread `deps`, `sources`, and `conventions` via `autocrank link` (or the Workbench **Premises** / **Notation** tabs).
 
-### Lock fixed statements against silent drift
+### Lock fixed statements and check statement fidelity
 
 Once a theorem or definition statement is settled, lock it with `autocrank lock-statement <thread> <card>` (or **Lock statement** in the Workbench). `autocrank` records the canonical statement hash inside `.evidence/`. Editing `## Proof` or `## Notes` keeps the lock intact; changing `## Statement` or `kind` flags `LOCK!`, fails `autocrank check`, and jumps the card to priority #1 in `autocrank next` until you revert the change or explicitly run the human-only `autocrank lock-statement <thread> <card> --unlock`.
+
+If a card needs a different role (for instance promoting a `definition` sketch to a `claim` or converting an unproved stub into an `example`), use `autocrank card set-kind <thread> <card> <claim|definition|example>` (or the Workbench **Kind** selector), which rewrites the primary heading safely while guarding statement locks and existing proof text. Whenever you intentionally refactor an unlocked statement or translate an `audited_excerpt` into your workspace conventions, you can run an opt-in blind check (`autocrank referee fidelity <thread> <card> [--against <git-ref> | --against-excerpt]` or the Workbench **Statement fidelity check** drawer) to confirm the edited statement stayed logically equivalent rather than quietly adding hypotheses or dropping edge cases.
 
 ---
 
@@ -95,7 +97,7 @@ Bind runnable scripts in the card frontmatter (`[[checks]]`, see [CLI reference 
 
 - **`falsification`:** actively tries to break the claim on small, boundary, or non-abelian cases with non-trivial actions. A failing `falsification` check marks the card `FAIL` (`Falsified`).
 - **`sanity`:** auxiliary check or worked-example computation (marks an `EX` card `OK` when passing or `FAIL` when failing; never upgrades a `CLAIM` card's epistemic state).
-- **`formal_proof`:** runs Lean 4, appends `#check` and `#print axioms` on `target`, and fails if `sorryAx` or any custom axiom outside `{propext, Classical.choice, Quot.sound}` appears. Set `fresh_checker = true` plus `module = "MyModule"` to also replay through `leanchecker --fresh`.
+- **`formal_proof`:** runs Lean 4 with random-nonce sentinel markers around `#check` and `#print axioms` on `target`, validates identifiers and module paths, scans `.lean` files and Lake configs for kernel-bypass patterns (`skipKernelTC`, `addDeclWithoutChecking`, macro/elab hijacking), and fails if `sorryAx` or any custom axiom outside `{propext, Classical.choice, Quot.sound}` appears. Set `fresh_checker = true` plus `module = "MyModule"` to also replay through `leanchecker --fresh`.
 
 For long proofs or paper drafts, keep a normal `.tex` or `.typ` file and point the card at it with `proof_file = "notes/my_proof.tex"`. `autocrank` hashes the file, compiles it with `-no-shell-escape` (`autocrank compile-pdf`), and renders the PDF inline.
 
@@ -107,15 +109,17 @@ Never grade a proof inside the chat that drafted it. Run deterministic pre-check
 
 When `autocrank` builds a blind referee prompt (`autocrank prompt referee <thread> <card>`), it automatically:
 
-- Strips unhashed `## Notes` and route history so the referee grades only the hashed mathematics.
-- Inlines every declared bound check script's **source code with line numbers** (including `UNRUN` and `STALE` checks, up to 20 KB per file) so the referee catches trivial actions, coboundary-only inputs, or vacuous Lean hypotheses.
+- Strips unhashed `## Notes` and route history so the referee grades only the hashed mathematics, with monotonic line anchors (`[S:N]`, `[P:N]`, `[PF:N]`, `[DEP:N]`, `[CONV:N]`, `[EX:N]`, `[CHK:N]`, `[DIFF:N]`) across every auditable section.
+- Inlines every declared bound check script's **source code with line numbers** (including `UNRUN` and `STALE` checks, up to 20 KB per file) plus unified `CHECK_MODIFIED` diffs whenever a check script changed since the previous refereed commit, instructing `CHECK_AUDIT` to catch circular oracles, trivial actions, coboundary-only inputs, or vacuous Lean hypotheses.
 - Inlines cross-thread upstream statements alongside conventions from those upstream threads.
-- Requires structured sub-checks (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE` = `PASS | FAIL | N/A`) inside `autocrank-verdict` and mechanically demotes `VERDICT: PASS` to `GAP` if any sub-check is `FAIL` (or if `CRITICAL_ERRORS` / `GAPS` is non-empty).
+- Requires structured sub-checks (`PROOF_AUDIT`, `CHECK_AUDIT`, `EXCERPT_COVERAGE` = `PASS | FAIL | ABSTAIN | N/A`) inside `autocrank-verdict`, mechanically demotes `VERDICT: PASS` to `GAP` if any sub-check is `FAIL` (or to `ABSTAIN` if a sub-check is `ABSTAIN`), and verifies that `CRITICAL_ERRORS` / `GAPS` cite exact `[SECTION:LINE]` anchors and verbatim quotes (with a bounded 1-shot retry and an `unanchored quote` flag if still ungrounded).
+- Supports explicit `ABSTAIN` (with a required `ABSTAIN_REASON:`) when verification is genuinely impossible from the self-contained packet alone, halting `cook` and holding Swarm branches for human inspection instead of forcing a noisy guess.
 - Records SHA-256 hashes of every bound check script in the receipt. Editing a check script later without changing the proof raises a non-staling warning (`Check script modified since last referee pass`) without invalidating downstream proofs.
 
-### Second opinions, scoped fixes, sign-off, and standalone manuscripts
+### Second opinions, scoped fixes, sign-off, audit dossiers, and standalone manuscripts
 
-- **Second opinions on the same revision:** Run `autocrank referee run` with a second driver/model (or open **Get second opinion** in the Workbench `Audit` tab). Independent passes on the same `claim_hash` accumulate conservatively under `FAIL > GAP > PASS`, so a later `PASS` never erases an unresolved `GAP` or `FAIL` on unchanged text.
+- **Second opinions on the same revision:** Run `autocrank referee run` with a second driver/model (or open **Get second opinion** in the Workbench `Audit` tab), or configure `--second-opinion-driver` on `cook` and Swarm to run an automatic cross-family check whenever a primary referee returns `PASS` on a card with prior `GAP`/`FAIL` attempts. Independent passes on the same `claim_hash` accumulate conservatively under `FAIL > GAP > ABSTAIN > PASS`, so a later `PASS` never erases an unresolved finding on unchanged text.
 - **Cheap gap repair:** Run `autocrank prompt fix <thread> <card>` to print a pre-packed fixer prompt containing the card, all non-PASS referee reports, linked conventions, upstream statements, excerpts, and numbered check scripts without thread-wide frontier bloat.
-- **Human sign-off and GAP waivers:** Once you check the proof yourself, record sign-off with `autocrank verify <thread> <card> --note "..."` (or **Verify (human sign-off)** in the `Audit` tab). To explicitly waive a false-positive or intentional `GAP`, pass `--waive-gap` with a non-empty `--note` (bound to that report's exact `finding_hash`; any new or different `GAP` invalidates the waiver, and `FAIL` is never waivable).
+- **Human sign-off and GAP waivers:** Once you check the proof yourself, record sign-off with `autocrank verify <thread> <card> --note "..."` (or **Verify (human sign-off)** in the `Audit` tab). To explicitly waive a false-positive or intentional `GAP`, pass `--waive-gap` with a non-empty `--note` (bound to that report's exact `finding_hash`; any new or different `GAP` invalidates the waiver, and `FAIL` is never waivable). Signing off over an `ABSTAIN` verdict requires a non-empty `--note` without `--waive-gap`.
+- **Merkle-bound hand-off audit dossier:** Run `autocrank audit [thread] [--json] [--strict]` (or use **Copy Audit Markdown** / **Copy Audit JSON** in `/stats`) to generate a self-contained summary of claim verification tiers, Section 0 open blockers, statement revision history, excerpt blast radii, and referee scrutiny with a deterministic workspace `math_merkle_root`.
 - **Standalone manuscript seam check:** Before sharing or submitting a full `.tex` or `.typ` writeup, run `autocrank manuscript precheck` and `autocrank manuscript verify` to audit the standalone paper with zero card side context (`MUST_FIX` vs `IGNORABLE`). Inspect local per-run token totals anytime with `autocrank stats`.
