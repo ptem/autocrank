@@ -358,39 +358,543 @@ pub fn save_library_index(root: &Path, index: &LibraryIndex) -> Result<()> {
     Ok(())
 }
 
-/// Detect whether `input` looks like an arXiv identifier or arXiv URL and return canonical ID.
+const MAX_BIBTEX_FETCH_BYTES: usize = 512 * 1024;
+pub const MAX_TRANSCRIPT_BYTES: usize = 5 * 1024 * 1024;
+
+/// Check ISO 32000-1 `%PDF-` magic header within the first 1024 bytes (tolerant of leading UTF-8 BOM).
+pub fn has_pdf_magic(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
+fn non_pdf_guidance_error(path: &Path) -> anyhow::Error {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(slugify)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "source-id".to_string());
+    let detail = match ext.as_str() {
+        "pptx" | "ppt" | "key" | "odp" | "docx" | "doc" | "odt" => format!(
+            "`{}` is not a PDF (`.{ext}`). Register the source first (`autocrank source add --kind notes --id {stem} --citation \"...\"`), then export/convert to PDF (`soffice --headless --convert-to pdf ...` -> `autocrank source attach {stem} <file.pdf>`) or save a Markdown transcript (`autocrank source attach-transcript {stem} <transcript.md>`).",
+            path.display()
+        ),
+        "png" | "jpg" | "jpeg" | "webp" | "heic" | "tif" | "tiff" | "mp4" | "mov" | "mkv"
+        | "webm" | "mp3" | "m4a" | "wav" => format!(
+            "`{}` is a media file (`.{ext}`), not a PDF. Register the source (`autocrank source add --kind notes --id {stem} --citation \"...\"`), transcribe key statements into a Markdown transcript (`autocrank source attach-transcript {stem} <transcript.md>`), and capture load-bearing theorems via `autocrank source add-excerpt`.",
+            path.display()
+        ),
+        _ => format!(
+            "`{}` is not a valid PDF (missing `%PDF-` header). For BibTeX files use `.bib`; for Markdown/text transcripts register a source (`autocrank source add --kind notes --citation \"...\"`) and run `autocrank source attach-transcript <id> {}`.",
+            path.display(),
+            path.display()
+        ),
+    };
+    anyhow!("{detail}")
+}
+
+/// Detect whether `input` looks like an arXiv identifier, arXiv URL, or arXiv DOI (`10.48550/arXiv.*`)
+/// and return the canonical arXiv ID (strictly validated; never matches local paths or query tails).
 pub fn normalize_arxiv_id(input: &str) -> Option<String> {
     let s = input.trim();
-    let stripped = s
-        .strip_prefix("https://arxiv.org/abs/")
-        .or_else(|| s.strip_prefix("http://arxiv.org/abs/"))
-        .or_else(|| s.strip_prefix("https://arxiv.org/pdf/"))
-        .or_else(|| s.strip_prefix("arxiv:"))
-        .or_else(|| s.strip_prefix("arXiv:"))
-        .unwrap_or(s);
-    let clean = stripped.trim_end_matches(".pdf").trim();
-    // Modern form: YYMM.NNNNN[vN]
-    let bytes = clean.as_bytes();
-    if bytes.len() >= 9
-        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
-        && bytes[4] == b'.'
-        && bytes[5..9].iter().all(|b| b.is_ascii_digit())
-    {
-        return Some(clean.to_string());
+    if s.is_empty() || s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
     }
-    // Legacy form: math/0502183 or alg-geom/9604005
-    if let Some((cat, num)) = clean.split_once('/') {
-        let num_digits: String = num.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !cat.is_empty()
-            && cat
-                .chars()
-                .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '.')
-            && num_digits.len() == 7
-        {
+    // Strip query / fragment before prefix checks so `.../abs/2412.04241?context=math` works.
+    let no_qf = s.split(['?', '#']).next().unwrap_or(s).trim();
+    let lower = no_qf.to_ascii_lowercase();
+    let stripped = if let Some(rest) = lower.strip_prefix("https://arxiv.org/abs/") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("http://arxiv.org/abs/") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("https://arxiv.org/pdf/") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("http://arxiv.org/pdf/") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("https://arxiv.org/html/") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("http://arxiv.org/html/") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("https://doi.org/10.48550/arxiv.") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("http://doi.org/10.48550/arxiv.") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("https://dx.doi.org/10.48550/arxiv.") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("http://dx.doi.org/10.48550/arxiv.") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("doi:10.48550/arxiv.") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("10.48550/arxiv.") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("arxiv:") {
+        &no_qf[no_qf.len() - rest.len()..]
+    } else {
+        no_qf
+    };
+    let clean = stripped
+        .trim_end_matches(".pdf")
+        .trim_end_matches(".PDF")
+        .trim_end_matches('/')
+        .trim();
+
+    let is_valid_version_tail = |tail: &str| -> bool {
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(ver) = tail.strip_prefix('v') else {
+            return false;
+        };
+        !ver.is_empty() && ver.len() <= 3 && ver.bytes().all(|b| b.is_ascii_digit())
+    };
+
+    // Modern form: YYMM.NNNN[N][vN] (strict full match)
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 9 && bytes[0..4].iter().all(|b| b.is_ascii_digit()) && bytes[4] == b'.' {
+        let rest = &clean[5..];
+        let num_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (4..=5).contains(&num_len) && is_valid_version_tail(&rest[num_len..]) {
             return Some(clean.to_string());
         }
     }
+
+    // Legacy form: <archive>[.<subject>]/YYMMNNN[vN] (strict full match)
+    if let Some((cat, num)) = clean.split_once('/')
+        && !num.contains('/')
+        && !cat.is_empty()
+        && !cat.starts_with('.')
+        && !cat.ends_with('.')
+        && !cat.contains("..")
+        && cat
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'.')
+    {
+        let archive = cat.split('.').next().unwrap_or("");
+        let known_archive = matches!(
+            archive.to_ascii_lowercase().as_str(),
+            "math"
+                | "math-ph"
+                | "alg-geom"
+                | "dg-ga"
+                | "funct-an"
+                | "q-alg"
+                | "solv-int"
+                | "adap-org"
+                | "chao-dyn"
+                | "comp-gas"
+                | "patt-sol"
+                | "cs"
+                | "stat"
+                | "q-bio"
+                | "q-fin"
+                | "econ"
+                | "eess"
+                | "quant-ph"
+                | "hep-th"
+                | "hep-ph"
+                | "hep-ex"
+                | "hep-lat"
+                | "gr-qc"
+                | "astro-ph"
+                | "cond-mat"
+                | "nucl-th"
+                | "nucl-ex"
+                | "nlin"
+                | "physics"
+        );
+        if known_archive {
+            let num_len = num.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if num_len == 7 && is_valid_version_tail(&num[num_len..]) {
+                return Some(clean.to_string());
+            }
+        }
+    }
     None
+}
+
+/// Normalize a DOI string (`10.xxxx/...`, `doi:...`, `DOI: ...`, `https://doi.org/...`, `http(s)://dx.doi.org/...`).
+/// Rejects whitespace, control chars, `?`, `#`, `\`, and `.` / `..` path segments.
+pub fn normalize_doi(input: &str) -> Option<String> {
+    let mut s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let low = s.to_ascii_lowercase();
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+    ] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            s = s[s.len() - rest.len()..].trim();
+            break;
+        }
+    }
+    // Trim trailing prose punctuation (keep balanced parens inside DOIs like `10.1002/(SICI)...`).
+    while let Some(last) = s.chars().last() {
+        match last {
+            '.' | ',' | ';' => s = &s[..s.len() - last.len_utf8()],
+            ')' if s.matches(')').count() > s.matches('(').count() => {
+                s = &s[..s.len() - 1];
+            }
+            _ => break,
+        }
+    }
+    if s.is_empty()
+        || s.bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'?' | b'#' | b'\\'))
+    {
+        return None;
+    }
+    let (prefix, suffix) = s.split_once('/')?;
+    let reg = prefix.strip_prefix("10.")?;
+    if !(4..=9).contains(&reg.len()) || !reg.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if suffix.is_empty() || suffix.split('/').any(|seg| seg == "." || seg == "..") {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn is_four_char_tag(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Parse `stacks:004Z` or `https://stacks.math.columbia.edu/tag/004Z` (never matches PDF download URLs).
+pub fn parse_stacks_tag(input: &str) -> Option<String> {
+    let s = input.trim();
+    let no_qf = s
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(s)
+        .trim_end_matches('/');
+    let low = no_qf.to_ascii_lowercase();
+    let raw_tag = if let Some(rest) = low.strip_prefix("stacks:") {
+        rest.trim()
+    } else {
+        low.strip_prefix("https://stacks.math.columbia.edu/tag/")
+            .or_else(|| low.strip_prefix("http://stacks.math.columbia.edu/tag/"))?
+            .trim()
+    };
+    let tag = raw_tag.strip_prefix("tag ").unwrap_or(raw_tag).trim();
+    if is_four_char_tag(tag) {
+        Some(tag.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Parse `kerodon:0003` or `https://kerodon.net/tag/0003`.
+pub fn parse_kerodon_tag(input: &str) -> Option<String> {
+    let s = input.trim();
+    let no_qf = s
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(s)
+        .trim_end_matches('/');
+    let low = no_qf.to_ascii_lowercase();
+    let raw_tag = if let Some(rest) = low.strip_prefix("kerodon:") {
+        rest.trim()
+    } else {
+        low.strip_prefix("https://kerodon.net/tag/")
+            .or_else(|| low.strip_prefix("http://kerodon.net/tag/"))?
+            .trim()
+    };
+    let tag = raw_tag.strip_prefix("tag ").unwrap_or(raw_tag).trim();
+    if is_four_char_tag(tag) {
+        Some(tag.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Parse `mathlib:Nat.prime_def_lt`, `mathlib:Module#Decl`, or a `mathlib4_docs` HTML anchor URL
+/// into `(optional_module, decl_name)`.
+pub fn parse_mathlib_ref(input: &str) -> Option<(Option<String>, String)> {
+    let s = input.trim();
+    if s.is_empty() || s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let low = s.to_ascii_lowercase();
+    if let Some(rest_low) = low.strip_prefix("mathlib:") {
+        let rest = s[s.len() - rest_low.len()..].trim();
+        if rest.is_empty() {
+            return None;
+        }
+        if let Some((m, d)) = rest.split_once('#') {
+            let mt = m.trim();
+            let dt = d.trim();
+            if dt.is_empty() {
+                return None;
+            }
+            return Some(((!mt.is_empty()).then(|| mt.to_string()), dt.to_string()));
+        }
+        return Some((None, rest.to_string()));
+    }
+    for prefix in [
+        "https://leanprover-community.github.io/mathlib4_docs/",
+        "http://leanprover-community.github.io/mathlib4_docs/",
+    ] {
+        if let Some(rest_low) = low.strip_prefix(prefix) {
+            let rest = &s[s.len() - rest_low.len()..];
+            if let Some((path_part, frag)) = rest.split_once('#') {
+                let decl = frag.trim();
+                let mod_clean = path_part
+                    .split('?')
+                    .next()
+                    .unwrap_or(path_part)
+                    .trim_end_matches(".html")
+                    .trim_matches('/')
+                    .replace('/', ".");
+                if !decl.is_empty() {
+                    return Some((
+                        (!mod_clean.is_empty()).then_some(mod_clean),
+                        decl.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_stacks_source(src: &LibrarySource) -> bool {
+    src.url
+        .as_deref()
+        .is_some_and(|u| u.to_ascii_lowercase().contains("stacks.math.columbia.edu"))
+}
+
+fn is_kerodon_source(src: &LibrarySource) -> bool {
+    src.url
+        .as_deref()
+        .is_some_and(|u| u.to_ascii_lowercase().contains("kerodon.net"))
+}
+
+fn is_mathlib_source(src: &LibrarySource) -> bool {
+    src.url
+        .as_deref()
+        .is_some_and(|u| u.to_ascii_lowercase().contains("mathlib4_docs"))
+}
+
+/// Deterministic canonical external link for an excerpt when available (Stacks/Kerodon tag URL,
+/// Mathlib docs anchor/search URL, DOI link, or validated source `url`). Zero scraping.
+pub fn excerpt_canonical_url(src: &LibrarySource, ex: &ExcerptFrontmatter) -> Option<String> {
+    if let Some(loc) = ex
+        .locator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if is_stacks_source(src) {
+            let tag = loc
+                .strip_prefix("Tag ")
+                .or_else(|| loc.strip_prefix("tag "))
+                .unwrap_or(loc)
+                .trim();
+            if is_four_char_tag(tag) {
+                return Some(format!(
+                    "https://stacks.math.columbia.edu/tag/{}",
+                    tag.to_ascii_uppercase()
+                ));
+            }
+        }
+        if is_kerodon_source(src) {
+            let tag = loc
+                .strip_prefix("Tag ")
+                .or_else(|| loc.strip_prefix("tag "))
+                .unwrap_or(loc)
+                .trim();
+            if is_four_char_tag(tag) {
+                return Some(format!(
+                    "https://kerodon.net/tag/{}",
+                    tag.to_ascii_uppercase()
+                ));
+            }
+        }
+        if is_mathlib_source(src) && !loc.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            if let Some((module, decl)) = loc.split_once('#') {
+                let path = module.trim().replace('.', "/");
+                let decl = decl.trim();
+                if !path.is_empty() && !decl.is_empty() {
+                    return Some(format!(
+                        "https://leanprover-community.github.io/mathlib4_docs/{path}.html#{decl}"
+                    ));
+                }
+            }
+            return Some(format!(
+                "https://leanprover-community.github.io/mathlib4_docs/find/?pattern={loc}"
+            ));
+        }
+    }
+    src.canonical_doi_url()
+        .or_else(|| src.safe_web_url().map(str::to_string))
+}
+
+/// Parse user-entered browser/CLI locator string into `(pages, page_start, locator)`.
+/// Preserves leading-zero Stacks/Kerodon tags (e.g. `"0003"` -> `Tag 0003`), parses pure page
+/// numbers/ranges (`"13"`, `"p. 13"`, `"pp. 13–15"`), and keeps mixed strings (`"§II.5, p. 112"`)
+/// in `locator` while still extracting `page_start = Some(112)` for PDF jumping.
+pub fn parse_locator_input(
+    raw: &str,
+    src: Option<&LibrarySource>,
+) -> (Option<String>, Option<u32>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None, None);
+    }
+    if src.is_some_and(|s| is_stacks_source(s) || is_kerodon_source(s)) {
+        let bare = trimmed
+            .strip_prefix("Tag ")
+            .or_else(|| trimmed.strip_prefix("tag "))
+            .unwrap_or(trimmed)
+            .trim();
+        if is_four_char_tag(bare) {
+            return (
+                None,
+                None,
+                Some(format!("Tag {}", bare.to_ascii_uppercase())),
+            );
+        }
+    }
+    // Never treat leading-zero strings like "0003" as page numbers.
+    if trimmed.starts_with('0') && trimmed.len() > 1 && trimmed.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (None, None, Some(trimmed.to_string()));
+    }
+    let norm_dashes = trimmed.replace(['\u{2013}', '\u{2014}'], "-");
+    let low = norm_dashes.to_ascii_lowercase();
+    let stripped_p = if let Some(r) = low.strip_prefix("pp.") {
+        norm_dashes[norm_dashes.len() - r.len()..].trim()
+    } else if let Some(r) = low.strip_prefix("p.") {
+        norm_dashes[norm_dashes.len() - r.len()..].trim()
+    } else {
+        norm_dashes.as_str()
+    };
+    let is_pos_digits = |part: &str| {
+        !part.is_empty() && !part.starts_with('0') && part.bytes().all(|b| b.is_ascii_digit())
+    };
+    if is_pos_digits(stripped_p)
+        && let Ok(n) = stripped_p.parse::<u32>()
+    {
+        return (Some(stripped_p.to_string()), Some(n), None);
+    }
+    if let Some((a, b)) = stripped_p.split_once('-') {
+        let a = a.trim();
+        let b = b.trim();
+        if is_pos_digits(a)
+            && is_pos_digits(b)
+            && let Ok(n) = a.parse::<u32>()
+        {
+            return (Some(format!("{a}-{b}")), Some(n), None);
+        }
+    }
+    // Mixed locator with explicit word-bounded `p. N` / `pp. N`: keep full locator AND populate `page_start`.
+    fn find_page_marker<'a>(norm_dashes: &'a str, low: &str, marker: &str) -> Option<&'a str> {
+        let mut offset = 0usize;
+        while let Some(rel) = low[offset..].find(marker) {
+            let idx = offset + rel;
+            let boundary_ok = idx == 0
+                || !low[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphabetic());
+            if boundary_ok {
+                return Some(&norm_dashes[idx + marker.len()..]);
+            }
+            offset = idx + marker.len();
+        }
+        None
+    }
+    let page_hint = find_page_marker(&norm_dashes, &low, "pp.")
+        .or_else(|| find_page_marker(&norm_dashes, &low, "p."))
+        .and_then(|tail| {
+            let digits: String = tail
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if digits.starts_with('0') {
+                None
+            } else {
+                digits.parse::<u32>().ok().filter(|&p| p > 0)
+            }
+        });
+    (None, page_hint, Some(trimmed.to_string()))
+}
+
+fn is_safe_public_https_url(u: &url::Url) -> bool {
+    if u.scheme() != "https" {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Domain(dom)) => {
+            let low = dom.trim_end_matches('.').to_ascii_lowercase();
+            !(low.is_empty()
+                || low == "localhost"
+                || low.ends_with(".localhost")
+                || low.ends_with(".local")
+                || low.ends_with(".internal")
+                || low.ends_with(".home.arpa"))
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            !(ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64))
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return !(v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast());
+            }
+            let seg0 = ip.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || is_unique_local
+                || is_link_local)
+        }
+        None => false,
+    }
+}
+
+fn build_safe_doi_client() -> Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects resolving DOI")
+        } else if !is_safe_public_https_url(attempt.url()) {
+            attempt.error("blocked non-HTTPS or private/loopback redirect target")
+        } else {
+            attempt.follow()
+        }
+    });
+    Ok(reqwest::Client::builder()
+        .user_agent("autocrank/0.1 (math research workbench)")
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(policy)
+        .build()?)
+}
+
+fn remove_local_text_cache(lib_dir: &Path, slug: &str) {
+    let cache_path = lib_dir.join("cache").join(format!("{slug}.pages.txt"));
+    let _ = fs::remove_file(cache_path);
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
@@ -565,9 +1069,13 @@ pub async fn add_arxiv_source(
     let entry = LibrarySource {
         citation,
         provenance,
+        kind: Some(SourceKind::Arxiv),
         arxiv_id: Some(arxiv_id.to_string()),
         doi: None,
         url: None,
+        pdf_url: None,
+        identifier: None,
+        bibtex: None,
         ref_note: if has_tex {
             "arXiv PDF + raw LaTeX source fetched".into()
         } else if has_pdf {
@@ -578,6 +1086,7 @@ pub async fn add_arxiv_source(
         pdf_blob: has_pdf.then_some(pdf_rel),
         tex_dir: has_tex.then_some(tex_rel),
         text_cache,
+        transcript: None,
         sha256,
     };
 
@@ -633,8 +1142,24 @@ async fn try_extract_pdf_pages(lib_dir: &Path, slug: &str, pdf_path: &Path) -> O
     Some(rel)
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct PdfAddOptions<'a> {
+    pub citation: Option<&'a str>,
+    pub explicit_id: Option<&'a str>,
+    pub kind: Option<SourceKind>,
+    pub doi: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub identifier: Option<&'a str>,
+    pub ref_note: Option<&'a str>,
+    pub use_symlink: bool,
+    pub scanned: bool,
+    pub unrefereed: bool,
+    pub transcript: Option<&'a Path>,
+}
+
 /// Register a local PDF file (copying or symlinking into `library/blobs/`).
 /// Detects automatically via `pdftotext` whether it's born-digital (`local_pdf`) or a scan (`scanned_pdf`).
+#[cfg(test)]
 pub async fn add_local_pdf(
     root: &Path,
     pdf_src: &Path,
@@ -642,8 +1167,30 @@ pub async fn add_local_pdf(
     explicit_id: Option<&str>,
     use_symlink: bool,
 ) -> Result<(String, LibrarySource)> {
+    add_local_pdf_with_options(
+        root,
+        pdf_src,
+        &PdfAddOptions {
+            citation,
+            explicit_id,
+            use_symlink,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub async fn add_local_pdf_with_options(
+    root: &Path,
+    pdf_src: &Path,
+    opts: &PdfAddOptions<'_>,
+) -> Result<(String, LibrarySource)> {
     if !pdf_src.is_file() {
         bail!("PDF file not found: {}", pdf_src.display());
+    }
+    let bytes = fs::read(pdf_src)?;
+    if !has_pdf_magic(&bytes) {
+        return Err(non_pdf_guidance_error(pdf_src));
     }
     let lib_dir = root.join("library");
     let blobs_dir = lib_dir.join("blobs");
@@ -655,7 +1202,7 @@ pub async fn add_local_pdf(
         .and_then(|s| s.to_str())
         .unwrap_or("source");
     let mut data = load_library(root);
-    let slug = match explicit_id {
+    let slug = match opts.explicit_id {
         Some(s) if is_valid_slug(s) => s.to_string(),
         Some(s) => slugify(s),
         None => {
@@ -668,14 +1215,13 @@ pub async fn add_local_pdf(
         }
     };
 
-    let bytes = fs::read(pdf_src)?;
     let sha = sha256_bytes(&bytes);
     let pdf_rel = format!("blobs/{slug}.pdf");
     let dest = lib_dir.join(&pdf_rel);
     if dest.exists() || dest.symlink_metadata().is_ok() {
         let _ = fs::remove_file(&dest);
     }
-    if use_symlink {
+    if opts.use_symlink {
         #[cfg(unix)]
         std::os::unix::fs::symlink(pdf_src.canonicalize()?, &dest)?;
         #[cfg(not(unix))]
@@ -684,44 +1230,100 @@ pub async fn add_local_pdf(
         fs::write(&dest, &bytes)?;
     }
 
-    let text_cache = try_extract_pdf_pages(&lib_dir, &slug, &dest).await;
-    let provenance = if text_cache.is_some() {
-        SourceProvenance::LocalPdf
+    let text_cache = if opts.scanned {
+        remove_local_text_cache(&lib_dir, &slug);
+        None
     } else {
-        // Either image-only scan OR pdftotext not installed; mark ScannedPdf so users transcribe
-        // exact theorem excerpts and verify side-by-side against the PDF page.
+        try_extract_pdf_pages(&lib_dir, &slug, &dest).await
+    };
+    let provenance = if opts.unrefereed {
+        SourceProvenance::UnrefereedPreprint
+    } else if opts.scanned || text_cache.is_none() {
         SourceProvenance::ScannedPdf
+    } else {
+        SourceProvenance::LocalPdf
     };
 
-    let entry = LibrarySource {
-        citation: citation.unwrap_or(stem).to_string(),
+    let clean_doi = opts.doi.and_then(normalize_doi);
+    let clean_url = opts
+        .url
+        .map(str::trim)
+        .filter(|u| {
+            (u.starts_with("https://") || u.starts_with("http://"))
+                && !u.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        })
+        .map(str::to_string);
+    let default_note = if opts.scanned {
+        "Scanned/handwritten PDF (`--scanned`); inspect visually via `source render-page` or attach a transcript.".to_string()
+    } else if text_cache.is_some() {
+        "Local PDF indexed by page; create verified excerpts for load-bearing theorems.".to_string()
+    } else {
+        "Scanned/unindexed PDF; transcribe specific theorems into excerpts and verify side-by-side."
+            .to_string()
+    };
+
+    let mut entry = LibrarySource {
+        citation: opts.citation.unwrap_or(stem).to_string(),
         provenance,
+        kind: Some(opts.kind.unwrap_or(SourceKind::Pdf)),
         arxiv_id: None,
-        doi: None,
-        url: None,
-        ref_note: if text_cache.is_some() {
-            "Local PDF indexed by page; create verified excerpts for load-bearing theorems.".into()
-        } else {
-            "Scanned/unindexed PDF; transcribe specific theorems into excerpts and verify side-by-side.".into()
-        },
+        doi: clean_doi,
+        url: clean_url,
+        pdf_url: None,
+        identifier: opts
+            .identifier
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        bibtex: None,
+        ref_note: opts
+            .ref_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(default_note),
         pdf_blob: Some(pdf_rel),
         tex_dir: None,
         text_cache,
+        transcript: None,
         sha256: Some(sha),
     };
 
     data.index.sources.insert(slug.clone(), entry.clone());
     save_library_index(root, &data.index)?;
+    if let Some(tr_path) = opts.transcript {
+        let _ = attach_transcript(root, &slug, tr_path)?;
+        if let Some(refreshed) = load_library(root).index.sources.get(&slug).cloned() {
+            entry = refreshed;
+        }
+    }
     Ok((slug, entry))
 }
 
 /// Download a direct HTTP/HTTPS PDF URL into `library/blobs/`, index pages via `pdftotext`,
-/// and store its canonical URL so `autocrank source fetch` can re-hydrate it after `git clone`.
+/// and store its canonical PDF URL so `autocrank source fetch` can re-hydrate it after `git clone`.
 pub async fn add_url_pdf(
     root: &Path,
     url: &str,
     citation: Option<&str>,
     explicit_id: Option<&str>,
+) -> Result<(String, LibrarySource)> {
+    add_url_pdf_with_options(
+        root,
+        url,
+        &PdfAddOptions {
+            citation,
+            explicit_id,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub async fn add_url_pdf_with_options(
+    root: &Path,
+    url: &str,
+    opts: &PdfAddOptions<'_>,
 ) -> Result<(String, LibrarySource)> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
@@ -741,8 +1343,10 @@ pub async fn add_url_pdf(
         bail!("HTTP {status} fetching `{trimmed}`");
     }
     let bytes = resp.bytes().await?;
-    if !bytes.starts_with(b"%PDF") {
-        bail!("URL `{trimmed}` did not return a PDF payload (missing `%PDF` header)");
+    if !has_pdf_magic(&bytes) {
+        bail!(
+            "URL `{trimmed}` did not return a PDF payload (missing `%PDF-` header). To cite a webpage or reference without a PDF, use `autocrank source add --citation \"...\" --url \"{trimmed}\"`."
+        );
     }
 
     let url_stem = trimmed
@@ -764,7 +1368,7 @@ pub async fn add_url_pdf(
     let blobs_dir = lib_dir.join("blobs");
     fs::create_dir_all(&blobs_dir)?;
     let mut data = load_library(root);
-    let slug = match explicit_id {
+    let slug = match opts.explicit_id {
         Some(s) if is_valid_slug(s) => s.to_string(),
         Some(s) => slugify(s),
         None => {
@@ -782,27 +1386,51 @@ pub async fn add_url_pdf(
     let dest = lib_dir.join(&pdf_rel);
     fs::write(&dest, &bytes)?;
 
-    let text_cache = try_extract_pdf_pages(&lib_dir, &slug, &dest).await;
-    let provenance = if text_cache.is_some() {
-        SourceProvenance::LocalPdf
+    let text_cache = if opts.scanned {
+        remove_local_text_cache(&lib_dir, &slug);
+        None
     } else {
+        try_extract_pdf_pages(&lib_dir, &slug, &dest).await
+    };
+    let provenance = if opts.unrefereed {
+        SourceProvenance::UnrefereedPreprint
+    } else if opts.scanned || text_cache.is_none() {
         SourceProvenance::ScannedPdf
+    } else {
+        SourceProvenance::LocalPdf
+    };
+    let default_note = if opts.scanned {
+        "Direct PDF downloaded (`--scanned`); inspect visually via `source render-page` or attach a transcript.".to_string()
+    } else if text_cache.is_some() {
+        "Direct PDF downloaded & indexed by page; visually verify dense math pages via `source render-page`.".to_string()
+    } else {
+        "Direct PDF downloaded (unindexed/scanned); transcribe excerpts visually via `source render-page`.".to_string()
     };
 
     let entry = LibrarySource {
-        citation: citation.unwrap_or(stem).to_string(),
+        citation: opts.citation.unwrap_or(stem).to_string(),
         provenance,
+        kind: Some(opts.kind.unwrap_or(SourceKind::Pdf)),
         arxiv_id: None,
-        doi: None,
-        url: Some(trimmed.to_string()),
-        ref_note: if text_cache.is_some() {
-            "Direct PDF downloaded & indexed by page; visually verify dense math pages via `source render-page`.".into()
-        } else {
-            "Direct PDF downloaded (unindexed/scanned); transcribe excerpts visually via `source render-page`.".into()
-        },
+        doi: opts.doi.and_then(normalize_doi),
+        url: None,
+        pdf_url: Some(trimmed.to_string()),
+        identifier: opts
+            .identifier
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        bibtex: None,
+        ref_note: opts
+            .ref_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(default_note),
         pdf_blob: Some(pdf_rel),
         tex_dir: None,
         text_cache,
+        transcript: None,
         sha256: Some(sha),
     };
 
@@ -857,7 +1485,11 @@ pub async fn attach_local_pdf(
     pdf_src: &Path,
     use_symlink: bool,
     force: bool,
+    scanned: bool,
 ) -> Result<(LibrarySource, bool)> {
+    if !is_valid_slug(source_id) {
+        bail!("invalid source id `{source_id}`");
+    }
     if !pdf_src.is_file() {
         bail!("PDF file not found: {}", pdf_src.display());
     }
@@ -867,6 +1499,9 @@ pub async fn attach_local_pdf(
     };
 
     let bytes = fs::read(pdf_src)?;
+    if !has_pdf_magic(&bytes) {
+        return Err(non_pdf_guidance_error(pdf_src));
+    }
     let actual_sha = sha256_bytes(&bytes);
     let hash_matched = match existing.sha256.as_deref() {
         Some(expected) if expected != actual_sha => {
@@ -887,7 +1522,7 @@ pub async fn attach_local_pdf(
     let blobs_dir = lib_dir.join("blobs");
     fs::create_dir_all(&blobs_dir)?;
     let pdf_rel = format!("blobs/{source_id}.pdf");
-    let dest = lib_dir.join(&pdf_rel);
+    let dest = safe_join(&lib_dir, &pdf_rel)?;
     if dest.exists() || dest.symlink_metadata().is_ok() {
         let _ = fs::remove_file(&dest);
     }
@@ -900,24 +1535,64 @@ pub async fn attach_local_pdf(
         fs::write(&dest, &bytes)?;
     }
 
-    let _text_cache = try_extract_pdf_pages(&lib_dir, source_id, &dest).await;
+    let treat_as_scanned = scanned
+        || (existing.provenance == SourceProvenance::ScannedPdf
+            && hash_matched
+            && existing.sha256.is_some());
+    let text_cache = if treat_as_scanned {
+        remove_local_text_cache(&lib_dir, source_id);
+        None
+    } else {
+        try_extract_pdf_pages(&lib_dir, source_id, &dest).await
+    };
+
+    let target_prov = if existing.provenance == SourceProvenance::UnrefereedPreprint {
+        SourceProvenance::UnrefereedPreprint
+    } else if scanned {
+        SourceProvenance::ScannedPdf
+    } else if matches!(
+        existing.provenance,
+        SourceProvenance::ExternalRef
+            | SourceProvenance::AbstractOnly
+            | SourceProvenance::RecalledUnverified
+            | SourceProvenance::ScannedPdf
+    ) {
+        if existing.provenance == SourceProvenance::ScannedPdf
+            && hash_matched
+            && existing.sha256.is_some()
+        {
+            SourceProvenance::ScannedPdf
+        } else if text_cache.is_some() {
+            SourceProvenance::LocalPdf
+        } else {
+            SourceProvenance::ScannedPdf
+        }
+    } else {
+        existing.provenance
+    };
+
     // Preserve tracked `library/index.toml` verbatim on hash-matched hydration so running
     // `source fetch --from` or `source attach` on a machine with/without `pdftotext` never
-    // dirties Git or downgrades shared provenance/Merkle hashes.
+    // dirties Git or alters shared provenance/Merkle hashes unless explicitly changed.
+    let prov_changed = target_prov != existing.provenance;
+    let clear_cache = scanned && existing.text_cache.is_some();
     let needs_index_update = !hash_matched
         || existing.sha256.is_none()
-        || existing.pdf_blob.as_deref() != Some(pdf_rel.as_str());
+        || existing.pdf_blob.as_deref() != Some(pdf_rel.as_str())
+        || prov_changed
+        || clear_cache;
     let mut updated = existing;
     if needs_index_update {
         updated.pdf_blob = Some(pdf_rel);
         if updated.sha256.is_none() || !hash_matched {
             updated.sha256 = Some(actual_sha);
         }
-        if updated.provenance == SourceProvenance::ScannedPdf && _text_cache.is_some() {
-            updated.provenance = SourceProvenance::LocalPdf;
-        }
-        if _text_cache.is_some() {
-            updated.text_cache = _text_cache;
+        updated.provenance = target_prov;
+        if scanned || target_prov == SourceProvenance::ScannedPdf {
+            updated.text_cache = None;
+            remove_local_text_cache(&lib_dir, source_id);
+        } else if text_cache.is_some() {
+            updated.text_cache = text_cache;
         }
         data.index
             .sources
@@ -925,6 +1600,701 @@ pub async fn attach_local_pdf(
         save_library_index(root, &data.index)?;
     }
     Ok((updated, hash_matched))
+}
+
+#[derive(Debug, Clone)]
+pub struct ManualSourceOpts<'a> {
+    pub id: Option<&'a str>,
+    pub kind: SourceKind,
+    pub citation: &'a str,
+    pub doi: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub identifier: Option<&'a str>,
+    pub ref_note: Option<&'a str>,
+    pub bibtex: Option<&'a str>,
+    pub unrefereed: bool,
+    pub transcript: Option<&'a Path>,
+}
+
+fn next_unique_source_slug(existing: &BTreeMap<String, LibrarySource>, base: &str) -> String {
+    let clean = slugify(base);
+    if !existing.contains_key(&clean) {
+        return clean;
+    }
+    for n in 2..=9999 {
+        let cand = format!("{clean}-{n}");
+        if !existing.contains_key(&cand) {
+            return cand;
+        }
+    }
+    format!("{clean}-{}", Utc::now().timestamp())
+}
+
+fn validate_opt_http_url(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(u) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !(u.starts_with("https://") || u.starts_with("http://"))
+        || u.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        bail!(
+            "invalid URL `{u}` (must start with `https://` or `http://` and contain no whitespace)"
+        );
+    }
+    Ok(Some(u.to_string()))
+}
+
+/// Register a reference-only source (book, journal paper, notes, formal reference) without requiring a PDF.
+pub fn add_reference_source(
+    root: &Path,
+    opts: &ManualSourceOpts<'_>,
+) -> Result<(String, LibrarySource)> {
+    let cit = opts.citation.trim();
+    if cit.is_empty() {
+        bail!("citation cannot be empty");
+    }
+    let clean_url = validate_opt_http_url(opts.url)?;
+    let clean_doi = match opts.doi.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            normalize_doi(raw)
+                .ok_or_else(|| anyhow!("invalid DOI `{raw}` (expected `10.<prefix>/<suffix>`)"))?,
+        ),
+        None => None,
+    };
+
+    let lib_dir = root.join("library");
+    fs::create_dir_all(lib_dir.join("excerpts"))?;
+    let mut data = load_library(root);
+    let slug = match opts.id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if is_valid_slug(s) => s.to_string(),
+        Some(s) => slugify(s),
+        None => next_unique_source_slug(&data.index.sources, cit),
+    };
+    if data.index.sources.contains_key(&slug) && opts.id.is_none() {
+        // Guaranteed unique by `next_unique_source_slug`, defensive guard only.
+        bail!("source `{slug}` already exists");
+    }
+
+    let provenance = if opts.unrefereed {
+        SourceProvenance::UnrefereedPreprint
+    } else {
+        SourceProvenance::ExternalRef
+    };
+    let effective_url =
+        clean_url.or_else(|| clean_doi.as_ref().map(|d| format!("https://doi.org/{d}")));
+    let default_note = "Reference entry (no local PDF attached); pin exact theorem statements in excerpts and verify against the source.".to_string();
+
+    let mut entry = LibrarySource {
+        citation: cit.to_string(),
+        provenance,
+        kind: Some(opts.kind),
+        arxiv_id: None,
+        doi: clean_doi,
+        url: effective_url,
+        pdf_url: None,
+        identifier: opts
+            .identifier
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        bibtex: opts
+            .bibtex
+            .map(|b| b.replace("\r\n", "\n").trim().to_string())
+            .filter(|s| !s.is_empty()),
+        ref_note: opts
+            .ref_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(default_note),
+        pdf_blob: None,
+        tex_dir: None,
+        text_cache: None,
+        transcript: None,
+        sha256: None,
+    };
+
+    data.index.sources.insert(slug.clone(), entry.clone());
+    save_library_index(root, &data.index)?;
+    if let Some(tr_path) = opts.transcript {
+        let _ = attach_transcript(root, &slug, tr_path)?;
+        if let Some(refreshed) = load_library(root).index.sources.get(&slug).cloned() {
+            entry = refreshed;
+        }
+    }
+    Ok((slug, entry))
+}
+
+#[derive(Debug, Default)]
+pub struct BibImportReport {
+    pub added: Vec<(String, LibrarySource)>,
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Import one or more BibTeX entries into `library/index.toml` without clobbering existing sources.
+pub fn import_bibtex_str(
+    root: &Path,
+    bib_text: &str,
+    explicit_id: Option<&str>,
+    explicit_citation: Option<&str>,
+    explicit_kind: Option<SourceKind>,
+    unrefereed: bool,
+) -> Result<BibImportReport> {
+    let entries = crate::bibtex::parse_bibtex(bib_text)?;
+    if entries.len() > 1 && (explicit_id.is_some() || explicit_citation.is_some()) {
+        bail!(
+            "`--id` and `--citation` cannot be used when importing {} BibTeX entries at once",
+            entries.len()
+        );
+    }
+    let lib_dir = root.join("library");
+    fs::create_dir_all(lib_dir.join("excerpts"))?;
+    let mut data = load_library(root);
+    let mut report = BibImportReport::default();
+
+    for bib in entries {
+        let doi = bib.clean_doi();
+        let arxiv_id = bib.clean_arxiv_id();
+        // Skip duplicates matching existing DOI or arXiv ID
+        if let Some(ref d) = doi
+            && let Some((existing_slug, _)) = data.index.sources.iter().find(|(_, s)| {
+                s.doi
+                    .as_deref()
+                    .is_some_and(|ed| ed.eq_ignore_ascii_case(d))
+            })
+        {
+            report.skipped.push((
+                bib.cite_key.clone(),
+                format!("DOI already registered as `{existing_slug}`"),
+            ));
+            continue;
+        }
+        if let Some(ref aid) = arxiv_id
+            && let Some((existing_slug, _)) = data
+                .index
+                .sources
+                .iter()
+                .find(|(_, s)| s.arxiv_id.as_deref() == Some(aid.as_str()))
+        {
+            report.skipped.push((
+                bib.cite_key.clone(),
+                format!("arXiv:{aid} already registered as `{existing_slug}`"),
+            ));
+            continue;
+        }
+        let desired_slug = match explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) if is_valid_slug(s) => s.to_string(),
+            Some(s) => slugify(s),
+            None => slugify(&bib.cite_key),
+        };
+        if data.index.sources.contains_key(&desired_slug) {
+            report.skipped.push((
+                bib.cite_key.clone(),
+                format!("slug `{desired_slug}` already exists in library/index.toml"),
+            ));
+            continue;
+        }
+        let citation = explicit_citation
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| bib.format_citation());
+        let kind = explicit_kind.unwrap_or_else(|| bib.infer_kind());
+        let url = bib
+            .clean_url()
+            .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")));
+        let provenance = if unrefereed {
+            SourceProvenance::UnrefereedPreprint
+        } else {
+            SourceProvenance::ExternalRef
+        };
+        let note = if let Some(ref aid) = arxiv_id {
+            format!(
+                "Imported from BibTeX (`{}`); run `autocrank source fetch` to hydrate arXiv:{aid} PDF/TeX.",
+                bib.cite_key
+            )
+        } else {
+            format!(
+                "Imported from BibTeX (`{}`); attach a local PDF or pin verified theorem excerpts.",
+                bib.cite_key
+            )
+        };
+        let entry = LibrarySource {
+            citation,
+            provenance,
+            kind: Some(kind),
+            arxiv_id,
+            doi,
+            url,
+            pdf_url: None,
+            identifier: bib.clean_isbn(),
+            bibtex: Some(bib.raw_bibtex.replace("\r\n", "\n")),
+            ref_note: note,
+            pdf_blob: None,
+            tex_dir: None,
+            text_cache: None,
+            transcript: None,
+            sha256: None,
+        };
+        data.index
+            .sources
+            .insert(desired_slug.clone(), entry.clone());
+        report.added.push((desired_slug, entry));
+    }
+    if !report.added.is_empty() {
+        save_library_index(root, &data.index)?;
+    }
+    Ok(report)
+}
+
+/// Resolve a DOI directly via `https://doi.org/<doi>` with `Accept: application/x-bibtex`
+/// (zero HTML scraping; strict HTTPS redirect and 512 KB streaming caps).
+/// If `doi` is an arXiv DOI (`10.48550/arXiv.*`), fetches arXiv PDF/TeX via `add_arxiv_source`
+/// and records the DOI as well.
+pub async fn add_doi_source(
+    root: &Path,
+    raw_doi: &str,
+    explicit_id: Option<&str>,
+    explicit_citation: Option<&str>,
+    explicit_kind: Option<SourceKind>,
+    unrefereed: bool,
+) -> Result<(String, LibrarySource)> {
+    let doi = normalize_doi(raw_doi)
+        .ok_or_else(|| anyhow!("invalid DOI `{raw_doi}` (expected `10.<prefix>/<suffix>`)"))?;
+    if let Some(aid) = normalize_arxiv_id(&doi) {
+        let (slug, mut entry) = add_arxiv_source(root, &aid, explicit_id).await?;
+        let mut data = load_library(root);
+        if let Some(saved) = data.index.sources.get_mut(&slug) {
+            saved.doi = Some(doi.clone());
+            if let Some(cit) = explicit_citation.map(str::trim).filter(|s| !s.is_empty()) {
+                saved.citation = cit.to_string();
+            }
+            entry = saved.clone();
+            save_library_index(root, &data.index)?;
+        }
+        return Ok((slug, entry));
+    }
+
+    let mut req_url = url::Url::parse("https://doi.org/")?;
+    {
+        let mut segs = req_url
+            .path_segments_mut()
+            .map_err(|_| anyhow!("failed to construct doi.org URL"))?;
+        for seg in doi.split('/') {
+            segs.push(seg);
+        }
+    }
+
+    let client = build_safe_doi_client()?;
+    let fetch_res = client
+        .get(req_url.clone())
+        .header(
+            reqwest::header::ACCEPT,
+            "application/x-bibtex; charset=utf-8",
+        )
+        .send()
+        .await;
+
+    match fetch_res {
+        Ok(mut resp) if resp.status().is_success() => {
+            if let Some(cl) = resp.content_length()
+                && cl as usize > MAX_BIBTEX_FETCH_BYTES
+            {
+                bail!("DOI BibTeX response exceeds {MAX_BIBTEX_FETCH_BYTES} byte limit");
+            }
+            let mut buf: Vec<u8> = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                if buf.len().saturating_add(chunk.len()) > MAX_BIBTEX_FETCH_BYTES {
+                    bail!("DOI BibTeX response exceeded {MAX_BIBTEX_FETCH_BYTES} byte limit");
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            let body = String::from_utf8(buf).context("DOI response was not valid UTF-8 BibTeX")?;
+            let entries = crate::bibtex::parse_bibtex(&body).with_context(|| {
+                format!("`doi.org` did not return parseable BibTeX for `{doi}` (pass `--citation \"...\"` to register manually)")
+            })?;
+            let bib = &entries[0];
+            let citation = explicit_citation
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| bib.format_citation());
+            let kind = explicit_kind.unwrap_or_else(|| bib.infer_kind());
+            let mut data = load_library(root);
+            if let Some((existing_slug, existing_src)) = data.index.sources.iter().find(|(_, s)| {
+                s.doi
+                    .as_deref()
+                    .is_some_and(|ed| ed.eq_ignore_ascii_case(&doi))
+            }) {
+                return Ok((existing_slug.clone(), existing_src.clone()));
+            }
+            let slug = match explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) if is_valid_slug(s) => s.to_string(),
+                Some(s) => slugify(s),
+                None => next_unique_source_slug(&data.index.sources, &bib.cite_key),
+            };
+            let entry = LibrarySource {
+                citation,
+                provenance: if unrefereed {
+                    SourceProvenance::UnrefereedPreprint
+                } else {
+                    SourceProvenance::ExternalRef
+                },
+                kind: Some(kind),
+                arxiv_id: bib.clean_arxiv_id(),
+                doi: Some(doi.clone()),
+                url: Some(format!("https://doi.org/{doi}")),
+                pdf_url: None,
+                identifier: bib.clean_isbn(),
+                bibtex: Some(bib.raw_bibtex.replace("\r\n", "\n")),
+                ref_note: format!(
+                    "Resolved BibTeX via doi.org ({doi}); attach a local PDF or pin verified theorem excerpts."
+                ),
+                pdf_blob: None,
+                tex_dir: None,
+                text_cache: None,
+                transcript: None,
+                sha256: None,
+            };
+            fs::create_dir_all(root.join("library").join("excerpts"))?;
+            data.index.sources.insert(slug.clone(), entry.clone());
+            save_library_index(root, &data.index)?;
+            Ok((slug, entry))
+        }
+        Ok(resp) => {
+            if let Some(cit) = explicit_citation.map(str::trim).filter(|s| !s.is_empty()) {
+                return add_reference_source(
+                    root,
+                    &ManualSourceOpts {
+                        id: explicit_id,
+                        kind: explicit_kind.unwrap_or(SourceKind::Paper),
+                        citation: cit,
+                        doi: Some(&doi),
+                        url: Some(&format!("https://doi.org/{doi}")),
+                        identifier: None,
+                        ref_note: Some(
+                            "Registered with manual citation (doi.org returned non-200).",
+                        ),
+                        bibtex: None,
+                        unrefereed,
+                        transcript: None,
+                    },
+                );
+            }
+            bail!(
+                "HTTP {} fetching BibTeX for DOI `{doi}` from doi.org (pass `--citation \"...\"` to register offline)",
+                resp.status()
+            );
+        }
+        Err(e) => {
+            if let Some(cit) = explicit_citation.map(str::trim).filter(|s| !s.is_empty()) {
+                return add_reference_source(
+                    root,
+                    &ManualSourceOpts {
+                        id: explicit_id,
+                        kind: explicit_kind.unwrap_or(SourceKind::Paper),
+                        citation: cit,
+                        doi: Some(&doi),
+                        url: Some(&format!("https://doi.org/{doi}")),
+                        identifier: None,
+                        ref_note: Some("Registered offline with manual citation."),
+                        bibtex: None,
+                        unrefereed,
+                        transcript: None,
+                    },
+                );
+            }
+            Err(e).with_context(|| {
+                format!("failed to fetch BibTeX for DOI `{doi}` (pass `--citation \"...\"` to register offline)")
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum GroupedRefTarget {
+    Stacks {
+        tag: String,
+    },
+    Kerodon {
+        tag: String,
+    },
+    Mathlib {
+        module: Option<String>,
+        decl: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupedRefOutcome {
+    pub source_id: String,
+    pub excerpt_slug: Option<String>,
+    pub reused_excerpt: bool,
+    pub source: LibrarySource,
+}
+
+/// Upsert a shared reference source (`stacks-project`, `kerodon`, or `mathlib4`) and create or
+/// reuse an excerpt matched by exact `locator`, OR create a standalone source when `explicit_id`
+/// is provided on CLI.
+pub fn add_grouped_reference_excerpt(
+    root: &Path,
+    target: &GroupedRefTarget,
+    explicit_id: Option<&str>,
+    explicit_title: Option<&str>,
+    explicit_citation: Option<&str>,
+) -> Result<GroupedRefOutcome> {
+    let lib_dir = root.join("library");
+    fs::create_dir_all(lib_dir.join("excerpts"))?;
+    let mut data = load_library(root);
+
+    let (
+        default_src_id,
+        default_src_cit,
+        default_src_url,
+        kind,
+        locator,
+        ex_title,
+        ex_base_slug,
+        note_extra,
+    ) = match target {
+        GroupedRefTarget::Stacks { tag } => (
+            "stacks-project",
+            "The Stacks Project".to_string(),
+            "https://stacks.math.columbia.edu".to_string(),
+            SourceKind::Reference,
+            format!("Tag {tag}"),
+            explicit_title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Tag {tag}")),
+            format!("tag-{}", tag.to_ascii_lowercase()),
+            "Stacks Project living reference; pin exact tag statements as verified excerpts."
+                .to_string(),
+        ),
+        GroupedRefTarget::Kerodon { tag } => (
+            "kerodon",
+            "Kerodon (J. Lurie)".to_string(),
+            "https://kerodon.net".to_string(),
+            SourceKind::Reference,
+            format!("Tag {tag}"),
+            explicit_title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Tag {tag}")),
+            format!("tag-{}", tag.to_ascii_lowercase()),
+            "Kerodon living reference; pin exact tag statements as verified excerpts.".to_string(),
+        ),
+        GroupedRefTarget::Mathlib { module, decl } => {
+            let toolchain_note = fs::read_to_string(root.join("lean-toolchain"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|tc| format!("Mathlib4 formal library (workspace toolchain: {tc})."))
+                .unwrap_or_else(|| {
+                    "Mathlib4 formal library; record exact declaration signatures in excerpts."
+                        .to_string()
+                });
+            let loc = match module {
+                Some(m) => format!("{m}#{decl}"),
+                None => decl.clone(),
+            };
+            // Derive slug from `decl` (after `#`) so long module paths never truncate away the declaration name.
+            let base_slug = slugify(decl);
+            let title = explicit_title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| decl.clone());
+            (
+                "mathlib4",
+                "Mathlib4".to_string(),
+                "https://leanprover-community.github.io/mathlib4_docs".to_string(),
+                SourceKind::Formal,
+                loc,
+                title,
+                base_slug,
+                toolchain_note,
+            )
+        }
+    };
+
+    // Explicit `--id` escape hatch creates a standalone source with its direct tag/decl URL.
+    if let Some(custom_id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let slug = if is_valid_slug(custom_id) {
+            custom_id.to_string()
+        } else {
+            slugify(custom_id)
+        };
+        let direct_url = match target {
+            GroupedRefTarget::Stacks { tag } => {
+                format!("https://stacks.math.columbia.edu/tag/{tag}")
+            }
+            GroupedRefTarget::Kerodon { tag } => format!("https://kerodon.net/tag/{tag}"),
+            GroupedRefTarget::Mathlib {
+                module: Some(m),
+                decl,
+            } => format!(
+                "https://leanprover-community.github.io/mathlib4_docs/{}.html#{decl}",
+                m.replace('.', "/")
+            ),
+            GroupedRefTarget::Mathlib { module: None, decl } => {
+                format!("https://leanprover-community.github.io/mathlib4_docs/find/?pattern={decl}")
+            }
+        };
+        let cit = explicit_citation
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{default_src_cit}, {locator}"));
+        let entry = LibrarySource {
+            citation: cit,
+            provenance: SourceProvenance::ExternalRef,
+            kind: Some(kind),
+            arxiv_id: None,
+            doi: None,
+            url: Some(direct_url),
+            pdf_url: None,
+            identifier: Some(locator),
+            bibtex: None,
+            ref_note: note_extra,
+            pdf_blob: None,
+            tex_dir: None,
+            text_cache: None,
+            transcript: None,
+            sha256: None,
+        };
+        data.index.sources.insert(slug.clone(), entry.clone());
+        save_library_index(root, &data.index)?;
+        return Ok(GroupedRefOutcome {
+            source_id: slug,
+            excerpt_slug: None,
+            reused_excerpt: false,
+            source: entry,
+        });
+    }
+
+    // Shared grouped source: upsert source if absent, then reuse or create excerpt by exact locator match.
+    let src_entry = if let Some(existing) = data.index.sources.get(default_src_id).cloned() {
+        existing
+    } else {
+        let entry = LibrarySource {
+            citation: explicit_citation
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(default_src_cit),
+            provenance: SourceProvenance::ExternalRef,
+            kind: Some(kind),
+            arxiv_id: None,
+            doi: None,
+            url: Some(default_src_url),
+            pdf_url: None,
+            identifier: None,
+            bibtex: None,
+            ref_note: note_extra,
+            pdf_blob: None,
+            tex_dir: None,
+            text_cache: None,
+            transcript: None,
+            sha256: None,
+        };
+        data.index
+            .sources
+            .insert(default_src_id.to_string(), entry.clone());
+        save_library_index(root, &data.index)?;
+        entry
+    };
+
+    if let Some(ex_map) = data.excerpts.get(default_src_id)
+        && let Some((existing_slug, _)) = ex_map.iter().find(|(_, doc)| {
+            doc.frontmatter
+                .locator
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case(&locator))
+        })
+    {
+        return Ok(GroupedRefOutcome {
+            source_id: default_src_id.to_string(),
+            excerpt_slug: Some(existing_slug.clone()),
+            reused_excerpt: true,
+            source: src_entry,
+        });
+    }
+
+    let dir = lib_dir.join("excerpts").join(default_src_id);
+    fs::create_dir_all(&dir)?;
+    let ex_slug = unique_slug_in(&dir, &ex_base_slug, ".md");
+    let path = dir.join(format!("{ex_slug}.md"));
+    let fm = ExcerptFrontmatter {
+        title: ex_title,
+        pages: None,
+        page_start: None,
+        locator: Some(locator),
+        status: ExcerptStatus::Draft,
+        suspect: false,
+        context: Vec::new(),
+        conventions: Vec::new(),
+    };
+    let stub =
+        "Transcribe the exact statement and hypotheses here, then verify against the source.\n";
+    let content = format!("+++\n{}+++\n\n{stub}", toml::to_string_pretty(&fm)?);
+    fs::write(&path, content)?;
+    Ok(GroupedRefOutcome {
+        source_id: default_src_id.to_string(),
+        excerpt_slug: Some(ex_slug),
+        reused_excerpt: false,
+        source: src_entry,
+    })
+}
+
+/// Attach a UTF-8 Markdown or plain-text transcript (`<= 5 MB`) into tracked `library/transcripts/<id>.md`.
+pub fn attach_transcript(root: &Path, source_id: &str, src_path: &Path) -> Result<PathBuf> {
+    if !is_valid_slug(source_id) {
+        bail!("invalid source id `{source_id}`");
+    }
+    if !src_path.is_file() {
+        bail!("transcript file not found: {}", src_path.display());
+    }
+    let meta = fs::metadata(src_path)?;
+    if meta.len() as usize > MAX_TRANSCRIPT_BYTES {
+        bail!(
+            "transcript `{}` is {:.1} MB (exceeds 5 MB git-sync limit)",
+            src_path.display(),
+            (meta.len() as f64) / (1024.0 * 1024.0)
+        );
+    }
+    let bytes = fs::read(src_path)?;
+    let text = String::from_utf8(bytes).with_context(|| {
+        format!(
+            "transcript `{}` must be valid UTF-8 text",
+            src_path.display()
+        )
+    })?;
+
+    let mut data = load_library(root);
+    let Some(entry) = data.index.sources.get_mut(source_id) else {
+        bail!("unknown library source `{source_id}` (check `autocrank source list`)");
+    };
+
+    let lib_dir = root.join("library");
+    let tr_dir = lib_dir.join("transcripts");
+    fs::create_dir_all(&tr_dir)?;
+    let tr_rel = format!("transcripts/{source_id}.md");
+    let dest = safe_join(&lib_dir, &tr_rel)?;
+    let same_file = dest.is_file()
+        && src_path
+            .canonicalize()
+            .ok()
+            .zip(dest.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+    if !same_file {
+        fs::write(&dest, text.replace("\r\n", "\n"))?;
+    }
+    entry.transcript = Some(tr_rel);
+    save_library_index(root, &data.index)?;
+    Ok(dest)
 }
 
 /// Download missing git-ignored arXiv PDF/TeX blobs and local text cache without mutating `library/index.toml`.
@@ -1019,7 +2389,11 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
         bail!("failed to hydrate arXiv:{arxiv_id} for `{slug}` (offline or unavailable)");
     }
     if has_pdf && !has_tex {
-        let _ = try_extract_pdf_pages(&lib_dir, slug, &pdf_path).await;
+        if src.provenance == SourceProvenance::ScannedPdf {
+            remove_local_text_cache(&lib_dir, slug);
+        } else {
+            let _ = try_extract_pdf_pages(&lib_dir, slug, &pdf_path).await;
+        }
     }
     Ok(())
 }
@@ -1031,8 +2405,8 @@ pub async fn hydrate_url_pdf(
     slug: &str,
     src: &LibrarySource,
 ) -> Result<Option<String>> {
-    let Some(ref url) = src.url else {
-        bail!("source `{slug}` has no url");
+    let Some(url) = src.downloadable_pdf_url() else {
+        bail!("source `{slug}` has no downloadable PDF URL");
     };
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
@@ -1052,21 +2426,24 @@ pub async fn hydrate_url_pdf(
         bail!("HTTP {status} fetching `{trimmed}`");
     }
     let bytes = resp.bytes().await?;
-    if !bytes.starts_with(b"%PDF") {
-        bail!("URL `{trimmed}` did not return a PDF payload (missing `%PDF` header)");
+    if !has_pdf_magic(&bytes) {
+        bail!("URL `{trimmed}` did not return a PDF payload (missing `%PDF-` header)");
     }
 
     let lib_dir = root.join("library");
     let pdf_rel = src
-        .pdf_blob
-        .clone()
+        .effective_pdf_blob(slug)
         .unwrap_or_else(|| format!("blobs/{slug}.pdf"));
     let dest = safe_join(&lib_dir, &pdf_rel)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::write(&dest, &bytes)?;
-    let _ = try_extract_pdf_pages(&lib_dir, slug, &dest).await;
+    if src.provenance == SourceProvenance::ScannedPdf {
+        remove_local_text_cache(&lib_dir, slug);
+    } else {
+        let _ = try_extract_pdf_pages(&lib_dir, slug, &dest).await;
+    }
 
     let actual_sha = sha256_bytes(&bytes);
     let warn = match src.sha256.as_deref() {
@@ -1100,17 +2477,18 @@ pub async fn hydrate_local_pdfs_from_paths(
     let lib = load_library(root);
     let mut hydrated = Vec::new();
     for (slug, src) in &lib.index.sources {
-        let missing = src
-            .pdf_blob
-            .as_ref()
-            .is_none_or(|rel| !root.join("library").join(rel).is_file());
+        let missing = src.expects_pdf_blob()
+            && src
+                .effective_pdf_blob(slug)
+                .is_none_or(|rel| !root.join("library").join(rel).is_file());
         if !missing {
             continue;
         }
         if let Some(ref want_sha) = src.sha256
             && let Some(found_path) = by_sha.get(want_sha)
         {
-            attach_local_pdf(root, slug, found_path, use_symlink, false).await?;
+            let keep_scanned = src.provenance == SourceProvenance::ScannedPdf;
+            attach_local_pdf(root, slug, found_path, use_symlink, false, keep_scanned).await?;
             hydrated.push((slug.clone(), found_path.clone()));
         }
     }
@@ -1169,10 +2547,10 @@ pub async fn render_pdf_pages(
         .sources
         .get(source_id)
         .ok_or_else(|| anyhow!("unknown library source `{source_id}`"))?;
-    let pdf_rel = src.pdf_blob.as_deref().ok_or_else(|| {
-        anyhow!("source `{source_id}` has no cached PDF blob (run `autocrank source fetch`)")
+    let pdf_rel = src.effective_pdf_blob(source_id).ok_or_else(|| {
+        anyhow!("source `{source_id}` has no cached PDF blob (run `autocrank source fetch` or `autocrank source attach`)")
     })?;
-    let pdf_path = safe_join(&root.join("library"), pdf_rel)?;
+    let pdf_path = safe_join(&root.join("library"), &pdf_rel)?;
     if !pdf_path.is_file() {
         bail!(
             "PDF blob missing at {} (run `autocrank source fetch`)",
@@ -1234,6 +2612,7 @@ pub async fn render_pdf_pages(
     Ok(rendered.into_iter().map(|(_, p)| p).collect())
 }
 
+#[cfg(test)]
 pub fn create_excerpt(
     root: &Path,
     source_id: &str,
@@ -1628,6 +3007,7 @@ pub fn excerpt_matches_source_tex(root: &Path, source_id: &str, body: &str) -> b
     false
 }
 
+#[cfg(test)]
 pub fn create_excerpt_with_body(
     root: &Path,
     source_id: &str,
@@ -1643,6 +3023,7 @@ pub fn create_excerpt_with_body(
         title,
         pages,
         page_start,
+        None,
         initial_status,
         body,
         &[],
@@ -1657,6 +3038,7 @@ pub fn create_excerpt_with_meta(
     title: &str,
     pages: Option<&str>,
     page_start: Option<u32>,
+    locator: Option<&str>,
     initial_status: ExcerptStatus,
     body: Option<&str>,
     context: &[String],
@@ -1666,9 +3048,9 @@ pub fn create_excerpt_with_meta(
         bail!("invalid source id `{source_id}`");
     }
     let lib = load_library(root);
-    if !lib.index.sources.contains_key(source_id) {
+    let Some(src_entry) = lib.index.sources.get(source_id) else {
         bail!("unknown library source `{source_id}` (add it first via `autocrank source add`)");
-    }
+    };
     let dir = root.join("library").join("excerpts").join(source_id);
     fs::create_dir_all(&dir)?;
     let slug = unique_slug_in(&dir, &slugify(title), ".md");
@@ -1688,10 +3070,19 @@ pub fn create_excerpt_with_meta(
                 && excerpt_matches_source_tex(root, source_id, b);
             (format!("{b}\n"), matched)
         }
-        None => (
-            "Transcribe the exact theorem statement and hypotheses here, then verify side-by-side against the PDF page.\n".to_string(),
-            false,
-        ),
+        None => {
+            let stub_target = if src_entry.expects_pdf_blob() {
+                "against the PDF page"
+            } else {
+                "against the source"
+            };
+            (
+                format!(
+                    "Transcribe the exact theorem statement and hypotheses here, then verify {stub_target}.\n"
+                ),
+                false,
+            )
+        }
     };
     let final_status = if auto_verified {
         ExcerptStatus::Verified
@@ -1700,8 +3091,15 @@ pub fn create_excerpt_with_meta(
     };
     let fm = ExcerptFrontmatter {
         title: title.to_string(),
-        pages: pages.map(|s| s.to_string()),
+        pages: pages
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         page_start,
+        locator: locator
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         status: final_status,
         suspect: false,
         context: context
@@ -2106,7 +3504,31 @@ pub fn search_library_in_data(
         }
     }
 
-    // Tier 3: Born-digital PDF page caches (supports both recorded `text_cache` and hydrated local cache)
+    // Tier 3: Tracked Markdown/text transcripts under `library/transcripts/`
+    let transcripts_dir = lib_dir.join("transcripts");
+    let mut searched_files: BTreeSet<PathBuf> = BTreeSet::new();
+    for (src_id, src) in &lib.index.sources {
+        if source_filter.is_some_and(|sf| sf != src_id) {
+            continue;
+        }
+        let default_tr = format!("transcripts/{src_id}.md");
+        let rel = src.transcript.as_deref().unwrap_or(&default_tr);
+        let Ok(p) = safe_join(&lib_dir, rel) else {
+            continue;
+        };
+        if !p.starts_with(&transcripts_dir) || !p.is_file() {
+            continue;
+        }
+        if fs::metadata(&p).is_ok_and(|m| m.len() as usize > MAX_TRANSCRIPT_BYTES) {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&p) {
+            searched_files.insert(p);
+            search_anchored_text(&content, "transcript", src_id, &q, max_hits, &mut report);
+        }
+    }
+
+    // Tier 4: Born-digital PDF page caches (supports both recorded `text_cache` and hydrated local cache)
     for (src_id, src) in &lib.index.sources {
         if source_filter.is_some_and(|sf| sf != src_id) {
             continue;
@@ -2114,33 +3536,101 @@ pub fn search_library_in_data(
         let default_tc = format!("cache/{src_id}.pages.txt");
         let tc = src.text_cache.as_deref().unwrap_or(&default_tc);
         if let Ok(p) = safe_join(&lib_dir, tc)
+            && !searched_files.contains(&p)
             && let Ok(content) = fs::read_to_string(&p)
         {
-            let mut cur_page = "1".to_string();
-            for line in content.lines() {
-                if let Some(rest) = line.strip_prefix("=== PAGE ") {
-                    cur_page = rest.trim_end_matches(" ===").trim().to_string();
-                    continue;
-                }
-                if contains_ignore_case(line, &q) {
-                    let page_snap = cur_page.clone();
-                    record_hit(
-                        &mut report,
-                        &|| SearchHit {
-                            tier: "pdf-cache",
-                            source_id: src_id.clone(),
-                            location: format!("page {page_snap}"),
-                            snippet: line.trim().chars().take(180).collect(),
-                            excerpt_slug: None,
-                        },
-                        src_id,
-                    );
-                }
-            }
+            search_anchored_text(&content, "pdf-cache", src_id, &q, max_hits, &mut report);
         }
     }
 
     report
+}
+
+fn parse_explicit_anchor(trimmed: &str) -> Option<String> {
+    for (prefix, label) in [
+        ("=== PAGE ", "page"),
+        ("=== SLIDE ", "slide"),
+        ("=== TIME ", "time"),
+        ("=== SECTION ", "section"),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let val = rest.trim_end_matches(" ===").trim();
+            if !val.is_empty() {
+                return Some(format!("{label} {val}"));
+            }
+        }
+    }
+    None
+}
+
+fn search_anchored_text(
+    content: &str,
+    tier: &'static str,
+    src_id: &str,
+    q_lower: &str,
+    max_hits: usize,
+    report: &mut SearchReport,
+) {
+    let mut cur_loc = if tier == "pdf-cache" {
+        "page 1".to_string()
+    } else {
+        "start".to_string()
+    };
+    let mut in_fence = false;
+    let mut fence_ch = '`';
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let ch = trimmed.chars().next().unwrap_or('`');
+            if !in_fence {
+                in_fence = true;
+                fence_ch = ch;
+            } else if ch == fence_ch {
+                in_fence = false;
+            }
+        } else if !in_fence {
+            if let Some(anchor) = parse_explicit_anchor(trimmed) {
+                cur_loc = anchor;
+                continue;
+            }
+            if tier == "transcript" && trimmed.starts_with('#') {
+                let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+                if (1..=3).contains(&hashes)
+                    && let Some(rest) = trimmed[hashes..].strip_prefix(' ')
+                {
+                    let h = rest.trim();
+                    if !h.is_empty() {
+                        cur_loc = h.chars().take(48).collect();
+                    }
+                }
+            }
+        }
+        if contains_ignore_case(line, q_lower) {
+            report.total_matches += 1;
+            *report
+                .per_source_counts
+                .entry(src_id.to_string())
+                .or_insert(0) += 1;
+            if report.hits.len() < max_hits {
+                let loc = if cur_loc == "start" {
+                    format!("L{}", idx + 1)
+                } else {
+                    cur_loc.clone()
+                };
+                report.hits.push(SearchHit {
+                    tier,
+                    source_id: src_id.to_string(),
+                    location: loc,
+                    snippet: trimmed.chars().take(180).collect(),
+                    excerpt_slug: None,
+                });
+                *report
+                    .shown_per_source
+                    .entry(src_id.to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+    }
 }
 
 fn search_tex_dir(
@@ -2335,6 +3825,7 @@ mod tests {
                 &pdf_other,
                 false,
                 false,
+                false,
             ))
             .unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"));
@@ -2368,6 +3859,7 @@ mod tests {
                 &pdf_other,
                 false,
                 true,
+                false,
             ))
             .unwrap();
         assert!(!matched);
@@ -2446,13 +3938,18 @@ mod tests {
             LibrarySource {
                 citation: "Test arXiv Paper".into(),
                 provenance: SourceProvenance::OpenedTex,
+                kind: Some(SourceKind::Arxiv),
                 arxiv_id: Some("1709.06187".into()),
                 doi: None,
                 url: None,
+                pdf_url: None,
+                identifier: None,
+                bibtex: None,
                 ref_note: String::new(),
                 pdf_blob: None,
                 tex_dir: Some("blobs/arxiv-test-src".into()),
                 text_cache: None,
+                transcript: None,
                 sha256: None,
             },
         );
@@ -2684,5 +4181,429 @@ mod tests {
         let zero_sum = zero.format_summary().unwrap();
         assert!(zero_sum.contains("Showing 0 of 5 matches"));
         assert!(zero_sum.contains("3 matches in src-a (not shown)"));
+    }
+
+    #[test]
+    fn non_arxiv_parsers_locators_and_ssrf_guard() {
+        // Strict arXiv normalization (accepts HTTP/HTML/PDF/query/arXiv-DOI; rejects filenames & traversal)
+        assert_eq!(
+            normalize_arxiv_id("http://arxiv.org/pdf/2412.04241v2?context=math").as_deref(),
+            Some("2412.04241v2")
+        );
+        assert_eq!(
+            normalize_arxiv_id("https://arxiv.org/html/2412.04241v1#S2").as_deref(),
+            Some("2412.04241v1")
+        );
+        assert_eq!(
+            normalize_arxiv_id("10.48550/arXiv.2412.04241").as_deref(),
+            Some("2412.04241")
+        );
+        assert_eq!(
+            normalize_arxiv_id("math/0601001").as_deref(),
+            Some("math/0601001")
+        );
+        assert_eq!(normalize_arxiv_id("2025.0314_lecture_notes.pdf"), None);
+        assert_eq!(normalize_arxiv_id("notes/2025031_algebra.pdf"), None);
+        assert_eq!(normalize_arxiv_id("2412.04241/../../evil"), None);
+        assert_eq!(
+            normalize_arxiv_id("https://evil.com/arxiv/2412.04241"),
+            None
+        );
+
+        // DOI normalization
+        assert_eq!(
+            normalize_doi("doi:10.1007/978-1-4757-3849-0").as_deref(),
+            Some("10.1007/978-1-4757-3849-0")
+        );
+        assert_eq!(
+            normalize_doi("https://doi.org/10.2307/1970703").as_deref(),
+            Some("10.2307/1970703")
+        );
+        assert_eq!(normalize_doi("not-a-doi"), None);
+
+        // Stacks / Kerodon / Mathlib parsers
+        assert_eq!(parse_stacks_tag("stacks:004z").as_deref(), Some("004Z"));
+        assert_eq!(
+            parse_stacks_tag("https://stacks.math.columbia.edu/tag/004Z").as_deref(),
+            Some("004Z")
+        );
+        assert_eq!(
+            parse_stacks_tag("https://stacks.math.columbia.edu/download/book.pdf"),
+            None
+        );
+        assert_eq!(parse_kerodon_tag("kerodon:0003").as_deref(), Some("0003"));
+        assert_eq!(
+            parse_kerodon_tag("https://kerodon.net/tag/0003").as_deref(),
+            Some("0003")
+        );
+        assert_eq!(
+            parse_mathlib_ref("mathlib:Mathlib.Data.Nat.Prime#Nat.prime_def_lt"),
+            Some((
+                Some("Mathlib.Data.Nat.Prime".into()),
+                "Nat.prime_def_lt".into()
+            ))
+        );
+        assert_eq!(
+            parse_mathlib_ref("mathlib:Nat.prime_def_lt"),
+            Some((None, "Nat.prime_def_lt".into()))
+        );
+        assert_eq!(
+            parse_mathlib_ref(
+                "https://leanprover-community.github.io/mathlib4_docs/Mathlib/Data/Nat/Prime/Defs.html#Nat.prime_def_lt"
+            ),
+            Some((
+                Some("Mathlib.Data.Nat.Prime.Defs".into()),
+                "Nat.prime_def_lt".into()
+            ))
+        );
+
+        // Generalized locator parsing
+        let mk_src = |url: &str| LibrarySource {
+            citation: "Ref".into(),
+            kind: None,
+            provenance: SourceProvenance::ExternalRef,
+            arxiv_id: None,
+            doi: None,
+            url: Some(url.into()),
+            pdf_url: None,
+            identifier: None,
+            bibtex: None,
+            transcript: None,
+            pdf_blob: None,
+            sha256: None,
+            tex_dir: None,
+            text_cache: None,
+            ref_note: String::new(),
+        };
+        let stacks_src = mk_src("https://stacks.math.columbia.edu");
+        let kerodon_src = mk_src("https://kerodon.net");
+        let mathlib_src = mk_src("https://leanprover-community.github.io/mathlib4_docs");
+
+        assert_eq!(
+            parse_locator_input("0003", Some(&kerodon_src)),
+            (None, None, Some("Tag 0003".into()))
+        );
+        assert_eq!(
+            parse_locator_input("0003", None),
+            (None, None, Some("0003".into()))
+        );
+        assert_eq!(
+            parse_locator_input("p. 13", None),
+            (Some("13".into()), Some(13), None)
+        );
+        assert_eq!(
+            parse_locator_input("pp. 13–15", None),
+            (Some("13-15".into()), Some(13), None)
+        );
+        assert_eq!(
+            parse_locator_input("§II.5, p. 112", None),
+            (None, Some(112), Some("§II.5, p. 112".into()))
+        );
+        assert_eq!(
+            parse_locator_input("Prop. 4.1.2", None),
+            (None, None, Some("Prop. 4.1.2".into()))
+        );
+        assert_eq!(
+            parse_locator_input("App. A, pp. 42–45", None),
+            (None, Some(42), Some("App. A, pp. 42–45".into()))
+        );
+
+        // Canonical excerpt URLs for grouped sources
+        let mk_ex = |loc: &str| ExcerptFrontmatter {
+            title: "T".into(),
+            pages: None,
+            page_start: None,
+            locator: Some(loc.into()),
+            status: ExcerptStatus::Draft,
+            context: vec![],
+            conventions: vec![],
+            suspect: false,
+        };
+        assert_eq!(
+            excerpt_canonical_url(&stacks_src, &mk_ex("Tag 004Z")).as_deref(),
+            Some("https://stacks.math.columbia.edu/tag/004Z")
+        );
+        assert_eq!(
+            excerpt_canonical_url(&kerodon_src, &mk_ex("Tag 0003")).as_deref(),
+            Some("https://kerodon.net/tag/0003")
+        );
+        assert_eq!(
+            excerpt_canonical_url(
+                &mathlib_src,
+                &mk_ex("Mathlib.Data.Nat.Prime#Nat.prime_def_lt")
+            )
+            .as_deref(),
+            Some(
+                "https://leanprover-community.github.io/mathlib4_docs/Mathlib/Data/Nat/Prime.html#Nat.prime_def_lt"
+            )
+        );
+
+        // SSRF redirect guard: public HTTPS allowed; HTTP / loopback / private / link-local / IPv4-mapped blocked
+        assert!(is_safe_public_https_url(
+            &url::Url::parse("https://doi.org/10.1007/foo").unwrap()
+        ));
+        for blocked in [
+            "http://doi.org/10.1007/foo",
+            "https://localhost/foo",
+            "https://127.0.0.1/foo",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/internal",
+            "https://100.64.0.1/cgnat",
+            "https://[::1]/foo",
+            "https://[::ffff:127.0.0.1]/foo",
+            "https://[fc00::1]/foo",
+        ] {
+            let u = url::Url::parse(blocked).unwrap();
+            assert!(
+                !is_safe_public_https_url(&u),
+                "expected SSRF guard to block {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_arxiv_ingestion_scanned_grouped_and_transcript_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Non-%PDF- file (.pptx) is rejected with conversion + transcript guidance
+        let pptx = root.join("slides.pptx");
+        fs::write(&pptx, b"PK\x03\x04not a pdf file").unwrap();
+        let err = rt
+            .block_on(add_local_pdf_with_options(
+                root,
+                &pptx,
+                &PdfAddOptions::default(),
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(".pptx") && err.contains("soffice") && err.contains("attach-transcript"),
+            "unexpected non-PDF error: {err}"
+        );
+
+        // 2. Manual book reference creates ExternalRef with expects_pdf_blob() == false
+        let (book_id, book_src) = add_reference_source(
+            root,
+            &ManualSourceOpts {
+                id: Some("hartshorne"),
+                kind: SourceKind::Book,
+                citation: "R. Hartshorne, Algebraic Geometry, Springer (1977)",
+                doi: Some("10.1007/978-1-4757-3849-0"),
+                url: None,
+                identifier: Some("ISBN 0-387-90244-9"),
+                ref_note: Some("Chapter II–III standard reference."),
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(book_id, "hartshorne");
+        assert_eq!(book_src.provenance, SourceProvenance::ExternalRef);
+        assert!(!book_src.expects_pdf_blob());
+        assert_eq!(
+            book_src.canonical_doi_url().as_deref(),
+            Some("https://doi.org/10.1007/978-1-4757-3849-0")
+        );
+
+        // 3. Traversal source_id and non-%PDF- rejected by attach_local_pdf
+        let minimal_pdf = root.join("minimal.pdf");
+        fs::write(&minimal_pdf, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n").unwrap();
+        assert!(
+            rt.block_on(attach_local_pdf(
+                root,
+                "../evil",
+                &minimal_pdf,
+                false,
+                false,
+                false
+            ))
+            .is_err()
+        );
+        assert!(
+            rt.block_on(attach_local_pdf(
+                root,
+                "hartshorne",
+                &pptx,
+                false,
+                false,
+                false
+            ))
+            .is_err()
+        );
+
+        // 4. --scanned strips stale text cache and upgrades ExternalRef -> ScannedPdf
+        fs::create_dir_all(root.join("library/cache")).unwrap();
+        let stale_cache = root.join("library/cache/hartshorne.pages.txt");
+        fs::write(&stale_cache, "=== PAGE 1 ===\ngarbled ocr\n").unwrap();
+        let (attached_src, _) = rt
+            .block_on(attach_local_pdf(
+                root,
+                "hartshorne",
+                &minimal_pdf,
+                false,
+                true,
+                true,
+            ))
+            .unwrap();
+        assert_eq!(attached_src.provenance, SourceProvenance::ScannedPdf);
+        assert!(attached_src.text_cache.is_none());
+        assert!(!stale_cache.exists());
+
+        // 5. Attaching a PDF to an UnrefereedPreprint MUST preserve UnrefereedPreprint
+        let (unref_id, _) = add_reference_source(
+            root,
+            &ManualSourceOpts {
+                id: Some("draft-preprint"),
+                kind: SourceKind::Paper,
+                citation: "Author, Draft Preprint (2025)",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: true,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        let (unref_after, _) = rt
+            .block_on(attach_local_pdf(
+                root,
+                &unref_id,
+                &minimal_pdf,
+                false,
+                true,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(unref_after.provenance, SourceProvenance::UnrefereedPreprint);
+
+        // 6. BibTeX import deduplicates by DOI/slug without clobbering
+        let bib = r#"
+@book{HartshorneDup,
+  author = {Hartshorne, Robin},
+  title = {Algebraic Geometry},
+  year = {1977},
+  doi = {10.1007/978-1-4757-3849-0}
+}
+@article{SerreFAC,
+  author = {Serre, Jean-Pierre},
+  title = {Faisceaux alg{\'e}briques coh{\'e}rents},
+  journal = {Ann. of Math.},
+  year = {1955},
+  doi = {10.2307/1969915}
+}
+"#;
+        let rep = import_bibtex_str(root, bib, None, None, None, false).unwrap();
+        assert_eq!(rep.added.len(), 1);
+        assert_eq!(rep.added[0].0, "serrefac");
+        assert_eq!(rep.skipped.len(), 1);
+        assert!(rep.skipped[0].1.contains("hartshorne"));
+
+        // 7. Grouped Stacks / Mathlib excerpts share one source and avoid 48-char slug collision
+        let st1 = add_grouped_reference_excerpt(
+            root,
+            &GroupedRefTarget::Stacks { tag: "004Z".into() },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(st1.source_id, "stacks-project");
+        assert_eq!(st1.excerpt_slug.as_deref(), Some("tag-004z"));
+        assert!(!st1.reused_excerpt);
+        let st2 = add_grouped_reference_excerpt(
+            root,
+            &GroupedRefTarget::Stacks { tag: "004Z".into() },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(st2.reused_excerpt);
+        assert_eq!(st2.excerpt_slug.as_deref(), Some("tag-004z"));
+
+        let ml1 = add_grouped_reference_excerpt(
+            root,
+            &GroupedRefTarget::Mathlib {
+                module: Some("Mathlib.Algebra.Category.ModuleCat.Sheaf.Abelian".into()),
+                decl: "ModuleCat.Sheaf.first_long_theorem_name".into(),
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ml2 = add_grouped_reference_excerpt(
+            root,
+            &GroupedRefTarget::Mathlib {
+                module: Some("Mathlib.Algebra.Category.ModuleCat.Sheaf.Abelian".into()),
+                decl: "ModuleCat.Sheaf.second_long_theorem_name".into(),
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ml1.source_id, "mathlib4");
+        assert_eq!(ml2.source_id, "mathlib4");
+        assert!(!ml2.reused_excerpt);
+        assert_ne!(
+            ml1.excerpt_slug, ml2.excerpt_slug,
+            "two distinct declarations in the same long Mathlib module must not collide"
+        );
+
+        // 8. Tracked transcript: rejects >5MB, supports self-attach, and searches anchored sections + fence-aware headings
+        let big_tr = root.join("huge.md");
+        fs::write(&big_tr, vec![b'a'; 5 * 1024 * 1024 + 1]).unwrap();
+        assert!(attach_transcript(root, "serrefac", &big_tr).is_err());
+
+        let tr_src = root.join("fac_notes.md");
+        fs::write(
+            &tr_src,
+            concat!(
+                "# Cohomology Overview\n\n",
+                "```python\n# fake_heading_inside_code\nprint('ok')\n```\n\n",
+                "=== SLIDE 4 ===\nSerre vanishing holds for coherent sheaves.\n\n",
+                "=== TIME 14:22 ===\nQuasicoherent sheaves extend cleanly.\n\n",
+                "=== SECTION 2.1 ===\nDirect image preserves coherence.\n",
+            ),
+        )
+        .unwrap();
+        let dest_tr = attach_transcript(root, "serrefac", &tr_src).unwrap();
+        assert!(dest_tr.is_file());
+        // Self-attach must succeed without truncating the transcript
+        let dest_self = attach_transcript(root, "serrefac", &dest_tr).unwrap();
+        assert_eq!(dest_self, dest_tr);
+        assert!(fs::read_to_string(&dest_tr).unwrap().contains("SLIDE 4"));
+
+        // Heading text itself is searchable, while code fence `#` is not treated as a heading
+        let hit_heading =
+            search_library_detailed(root, "Cohomology Overview", Some("serrefac"), 10);
+        assert_eq!(hit_heading.hits.len(), 1);
+        assert_eq!(hit_heading.hits[0].tier, "transcript");
+        assert_eq!(hit_heading.hits[0].location, "Cohomology Overview");
+
+        let hit_slide = search_library_detailed(root, "Serre vanishing", Some("serrefac"), 10);
+        assert_eq!(hit_slide.hits.len(), 1);
+        assert_eq!(hit_slide.hits[0].location, "slide 4");
+
+        let hit_time = search_library_detailed(root, "Quasicoherent", Some("serrefac"), 10);
+        assert_eq!(hit_time.hits.len(), 1);
+        assert_eq!(hit_time.hits[0].location, "time 14:22");
+
+        let hit_sec = search_library_detailed(root, "Direct image", Some("serrefac"), 10);
+        assert_eq!(hit_sec.hits.len(), 1);
+        assert_eq!(hit_sec.hits[0].location, "section 2.1");
+
+        let hit_code = search_library_detailed(root, "print('ok')", Some("serrefac"), 10);
+        assert_eq!(hit_code.hits.len(), 1);
+        assert_eq!(
+            hit_code.hits[0].location, "Cohomology Overview",
+            "comment inside fenced code block must not override current Markdown heading"
+        );
     }
 }

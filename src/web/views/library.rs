@@ -1,9 +1,210 @@
 use super::shell::{AccessMode, page_shell, render_status_chip};
 use crate::graph::excerpt_status_glyph;
-use crate::library::{SearchReport, parse_source_ref};
+use crate::library::{MAX_TRANSCRIPT_BYTES, SearchReport, excerpt_canonical_url, parse_source_ref};
 use crate::markdown::{escape_html, render_markdown_in_workspace};
-use crate::workspace::{ThreadData, Workspace};
+use crate::model::{ExcerptFrontmatter, LibrarySource};
+use crate::workspace::{ThreadData, Workspace, safe_join};
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+fn resolve_source_pdf_on_disk(ws: &Workspace, sid: &str, src: &LibrarySource) -> Option<PathBuf> {
+    let rel = src.effective_pdf_blob(sid)?;
+    let p = safe_join(&ws.root.join("library"), &rel).ok()?;
+    p.is_file().then_some(p)
+}
+
+fn resolve_source_transcript_on_disk(
+    ws: &Workspace,
+    sid: &str,
+    src: &LibrarySource,
+) -> Option<(String, String)> {
+    let lib_dir = ws.root.join("library");
+    let tr_dir = lib_dir.join("transcripts");
+    let default_rel = format!("transcripts/{sid}.md");
+    let rel = src.transcript.as_deref().unwrap_or(&default_rel);
+    let p = safe_join(&lib_dir, rel).ok()?;
+    if !p.starts_with(&tr_dir) || !p.is_file() {
+        return None;
+    }
+    if fs::metadata(&p).is_ok_and(|m| m.len() as usize > MAX_TRANSCRIPT_BYTES) {
+        return None;
+    }
+    let text = fs::read_to_string(&p).ok()?;
+    Some((rel.to_string(), text))
+}
+
+fn render_reference_right_pane(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    sid: &str,
+    src: &LibrarySource,
+    ex_fm: Option<&ExcerptFrontmatter>,
+    mode: AccessMode,
+) -> String {
+    let sid_esc = escape_html(sid);
+    if let Some((tr_rel, tr_text)) = resolve_source_transcript_on_disk(ws, sid, src) {
+        let rendered = render_markdown_in_workspace(&tr_text, ws, &active_thread.slug);
+        let ext_link = ex_fm
+            .and_then(|fm| excerpt_canonical_url(src, fm))
+            .or_else(|| {
+                src.canonical_doi_url()
+                    .or_else(|| src.safe_web_url().map(str::to_string))
+            })
+            .map(|u| {
+                format!(
+                    r#"<a href="{}" target="_blank" rel="noopener">Open external source &#8599;</a>"#,
+                    escape_html(&u)
+                )
+            })
+            .unwrap_or_default();
+        return format!(
+            r#"<div class="lib-transcript-head">
+  <span>Transcript &middot; <code>library/{rel}</code></span>
+  {ext_link}
+</div>
+<div class="lib-transcript-body prose">{rendered}</div>"#,
+            rel = escape_html(&tr_rel),
+        );
+    }
+
+    let kind_lbl = src.effective_kind().label();
+    let prov_lbl = src.provenance.label();
+    let mut links = Vec::new();
+    let ex_url = ex_fm.and_then(|fm| excerpt_canonical_url(src, fm));
+    let doi_url = src.canonical_doi_url();
+    let web_url = src.safe_web_url().map(str::to_string);
+    if let Some(ref u) = ex_url {
+        let lbl = ex_fm
+            .and_then(|fm| fm.display_locator())
+            .map(|l| format!("Open {l} online"))
+            .unwrap_or_else(|| "Open reference online".to_string());
+        links.push(format!(
+            r#"<a class="btn ctrl-sm" href="{}" target="_blank" rel="noopener">{} &#8599;</a>"#,
+            escape_html(u),
+            escape_html(&lbl),
+        ));
+    }
+    if let Some(ref du) = doi_url
+        && ex_url.as_deref() != Some(du.as_str())
+    {
+        links.push(format!(
+            r#"<a class="btn ctrl-sm" href="{}" target="_blank" rel="noopener">DOI {} &#8599;</a>"#,
+            escape_html(du),
+            escape_html(src.doi.as_deref().unwrap_or("")),
+        ));
+    }
+    if let Some(ref wu) = web_url
+        && ex_url.as_deref() != Some(wu.as_str())
+        && doi_url.as_deref() != Some(wu.as_str())
+    {
+        links.push(format!(
+            r#"<a class="btn ctrl-sm" href="{}" target="_blank" rel="noopener">Source URL &#8599;</a>"#,
+            escape_html(wu),
+        ));
+    }
+    let links_html = if links.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">{}</div>"#,
+            links.join("")
+        )
+    };
+
+    let id_html = src
+        .identifier
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            format!(
+                r#"<span>&middot;</span><span class="mono">{}</span>"#,
+                escape_html(s)
+            )
+        })
+        .unwrap_or_default();
+    let note_html = if src.ref_note.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="small muted">{}</div>"#,
+            escape_html(src.ref_note.trim())
+        )
+    };
+    let bib_html = src
+        .bibtex
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|b| {
+            format!(
+                r#"<details class="lib-ref-block">
+  <summary class="small" style="cursor:pointer;font-weight:500">BibTeX record</summary>
+  <pre class="lib-ref-cli">{}</pre>
+</details>"#,
+                escape_html(b.trim())
+            )
+        })
+        .unwrap_or_default();
+
+    let pdf_status_html = if src.expects_pdf_blob() && mode.static_omits_library_pdfs() {
+        let dl = src
+            .downloadable_pdf_url()
+            .map(str::to_string)
+            .or_else(|| {
+                src.arxiv_id
+                    .as_ref()
+                    .map(|aid| format!("https://arxiv.org/pdf/{aid}.pdf"))
+            })
+            .map(|u| {
+                let frag = ex_fm
+                    .and_then(|fm| fm.effective_page_start())
+                    .map(|p| format!("#page={p}"))
+                    .unwrap_or_default();
+                format!(
+                    r#"<div style="margin-top:6px"><a href="{}{frag}" target="_blank" rel="noopener">Open original PDF online &#8599;</a></div>"#,
+                    escape_html(&u)
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            r#"<div class="lib-ref-block small muted">Source PDF blob was omitted from this static bundle (re-export with <code>autocrank export --include-pdfs</code> to embed PDFs offline).{dl}</div>"#
+        )
+    } else if src.expects_pdf_blob() && !mode.is_read_only() {
+        format!(
+            r#"<div class="lib-ref-block">
+  <div class="small muted">PDF blob is not cached locally yet. Hydrate or attach it from your terminal:</div>
+  <pre class="lib-ref-cli">autocrank source fetch
+autocrank source attach {sid_esc} /path/to/file.pdf</pre>
+</div>"#
+        )
+    } else if !mode.is_read_only() {
+        format!(
+            r#"<div class="lib-ref-block">
+  <div class="small muted">Attach a local PDF (optional, git-ignored) or a tracked Markdown transcript (<code>library/transcripts/{sid_esc}.md</code>) via CLI:</div>
+  <pre class="lib-ref-cli">autocrank source attach {sid_esc} /path/to/file.pdf
+autocrank source attach-transcript {sid_esc} /path/to/transcript.md</pre>
+</div>"#
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"<div class="lib-ref-pane">
+  <div class="lib-ref-meta">
+    <span class="badge muted">{kind_lbl}</span>
+    <span class="mono">{prov_lbl}</span>
+    {id_html}
+  </div>
+  <h2>{cit}</h2>
+  {note_html}
+  {links_html}
+  {bib_html}
+  {pdf_status_html}
+</div>"#,
+        cit = escape_html(&src.citation),
+    )
+}
 
 #[derive(serde::Serialize)]
 pub struct LibraryPartial {
@@ -32,15 +233,26 @@ pub fn render_library_partial(
     search_query: Option<&str>,
     search_report: Option<&SearchReport>,
     flash: Option<&str>,
+    flash_err: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
 ) -> LibraryPartial {
     let lib = &ws.library;
     let csrf_esc = escape_html(csrf_token);
     let q_val = search_query.unwrap_or("");
-    let flash_html = flash
-        .map(|m| format!(r#"<div class="alert success">{}</div>"#, escape_html(m)))
-        .unwrap_or_default();
+    let mut flash_html = String::new();
+    if let Some(m) = flash.map(str::trim).filter(|s| !s.is_empty()) {
+        flash_html.push_str(&format!(
+            r#"<div class="alert success">{}</div>"#,
+            escape_html(m)
+        ));
+    }
+    if let Some(e) = flash_err.map(str::trim).filter(|s| !s.is_empty()) {
+        flash_html.push_str(&format!(
+            r#"<div class="alert error">{}</div>"#,
+            escape_html(e)
+        ));
+    }
 
     if !q_val.trim().is_empty() {
         let search_hits = search_report.map_or(&[][..], |r| r.hits.as_slice());
@@ -118,10 +330,12 @@ pub fn render_library_partial(
             let iframe_frag = eff_page
                 .map(|p| format!("#page={p}&navpanes=0&pagemode=none"))
                 .unwrap_or_else(|| "#navpanes=0&pagemode=none".to_string());
-            let has_local_pdf = src.and_then(|s| s.pdf_blob.as_ref()).is_some()
-                && !mode.static_omits_library_pdfs();
+            let has_pdf_on_disk = src
+                .and_then(|s| resolve_source_pdf_on_disk(ws, sid, s))
+                .is_some();
+            let show_pdf_iframe = has_pdf_on_disk && !mode.static_omits_library_pdfs();
             let (pdf_source, pdf_page, pdf_iframe_url, pdf_tab_url, pdf_bar_title, pdf_empty_html) =
-                if has_local_pdf {
+                if show_pdf_iframe {
                     let pg = eff_page.map(|p| format!(" (page {p})")).unwrap_or_default();
                     (
                         Some(sid.to_string()),
@@ -131,30 +345,20 @@ pub fn render_library_partial(
                         format!("Original PDF{pg}"),
                         String::new(),
                     )
-                } else if mode.static_omits_library_pdfs() {
-                    let ext = src
-                        .and_then(|s| {
-                            s.url.clone().or_else(|| {
-                                s.arxiv_id
-                                    .as_ref()
-                                    .map(|aid| format!("https://arxiv.org/pdf/{aid}.pdf"))
-                            })
-                        })
-                        .map(|u| {
-                            format!(
-                                r#"<p style="margin-top:10px"><a href="{u}{page_frag}" target="_blank" rel="noopener">Open original PDF online</a></p>"#,
-                                u = escape_html(&u)
-                            )
-                        })
-                        .unwrap_or_default();
+                } else if let Some(s) = src {
                     (
                         None,
                         None,
                         None,
                         None,
                         String::new(),
-                        format!(
-                            r#"<div style="padding:24px" class="muted"><div>Source PDF blob was omitted from this static bundle (re-export with <code>autocrank export --include-pdfs</code> to embed PDFs offline).</div>{ext}</div>"#
+                        render_reference_right_pane(
+                            ws,
+                            active_thread,
+                            sid,
+                            s,
+                            Some(&ex_doc.frontmatter),
+                            mode,
                         ),
                     )
                 } else {
@@ -164,20 +368,25 @@ pub fn render_library_partial(
                         None,
                         None,
                         String::new(),
-                        r#"<div style="padding:24px" class="muted">No local PDF blob cached for this source. Run <code>autocrank source fetch</code> or add a local PDF.</div>"#.to_string(),
+                        r#"<div style="padding:24px" class="muted">Source entry not found in <code>library/index.toml</code>.</div>"#.to_string(),
                     )
                 };
 
             let is_verified = lib.is_excerpt_verified(sid, ex_slug);
             let is_stale_rec = lib.is_excerpt_receipt_stale(sid, ex_slug);
             let is_suspect = ex_doc.frontmatter.suspect;
+            let verify_label = if has_pdf_on_disk {
+                "Verify excerpt against PDF"
+            } else {
+                "Verify excerpt"
+            };
             let verify_btn = if mode.is_read_only() || is_verified {
                 String::new()
             } else {
                 format!(
                     r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <button type="submit" class="primary">Verify excerpt against PDF</button>
+  <button type="submit" class="primary">{verify_label}</button>
 </form>"#
                 )
             };
@@ -402,14 +611,22 @@ pub fn render_library_partial(
             };
             let pg_meta = ex_doc
                 .frontmatter
-                .pages
-                .as_deref()
-                .filter(|p| !p.trim().is_empty())
-                .map(|p| {
-                    format!(
-                        r#"<span class="meta-sep">|</span><span class="mono t-sub">p. {}</span>"#,
-                        escape_html(p)
-                    )
+                .display_locator()
+                .map(|loc| {
+                    if let Some(u) = src.and_then(|s| excerpt_canonical_url(s, &ex_doc.frontmatter))
+                        && !has_pdf_on_disk
+                    {
+                        format!(
+                            r#"<span class="meta-sep">|</span><a class="mono t-sub" href="{}" target="_blank" rel="noopener">{} &#8599;</a>"#,
+                            escape_html(&u),
+                            escape_html(&loc),
+                        )
+                    } else {
+                        format!(
+                            r#"<span class="meta-sep">|</span><span class="mono t-sub">{}</span>"#,
+                            escape_html(&loc)
+                        )
+                    }
                 })
                 .unwrap_or_default();
 
@@ -471,57 +688,34 @@ pub fn render_library_partial(
         } else {
             "muted"
         };
-        let has_local_pdf = src.pdf_blob.is_some() && !mode.static_omits_library_pdfs();
-        let (pdf_source, pdf_iframe_url, pdf_tab_url, pdf_empty_html) = if has_local_pdf {
+        let has_pdf_on_disk = resolve_source_pdf_on_disk(ws, sid, src).is_some();
+        let show_pdf_iframe = has_pdf_on_disk && !mode.static_omits_library_pdfs();
+        let (pdf_source, pdf_iframe_url, pdf_tab_url, pdf_empty_html) = if show_pdf_iframe {
             (
                 Some(sid.to_string()),
                 Some(format!("/library/pdf/{sid}#navpanes=0&pagemode=none")),
                 Some(format!("/library/pdf/{sid}")),
                 String::new(),
             )
-        } else if mode.static_omits_library_pdfs() {
-            let ext = src
-                .url
-                .clone()
-                .or_else(|| {
-                    src.arxiv_id
-                        .as_ref()
-                        .map(|aid| format!("https://arxiv.org/pdf/{aid}.pdf"))
-                })
-                .map(|u| {
-                    format!(
-                        r#"<p style="margin-top:10px"><a href="{u}" target="_blank" rel="noopener">Open original PDF online</a></p>"#,
-                        u = escape_html(&u)
-                    )
-                })
-                .unwrap_or_default();
-            (
-                None,
-                None,
-                None,
-                format!(
-                    r#"<div style="padding:28px" class="muted"><div>Source PDF blob was omitted from this static bundle (re-export with <code>autocrank export --include-pdfs</code> to embed PDFs offline).</div>{ext}</div>"#
-                ),
-            )
         } else {
             (
                 None,
                 None,
                 None,
-                r#"<div style="padding:28px" class="muted">No PDF blob present locally. Run <code>autocrank source fetch</code> for arXiv entries.</div>"#.to_string(),
+                render_reference_right_pane(ws, active_thread, sid, src, None, mode),
             )
         };
         let url_link = src
-            .url
-            .as_deref()
-            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .canonical_doi_url()
+            .or_else(|| src.safe_web_url().map(str::to_string))
             .map(|u| {
                 format!(
                     r#" &middot; <a href="{u}" target="_blank" rel="noopener">Source URL</a>"#,
-                    u = escape_html(u)
+                    u = escape_html(&u)
                 )
             })
             .unwrap_or_default();
+        let ex_total = lib.excerpts.get(sid).map_or(0, |m| m.len());
         let unverified_count = lib.excerpts.get(sid).map_or(0, |m| {
             m.keys()
                 .filter(|slug| !lib.is_excerpt_verified(sid, slug))
@@ -546,7 +740,10 @@ pub fn render_library_partial(
             .is_some_and(|m| m.values().any(|d| d.frontmatter.suspect));
         let src_head_tone = if src_has_suspect {
             "err"
-        } else if unverified_count > 0 || src.provenance.is_tainted() {
+        } else if unverified_count > 0
+            || src.provenance.is_caveat_source()
+            || (ex_total == 0 && src.provenance.is_tainted())
+        {
             "warn"
         } else {
             "ok"
@@ -568,6 +765,8 @@ pub fn render_library_partial(
             prov = src.provenance.label(),
             tex_tag = if src.tex_dir.is_some() {
                 " &middot; raw .tex indexed"
+            } else if src.transcript.is_some() {
+                " &middot; transcript tracked"
             } else if src.text_cache.is_some() {
                 " &middot; PDF text indexed"
             } else {
@@ -596,8 +795,9 @@ pub fn render_library_partial(
   <img class="lib-babel-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
   <div class="prose" style="margin:0 auto;position:relative;z-index:1">
     <h1>Reference library</h1>
-    <p>Add arXiv papers (fetches metadata, PDF, and lossless raw <code>.tex</code> source) from the left rail, or register local/scanned PDFs with <code>autocrank source add ./book.pdf</code>.</p>
-    <p>For scanned books or load-bearing theorems, add an excerpt under a source, transcribe the exact theorem statement on the left while viewing the PDF page on the right, click <strong>Verify excerpt</strong>, and cite it as <code>source#excerpt</code> in any claim.</p>
+    <p>Add arXiv papers, DOIs (<code>10.xxxx/...</code>), Stacks Project tags (<code>stacks:004Z</code>), Kerodon tags (<code>kerodon:0003</code>), Mathlib declarations (<code>mathlib:Nat.prime_def_lt</code>), BibTeX entries, or manual book citations from the bottom of the left rail.</p>
+    <p>For local PDFs, scanned notes, or transcripts, use the CLI: <code>autocrank source add ./book.pdf [--scanned]</code>, <code>autocrank source attach &lt;id&gt; ./file.pdf</code>, or <code>autocrank source attach-transcript &lt;id&gt; ./notes.md</code>.</p>
+    <p>Pin load-bearing theorem statements as excerpts under their source, verify them against the source PDF or reference, and cite them as <code>source#excerpt</code> in any card.</p>
   </div>
 </div>"#.to_string();
     LibraryPartial {
@@ -626,6 +826,7 @@ pub fn render_library_page(
     search_query: Option<&str>,
     search_report: Option<&SearchReport>,
     flash: Option<&str>,
+    flash_err: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
 ) -> String {
@@ -695,13 +896,11 @@ pub fn render_library_page(
                 };
                 let pg_html = doc
                     .frontmatter
-                    .pages
-                    .as_deref()
-                    .filter(|p| !p.trim().is_empty())
-                    .map(|p| {
+                    .display_locator()
+                    .map(|loc| {
+                        let esc = escape_html(&loc);
                         format!(
-                            r#"<span class="mono slot-sub">p. {}</span>"#,
-                            escape_html(p)
+                            r#"<span class="mono slot-sub truncate" title="{esc}">{esc}</span>"#
                         )
                     })
                     .unwrap_or_default();
@@ -737,17 +936,22 @@ pub fn render_library_page(
             }
         }
 
+        let loc_placeholder = if src.expects_pdf_blob() {
+            "PDF page # or locator"
+        } else {
+            "Locator (Tag, §, decl...)"
+        };
         let add_ex_inline = if mode.is_read_only() {
             String::new()
         } else {
             format!(
                 r#"<details class="lib-add-ex">
   <summary class="lib-add-ex-btn">+ New excerpt</summary>
-  <form method="post" action="/library/{sid_esc}/excerpts/new" class="form-stack lib-add-ex-form">
+  <form method="post" action="/library/{sid_esc}/excerpts/new" class="form-stack lib-add-ex-form" data-no-dirty="1">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
     <input type="text" name="title" class="ctrl-sm" placeholder="e.g. Theorem 18.7" required />
     <div style="display:flex;gap:6px">
-      <input type="number" name="page_start" min="1" class="ctrl-sm" placeholder="PDF page #" style="flex:1" />
+      <input type="text" name="locator" class="ctrl-sm" placeholder="{loc_placeholder}" style="flex:1;min-width:0" />
       <button type="submit" class="primary ctrl-sm">Add</button>
     </div>
   </form>
@@ -759,6 +963,8 @@ pub fn render_library_page(
             ("err", format!("{susp_ct} SUSP"))
         } else if todo_ct > 0 {
             ("warn", format!("{ver_ct}/{ex_total} VER"))
+        } else if ex_total > 0 && src.provenance.is_caveat_source() {
+            ("warn", "CAVEAT".to_string())
         } else if ex_total > 0 {
             ("ok", String::new())
         } else if src.provenance.is_tainted() {
@@ -769,10 +975,12 @@ pub fn render_library_page(
         let src_chip = render_status_chip(src_tone, &src_code, false);
         let blob_lbl = if src.tex_dir.is_some() {
             "TeX"
-        } else if src.pdf_blob.is_some() {
+        } else if src.effective_pdf_blob(sid).is_some() {
             "PDF"
+        } else if src.transcript.is_some() {
+            "TXT"
         } else {
-            "REF"
+            src.effective_kind().short_badge()
         };
         let prov_short = src.provenance.label().replace('_', " ");
         let is_src_act = selected_source == Some(sid.as_str()) && selected_excerpt.is_none();
@@ -834,12 +1042,123 @@ pub fn render_library_page(
     } else {
         format!(
             r#"<div class="lib-bottom-add">
-  <form method="post" action="/library/add-arxiv" class="quick-add" style="margin-top:0">
+  <form method="post" action="/library/add-source" class="quick-add" data-no-dirty="1" style="margin-top:0">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
-    <input type="text" name="arxiv_id" placeholder="Add arXiv ID or PDF URL..." required />
-    <button type="submit" class="ctrl-sm" style="width:28px;padding:0" title="Import source">+</button>
+    <input type="hidden" name="mode" value="quick" />
+    <input type="text" name="target" placeholder="arXiv, DOI, stacks:, mathlib:, @bib..." required style="min-width:0" />
+    <button type="submit" class="ctrl-sm" style="width:28px;flex:0 0 28px;padding:0" title="Import source">+</button>
+    <button type="button" class="ctrl-sm" id="lib-add-more-btn" style="width:28px;flex:0 0 28px;padding:0" title="Add manual reference or paste BibTeX">&middot;&middot;&middot;</button>
   </form>
 </div>"#
+        )
+    };
+    let add_source_dialog = if mode.is_read_only() {
+        String::new()
+    } else {
+        format!(
+            r#"<dialog id="lib-add-dialog" class="confirm-dialog lib-add-dialog" aria-labelledby="lib-add-dialog-title">
+  <div class="lib-add-dialog-head">
+    <h2 id="lib-add-dialog-title">Add literature source</h2>
+    <button type="button" id="lib-add-close" class="ctrl-sm">Close</button>
+  </div>
+  <div class="lib-dialog-tabs" role="tablist">
+    <button type="button" class="ctrl-sm active" data-lib-add-tab="manual" role="tab" aria-selected="true">Manual reference</button>
+    <button type="button" class="ctrl-sm" data-lib-add-tab="bibtex" role="tab" aria-selected="false">Paste BibTeX</button>
+  </div>
+  <div class="lib-add-dialog-body">
+    <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="manual" data-no-dirty="1">
+      <input type="hidden" name="csrf" value="{csrf_esc}" />
+      <input type="hidden" name="mode" value="manual" />
+      <label>Citation
+        <input type="text" name="citation" placeholder="e.g. R. Hartshorne, Algebraic Geometry, GTM 52, Springer (1977)" required />
+      </label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label>Kind
+          <select name="kind">
+            <option value="book">book</option>
+            <option value="paper">paper</option>
+            <option value="reference" selected>reference</option>
+            <option value="notes">notes</option>
+            <option value="formal">formal</option>
+          </select>
+        </label>
+        <label>Source ID (optional)
+          <input type="text" name="id" placeholder="auto-generated slug" />
+        </label>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label>DOI (optional)
+          <input type="text" name="doi" placeholder="10.1007/978-1-4757-3849-0" />
+        </label>
+        <label>URL (optional)
+          <input type="text" name="url" placeholder="https://..." />
+        </label>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label>Identifier (optional)
+          <input type="text" name="identifier" placeholder="ISBN, tag, or module" />
+        </label>
+        <label>Note (optional)
+          <input type="text" name="ref_note" placeholder="Edition, errata, or context" />
+        </label>
+      </div>
+      <label class="lib-check-row">
+        <input type="checkbox" name="unrefereed" value="1" />
+        Mark as unrefereed preprint / draft (carries caveat taint)
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button type="submit" class="primary">Add reference</button>
+      </div>
+    </form>
+    <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="bibtex" data-no-dirty="1" hidden>
+      <input type="hidden" name="csrf" value="{csrf_esc}" />
+      <input type="hidden" name="mode" value="bibtex" />
+      <label>BibTeX entries (one or more)
+        <textarea name="bibtex" rows="8" class="code-ed" style="border:1px solid var(--border);border-radius:var(--radius);padding:10px;min-height:160px" placeholder="@book{{Hartshorne1977,&#10;  author = {{Robin Hartshorne}},&#10;  title = {{Algebraic Geometry}},&#10;  publisher = {{Springer}},&#10;  year = {{1977}}&#10;}}" required></textarea>
+      </label>
+      <label class="lib-check-row">
+        <input type="checkbox" name="unrefereed" value="1" />
+        Mark imported entries as unrefereed preprints
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button type="submit" class="primary">Import BibTeX</button>
+      </div>
+    </form>
+  </div>
+  <div class="lib-add-dialog-foot">
+    Local PDFs, slides, or transcripts: run <code>autocrank source add ./file.pdf [--scanned]</code> or <code>autocrank source attach-transcript &lt;id&gt; ./notes.md</code>.
+  </div>
+</dialog>
+<script>
+(function () {{
+  var dlg = document.getElementById("lib-add-dialog");
+  var openBtn = document.getElementById("lib-add-more-btn");
+  var closeBtn = document.getElementById("lib-add-close");
+  if (!dlg || !openBtn) return;
+  openBtn.addEventListener("click", function () {{
+    if (typeof dlg.showModal === "function") dlg.showModal();
+  }});
+  if (closeBtn) closeBtn.addEventListener("click", function () {{ dlg.close(); }});
+  dlg.addEventListener("click", function (ev) {{
+    if (ev.target === dlg) dlg.close();
+  }});
+  var tabs = Array.from(dlg.querySelectorAll("[data-lib-add-tab]"));
+  var panels = Array.from(dlg.querySelectorAll("[data-lib-add-panel]"));
+  tabs.forEach(function (t) {{
+    t.addEventListener("click", function () {{
+      var name = t.getAttribute("data-lib-add-tab");
+      tabs.forEach(function (b) {{
+        var on = b === t;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-selected", on ? "true" : "false");
+      }});
+      panels.forEach(function (p) {{
+        p.hidden = p.getAttribute("data-lib-add-panel") !== name;
+      }});
+    }});
+  }});
+}})();
+</script>"#
         )
     };
 
@@ -1020,6 +1339,7 @@ pub fn render_library_page(
         search_query,
         search_report,
         flash,
+        flash_err,
         mode,
         csrf_token,
     );
@@ -1077,7 +1397,7 @@ pub fn render_library_page(
     );
 
     let body_inner = format!(
-        r#"<div class="shell-lib">{left_rail}<div class="sash" data-sash="lib" role="separator" aria-orientation="vertical" aria-label="Resize library sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{main_html}</div>"#
+        r#"<div class="shell-lib">{left_rail}<div class="sash" data-sash="lib" role="separator" aria-orientation="vertical" aria-label="Resize library sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{main_html}</div>{add_source_dialog}"#
     );
     page_shell(
         ws,

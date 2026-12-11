@@ -1290,8 +1290,13 @@ fn compose_prompt_with_corpus(
                         } else {
                             cur_ex.body.trim()
                         };
+                        let loc_part = cur_ex
+                            .frontmatter
+                            .display_locator()
+                            .map(|l| format!(", {l}"))
+                            .unwrap_or_default();
                         let ex_hdr = format!(
-                            "{role_tag} `{cur_sid}#{cur_slug}` ({}, status={status_tag}{suspect_tag}):",
+                            "{role_tag} `{cur_sid}#{cur_slug}` ({}{loc_part}, status={status_tag}{suspect_tag}):",
                             cur_ex.frontmatter.title
                         );
                         if use_anchors {

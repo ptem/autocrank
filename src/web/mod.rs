@@ -379,6 +379,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 post(library::library_add_arxiv_handler),
             )
             .route(
+                "/library/add-source",
+                post(library::library_add_source_handler),
+            )
+            .route(
                 "/library/{source}/excerpts/new",
                 post(library::library_new_excerpt_handler),
             )
@@ -820,6 +824,7 @@ fn workspace_fingerprint(root: &std::path::Path) -> u64 {
         "threads",
         "formal",
         "library/excerpts",
+        "library/transcripts",
         ".evidence",
         ".ledger/runs",
     ] {

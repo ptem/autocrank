@@ -333,7 +333,17 @@ fn compute_hash(
             hasher.update(b"|");
             hasher.update(canonicalize_text(&src.citation).as_bytes());
         } else if let Some(lsrc) = ws.library.index.sources.get(sid) {
-            hasher.update(lsrc.provenance.label().as_bytes());
+            // Normalize ExternalRef to local_pdf on canonical excerpt-pinned citations so
+            // later attaching a local PDF copy never stales existing passing checks or referee PASSes.
+            let prov_lbl = if !include_excerpt_status
+                && ex_opt.is_some()
+                && lsrc.provenance == SourceProvenance::ExternalRef
+            {
+                SourceProvenance::LocalPdf.label()
+            } else {
+                lsrc.provenance.label()
+            };
+            hasher.update(prov_lbl.as_bytes());
             hasher.update(b"|");
             hasher.update(canonicalize_text(&lsrc.citation).as_bytes());
         } else {
@@ -659,8 +669,7 @@ fn collect_excerpt_taints(
         }
         if let Some(c_doc) = ws.library.excerpts.get(csid).and_then(|m| m.get(cex)) {
             if let Some(lsrc) = ws.library.index.sources.get(csid)
-                && lsrc.provenance.is_tainted()
-                && lsrc.provenance != SourceProvenance::ScannedPdf
+                && lsrc.provenance.is_caveat_source()
             {
                 push_taint_entry(
                     taint_entries,
@@ -909,7 +918,7 @@ fn derive_card(
         }
 
         let source_taint_cat = |prov: SourceProvenance| -> TaintCategory {
-            if prov == SourceProvenance::ScannedPdf {
+            if prov.clears_with_verified_excerpt() {
                 TaintCategory::HumanSignoff
             } else {
                 TaintCategory::Caveat
@@ -918,7 +927,7 @@ fn derive_card(
 
         if let Some(src) = thread.sources.sources.get(sid) {
             if src.provenance.is_tainted()
-                && !(src.provenance == SourceProvenance::ScannedPdf && excerpt_pinned_existing)
+                && !(src.provenance.clears_with_verified_excerpt() && excerpt_pinned_existing)
             {
                 push_taint_entry(
                     &mut taint_entries,
@@ -939,11 +948,11 @@ fn derive_card(
                 }
             }
         } else if let Some(lsrc) = ws.library.index.sources.get(sid) {
-            // When an existing excerpt from a ScannedPdf source is pinned, the excerpt's own
-            // HumanSignoff state (draft/ocr_unverified/modified vs verified) represents that single
-            // sign-off item (no double-count!). Preprints/recalled/abstract-only remain caveats.
+            // When an existing excerpt from a ScannedPdf or ExternalRef source is pinned, the
+            // excerpt's own HumanSignoff state (draft/ocr_unverified/modified vs verified)
+            // represents that single sign-off item (no double-count!). Preprints/recalled/abstract-only remain caveats.
             if lsrc.provenance.is_tainted()
-                && !(lsrc.provenance == SourceProvenance::ScannedPdf && excerpt_pinned_existing)
+                && !(lsrc.provenance.clears_with_verified_excerpt() && excerpt_pinned_existing)
             {
                 push_taint_entry(
                     &mut taint_entries,
@@ -3071,6 +3080,7 @@ mod tests {
             "Standing Notation 1.0",
             Some("1"),
             Some(1),
+            None,
             ExcerptStatus::Verified,
             Some("Throughout Section 2, $a, b, c, d$ are positive integers with $a \\le b$."),
             &[],
@@ -3083,6 +3093,7 @@ mod tests {
             "Theorem 1.1",
             Some("3"),
             Some(3),
+            None,
             ExcerptStatus::Draft,
             Some("For $a = 3$, the polynomial $F_{3,b}(q)$ is unimodal.\n\n## Notes\n\nTranslates directly to `q_diff`."),
             std::slice::from_ref(&ctx_slug),
@@ -3513,6 +3524,184 @@ mod tests {
             !standalone_item
                 .suggested_action
                 .contains("autocrank referee prompt")
+        );
+    }
+
+    #[test]
+    fn external_ref_epistemic_semantics_merkle_stability_and_source_kind_compat() {
+        // 1. Forward-compatible SourceKind deserialization
+        #[derive(serde::Deserialize)]
+        struct KindProbe {
+            kind: SourceKind,
+        }
+        let parsed: KindProbe = toml::from_str("kind = \"future_venue\"").unwrap();
+        assert_eq!(parsed.kind, SourceKind::Reference);
+
+        // 2. Workspace with an ExternalRef textbook + bare citer + excerpt-pinned citer
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "extref-test", "t1", VerificationMode::Informal).unwrap();
+
+        let (book_id, _) = crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("hartshorne"),
+                kind: SourceKind::Book,
+                citation: "R. Hartshorne, Algebraic Geometry (1977)",
+                doi: Some("10.1007/978-1-4757-3849-0"),
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(book_id, "hartshorne");
+
+        let (ex_slug, _) = crate::library::create_excerpt_with_meta(
+            root,
+            "hartshorne",
+            "Theorem II.5.1",
+            Some("112"),
+            Some(112),
+            Some("§II.5, p. 112"),
+            ExcerptStatus::Draft,
+            Some("For a Noetherian scheme $X$, $\\widetilde{M}$ is coherent."),
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("threads/t1/cards/bare.md"),
+            "+++\ntitle = \"Bare Citer\"\nsources = [\"hartshorne\"]\n+++\n\n## Statement\n\nStatement.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/pinned.md"),
+            format!(
+                "+++\ntitle = \"Pinned Citer\"\nsources = [\"hartshorne#{ex_slug}\"]\n+++\n\n## Statement\n\nStatement.\n\n## Proof\n\nProof.\n"
+            ),
+        )
+        .unwrap();
+
+        // Bare citation -> HumanSignoff taint; excerpt-pinned draft -> ExternalSource taint
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let bare0 = eval0.card("t1", "bare").unwrap();
+        assert!(
+            bare0
+                .taint_entries
+                .iter()
+                .any(|t| t.category == TaintCategory::HumanSignoff),
+            "bare ExternalRef citation must require HumanSignoff: {:?}",
+            bare0.taint_entries
+        );
+        let pinned0 = eval0.card("t1", "pinned").unwrap();
+        assert!(
+            pinned0
+                .taint_entries
+                .iter()
+                .any(|t| t.category == TaintCategory::HumanSignoff)
+        );
+        assert!(!pinned0.is_clean_green);
+
+        // Verify the excerpt -> ExternalRef clears completely (just like LocalPdf)
+        let ex_verbatim = "For a Noetherian scheme $X$, $\\widetilde{M}$ is coherent.";
+        crate::library::write_excerpt_verify_receipt(
+            root,
+            "hartshorne",
+            &ex_slug,
+            ex_verbatim,
+            ExcerptVerifyMethod::HumanVerified,
+            None,
+        )
+        .unwrap();
+        let ex_path = root.join(format!("library/excerpts/hartshorne/{ex_slug}.md"));
+        let ex_raw = fs::read_to_string(&ex_path).unwrap();
+        fs::write(
+            &ex_path,
+            ex_raw.replace("status = \"draft\"", "status = \"verified\""),
+        )
+        .unwrap();
+
+        // Record referee PASS on pinned card under ExternalRef
+        let ws1 = Workspace::load(root).unwrap();
+        let eval1 = evaluate_workspace(&ws1);
+        let pinned1 = eval1.card("t1", "pinned").unwrap();
+        let bare1_hash = eval1.card("t1", "bare").unwrap().merkle_hash.clone();
+        let pinned1_hash = pinned1.merkle_hash.clone();
+        assert!(
+            !pinned1
+                .taint_entries
+                .iter()
+                .any(|t| t.category == TaintCategory::Caveat
+                    || t.category == TaintCategory::HumanSignoff),
+            "verified excerpt on ExternalRef must clear source taint: {:?}",
+            pinned1.taint_entries
+        );
+
+        let mut ev = ws1.load_evidence("t1", "pinned");
+        ev.referee = Some(RefereeRecord {
+            verdict: RefereeVerdict::Pass,
+            claim_hash: pinned1_hash.clone(),
+            reviewer: "blind-ref".into(),
+            driver: None,
+            model: None,
+            model_family: None,
+            effort: None,
+            notes: "Clean.".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
+        });
+        ev.human_signoff = Some(HumanSignoff {
+            claim_hash: pinned1_hash.clone(),
+            note: "Checked against Hartshorne.".into(),
+            signed_by: None,
+            signed_at: Utc::now(),
+            had_override_warnings: vec![],
+            waived_referee_gap_hash: None,
+        });
+        ws1.save_evidence("t1", "pinned", &ev).unwrap();
+        let ws1b = Workspace::load(root).unwrap();
+        let st1b = evaluate_workspace(&ws1b)
+            .card("t1", "pinned")
+            .unwrap()
+            .clone();
+        assert!(st1b.is_clean_green, "expected clean green, got {st1b:?}");
+
+        // 3. Upgrading ExternalRef -> LocalPdf (as when attaching a born-digital PDF later)
+        // keeps excerpt-pinned merkle_hash identical so existing checks/referee PASS/signoff do NOT stale!
+        let idx_path = root.join("library/index.toml");
+        let idx_raw = fs::read_to_string(&idx_path).unwrap();
+        assert!(idx_raw.contains("provenance = \"external_ref\""));
+        fs::write(
+            &idx_path,
+            idx_raw.replace(
+                "provenance = \"external_ref\"",
+                "provenance = \"local_pdf\"",
+            ),
+        )
+        .unwrap();
+
+        let ws2 = Workspace::load(root).unwrap();
+        let eval2 = evaluate_workspace(&ws2);
+        let pinned2 = eval2.card("t1", "pinned").unwrap();
+        assert_eq!(
+            pinned2.merkle_hash, pinned1_hash,
+            "upgrading ExternalRef -> LocalPdf must keep excerpt-pinned merkle_hash stable"
+        );
+        assert!(
+            pinned2.is_clean_green,
+            "existing referee PASS + human signoff must not stale on ExternalRef -> LocalPdf"
+        );
+        let bare2 = eval2.card("t1", "bare").unwrap();
+        assert_ne!(
+            bare2.merkle_hash, bare1_hash,
+            "bare source citation still hashes raw provenance"
         );
     }
 }

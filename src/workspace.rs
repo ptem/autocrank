@@ -2857,10 +2857,8 @@ pub fn create_card_from_excerpt(
     let seeded_stmt = demote_h2_outside_fences(verbatim);
     let pages_note = ex_doc
         .frontmatter
-        .pages
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-        .map(|p| format!(" (pages {})", p.trim()))
+        .display_locator()
+        .map(|loc| format!(" ({loc})"))
         .unwrap_or_default();
     let body = format!(
         "\n## Statement\n\n{seeded_stmt}\n\n\

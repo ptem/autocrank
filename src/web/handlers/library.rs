@@ -1,11 +1,14 @@
 use crate::library::{
-    add_arxiv_source, add_url_pdf, create_excerpt, excerpt_matches_source_tex, normalize_arxiv_id,
+    GroupedRefTarget, ManualSourceOpts, add_arxiv_source, add_doi_source,
+    add_grouped_reference_excerpt, add_reference_source, add_url_pdf, create_excerpt_with_meta,
+    excerpt_matches_source_tex, import_bibtex_str, normalize_arxiv_id, normalize_doi,
+    parse_kerodon_tag, parse_locator_input, parse_mathlib_ref, parse_stacks_tag,
     remove_excerpt_verify_receipt, search_library_in_data, set_excerpt_status, set_excerpt_suspect,
     split_excerpt_body, split_excerpt_frontmatter, verify_all_source_excerpts,
     write_excerpt_verify_receipt,
 };
 use crate::merkle::{evaluate_workspace, restamp_legacy_receipts};
-use crate::model::{ExcerptStatus, ExcerptVerifyMethod};
+use crate::model::{ExcerptStatus, ExcerptVerifyMethod, SourceKind};
 use crate::web::views;
 use crate::web::{
     AppState, html_partial_vary, is_partial_request, json_partial_vary, load_ws,
@@ -26,6 +29,24 @@ use std::sync::Arc;
 pub struct LibraryQuery {
     q: Option<String>,
     msg: Option<String>,
+    err: Option<String>,
+}
+
+fn encode_query_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn redirect_lib_err(msg: &str) -> Response {
+    let clipped: String = msg.chars().take(280).collect();
+    Redirect::to(&format!("/library?err={}", encode_query_val(&clipped))).into_response()
 }
 
 pub async fn library_index_handler(
@@ -72,6 +93,7 @@ pub async fn library_index_handler(
             q.q.as_deref(),
             search_report.as_ref(),
             q.msg.as_deref(),
+            q.err.as_deref(),
             state.mode,
             &state.csrf_token,
         );
@@ -85,6 +107,7 @@ pub async fn library_index_handler(
         q.q.as_deref(),
         search_report.as_ref(),
         q.msg.as_deref(),
+        q.err.as_deref(),
         state.mode,
         &state.csrf_token,
     )))
@@ -107,6 +130,7 @@ pub async fn library_source_handler(
             None,
             None,
             q.msg.as_deref(),
+            q.err.as_deref(),
             state.mode,
             &state.csrf_token,
         );
@@ -120,6 +144,7 @@ pub async fn library_source_handler(
         None,
         None,
         q.msg.as_deref(),
+        q.err.as_deref(),
         state.mode,
         &state.csrf_token,
     )))
@@ -142,6 +167,7 @@ pub async fn library_excerpt_handler(
             None,
             None,
             q.msg.as_deref(),
+            q.err.as_deref(),
             state.mode,
             &state.csrf_token,
         );
@@ -155,6 +181,7 @@ pub async fn library_excerpt_handler(
         None,
         None,
         q.msg.as_deref(),
+        q.err.as_deref(),
         state.mode,
         &state.csrf_token,
     )))
@@ -174,16 +201,186 @@ pub async fn library_pdf_handler(
         .index
         .sources
         .get(&source)
-        .and_then(|s| s.pdf_blob.as_deref())
+        .and_then(|s| s.effective_pdf_blob(&source))
     else {
         return Err((StatusCode::NOT_FOUND, "No local PDF for this source").into_response());
     };
     let lib_dir = state.root.join("library");
-    let path = match safe_join(&lib_dir, rel) {
+    let path = match safe_join(&lib_dir, &rel) {
         Ok(p) if p.is_file() => p,
         _ => return Err((StatusCode::NOT_FOUND, "PDF blob missing on disk").into_response()),
     };
     Ok(serve_pdf_file(&path, &headers, true))
+}
+
+async fn handle_quick_source_target(root: &std::path::Path, raw_target: &str) -> Response {
+    let target = raw_target.trim();
+    if target.is_empty() {
+        return redirect_lib_err(
+            "Enter an arXiv ID, DOI, Stacks/Kerodon/Mathlib reference, PDF URL, or BibTeX entry.",
+        );
+    }
+    if target.starts_with('@') {
+        return match import_bibtex_str(root, target, None, None, None, false) {
+            Ok(rep) => {
+                if let Some((first_slug, _)) = rep.added.first() {
+                    let msg = format!("Imported {} BibTeX source(s)", rep.added.len());
+                    Redirect::to(&format!(
+                        "/library/{first_slug}?msg={}",
+                        encode_query_val(&msg)
+                    ))
+                    .into_response()
+                } else {
+                    let reason = rep
+                        .skipped
+                        .first()
+                        .map(|(k, r)| format!("Skipped `{k}` ({r})"))
+                        .unwrap_or_else(|| "All BibTeX entries already exist.".to_string());
+                    redirect_lib_err(&reason)
+                }
+            }
+            Err(e) => redirect_lib_err(&e.to_string()),
+        };
+    }
+    if let Some(aid) = normalize_arxiv_id(target) {
+        return match add_arxiv_source(root, &aid, None).await {
+            Ok((slug, _)) => {
+                if let Some(d) = normalize_doi(target) {
+                    let mut lib = crate::library::load_library(root);
+                    if let Some(s) = lib.index.sources.get_mut(&slug) {
+                        s.doi = Some(d);
+                        let _ = crate::library::save_library_index(root, &lib.index);
+                    }
+                }
+                Redirect::to(&format!("/library/{slug}?msg=Added%20arXiv%20source")).into_response()
+            }
+            Err(e) => redirect_lib_err(&e.to_string()),
+        };
+    }
+    if let Some(tag) = parse_stacks_tag(target) {
+        return match add_grouped_reference_excerpt(
+            root,
+            &GroupedRefTarget::Stacks { tag: tag.clone() },
+            None,
+            None,
+            None,
+        ) {
+            Ok(out) => {
+                let verb = if out.reused_excerpt {
+                    "Opened"
+                } else {
+                    "Added"
+                };
+                let msg = format!("{verb} Stacks Project Tag {tag}");
+                if let Some(ex) = out.excerpt_slug {
+                    Redirect::to(&format!(
+                        "/library/{}/e/{ex}?msg={}",
+                        out.source_id,
+                        encode_query_val(&msg)
+                    ))
+                    .into_response()
+                } else {
+                    Redirect::to(&format!(
+                        "/library/{}?msg={}",
+                        out.source_id,
+                        encode_query_val(&msg)
+                    ))
+                    .into_response()
+                }
+            }
+            Err(e) => redirect_lib_err(&e.to_string()),
+        };
+    }
+    if let Some(tag) = parse_kerodon_tag(target) {
+        return match add_grouped_reference_excerpt(
+            root,
+            &GroupedRefTarget::Kerodon { tag: tag.clone() },
+            None,
+            None,
+            None,
+        ) {
+            Ok(out) => {
+                let verb = if out.reused_excerpt {
+                    "Opened"
+                } else {
+                    "Added"
+                };
+                let msg = format!("{verb} Kerodon Tag {tag}");
+                if let Some(ex) = out.excerpt_slug {
+                    Redirect::to(&format!(
+                        "/library/{}/e/{ex}?msg={}",
+                        out.source_id,
+                        encode_query_val(&msg)
+                    ))
+                    .into_response()
+                } else {
+                    Redirect::to(&format!(
+                        "/library/{}?msg={}",
+                        out.source_id,
+                        encode_query_val(&msg)
+                    ))
+                    .into_response()
+                }
+            }
+            Err(e) => redirect_lib_err(&e.to_string()),
+        };
+    }
+    if let Some((module, decl)) = parse_mathlib_ref(target) {
+        return match add_grouped_reference_excerpt(
+            root,
+            &GroupedRefTarget::Mathlib {
+                module,
+                decl: decl.clone(),
+            },
+            None,
+            None,
+            None,
+        ) {
+            Ok(out) => {
+                let verb = if out.reused_excerpt {
+                    "Opened"
+                } else {
+                    "Added"
+                };
+                let msg = format!("{verb} Mathlib {decl}");
+                if let Some(ex) = out.excerpt_slug {
+                    Redirect::to(&format!(
+                        "/library/{}/e/{ex}?msg={}",
+                        out.source_id,
+                        encode_query_val(&msg)
+                    ))
+                    .into_response()
+                } else {
+                    Redirect::to(&format!(
+                        "/library/{}?msg={}",
+                        out.source_id,
+                        encode_query_val(&msg)
+                    ))
+                    .into_response()
+                }
+            }
+            Err(e) => redirect_lib_err(&e.to_string()),
+        };
+    }
+    if normalize_doi(target).is_some() {
+        return match add_doi_source(root, target, None, None, None, false).await {
+            Ok((slug, _)) => {
+                Redirect::to(&format!("/library/{slug}?msg=Added%20DOI%20source")).into_response()
+            }
+            Err(e) => redirect_lib_err(&e.to_string()),
+        };
+    }
+    if target.starts_with("https://") || target.starts_with("http://") {
+        return match add_url_pdf(root, target, None, None).await {
+            Ok((slug, _)) => {
+                Redirect::to(&format!("/library/{slug}?msg=Added%20PDF%20source")).into_response()
+            }
+            Err(e) => redirect_lib_err(&e.to_string()),
+        };
+    }
+    redirect_lib_err(
+        "Unrecognized target. Enter an arXiv ID, DOI (`10.xxxx/...`), `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, direct PDF URL, or paste BibTeX (`@...`). For manual books or notes click `···`.",
+    )
 }
 
 #[derive(Deserialize)]
@@ -200,27 +397,107 @@ pub async fn library_add_arxiv_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let target = form.arxiv_id.trim();
-    if let Some(aid) = normalize_arxiv_id(target) {
-        match add_arxiv_source(&state.root, &aid, None).await {
-            Ok((slug, _)) => {
-                Redirect::to(&format!("/library/{slug}?msg=Added%20arXiv%20source")).into_response()
+    handle_quick_source_target(&state.root, &form.arxiv_id).await
+}
+
+#[derive(Deserialize, Default)]
+pub struct AddSourceForm {
+    csrf: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    citation: String,
+    #[serde(default)]
+    doi: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    identifier: String,
+    #[serde(default)]
+    ref_note: String,
+    #[serde(default)]
+    unrefereed: Option<String>,
+    #[serde(default)]
+    bibtex: String,
+}
+
+pub async fn library_add_source_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<AddSourceForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let unref = matches!(
+        form.unrefereed
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    );
+    match form.mode.trim() {
+        "manual" => {
+            let kind = SourceKind::parse(&form.kind).unwrap_or(SourceKind::Reference);
+            fn opt_str(s: &str) -> Option<&str> {
+                let t = s.trim();
+                (!t.is_empty()).then_some(t)
             }
-            Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-        }
-    } else if target.starts_with("https://") || target.starts_with("http://") {
-        match add_url_pdf(&state.root, target, None, None).await {
-            Ok((slug, _)) => {
-                Redirect::to(&format!("/library/{slug}?msg=Added%20PDF%20source")).into_response()
+            match add_reference_source(
+                &state.root,
+                &ManualSourceOpts {
+                    id: opt_str(&form.id),
+                    kind,
+                    citation: form.citation.trim(),
+                    doi: opt_str(&form.doi),
+                    url: opt_str(&form.url),
+                    identifier: opt_str(&form.identifier),
+                    ref_note: opt_str(&form.ref_note),
+                    bibtex: None,
+                    unrefereed: unref,
+                    transcript: None,
+                },
+            ) {
+                Ok((slug, _)) => {
+                    Redirect::to(&format!("/library/{slug}?msg=Added%20reference%20source"))
+                        .into_response()
+                }
+                Err(e) => redirect_lib_err(&e.to_string()),
             }
-            Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         }
-    } else {
-        (
-            StatusCode::BAD_REQUEST,
-            "Expected an arXiv ID (e.g. 2412.04241) or direct http(s):// PDF URL",
-        )
-            .into_response()
+        "bibtex" => match import_bibtex_str(&state.root, &form.bibtex, None, None, None, unref) {
+            Ok(rep) => {
+                if let Some((first_slug, _)) = rep.added.first() {
+                    let skip_part = if rep.skipped.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({} skipped)", rep.skipped.len())
+                    };
+                    let msg = format!("Imported {} BibTeX source(s){skip_part}", rep.added.len());
+                    Redirect::to(&format!(
+                        "/library/{first_slug}?msg={}",
+                        encode_query_val(&msg)
+                    ))
+                    .into_response()
+                } else {
+                    let reason = rep
+                        .skipped
+                        .first()
+                        .map(|(k, r)| format!("Skipped `{k}` ({r})"))
+                        .unwrap_or_else(|| "No new BibTeX entries imported.".to_string());
+                    redirect_lib_err(&reason)
+                }
+            }
+            Err(e) => redirect_lib_err(&e.to_string()),
+        },
+        _ => handle_quick_source_target(&state.root, &form.target).await,
     }
 }
 
@@ -228,6 +505,8 @@ pub async fn library_add_arxiv_handler(
 pub struct NewExcerptForm {
     csrf: String,
     title: String,
+    #[serde(default)]
+    locator: String,
     #[serde(default)]
     page_start: String,
 }
@@ -241,15 +520,25 @@ pub async fn library_new_excerpt_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let page_num = form.page_start.trim().parse::<u32>().ok();
-    let pages_str = page_num.map(|p| p.to_string());
-    match create_excerpt(
+    let lib = crate::library::load_library(&state.root);
+    let src_entry = lib.index.sources.get(&source);
+    let raw_loc = if !form.locator.trim().is_empty() {
+        form.locator.trim()
+    } else {
+        form.page_start.trim()
+    };
+    let (pages, page_num, locator) = parse_locator_input(raw_loc, src_entry);
+    match create_excerpt_with_meta(
         &state.root,
         &source,
         form.title.trim(),
-        pages_str.as_deref(),
+        pages.as_deref(),
         page_num,
+        locator.as_deref(),
         ExcerptStatus::Draft,
+        None,
+        &[],
+        &[],
     ) {
         Ok((ex_slug, _)) => Redirect::to(&format!("/library/{source}/e/{ex_slug}")).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),

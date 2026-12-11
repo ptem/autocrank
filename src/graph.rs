@@ -1156,19 +1156,32 @@ pub fn build_dag_layout(
                 let verified = ws.library.is_excerpt_verified(sid, ex);
                 let tampered = ws.library.is_excerpt_receipt_stale(sid, ex);
                 let suspect = ex_doc.frontmatter.suspect;
-                let src_caveat = ws.library.index.sources.get(sid).is_some_and(|s| {
-                    s.provenance.is_tainted() && s.provenance != SourceProvenance::ScannedPdf
-                });
+                let src_caveat = ws
+                    .library
+                    .index
+                    .sources
+                    .get(sid)
+                    .is_some_and(|s| s.provenance.is_caveat_source());
+                let has_pdf = ws
+                    .library
+                    .index
+                    .sources
+                    .get(sid)
+                    .is_some_and(|s| s.expects_pdf_blob());
                 let mut bl = Vec::new();
                 if suspect {
                     suspect_source_count += 1;
                     bl.push("Flagged as suspect — pauses downstream Frontier/Swarm".into());
                 }
                 if tampered {
-                    bl.push("Modified after verification — re-verify against PDF".into());
-                } else if !verified {
+                    let target_lbl = if has_pdf { "PDF" } else { "source" };
                     bl.push(format!(
-                        "{} excerpt (verify against PDF)",
+                        "Modified after verification — re-verify against {target_lbl}"
+                    ));
+                } else if !verified {
+                    let target_lbl = if has_pdf { "PDF" } else { "source" };
+                    bl.push(format!(
+                        "{} excerpt (verify against {target_lbl})",
                         ex_doc.frontmatter.status.label()
                     ));
                 }
@@ -1289,21 +1302,18 @@ pub fn build_dag_layout(
         let source_blob = src_entry.map(|s| {
             if s.tex_dir.is_some() {
                 "TeX".to_string()
-            } else if s.pdf_blob.is_some() {
+            } else if s.effective_pdf_blob(sid).is_some() {
                 "PDF".to_string()
+            } else if s.transcript.is_some() {
+                "TXT".to_string()
             } else {
-                "REF".to_string()
+                s.effective_kind().short_badge().to_string()
             }
         });
         let (src_glyph, source_pages, display_title) = if let Some(ex) = ex_opt {
             if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
                 let g = excerpt_status_glyph(&ws.library, sid, ex, ex_doc);
-                let pg = ex_doc
-                    .frontmatter
-                    .pages
-                    .as_deref()
-                    .filter(|p| !p.trim().is_empty())
-                    .map(|p| format!("p. {p}"));
+                let pg = ex_doc.frontmatter.display_locator();
                 (g, pg, ex_doc.frontmatter.title.clone())
             } else {
                 (

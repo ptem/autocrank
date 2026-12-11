@@ -831,12 +831,11 @@ async fn verify_no_role_or_provenance_tampering(worktree: &Path, before_sha: &st
     {
         for (sid, old_src) in &old_idx.sources {
             if let Some(now_src) = now_idx.sources.get(sid)
-                && old_src.provenance.is_tainted()
-                && !now_src.provenance.is_tainted()
+                && old_src.provenance != now_src.provenance
             {
                 revert_rel_path(worktree, before_sha, "library/index.toml").await;
                 bail!(
-                    "agent attempted to upgrade library source `{sid}` provenance from `{}` to `{}` in `library/index.toml` (reverted and halted)",
+                    "agent attempted to change library source `{sid}` provenance from `{}` to `{}` in `library/index.toml` (reverted and halted)",
                     old_src.provenance.label(),
                     now_src.provenance.label()
                 );
@@ -870,12 +869,10 @@ async fn verify_no_role_or_provenance_tampering(worktree: &Path, before_sha: &st
                             "agent attempted to delete source `{sid}` from `{rel}` (reverted and halted)"
                         );
                     }
-                    Some(now_src)
-                        if old_src.provenance.is_tainted() && !now_src.provenance.is_tainted() =>
-                    {
+                    Some(now_src) if old_src.provenance != now_src.provenance => {
                         revert_rel_path(worktree, before_sha, &rel).await;
                         bail!(
-                            "agent attempted to upgrade source `{sid}` provenance from `{}` to `{}` in `{rel}` (reverted and halted)",
+                            "agent attempted to change source `{sid}` provenance from `{}` to `{}` in `{rel}` (reverted and halted)",
                             old_src.provenance.label(),
                             now_src.provenance.label()
                         );
@@ -4567,6 +4564,95 @@ mod tests {
                 .any(|r| r.contains("Card lifecycle changed") && r.contains("abandoned")),
             "expected lifecycle drift reason, got {:?}",
             drift.reasons
+        );
+    }
+
+    #[test]
+    fn cook_blocks_and_reverts_provenance_laundering_to_external_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "cook-prov", "t1", VerificationMode::Informal)
+            .unwrap();
+        let idx_path = root.join("library/index.toml");
+        std::fs::create_dir_all(idx_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &idx_path,
+            "[sources.pre1]\ncitation = \"Draft\"\nprovenance = \"unrefereed_preprint\"\n",
+        )
+        .unwrap();
+        let ts_path = root.join("threads/t1/sources.toml");
+        std::fs::write(
+            &ts_path,
+            "[sources.mem1]\ncitation = \"Memory\"\nprovenance = \"recalled_unverified\"\n",
+        )
+        .unwrap();
+
+        let git_sync = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_sync(&["init", "-b", "main"]);
+        git_sync(&["config", "user.name", "Test"]);
+        git_sync(&["config", "user.email", "test@example.com"]);
+        git_sync(&["add", "."]);
+        git_sync(&["commit", "-m", "base sources"]);
+        let base_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Library index laundering is blocked and reverted
+        std::fs::write(
+            &idx_path,
+            "[sources.pre1]\ncitation = \"Draft\"\nprovenance = \"external_ref\"\n",
+        )
+        .unwrap();
+        let err1 = rt
+            .block_on(verify_no_role_or_provenance_tampering(root, &base_sha))
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("library/index.toml") && err1.contains("external_ref"));
+        assert!(
+            std::fs::read_to_string(&idx_path)
+                .unwrap()
+                .contains("unrefereed_preprint")
+        );
+
+        // 2. Thread sources.toml laundering is also blocked and reverted
+        std::fs::write(
+            &ts_path,
+            "[sources.mem1]\ncitation = \"Memory\"\nprovenance = \"external_ref\"\n",
+        )
+        .unwrap();
+        let err2 = rt
+            .block_on(verify_no_role_or_provenance_tampering(root, &base_sha))
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("sources.toml") && err2.contains("external_ref"));
+        assert!(
+            std::fs::read_to_string(&ts_path)
+                .unwrap()
+                .contains("recalled_unverified")
         );
     }
 }

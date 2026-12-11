@@ -352,6 +352,7 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
                 | "lean-toolchain"
         ) || norm.starts_with("threads/")
             || norm.starts_with("library/excerpts/")
+            || norm.starts_with("library/transcripts/")
             || norm.starts_with(".evidence/")
             || norm.starts_with(".claude/")
             || norm.starts_with(".agents/")
@@ -1172,7 +1173,10 @@ pub(crate) fn generate_math_commit_message(
             }
         } else if p == "conventions.toml" {
             convs += 1;
-        } else if p == "library/index.toml" || p.starts_with("library/excerpts/") {
+        } else if p == "library/index.toml"
+            || p.starts_with("library/excerpts/")
+            || p.starts_with("library/transcripts/")
+        {
             sources += 1;
         } else if p.starts_with(".evidence/") && p.ends_with(".json") {
             check_receipts += 1;
@@ -1856,10 +1860,10 @@ fn extract_card_hashes_for_evidence(
 async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog) {
     let lib = load_library(root);
     for (slug, src) in &lib.index.sources {
-        let missing_pdf = src
-            .pdf_blob
-            .as_ref()
-            .is_none_or(|p| !root.join("library").join(p).is_file());
+        let missing_pdf = src.expects_pdf_blob()
+            && src
+                .effective_pdf_blob(slug)
+                .is_none_or(|p| !root.join("library").join(p).is_file());
         let missing_tex = src
             .tex_dir
             .as_ref()
@@ -1876,7 +1880,7 @@ async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog
                     .hydrate_warnings
                     .push(format!("could not fetch `{slug}` (arXiv:{aid}): {e}")),
             }
-        } else if let Some(ref url) = src.url {
+        } else if let Some(url) = src.downloadable_pdf_url() {
             match hydrate_url_pdf(root, slug, src).await {
                 Ok(warn) => {
                     changelog.hydrated_sources.push(format!("{slug} ({url})"));
@@ -2999,5 +3003,45 @@ mod tests {
             assert_eq!(merged_ev.statement_history.len(), 1);
             assert_eq!(merged_ev.statement_history[0].to_statement_hash, "SB");
         });
+    }
+
+    #[test]
+    fn sync_allows_tracked_transcripts_and_skips_non_pdf_hydration() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "sync-nonarxiv", "main", VerificationMode::Informal)
+            .unwrap();
+        let tr = root.join("library/transcripts/lect1.md");
+        fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        fs::write(&tr, "=== SLIDE 1 ===\nHello\n").unwrap();
+        assert!(
+            check_stageable_path(root, "library/transcripts/lect1.md", true).is_ok(),
+            "library/transcripts/*.md must be in the sync auto-stage allowlist"
+        );
+
+        // ExternalRef with an HTML landing URL and no PDF blob must NOT trigger hydration warnings or missing_local_pdfs
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("stacks-project"),
+                kind: crate::model::SourceKind::Reference,
+                citation: "The Stacks Project",
+                doi: None,
+                url: Some("https://stacks.math.columbia.edu"),
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut changelog = SyncChangelog::default();
+        rt.block_on(hydrate_new_sources_readonly(root, &mut changelog));
+        assert!(changelog.hydrated_sources.is_empty());
+        assert!(changelog.hydrate_warnings.is_empty());
+        assert!(changelog.missing_local_pdfs.is_empty());
     }
 }

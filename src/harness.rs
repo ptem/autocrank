@@ -706,11 +706,37 @@ fn check_pre_index_provenance_violation(v: &Value, abs_target: &Path) -> Option<
     let new_idx: LibraryIndex = toml::from_str(&simulated).ok()?;
     for (sid, old_src) in &old_idx.sources {
         if let Some(new_src) = new_idx.sources.get(sid)
-            && old_src.provenance.is_tainted()
-            && !new_src.provenance.is_tainted()
+            && old_src.provenance != new_src.provenance
         {
             return Some(format!(
-                "Blocked by autocrank hook: do not upgrade `{sid}` provenance from `{}` to `{}` by editing `library/index.toml`. Use `autocrank source add` / `attach`.\n",
+                "Blocked by autocrank hook: do not change `{sid}` provenance from `{}` to `{}` by editing `library/index.toml`. Use `autocrank source add` / `attach`.\n",
+                old_src.provenance.label(),
+                new_src.provenance.label()
+            ));
+        }
+    }
+    None
+}
+
+fn is_thread_sources_path(rel: &Path) -> bool {
+    let comps: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    comps.len() == 3 && comps[0] == "threads" && comps[2] == "sources.toml"
+}
+
+fn check_pre_thread_sources_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
+    let existing = fs::read_to_string(abs_target).ok()?;
+    let old_sf: crate::model::SourcesFile = toml::from_str(&existing).ok()?;
+    let simulated = simulate_claude_edit(v, Some(&existing))?;
+    let new_sf: crate::model::SourcesFile = toml::from_str(&simulated).ok()?;
+    for (sid, old_src) in &old_sf.sources {
+        if let Some(new_src) = new_sf.sources.get(sid)
+            && old_src.provenance != new_src.provenance
+        {
+            return Some(format!(
+                "Blocked by autocrank hook: do not change `{sid}` provenance from `{}` to `{}` by editing `sources.toml`.\n",
                 old_src.provenance.label(),
                 new_src.provenance.label()
             ));
@@ -1368,6 +1394,15 @@ pub fn evaluate_hook(
                     stdout: String::new(),
                     stderr: err,
                 }
+            } else if is_thread_sources_path(&rel)
+                && let Some(err) =
+                    check_pre_thread_sources_provenance_violation(&parsed, &abs_target)
+            {
+                HookOutcome {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: err,
+                }
             } else if is_card_path(&rel)
                 && let Some(err) = check_pre_card_kind_violation(&parsed, &abs_target)
             {
@@ -2000,5 +2035,61 @@ mod tests {
         let clean_out = evaluate_hook(EditHookEvent::ClaudePost, &clean_payload, root);
         assert_eq!(clean_out.exit_code, 0);
         assert!(clean_out.stdout.is_empty());
+    }
+
+    #[test]
+    fn hooks_block_provenance_laundering_to_external_ref_in_library_and_thread_sources() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "prov-guard", "main", VerificationMode::Informal).unwrap();
+
+        // 1. Library index laundering: unrefereed_preprint -> external_ref
+        let idx_path = root.join("library/index.toml");
+        fs::create_dir_all(idx_path.parent().unwrap()).unwrap();
+        fs::write(
+            &idx_path,
+            "[sources.pre1]\ncitation = \"Draft\"\nprovenance = \"unrefereed_preprint\"\n",
+        )
+        .unwrap();
+        let lib_payload = serde_json::json!({
+            "cwd": root,
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": idx_path,
+                "old_string": "provenance = \"unrefereed_preprint\"",
+                "new_string": "provenance = \"external_ref\""
+            }
+        })
+        .to_string();
+        let lib_out = evaluate_hook(EditHookEvent::ClaudePre, &lib_payload, root);
+        assert_eq!(
+            lib_out.exit_code, 2,
+            "must block library provenance laundering"
+        );
+        assert!(lib_out.stderr.contains("provenance"));
+
+        // 2. Thread-local sources.toml laundering: recalled_unverified -> external_ref
+        let ts_path = root.join("threads/main/sources.toml");
+        fs::write(
+            &ts_path,
+            "[sources.mem1]\ncitation = \"Memory\"\nprovenance = \"recalled_unverified\"\n",
+        )
+        .unwrap();
+        let ts_payload = serde_json::json!({
+            "cwd": root,
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": ts_path,
+                "old_string": "provenance = \"recalled_unverified\"",
+                "new_string": "provenance = \"external_ref\""
+            }
+        })
+        .to_string();
+        let ts_out = evaluate_hook(EditHookEvent::ClaudePre, &ts_payload, root);
+        assert_eq!(
+            ts_out.exit_code, 2,
+            "must block thread sources.toml provenance laundering"
+        );
+        assert!(ts_out.stderr.contains("sources.toml"));
     }
 }

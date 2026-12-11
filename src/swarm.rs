@@ -473,7 +473,14 @@ pub fn inspect_targets_env_preflight(
     for (bin, cards_set) in &missing_bins_by_bin {
         let cards: Vec<String> = cards_set.iter().cloned().collect();
         let mut all_missing: Vec<String> = missing_bins_by_bin.keys().cloned().collect();
-        if !ws.library.index.sources.is_empty() && find_executable("pdftoppm").is_none() {
+        if ws
+            .library
+            .index
+            .sources
+            .values()
+            .any(|s| s.expects_pdf_blob())
+            && find_executable("pdftoppm").is_none()
+        {
             all_missing.push("pdftoppm".into());
         }
         blockers.push(PreflightIssue {
@@ -518,7 +525,14 @@ pub fn inspect_targets_env_preflight(
         });
     }
 
-    if !ws.library.index.sources.is_empty() && find_executable("pdftoppm").is_none() {
+    if ws
+        .library
+        .index
+        .sources
+        .values()
+        .any(|s| s.expects_pdf_blob())
+        && find_executable("pdftoppm").is_none()
+    {
         warnings.push(PreflightIssue {
             code: "missing_pdftoppm".into(),
             message: "`pdftoppm` is not on PATH — workers cannot inspect PDF pages via `autocrank source render-page`.".into(),

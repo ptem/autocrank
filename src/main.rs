@@ -1,4 +1,5 @@
 mod audit;
+mod bibtex;
 mod cook;
 mod digest;
 mod drivers;
@@ -39,10 +40,13 @@ use crate::drivers::{
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
-    add_arxiv_source, add_local_pdf, add_url_pdf, attach_local_pdf, backfill_excerpt_receipts,
+    GroupedRefTarget, ManualSourceOpts, PdfAddOptions, add_arxiv_source, add_doi_source,
+    add_grouped_reference_excerpt, add_local_pdf_with_options, add_reference_source,
+    add_url_pdf_with_options, attach_local_pdf, attach_transcript, backfill_excerpt_receipts,
     check_human_excerpt_verify_gate, check_human_only_gate, collect_pdf_files,
     create_excerpt_with_meta, hydrate_arxiv_source, hydrate_local_pdfs_from_paths, hydrate_url_pdf,
-    load_library, normalize_arxiv_id, render_pdf_pages, search_library_detailed,
+    import_bibtex_str, load_library, normalize_arxiv_id, normalize_doi, parse_kerodon_tag,
+    parse_mathlib_ref, parse_stacks_tag, render_pdf_pages, search_library_detailed,
     set_excerpt_status, set_excerpt_suspect, verify_all_source_excerpts,
 };
 use crate::manuscript::{
@@ -499,18 +503,44 @@ enum CookAction {
 
 #[derive(Subcommand)]
 enum SourceAction {
-    /// Add one or more arXiv IDs/URLs, direct HTTP(S) PDF URLs, local PDF files, or folders of PDFs
+    /// Add one or more arXiv IDs/URLs, DOIs, `.bib` files, Stacks/Kerodon/Mathlib refs, PDF URLs, local PDFs, or manual references
     Add {
-        /// One or more arXiv IDs/URLs, https://...pdf URLs, local PDF files, or directories of PDFs
-        #[arg(required = true)]
+        /// Optional targets: arXiv ID/URL, DOI, `.bib` file, `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, PDF URL, local PDF, or folder
         targets: Vec<String>,
         #[arg(long)]
         id: Option<String>,
+        /// Document category: book | paper | notes | formal | reference | pdf | arxiv
+        #[arg(long)]
+        kind: Option<String>,
         #[arg(long)]
         citation: Option<String>,
+        /// Optional excerpt title when adding `stacks:<TAG>`, `kerodon:<TAG>`, or `mathlib:<Decl>`
+        #[arg(long)]
+        title: Option<String>,
+        /// DOI for reference registration (e.g. `10.1007/978-1-4757-3849-0`)
+        #[arg(long)]
+        doi: Option<String>,
+        /// Canonical reference URL (`https://...`)
+        #[arg(long)]
+        url: Option<String>,
+        /// Structured identifier (e.g. ISBN, tag, declaration)
+        #[arg(long)]
+        identifier: Option<String>,
+        /// Short reference note recorded in `library/index.toml`
+        #[arg(long)]
+        note: Option<String>,
+        /// Attach a UTF-8 Markdown/text transcript into tracked `library/transcripts/<id>.md`
+        #[arg(long)]
+        transcript: Option<PathBuf>,
         /// Symlink local PDF(s) into library/blobs/ instead of copying
         #[arg(long)]
         symlink: bool,
+        /// Force `scanned_pdf` provenance and skip `pdftotext` extraction (for scanned/handwritten PDFs with noisy OCR)
+        #[arg(long)]
+        scanned: bool,
+        /// Mark provenance as `unrefereed_preprint` instead of `external_ref` / `local_pdf`
+        #[arg(long)]
+        unrefereed: bool,
     },
     /// Render PDF page(s) to PNG via `pdftoppm` for visual inspection of dense notation
     RenderPage {
@@ -533,6 +563,9 @@ enum SourceAction {
         pages: Option<String>,
         #[arg(long)]
         page: Option<u32>,
+        /// Generalized non-page locator (e.g. `"Tag 004Z"`, `"Ch. II, §5"`, `"Nat.prime_def_lt"`, `"14:30"`)
+        #[arg(long)]
+        locator: Option<String>,
         #[arg(long)]
         ocr: bool,
         /// Inline excerpt statement body (mutually exclusive with --stdin)
@@ -593,6 +626,16 @@ enum SourceAction {
         /// Attach even if SHA-256 differs from `library/index.toml` (updates the recorded hash)
         #[arg(long)]
         force: bool,
+        /// Force `scanned_pdf` provenance and skip/remove `pdftotext` cache (for scans with noisy OCR)
+        #[arg(long)]
+        scanned: bool,
+    },
+    /// Attach a UTF-8 Markdown or plain-text transcript (`<= 5 MB`) into tracked `library/transcripts/<id>.md`
+    AttachTranscript {
+        /// Existing source ID from `library/index.toml`
+        id: String,
+        /// Path to Markdown or plain-text transcript file
+        path: PathBuf,
     },
     /// List registered library sources and excerpts
     List,
@@ -2534,77 +2577,355 @@ async fn main() -> Result<()> {
             SourceAction::Add {
                 targets,
                 id,
+                kind,
                 citation,
+                title,
+                doi,
+                url,
+                identifier,
+                note,
+                transcript,
                 symlink,
+                scanned,
+                unrefereed,
             } => {
                 let root = resolve_root(cli.root)?;
-                let has_dir = targets.iter().any(|t| PathBuf::from(t).is_dir());
-                if (targets.len() > 1 || has_dir) && (id.is_some() || citation.is_some()) {
-                    bail!(
-                        "`--id` and `--citation` can only be used when adding a single source (not multiple targets or a directory)"
-                    );
-                }
-                for target in targets {
-                    if let Some(arxiv_id) = normalize_arxiv_id(&target) {
-                        let (slug, entry) =
-                            add_arxiv_source(&root, &arxiv_id, id.as_deref()).await?;
+                let parsed_kind = match kind.as_deref() {
+                    Some(raw) => Some(SourceKind::parse(raw).ok_or_else(|| {
+                        anyhow!(
+                            "unknown source kind `{raw}` (expected book, paper, notes, formal, reference, pdf, or arxiv)"
+                        )
+                    })?),
+                    None => None,
+                };
+                if targets.is_empty() {
+                    if let Some(ref raw_doi) = doi {
+                        let (slug, entry) = add_doi_source(
+                            &root,
+                            raw_doi,
+                            id.as_deref(),
+                            citation.as_deref(),
+                            parsed_kind,
+                            unrefereed,
+                        )
+                        .await?;
+                        if let Some(ref tr) = transcript {
+                            attach_transcript(&root, &slug, tr)?;
+                        }
                         println!(
-                            "Added arXiv source `{slug}` [{}] — {}",
+                            "Added DOI source `{slug}` [{}, {}] — {}",
+                            entry.effective_kind().label(),
                             entry.provenance.label(),
                             entry.citation
                         );
-                    } else if target.trim().starts_with("https://")
-                        || target.trim().starts_with("http://")
-                    {
-                        let (slug, entry) =
-                            add_url_pdf(&root, &target, citation.as_deref(), id.as_deref()).await?;
+                    } else if let Some(ref cit) = citation {
+                        let (slug, entry) = add_reference_source(
+                            &root,
+                            &ManualSourceOpts {
+                                id: id.as_deref(),
+                                kind: parsed_kind.unwrap_or(SourceKind::Reference),
+                                citation: cit,
+                                doi: doi.as_deref(),
+                                url: url.as_deref(),
+                                identifier: identifier.as_deref(),
+                                ref_note: note.as_deref(),
+                                bibtex: None,
+                                unrefereed,
+                                transcript: transcript.as_deref(),
+                            },
+                        )?;
                         println!(
-                            "Added URL PDF `{slug}` [{}] — {}",
+                            "Added reference `{slug}` [{}, {}] — {}",
+                            entry.effective_kind().label(),
                             entry.provenance.label(),
                             entry.citation
                         );
                     } else {
-                        let pdf_path = PathBuf::from(&target);
-                        if pdf_path.is_dir() {
-                            let pdfs = collect_pdf_files(std::slice::from_ref(&pdf_path));
-                            if pdfs.is_empty() {
-                                println!("No .pdf files found under {}", pdf_path.display());
-                                continue;
-                            }
-                            let mut existing_shas: std::collections::BTreeMap<String, String> =
-                                load_library(&root)
-                                    .index
-                                    .sources
-                                    .into_iter()
-                                    .filter_map(|(s, src)| src.sha256.map(|h| (h, s)))
-                                    .collect();
-                            for f in pdfs {
-                                if let Ok(bytes) = std::fs::read(&f) {
-                                    let sha = crate::merkle::sha256_bytes(&bytes);
-                                    if let Some(existing_slug) = existing_shas.get(&sha) {
+                        bail!(
+                            "provide one or more targets (arXiv ID, DOI, `.bib`, `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, PDF path/URL) or pass `--citation \"...\"` / `--doi \"...\"`"
+                        );
+                    }
+                } else {
+                    let has_dir = targets.iter().any(|t| PathBuf::from(t).is_dir());
+                    if (targets.len() > 1 || has_dir)
+                        && (id.is_some() || citation.is_some() || transcript.is_some())
+                    {
+                        bail!(
+                            "`--id`, `--citation`, and `--transcript` can only be used when adding a single source (not multiple targets or a directory)"
+                        );
+                    }
+                    for target in targets {
+                        let local_path = PathBuf::from(&target);
+                        if local_path.exists() {
+                            if local_path.is_dir() {
+                                let pdfs = collect_pdf_files(std::slice::from_ref(&local_path));
+                                if pdfs.is_empty() {
+                                    println!("No .pdf files found under {}", local_path.display());
+                                    continue;
+                                }
+                                let mut existing_shas: std::collections::BTreeMap<String, String> =
+                                    load_library(&root)
+                                        .index
+                                        .sources
+                                        .into_iter()
+                                        .filter_map(|(s, src)| src.sha256.map(|h| (h, s)))
+                                        .collect();
+                                for f in pdfs {
+                                    if let Ok(bytes) = std::fs::read(&f) {
+                                        let sha = crate::merkle::sha256_bytes(&bytes);
+                                        if let Some(existing_slug) = existing_shas.get(&sha) {
+                                            println!(
+                                                "Skipped {} (already registered as `{existing_slug}`)",
+                                                f.display()
+                                            );
+                                            continue;
+                                        }
+                                        let (slug, entry) = add_local_pdf_with_options(
+                                            &root,
+                                            &f,
+                                            &PdfAddOptions {
+                                                kind: parsed_kind,
+                                                use_symlink: symlink,
+                                                scanned,
+                                                unrefereed,
+                                                ..Default::default()
+                                            },
+                                        )
+                                        .await?;
+                                        existing_shas.insert(sha, slug.clone());
                                         println!(
-                                            "Skipped {} (already registered as `{existing_slug}`)",
-                                            f.display()
+                                            "Added local PDF `{slug}` [{}] — {}",
+                                            entry.provenance.label(),
+                                            entry.citation
                                         );
-                                        continue;
                                     }
-                                    let (slug, entry) =
-                                        add_local_pdf(&root, &f, None, None, symlink).await?;
-                                    existing_shas.insert(sha, slug.clone());
+                                }
+                            } else if local_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("bib"))
+                            {
+                                let raw_bib = std::fs::read_to_string(&local_path)?;
+                                let rep = import_bibtex_str(
+                                    &root,
+                                    &raw_bib,
+                                    id.as_deref(),
+                                    citation.as_deref(),
+                                    parsed_kind,
+                                    unrefereed,
+                                )?;
+                                for (slug, entry) in &rep.added {
+                                    if let Some(ref tr) = transcript {
+                                        attach_transcript(&root, slug, tr)?;
+                                    }
                                     println!(
-                                        "Added local PDF `{slug}` [{}] — {}",
+                                        "Added BibTeX source `{slug}` [{}, {}] — {}",
+                                        entry.effective_kind().label(),
                                         entry.provenance.label(),
                                         entry.citation
                                     );
                                 }
+                                for (key, reason) in &rep.skipped {
+                                    println!("Skipped `{key}` ({reason})");
+                                }
+                            } else {
+                                let (slug, entry) = add_local_pdf_with_options(
+                                    &root,
+                                    &local_path,
+                                    &PdfAddOptions {
+                                        citation: citation.as_deref(),
+                                        explicit_id: id.as_deref(),
+                                        kind: parsed_kind,
+                                        doi: doi.as_deref(),
+                                        url: url.as_deref(),
+                                        identifier: identifier.as_deref(),
+                                        ref_note: note.as_deref(),
+                                        use_symlink: symlink,
+                                        scanned,
+                                        unrefereed,
+                                        transcript: transcript.as_deref(),
+                                    },
+                                )
+                                .await?;
+                                println!(
+                                    "Added local PDF `{slug}` [{}] — {}",
+                                    entry.provenance.label(),
+                                    entry.citation
+                                );
                             }
-                        } else {
-                            let (slug, entry) = add_local_pdf(
+                        } else if let Some(arxiv_id) = normalize_arxiv_id(&target) {
+                            let (slug, mut entry) =
+                                add_arxiv_source(&root, &arxiv_id, id.as_deref()).await?;
+                            let arxiv_doi = normalize_doi(&target)
+                                .or_else(|| doi.as_deref().and_then(normalize_doi));
+                            if arxiv_doi.is_some() || citation.is_some() || unrefereed {
+                                let mut lib_data = load_library(&root);
+                                if let Some(saved) = lib_data.index.sources.get_mut(&slug) {
+                                    if let Some(d) = arxiv_doi {
+                                        saved.doi = Some(d);
+                                    }
+                                    if let Some(ref cit) = citation {
+                                        saved.citation = cit.trim().to_string();
+                                    }
+                                    if unrefereed {
+                                        saved.provenance = SourceProvenance::UnrefereedPreprint;
+                                    }
+                                    entry = saved.clone();
+                                    crate::library::save_library_index(&root, &lib_data.index)?;
+                                }
+                            }
+                            if let Some(ref tr) = transcript {
+                                attach_transcript(&root, &slug, tr)?;
+                            }
+                            println!(
+                                "Added arXiv source `{slug}` [{}] — {}",
+                                entry.provenance.label(),
+                                entry.citation
+                            );
+                        } else if let Some(tag) = parse_stacks_tag(&target) {
+                            let out = add_grouped_reference_excerpt(
                                 &root,
-                                &pdf_path,
-                                citation.as_deref(),
+                                &GroupedRefTarget::Stacks { tag: tag.clone() },
                                 id.as_deref(),
-                                symlink,
+                                title.as_deref(),
+                                citation.as_deref(),
+                            )?;
+                            if let Some(ex) = out.excerpt_slug {
+                                let verb = if out.reused_excerpt {
+                                    "Reused"
+                                } else {
+                                    "Added"
+                                };
+                                println!(
+                                    "{verb} Stacks Project excerpt `{}#{ex}` (Tag {tag})",
+                                    out.source_id
+                                );
+                            } else {
+                                println!(
+                                    "Added Stacks Project source `{}` [{}] — {}",
+                                    out.source_id,
+                                    out.source.provenance.label(),
+                                    out.source.citation
+                                );
+                            }
+                        } else if let Some(tag) = parse_kerodon_tag(&target) {
+                            let out = add_grouped_reference_excerpt(
+                                &root,
+                                &GroupedRefTarget::Kerodon { tag: tag.clone() },
+                                id.as_deref(),
+                                title.as_deref(),
+                                citation.as_deref(),
+                            )?;
+                            if let Some(ex) = out.excerpt_slug {
+                                let verb = if out.reused_excerpt {
+                                    "Reused"
+                                } else {
+                                    "Added"
+                                };
+                                println!(
+                                    "{verb} Kerodon excerpt `{}#{ex}` (Tag {tag})",
+                                    out.source_id
+                                );
+                            } else {
+                                println!(
+                                    "Added Kerodon source `{}` [{}] — {}",
+                                    out.source_id,
+                                    out.source.provenance.label(),
+                                    out.source.citation
+                                );
+                            }
+                        } else if let Some((module, decl)) = parse_mathlib_ref(&target) {
+                            let out = add_grouped_reference_excerpt(
+                                &root,
+                                &GroupedRefTarget::Mathlib {
+                                    module,
+                                    decl: decl.clone(),
+                                },
+                                id.as_deref(),
+                                title.as_deref(),
+                                citation.as_deref(),
+                            )?;
+                            if let Some(ex) = out.excerpt_slug {
+                                let verb = if out.reused_excerpt {
+                                    "Reused"
+                                } else {
+                                    "Added"
+                                };
+                                println!(
+                                    "{verb} Mathlib excerpt `{}#{ex}` ({decl})",
+                                    out.source_id
+                                );
+                            } else {
+                                println!(
+                                    "Added Mathlib source `{}` [{}] — {}",
+                                    out.source_id,
+                                    out.source.provenance.label(),
+                                    out.source.citation
+                                );
+                            }
+                        } else if normalize_doi(&target).is_some() {
+                            let (slug, entry) = add_doi_source(
+                                &root,
+                                &target,
+                                id.as_deref(),
+                                citation.as_deref(),
+                                parsed_kind,
+                                unrefereed,
+                            )
+                            .await?;
+                            if let Some(ref tr) = transcript {
+                                attach_transcript(&root, &slug, tr)?;
+                            }
+                            println!(
+                                "Added DOI source `{slug}` [{}, {}] — {}",
+                                entry.effective_kind().label(),
+                                entry.provenance.label(),
+                                entry.citation
+                            );
+                        } else if target.trim().starts_with("https://")
+                            || target.trim().starts_with("http://")
+                        {
+                            let (slug, entry) = add_url_pdf_with_options(
+                                &root,
+                                &target,
+                                &PdfAddOptions {
+                                    citation: citation.as_deref(),
+                                    explicit_id: id.as_deref(),
+                                    kind: parsed_kind,
+                                    doi: doi.as_deref(),
+                                    identifier: identifier.as_deref(),
+                                    ref_note: note.as_deref(),
+                                    scanned,
+                                    unrefereed,
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                            if let Some(ref tr) = transcript {
+                                attach_transcript(&root, &slug, tr)?;
+                            }
+                            println!(
+                                "Added URL PDF `{slug}` [{}] — {}",
+                                entry.provenance.label(),
+                                entry.citation
+                            );
+                        } else {
+                            let (slug, entry) = add_local_pdf_with_options(
+                                &root,
+                                &local_path,
+                                &PdfAddOptions {
+                                    citation: citation.as_deref(),
+                                    explicit_id: id.as_deref(),
+                                    kind: parsed_kind,
+                                    doi: doi.as_deref(),
+                                    url: url.as_deref(),
+                                    identifier: identifier.as_deref(),
+                                    ref_note: note.as_deref(),
+                                    use_symlink: symlink,
+                                    scanned,
+                                    unrefereed,
+                                    transcript: transcript.as_deref(),
+                                },
                             )
                             .await?;
                             println!(
@@ -2637,6 +2958,7 @@ async fn main() -> Result<()> {
                 title,
                 pages,
                 page,
+                locator,
                 ocr,
                 body,
                 stdin,
@@ -2662,6 +2984,7 @@ async fn main() -> Result<()> {
                     &title,
                     pages.as_deref(),
                     page,
+                    locator.as_deref(),
                     st,
                     content_body.as_deref(),
                     &context,
@@ -2679,6 +3002,16 @@ async fn main() -> Result<()> {
                 })?;
                 let root = resolve_root(cli.root)?;
                 let lib = load_library(&root);
+                let verify_target = if lib
+                    .index
+                    .sources
+                    .get(&source)
+                    .is_some_and(|s| s.expects_pdf_blob())
+                {
+                    "source PDF"
+                } else {
+                    "source"
+                };
                 if all {
                     let ex_map = lib
                         .excerpts
@@ -2694,14 +3027,16 @@ async fn main() -> Result<()> {
                         println!("Unverified excerpts on `{source}` ({}):", pending.len());
                         for (slug, d) in &pending {
                             println!(
-                                "  - `{source}#{slug}` [{}] — {} (pages: {})",
+                                "  - `{source}#{slug}` [{}] — {} ({})",
                                 d.frontmatter.status.label(),
                                 d.frontmatter.title,
-                                d.frontmatter.pages.as_deref().unwrap_or("unspecified")
+                                d.frontmatter
+                                    .display_locator()
+                                    .unwrap_or_else(|| "location unspecified".to_string())
                             );
                         }
                         print!(
-                            "Confirm you visually checked these {} excerpt(s) against the source PDF [y/N]: ",
+                            "Confirm you visually checked these {} excerpt(s) against the {verify_target} [y/N]: ",
                             pending.len()
                         );
                         std::io::stdout().flush()?;
@@ -2726,15 +3061,17 @@ async fn main() -> Result<()> {
                         .and_then(|m| m.get(&excerpt))
                         .ok_or_else(|| anyhow!("unknown excerpt `{source}#{excerpt}`"))?;
                     println!(
-                        "Excerpt: `{source}#{excerpt}` — {} (status: {}, pages: {})",
+                        "Excerpt: `{source}#{excerpt}` — {} (status: {}, {})",
                         ex.frontmatter.title,
                         ex.frontmatter.status.label(),
-                        ex.frontmatter.pages.as_deref().unwrap_or("unspecified")
+                        ex.frontmatter
+                            .display_locator()
+                            .unwrap_or_else(|| "location unspecified".to_string())
                     );
                     let preview: String = ex.body.trim().chars().take(600).collect();
                     println!("---\n{preview}\n---");
                     print!(
-                        "Confirm you visually checked this excerpt against the source PDF [y/N]: "
+                        "Confirm you visually checked this excerpt against the {verify_target} [y/N]: "
                     );
                     std::io::stdout().flush()?;
                     let mut answer = String::new();
@@ -2809,10 +3146,10 @@ async fn main() -> Result<()> {
                 let lib = load_library(&root);
                 let mut failed = 0usize;
                 for (slug, src) in &lib.index.sources {
-                    let missing_pdf = src
-                        .pdf_blob
-                        .as_ref()
-                        .is_none_or(|p| !root.join("library").join(p).is_file());
+                    let missing_pdf = src.expects_pdf_blob()
+                        && src
+                            .effective_pdf_blob(slug)
+                            .is_none_or(|p| !root.join("library").join(p).is_file());
                     let missing_tex = src
                         .tex_dir
                         .as_ref()
@@ -2831,7 +3168,7 @@ async fn main() -> Result<()> {
                                 failed += 1;
                             }
                         }
-                    } else if let Some(ref url) = src.url {
+                    } else if let Some(url) = src.downloadable_pdf_url() {
                         match hydrate_url_pdf(&root, slug, src).await {
                             Ok(warn) => {
                                 println!("Fetched `{slug}` ({url})");
@@ -2850,11 +3187,12 @@ async fn main() -> Result<()> {
                 let lib_after = load_library(&root);
                 let mut still_missing: Vec<(String, String, Option<String>)> = Vec::new();
                 for (slug, src) in &lib_after.index.sources {
-                    let missing_pdf = src
-                        .pdf_blob
-                        .as_ref()
-                        .is_none_or(|p| !root.join("library").join(p).is_file());
-                    if missing_pdf && src.arxiv_id.is_none() && src.url.is_none() {
+                    let missing_pdf = src.expects_pdf_blob()
+                        && src
+                            .effective_pdf_blob(slug)
+                            .is_none_or(|p| !root.join("library").join(p).is_file());
+                    if missing_pdf && src.arxiv_id.is_none() && src.downloadable_pdf_url().is_none()
+                    {
                         still_missing.push((
                             slug.clone(),
                             src.citation.clone(),
@@ -2882,10 +3220,11 @@ async fn main() -> Result<()> {
                 path,
                 symlink,
                 force,
+                scanned,
             } => {
                 let root = resolve_root(cli.root)?;
                 let (updated, hash_matched) =
-                    attach_local_pdf(&root, &id, &path, symlink, force).await?;
+                    attach_local_pdf(&root, &id, &path, symlink, force, scanned).await?;
                 let note = if hash_matched {
                     "SHA-256 verified"
                 } else {
@@ -2896,6 +3235,11 @@ async fn main() -> Result<()> {
                     updated.provenance.label(),
                     path.display()
                 );
+            }
+            SourceAction::AttachTranscript { id, path } => {
+                let root = resolve_root(cli.root)?;
+                let dest = attach_transcript(&root, &id, &path)?;
+                println!("Attached transcript for `{id}` at {}", dest.display());
             }
             SourceAction::List => {
                 let root = resolve_root(cli.root)?;

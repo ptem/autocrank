@@ -131,8 +131,18 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     );
     write_page(out_dir, "graph", &ws_graph_html, &mut stats)?;
 
-    let lib_index_html =
-        render_library_page(&ws, active_thread, None, None, None, None, None, mode, "");
+    let lib_index_html = render_library_page(
+        &ws,
+        active_thread,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        mode,
+        "",
+    );
     write_page(out_dir, "library", &lib_index_html, &mut stats)?;
 
     for (sid, src) in &ws.library.index.sources {
@@ -140,6 +150,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             &ws,
             active_thread,
             Some(sid.as_str()),
+            None,
             None,
             None,
             None,
@@ -159,6 +170,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                     None,
                     None,
                     None,
+                    None,
                     mode,
                     "",
                 );
@@ -172,7 +184,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         }
 
         if include_pdfs
-            && let Some(ref blob_rel) = src.pdf_blob
+            && let Some(ref blob_rel) = src.effective_pdf_blob(sid)
             && let Ok(src_pdf) = safe_join(&ws.root.join("library"), blob_rel)
             && src_pdf.is_file()
         {
@@ -356,8 +368,8 @@ fn map_static_url(raw_url: &str, prefix: &str) -> Option<String> {
 pub fn rewrite_html_links(html: &str, depth: usize) -> String {
     let prefix = "../".repeat(depth);
     let step1 = html.replace(
-        "window.location='/t/' + encodeURIComponent(this.value)",
-        &format!("window.location='{prefix}t/' + encodeURIComponent(this.value) + '/index.html'"),
+        r#"data-static-prefix="""#,
+        &format!(r#"data-static-prefix="{prefix}""#),
     );
 
     let mut out = String::with_capacity(step1.len() + 256);

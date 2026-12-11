@@ -316,6 +316,8 @@ const SOFT_NAV_SCRIPT: &str = r##"
         var prevExPrev = preserveScroll ? document.getElementById("ex-preview") : null;
         var prevExScroll = prevExPrev ? prevExPrev.scrollTop : 0;
         var prevLeftScroll = preserveScroll ? leftSlot.scrollTop : 0;
+        var emptyBox = document.getElementById("lib-pdf-empty");
+        var prevEmptyScroll = (preserveScroll && emptyBox) ? emptyBox.scrollTop : 0;
 
         pane.setAttribute("data-lib-mode", data.mode || "other");
         headSlot.innerHTML = data.head_html || "";
@@ -332,6 +334,10 @@ const SOFT_NAV_SCRIPT: &str = r##"
         renderAutocrankMath(headSlot);
         renderAutocrankMath(leftSlot);
         syncLibraryPdf(data);
+        if (emptyBox && !emptyBox.hidden) {
+          renderAutocrankMath(emptyBox);
+          emptyBox.scrollTop = preserveScroll ? prevEmptyScroll : 0;
+        }
 
         if (typeof window.autocrankSetLibActive === "function") {
           window.autocrankSetLibActive(data.active_source || null, data.active_excerpt || null);
@@ -963,8 +969,11 @@ pub fn page_shell(
     window.AUTOCRANK_DIRTY = false;
     var pendingUnlinkForm = null;
     document.addEventListener("input", function (e) {{
-      if (e.target && e.target.closest && e.target.closest("form[method='post']")) {{
-        window.AUTOCRANK_DIRTY = true;
+      if (e.target && e.target.closest) {{
+        var f = e.target.closest("form[method='post']");
+        if (f && !f.hasAttribute("data-no-dirty")) {{
+          window.AUTOCRANK_DIRTY = true;
+        }}
       }}
     }});
     document.addEventListener("submit", function (e) {{
@@ -990,6 +999,8 @@ pub fn page_shell(
     }});
     document.addEventListener("keydown", function (e) {{
       if ((e.ctrlKey || e.metaKey) && e.key && e.key.toLowerCase() === "s") {{
+        var openDlg = document.querySelector("dialog[open]");
+        if (openDlg) return;
         var active = document.activeElement;
         var form = (active && active.closest && active.closest("form[method='post']"))
           || document.querySelector("form#split-ws[method='post']")
@@ -1008,8 +1019,8 @@ pub fn page_shell(
       if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "[" || e.key === "]")) {{
         var t = e.target;
         var tag = t && t.tagName ? t.tagName.toUpperCase() : "";
-        var dlg = document.getElementById("unlink-dialog");
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable) || (dlg && dlg.open)) {{
+        var openDlg = document.querySelector("dialog[open]");
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable) || openDlg) {{
           return;
         }}
         if (document.querySelector(".shell-3col")) {{

@@ -52,11 +52,20 @@ fn render_excerpt_signoff_row(
         };
         let pages = ex_doc
             .frontmatter
-            .pages
-            .as_deref()
-            .filter(|p| !p.trim().is_empty())
-            .map(|p| format!(" &middot; p. {}", escape_html(p)))
+            .display_locator()
+            .map(|loc| format!(" &middot; {}", escape_html(&loc)))
             .unwrap_or_default();
+        let has_pdf = ws
+            .library
+            .index
+            .sources
+            .get(sid)
+            .is_some_and(|s| s.expects_pdf_blob());
+        let open_verifier_lbl = if has_pdf {
+            "Open PDF verifier"
+        } else {
+            "Open excerpt verifier"
+        };
         let src_cit = ws
             .library
             .index
@@ -92,7 +101,7 @@ fn render_excerpt_signoff_row(
       {via_html}
     </div>
     <div class="cb-modal-row-actions">
-      <a class="btn btn-nav" href="/library/{s}/e/{e}" target="_blank" rel="noopener">Open PDF verifier &#8599;</a>
+      <a class="btn btn-nav" href="/library/{s}/e/{e}" target="_blank" rel="noopener">{open_verifier_lbl} &#8599;</a>
       {verify_btn}
     </div>
   </div>
@@ -154,9 +163,8 @@ fn render_suspect_source_row(
     let ex_doc = ws.library.excerpts.get(sid).and_then(|m| m.get(ex));
     let title = ex_doc.map(|d| d.frontmatter.title.as_str()).unwrap_or(ex);
     let pages = ex_doc
-        .and_then(|d| d.frontmatter.pages.as_deref())
-        .filter(|p| !p.trim().is_empty())
-        .map(|p| format!(" &middot; p. {}", escape_html(p)))
+        .and_then(|d| d.frontmatter.display_locator())
+        .map(|loc| format!(" &middot; {}", escape_html(&loc)))
         .unwrap_or_default();
     let src_cit = ws
         .library
@@ -835,10 +843,8 @@ pub fn render_excerpt_preview_drawer(
     };
     let pg = ex_doc
         .frontmatter
-        .pages
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-        .map(|p| format!(" &middot; p. {}", escape_html(p)))
+        .display_locator()
+        .map(|loc| format!(" &middot; {}", escape_html(&loc)))
         .unwrap_or_default();
     let rendered = render_markdown_in_workspace(&ex_doc.verbatim_body, ws, default_thread);
     let notes_html = if ex_doc.notes_section.trim().is_empty() {
@@ -960,10 +966,8 @@ pub fn render_source_preview_drawer(ws: &Workspace, source_id: &str) -> String {
             let chip = render_status_chip(glyph.tone, glyph.header_code, false);
             let pg = doc
                 .frontmatter
-                .pages
-                .as_deref()
-                .filter(|p| !p.trim().is_empty())
-                .map(|p| format!(r#" <span class="mono t-sub">p. {}</span>"#, escape_html(p)))
+                .display_locator()
+                .map(|loc| format!(r#" <span class="mono t-sub">{}</span>"#, escape_html(&loc)))
                 .unwrap_or_default();
             rows.push_str(&format!(
                 r#"<div class="cb-stack-prev-row">

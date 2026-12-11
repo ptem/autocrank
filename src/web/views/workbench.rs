@@ -2244,12 +2244,18 @@ pub fn render_claim_panes(
                     ex_doc.frontmatter.status.label()
                 };
                 let ex_rendered = render_markdown_in_workspace(&ex_doc.body, ws, &td.slug);
-                let src_cit = ws
-                    .library
-                    .index
-                    .sources
-                    .get(sid)
-                    .map_or(sid, |s| s.citation.as_str());
+                let src_entry = ws.library.index.sources.get(sid);
+                let src_cit = src_entry.map_or(sid, |s| s.citation.as_str());
+                let loc_suffix = ex_doc
+                    .frontmatter
+                    .display_locator()
+                    .map(|l| format!(" &middot; {}", escape_html(&l)))
+                    .unwrap_or_default();
+                let open_lbl = if src_entry.is_some_and(|s| s.expects_pdf_blob()) {
+                    "Open side-by-side PDF verifier"
+                } else {
+                    "Open excerpt verifier"
+                };
                 let unlink = make_unlink_form(
                     "sources",
                     raw_ref,
@@ -2262,12 +2268,12 @@ pub fn render_claim_panes(
     <a href="/library/{s}/e/{e}">{t}</a>
     <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{st}</span>
   </div>
-  <div class="small muted">{cit}</div>
+  <div class="small muted">{cit}{loc_suffix}</div>
   <details class="rr-subform">
     <summary class="small">Read excerpt inline</summary>
     <div class="excerpt-inline">{ex_rendered}
       <div class="conv-foot">
-        <a href="/library/{s}/e/{e}">Open side-by-side PDF verifier &rarr;</a>
+        <a href="/library/{s}/e/{e}">{open_lbl} &rarr;</a>
         {unlink}
       </div>
     </div>

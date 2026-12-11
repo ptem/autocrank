@@ -2324,3 +2324,184 @@ fn e2e_lifecycle_guard_and_from_excerpt_citer_rewire_cli() {
         String::from_utf8_lossy(&fe_force.stderr)
     );
 }
+
+#[test]
+fn e2e_non_arxiv_library_sources_transcript_and_locators() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init",
+            "--name",
+            "nonarxiv-e2e",
+            "--thread",
+            "main",
+            "--mode",
+            "informal",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    // 1. Add manual book reference via unified `source add`
+    let add_book = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            "--kind",
+            "book",
+            "--id",
+            "hartshorne",
+            "--citation",
+            "R. Hartshorne, Algebraic Geometry, Springer (1977)",
+            "--doi",
+            "10.1007/978-1-4757-3849-0",
+        ],
+    );
+    assert!(
+        add_book.status.success(),
+        "source add book failed:\n{}",
+        String::from_utf8_lossy(&add_book.stderr)
+    );
+
+    // 2. Import a local .bib file via `source add refs.bib`
+    let bib_path = root.join("refs.bib");
+    fs::write(
+        &bib_path,
+        "@article{Serre1955,\n  author = {Serre, Jean-Pierre},\n  title = {Faisceaux alg{\\'e}briques coh{\\'e}rents},\n  journal = {Ann. of Math.},\n  year = {1955}\n}\n",
+    )
+    .unwrap();
+    let add_bib = run_ac(root, &["source", "add", bib_path.to_str().unwrap()]);
+    assert!(
+        add_bib.status.success(),
+        "source add .bib failed:\n{}",
+        String::from_utf8_lossy(&add_bib.stderr)
+    );
+
+    // 3. Add grouped Stacks / Kerodon / Mathlib references
+    for target in [
+        "stacks:004Z",
+        "kerodon:0003",
+        "mathlib:Mathlib.Data.Nat.Prime#Nat.prime_def_lt",
+    ] {
+        let out = run_ac(root, &["source", "add", target]);
+        assert!(
+            out.status.success(),
+            "source add {target} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 4. Reject non-PDF slide deck with concrete guidance
+    let pptx = root.join("talk.pptx");
+    fs::write(&pptx, b"PK\x03\x04slide deck").unwrap();
+    let bad_pptx = run_ac(root, &["source", "add", pptx.to_str().unwrap()]);
+    assert!(!bad_pptx.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_pptx.stderr);
+    assert!(
+        bad_err.contains(".pptx")
+            && bad_err.contains("soffice")
+            && bad_err.contains("attach-transcript"),
+        "expected conversion/transcript guidance, got:\n{bad_err}"
+    );
+
+    // 5. Add a local PDF with `--scanned` override -> sets scanned_pdf provenance
+    let scan_pdf = root.join("scan.pdf");
+    fs::write(&scan_pdf, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n").unwrap();
+    let add_scan = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            scan_pdf.to_str().unwrap(),
+            "--scanned",
+            "--id",
+            "scan1",
+            "--citation",
+            "Handwritten Seminar Notes (2025)",
+        ],
+    );
+    assert!(
+        add_scan.status.success(),
+        "source add --scanned failed:\n{}",
+        String::from_utf8_lossy(&add_scan.stderr)
+    );
+    let idx_raw = fs::read_to_string(root.join("library/index.toml")).unwrap();
+    assert!(idx_raw.contains("provenance = \"scanned_pdf\""));
+
+    // 6. Attach tracked transcript + search finds Tier 3 transcript hit
+    let tr_file = root.join("notes_tr.md");
+    fs::write(
+        &tr_file,
+        "=== SLIDE 7 ===\nCohomology vanishes on affine Noetherian schemes.\n",
+    )
+    .unwrap();
+    let att_tr = run_ac(
+        root,
+        &[
+            "source",
+            "attach-transcript",
+            "hartshorne",
+            tr_file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        att_tr.status.success(),
+        "attach-transcript failed:\n{}",
+        String::from_utf8_lossy(&att_tr.stderr)
+    );
+    let srch = run_ac(root, &["source", "search", "affine Noetherian"]);
+    assert!(srch.status.success());
+    let srch_out = String::from_utf8_lossy(&srch.stdout);
+    assert!(
+        srch_out.contains("[transcript]") && srch_out.contains("slide 7"),
+        "expected transcript hit in source search:\n{srch_out}"
+    );
+
+    // 7. Add excerpt with arbitrary `--locator`
+    let mut ex_child = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args([
+            "source",
+            "add-excerpt",
+            "hartshorne",
+            "Theorem II.5.1",
+            "--locator",
+            "§II.5, p. 112",
+            "--stdin",
+        ])
+        .env("HOME", root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ex_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Coherent sheaves on affine schemes.\n")
+        .unwrap();
+    let ex_out = ex_child.wait_with_output().unwrap();
+    assert!(
+        ex_out.status.success(),
+        "add-excerpt --locator failed:\n{}",
+        String::from_utf8_lossy(&ex_out.stderr)
+    );
+    let ex_md =
+        fs::read_to_string(root.join("library/excerpts/hartshorne/theorem-ii-5-1.md")).unwrap();
+    assert!(ex_md.contains("locator = \"§II.5, p. 112\""));
+
+    // 8. `source fetch` cleanly skips non-PDF external_ref sources without failing
+    let fetch = run_ac(root, &["source", "fetch"]);
+    assert!(
+        fetch.status.success(),
+        "source fetch failed on non-PDF sources:\n{}",
+        String::from_utf8_lossy(&fetch.stderr)
+    );
+}

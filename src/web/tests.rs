@@ -814,6 +814,7 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
     // 2. Every mutating route is unregistered (404/405/403) in ReadOnly mode
     let mutating_posts = [
         "/threads/new",
+        "/library/add-source",
         "/library/add-arxiv",
         "/library/book-1990/excerpts/new",
         "/library/book-1990/e/theorem-1/save",
@@ -7093,4 +7094,282 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
     assert!(!lib_audited_html.contains("Audit as claim"));
     assert!(!lib_audited_html.contains("Save &amp; Verify"));
     assert!(lib_audited_html.contains("Audited by (1)"));
+}
+
+#[tokio::test]
+async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "lib-nonarxiv", "t1", VerificationMode::Informal).unwrap();
+
+    let csrf = "test-csrf-nonarxiv";
+    let mk_router = |mode: AccessMode| {
+        let st = Arc::new(AppState {
+            root: root.canonicalize().unwrap(),
+            mode,
+            csrf_token: csrf.into(),
+            allowed_hosts: vec!["127.0.0.1:8765".into()],
+            evidence_lock: AsyncMutex::new(()),
+            sync_lock: Arc::new(AsyncMutex::new(())),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            active_referees: Mutex::new(HashMap::new()),
+            swarm: Arc::new(crate::swarm::SwarmManager::new()),
+            last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
+        });
+        build_router(st)
+    };
+    let app = mk_router(AccessMode::LocalEdit);
+
+    let post_form = |router: axum::Router, uri: &'static str, body: String| async move {
+        router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header(header::ORIGIN, "http://127.0.0.1:8765")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let get_html = |router: axum::Router, uri: String| async move {
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "GET {uri} failed");
+        String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+
+    // 1. Empty quick add redirects cleanly to /library?err=... and renders flash error banner
+    let err_resp = post_form(
+        app.clone(),
+        "/library/add-source",
+        format!("csrf={csrf}&mode=quick&target="),
+    )
+    .await;
+    assert_eq!(err_resp.status(), StatusCode::SEE_OTHER);
+    let err_loc = err_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        err_loc.starts_with("/library?err="),
+        "expected /library?err= redirect, got {err_loc}"
+    );
+    let err_html = get_html(app.clone(), err_loc).await;
+    assert!(err_html.contains("alert error"));
+    assert!(err_html.contains("id=\"lib-add-dialog\""));
+
+    // 2a. Manual reference with javascript: URL is rejected at ingestion with /library?err=...
+    let xss_resp = post_form(
+        app.clone(),
+        "/library/add-source",
+        format!(
+            "csrf={csrf}&mode=manual&kind=book&id=hartshorne&citation=R.+Hartshorne&url=javascript%3Aalert(1)"
+        ),
+    )
+    .await;
+    assert_eq!(xss_resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        xss_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("/library?err=")
+    );
+
+    // 2b. Valid manual book reference succeeds and redirects to /library/hartshorne
+    let man_resp = post_form(
+        app.clone(),
+        "/library/add-source",
+        format!(
+            "csrf={csrf}&mode=manual&kind=book&id=hartshorne&citation=R.+Hartshorne%2C+Algebraic+Geometry+(1977)&doi=10.1007%2F978-1-4757-3849-0&identifier=ISBN+0-387-90244-9"
+        ),
+    )
+    .await;
+    assert_eq!(man_resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        man_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("/library/hartshorne")
+    );
+
+    // Defense in depth: even if a javascript: URL is hand-edited into index.toml, safe_web_url drops it at render time
+    let idx_path = root.join("library/index.toml");
+    let idx_raw = std::fs::read_to_string(&idx_path).unwrap();
+    let patched = if idx_raw.contains("url = ") {
+        idx_raw.replace(
+            "url = \"https://doi.org/10.1007/978-1-4757-3849-0\"",
+            "url = \"javascript:alert(1)\"",
+        )
+    } else {
+        format!("{idx_raw}url = \"javascript:alert(1)\"\n")
+    };
+    std::fs::write(&idx_path, patched).unwrap();
+
+    // 3. Create excerpt with composite locator (§II.5, p. 112)
+    let ex_resp = post_form(
+        app.clone(),
+        "/library/hartshorne/excerpts/new",
+        format!("csrf={csrf}&title=Theorem+II.5.1&locator=%C2%A7II.5%2C+p.+112"),
+    )
+    .await;
+    assert_eq!(ex_resp.status(), StatusCode::SEE_OTHER);
+    let ex_loc = ex_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let ex_html = get_html(app.clone(), ex_loc.clone()).await;
+    assert!(ex_html.contains("§II.5, p. 112"));
+    assert!(ex_html.contains("https://doi.org/10.1007/978-1-4757-3849-0"));
+    assert!(!ex_html.contains("javascript:alert(1)"));
+    assert!(ex_html.contains("Verify excerpt"));
+    assert!(!ex_html.contains("Verify excerpt against PDF"));
+    assert!(ex_html.contains("autocrank source attach hartshorne"));
+
+    // 4. Quick add stacks:004Z redirects straight to /library/stacks-project/e/tag-004z
+    let st_resp = post_form(
+        app.clone(),
+        "/library/add-source",
+        format!("csrf={csrf}&mode=quick&target=stacks%3A004Z"),
+    )
+    .await;
+    assert_eq!(st_resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        st_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("/library/stacks-project/e/tag-004z")
+    );
+    let st_html = get_html(app.clone(), "/library/stacks-project/e/tag-004z".into()).await;
+    assert!(st_html.contains("Tag 004Z"));
+    assert!(st_html.contains("https://stacks.math.columbia.edu/tag/004Z"));
+
+    // 5. Quick add kerodon:0003 + mathlib:Mathlib.Data.Nat.Prime#Nat.prime_def_lt
+    let ker_resp = post_form(
+        app.clone(),
+        "/library/add-source",
+        format!("csrf={csrf}&mode=quick&target=kerodon%3A0003"),
+    )
+    .await;
+    assert_eq!(ker_resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        ker_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("/library/kerodon/e/tag-0003")
+    );
+    let ml_resp = post_form(
+        app.clone(),
+        "/library/add-source",
+        format!(
+            "csrf={csrf}&mode=quick&target=mathlib%3AMathlib.Data.Nat.Prime%23Nat.prime_def_lt"
+        ),
+    )
+    .await;
+    assert_eq!(ml_resp.status(), StatusCode::SEE_OTHER);
+    let ml_loc = ml_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(ml_loc.starts_with("/library/mathlib4/e/"));
+
+    // 6. Paste BibTeX via dialog tab and verify collapsible BibTeX renders
+    let bib_resp = post_form(
+        app.clone(),
+        "/library/add-source",
+        format!(
+            "csrf={csrf}&mode=bibtex&bibtex=%40article%7BSerre1955%2C+author+%3D+%7BSerre%2C+Jean-Pierre%7D%2C+title+%3D+%7BFAC%7D%2C+year+%3D+%7B1955%7D%7D"
+        ),
+    )
+    .await;
+    assert_eq!(bib_resp.status(), StatusCode::SEE_OTHER);
+    let bib_loc = bib_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let bib_html = get_html(app.clone(), bib_loc).await;
+    assert!(bib_html.contains("BibTeX"));
+    assert!(bib_html.contains("Serre1955"));
+
+    // 7. Attach tracked transcript with KaTeX math -> renders transcript view in right pane
+    let tr_src = root.join("hartshorne_notes.md");
+    std::fs::write(
+        &tr_src,
+        "=== SECTION II.5 ===\nFor affine $X = \\operatorname{Spec} A$, $H^1(X, \\mathcal{O}_X) = 0$.\n",
+    )
+    .unwrap();
+    crate::library::attach_transcript(root, "hartshorne", &tr_src).unwrap();
+    let tr_html = get_html(app.clone(), ex_loc.clone()).await;
+    assert!(tr_html.contains("lib-transcript-body"));
+    assert!(tr_html.contains("SECTION II.5"));
+
+    // 8. Read-only mode strips <dialog id="lib-add-dialog"> and POST forms
+    let ro_app = mk_router(AccessMode::ReadOnly);
+    let ro_html = get_html(ro_app, ex_loc).await;
+    assert!(!ro_html.contains("id=\"lib-add-dialog\""));
+    assert!(!ro_html.to_ascii_lowercase().contains("method=\"post\""));
+
+    // 9. Static export (include_pdfs=false) renders non-PDF reference & transcript cleanly WITHOUT omitted-PDF warning
+    let export_dir = tempdir().unwrap();
+    let rep = crate::export::export_static_site(root, export_dir.path(), false).unwrap();
+    assert!(rep.pages > 0);
+    let exp_stacks = std::fs::read_to_string(
+        export_dir
+            .path()
+            .join("library/stacks-project/e/tag-004z/index.html"),
+    )
+    .unwrap();
+    assert!(exp_stacks.contains("Tag 004Z"));
+    assert!(!exp_stacks.contains("Source PDF blob was omitted"));
+    assert!(!exp_stacks.contains("id=\"lib-add-dialog\""));
+    assert!(!exp_stacks.to_ascii_lowercase().contains("method=\"post\""));
+
+    let exp_hart =
+        std::fs::read_to_string(export_dir.path().join("library/hartshorne/index.html")).unwrap();
+    assert!(exp_hart.contains("lib-transcript-body"));
+    assert!(!exp_hart.contains("Source PDF blob was omitted"));
 }

@@ -78,7 +78,12 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
             hits.push(top.to_string());
         }
     }
-    for dir in ["threads", "library/excerpts", ".evidence"] {
+    for dir in [
+        "threads",
+        "library/excerpts",
+        "library/transcripts",
+        ".evidence",
+    ] {
         let p = root.join(dir);
         if p.is_dir() {
             walk(root, &p, &mut hits);
@@ -1388,5 +1393,24 @@ mod tests {
         };
         assert_eq!(m_ex_ab, m_ex_ba);
         assert_eq!(m_ex_ab.signed_by.as_deref(), Some("Bob"));
+    }
+
+    #[test]
+    fn scan_workspace_conflict_markers_covers_library_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let tr_path = dir.path().join("library/transcripts/lecture-1.md");
+        std::fs::create_dir_all(tr_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_path,
+            "=== SLIDE 1 ===\n<<<<<<< HEAD\nA\n=======\nB\n>>>>>>> origin/main\n",
+        )
+        .unwrap();
+        let found = scan_workspace_conflict_markers(dir.path());
+        assert!(
+            found
+                .iter()
+                .any(|p| p == "library/transcripts/lecture-1.md"),
+            "expected transcript conflict to be flagged, got {found:?}"
+        );
     }
 }
