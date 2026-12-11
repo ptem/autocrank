@@ -5,8 +5,11 @@ use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::graph::{GraphScope, build_dag_layout};
 use crate::library::parse_source_ref;
 use crate::markdown::{escape_html, render_markdown_in_workspace};
-use crate::merkle::{WorkspaceEvaluation, compute_signoff_queue};
-use crate::model::{CardKind, TaintCategory};
+use crate::merkle::{
+    WorkspaceEvaluation, check_card_cookable, compute_card_ancestors, compute_open_upstream_deps,
+    compute_signoff_queue,
+};
+use crate::model::{CardKind, CheckKind, TaintCategory};
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -977,6 +980,10 @@ pub fn render_graph_page(
         card_kind: Option<&'static str>,
         card_key: Option<&'a str>,
         can_referee: bool,
+        can_cook: bool,
+        is_non_frontier: bool,
+        open_upstream_deps: Vec<String>,
+        has_formal_proof: bool,
         thread: &'a str,
         slug: &'a str,
         title: &'a str,
@@ -1019,6 +1026,9 @@ pub fn render_graph_page(
 
     let mut nodes_html = String::new();
     let mut meta_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let card_ancestors = compute_card_ancestors(ws);
+    let mut frontier_claims: Vec<(&crate::graph::GraphNode, bool)> = Vec::new();
+    let mut non_frontier_claims: Vec<(&crate::graph::GraphNode, Vec<String>, bool)> = Vec::new();
 
     for n in &layout.nodes {
         let up = layout.upstream.get(&n.id).cloned().unwrap_or_default();
@@ -1026,6 +1036,30 @@ pub fn render_graph_page(
         let down_cards = down.iter().filter(|id| id.starts_with("card:")).count();
         let card_key = format!("{}/{}", n.thread, n.slug);
         let can_referee = n.node_kind == "card" && n.card_kind == Some(CardKind::Claim);
+        let in_cook_scope = is_workspace || !n.is_external;
+        let can_cook = n.node_kind == "card"
+            && in_cook_scope
+            && check_card_cookable(ws, ws_eval, &n.thread, &n.slug).is_ok();
+        let open_up = if can_cook {
+            compute_open_upstream_deps(ws, ws_eval, &n.thread, &n.slug)
+        } else {
+            Vec::new()
+        };
+        let is_non_frontier = can_cook && !open_up.is_empty();
+        let has_formal_proof = n.node_kind == "card"
+            && ws.card(&n.thread, &n.slug).is_some_and(|d| {
+                d.frontmatter
+                    .checks
+                    .iter()
+                    .any(|c| c.kind == CheckKind::FormalProof)
+            });
+        if can_cook {
+            if is_non_frontier {
+                non_frontier_claims.push((n, open_up.clone(), has_formal_proof));
+            } else {
+                frontier_claims.push((n, has_formal_proof));
+            }
+        }
         let nx = n.x + shift_x;
         let ny = n.y + shift_y;
         let meta = BoardNodeMeta {
@@ -1037,6 +1071,10 @@ pub fn render_graph_page(
                 None
             },
             can_referee,
+            can_cook,
+            is_non_frontier,
+            open_upstream_deps: open_up,
+            has_formal_proof,
             thread: &n.thread,
             slug: &n.slug,
             title: &n.title,
@@ -1247,6 +1285,11 @@ pub fn render_graph_page(
         "liveRef": live_ctx.is_some(),
         "staticExport": mode.is_static_export(),
         "hasRunnableDriver": !runnable.is_empty(),
+        "hasCliDevDriver": !cli_dev_drivers.is_empty(),
+        "isWorkspace": is_workspace,
+        "cardAncestors": card_ancestors,
+        "frontierCount": frontier_claims.len(),
+        "nonFrontierCount": non_frontier_claims.len(),
         "showFullModelSlugs": show_full_slugs,
         "boardGroupSources": board_group_sources,
         "boardPreviewDefaultOpen": board_preview_default_open,
@@ -1312,33 +1355,55 @@ pub fn render_graph_page(
         ""
     };
 
-    let mut frontier_claims: Vec<&crate::graph::GraphNode> = layout
-        .nodes
-        .iter()
-        .filter(|n| {
-            n.node_kind == "card"
-                && n.card_kind == Some(CardKind::Claim)
-                && n.frontier_rank.is_some()
-        })
-        .collect();
-    frontier_claims.sort_by_key(|n| n.frontier_rank.unwrap_or(usize::MAX));
+    frontier_claims.sort_by(|(a, _), (b, _)| {
+        a.frontier_rank
+            .unwrap_or(usize::MAX)
+            .cmp(&b.frontier_rank.unwrap_or(usize::MAX))
+            .then_with(|| a.thread.cmp(&b.thread))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    non_frontier_claims
+        .sort_by(|(a, _, _), (b, _, _)| a.thread.cmp(&b.thread).then_with(|| a.slug.cmp(&b.slug)));
 
+    let total_cookable = frontier_claims.len() + non_frontier_claims.len();
     let swarm_active_now = live_ctx
         .as_ref()
         .and_then(|ctx| ctx.swarm_snapshot)
         .is_some_and(|s| s.active);
-    let swarm_btn = if live_ctx.is_some()
-        && !frontier_claims.is_empty()
-        && !cli_dev_drivers.is_empty()
-    {
-        let idle_lbl = format!("Swarm ({})", frontier_claims.len());
+    let active_is_single = live_ctx
+        .as_ref()
+        .and_then(|ctx| ctx.swarm_snapshot)
+        .is_some_and(|s| s.active && s.cards.len() == 1);
+    let swarm_btn = if live_ctx.is_some() && !cli_dev_drivers.is_empty() && total_cookable > 0 {
+        let (btn_cls, tb_mode, idle_lbl, title_txt) = if !frontier_claims.is_empty() {
+            (
+                r#" class="primary""#,
+                "frontier",
+                format!("Swarm ({})", frontier_claims.len()),
+                "Run parallel isolated cook+referee passes across frontier claims",
+            )
+        } else {
+            (
+                "",
+                "non-frontier",
+                format!("Cook ({})", non_frontier_claims.len()),
+                "Cook selected non-frontier claims in isolated git worktrees (upstream deps open)",
+            )
+        };
         let (dis_attr, lbl) = if swarm_active_now {
-            (" disabled", "Swarming…".to_string())
+            (
+                " disabled",
+                if active_is_single {
+                    "Cooking…".to_string()
+                } else {
+                    "Swarming…".to_string()
+                },
+            )
         } else {
             ("", idle_lbl.clone())
         };
         format!(
-            r#"<button type="button" id="cb-swarm-btn" class="primary" data-idle-label="{idle}" title="Run parallel isolated cook+referee passes across frontier claims"{dis}>{lbl}</button>"#,
+            r#"<button type="button" id="cb-swarm-btn"{btn_cls} data-toolbar-mode="{tb_mode}" data-idle-label="{idle}" title="{title_txt}"{dis}>{lbl}</button>"#,
             idle = escape_html(&idle_lbl),
             dis = dis_attr,
             lbl = escape_html(&lbl),
@@ -1347,16 +1412,24 @@ pub fn render_graph_page(
         String::new()
     };
 
+    let insp_cook_btn_html =
+        if live_ctx.is_some() && !cli_dev_drivers.is_empty() && total_cookable > 0 {
+            r#"<button type="button" id="cb-insp-cook-btn" hidden>Cook card</button>"#
+        } else {
+            ""
+        };
+
     let swarm_modal_html = if live_ctx.is_some()
-        && !frontier_claims.is_empty()
         && !cli_dev_drivers.is_empty()
+        && total_cookable > 0
     {
-        let mut checklist_html = String::new();
-        for fc in &frontier_claims {
+        let mut frontier_checklist_html = String::new();
+        for (fc, has_fp) in &frontier_claims {
             let ck = format!("{}/{}", fc.thread, fc.slug);
-            checklist_html.push_str(&format!(
+            let fp_flag = if *has_fp { "1" } else { "0" };
+            frontier_checklist_html.push_str(&format!(
                 r#"<label class="cb-swarm-check">
-  <input type="checkbox" name="swarm_target" value="{ck_esc}" checked />
+  <input type="checkbox" name="swarm_target" value="{ck_esc}" data-frontier="1" data-formal="{fp_flag}" checked />
   <span class="cb-swarm-check-main">
     <span class="cb-swarm-check-title">{title}</span>
     <span class="small muted"><code>{ck_esc}</code> &middot; {state_lbl}</span>
@@ -1367,6 +1440,60 @@ pub fn render_graph_page(
                 state_lbl = escape_html(&fc.state_label),
             ));
         }
+        let frontier_section_html = if !frontier_claims.is_empty() {
+            format!(
+                r#"<div id="cb-swarm-frontier-sec" class="cb-modal-section">
+      <div class="cb-modal-sec-head">Frontier claims <span class="tabular muted">({nf})</span></div>
+      <div class="cb-swarm-checklist">{frontier_checklist_html}</div>
+    </div>"#,
+                nf = frontier_claims.len(),
+            )
+        } else {
+            String::new()
+        };
+
+        let mut nonfrontier_checklist_html = String::new();
+        for (nfc, open_up, has_fp) in &non_frontier_claims {
+            let ck = format!("{}/{}", nfc.thread, nfc.slug);
+            let fp_flag = if *has_fp { "1" } else { "0" };
+            let up_note = if open_up.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " &middot; open upstream: {}",
+                    escape_html(&open_up.join(", "))
+                )
+            };
+            nonfrontier_checklist_html.push_str(&format!(
+                r#"<label class="cb-swarm-check">
+  <input type="checkbox" name="swarm_target" value="{ck_esc}" data-frontier="0" data-formal="{fp_flag}" />
+  <span class="cb-swarm-check-main">
+    <span class="cb-swarm-check-title">{title}</span>
+    <span class="small muted"><code>{ck_esc}</code> &middot; {state_lbl}{up_note}</span>
+  </span>
+</label>"#,
+                ck_esc = escape_html(&ck),
+                title = escape_html(&nfc.title),
+                state_lbl = escape_html(&nfc.state_label),
+            ));
+        }
+        let nonfrontier_section_html = if !non_frontier_claims.is_empty() {
+            let open_attr = if frontier_claims.is_empty() {
+                " open"
+            } else {
+                ""
+            };
+            format!(
+                r#"<details id="cb-swarm-nonfrontier-wrap" class="cb-modal-section cb-modal-group"{open_attr}>
+      <summary class="cb-modal-sec-head"><span>Non-frontier claims &middot; upstream deps open</span><span class="tabular muted">({nnf})</span></summary>
+      <div class="cb-swarm-checklist">{nonfrontier_checklist_html}</div>
+    </details>"#,
+                nnf = non_frontier_claims.len(),
+            )
+        } else {
+            String::new()
+        };
+
         let def_dev = default_dev_driver.as_deref().unwrap_or("");
         let mut dev_opts = String::new();
         for (name, _) in &cli_dev_drivers {
@@ -1416,11 +1543,16 @@ pub fn render_graph_page(
             .unwrap_or(crate::model::EffortLevel::High);
         let dev_eff_opts = effort_opts(def_dev_eff);
         let ref_eff_opts = effort_opts(def_ref_eff);
+        let (init_title, init_submit) = if !frontier_claims.is_empty() {
+            ("Swarm the frontier", "Launch swarm")
+        } else {
+            ("Cook non-frontier claims", "Cook selected")
+        };
 
         format!(
             r#"<dialog id="cb-swarm-modal" class="cb-modal cb-swarm-modal" aria-labelledby="cb-swarm-modal-title">
   <div class="cb-modal-head">
-    <h2 id="cb-swarm-modal-title">Swarm the frontier</h2>
+    <h2 id="cb-swarm-modal-title">{init_title}</h2>
     <button type="button" id="cb-swarm-modal-close" class="cb-modal-close" aria-label="Close">&times;</button>
   </div>
   <form id="cb-swarm-form" class="cb-modal-body">
@@ -1436,10 +1568,13 @@ pub fn render_graph_page(
       </div>
       <div id="cb-swarm-preflight-list" class="cb-swarm-preflight-list"></div>
     </div>
-    <div class="cb-modal-section">
-      <div class="cb-modal-sec-head">Frontier claims <span class="tabular muted">({n})</span></div>
-      <div class="cb-swarm-checklist">{checklist_html}</div>
+    {frontier_section_html}
+    {nonfrontier_section_html}
+    <div id="cb-swarm-nf-warn" class="cb-swarm-nf-warn" hidden>
+      <div>Open upstream dependencies: passing cards remain DEPS until upstream settles; later upstream edits mark receipts Stale (proof text stays).</div>
+      <div id="cb-swarm-nf-lean-note" class="cb-swarm-nf-lean-note" hidden>Bound formal_proof check imports upstream Lean modules; upstream sorry triggers sorryAx until upstream is proved.</div>
     </div>
+    <div id="cb-swarm-dep-err" class="alert error inline" hidden></div>
     <div class="cb-swarm-grid">
       <label class="settings-field">Dev driver (CLI)
         <select id="cb-swarm-dev">{dev_opts}</select>
@@ -1465,8 +1600,13 @@ pub fn render_graph_page(
       <label class="settings-field">Referee effort
         <select id="cb-swarm-ref-eff">{ref_eff_opts}</select>
       </label>
+    </div>
+    <div class="cb-swarm-grid-3">
       <label class="settings-field">Max steps per card
         <input type="number" id="cb-swarm-steps" value="3" min="1" max="12" />
+      </label>
+      <label class="settings-field">Step timeout (min)
+        <input type="number" id="cb-swarm-timeout" value="10" min="1" max="60" />
       </label>
       <label class="settings-field">Concurrency (1&ndash;4)
         <input type="number" id="cb-swarm-conc" value="3" min="1" max="4" />
@@ -1497,11 +1637,10 @@ pub fn render_graph_page(
     <div id="cb-swarm-err" class="alert error inline" hidden></div>
     <div class="cb-swarm-form-actions">
       <button type="button" id="cb-swarm-cancel-modal">Cancel</button>
-      <button type="submit" id="cb-swarm-launch-btn" class="primary">Launch swarm</button>
+      <button type="submit" id="cb-swarm-launch-btn" class="primary" data-launch-label="{init_submit}">{init_submit}</button>
     </div>
   </form>
 </dialog>"#,
-            n = frontier_claims.len(),
         )
     } else {
         String::new()
@@ -1743,6 +1882,7 @@ pub fn render_graph_page(
         </div>
         <div class="cb-insp-actions">
           {ref_action_html}
+          {insp_cook_btn_html}
           {insp_signoff_btn_html}
           <a id="cb-insp-open" class="btn btn-nav" href="#">Open card &rarr;</a>
         </div>
@@ -1781,6 +1921,7 @@ pub fn render_graph_page(
   var inspRefBtn = document.getElementById("cb-insp-ref-btn");
   var inspCopyPrompt = document.getElementById("cb-insp-copy-prompt");
   var inspRefLive = document.getElementById("cb-insp-ref-live");
+  var inspCookBtn = document.getElementById("cb-insp-cook-btn");
   var inspSignoffBtn = document.getElementById("cb-insp-signoff-btn");
   var previewBtn = document.getElementById("cb-preview-btn");
   var previewDrawer = document.getElementById("cb-preview-drawer");
@@ -2530,7 +2671,6 @@ pub fn render_graph_page(
       }}
     }}
 
-    if (!inspRefWrap || !DATA.liveRef) return;
     var swCard = null;
     if (info && info.cardKey && typeof swarmRun !== "undefined" && swarmRun && swarmRun.cards) {{
       for (var si = 0; si < swarmRun.cards.length; si++) {{
@@ -2541,6 +2681,26 @@ pub fn render_graph_page(
       }}
     }}
     var jid = (info && info.cardKey) ? runningRefs[info.cardKey] : null;
+    if (inspCookBtn) {{
+      var showCook = !!(DATA.liveRef && DATA.hasCliDevDriver && info && info.canCook && info.cardKey && !swCard && !jid);
+      inspCookBtn.hidden = !showCook;
+      if (showCook) {{
+        var waveBusy = !!(typeof swarmRun !== "undefined" && swarmRun && swarmRun.active);
+        inspCookBtn.disabled = waveBusy;
+        if (waveBusy) {{
+          inspCookBtn.setAttribute("title", "A cook/swarm run is already active.");
+        }} else if (info.isNonFrontier) {{
+          inspCookBtn.setAttribute("title", "Upstream dependencies are open; card remains DEPS until upstream settles.");
+        }} else {{
+          inspCookBtn.setAttribute("title", "Run bounded cook + blind referee pass in an isolated git worktree.");
+        }}
+      }} else {{
+        inspCookBtn.disabled = false;
+        inspCookBtn.removeAttribute("title");
+      }}
+    }}
+
+    if (!inspRefWrap || !DATA.liveRef) return;
     if (!info || !info.canReferee || !info.cardKey || (signoffPrimary && !jid && !swCard)) {{
       inspRefWrap.hidden = true;
       return;
@@ -3381,10 +3541,16 @@ pub fn render_graph_page(
   // ---- Single-wave Swarm the Frontier UI controller ----
   var swarmBtn = document.getElementById("cb-swarm-btn");
   var swarmModal = document.getElementById("cb-swarm-modal");
+  var swarmModalTitle = document.getElementById("cb-swarm-modal-title");
   var swarmModalClose = document.getElementById("cb-swarm-modal-close");
   var swarmCancelModal = document.getElementById("cb-swarm-cancel-modal");
   var swarmForm = document.getElementById("cb-swarm-form");
   var swarmLaunchBtn = document.getElementById("cb-swarm-launch-btn");
+  var swarmNfWrap = document.getElementById("cb-swarm-nonfrontier-wrap");
+  var swarmNfWarn = document.getElementById("cb-swarm-nf-warn");
+  var swarmNfLeanNote = document.getElementById("cb-swarm-nf-lean-note");
+  var swarmDepErr = document.getElementById("cb-swarm-dep-err");
+  var swarmTimeoutInput = document.getElementById("cb-swarm-timeout");
   var swarmErr = document.getElementById("cb-swarm-err");
   var swarmPreflightBox = document.getElementById("cb-swarm-preflight");
   var swarmPreflightStatus = document.getElementById("cb-swarm-preflight-status");
@@ -3559,6 +3725,8 @@ pub fn render_graph_page(
         window.autocrankSyncSwarmIndicator(null);
       }}
       closeSwarmStream();
+      var focusEmpty = pinnedId || hoveredId;
+      if (focusEmpty && DATA.nodes[focusEmpty]) syncInspActions(DATA.nodes[focusEmpty]);
       return;
     }}
     swarmDrawer.hidden = false;
@@ -3613,7 +3781,9 @@ pub fn render_graph_page(
     if (swarmBtn) {{
       swarmBtn.disabled = !!run.active;
       var idleLbl = swarmBtn.getAttribute("data-idle-label");
-      if (idleLbl) swarmBtn.textContent = run.active ? "Swarming…" : idleLbl;
+      if (idleLbl) {{
+        swarmBtn.textContent = run.active ? (run.cards.length === 1 ? "Cooking…" : "Swarming…") : idleLbl;
+      }}
     }}
     if (typeof window.autocrankSyncSwarmIndicator === "function") {{
       window.autocrankSyncSwarmIndicator(run);
@@ -3629,6 +3799,8 @@ pub fn render_graph_page(
       syncSwarmReviewBox(selectedCardObj);
     }}
     syncRefLights();
+    var focusCur = pinnedId || hoveredId;
+    if (focusCur && DATA.nodes[focusCur]) syncInspActions(DATA.nodes[focusCur]);
   }}
 
   function scheduleSwarmPoll() {{
@@ -3828,7 +4000,51 @@ pub fn render_graph_page(
     return blockers;
   }}
 
+  function summarizePathsJS(paths, maxShow) {{
+    if (paths.length <= maxShow) return paths.join(", ");
+    return paths.slice(0, maxShow).join(", ") + " (+" + (paths.length - maxShow) + " more)";
+  }}
+
+  function findAncestorDescendantConflict(selectedList) {{
+    var ancMap = DATA.cardAncestors || {{}};
+    for (var i = 0; i < selectedList.length; i++) {{
+      var desc = selectedList[i];
+      var ancs = ancMap[desc] || [];
+      for (var j = 0; j < selectedList.length; j++) {{
+        if (i === j) continue;
+        var anc = selectedList[j];
+        if (ancs.indexOf(anc) !== -1) {{
+          var dp = desc.split("/");
+          var ap = anc.split("/");
+          var sameThread = dp[0] === ap[0];
+          var descDisp = sameThread ? dp.slice(1).join("/") : desc;
+          var ancDisp = sameThread ? ap.slice(1).join("/") : anc;
+          return "`" + descDisp + "` depends on `" + ancDisp + "`: cannot run both in one wave (landing `" + ancDisp + "` immediately stales `" + descDisp + "` receipts).";
+        }}
+      }}
+    }}
+    return null;
+  }}
+
+  function updateSwarmSelectionFeedback() {{
+    var checkedEls = swarmForm ? Array.from(swarmForm.querySelectorAll("input[name='swarm_target']:checked")) : [];
+    var selectedList = checkedEls.map(function (cb) {{ return cb.value; }});
+    var hasNonFrontier = checkedEls.some(function (cb) {{ return cb.getAttribute("data-frontier") === "0"; }});
+    var hasNonFrontierFormal = checkedEls.some(function (cb) {{
+      return cb.getAttribute("data-frontier") === "0" && cb.getAttribute("data-formal") === "1";
+    }});
+    if (swarmNfWarn) swarmNfWarn.hidden = !hasNonFrontier;
+    if (swarmNfLeanNote) swarmNfLeanNote.hidden = !hasNonFrontierFormal;
+    var conflictMsg = findAncestorDescendantConflict(selectedList);
+    if (swarmDepErr) {{
+      swarmDepErr.hidden = !conflictMsg;
+      swarmDepErr.textContent = conflictMsg || "";
+    }}
+    return {{ checkedEls: checkedEls, selectedList: selectedList, conflictMsg: conflictMsg }};
+  }}
+
   function evaluateSwarmPreflightUI() {{
+    var selInfo = updateSwarmSelectionFeedback();
     if (!swarmPreflightBox || !swarmPreflightStatus || !swarmPreflightList) return;
     if (swarmPreflightLoading) {{
       swarmPreflightBox.hidden = false;
@@ -3838,21 +4054,37 @@ pub fn render_graph_page(
       if (swarmLaunchBtn) swarmLaunchBtn.disabled = true;
       return;
     }}
-    if (!swarmPreflightData) return;
+    if (!swarmPreflightData) {{
+      if (swarmLaunchBtn) swarmLaunchBtn.disabled = !!selInfo.conflictMsg || !selInfo.selectedList.length;
+      return;
+    }}
 
     var selectedKeys = Object.create(null);
-    if (swarmForm) {{
-      Array.from(swarmForm.querySelectorAll("input[name='swarm_target']:checked")).forEach(function (cb) {{
-        selectedKeys[cb.value] = true;
-      }});
-    }}
+    selInfo.selectedList.forEach(function (k) {{ selectedKeys[k] = true; }});
 
     var blockers = [];
     var warnings = [];
+    if (selInfo.conflictMsg) {{
+      blockers.push({{ message: selInfo.conflictMsg }});
+    }}
+
     var env = swarmPreflightData.env || {{}};
     (env.blockers || []).forEach(function (b) {{
-      var applies = !b.cards || !b.cards.length || b.cards.some(function (ck) {{ return !!selectedKeys[ck]; }});
-      if (applies) blockers.push(b);
+      if (!b.cards || !b.cards.length) {{
+        blockers.push(b);
+        return;
+      }}
+      var matched = b.cards.filter(function (ck) {{ return !!selectedKeys[ck]; }});
+      if (!matched.length) return;
+      var msg = b.message;
+      if (b.code && b.code.indexOf("missing_runner:") === 0) {{
+        var bin = b.code.slice("missing_runner:".length);
+        msg = "Check runner `" + bin + "` is not on PATH (required by " + matched.join(", ") + ").";
+      }} else if (b.code && b.code.indexOf("unconfigured_runner:") === 0) {{
+        var rkey = b.code.slice("unconfigured_runner:".length);
+        msg = "No runner configured for `." + rkey + "` in `project.toml` or `thread.toml` (required by " + matched.join(", ") + ").";
+      }}
+      blockers.push({{ code: b.code, message: msg, fix_hint: b.fix_hint, cards: matched }});
     }});
     (env.warnings || []).forEach(function (w) {{
       warnings.push(w);
@@ -3862,20 +4094,54 @@ pub fn render_graph_page(
     var autoLandOn = !swarmAutoLandCb || !!swarmAutoLandCb.checked;
     if (git) {{
       var hasTargetDirtyBlocker = false;
-      (git.blockers || []).forEach(function (b) {{
-        var applies = !b.cards || !b.cards.length || b.cards.some(function (ck) {{ return !!selectedKeys[ck]; }});
-        if (applies) {{
-          if (b.code === "git_uncommitted_targets") hasTargetDirtyBlocker = true;
-          blockers.push(b);
-        }}
+      var targetDirtyByCard = git.target_dirty_by_card || {{}};
+      var selDirtySet = Object.create(null);
+      var selDirtyPaths = [];
+      selInfo.selectedList.forEach(function (ck) {{
+        (targetDirtyByCard[ck] || []).forEach(function (p) {{
+          if (!selDirtySet[p]) {{
+            selDirtySet[p] = true;
+            selDirtyPaths.push(p);
+          }}
+        }});
       }});
+      selDirtyPaths.sort();
+      var serverTargetHint = null;
+      (git.blockers || []).forEach(function (b) {{
+        if (b.code === "git_uncommitted_targets") {{
+          serverTargetHint = b.fix_hint || null;
+          return;
+        }}
+        var applies = !b.cards || !b.cards.length || b.cards.some(function (ck) {{ return !!selectedKeys[ck]; }});
+        if (applies) blockers.push(b);
+      }});
+      if (selDirtyPaths.length) {{
+        hasTargetDirtyBlocker = true;
+        var hint = serverTargetHint || (git.can_one_click_commit
+          ? ("Click 'Commit workspace changes' to commit " + (git.stageable_paths || []).length + " workspace file(s), or commit manually in Git.")
+          : "Commit or stash your uncommitted changes before launching.");
+        blockers.push({{
+          code: "git_uncommitted_targets",
+          message: "Uncommitted changes affect selected target(s) (" + summarizePathsJS(selDirtyPaths, 3) + "): isolated worktrees branch from HEAD and would miss them.",
+          fix_hint: hint
+        }});
+      }}
       if (autoLandOn) {{
         (git.auto_land_blockers || []).forEach(function (b) {{
           if (hasTargetDirtyBlocker && b.code === "git_uncommitted_autoland") return;
           blockers.push(b);
         }});
       }} else {{
+        var otherDirty = (git.stageable_paths || []).filter(function (p) {{ return !selDirtySet[p]; }});
+        if (otherDirty.length) {{
+          warnings.push({{
+            code: "git_uncommitted_other",
+            message: "Working tree has " + otherDirty.length + " unrelated uncommitted workspace file(s) (" + summarizePathsJS(otherDirty, 3) + "); isolated worktrees run from HEAD.",
+            fix_hint: "Commit workspace changes if you want worktrees to include them."
+          }});
+        }}
         (git.warnings || []).forEach(function (w) {{
+          if (w.code === "git_uncommitted_other") return;
           warnings.push(w);
         }});
       }}
@@ -3922,7 +4188,9 @@ pub fn render_graph_page(
       swarmPreflightStatus.textContent = "Environment ready with " + warnings.length + " warning" + (warnings.length === 1 ? "" : "s");
     }} else {{
       swarmPreflightBox.className = "cb-swarm-preflight tone-success";
-      var okRunners = (env.runners || []).filter(function (r) {{ return r.found; }}).map(function (r) {{ return r.binary; }});
+      var okRunners = (env.runners || []).filter(function (r) {{
+        return r.found && (!r.cards || !r.cards.length || r.cards.some(function (ck) {{ return !!selectedKeys[ck]; }}));
+      }}).map(function (r) {{ return r.binary; }});
       var uniqueRunners = okRunners.filter(function (v, i, a) {{ return a.indexOf(v) === i; }});
       swarmPreflightStatus.textContent = "Environment & providers ready" + (uniqueRunners.length ? (" · runners: " + uniqueRunners.join(", ")) : "");
     }}
@@ -3998,14 +4266,65 @@ pub fn render_graph_page(
       }});
   }}
 
+  function openSwarmModal(opts) {{
+    if (!swarmModal || !swarmForm) return;
+    opts = opts || {{}};
+    var mode = opts.mode || "frontier";
+    var cardKey = opts.cardKey || null;
+    if (swarmErr) swarmErr.hidden = true;
+    if (swarmConsentChk) swarmConsentChk.checked = false;
+    if (swarmConsentBox) swarmConsentBox.hidden = true;
+
+    var allBoxes = Array.from(swarmForm.querySelectorAll("input[name='swarm_target']"));
+    var singleIsNonFrontier = false;
+    allBoxes.forEach(function (cb) {{
+      if (mode === "single") {{
+        var hit = cb.value === cardKey;
+        cb.checked = hit;
+        if (hit && cb.getAttribute("data-frontier") === "0") singleIsNonFrontier = true;
+      }} else if (mode === "non-frontier") {{
+        cb.checked = false;
+      }} else {{
+        cb.checked = cb.getAttribute("data-frontier") === "1";
+      }}
+    }});
+    if (swarmNfWrap) {{
+      swarmNfWrap.open = (mode === "non-frontier") || (mode === "single" && singleIsNonFrontier);
+    }}
+
+    var titleText = "Swarm the frontier";
+    var submitText = "Launch swarm";
+    if (mode === "non-frontier") {{
+      titleText = "Cook non-frontier claims";
+      submitText = "Cook selected";
+    }} else if (mode === "single") {{
+      titleText = "Cook card";
+      submitText = "Cook card";
+    }}
+    if (swarmModalTitle) swarmModalTitle.textContent = titleText;
+    if (swarmLaunchBtn) {{
+      swarmLaunchBtn.setAttribute("data-launch-label", submitText);
+      swarmLaunchBtn.textContent = submitText;
+    }}
+    updateSwarmSelectionFeedback();
+    if (typeof swarmModal.showModal === "function") swarmModal.showModal();
+    loadSwarmPreflight(false);
+  }}
+
   if (swarmBtn && swarmModal) {{
     swarmBtn.addEventListener("click", function () {{
-      if (swarmErr) swarmErr.hidden = true;
-      if (swarmConsentChk) swarmConsentChk.checked = false;
-      if (swarmConsentBox) swarmConsentBox.hidden = true;
-      if (typeof swarmModal.showModal === "function") swarmModal.showModal();
-      loadSwarmPreflight(false);
+      openSwarmModal({{ mode: swarmBtn.getAttribute("data-toolbar-mode") || "frontier" }});
     }});
+  }}
+  if (inspCookBtn && swarmModal) {{
+    inspCookBtn.addEventListener("click", function () {{
+      var focusId = pinnedId || hoveredId;
+      var info = focusId ? DATA.nodes[focusId] : null;
+      if (!info || !info.canCook || !info.cardKey) return;
+      openSwarmModal({{ mode: "single", cardKey: info.cardKey }});
+    }});
+  }}
+  if (swarmModal) {{
     if (swarmModalClose) swarmModalClose.addEventListener("click", function () {{ swarmModal.close(); }});
     if (swarmCancelModal) swarmCancelModal.addEventListener("click", function () {{ swarmModal.close(); }});
     swarmModal.addEventListener("click", function (ev) {{
@@ -4136,10 +4455,16 @@ pub fn render_graph_page(
         return {{ thread: parts[0], card: parts.slice(1).join("/") }};
       }});
       if (!checked.length) {{
-        if (swarmErr) {{ swarmErr.textContent = "Select at least one frontier claim."; swarmErr.hidden = false; }}
+        if (swarmErr) {{ swarmErr.textContent = "Select at least one claim."; swarmErr.hidden = false; }}
+        return;
+      }}
+      var depConflict = findAncestorDescendantConflict(checked.map(function (c) {{ return c.thread + "/" + c.card; }}));
+      if (depConflict) {{
+        if (swarmErr) {{ swarmErr.textContent = depConflict; swarmErr.hidden = false; }}
         return;
       }}
       if (swarmErr) swarmErr.hidden = true;
+      var idleSubmitLabel = (swarmLaunchBtn && swarmLaunchBtn.getAttribute("data-launch-label")) || "Launch swarm";
       if (swarmLaunchBtn) {{ swarmLaunchBtn.disabled = true; swarmLaunchBtn.textContent = "Launching…"; }}
       var devModelVal = getSelectedModelValue(swarmDevModelSel, swarmDevModelCustom);
       var refModelVal = getSelectedModelValue(swarmRefModelSel, swarmRefModelCustom);
@@ -4158,6 +4483,7 @@ pub fn render_graph_page(
         second_opinion_model: soModelVal,
         second_opinion_effort: soEffVal,
         max_steps: parseInt(document.getElementById("cb-swarm-steps").value, 10) || 3,
+        step_timeout_mins: parseInt(swarmTimeoutInput ? swarmTimeoutInput.value : "10", 10) || 10,
         concurrency: parseInt(document.getElementById("cb-swarm-conc").value, 10) || 3,
         auto_land: !!document.getElementById("cb-swarm-autoland").checked,
         allow_unattended: !!(swarmConsentChk && swarmConsentBox && !swarmConsentBox.hidden && swarmConsentChk.checked)
@@ -4174,9 +4500,9 @@ pub fn render_graph_page(
           return r.json().then(function (j) {{ return {{ ok: r.ok, body: j }}; }});
         }})
         .then(function (res) {{
-          if (swarmLaunchBtn) {{ swarmLaunchBtn.disabled = false; swarmLaunchBtn.textContent = "Launch swarm"; }}
+          if (swarmLaunchBtn) {{ swarmLaunchBtn.disabled = false; swarmLaunchBtn.textContent = idleSubmitLabel; }}
           if (!res.ok) {{
-            if (swarmErr) {{ swarmErr.textContent = (res.body && res.body.error) || "Failed to start swarm."; swarmErr.hidden = false; }}
+            if (swarmErr) {{ swarmErr.textContent = (res.body && res.body.error) || "Failed to start cook/swarm run."; swarmErr.hidden = false; }}
             return;
           }}
           if (swarmModal && swarmModal.open) swarmModal.close();
@@ -4189,7 +4515,7 @@ pub fn render_graph_page(
           scheduleSwarmPoll();
         }})
         .catch(function (err) {{
-          if (swarmLaunchBtn) {{ swarmLaunchBtn.disabled = false; swarmLaunchBtn.textContent = "Launch swarm"; }}
+          if (swarmLaunchBtn) {{ swarmLaunchBtn.disabled = false; swarmLaunchBtn.textContent = idleSubmitLabel; }}
           if (swarmErr) {{ swarmErr.textContent = "Launch failed: " + err; swarmErr.hidden = false; }}
         }});
     }});

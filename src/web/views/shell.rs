@@ -518,7 +518,7 @@ pub fn page_shell(
             csrf = escape_html(csrf_token)
         )
     };
-    let cook_nav = if mode.is_read_only() {
+    let sync_nav = if mode.is_read_only() {
         String::new()
     } else {
         let sync_dot = match crate::sync::quick_sync_indicator(&ws.root) {
@@ -532,8 +532,7 @@ pub fn page_shell(
             crate::sync::SyncNavIndicator::Clean => String::new(),
         };
         format!(
-            r#"<a href="/t/{slug_esc}/runs" class="{rcls}">Cook</a><a href="/sync?t={slug_esc}" class="{scls} sync-nav-link">Sync{sync_dot}</a>"#,
-            rcls = if active_tab == "runs" { "active" } else { "" },
+            r#"<a href="/sync?t={slug_esc}" class="{scls} sync-nav-link">Sync{sync_dot}</a>"#,
             scls = if active_tab == "sync" { "active" } else { "" },
         )
     };
@@ -543,7 +542,7 @@ pub fn page_shell(
             r#"<div class="ro-strip">Static offline bundle exported from autocrank.</div>"#
         }
         AccessMode::ReadOnly => {
-            r#"<div class="ro-strip">Read-only mode active. Mutating routes and cook controls are disabled at the server router.</div>"#
+            r#"<div class="ro-strip">Read-only mode active. Mutating routes and automated worker controls are disabled at the server router.</div>"#
         }
         AccessMode::LocalEdit => "",
     };
@@ -1456,24 +1455,32 @@ pub fn page_shell(
           else if (p === "cancelled") cancelledCt++;
         }}
       }}
+      var isSingle = cards.length === 1;
+      var singleCard = isSingle ? (cards[0].card || cards[0].key || "card") : "";
+      var singleOpenUp = isSingle && Array.isArray(cards[0].open_upstream_deps) && cards[0].open_upstream_deps.length > 0;
       if (run.active) {{
         var liveParts = [activeCt + " active", doneCt + "/" + cards.length + " done"];
         if (run.dev_driver) liveParts.push(run.dev_driver);
         return {{
           tone: "live",
           churning: true,
-          title: "Swarming frontier",
+          title: isSingle ? ("Cooking " + singleCard) : "Swarming frontier",
           meta: liveParts.join(" · ")
         }};
       }}
       var okCt = landedCt + passedCt;
       if (okCt === cards.length) {{
         var okMeta = landedCt === cards.length
-          ? (landedCt + "/" + cards.length + " landed")
+          ? (singleOpenUp ? "landed (DEPS)" : (landedCt + "/" + cards.length + " landed"))
           : (passedCt === cards.length
-              ? (passedCt + "/" + cards.length + " passed")
+              ? (singleOpenUp ? "passed (DEPS)" : (passedCt + "/" + cards.length + " passed"))
               : (landedCt + " landed · " + passedCt + " passed"));
-        return {{ tone: "success", churning: false, title: "Swarm complete", meta: okMeta }};
+        return {{
+          tone: "success",
+          churning: false,
+          title: isSingle ? ("Cook complete · " + singleCard) : "Swarm complete",
+          meta: okMeta
+        }};
       }}
       var summary = [];
       if (landedCt > 0) summary.push(landedCt + " landed");
@@ -1486,16 +1493,23 @@ pub fn page_shell(
       if (conflictCt > 0) summary.push(conflictCt + " conflict");
       if (cancelledCt > 0 && cancelledCt < cards.length) summary.push(cancelledCt + " cancelled");
       if (failedCt > 0 || falsifiedCt > 0) {{
-        return {{ tone: "error", churning: false, title: "Swarm failed", meta: summary.join(" · ") }};
+        return {{
+          tone: "error",
+          churning: false,
+          title: isSingle ? ("Cook failed · " + singleCard) : "Swarm failed",
+          meta: summary.join(" · ")
+        }};
       }}
       if (reviewCt > 0 || gapCt > 0 || abstainedCt > 0 || conflictCt > 0) {{
-        var warnTitle = reviewCt > 0 ? "Swarm finished · review required" : "Swarm finished · needs attention";
+        var warnTitle = reviewCt > 0
+          ? (isSingle ? ("Cook finished · review required") : "Swarm finished · review required")
+          : (isSingle ? ("Cook finished · needs attention") : "Swarm finished · needs attention");
         return {{ tone: "warning", churning: false, title: warnTitle, meta: summary.join(" · ") }};
       }}
       return {{
         tone: "muted",
         churning: false,
-        title: "Swarm cancelled",
+        title: isSingle ? ("Cook cancelled · " + singleCard) : "Swarm cancelled",
         meta: okCt + "/" + cards.length + " completed"
       }};
     }};
@@ -1546,7 +1560,7 @@ pub fn page_shell(
           <a href="/t/{slug_esc}/routes" class="{rt_cls}">Routes</a>
           <a href="/t/{slug_esc}/ledger" class="{led_cls}">Conventions</a>
           <a href="/library" class="{lib_cls}">Library</a>
-          {cook_nav}
+          {sync_nav}
         </nav>
       </div>
       <div class="topbar-right small muted tabular">
@@ -1586,7 +1600,7 @@ pub fn page_shell(
         } else {
             ""
         },
-        cook_nav = cook_nav,
+        sync_nav = sync_nav,
         new_thread_pop = new_thread_pop,
         tmode = active_thread.config.mode,
         live_sync_enabled =

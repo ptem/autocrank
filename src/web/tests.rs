@@ -69,13 +69,20 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
     let ro_app = build_router(ro_st);
     let req3 = Request::builder()
         .method("GET")
-        .uri("/t/t1/runs")
+        .uri("/sync?t=t1")
         .body(Body::empty())
         .unwrap();
     let resp3 = ro_app.clone().oneshot(req3).await.unwrap();
     assert_eq!(resp3.status(), StatusCode::NOT_FOUND);
 
-    // Read-only queue renders cleanly and does not link to /runs
+    // Retired /runs route also returns 404 and read-only queue does not link to /runs
+    let req3b = Request::builder()
+        .method("GET")
+        .uri("/t/t1/runs")
+        .body(Body::empty())
+        .unwrap();
+    let resp3b = ro_app.clone().oneshot(req3b).await.unwrap();
+    assert_eq!(resp3b.status(), StatusCode::NOT_FOUND);
     let req4 = Request::builder()
         .method("GET")
         .uri("/t/t1")
@@ -549,7 +556,6 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
         "/t/t1/notes?file=draft.tex",
         "/t/t1/routes",
         "/t/t1/ledger",
-        "/t/t1/runs",
         "/stats?t=t1",
         "/library",
         "/library/book-1990",
@@ -748,7 +754,7 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/t/t1/notes/save",
         "/t/t1/manuscript/verify",
         "/t/t1/compile-pdf",
-        "/t/t1/cook",
+        "/api/swarm/start",
         "/settings/local",
         "/settings/driver",
         "/settings/workspace",
@@ -3505,8 +3511,8 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
         .unwrap();
     assert_eq!(r_nocsrf.status(), StatusCode::FORBIDDEN);
 
-    // Non-frontier blocked card (`top-b` depends on `leaf-a`) -> 400
-    let r_nonfront = app
+    // Same-wave ancestor + descendant (`top-b` depends on `leaf-a`) -> 400
+    let r_pair = app
         .clone()
         .oneshot(
             Request::builder()
@@ -3516,13 +3522,55 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
                 .header("content-type", "application/json")
                 .header("x-autocrank-csrf", "tok")
                 .body(Body::from(
-                    r#"{"targets":[{"thread":"t1","card":"top-b"}],"dev_driver":"stub","referee_driver":"stub"}"#,
+                    r#"{"targets":[{"thread":"t1","card":"leaf-a"},{"thread":"t1","card":"top-b"}],"dev_driver":"stub","referee_driver":"stub"}"#,
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(r_nonfront.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(r_pair.status(), StatusCode::BAD_REQUEST);
+    let pair_txt = String::from_utf8(
+        r_pair
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        pair_txt.contains("`top-b` depends on `leaf-a`: cannot run both in one wave"),
+        "expected ancestor/descendant blocker message, got: {pair_txt}"
+    );
+
+    // Retired standalone Cook web routes return 404 even in LocalEdit mode
+    let r_runs_404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/runs")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_runs_404.status(), StatusCode::NOT_FOUND);
+    let r_cook_404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/cook")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cook_404.status(), StatusCode::NOT_FOUND);
 
     // GET /api/swarm/status returns null run when idle
     let r_idle = app
@@ -3978,7 +4026,7 @@ async fn unattended_worker_consent_gates_swarm_cook_and_persists_in_repo_setting
         "expected exact permission flag in Swarm 400 error: {sw_txt}"
     );
 
-    // 3. POST /t/t1/cook without `allow_unattended=1` -> 400
+    // 3. Retired POST /t/t1/cook returns 404 Not Found
     let r_cook = app
         .clone()
         .oneshot(
@@ -3994,21 +4042,7 @@ async fn unattended_worker_consent_gates_swarm_cook_and_persists_in_repo_setting
         )
         .await
         .unwrap();
-    assert_eq!(r_cook.status(), StatusCode::BAD_REQUEST);
-    let cook_txt = String::from_utf8(
-        r_cook
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(
-        cook_txt.contains("claude --dangerously-skip-permissions"),
-        "expected exact permission flag in Cook 400 error: {cook_txt}"
-    );
+    assert_eq!(r_cook.status(), StatusCode::NOT_FOUND);
 
     // 4. Enabling via /settings/local (scope=repo) persists to .autocrank/local.toml and flips preflight
     let r_save = app
@@ -5142,21 +5176,33 @@ async fn dom_hidden_rule_cook_xss_escape_and_notes_sse_refresh() {
     .unwrap();
     assert!(css.contains("[hidden] { display: none !important; }"));
 
-    // 2. Cook page escapes ?job= query parameter and updates #cook-stream-status on [done]/[error]
-    let r_cook = app
+    // 2. Retired /t/t1/runs returns 404 while /api/jobs/{id}/stream remains mounted
+    let r_runs = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/runs?job=%3Cscript%3Ealert(1)%3C%2Fscript%3E")
+                .uri("/t/t1/runs")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(r_cook.status(), StatusCode::OK);
-    let cook_html = String::from_utf8(
-        r_cook
+    assert_eq!(r_runs.status(), StatusCode::NOT_FOUND);
+    let r_job = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/jobs/nonexistent/stream")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_job.status(), StatusCode::NOT_FOUND);
+    let job_txt = String::from_utf8(
+        r_job
             .into_body()
             .collect()
             .await
@@ -5165,9 +5211,7 @@ async fn dom_hidden_rule_cook_xss_escape_and_notes_sse_refresh() {
             .to_vec(),
     )
     .unwrap();
-    assert!(cook_html.contains(r#"id="cook-stream-status""#));
-    assert!(!cook_html.contains("<script>alert(1)</script>"));
-    assert!(cook_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert_eq!(job_txt, "Job not found");
 
     // 3. Notes live job stream preserves ?file=draft.tex on its Refresh link without ?job=
     let r_notes = app
@@ -5195,4 +5239,258 @@ async fn dom_hidden_rule_cook_xss_escape_and_notes_sse_refresh() {
     assert!(notes_html.contains(r#"id="note-job-status""#));
     assert!(notes_html.contains(r#"id="note-job-refresh""#));
     assert!(notes_html.contains(r#"href="/t/t1/notes?file=draft.tex""#));
+}
+
+#[tokio::test]
+async fn board_cook_non_frontier_option_a_toolbar_scope_and_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(root, "cook-board", "t1", VerificationMode::Informal).unwrap();
+    crate::workspace::create_thread(root, "t2", "Other Thread", "", VerificationMode::Informal)
+        .unwrap();
+
+    // t2/ext-leaf is an active unblocked claim in another thread; t1/leaf-abst is ABSTAIN (not cookable);
+    // t1/mid-parked is Parked; t1/top-nf depends on t1/leaf-abst and t2/ext-leaf (so t1 has 0 frontier
+    // cookable claims and 1 non-frontier cookable claim); t1/grand-nf depends on t1/mid-parked -> t1/leaf-abst
+    // and t1/top-nf (for inactive-intermediate ancestor/descendant test).
+    fs::write(
+        root.join("threads/t2/cards/ext-leaf.md"),
+        "+++\ntitle = \"External Leaf\"\n+++\n\n## Statement\n\n$2 > 1$.\n\n## Proof\n\nObvious.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/cards/leaf-abst.md"),
+        "+++\ntitle = \"Abstained Leaf\"\n+++\n\n## Statement\n\n$1 = 1$.\n\n## Proof\n\nNeeds context.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/cards/mid-parked.md"),
+        "+++\ntitle = \"Parked Middle\"\nlifecycle = \"parked\"\ndeps = [\"top-nf\"]\n+++\n\n## Statement\n\nMiddle.\n\n## Proof\n\nParked.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/cards/top-nf.md"),
+        "+++\ntitle = \"Top Non-Frontier\"\ndeps = [\"leaf-abst\", \"t2/ext-leaf\"]\n+++\n\n## Statement\n\n$3 > 2$.\n\n## Proof\n\nFrom upstream.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/cards/grand-nf.md"),
+        "+++\ntitle = \"Grandchild Non-Frontier\"\ndeps = [\"mid-parked\"]\n+++\n\n## Statement\n\n$4 > 3$.\n\n## Proof\n\nFrom parked middle.\n",
+    )
+    .unwrap();
+
+    // Record ABSTAIN on t1/leaf-abst so t1 has 0 frontier cookable claims
+    let ws0 = Workspace::load(root).unwrap();
+    let ev0 = crate::merkle::evaluate_workspace(&ws0);
+    let abst_hash = ev0.card("t1", "leaf-abst").unwrap().merkle_hash.clone();
+    let mut ev_abst = ws0.load_evidence("t1", "leaf-abst");
+    ev_abst.referee = Some(crate::model::RefereeRecord {
+        claim_hash: abst_hash,
+        verdict: crate::model::RefereeVerdict::Abstain,
+        reviewer: "manual".into(),
+        driver: Some("manual".into()),
+        model: None,
+        model_family: None,
+        effort: None,
+        recorded_at: chrono::Utc::now(),
+        notes: "ABSTAIN_REASON: Missing upstream definition".into(),
+        check_file_hashes: std::collections::BTreeMap::new(),
+        unanchored_quote: false,
+    });
+    ws0.save_evidence("t1", "leaf-abst", &ev_abst).unwrap();
+
+    // Configure runnable stub CLI driver and initialize git repo with clean commit
+    fs::write(
+        root.join("drivers.toml"),
+        "[drivers.stub]\nkind = \"cli\"\ncmd = [\"sh\"]\nstdin_prompt = true\n",
+    )
+    .unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "init"]);
+
+    // Make top-nf dirty on disk so preflight reports per-card dirty path for non-frontier top-nf
+    fs::write(
+        root.join("threads/t1/cards/top-nf.md"),
+        "+++\ntitle = \"Top Non-Frontier\"\ndeps = [\"leaf-abst\", \"t2/ext-leaf\"]\n+++\n\n## Statement\n\n$3 > 2$.\n\n## Proof\n\nDirty draft.\n",
+    )
+    .unwrap();
+
+    let canon = root.canonicalize().unwrap();
+    let st = Arc::new(AppState::new(
+        canon.clone(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
+    let app = build_router(st);
+
+    // 1. Thread-scoped /t/t1/graph: 0 frontier cookable claims, 2 non-frontier claims (`top-nf`, `grand-nf`),
+    //    `t2/ext-leaf` is external portal so excluded from /t/t1/graph cook scope -> Option A secondary `Cook (2)`!
+    let r_t1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_t1.status(), StatusCode::OK);
+    let html_t1 = String::from_utf8(
+        r_t1.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html_t1.contains(
+            r#"id="cb-swarm-btn" data-toolbar-mode="non-frontier" data-idle-label="Cook (2)""#
+        ),
+        "expected secondary Cook (2) toolbar button in 0-frontier state"
+    );
+    assert!(
+        !html_t1.contains(r#"id="cb-swarm-btn" class="primary""#),
+        "Cook (M) toolbar button must be secondary, not primary"
+    );
+    assert!(html_t1.contains(r#"id="cb-insp-cook-btn""#));
+    assert!(html_t1.contains("Cook non-frontier claims"));
+    assert!(html_t1.contains("Open upstream dependencies: passing cards remain DEPS until upstream settles; later upstream edits mark receipts Stale (proof text stays)."));
+    assert!(html_t1.contains(r#"id="cb-swarm-timeout""#));
+    assert!(
+        !html_t1.contains(r#"value="t2/ext-leaf""#),
+        "single-thread /t/t1/graph must restrict modal targets to current thread"
+    );
+    assert!(
+        !html_t1.contains(r#"href="/t/t1/runs""#),
+        "top nav must not link to retired /runs"
+    );
+
+    // 2. Workspace /graph includes t2/ext-leaf as frontier (Swarm (1)) + non-frontier claims
+    let r_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_all.status(), StatusCode::OK);
+    let html_all = String::from_utf8(
+        r_all
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_all.contains(r#"id="cb-swarm-btn" class="primary" data-toolbar-mode="frontier" data-idle-label="Swarm (1)""#));
+    assert!(html_all.contains(r#"value="t2/ext-leaf""#));
+
+    // 3. /api/swarm/preflight includes non-frontier `t1/top-nf` in `target_dirty_by_card`
+    let r_pf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/swarm/preflight")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pf.status(), StatusCode::OK);
+    let pf_json: serde_json::Value =
+        serde_json::from_slice(&r_pf.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let dirty_top = pf_json["git"]["target_dirty_by_card"]["t1/top-nf"]
+        .as_array()
+        .expect("expected per-card dirty paths for non-frontier t1/top-nf");
+    assert!(
+        dirty_top
+            .iter()
+            .any(|v| v.as_str() == Some("threads/t1/cards/top-nf.md"))
+    );
+
+    // 4. POST /api/swarm/start rejects inactive-intermediate ancestor/descendant (`top-nf` -> `mid-parked` -> `grand-nf`)
+    let r_trans = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/start")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/json")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::from(
+                    r#"{"targets":[{"thread":"t1","card":"top-nf"},{"thread":"t1","card":"grand-nf"}],"dev_driver":"stub","referee_driver":"stub","step_timeout_mins":15}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_trans.status(), StatusCode::BAD_REQUEST);
+    let trans_txt = String::from_utf8(
+        r_trans
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        trans_txt.contains("`grand-nf` depends on `top-nf`: cannot run both in one wave"),
+        "inactive intermediate must not bypass ancestor/descendant check: {trans_txt}"
+    );
+
+    // 5. POST /api/swarm/start rejects ABSTAIN card `t1/leaf-abst` and inactive `t1/mid-parked`
+    for bad_card in ["leaf-abst", "mid-parked"] {
+        let r_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/swarm/start")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header("content-type", "application/json")
+                    .header("x-autocrank-csrf", "tok")
+                    .body(Body::from(format!(
+                        r#"{{"targets":[{{"thread":"t1","card":"{bad_card}"}}],"dev_driver":"stub","referee_driver":"stub"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_bad.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for uncookable card {bad_card}"
+        );
+    }
 }

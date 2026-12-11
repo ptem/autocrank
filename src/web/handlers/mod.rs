@@ -1,4 +1,4 @@
-pub(super) mod cook;
+pub(super) mod jobs;
 pub(super) mod ledger;
 pub(super) mod library;
 pub(super) mod notes;

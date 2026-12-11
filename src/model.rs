@@ -1418,6 +1418,30 @@ impl DerivedClaimState {
         })
     }
 
+    pub fn has_direct_abstain_note_taint(&self) -> bool {
+        self.taint_entries.iter().any(|t| {
+            t.category == TaintCategory::Structural
+                && t.direct
+                && t.message == "referee abstained (sign-off note required)"
+        })
+    }
+
+    /// True when the card itself has direct open work that an automated cook/referee pass
+    /// can resolve (ignoring upstream-only `DEPS` and human `SRC?` sign-off taints).
+    pub fn needs_direct_cook_work(&self) -> bool {
+        matches!(
+            self.state,
+            EpistemicState::Untested
+                | EpistemicState::NeedsReferee
+                | EpistemicState::RefereeGap
+                | EpistemicState::Stale
+                | EpistemicState::Falsified
+        ) || self.has_failed_check
+            || self.check_modified_since_referee
+            || self.has_direct_unwaived_gap()
+            || self.has_direct_missing_formal()
+    }
+
     pub fn has_upstream_structural_taint(&self) -> bool {
         self.taint_entries
             .iter()

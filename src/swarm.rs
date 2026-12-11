@@ -9,11 +9,11 @@ use crate::merge::{
     merge_excerpt_receipt_3way, merge_toml_table_3way,
 };
 use crate::merkle::{
-    compute_card_statement_hash, compute_next_frontier, current_check_file_hashes,
-    evaluate_workspace, parse_card_ref,
+    check_card_cookable, compute_card_ancestors, compute_card_statement_hash,
+    compute_open_upstream_deps, current_check_file_hashes, evaluate_workspace, parse_card_ref,
 };
 use crate::model::{
-    CardKind, CheckKind, EffortLevel, EvidenceFile, ExcerptVerifyReceipt, StatementAction,
+    CheckKind, EffortLevel, EvidenceFile, ExcerptVerifyReceipt, StatementAction,
     StatementHistoryEntry,
 };
 use crate::workspace::{Workspace, find_executable, is_valid_slug, safe_join};
@@ -114,6 +114,8 @@ pub struct SwarmCardStatus {
     pub review_reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_upstream_deps: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +158,7 @@ struct SwarmCardRuntime {
     summary: String,
     review_reasons: Vec<String>,
     review_diff: Option<String>,
+    open_upstream_deps: Vec<String>,
     logs: Vec<String>,
     log_tx: broadcast::Sender<String>,
 }
@@ -207,6 +210,7 @@ impl SwarmCardRuntime {
             fidelity_summary: self.fidelity_result.as_ref().map(|f| f.summary.clone()),
             review_reasons: self.review_reasons.clone(),
             review_diff: self.review_diff.clone(),
+            open_upstream_deps: self.open_upstream_deps.clone(),
         }
     }
 
@@ -548,6 +552,7 @@ pub struct GitPreflightReport {
     pub stageable_paths: Vec<String>,
     pub target_dirty_paths: Vec<String>,
     pub target_dirty_cards: Vec<String>,
+    pub target_dirty_by_card: BTreeMap<String, Vec<String>>,
     pub skipped_tracked: Vec<(String, String)>,
     pub staged_blocked: Vec<(String, String)>,
     pub untracked_ignored_count: usize,
@@ -744,6 +749,7 @@ pub async fn inspect_git_preflight(
             stageable_paths: Vec::new(),
             target_dirty_paths: Vec::new(),
             target_dirty_cards: Vec::new(),
+            target_dirty_by_card: BTreeMap::new(),
             skipped_tracked: Vec::new(),
             staged_blocked: Vec::new(),
             untracked_ignored_count: 0,
@@ -773,6 +779,7 @@ pub async fn inspect_git_preflight(
             stageable_paths: Vec::new(),
             target_dirty_paths: Vec::new(),
             target_dirty_cards: Vec::new(),
+            target_dirty_by_card: BTreeMap::new(),
             skipped_tracked: Vec::new(),
             staged_blocked: Vec::new(),
             untracked_ignored_count: 0,
@@ -805,6 +812,7 @@ pub async fn inspect_git_preflight(
                 stageable_paths: Vec::new(),
                 target_dirty_paths: Vec::new(),
                 target_dirty_cards: Vec::new(),
+                target_dirty_by_card: BTreeMap::new(),
                 skipped_tracked: Vec::new(),
                 staged_blocked: Vec::new(),
                 untracked_ignored_count: 0,
@@ -871,6 +879,7 @@ pub async fn inspect_git_preflight(
 
     let mut target_dirty_paths: Vec<String> = Vec::new();
     let mut target_dirty_cards: Vec<String> = Vec::new();
+    let mut target_dirty_by_card: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     if !has_head {
         let hint = if can_one_click_commit {
@@ -900,15 +909,17 @@ pub async fn inspect_git_preflight(
         let mut affected_cards_set: BTreeSet<String> = BTreeSet::new();
         for (th_slug, card_id) in targets {
             let rel_set = collect_target_relevant_paths(ws, th_slug, card_id);
-            let mut card_hit = false;
+            let mut card_paths: Vec<String> = Vec::new();
             for dp in &all_dirty {
                 if rel_set.contains(dp) {
                     target_dirty_set.insert(dp.clone());
-                    card_hit = true;
+                    card_paths.push(dp.clone());
                 }
             }
-            if card_hit {
-                affected_cards_set.insert(format!("{th_slug}/{card_id}"));
+            if !card_paths.is_empty() {
+                let ck = format!("{th_slug}/{card_id}");
+                affected_cards_set.insert(ck.clone());
+                target_dirty_by_card.insert(ck, card_paths);
             }
         }
         target_dirty_paths = target_dirty_set.iter().cloned().collect();
@@ -987,6 +998,7 @@ pub async fn inspect_git_preflight(
         stageable_paths,
         target_dirty_paths,
         target_dirty_cards,
+        target_dirty_by_card,
         skipped_tracked,
         staged_blocked,
         untracked_ignored_count,
@@ -1519,14 +1531,9 @@ impl SwarmManager {
             }
         }
         let ws_eval = evaluate_workspace(&ws);
-        let frontier = compute_next_frontier(&ws, &ws_eval, None);
-        let frontier_set: BTreeSet<(String, String)> = frontier
-            .iter()
-            .filter(|f| f.kind == CardKind::Claim)
-            .map(|f| (f.thread.clone(), f.card.clone()))
-            .collect();
+        let card_ancestors = compute_card_ancestors(&ws);
 
-        let mut dedup_targets: Vec<(String, String, String)> = Vec::new();
+        let mut dedup_targets: Vec<(String, String, String, Vec<String>)> = Vec::new();
         let mut seen = BTreeSet::new();
         for t in &cfg.targets {
             if !is_valid_slug(&t.thread) || !is_valid_slug(&t.card) {
@@ -1536,35 +1543,56 @@ impl SwarmManager {
             if !seen.insert(key.clone()) {
                 continue;
             }
+            if let Err(reason) = check_card_cookable(&ws, &ws_eval, &t.thread, &t.card) {
+                bail!("{reason}");
+            }
             let doc = ws
                 .card(&t.thread, &t.card)
                 .ok_or_else(|| anyhow!("Card `{}/{}` not found", t.thread, t.card))?;
-            if doc.frontmatter.kind != CardKind::Claim {
-                bail!(
-                    "Card `{}/{}` is a {} card; only Claim cards can be swarmed",
-                    t.thread,
-                    t.card,
-                    doc.frontmatter.kind
-                );
-            }
-            if !frontier_set.contains(&key) {
-                bail!(
-                    "Card `{}/{}` is not on the current unblocked frontier",
-                    t.thread,
-                    t.card
-                );
-            }
+            let open_up = compute_open_upstream_deps(&ws, &ws_eval, &t.thread, &t.card);
             dedup_targets.push((
                 t.thread.clone(),
                 t.card.clone(),
                 doc.frontmatter.title.clone(),
+                open_up,
             ));
+        }
+
+        // Reject any multi-target wave containing both an ancestor and descendant card:
+        // landing the ancestor immediately changes the descendant's Merkle hash and stales its receipts.
+        for (i, (th_a, c_a, _, _)) in dedup_targets.iter().enumerate() {
+            let key_a = format!("{th_a}/{c_a}");
+            for (j, (th_b, c_b, _, _)) in dedup_targets.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let key_b = format!("{th_b}/{c_b}");
+                if card_ancestors
+                    .get(&key_a)
+                    .is_some_and(|ancs| ancs.binary_search(&key_b).is_ok())
+                {
+                    let same_thread = th_a == th_b;
+                    let desc_disp = if same_thread {
+                        c_a.as_str()
+                    } else {
+                        key_a.as_str()
+                    };
+                    let anc_disp = if same_thread {
+                        c_b.as_str()
+                    } else {
+                        key_b.as_str()
+                    };
+                    bail!(
+                        "`{desc_disp}` depends on `{anc_disp}`: cannot run both in one wave (landing `{anc_disp}` immediately stales `{desc_disp}` receipts)."
+                    );
+                }
+            }
         }
 
         // Deterministic environment preflight for all selected targets (runners, scripts, git)
         let target_pairs: Vec<(String, String)> = dedup_targets
             .iter()
-            .map(|(th, c, _)| (th.clone(), c.clone()))
+            .map(|(th, c, _, _)| (th.clone(), c.clone()))
             .collect();
         let env_pre = inspect_targets_env_preflight(&ws, &target_pairs);
         if !env_pre.ok {
@@ -1622,7 +1650,7 @@ impl SwarmManager {
             }
             let cards = dedup_targets
                 .iter()
-                .map(|(th, c, title)| {
+                .map(|(th, c, title, open_up)| {
                     let (log_tx, _) = broadcast::channel::<String>(512);
                     SwarmCardRuntime {
                         thread: th.clone(),
@@ -1640,6 +1668,7 @@ impl SwarmManager {
                         summary: "Queued".into(),
                         review_reasons: Vec::new(),
                         review_diff: None,
+                        open_upstream_deps: open_up.clone(),
                         logs: vec![format!("[swarm] queued `{th}/{c}` in wave `{run_id}`")],
                         log_tx,
                     }
@@ -1672,7 +1701,7 @@ impl SwarmManager {
             // Safely sweep any previously orphaned zero-commit, clean swarm worktrees before starting.
             let _ = prune_untouched_swarm_worktrees(&ws_root).await;
             let mut handles = Vec::new();
-            for (thread, card, _title) in dedup_targets {
+            for (thread, card, _title, _open_up) in dedup_targets {
                 let mgr_c = Arc::clone(&mgr);
                 let sem_c = Arc::clone(&sem);
                 let sync_c = Arc::clone(&sync_lock);
@@ -1849,8 +1878,19 @@ impl SwarmManager {
                                 } else {
                                     mgr_c.update_card(&run_id_c, &thread, &card, |c| {
                                         c.phase = SwarmCardPhase::Passed;
-                                        c.summary = outcome.summary.clone();
-                                        c.push_log("[swarm] card passed referee.".into());
+                                        if c.open_upstream_deps.is_empty() {
+                                            c.summary = outcome.summary.clone();
+                                            c.push_log("[swarm] card passed referee.".into());
+                                        } else {
+                                            let up_list = c.open_upstream_deps.join(", ");
+                                            c.summary = format!(
+                                                "{} (remains DEPS until upstream settles: {up_list})",
+                                                outcome.summary
+                                            );
+                                            c.push_log(format!(
+                                                "[swarm] card passed referee (remains DEPS until upstream settles: {up_list})."
+                                            ));
+                                        }
                                     });
                                     if cfg_c.auto_land && !cancelled_now {
                                         let _guard = sync_c.lock().await;
@@ -1862,13 +1902,31 @@ impl SwarmManager {
                                         .await
                                         {
                                             Ok(LandResult::Landed(msg)) => {
+                                                let post_open_up =
+                                                    Workspace::load(&ws_root_c).ok().map(|w| {
+                                                        let ev = evaluate_workspace(&w);
+                                                        compute_open_upstream_deps(
+                                                            &w, &ev, &thread, &card,
+                                                        )
+                                                    });
                                                 mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                                    if let Some(ref up) = post_open_up {
+                                                        c.open_upstream_deps = up.clone();
+                                                    }
                                                     c.phase = SwarmCardPhase::Landed;
                                                     c.branch = None;
                                                     c.worktree = None;
-                                                    c.summary = msg.clone();
+                                                    c.summary = if c.open_upstream_deps.is_empty() {
+                                                        msg.clone()
+                                                    } else {
+                                                        format!(
+                                                            "Referee pass landed (remains DEPS until upstream settles: {})",
+                                                            c.open_upstream_deps.join(", ")
+                                                        )
+                                                    };
                                                     c.push_log(format!(
-                                                        "[swarm] landed cleanly: {msg}"
+                                                        "[swarm] landed cleanly: {}",
+                                                        c.summary
                                                     ));
                                                 });
                                             }
@@ -2238,7 +2296,7 @@ impl SwarmManager {
         thread: &str,
         card: &str,
     ) -> Result<SwarmRunSnapshot> {
-        let (branch, worktree, cached_fidelity) = {
+        let (branch, worktree, cached_fidelity, prev_phase) = {
             let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
             let run = guard
                 .as_ref()
@@ -2259,7 +2317,12 @@ impl SwarmManager {
                 .branch
                 .clone()
                 .ok_or_else(|| anyhow!("No branch remaining to land for `{thread}/{card}`"))?;
-            (branch, c.worktree.clone(), c.fidelity_result.clone())
+            (
+                branch,
+                c.worktree.clone(),
+                c.fidelity_result.clone(),
+                c.phase,
+            )
         };
 
         // Fixed lock order (`sync_lock` -> `evidence_lock`) prevents deadlocks and closes races
@@ -2364,12 +2427,32 @@ impl SwarmManager {
                         }
                     }
                 }
+                let post_open_up = Workspace::load(ws_root).ok().map(|w| {
+                    let ev = evaluate_workspace(&w);
+                    compute_open_upstream_deps(&w, &ev, thread, card)
+                });
+                let passed_like = matches!(
+                    prev_phase,
+                    SwarmCardPhase::Passed
+                        | SwarmCardPhase::ReviewRequired
+                        | SwarmCardPhase::Conflict
+                );
                 self.update_card(run_id, thread, card, |c| {
+                    if let Some(ref up) = post_open_up {
+                        c.open_upstream_deps = up.clone();
+                    }
                     c.phase = SwarmCardPhase::Landed;
                     c.branch = None;
                     c.worktree = None;
-                    c.summary = msg.clone();
-                    c.push_log(format!("[swarm] landed: {msg}"));
+                    c.summary = if passed_like && !c.open_upstream_deps.is_empty() {
+                        format!(
+                            "Referee pass landed (remains DEPS until upstream settles: {})",
+                            c.open_upstream_deps.join(", ")
+                        )
+                    } else {
+                        msg.clone()
+                    };
+                    c.push_log(format!("[swarm] landed: {}", c.summary));
                 });
             }
             LandResult::Conflict(reason) => {
@@ -3392,6 +3475,7 @@ EOF
             summary: String::new(),
             review_reasons: Vec::new(),
             review_diff: None,
+            open_upstream_deps: Vec::new(),
             logs: Vec::new(),
             log_tx,
         };
@@ -4268,6 +4352,7 @@ EOF
                     summary: "Review required: statement changed".into(),
                     review_reasons: vec!["statement changed".into()],
                     review_diff: None,
+                    open_upstream_deps: Vec::new(),
                     logs: Vec::new(),
                     log_tx,
                 }],

@@ -1,6 +1,6 @@
 use crate::drivers::{apply_cooldowns_to_catalog, load_drivers, probe_driver_catalog};
-use crate::merkle::{compute_next_frontier, evaluate_workspace};
-use crate::model::{CardKind, EffortLevel};
+use crate::merkle::{check_card_cookable, evaluate_workspace};
+use crate::model::EffortLevel;
 use crate::swarm::{
     SwarmConfig, SwarmTarget, commit_workspace_changes_for_swarm, inspect_git_preflight,
     inspect_targets_env_preflight,
@@ -43,6 +43,8 @@ pub struct StartSwarmRequest {
     pub second_opinion_effort: Option<String>,
     #[serde(default)]
     pub max_steps: Option<usize>,
+    #[serde(default)]
+    pub step_timeout_mins: Option<u64>,
     #[serde(default)]
     pub concurrency: Option<usize>,
     #[serde(default)]
@@ -165,7 +167,7 @@ pub async fn start_swarm_handler(
         second_opinion_model,
         second_opinion_effort,
         max_steps_per_card: req.max_steps.unwrap_or(3).clamp(1, 12),
-        step_timeout_secs: 600,
+        step_timeout_secs: req.step_timeout_mins.unwrap_or(10).clamp(1, 60) * 60,
         concurrency: req.concurrency.unwrap_or(3).clamp(1, 4),
         auto_land: req.auto_land.unwrap_or(true),
     };
@@ -218,13 +220,16 @@ pub async fn swarm_preflight_handler(
         }
     };
     let ws_eval = evaluate_workspace(&ws);
-    let frontier_targets: Vec<(String, String)> = compute_next_frontier(&ws, &ws_eval, None)
-        .into_iter()
-        .filter(|f| f.kind == CardKind::Claim)
-        .map(|f| (f.thread, f.card))
-        .collect();
-    let env = inspect_targets_env_preflight(&ws, &frontier_targets);
-    let git = inspect_git_preflight(&ws, &frontier_targets).await;
+    let mut cookable_targets: Vec<(String, String)> = Vec::new();
+    for (t_slug, td) in &ws.threads {
+        for c_id in td.claims.keys() {
+            if check_card_cookable(&ws, &ws_eval, t_slug, c_id).is_ok() {
+                cookable_targets.push((t_slug.clone(), c_id.clone()));
+            }
+        }
+    }
+    let env = inspect_targets_env_preflight(&ws, &cookable_targets);
+    let git = inspect_git_preflight(&ws, &cookable_targets).await;
 
     let cooldowns = state.swarm.active_cooldowns_map();
     let cached_drivers = if !force_refresh {

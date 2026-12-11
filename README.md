@@ -72,7 +72,7 @@ Library source verifier (side-by-side comparison of transcribed `SRC` excerpts a
   <img alt="autocrank Library" src="./docs/images/library-verifier.png" width="960" />
 </p>
 
-You can work entirely by hand, paste **Copy card context** or **Copy blind referee prompt** from any card into a plain web chatbot, or open the repo in a coding agent (Claude Code, OpenAI Codex, Antigravity, Gemini CLI, or pi). `autocrank init` adds `AGENTS.md`, skills, and edit hooks automatically. Once a project has several unblocked frontier cards, an optional **Cook / Swarm** tab lets you batch them in isolated worktrees.
+You can work entirely by hand, paste **Copy card context** or **Copy blind referee prompt** from any card into a plain web chatbot, or open the repo in a coding agent (Claude Code, OpenAI Codex, Antigravity, Gemini CLI, or pi). `autocrank init` adds `AGENTS.md`, skills, and edit hooks automatically. Optional Board **Swarm** and **Cook card** actions let you run isolated-worktree passes directly from the dependency graph.
 
 ## Docs
 

@@ -745,13 +745,15 @@ async fn verify_no_role_or_provenance_tampering(worktree: &Path, before_sha: &st
 }
 
 /// Identify changed/untracked paths outside the expected scope of a single-card cook step
-/// (e.g. stray draft files dropped into `notes/` or unrelated cards).
+/// (e.g. stray draft files dropped into `notes/`, unrelated cards, or check/formal files owned
+/// by other cards in `protected_paths`).
 pub fn detect_out_of_scope_files(
     changed_paths: &[String],
     thread: &str,
     claim: &str,
     declared_check_paths: &[String],
     proof_file: Option<&str>,
+    protected_paths: &[String],
 ) -> Vec<String> {
     let target_card = format!("threads/{thread}/cards/{claim}.md");
     let checks_prefix = format!("threads/{thread}/checks/");
@@ -765,6 +767,11 @@ pub fn detect_out_of_scope_files(
         .iter()
         .map(|p| format!("threads/{thread}/{}", p.trim_start_matches("./")))
         .collect();
+    let protected_set: std::collections::BTreeSet<&str> = protected_paths
+        .iter()
+        .map(|p| p.trim().trim_start_matches("./"))
+        .filter(|p| !p.is_empty())
+        .collect();
 
     changed_paths
         .iter()
@@ -773,11 +780,15 @@ pub fn detect_out_of_scope_files(
             if p.is_empty() {
                 return false;
             }
+            let own_declared =
+                check_rels.iter().any(|cp| cp == p) || proof_rel.as_deref() == Some(p);
+            if !own_declared && protected_set.contains(p) {
+                return true;
+            }
             let in_scope = p == target_card
                 || p.starts_with(&checks_prefix)
                 || p.starts_with(&formal_prefix)
-                || check_rels.iter().any(|cp| cp == p)
-                || proof_rel.as_deref() == Some(p)
+                || own_declared
                 || p == routes_path
                 || p == thread_conv
                 || p == thread_sources
@@ -896,10 +907,34 @@ async fn stage_and_commit_worker_changes(
             all_paths.push(op.clone());
         }
     }
-    let stray: std::collections::BTreeSet<String> =
-        detect_out_of_scope_files(&all_paths, thread, claim, &check_paths, proof_file)
-            .into_iter()
-            .collect();
+    let mut protected_set = std::collections::BTreeSet::new();
+    if let Some(td) = fallback_ws.threads.get(thread) {
+        for (other_id, other_doc) in &td.claims {
+            if other_id == claim {
+                continue;
+            }
+            for c in &other_doc.frontmatter.checks {
+                protected_set.insert(format!(
+                    "threads/{thread}/{}",
+                    c.path.trim_start_matches("./")
+                ));
+            }
+            if let Some(pf) = other_doc.frontmatter.proof_file.as_deref() {
+                protected_set.insert(format!("threads/{thread}/{}", pf.trim_start_matches("./")));
+            }
+        }
+    }
+    let protected_paths: Vec<String> = protected_set.into_iter().collect();
+    let stray: std::collections::BTreeSet<String> = detect_out_of_scope_files(
+        &all_paths,
+        thread,
+        claim,
+        &check_paths,
+        proof_file,
+        &protected_paths,
+    )
+    .into_iter()
+    .collect();
 
     let mut untracked_stray = Vec::new();
     let mut tracked_stray = std::collections::BTreeSet::new();
@@ -1108,7 +1143,7 @@ pub async fn run_cook_with_hooks(
             let eff = crate::settings::load_effective_settings(&ws_pre);
             if !eff.allow_unattended_workers {
                 bail!(
-                    "unattended worker permissions are not enabled for this workspace (driver `{}` requires `{flag_desc}` inside isolated worktrees). Re-run with `--allow-unattended`, check the consent box in the Swarm/Cook UI, or enable it in /settings.",
+                    "unattended worker permissions are not enabled for this workspace (driver `{}` requires `{flag_desc}` inside isolated worktrees). Re-run with `--allow-unattended`, check the consent box in the Board Swarm modal, or enable it in /settings.",
                     opts.dev_driver
                 );
             }
@@ -1270,7 +1305,8 @@ pub async fn run_cook_with_hooks(
             }
         };
 
-        let cur_state = eval.states[&target_claim].state;
+        let cur_eval = &eval.states[&target_claim];
+        let cur_state = cur_eval.state;
         if !last_refereed_sha.contains_key(&target_claim)
             && thread
                 .evidence
@@ -1279,7 +1315,10 @@ pub async fn run_cook_with_hooks(
         {
             last_refereed_sha.insert(target_claim.clone(), base_sha.clone());
         }
-        if opts.claim.is_some() && cur_state == EpistemicState::RefereeAbstain {
+        if opts.claim.is_some()
+            && (cur_state == EpistemicState::RefereeAbstain
+                || cur_eval.has_direct_abstain_note_taint())
+        {
             emit(
                 &log_tx,
                 format!(
@@ -1290,15 +1329,7 @@ pub async fn run_cook_with_hooks(
             summary = "Referee abstained (human review needed)".into();
             break;
         }
-        if opts.claim.is_some()
-            && matches!(
-                cur_state,
-                EpistemicState::RefereedPass
-                    | EpistemicState::FormalProved
-                    | EpistemicState::HumanVerified
-            )
-            && !eval.states[&target_claim].has_structural_taint()
-        {
+        if opts.claim.is_some() && !cur_eval.needs_direct_cook_work() {
             emit(
                 &log_tx,
                 format!(
@@ -1484,27 +1515,26 @@ pub async fn run_cook_with_hooks(
             break;
         }
 
-        // 2. Scoped fix (if RefereeGap / Falsified) or develop step (if Stale)
-        let before_develop_hash = eval.states[&target_claim].merkle_hash.clone();
+        // 2. Scoped fix (if RefereeGap / Falsified / failed check / direct unwaived gap)
+        //    or develop step (if Stale / formal thread missing passing formal_proof check)
+        let before_develop_hash = cur_eval.merkle_hash.clone();
         let before_check_digest = card_check_state_digest(thread, &thread.claims[&target_claim]);
-        if matches!(
+        let needs_fix = matches!(
             cur_state,
             EpistemicState::RefereeGap | EpistemicState::Falsified
-        ) {
+        ) || cur_eval.has_failed_check
+            || cur_eval.has_direct_unwaived_gap();
+        let needs_develop =
+            cur_state == EpistemicState::Stale || cur_eval.has_direct_missing_formal();
+        if needs_fix {
             seen_rejected_states.insert((
                 target_claim.clone(),
                 before_develop_hash.clone(),
                 before_check_digest.clone(),
             ));
         }
-        if matches!(
-            cur_state,
-            EpistemicState::RefereeGap | EpistemicState::Falsified | EpistemicState::Stale
-        ) {
-            let role = if matches!(
-                cur_state,
-                EpistemicState::RefereeGap | EpistemicState::Falsified
-            ) {
+        if needs_fix || needs_develop {
+            let role = if needs_fix {
                 PromptRole::Fix
             } else {
                 PromptRole::Develop
@@ -1986,7 +2016,17 @@ pub async fn run_cook_with_hooks(
             };
             break;
         }
-        if verdict == RefereeVerdict::Pass {
+        let post_ref_eval = Workspace::load(&wt_dir).ok().and_then(|w| {
+            let ev = evaluate_workspace(&w);
+            ev.card(&opts.thread, &target_claim).cloned()
+        });
+        let still_missing_formal = post_ref_eval
+            .as_ref()
+            .is_some_and(|st| st.has_direct_missing_formal());
+        let still_failed_check = post_ref_eval
+            .as_ref()
+            .is_some_and(|st| st.has_failed_check);
+        if verdict == RefereeVerdict::Pass && !still_missing_formal && !still_failed_check {
             final_phase = CookPhase::Passed;
             summary = if second_opinion_ran {
                 "Referee PASS (second opinion confirmed)".into()
@@ -2002,6 +2042,17 @@ pub async fn run_cook_with_hooks(
                 );
                 break;
             }
+        } else if verdict == RefereeVerdict::Pass {
+            final_phase = CookPhase::Gap;
+            summary = if still_failed_check {
+                "Bound check failed after referee PASS".into()
+            } else {
+                "Formal thread still missing passing formal_proof check".into()
+            };
+            emit(
+                &log_tx,
+                format!("[cook] referee returned PASS on `{target_claim}`, but {summary}."),
+            );
         } else {
             final_phase = CookPhase::Gap;
             summary = if second_opinion_ran {
@@ -2015,7 +2066,7 @@ pub async fn run_cook_with_hooks(
             out.snapshot.claim_hash.clone(),
             ref_check_digest,
         );
-        if verdict != RefereeVerdict::Pass && !seen_rejected_states.insert(state_key) {
+        if final_phase != CookPhase::Passed && !seen_rejected_states.insert(state_key) {
             emit(
                 &log_tx,
                 format!(
@@ -2105,6 +2156,7 @@ mod tests {
             "c1",
             &["checks/test_c1.py".to_string()],
             None,
+            &[],
         );
         assert_eq!(
             stray,
@@ -2112,6 +2164,36 @@ mod tests {
                 "threads/main/notes/stray_draft.md".to_string(),
                 "threads/main/cards/other.md".to_string(),
                 "tmp_scratch.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_protected_other_card_formal_and_check_files() {
+        let changed = vec![
+            "threads/t1/cards/c2.md".to_string(),
+            "threads/t1/formal/Card2.lean".to_string(),
+            "threads/t1/formal/Card2Helper.lean".to_string(),
+            "threads/t1/formal/UpstreamCard1.lean".to_string(),
+            "threads/t1/checks/test_card1.py".to_string(),
+        ];
+        let protected = vec![
+            "threads/t1/formal/UpstreamCard1.lean".to_string(),
+            "threads/t1/checks/test_card1.py".to_string(),
+        ];
+        let stray = detect_out_of_scope_files(
+            &changed,
+            "t1",
+            "c2",
+            &["formal/Card2.lean".to_string()],
+            None,
+            &protected,
+        );
+        assert_eq!(
+            stray,
+            vec![
+                "threads/t1/formal/UpstreamCard1.lean".to_string(),
+                "threads/t1/checks/test_card1.py".to_string(),
             ]
         );
     }

@@ -1788,6 +1788,181 @@ pub fn compute_next_frontier(
     items
 }
 
+/// Single eligibility predicate used identically by `SwarmManager::start_wave`,
+/// `/api/swarm/preflight`, Board modal checklists, and `BoardNodeMeta`.
+/// Returns `Ok(())` when `thread/card` is an active Claim card with direct work an automated
+/// cook + blind-referee pass can resolve (including non-frontier claims with open upstream deps).
+pub fn check_card_cookable(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread: &str,
+    card: &str,
+) -> Result<(), String> {
+    let doc = ws
+        .card(thread, card)
+        .ok_or_else(|| format!("Card `{thread}/{card}` not found"))?;
+    let st = eval
+        .card(thread, card)
+        .ok_or_else(|| format!("Card `{thread}/{card}` not found in evaluation"))?;
+    if doc.frontmatter.lifecycle != Lifecycle::Active {
+        return Err(format!(
+            "Card `{thread}/{card}` is inactive ({:?}); only active Claim cards can be cooked",
+            doc.frontmatter.lifecycle
+        ));
+    }
+    if doc.frontmatter.kind != CardKind::Claim {
+        return Err(format!(
+            "Card `{thread}/{card}` is a {} card; only Claim cards can be cooked",
+            doc.frontmatter.kind
+        ));
+    }
+    if st.statement_lock_broken {
+        return Err(format!(
+            "Card `{thread}/{card}` has a broken statement lock; revert or unlock before cooking"
+        ));
+    }
+    if st.state == EpistemicState::Cycle {
+        return Err(format!(
+            "Card `{thread}/{card}` is in a dependency cycle; break the cycle in `deps` first"
+        ));
+    }
+    if let Some(mdep) = doc.frontmatter.deps.iter().find_map(|raw| {
+        let (dt, dc) = parse_card_ref(thread, raw);
+        ws.card(dt, dc)
+            .is_none()
+            .then(|| CardKey::new(dt, dc).display_for(thread))
+    }) {
+        return Err(format!(
+            "Card `{thread}/{card}` has missing upstream dependency `{mdep}`"
+        ));
+    }
+    if st.has_direct_broken_ref() {
+        return Err(format!(
+            "Card `{thread}/{card}` has a broken convention or source reference; resolve it before cooking"
+        ));
+    }
+    if st.has_suspect_taint() {
+        return Err(format!(
+            "Card `{thread}/{card}` is paused on a suspect source excerpt; resolve in Sign-off first"
+        ));
+    }
+    if st.state == EpistemicState::RefereeAbstain || st.has_direct_abstain_note_taint() {
+        return Err(format!(
+            "Card `{thread}/{card}` is paused on RefereeAbstain; resolve in human review first"
+        ));
+    }
+    if !st.needs_direct_cook_work() {
+        return Err(format!(
+            "Card `{thread}/{card}` is already refereed ({})",
+            st.label
+        ));
+    }
+    Ok(())
+}
+
+/// Workspace-wide, card-only transitive ancestor map derived directly from raw `doc.frontmatter.deps`
+/// across ALL cards regardless of `lifecycle` (matching `compute_hash` so an inactive intermediate
+/// card cannot bypass same-wave ancestor/descendant rejection).
+/// Keys and values are canonical `"thread/card"` strings.
+pub fn compute_card_ancestors(ws: &Workspace) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (t_slug, td) in &ws.threads {
+        for c_id in td.claims.keys() {
+            let start = CardKey::new(t_slug, c_id);
+            let mut visited: BTreeSet<CardKey> = BTreeSet::new();
+            let mut stack: Vec<CardKey> = vec![start.clone()];
+            visited.insert(start.clone());
+            let mut ancs: BTreeSet<String> = BTreeSet::new();
+            while let Some(cur) = stack.pop() {
+                let Some(doc) = ws.card(&cur.thread, &cur.card) else {
+                    continue;
+                };
+                for raw in &doc.frontmatter.deps {
+                    let (dt, dc) = parse_card_ref(&cur.thread, raw);
+                    let dk = CardKey::new(dt, dc);
+                    if ws.card(dt, dc).is_some() && visited.insert(dk.clone()) {
+                        ancs.insert(dk.to_string());
+                        stack.push(dk);
+                    }
+                }
+            }
+            out.insert(start.to_string(), ancs.into_iter().collect());
+        }
+    }
+    out
+}
+
+fn is_card_directly_unsettled(st: &DerivedClaimState) -> bool {
+    !matches!(
+        st.state,
+        EpistemicState::RefereedPass
+            | EpistemicState::FormalProved
+            | EpistemicState::HumanVerified
+            | EpistemicState::Definition
+            | EpistemicState::Example
+    ) || st.statement_lock_broken
+        || st.has_failed_check
+        || st.taint_entries.iter().any(|t| {
+            t.direct
+                && matches!(
+                    t.category,
+                    TaintCategory::Structural | TaintCategory::SuspectSource
+                )
+        })
+}
+
+/// Compute the sorted display names of unsettled upstream ancestor cards (relative to `thread`)
+/// that keep `thread/card` from turning clean green even if its own checks and blind referee pass.
+pub fn compute_open_upstream_deps(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread: &str,
+    card: &str,
+) -> Vec<String> {
+    let start = CardKey::new(thread, card);
+    let mut visited: BTreeSet<CardKey> = BTreeSet::new();
+    visited.insert(start.clone());
+    let mut stack: Vec<CardKey> = vec![start];
+    let mut blockers: BTreeSet<String> = BTreeSet::new();
+
+    while let Some(cur) = stack.pop() {
+        let Some(doc) = ws.card(&cur.thread, &cur.card) else {
+            continue;
+        };
+        for raw in &doc.frontmatter.deps {
+            let (dt, dc) = parse_card_ref(&cur.thread, raw);
+            let dk = CardKey::new(dt, dc);
+            if !visited.insert(dk.clone()) {
+                continue;
+            }
+            match eval.card(dt, dc) {
+                Some(up_st) => {
+                    if is_card_directly_unsettled(up_st) {
+                        blockers.insert(dk.display_for(thread));
+                    }
+                    stack.push(dk);
+                }
+                None => {
+                    blockers.insert(dk.display_for(thread));
+                }
+            }
+        }
+    }
+
+    if blockers.is_empty()
+        && let Some(st) = eval.card(thread, card)
+        && st.has_upstream_structural_taint()
+        && let Some(doc) = ws.card(thread, card)
+    {
+        for raw in &doc.frontmatter.deps {
+            let (dt, dc) = parse_card_ref(thread, raw);
+            blockers.insert(CardKey::new(dt, dc).display_for(thread));
+        }
+    }
+
+    blockers.into_iter().collect()
+}
+
 /// Root card awaiting human sign-off (direct draft/OCR/tampered excerpts, scanned PDF source,
 /// or a cited `SRC` excerpt flagged `suspect`).
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,4 +1,3 @@
-mod cook;
 mod graph;
 mod ledger;
 mod library;
@@ -10,7 +9,6 @@ mod stats;
 mod sync;
 mod workbench;
 
-pub use cook::render_runs_page;
 pub use graph::{
     GraphLiveControls, SignoffModalScope, render_card_preview_drawer,
     render_excerpt_preview_drawer, render_graph_page, render_signoff_modal_fragment,

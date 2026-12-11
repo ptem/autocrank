@@ -287,7 +287,7 @@ fn verify_mutation(
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    use handlers::{cook, ledger, library, notes, routes, settings, stats, swarm, sync, workbench};
+    use handlers::{jobs, ledger, library, notes, routes, settings, stats, swarm, sync, workbench};
 
     let read_routes = Router::new()
         .route("/", get(workbench::index_redirect))
@@ -402,7 +402,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 "/library/{source}/e/{excerpt}/suspect",
                 post(library::library_suspect_excerpt_handler),
             )
-            .route("/t/{thread}/runs", get(cook::runs_handler))
             .route("/t/{thread}/cards/new", post(workbench::new_claim_handler))
             .route("/t/{thread}/notes/new", post(notes::new_note_handler))
             .route("/t/{thread}/routes/add", post(routes::add_route_handler))
@@ -468,8 +467,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 "/t/{thread}/api/preview-md",
                 post(workbench::preview_md_handler),
             )
-            .route("/t/{thread}/cook", post(cook::start_cook_handler))
-            .route("/api/jobs/{job_id}/stream", get(cook::stream_job_handler))
+            .route("/api/jobs/{job_id}/stream", get(jobs::stream_job_handler))
             .route(
                 "/api/referee-status",
                 get(workbench::referee_status_handler),

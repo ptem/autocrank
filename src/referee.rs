@@ -748,13 +748,19 @@ fn compose_prompt_with_corpus(
     }
 
     // Inject bottom-up frontier & route board for exploratory/proving roles, never for Referee
-    // (keep the referee blind to search-history bias) and omit frontier bloat for scoped Fix/Context packets.
+    // (keep the referee blind to search-history bias), never for scoped Fix/Context packets,
+    // and skip when targeting a specific non-frontier card so the worker stays focused on it.
     if !matches!(
         role,
         PromptRole::Referee | PromptRole::Fix | PromptRole::Context
     ) {
         let frontier = compute_next_frontier(ws, &ws_eval, Some(thread_slug));
-        if !frontier.is_empty() {
+        let target_in_frontier = claim_id.is_none_or(|cid| {
+            frontier
+                .iter()
+                .any(|f| f.thread == thread_slug && f.card == cid)
+        });
+        if target_in_frontier && !frontier.is_empty() {
             out.push_str("## Next unblocked frontier (work bottom-up)\n");
             for item in frontier.iter().take(5) {
                 let unblocks = if item.unblocks_count > 0 {
@@ -840,8 +846,20 @@ fn compose_prompt_with_corpus(
                 st.label
             ));
         }
-        if !st.taints.is_empty() {
-            out.push_str(&format!("**Active flags:** {}\n\n", st.taints.join("; ")));
+        let active_flags: Vec<&str> = if role == PromptRole::Referee {
+            st.taint_entries
+                .iter()
+                .filter(|t| t.direct)
+                .map(|t| t.message.as_str())
+                .collect()
+        } else {
+            st.taints.iter().map(String::as_str).collect()
+        };
+        if !active_flags.is_empty() {
+            out.push_str(&format!(
+                "**Active flags:** {}\n\n",
+                active_flags.join("; ")
+            ));
         }
         if role == PromptRole::Referee {
             if let Some(diff_sec) = render_check_modified_section(
@@ -925,13 +943,22 @@ fn compose_prompt_with_corpus(
                             cross_convs.insert((dt.to_string(), ck.clone()));
                         }
                     }
-                    project_deps.push(format!(
-                        "`{disp}` ({} | {} | hash `{}`): {}",
-                        dc.frontmatter.kind.label(),
-                        dst.label,
-                        dst.short_hash,
-                        dc.statement_section.trim()
-                    ));
+                    if role == PromptRole::Referee {
+                        project_deps.push(format!(
+                            "`{disp}` ({} | hash `{}`): {}",
+                            dc.frontmatter.kind.label(),
+                            dst.short_hash,
+                            dc.statement_section.trim()
+                        ));
+                    } else {
+                        project_deps.push(format!(
+                            "`{disp}` ({} | {} | hash `{}`): {}",
+                            dc.frontmatter.kind.label(),
+                            dst.label,
+                            dst.short_hash,
+                            dc.statement_section.trim()
+                        ));
+                    }
                 } else {
                     project_deps.push(format!("`{disp}` [MISSING]"));
                 }
@@ -1409,7 +1436,7 @@ fn compose_prompt_with_corpus(
                 "## Instructions (Adversarial Referee — Bug Report Only)\n\
                  Your job is to FIND ERRORS and GAPS, NOT to agree and NOT to rewrite or fix the proof.\n\
                  Audit systematically:\n\
-                 1. **Step-by-step logical validity (`PROOF_AUDIT`):** flag every unjustified leap, handwave, sign/normalization slip, or circular step. Mark `PROOF_AUDIT: FAIL` if any logical defect, unjustified transition, or unexplained unused hypothesis is found.\n\
+                 1. **Step-by-step logical validity (`PROOF_AUDIT`):** flag every unjustified leap, handwave, sign/normalization slip, or circular step. Mark `PROOF_AUDIT: FAIL` if any logical defect, unjustified transition, or unexplained unused hypothesis is found. Treat every listed upstream dependency statement in `### Upstream dependencies` as an assumed premise for this card's conditional proof; do NOT reject a valid conditional proof solely because an upstream card is unproved elsewhere in the workspace (upstream readiness is tracked separately by autocrank).\n\
                  2. **Unused-hypothesis audit:** list every assumption stated in `## Statement`. If any assumption is never used in `## Proof`, judge whether it is genuinely redundant or signals a missing argument/gap.\n\
                  3. **External citation & definition expansion (`EXCERPT_COVERAGE`):** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses (including any inlined context excerpts and `source_notation` mappings) match this thread's conventions and ambient objects. Mark `EXCERPT_COVERAGE: FAIL` if any load-bearing cited source lacks a pinned `#excerpt`, is flagged `[SUSPECT]`, or mismatches how the proof invokes it. Do NOT fail `EXCERPT_COVERAGE` solely because a pinned excerpt has `status=draft` or `status=ocr_unverified`—human PDF verification is tracked separately; audit the excerpt's stated hypotheses and application on its merits (use `N/A` only when no external sources are cited).\n\
                  4. **Bound checks & Lean signatures (`CHECK_AUDIT`):** inspect the actual inlined check script source code above (do not trust exit codes alone!). Actively hunt for **oracle circularity and degenerate testing**: flag scripts that compute both sides of an assertion from the proof's own derived formula instead of an independent ground-truth definition, construct inputs backward from expected outputs, test only trivial/abelian/diagonal/coboundary/small hardcoded instances, swallow exceptions or skip assertions on failure, or omit boundary/non-trivial cases. If Lean is present, verify that the Lean statement matches the prose statement without vacuous/unsatisfiable hypotheses, hardcoded bridges, or `sorry`/custom axioms, and flag any `UNRUN` or `STALE` checks. Mark `CHECK_AUDIT: FAIL` if any bound check is circular, tautological, degenerate, mismatched, `UNRUN`/`STALE`, or incomplete (use `N/A` only when no checks are bound).\n\n\
@@ -5644,5 +5671,44 @@ mod tests {
         );
         assert_eq!(adv.card_hotspots[0].referee_runs, 1);
         assert_eq!(adv.card_hotspots[0].dev_runs, 0);
+    }
+
+    #[test]
+    fn blind_referee_strips_upstream_status_and_non_frontier_dev_omits_frontier_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "cond-ref", "t1", VerificationMode::Informal)
+            .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/leaf.md"),
+            "+++\ntitle = \"Unproved Leaf\"\n+++\n\n## Statement\n\n$P$ holds.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/top.md"),
+            "+++\ntitle = \"Conditional Top\"\ndeps = [\"leaf\"]\n+++\n\n## Statement\n\n$P \\implies P$.\n\n## Proof\n\nTrivial from `leaf`.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ref_prompt = compose_prompt(&ws, "t1", Some("top"), PromptRole::Referee).unwrap();
+        assert!(
+            !ref_prompt.contains("upstream leaf (untested)"),
+            "blind referee must not receive inherited upstream flags: {ref_prompt}"
+        );
+        assert!(
+            !ref_prompt.contains("claim | Untested"),
+            "blind referee must not see upstream derived status labels in [DEP:N]: {ref_prompt}"
+        );
+        assert!(
+            ref_prompt.contains("assumed premise for this card's conditional proof"),
+            "blind referee must include conditional-audit instruction: {ref_prompt}"
+        );
+
+        let dev_prompt = compose_prompt(&ws, "t1", Some("top"), PromptRole::Develop).unwrap();
+        assert!(
+            !dev_prompt.contains("## Next unblocked frontier"),
+            "targeted non-frontier Develop prompt should omit unrelated frontier list: {dev_prompt}"
+        );
     }
 }

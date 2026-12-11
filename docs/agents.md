@@ -214,7 +214,7 @@ Headless Dev workers have no interactive terminal to answer approval prompts —
 #### Your options for managing permissions
 
 1. **Per-workspace first-time opt-in (default):** Unattended Dev permissions start **off** (`allow_unattended_workers = false`). The first time you run Swarm or Cook in a repository, `autocrank` shows the exact flag for the selected driver and asks you to opt in:
-   - **Web UI (Swarm modal / Cook page):** check the inline consent box; submitting saves `allow_unattended_workers = true` to gitignored `.autocrank/local.toml`.
+   - **Web UI (Board Swarm / Cook modal):** check the inline consent box; submitting saves `allow_unattended_workers = true` to gitignored `.autocrank/local.toml`.
    - **CLI (`autocrank cook`):** answer `[y/N]` once on an interactive terminal, or pass `--allow-unattended` once in non-interactive shells.
    - Consent is **never** read from committed `project.toml`, so cloning someone else's repository cannot pre-enable unattended shell execution on your machine.
 2. **Global opt-in or per-repo revoke in `/settings`:** Open `/settings?section=local` and use **Unattended Cook / Swarm worker permissions**:
