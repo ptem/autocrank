@@ -875,9 +875,7 @@ fn compute_math_merkle_root(
             if spec.kind == CheckKind::FormalProof {
                 has_formal_check = true;
             }
-            let sha = safe_join(&td.dir, &spec.path)
-                .ok()
-                .and_then(|p| sha256_file(&p))
+            let sha = crate::lean::compute_check_file_hash(&ws.root, &td.dir, spec)
                 .unwrap_or_else(|| "MISSING".to_string());
             h.update(
                 format!(
@@ -898,6 +896,16 @@ fn compute_math_merkle_root(
             let p = ws.root.join(cfg_name);
             if let Some(sha) = sha256_file(&p) {
                 h.update(format!("LEAN_CFG:{cfg_name}|{sha}\n").as_bytes());
+            }
+            for t_slug in cone_threads {
+                if let Some(td) = ws.threads.get(t_slug) {
+                    let tp = td.dir.join(cfg_name);
+                    if let Some(sha) = sha256_file(&tp) {
+                        h.update(
+                            format!("LEAN_CFG:threads/{t_slug}/{cfg_name}|{sha}\n").as_bytes(),
+                        );
+                    }
+                }
             }
         }
     }
@@ -969,9 +977,36 @@ pub fn build_audit_report(
                 cone_paths.insert(rel);
             }
         }
+        if let Some(ref lf) = doc.frontmatter.lean_file {
+            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, lf) {
+                cone_paths.insert(rel);
+            }
+            if let Ok(abs) = safe_join(&td.dir, lf) {
+                let cl = crate::lean::resolve_local_lean_imports(&ws.root, &td.dir, &abs, None);
+                for imp_rel in cl.imports.keys() {
+                    cone_paths.insert(imp_rel.clone());
+                }
+            }
+        }
         for spec in &doc.frontmatter.checks {
             if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, &spec.path) {
                 cone_paths.insert(rel);
+            }
+            if spec.kind == CheckKind::FormalProof
+                && let Ok(abs) = safe_join(&td.dir, &spec.path)
+            {
+                let cl = crate::lean::resolve_local_lean_imports(
+                    &ws.root,
+                    &td.dir,
+                    &abs,
+                    spec.module.as_deref(),
+                );
+                for imp_rel in cl.imports.keys() {
+                    cone_paths.insert(imp_rel.clone());
+                }
+                for cfg_name in ["lakefile.toml", "lakefile.lean", "lean-toolchain"] {
+                    cone_paths.insert(format!("threads/{}/{cfg_name}", key.thread));
+                }
             }
         }
         for raw_dep in &doc.frontmatter.deps {
@@ -2364,6 +2399,7 @@ mod tests {
                 stderr_tail: String::new(),
                 lean_axioms: Some(vec!["propext".into(), "sorryAx".into()]),
                 lean_signature: None,
+                lean_import_hashes: BTreeMap::new(),
             },
             CardKind::Example,
             Some("OLD_STMT".into()),

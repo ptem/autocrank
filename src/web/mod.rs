@@ -792,7 +792,14 @@ fn hash_dir_metadata(
 fn workspace_fingerprint(root: &std::path::Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for rel in ["project.toml", "conventions.toml", "library/index.toml"] {
+    for rel in [
+        "project.toml",
+        "conventions.toml",
+        "library/index.toml",
+        "lakefile.toml",
+        "lakefile.lean",
+        "lean-toolchain",
+    ] {
         let p = root.join(rel);
         if let Ok(md) = fs::metadata(&p) {
             rel.hash(&mut hasher);
@@ -805,7 +812,13 @@ fn workspace_fingerprint(root: &std::path::Path) -> u64 {
             }
         }
     }
-    for sub in ["threads", "library/excerpts", ".evidence", ".ledger/runs"] {
+    for sub in [
+        "threads",
+        "formal",
+        "library/excerpts",
+        ".evidence",
+        ".ledger/runs",
+    ] {
         hash_dir_metadata(&root.join(sub), &mut hasher);
     }
     hasher.finish()

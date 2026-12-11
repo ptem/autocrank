@@ -672,19 +672,47 @@ fn collect_target_relevant_paths(ws: &Workspace, th_slug: &str, card_id: &str) -
         paths.insert(format!("threads/{t}/conventions.toml"));
         paths.insert(format!("threads/{t}/sources.toml"));
         paths.insert(format!("threads/{t}/routes.toml"));
+        paths.insert(format!("threads/{t}/lakefile.toml"));
+        paths.insert(format!("threads/{t}/lakefile.lean"));
+        paths.insert(format!("threads/{t}/lean-toolchain"));
         paths.insert(format!("threads/{t}/cards/{c}.md"));
         paths.insert(format!(".evidence/{t}/{c}.json"));
 
         let Some(doc) = ws.card(&t, &c) else {
             continue;
         };
+        let td_dir = ws.threads.get(&t).map(|td| td.dir.as_path());
         if let Some(ref pf) = doc.frontmatter.proof_file {
-            let td_dir = ws.threads.get(&t).map(|td| td.dir.as_path());
             let phys = crate::proof_file::proof_file_path_str(td_dir, pf);
             paths.insert(norm_rel_path(&format!("threads/{t}/{phys}")));
         }
+        if let Some(ref lf) = doc.frontmatter.lean_file {
+            paths.insert(norm_rel_path(&format!("threads/{t}/{lf}")));
+            if let Some(td_d) = td_dir
+                && let Ok(abs) = crate::workspace::safe_join(td_d, lf)
+            {
+                let cl = crate::lean::resolve_local_lean_imports(&ws.root, td_d, &abs, None);
+                for imp_rel in cl.imports.keys() {
+                    paths.insert(imp_rel.clone());
+                }
+            }
+        }
         for spec in &doc.frontmatter.checks {
             paths.insert(norm_rel_path(&format!("threads/{t}/{}", spec.path)));
+            if spec.kind == crate::model::CheckKind::FormalProof
+                && let Some(td_d) = td_dir
+                && let Ok(abs) = crate::workspace::safe_join(td_d, &spec.path)
+            {
+                let cl = crate::lean::resolve_local_lean_imports(
+                    &ws.root,
+                    td_d,
+                    &abs,
+                    spec.module.as_deref(),
+                );
+                for imp_rel in cl.imports.keys() {
+                    paths.insert(imp_rel.clone());
+                }
+            }
         }
         let mut ex_queue: Vec<(String, String)> = Vec::new();
         for raw_src in &doc.frontmatter.sources {
@@ -4130,6 +4158,7 @@ EOF
             stderr_tail: String::new(),
             lean_axioms: None,
             lean_signature: None,
+            lean_import_hashes: BTreeMap::new(),
         };
         let mut base_ev = EvidenceFile::default();
         base_ev.checks.insert("a_chk".into(), mk_chk("a_chk"));

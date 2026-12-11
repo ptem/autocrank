@@ -95,13 +95,12 @@ impl std::fmt::Display for CardKey {
     }
 }
 
-/// Snapshot of on-disk SHA-256 hashes for every check script declared on a card.
+/// Snapshot of on-disk SHA-256 hashes (including transitive local Lean import closures for
+/// `formal_proof` checks) for every check script declared on a card.
 pub fn current_check_file_hashes(thread: &ThreadData, doc: &ClaimDoc) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for ch in &doc.frontmatter.checks {
-        let h = safe_join(&thread.dir, &ch.path)
-            .ok()
-            .and_then(|p| sha256_file(&p))
+        let h = crate::lean::compute_check_file_hash(&thread.ws_root, &thread.dir, ch)
             .unwrap_or_else(|| "MISSING_FILE".to_string());
         out.insert(ch.id.clone(), h);
     }
@@ -464,7 +463,8 @@ fn hash_excerpt_extras(
 }
 
 /// True iff a check receipt matches BOTH the card's current mathematical Merkle hash
-/// (canonical or read-time `legacy_merkle_hash`) and the current on-disk contents of the script.
+/// (canonical or read-time `legacy_merkle_hash`) and the current on-disk hash of the check
+/// script (including transitive local Lean imports for `formal_proof` checks).
 pub fn is_check_receipt_current_for_state(
     thread: &ThreadData,
     spec: &CheckSpec,
@@ -474,9 +474,7 @@ pub fn is_check_receipt_current_for_state(
     if !st.matches_receipt_hash(&rec.claim_hash) {
         return false;
     }
-    let cur_file = safe_join(&thread.dir, &spec.path)
-        .ok()
-        .and_then(|p| sha256_file(&p));
+    let cur_file = crate::lean::compute_check_file_hash(&thread.ws_root, &thread.dir, spec);
     cur_file.as_deref() == Some(rec.file_hash.as_str())
 }
 
@@ -998,6 +996,13 @@ fn derive_card(
             ));
         }
     }
+    if let Some(ref lf) = claim.frontmatter.lean_file {
+        match safe_join(&thread.dir, lf) {
+            Ok(p) if p.is_file() => {}
+            Ok(_) => diagnostics.push(format!("lean_file `{lf}` not found")),
+            Err(e) => diagnostics.push(format!("lean_file invalid path `{lf}`: {e}")),
+        }
+    }
 
     // Upstream dependency evaluation & transitive typed taint propagation (local and cross-thread)
     for raw_dep in &claim.frontmatter.deps {
@@ -1109,14 +1114,15 @@ fn derive_card(
     let mut has_any_passed_check = false;
     let mut has_failed_check = false;
 
+    let cur_check_hashes = current_check_file_hashes(thread, claim);
     if let Some(ev) = ev {
         for ch in &claim.frontmatter.checks {
             if let Some(rec) = ev.checks.get(&ch.id)
                 && matches_receipt(&rec.claim_hash)
-                && safe_join(&thread.dir, &ch.path)
-                    .ok()
-                    .and_then(|p| sha256_file(&p))
-                    .as_deref()
+                && cur_check_hashes
+                    .get(&ch.id)
+                    .filter(|h| h.as_str() != "MISSING_FILE")
+                    .map(String::as_str)
                     == Some(rec.file_hash.as_str())
             {
                 if !rec.passed {
@@ -1143,7 +1149,6 @@ fn derive_card(
     let referee_current = referee.is_some_and(|r| matches_receipt(&r.claim_hash));
     let referee_stale = referee.is_some_and(|r| !matches_receipt(&r.claim_hash));
 
-    let cur_check_hashes = current_check_file_hashes(thread, claim);
     let check_modified_since_referee = referee_current
         && referee.is_some_and(|rr| {
             if rr.check_file_hashes.is_empty() {
@@ -2331,6 +2336,7 @@ mod tests {
                         stderr_tail: String::new(),
                         lean_axioms: None,
                         lean_signature: None,
+                        lean_import_hashes: BTreeMap::new(),
                     },
                 )]),
                 referee: Some(RefereeRecord {
@@ -2794,6 +2800,7 @@ mod tests {
                 stderr_tail: String::new(),
                 lean_axioms: Some(vec![]),
                 lean_signature: Some("fake : True".into()),
+                lean_import_hashes: BTreeMap::new(),
             },
         );
         ws1.save_evidence(

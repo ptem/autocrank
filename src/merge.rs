@@ -296,6 +296,7 @@ fn check_eq(a: Option<&CheckReceipt>, b: Option<&CheckReceipt>) -> bool {
                 && x.stderr_tail == y.stderr_tail
                 && x.lean_axioms == y.lean_axioms
                 && x.lean_signature == y.lean_signature
+                && x.lean_import_hashes == y.lean_import_hashes
         }
         _ => false,
     }
@@ -852,6 +853,7 @@ mod tests {
             stderr_tail: String::new(),
             lean_axioms: None,
             lean_signature: None,
+            lean_import_hashes: BTreeMap::new(),
         }
     }
 

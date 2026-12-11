@@ -6503,3 +6503,180 @@ async fn signed_by_attribution_renders_in_details_panels_only_and_handles_unset_
     assert!(!wb_anon.contains("Ada Lovelace"));
     assert!(!wb_anon.contains("</code> by "));
 }
+
+#[tokio::test]
+async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    init_workspace(root, "wb-lean", "t1", VerificationMode::Formal).unwrap();
+    let tdir = root.join("threads/t1");
+    std::fs::write(
+        tdir.join("lakefile.toml"),
+        "name = \"demo\"\nsrcDir = \"formal\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(tdir.join("formal/Demo")).unwrap();
+    std::fs::write(
+        tdir.join("formal/Demo/Defs.lean"),
+        "namespace Demo\ndef GapDef (n : Nat) : Nat := n + 1\nend Demo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tdir.join("formal/Demo/Thm.lean"),
+        "import Demo.Defs\nnamespace Demo\ntheorem main_thm : GapDef 1 = 2 := by exact rfl -- uses $ op: id $ 1\nend Demo\n",
+    )
+    .unwrap();
+
+    // Non-Lean card, Definition card with lean_file/lean_decls, and Claim with FormalProof check.
+    std::fs::write(
+        tdir.join("cards/plain.md"),
+        "+++\ntitle = \"Plain Claim\"\n+++\n\n## Statement\n\n$P$.\n\n## Proof\n\nInformal.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tdir.join("cards/def1.md"),
+        "+++\ntitle = \"Gap Definition\"\nkind = \"definition\"\n+++\n\n## Definition\n\nGap.\n",
+    )
+    .unwrap();
+    // Wire lean_file + lean_decls via update_claim_link (verifies path validation + decl validation!)
+    crate::workspace::update_claim_link(
+        root,
+        "t1",
+        "def1",
+        "lean_file",
+        "formal/Demo/Defs.lean",
+        true,
+    )
+    .unwrap();
+    crate::workspace::update_claim_link(root, "t1", "def1", "lean_decls", "Demo.GapDef", true)
+        .unwrap();
+    assert!(
+        crate::workspace::update_claim_link(
+            root,
+            "t1",
+            "def1",
+            "lean_file",
+            "../escape.lean",
+            true
+        )
+        .is_err()
+    );
+
+    std::fs::write(
+        tdir.join("cards/c1.md"),
+        "+++\ntitle = \"Formal Claim\"\ndeps = [\"def1\"]\n\n[[checks]]\nid = \"lean1\"\nkind = \"formal_proof\"\npath = \"formal/Demo/Thm.lean\"\ntarget = \"Demo.main_thm\"\nmodule = \"Demo.Thm\"\n+++\n\n## Statement\n\n$\\text{GapDef}(1) = 2$.\n\n## Proof\n\nSee Lean.\n",
+    )
+    .unwrap();
+
+    let mk_router = |mode: AccessMode| {
+        let st = Arc::new(AppState {
+            root: root.canonicalize().unwrap(),
+            mode,
+            csrf_token: "lean-csrf".into(),
+            allowed_hosts: vec!["127.0.0.1:8765".into()],
+            evidence_lock: AsyncMutex::new(()),
+            sync_lock: Arc::new(AsyncMutex::new(())),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            active_referees: Mutex::new(HashMap::new()),
+            swarm: Arc::new(crate::swarm::SwarmManager::new()),
+            last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
+        });
+        build_router(st)
+    };
+    let fetch = |router: axum::Router, uri: &'static str| async move {
+        let r = router
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    };
+
+    let app = mk_router(AccessMode::LocalEdit);
+    // 1. Non-Lean card has zero Lean button and zero .ws-lean-col.
+    let plain_html = fetch(app.clone(), "/t/t1/c/plain").await;
+    assert!(!plain_html.contains("data-mode-btn=\"lean\""));
+    assert!(!plain_html.contains("class=\"ws-lean-col\""));
+
+    // 2. Formal Claim renders side-by-side Lean pane outside <form>, highlights target line,
+    // links imported owner card `t1/def1`, shields KaTeX via ignoredClasses, and shows Inspect Lean.
+    let c1_html = fetch(app.clone(), "/t/t1/c/c1").await;
+    assert!(c1_html.contains("data-mode-btn=\"lean\""));
+    assert!(c1_html.contains("<div id=\"split-ws\" class=\"split-workspace\""));
+    assert!(
+        c1_html
+            .contains("<form method=\"post\" action=\"/t/t1/c/c1/save\" class=\"ws-editor-col\">")
+    );
+    assert!(c1_html.contains("class=\"ws-lean-col\""));
+    assert!(c1_html.contains("ignoredClasses: [\"ws-lean-col\"]"));
+    assert!(c1_html.contains("class=\"lean-line is-target\" data-lean-line=\"3\""));
+    assert!(c1_html.contains("Jump to target"));
+    assert!(c1_html.contains("Inspect Lean"));
+    assert!(c1_html.contains("Local imports (1)"));
+    assert!(c1_html.contains("href=\"/t/t1/c/def1\""));
+
+    // 3. Definition card with lean_file also renders the Lean pane.
+    let def_html = fetch(app.clone(), "/t/t1/c/def1").await;
+    assert!(def_html.contains("data-mode-btn=\"lean\""));
+    assert!(def_html.contains("class=\"lean-line is-target\" data-lean-line=\"2\""));
+
+    // 4. Stale receipt after modifying imported Defs.lean surfaces Changed Lean import(s) in right rail.
+    let ws0 = Workspace::load(root).unwrap();
+    let eval0 = evaluate_workspace(&ws0);
+    let st0 = eval0.card("t1", "c1").unwrap();
+    let spec = &ws0.card("t1", "c1").unwrap().frontmatter.checks[0];
+    let (h0, imps0) = crate::lean::compute_check_file_hash_and_imports(root, &tdir, spec).unwrap();
+    let mut ev = EvidenceFile::default();
+    ev.checks.insert(
+        "lean1".into(),
+        CheckReceipt {
+            check_id: "lean1".into(),
+            kind: CheckKind::FormalProof,
+            claim_hash: st0.merkle_hash.clone(),
+            file_hash: h0,
+            passed: true,
+            exit_code: 0,
+            duration_ms: 10,
+            ran_at: chrono::Utc::now(),
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            lean_axioms: Some(vec![]),
+            lean_signature: Some("@Demo.main_thm : True".into()),
+            lean_import_hashes: imps0,
+        },
+    );
+    ws0.save_evidence("t1", "c1", &ev).unwrap();
+    std::fs::write(
+        tdir.join("formal/Demo/Defs.lean"),
+        "namespace Demo\ndef GapDef (n : Nat) : Nat := n + 2\nend Demo\n",
+    )
+    .unwrap();
+    let stale_html = fetch(app.clone(), "/t/t1/c/c1").await;
+    assert!(
+        stale_html.contains("Changed Lean import(s):")
+            && stale_html.contains("threads/t1/formal/Demo/Defs.lean"),
+        "expected changed import note in right rail"
+    );
+
+    // 5. ReadOnly mode and StaticExport BOTH render Lean pane with zero <form> tags and valid rewritten links!
+    let ro_html = fetch(mk_router(AccessMode::ReadOnly), "/t/t1/c/c1").await;
+    assert!(ro_html.contains("data-mode-btn=\"lean\""));
+    assert!(ro_html.contains("class=\"ws-lean-col\""));
+    assert!(!ro_html.contains("<form"));
+
+    let export_dir = tmp.path().join("site");
+    crate::export::export_static_site(root, &export_dir, false).unwrap();
+    let exp_html = std::fs::read_to_string(export_dir.join("t/t1/c/c1/index.html")).unwrap();
+    assert!(exp_html.contains("data-mode-btn=\"lean\""));
+    assert!(exp_html.contains("class=\"ws-lean-col\""));
+    assert!(!exp_html.contains("<form"));
+    assert!(exp_html.contains("href=\"../../../../t/t1/c/def1/index.html\""));
+    assert!(export_dir.join("t/t1/c/def1/index.html").is_file());
+}

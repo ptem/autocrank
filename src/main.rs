@@ -5,6 +5,7 @@ mod drivers;
 mod export;
 mod graph;
 mod harness;
+mod lean;
 mod ledger;
 mod library;
 mod manuscript;
@@ -273,6 +274,12 @@ enum Commands {
         sources: Vec<String>,
         #[arg(long = "conv")]
         conventions: Vec<String>,
+        /// Bind a thread-relative Lean 4 file (`lean_file`) on this card (e.g. `formal/Defs.lean`)
+        #[arg(long = "lean-file")]
+        lean_file: Option<String>,
+        /// Declare owned Lean 4 identifier(s) (`lean_decls`) on this card (repeatable)
+        #[arg(long = "lean-decl")]
+        lean_decls: Vec<String>,
         /// Remove the specified links instead of adding them
         #[arg(long)]
         unlink: bool,
@@ -1183,11 +1190,15 @@ async fn main() -> Result<()> {
                 }
             }
 
+            let lean_advisories = crate::lean::collect_workspace_lean_advisories(&ws);
             for w in &katex_warnings {
                 eprintln!("[WARN] {w}");
             }
             for w in &stale_warnings {
                 eprintln!("[WARN] {w}");
+            }
+            for adv in &lean_advisories {
+                eprintln!("[WARN] {}: [{}] {}", adv.card, adv.code, adv.message);
             }
 
             if total_errors > 0 {
@@ -1199,7 +1210,8 @@ async fn main() -> Result<()> {
                     katex_warnings.len()
                 );
             }
-            let total_warnings = katex_warnings.len() + stale_warnings.len();
+            let total_warnings =
+                katex_warnings.len() + stale_warnings.len() + lean_advisories.len();
             if total_warnings > 0 {
                 println!(
                     "OK: all threads, schemas, references, and DAG checks passed ({total_warnings} warning(s))."
@@ -1809,6 +1821,8 @@ async fn main() -> Result<()> {
             targets,
             sources,
             conventions,
+            lean_file,
+            lean_decls,
             unlink,
         } => {
             let root = resolve_root(cli.root)?;
@@ -1828,6 +1842,14 @@ async fn main() -> Result<()> {
             }
             for c in conventions {
                 update_claim_link(&root, &thread, &claim, "conventions", &c, add)?;
+                ops += 1;
+            }
+            if let Some(lf) = lean_file {
+                update_claim_link(&root, &thread, &claim, "lean_file", &lf, add)?;
+                ops += 1;
+            }
+            for ld in lean_decls {
+                update_claim_link(&root, &thread, &claim, "lean_decls", &ld, add)?;
                 ops += 1;
             }
             if ops == 0 {

@@ -595,6 +595,14 @@ pub struct ClaimFrontmatter {
     pub proof_file: Option<String>,
     #[serde(default)]
     pub pdf_file: Option<String>,
+    /// Optional bound Lean 4 file relative to the thread dir (for `Definition` / helper cards
+    /// without a `formal_proof` check; excluded from `merkle_hash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lean_file: Option<String>,
+    /// Optional Lean 4 declarations owned by this card (covering definitions and helper lemmas;
+    /// excluded from `merkle_hash`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lean_decls: Vec<String>,
     #[serde(default)]
     pub checks: Vec<CheckSpec>,
 }
@@ -674,6 +682,10 @@ pub struct CheckReceipt {
     pub lean_axioms: Option<Vec<String>>,
     #[serde(default)]
     pub lean_signature: Option<String>,
+    /// Workspace-relative path -> SHA-256 of transitive local Lean imports hashed into
+    /// `file_hash` during `formal_proof` runs (empty for standalone `.lean` files and non-Lean checks).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lean_import_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2023,6 +2035,7 @@ mod tests {
             stderr_tail: err.into(),
             lean_axioms: None,
             lean_signature: None,
+            lean_import_hashes: BTreeMap::new(),
         };
 
         // 1. Legacy failing receipt (no check_failure_history yet) is backfilled when overwritten by PASS.

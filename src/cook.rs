@@ -174,6 +174,12 @@ pub async fn detect_card_integrity_drift_between(
                     if old_fm.proof_file != now_fm.proof_file {
                         reasons.push("Declared `proof_file` changed".into());
                     }
+                    if old_fm.lean_file.is_some() && old_fm.lean_file != now_fm.lean_file {
+                        reasons.push("Pre-existing `lean_file` binding changed".into());
+                    }
+                    if !old_fm.lean_decls.is_empty() && old_fm.lean_decls != now_fm.lean_decls {
+                        reasons.push("Pre-existing `lean_decls` ownership changed".into());
+                    }
                     let now_checks: BTreeMap<&str, &CheckSpec> =
                         now_fm.checks.iter().map(|c| (c.id.as_str(), c)).collect();
                     for old_chk in &old_fm.checks {
@@ -353,7 +359,16 @@ pub async fn detect_card_integrity_drift_between(
             }
             let in_checks_or_formal =
                 |p: &str| p.starts_with(&checks_prefix) || p.starts_with(&formal_prefix);
+            let is_lean_cfg = |p: &str| {
+                matches!(p, "lakefile.toml" | "lakefile.lean" | "lean-toolchain")
+                    || p == format!("threads/{thread}/lakefile.toml")
+                    || p == format!("threads/{thread}/lakefile.lean")
+                    || p == format!("threads/{thread}/lean-toolchain")
+            };
             let is_added = status.starts_with('A');
+            if is_lean_cfg(path1) || is_lean_cfg(primary) {
+                reasons.push(format!("Lean/Lake configuration `{primary}` was modified"));
+            }
             if in_checks_or_formal(path1) || in_checks_or_formal(primary) {
                 if !is_added {
                     reasons.push(format!(
@@ -364,6 +379,10 @@ pub async fn detect_card_integrity_drift_between(
                         "New helper/script `{primary}` was added alongside pre-existing checks"
                     ));
                 }
+            } else if !is_added && (path1.ends_with(".lean") || primary.ends_with(".lean")) {
+                reasons.push(format!(
+                    "Pre-existing shared Lean file `{path1}` was modified or removed"
+                ));
             }
         }
     }
@@ -1050,6 +1069,40 @@ async fn stage_and_commit_worker_changes(
                 let rel = format!("threads/{thread}/{}", c.path.trim_start_matches("./"));
                 if !preexisting_own_rels.contains(&rel) {
                     protected_set.insert(rel);
+                }
+                if c.kind == CheckKind::FormalProof
+                    && let Ok(abs) = crate::workspace::safe_join(&td.dir, &c.path)
+                {
+                    let closure = crate::lean::resolve_local_lean_imports(
+                        &fallback_ws.root,
+                        &td.dir,
+                        &abs,
+                        c.module.as_deref(),
+                    );
+                    for imp_rel in closure.imports.keys() {
+                        if !preexisting_own_rels.contains(imp_rel) {
+                            protected_set.insert(imp_rel.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(lf) = other_doc.frontmatter.lean_file.as_deref() {
+                let rel = format!("threads/{thread}/{}", lf.trim_start_matches("./"));
+                if !preexisting_own_rels.contains(&rel) {
+                    protected_set.insert(rel);
+                }
+                if let Ok(abs) = crate::workspace::safe_join(&td.dir, lf) {
+                    let closure = crate::lean::resolve_local_lean_imports(
+                        &fallback_ws.root,
+                        &td.dir,
+                        &abs,
+                        None,
+                    );
+                    for imp_rel in closure.imports.keys() {
+                        if !preexisting_own_rels.contains(imp_rel) {
+                            protected_set.insert(imp_rel.clone());
+                        }
+                    }
                 }
             }
             if let Some(pf) = other_doc.frontmatter.proof_file.as_deref() {
@@ -4303,6 +4356,7 @@ mod tests {
             stderr_tail: err.into(),
             lean_axioms: None,
             lean_signature: None,
+            lean_import_hashes: BTreeMap::new(),
         };
 
         // Base commit has a legacy failing receipt (checks["cx"].passed = false, empty history).

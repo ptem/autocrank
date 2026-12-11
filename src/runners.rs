@@ -1,4 +1,8 @@
-use crate::merkle::{compute_card_statement_hash, evaluate_workspace, sha256_file};
+use crate::lean::{
+    compute_check_file_hash_and_imports, resolve_lean_workdir, resolve_local_lean_imports,
+    strip_lean_comments,
+};
+use crate::merkle::{compute_card_statement_hash, evaluate_workspace};
 use crate::model::*;
 use crate::workspace::{Workspace, git_head_if_card_cone_clean, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
@@ -70,70 +74,6 @@ fn module_matches_check_path(module: &str, check_path: &Path) -> bool {
         }
     }
     true
-}
-
-/// Strip Lean `-- ...` line comments and nested `/- ... -/` block comments (preserving string
-/// literals) so explanatory comments mentioning `skipKernelTC` do not trigger false positives.
-fn strip_lean_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
-    let mut block_depth = 0usize;
-    let mut in_str = false;
-    while i < bytes.len() {
-        if block_depth > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-                block_depth += 1;
-                i += 2;
-            } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-                out.push(' ');
-            } else {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if in_str {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i] as char);
-                out.push(bytes[i + 1] as char);
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_str = false;
-            }
-            let ch = src[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 fn strip_toml_comments(src: &str) -> String {
@@ -233,11 +173,13 @@ fn collect_local_lean_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize
 fn scan_lean_sources_for_bypass(
     check_path: &Path,
     workdir: &Path,
+    extra_import_paths: &[PathBuf],
     fresh_checker: bool,
     is_module_mode: bool,
 ) -> Option<String> {
     let enforce_kernel_tc = !fresh_checker;
     let mut files_to_scan: Vec<PathBuf> = vec![check_path.to_path_buf()];
+    files_to_scan.extend(extra_import_paths.iter().cloned());
     let has_lakefile =
         workdir.join("lakefile.toml").is_file() || workdir.join("lakefile.lean").is_file();
     if is_module_mode || has_lakefile {
@@ -442,7 +384,8 @@ pub async fn execute_bound_check(
     if !check_path.is_file() {
         bail!("check file not found: {}", check_path.display());
     }
-    let file_hash = sha256_file(&check_path).unwrap_or_default();
+    let (file_hash, lean_import_hashes) =
+        compute_check_file_hash_and_imports(&ws.root, &thread.dir, spec).unwrap_or_default();
 
     let t0 = Instant::now();
     let (passed, exit_code, stdout, stderr, lean_axioms, lean_sig) = match spec.kind {
@@ -491,6 +434,7 @@ pub async fn execute_bound_check(
         stderr_tail: tail_string(&stderr, 2000),
         lean_axioms,
         lean_signature: lean_sig,
+        lean_import_hashes,
     })
 }
 
@@ -575,19 +519,14 @@ async fn run_lean_formal_check(
         .split_first()
         .ok_or_else(|| anyhow!("empty Lean runner command"))?;
 
-    let workdir = if thread.dir.join("lakefile.lean").is_file()
-        || thread.dir.join("lakefile.toml").is_file()
-    {
-        thread.dir.clone()
-    } else if ws.root.join("lakefile.lean").is_file() || ws.root.join("lakefile.toml").is_file() {
-        ws.root.clone()
-    } else {
-        check_path.parent().unwrap_or(&thread.dir).to_path_buf()
-    };
+    let workdir = resolve_lean_workdir(&ws.root, &thread.dir, check_path);
+    let import_closure =
+        resolve_local_lean_imports(&ws.root, &thread.dir, check_path, spec.module.as_deref());
 
     if let Some(bypass_reason) = scan_lean_sources_for_bypass(
         check_path,
         &workdir,
+        &import_closure.import_paths,
         spec.fresh_checker,
         spec.module.is_some(),
     ) {

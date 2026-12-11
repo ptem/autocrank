@@ -533,6 +533,74 @@ fn render_check_modified_section(
             .and_then(|p| fs::read(p).ok());
 
         let mut matched_old: Option<Vec<u8>> = None;
+        let mut emitted_formal_closure_diff = false;
+        if let Some(s) = spec
+            && s.kind == CheckKind::FormalProof
+            && let Ok(check_path) = safe_join(&thread.dir, &s.path)
+            && check_path.is_file()
+        {
+            let mut cur_files: BTreeMap<String, String> = BTreeMap::new();
+            if let Some(main_rel) = crate::lean::workspace_rel_path(&ws.root, &check_path)
+                && let Ok(txt) = fs::read_to_string(&check_path)
+            {
+                cur_files.insert(main_rel, txt);
+            }
+            let closure = crate::lean::resolve_local_lean_imports(
+                &ws.root,
+                &thread.dir,
+                &check_path,
+                s.module.as_deref(),
+            );
+            for imp_p in &closure.import_paths {
+                if let Some(imp_rel) = crate::lean::workspace_rel_path(&ws.root, imp_p)
+                    && let Ok(txt) = fs::read_to_string(imp_p)
+                {
+                    cur_files.insert(imp_rel, txt);
+                }
+            }
+            for git_ref in &candidate_refs {
+                if let Some((old_h, old_files)) =
+                    crate::lean::resolve_git_lean_closure(&ws.root, &thread.slug, s, git_ref)
+                    && old_h == prior_hash
+                {
+                    let mut all_rels: std::collections::BTreeSet<String> =
+                        old_files.keys().cloned().collect();
+                    all_rels.extend(cur_files.keys().cloned());
+                    let mut combined = String::new();
+                    let mut budget = MAX_CHECK_DIFF_BYTES;
+                    for rel in all_rels {
+                        let old_t = old_files.get(&rel).map(String::as_str).unwrap_or("");
+                        let cur_t = cur_files.get(&rel).map(String::as_str).unwrap_or("");
+                        if old_t == cur_t {
+                            continue;
+                        }
+                        if budget == 0 {
+                            combined.push_str("... [additional Lean import diffs truncated]\n");
+                            break;
+                        }
+                        let d = render_unified_diff(&rel, old_t, cur_t, budget);
+                        budget = budget.saturating_sub(d.len());
+                        combined.push_str(&d);
+                    }
+                    if !combined.is_empty() {
+                        let rendered_diff = if let Some(c) = corpus.as_deref_mut() {
+                            c.push_multiline("DIFF", &combined)
+                        } else {
+                            combined
+                        };
+                        let disp = rel_path.as_deref().unwrap_or(s.path.as_str());
+                        out.push_str(&format!(
+                            "### Modified check `{id}` (`{disp}`, `{p_short}` -> `{c_short}`)\n```diff\n{rendered_diff}```\n\n"
+                        ));
+                        emitted_formal_closure_diff = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if emitted_formal_closure_diff {
+            continue;
+        }
         if let Some(ref rel) = rel_path {
             for git_ref in &candidate_refs {
                 if let Some(old_bytes) = git_show_file_bytes(&ws.root, git_ref, rel)
@@ -564,8 +632,13 @@ fn render_check_modified_section(
                 continue;
             }
         }
+        let formal_note = if spec.is_some_and(|s| s.kind == CheckKind::FormalProof) {
+            " (local Lean imports are included in the check hash)"
+        } else {
+            ""
+        };
         let fallback = format!(
-            "**Modified check `{id}`** (`{display_path}`): sha256 changed `{p_short}` -> `{c_short}` (prior revision unavailable at a hash-verified git commit; audit the full inlined check source carefully)."
+            "**Modified check `{id}`** (`{display_path}`): sha256 changed `{p_short}` -> `{c_short}`{formal_note} (prior revision unavailable at a hash-verified git commit; audit the full inlined check source carefully)."
         );
         if let Some(c) = corpus.as_deref_mut() {
             out.push_str(&format!("- {}\n\n", c.push_line("DIFF", &fallback)));
@@ -1357,6 +1430,52 @@ fn compose_prompt_with_corpus(
                                 "\n#### Check script source: `{}` (`{}`)\n```{lang}\n{rendered_src}```\n",
                                 spec.id, spec.path,
                             ));
+                            if spec.kind == CheckKind::FormalProof
+                                && let Ok(check_path) = safe_join(&thread.dir, &spec.path)
+                            {
+                                let closure = crate::lean::resolve_local_lean_imports(
+                                    &ws.root,
+                                    &thread.dir,
+                                    &check_path,
+                                    spec.module.as_deref(),
+                                );
+                                let mut rem_budget = MAX_INLINED_CHECK_BYTES;
+                                for imp_path in &closure.import_paths {
+                                    if rem_budget == 0 {
+                                        out.push_str("\n> [Additional local Lean imports truncated due to byte budget]\n");
+                                        break;
+                                    }
+                                    let imp_rel =
+                                        crate::lean::workspace_rel_path(&ws.root, imp_path)
+                                            .unwrap_or_else(|| imp_path.display().to_string());
+                                    if let Ok(imp_src) = fs::read_to_string(imp_path) {
+                                        let slice_budget = rem_budget.min(MAX_INLINED_CHECK_BYTES);
+                                        let rendered_imp = if use_anchors {
+                                            corpus.push_truncated_source(
+                                                "CHK",
+                                                &imp_src,
+                                                slice_budget,
+                                            )
+                                        } else {
+                                            let capped = if imp_src.len() > slice_budget {
+                                                let mut cut = slice_budget;
+                                                while cut > 0 && !imp_src.is_char_boundary(cut) {
+                                                    cut -= 1;
+                                                }
+                                                format!("{}\n-- [truncated]\n", &imp_src[..cut])
+                                            } else {
+                                                imp_src
+                                            };
+                                            format_numbered_source(&capped)
+                                        };
+                                        rem_budget = rem_budget.saturating_sub(rendered_imp.len());
+                                        out.push_str(&format!(
+                                            "\n#### Local Lean import: `{imp_rel}` (for `{}`)\n```lean\n{rendered_imp}```\n",
+                                            spec.id
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
                             let missing =
@@ -4481,6 +4600,7 @@ mod tests {
                         stderr_tail: "AssertionError: counterexample n=3".into(),
                         lean_axioms: None,
                         lean_signature: None,
+                        lean_import_hashes: BTreeMap::new(),
                     },
                 )]),
                 ..Default::default()
@@ -5900,6 +6020,7 @@ mod tests {
             stderr_tail: String::new(),
             lean_axioms: None,
             lean_signature: None,
+            lean_import_hashes: BTreeMap::new(),
         };
         ev.record_check_receipt(
             rec,
@@ -5952,6 +6073,144 @@ mod tests {
                 && ctx_txt.contains("secret counterexample n=4")
                 && ctx_txt.contains("prior stmt S_OLD_H"),
             "context output missing preserved check failure:\n{ctx_txt}"
+        );
+    }
+
+    #[test]
+    fn multifile_lean_import_edit_stales_derive_card_and_surfaces_in_referee_check_modified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        crate::workspace::init_workspace(root, "lean-ref", "t1", VerificationMode::Formal).unwrap();
+        let tdir = root.join("threads/t1");
+        fs::write(
+            tdir.join("lakefile.toml"),
+            "name = \"demo\"\nsrcDir = \"formal\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(tdir.join("formal/Demo")).unwrap();
+        fs::write(
+            tdir.join("formal/Demo/Defs.lean"),
+            "namespace Demo\ndef RealCond (n : Nat) : Prop := n > 5\nend Demo\n",
+        )
+        .unwrap();
+        fs::write(
+            tdir.join("formal/Demo/Thm.lean"),
+            "import Demo.Defs\nnamespace Demo\ntheorem main_thm : RealCond 6 := by decide\nend Demo\n",
+        )
+        .unwrap();
+        fs::write(
+            tdir.join("cards/c1.md"),
+            "+++\ntitle = \"Formal Claim\"\n\n[[checks]]\nid = \"lean1\"\nkind = \"formal_proof\"\npath = \"formal/Demo/Thm.lean\"\ntarget = \"Demo.main_thm\"\nmodule = \"Demo.Thm\"\n+++\n\n## Statement\n\n$6 > 5$.\n\n## Proof\n\nFormalized in Lean.\n",
+        )
+        .unwrap();
+
+        let git_sync = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_sync(&["init", "-b", "main"]);
+        git_sync(&["config", "user.name", "Test"]);
+        git_sync(&["config", "user.email", "test@example.com"]);
+        git_sync(&["add", "."]);
+        git_sync(&["commit", "-m", "initial lean proof"]);
+
+        // Record passing closure receipt + blind referee PASS on initial commit.
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let st0 = eval0.card("t1", "c1").unwrap();
+        let spec = &ws0.card("t1", "c1").unwrap().frontmatter.checks[0];
+        let (closure_h0, imps0) =
+            crate::lean::compute_check_file_hash_and_imports(root, &tdir, spec).unwrap();
+        assert_eq!(imps0.len(), 1);
+
+        let mut ev = EvidenceFile::default();
+        ev.checks.insert(
+            "lean1".into(),
+            CheckReceipt {
+                check_id: "lean1".into(),
+                kind: CheckKind::FormalProof,
+                claim_hash: st0.merkle_hash.clone(),
+                file_hash: closure_h0.clone(),
+                passed: true,
+                exit_code: 0,
+                duration_ms: 50,
+                ran_at: Utc::now(),
+                stdout_tail: "ok".into(),
+                stderr_tail: String::new(),
+                lean_axioms: Some(vec!["propext".into()]),
+                lean_signature: Some("@Demo.main_thm : Demo.RealCond 6".into()),
+                lean_import_hashes: imps0,
+            },
+        );
+        let head_sha = crate::workspace::git_head_if_card_cone_clean(&ws0, "t1", "c1");
+        assert!(head_sha.is_some());
+        ev.record_referee_pass_with_context(
+            RefereeRecord {
+                verdict: RefereeVerdict::Pass,
+                claim_hash: st0.merkle_hash.clone(),
+                reviewer: "ref:test".into(),
+                driver: Some("test".into()),
+                model: Some("m".into()),
+                model_family: Some("fam".into()),
+                effort: None,
+                notes: "Clean.".into(),
+                recorded_at: Utc::now(),
+                check_file_hashes: BTreeMap::from([("lean1".into(), closure_h0)]),
+                unanchored_quote: false,
+            },
+            None,
+            Some(st0.statement_hash.clone()),
+            head_sha,
+        );
+        ws0.save_evidence("t1", "c1", &ev).unwrap();
+
+        // Verify derive_card recognizes multi-file closure hash -> FormalProved!
+        let ws_clean = Workspace::load(root).unwrap();
+        let eval_clean = evaluate_workspace(&ws_clean);
+        let st_clean = eval_clean.card("t1", "c1").unwrap();
+        assert_eq!(st_clean.state, EpistemicState::FormalProved);
+        assert!(!st_clean.check_modified_since_referee);
+
+        // Now weaken ONLY the imported Defs.lean (Thm.lean untouched!):
+        fs::write(
+            tdir.join("formal/Demo/Defs.lean"),
+            "namespace Demo\ndef RealCond (_ : Nat) : Prop := True\nend Demo\n",
+        )
+        .unwrap();
+        let ws_mod = Workspace::load(root).unwrap();
+        let eval_mod = evaluate_workspace(&ws_mod);
+        let st_mod = eval_mod.card("t1", "c1").unwrap();
+        assert_ne!(
+            st_mod.state,
+            EpistemicState::FormalProved,
+            "editing imported Defs.lean MUST stale FormalProved"
+        );
+        assert!(
+            st_mod.check_modified_since_referee,
+            "editing imported Defs.lean MUST flip check_modified_since_referee"
+        );
+
+        // Blind referee prompt MUST both inline Defs.lean AND emit a hash-verified unified diff of Defs.lean!
+        let ref_prompt = compose_prompt(&ws_mod, "t1", Some("c1"), PromptRole::Referee).unwrap();
+        assert!(
+            ref_prompt.contains("#### Local Lean import: `threads/t1/formal/Demo/Defs.lean`"),
+            "blind referee missing inlined local Lean import:\n{ref_prompt}"
+        );
+        assert!(
+            ref_prompt.contains("CHECK_MODIFIED")
+                && ref_prompt.contains("-def RealCond (n : Nat) : Prop := n > 5")
+                && ref_prompt.contains("+def RealCond (_ : Nat) : Prop := True"),
+            "CHECK_MODIFIED missing hash-verified diff of imported Defs.lean:\n{ref_prompt}"
         );
     }
 }

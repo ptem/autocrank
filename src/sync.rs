@@ -2874,6 +2874,7 @@ mod tests {
                     stderr_tail: String::new(),
                     lean_axioms: None,
                     lean_signature: None,
+                    lean_import_hashes: BTreeMap::new(),
                 },
             );
             ws_a0.save_evidence("main", "c1", &base_ev).unwrap();

@@ -10,6 +10,7 @@ use std::process::Command;
 #[derive(Debug, Clone)]
 pub struct ThreadData {
     pub slug: String,
+    pub ws_root: PathBuf,
     pub dir: PathBuf,
     pub config: ThreadConfig,
     pub conventions: ConventionsFile,
@@ -569,6 +570,7 @@ impl Workspace {
 
         Ok(ThreadData {
             slug: slug.to_string(),
+            ws_root: root.to_path_buf(),
             dir: dir.to_path_buf(),
             config,
             conventions,
@@ -1367,6 +1369,8 @@ pub fn create_dead_end_card(
         audited_excerpt: None,
         proof_file: None,
         pdf_file: None,
+        lean_file: None,
+        lean_decls: Vec::new(),
         checks: Vec::new(),
     };
     let app_norm = approach.replace("\r\n", "\n");
@@ -1469,6 +1473,18 @@ pub fn update_claim_link(
         .join(format!("{claim}.md"));
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let (mut fm, body) = split_frontmatter(&raw)?;
+    if field == "lean_file" {
+        if add {
+            let thread_dir = root.join("threads").join(thread);
+            safe_join(&thread_dir, val)?;
+            fm.lean_file = Some(val.to_string());
+        } else if fm.lean_file.as_deref() == Some(val) || val == "*" {
+            fm.lean_file = None;
+        }
+        let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
+        fs::write(&path, updated)?;
+        return Ok(());
+    }
     let (list, norm_val) = match field {
         "deps" | "targets" => {
             if add && field == "targets" && fm.kind != CardKind::DeadEnd {
@@ -1505,6 +1521,12 @@ pub fn update_claim_link(
             (&mut fm.sources, val.to_string())
         }
         "conventions" => (&mut fm.conventions, val.to_string()),
+        "lean_decls" => {
+            if add && !crate::lean::is_valid_lean_decl_name(val) {
+                bail!("invalid Lean declaration name `{val}`");
+            }
+            (&mut fm.lean_decls, val.to_string())
+        }
         _ => bail!("unsupported link field `{field}`"),
     };
     if add {
@@ -1914,6 +1936,9 @@ pub fn git_head_if_card_cone_clean(ws: &Workspace, thread: &str, card_id: &str) 
         paths.insert(format!("threads/{t}/thread.toml"));
         paths.insert(format!("threads/{t}/conventions.toml"));
         paths.insert(format!("threads/{t}/sources.toml"));
+        paths.insert(format!("threads/{t}/lakefile.toml"));
+        paths.insert(format!("threads/{t}/lakefile.lean"));
+        paths.insert(format!("threads/{t}/lean-toolchain"));
         paths.insert(format!("threads/{t}/cards/{c}.md"));
         paths.insert(format!("threads/{t}/checks"));
         paths.insert(format!("threads/{t}/formal"));
@@ -1930,9 +1955,33 @@ pub fn git_head_if_card_cone_clean(ws: &Workspace, thread: &str, card_id: &str) 
                 paths.insert(rel);
             }
         }
+        if let Some(ref lf) = doc.frontmatter.lean_file {
+            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, lf) {
+                paths.insert(rel);
+            }
+            if let Ok(abs) = safe_join(&td.dir, lf) {
+                let cl = crate::lean::resolve_local_lean_imports(&ws.root, &td.dir, &abs, None);
+                for imp_rel in cl.imports.keys() {
+                    paths.insert(imp_rel.clone());
+                }
+            }
+        }
         for spec in &doc.frontmatter.checks {
             if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, &spec.path) {
                 paths.insert(rel);
+            }
+            if spec.kind == CheckKind::FormalProof
+                && let Ok(abs) = safe_join(&td.dir, &spec.path)
+            {
+                let cl = crate::lean::resolve_local_lean_imports(
+                    &ws.root,
+                    &td.dir,
+                    &abs,
+                    spec.module.as_deref(),
+                );
+                for imp_rel in cl.imports.keys() {
+                    paths.insert(imp_rel.clone());
+                }
             }
         }
         let mut ex_queue: Vec<(String, String)> = Vec::new();
@@ -2643,6 +2692,8 @@ pub fn create_card_from_excerpt(
         audited_excerpt: Some(canonical_ae.clone()),
         proof_file: None,
         pdf_file: None,
+        lean_file: None,
+        lean_decls: Vec::new(),
         checks: Vec::new(),
     };
 
@@ -3888,6 +3939,7 @@ Actual notes section.
                 stderr_tail: "stderr: check exited with 1".into(),
                 lean_axioms: Some(vec!["propext".into()]),
                 lean_signature: Some("theorem top : True".into()),
+                lean_import_hashes: BTreeMap::new(),
             },
         );
         ws0.save_evidence("t1", "top-thm", &ev).unwrap();

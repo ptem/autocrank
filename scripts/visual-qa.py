@@ -515,6 +515,7 @@ def main() -> int:
         ("workbench-abstain", "/t/spectral-gap/c/small-prime-constant", None, None),
         ("workbench-audited", "/t/spectral-gap/c/flattening-lemma", None, None),
         ("workbench-stale", "/t/spectral-gap/c/quasirandom-multiplicity", None, None),
+        ("workbench-lean", "/t/spectral-gap/c/quasirandom-multiplicity", "document.querySelector('[data-mode-btn=\"lean\"]')?.click()", "document.getElementById('split-ws')?.getAttribute('data-view-mode') === 'lean'"),
         ("workbench-frontier", "/t/spectral-gap?filter=frontier", None, None),
         ("workbench-dead-end", "/t/spectral-gap/c/dead-naive-girth-trace", None, None),
         ("graph", "/t/spectral-gap/graph", None, None),
@@ -628,6 +629,7 @@ def main() -> int:
             "workbench-abstain",
             "workbench-audited",
             "workbench-stale",
+            "workbench-lean",
             "workbench-frontier",
             "graph",
             "graph-sources",
@@ -1130,6 +1132,75 @@ def main() -> int:
                 print(f"[FAIL] workbench-zero-reload-nav          -> nav1={wb_nav1!r} back={wb_back!r}")
             else:
                 print(f"[PASS] workbench-zero-reload-nav          -> 0 reloads, right rail {wb_nav1['rightW']}px preserved, popstate ok")
+
+            # Verify side-by-side Workbench Lean pane + right-rail Inspect Lean + soft-nav fallback to non-Lean card
+            navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/quasirandom-multiplicity")
+            lean_res = cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": """(() => {
+                      window.__leanNavToken = 'lean-alive-1';
+                      document.querySelector('.lean-inspect-btn')?.click();
+                      const ws = document.getElementById('split-ws');
+                      const prev = document.querySelector('.ws-preview-col');
+                      const lean = document.querySelector('.ws-lean-col');
+                      const ed = document.querySelector('.ws-editor-col');
+                      const pr = prev ? prev.getBoundingClientRect() : null;
+                      const lr = lean ? lean.getBoundingClientRect() : null;
+                      return {
+                        mode: ws?.getAttribute('data-view-mode') || '',
+                        prevW: pr ? Math.round(pr.width) : 0,
+                        leanW: lr ? Math.round(lr.width) : 0,
+                        edHidden: !ed || getComputedStyle(ed).display === 'none',
+                        targetLines: document.querySelectorAll('.ws-lean-col .lean-line.is-target').length,
+                        katexErrsInLean: document.querySelectorAll('.ws-lean-col .katex-error, .ws-lean-col .katex').length,
+                      };
+                    })()""",
+                    "returnByValue": True,
+                },
+            ).get("result", {}).get("value", {})
+            cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": "document.querySelector('.left-rail a.scard[data-card-key=\"spectral-gap/flattening-lemma\"]')?.click()",
+                },
+            )
+            wait_until(cdp, "location.pathname === '/t/spectral-gap/c/flattening-lemma' && document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key') === 'spectral-gap/flattening-lemma'")
+            lean_fallback = cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": """(() => {
+                      const ws = document.getElementById('split-ws');
+                      const ed = document.querySelector('.ws-editor-col');
+                      const prev = document.querySelector('.ws-preview-col');
+                      return {
+                        token: window.__leanNavToken,
+                        mode: ws?.getAttribute('data-view-mode') || '',
+                        hasLeanBtn: !!document.querySelector('[data-mode-btn="lean"]'),
+                        edW: ed ? Math.round(ed.getBoundingClientRect().width) : 0,
+                        prevW: prev ? Math.round(prev.getBoundingClientRect().width) : 0,
+                      };
+                    })()""",
+                    "returnByValue": True,
+                },
+            ).get("result", {}).get("value", {})
+            if (
+                lean_res.get("mode") != "lean"
+                or lean_res.get("prevW", 0) < 200
+                or lean_res.get("leanW", 0) < 200
+                or not lean_res.get("edHidden")
+                or lean_res.get("targetLines", 0) < 1
+                or lean_res.get("katexErrsInLean", 1) != 0
+                or lean_fallback.get("token") != "lean-alive-1"
+                or lean_fallback.get("mode") == "lean"
+                or lean_fallback.get("hasLeanBtn")
+                or lean_fallback.get("edW", 0) < 200
+                or lean_fallback.get("prevW", 0) < 200
+            ):
+                failures.append(f"workbench-lean-pane: lean={lean_res!r} fallback={lean_fallback!r}")
+                print(f"[FAIL] workbench-lean-pane                -> lean={lean_res!r} fallback={lean_fallback!r}")
+            else:
+                print(f"[PASS] workbench-lean-pane                -> side-by-side {lean_res['prevW']}px|{lean_res['leanW']}px, {lean_res['targetLines']} target line(s), soft-nav fallback={lean_fallback['mode']}")
 
             # Verify clicking card center/title (including dimmed cards) selects without navigating,
             # while clicking the corner open link (`a.cb-open-link`) navigates directly to Workbench

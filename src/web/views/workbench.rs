@@ -12,6 +12,7 @@ use crate::merkle::{
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{ThreadData, Workspace};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(serde::Serialize)]
 pub struct ClaimPanes {
@@ -287,13 +288,299 @@ pub fn render_claim_panes(
         )
     };
 
-    let view_toggle = if mode.is_static_export() {
+    let bound_lean_files = crate::lean::card_bound_lean_files(ws, &td.slug, cid_raw);
+    let has_lean_pane = !bound_lean_files.is_empty();
+    let mut lean_file_idx_by_canon: BTreeMap<std::path::PathBuf, usize> = BTreeMap::new();
+    let mut lean_target_line_by_check: BTreeMap<String, usize> = BTreeMap::new();
+    let lean_col = if has_lean_pane {
+        const MAX_LEAN_VIEW_BYTES: usize = 256 * 1024;
+        let decl_index = crate::lean::LeanDeclIndex::build(ws);
+        let advisories =
+            crate::lean::collect_card_lean_advisories(ws, &decl_index, &td.slug, cid_raw);
+        let mut file_opts = String::new();
+        let mut panels_html = String::new();
+        let mut any_target_line = false;
+
+        for (idx, (rel_path, abs_path, mod_opt)) in bound_lean_files.iter().enumerate() {
+            let canon_key = abs_path.canonicalize().unwrap_or_else(|_| abs_path.clone());
+            lean_file_idx_by_canon.insert(canon_key.clone(), idx);
+            file_opts.push_str(&format!(
+                r#"<option value="{idx}">{p}</option>"#,
+                p = escape_html(rel_path)
+            ));
+
+            let raw_opt = std::fs::read_to_string(abs_path).ok();
+            let decls = raw_opt
+                .as_deref()
+                .map(crate::lean::extract_lean_declarations)
+                .unwrap_or_default();
+
+            // Collect targets/decls tied to this file from FormalProof checks + frontmatter.lean_decls
+            let mut file_targets: Vec<(String, Option<usize>)> = Vec::new();
+            let mut seen_t: BTreeSet<String> = BTreeSet::new();
+            let mut matching_checks: Vec<&CheckSpec> = Vec::new();
+            for ch in &doc.frontmatter.checks {
+                if ch.kind == CheckKind::FormalProof
+                    && let Ok(p) = crate::workspace::safe_join(&td.dir, &ch.path)
+                    && p.canonicalize().unwrap_or(p) == canon_key
+                {
+                    matching_checks.push(ch);
+                    if let Some(ref t) = ch.target {
+                        let ln = crate::lean::find_decl_line(&decls, t);
+                        if let Some(l) = ln {
+                            lean_target_line_by_check.insert(ch.id.clone(), l);
+                        }
+                        if seen_t.insert(t.clone()) {
+                            file_targets.push((t.clone(), ln));
+                        }
+                    }
+                }
+            }
+            let is_primary_lean_file = doc
+                .frontmatter
+                .lean_file
+                .as_deref()
+                .and_then(|lf| crate::workspace::safe_join(&td.dir, lf).ok())
+                .is_some_and(|p| p.canonicalize().unwrap_or(p) == canon_key)
+                || idx == 0;
+            if is_primary_lean_file {
+                for ld in &doc.frontmatter.lean_decls {
+                    if seen_t.insert(ld.clone()) {
+                        let ln = crate::lean::find_decl_line(&decls, ld);
+                        file_targets.push((ld.clone(), ln));
+                    }
+                }
+            }
+
+            let target_lines: BTreeSet<usize> =
+                file_targets.iter().filter_map(|(_, l)| *l).collect();
+            let first_target_line = file_targets.iter().find_map(|(_, l)| *l).unwrap_or(0);
+            if first_target_line > 0 {
+                any_target_line = true;
+            }
+
+            let mut meta_parts: Vec<String> = Vec::new();
+            for (t_name, ln_opt) in &file_targets {
+                if let Some(ln) = ln_opt {
+                    meta_parts.push(format!(
+                        r#"<button type="button" class="btn-link" onclick="jumpToLeanLine({idx}, {ln})"><code>{t}</code> (L{ln})</button>"#,
+                        t = escape_html(t_name),
+                    ));
+                } else {
+                    meta_parts.push(format!(r#"<code>{}</code>"#, escape_html(t_name)));
+                }
+            }
+            for ch in &matching_checks {
+                let rec = ev.and_then(|e| e.checks.get(&ch.id));
+                let (cls, lbl) = match rec {
+                    None => ("muted", "Unrun"),
+                    Some(r) if !is_check_receipt_current_for_state(td, ch, r, st) => (
+                        "warning",
+                        if r.passed {
+                            "Stale (pass)"
+                        } else {
+                            "Stale (fail)"
+                        },
+                    ),
+                    Some(r) if r.passed => ("success", "PASS"),
+                    Some(_) => ("error", "FAIL"),
+                };
+                let ax_tag = rec
+                    .and_then(|r| r.lean_axioms.as_ref())
+                    .map(|ax| {
+                        let non_std = ax.iter().any(|a| {
+                            !matches!(a.as_str(), "propext" | "Classical.choice" | "Quot.sound")
+                        });
+                        if non_std {
+                            format!(
+                                r#" · <span class="t-err">axioms: {}</span>"#,
+                                escape_html(&ax.join(", "))
+                            )
+                        } else {
+                            " · 0 custom axioms".to_string()
+                        }
+                    })
+                    .unwrap_or_default();
+                meta_parts.push(format!(
+                    r#"<span class="rr-status-inline {cls}"><span class="rr-dot {cls}"></span>{lbl}</span>{ax_tag}"#
+                ));
+            }
+            let meta_strip = if meta_parts.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#"<div class="lean-meta-strip">{}</div>"#,
+                    meta_parts.join(r#"<span class="meta-sep">|</span>"#)
+                )
+            };
+
+            let closure = crate::lean::resolve_local_lean_imports(
+                &ws.root,
+                &td.dir,
+                abs_path,
+                mod_opt.as_deref(),
+            );
+            let show_advisories = idx == 0 && !advisories.is_empty();
+            let imports_bar = if !closure.imports.is_empty() || show_advisories {
+                let mut list_items = String::new();
+                for imp_rel in closure.imports.keys() {
+                    let owners_html = decl_index
+                        .by_file
+                        .get(imp_rel)
+                        .map(|rows| {
+                            let mut seen_cards: BTreeSet<(String, String)> = BTreeSet::new();
+                            let mut links = Vec::new();
+                            for (_, owner) in rows {
+                                if seen_cards.insert((owner.thread.clone(), owner.card_id.clone()))
+                                {
+                                    links.push(format!(
+                                        r#"<a href="/t/{ot}/c/{oc}">{ot}/{oc}</a>"#,
+                                        ot = escape_html(&owner.thread),
+                                        oc = escape_html(&owner.card_id),
+                                    ));
+                                }
+                            }
+                            if links.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" &rarr; {}", links.join(", "))
+                            }
+                        })
+                        .unwrap_or_default();
+                    list_items.push_str(&format!(
+                        r#"<li><code>{}</code>{owners_html}</li>"#,
+                        escape_html(imp_rel)
+                    ));
+                }
+                if closure.truncated {
+                    list_items
+                        .push_str(r#"<li class="t-warn">Import scan reached 256-file cap.</li>"#);
+                }
+                if show_advisories {
+                    for adv in &advisories {
+                        list_items.push_str(&format!(
+                            r#"<li class="t-warn"><strong>{}</strong>: {}</li>"#,
+                            escape_html(adv.code),
+                            escape_html(&adv.message),
+                        ));
+                    }
+                }
+                let mut sum_parts = Vec::new();
+                if !closure.imports.is_empty() {
+                    sum_parts.push(format!("Local imports ({})", closure.imports.len()));
+                }
+                if show_advisories {
+                    sum_parts.push(format!("{} advisory", advisories.len()));
+                }
+                format!(
+                    r#"<details class="lean-imports-bar"><summary>{}</summary><ul class="lean-imports-list">{list_items}</ul></details>"#,
+                    sum_parts.join(" &middot; ")
+                )
+            } else {
+                String::new()
+            };
+
+            let code_html = match raw_opt {
+                None => format!(
+                    r#"<div class="small t-err" style="padding:14px">Bound Lean file <code>{}</code> was not found on disk.</div>"#,
+                    escape_html(rel_path)
+                ),
+                Some(raw) => {
+                    let (shown, truncated) = if raw.len() > MAX_LEAN_VIEW_BYTES {
+                        let mut cut = MAX_LEAN_VIEW_BYTES;
+                        while cut > 0 && !raw.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        (&raw[..cut], true)
+                    } else {
+                        (raw.as_str(), false)
+                    };
+                    let mut lines_buf = String::with_capacity(shown.len() + 512);
+                    for (z, line) in shown.lines().enumerate() {
+                        let lno = z + 1;
+                        let tgt_cls = if target_lines.contains(&lno) {
+                            " is-target"
+                        } else {
+                            ""
+                        };
+                        lines_buf.push_str(&format!(
+                            r#"<span class="lean-line{tgt_cls}" data-lean-line="{lno}"><span class="lean-ln">{lno}</span>{}</span>"#,
+                            escape_html(line)
+                        ));
+                        lines_buf.push('\n');
+                    }
+                    let trunc_note = if truncated {
+                        r#"<div class="small muted" style="padding:8px 14px">Display capped at 256 KB (full file is still verified on disk).</div>"#
+                    } else {
+                        ""
+                    };
+                    format!(r#"<pre class="lean-code"><code>{lines_buf}</code></pre>{trunc_note}"#)
+                }
+            };
+
+            let hidden_attr = if idx == 0 { "" } else { " hidden" };
+            panels_html.push_str(&format!(
+                r#"<div class="lean-file-panel" data-lean-file-idx="{idx}" data-target-line="{first_target_line}"{hidden_attr}>
+  {meta_strip}{imports_bar}
+  <div class="lean-code-wrap">{code_html}</div>
+</div>"#
+            ));
+        }
+
+        let header_left = if bound_lean_files.len() > 1 {
+            format!(
+                r#"<select id="wb-lean-file-sel" class="lean-file-sel" aria-label="Bound Lean file" onchange="selectLeanFile(this.value)">{file_opts}</select>"#
+            )
+        } else {
+            format!(r#"<code>{}</code>"#, escape_html(&bound_lean_files[0].0))
+        };
+        let jump_btn = if any_target_line {
+            r#"<button type="button" class="rr-btn-compact" onclick="jumpToLeanTarget()">Jump to target</button>"#
+        } else {
+            ""
+        };
+        format!(
+            r#"<div class="ws-lean-col">
+  <div class="col-bar">
+    <span>{header_left}</span>
+    {jump_btn}
+  </div>
+  {panels_html}
+</div>"#
+        )
+    } else {
         String::new()
+    };
+
+    let lean_mode_btn = if has_lean_pane {
+        if mode.is_read_only() {
+            r#"
+    <button type="button" data-mode-btn="lean" onclick="setViewMode('lean', false)">Lean</button>"#
+        } else {
+            r#"
+    <button type="button" data-mode-btn="lean" onclick="setViewMode('lean')">Lean</button>"#
+        }
+    } else {
+        ""
+    };
+
+    let view_toggle = if mode.is_static_export() {
+        if has_lean_pane {
+            format!(
+                r##"<div class="head-controls">
+  <div class="seg" aria-label="View mode">
+    <button type="button" data-mode-btn="preview" class="active" onclick="setViewMode('preview', false)">Preview</button>{lean_mode_btn}
+  </div>
+</div>"##
+            )
+        } else {
+            String::new()
+        }
     } else if mode.is_read_only() {
         format!(
             r##"<div class="head-controls">
   <div class="seg" aria-label="View mode">
-    <button type="button" data-mode-btn="preview" class="active" onclick="setViewMode('preview', false)">Preview</button>
+    <button type="button" data-mode-btn="preview" class="active" onclick="setViewMode('preview', false)">Preview</button>{lean_mode_btn}
     <button type="button" data-mode-btn="diff" onclick="setViewMode('diff', false)" hx-get="/t/{slug}/c/{cid}/diff" hx-target="#claim-diff-body" hx-swap="innerHTML">Diff</button>
   </div>
 </div>"##
@@ -304,7 +591,7 @@ pub fn render_claim_panes(
   <div class="seg" aria-label="Editor layout">
     <button type="button" data-mode-btn="split" class="active" onclick="setViewMode('split')">Split</button>
     <button type="button" data-mode-btn="preview" onclick="setViewMode('preview')">Preview</button>
-    <button type="button" data-mode-btn="edit" onclick="setViewMode('edit')">Edit</button>
+    <button type="button" data-mode-btn="edit" onclick="setViewMode('edit')">Edit</button>{lean_mode_btn}
     <button type="button" data-mode-btn="diff" onclick="setViewMode('diff', false)" hx-get="/t/{slug}/c/{cid}/diff" hx-target="#claim-diff-body" hx-swap="innerHTML">Diff</button>
   </div>
 </div>"##
@@ -316,14 +603,15 @@ pub fn render_claim_panes(
             r#"<div id="split-ws" class="split-workspace" data-view-mode="preview" data-readonly="1">
   <div class="ws-preview-col"><div class="prose">{rendered_body}</div></div>
   <div class="ws-diff-col"><div id="claim-diff-body" class="muted small">Click Diff to load changes...</div></div>
+  {lean_col}
 </div>"#
         )
     } else {
         format!(
-            r##"<form method="post" action="/t/{slug}/c/{cid}/save" id="split-ws" class="split-workspace" data-view-mode="split">
-  <input type="hidden" name="csrf" value="{csrf}" />
-  <input type="hidden" name="expected_sha256" value="{raw_sha}" />
-  <div class="ws-editor-col">
+            r##"<div id="split-ws" class="split-workspace" data-view-mode="split">
+  <form method="post" action="/t/{slug}/c/{cid}/save" class="ws-editor-col">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <input type="hidden" name="expected_sha256" value="{raw_sha}" />
     <div class="col-bar">
       <span><code>cards/{cid}.md</code> (Ctrl/Cmd+S to save)</span>
       <button type="submit" class="primary">Save</button>
@@ -333,7 +621,7 @@ pub fn render_claim_panes(
       hx-trigger="keyup changed delay:250ms"
       hx-target="#live-preview-wrap"
       hx-swap="innerHTML">{raw_esc}</textarea>
-  </div>
+  </form>
   <div class="ws-preview-col">
     <div id="live-preview-wrap">
       <div class="prose">{rendered_body}</div>
@@ -342,7 +630,8 @@ pub fn render_claim_panes(
   <div class="ws-diff-col">
     <div id="claim-diff-body" class="muted small">Click Diff to load git changes...</div>
   </div>
-</form>"##,
+  {lean_col}
+</div>"##,
             csrf = escape_html(csrf_token),
             raw_sha = raw_sha,
             raw_esc = escape_html(&doc.raw_text),
@@ -1050,13 +1339,71 @@ pub fn render_claim_panes(
             })
             .unwrap_or_default();
 
+        let inspect_lean_btn = if ch.kind == CheckKind::FormalProof
+            && let Ok(p) = crate::workspace::safe_join(&td.dir, &ch.path)
+            && let Some(&fidx) = lean_file_idx_by_canon.get(&p.canonicalize().unwrap_or(p))
+        {
+            let tline = lean_target_line_by_check.get(&ch.id).copied().unwrap_or(0);
+            format!(
+                r#" <span class="meta-sep">&middot;</span><button type="button" class="btn-link lean-inspect-btn" onclick="inspectLeanCheck({fidx}, {tline})">Inspect Lean</button>"#
+            )
+        } else {
+            String::new()
+        };
+        let changed_imports_note = if ch.kind == CheckKind::FormalProof
+            && let Some(r) = rec
+            && !is_check_receipt_current_for_state(td, ch, r, st)
+            && st.matches_receipt_hash(&r.claim_hash)
+            && let Ok(p) = crate::workspace::safe_join(&td.dir, &ch.path)
+            && p.is_file()
+        {
+            let closure = crate::lean::resolve_local_lean_imports(
+                &ws.root,
+                &td.dir,
+                &p,
+                ch.module.as_deref(),
+            );
+            let mut changed: Vec<String> = Vec::new();
+            for (imp_rel, cur_sha) in &closure.imports {
+                if r.lean_import_hashes.get(imp_rel) != Some(cur_sha) {
+                    changed.push(imp_rel.clone());
+                }
+            }
+            for old_rel in r.lean_import_hashes.keys() {
+                if !closure.imports.contains_key(old_rel) {
+                    changed.push(format!("{old_rel} (removed)"));
+                }
+            }
+            if !changed.is_empty() {
+                let shown: Vec<String> = changed
+                    .iter()
+                    .take(3)
+                    .map(|c| format!("<code>{}</code>", escape_html(c)))
+                    .collect();
+                let extra = if changed.len() > 3 {
+                    format!(" (+{})", changed.len() - 3)
+                } else {
+                    String::new()
+                };
+                format!(
+                    r#"<div class="rr-check-path">Changed Lean import(s): {}{extra}</div>"#,
+                    shown.join(", ")
+                )
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
         checks_html.push_str(&format!(
             r#"<div class="check-row">
   <div class="rr-check-head">
     <strong>{kind_label}</strong>
     <div class="rr-check-actions">{status_html}{run_btn}</div>
   </div>
-  <div class="rr-check-path"><code>{path}</code>{target}</div>
+  <div class="rr-check-path"><code>{path}</code>{target}{inspect_lean_btn}</div>
+  {changed_imports_note}
   {lean_block}
   {tail_block}
 </div>"#,

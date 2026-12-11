@@ -255,7 +255,12 @@ const SOFT_NAV_SCRIPT: &str = r##"
         renderAutocrankMath(wbCenter);
         renderAutocrankMath(wbRight);
 
-        if (window.AUTOCRANK_MANUAL_MODE && prevViewMode && prevViewMode !== "diff") {
+        if (
+          window.AUTOCRANK_MANUAL_MODE
+          && prevViewMode
+          && prevViewMode !== "diff"
+          && document.querySelector('[data-mode-btn="' + prevViewMode + '"]')
+        ) {
           setViewMode(prevViewMode, true);
         } else {
           applyResponsiveViewMode();
@@ -630,6 +635,7 @@ pub fn page_shell(
             {{ left: "$", right: "$", display: false }},
             {{ left: "\\(", right: "\\)", display: false }}
           ],
+          ignoredClasses: ["ws-lean-col"],
           macros: window.AUTOCRANK_MACROS || {{}},
           throwOnError: false,
           errorColor: "var(--muted)"
@@ -640,12 +646,49 @@ pub fn page_shell(
     function setViewMode(mode, persist) {{
       var el = document.getElementById("split-ws");
       if (!el) return;
+      if (mode === "lean" && !el.querySelector(".ws-lean-col")) {{
+        mode = el.hasAttribute("data-readonly") ? "preview" : (window.innerWidth >= 1720 ? "split" : "preview");
+      }}
       el.setAttribute("data-view-mode", mode);
       document.querySelectorAll("[data-mode-btn]").forEach(function (b) {{
         b.classList.toggle("active", b.getAttribute("data-mode-btn") === mode);
       }});
       if (persist !== false) {{
         window.AUTOCRANK_MANUAL_MODE = true;
+      }}
+    }}
+    function selectLeanFile(idx) {{
+      var targetIdx = String(idx);
+      var sel = document.getElementById("wb-lean-file-sel");
+      if (sel && sel.value !== targetIdx) sel.value = targetIdx;
+      document.querySelectorAll(".lean-file-panel").forEach(function (p) {{
+        if (p.getAttribute("data-lean-file-idx") === targetIdx) p.removeAttribute("hidden");
+        else p.setAttribute("hidden", "");
+      }});
+    }}
+    function jumpToLeanLine(idx, line) {{
+      selectLeanFile(idx);
+      if (!line || line <= 0) return;
+      var panel = document.querySelector('.lean-file-panel[data-lean-file-idx="' + String(idx) + '"]');
+      if (!panel) return;
+      var row = panel.querySelector('.lean-line[data-lean-line="' + String(line) + '"]');
+      if (!row) return;
+      row.scrollIntoView({{ block: "center", behavior: "smooth" }});
+      row.classList.add("is-flash");
+      setTimeout(function () {{ row.classList.remove("is-flash"); }}, 1100);
+    }}
+    function jumpToLeanTarget() {{
+      var panel = document.querySelector(".lean-file-panel:not([hidden])");
+      if (!panel) return;
+      var idx = panel.getAttribute("data-lean-file-idx") || "0";
+      var line = parseInt(panel.getAttribute("data-target-line") || "0", 10);
+      if (line > 0) jumpToLeanLine(idx, line);
+    }}
+    function inspectLeanCheck(idx, line) {{
+      setViewMode("lean", true);
+      selectLeanFile(idx);
+      if (line && line > 0) {{
+        requestAnimationFrame(function () {{ jumpToLeanLine(idx, line); }});
       }}
     }}
     function applyResponsiveViewMode() {{

@@ -1778,6 +1778,7 @@ mod tests {
                 stderr_tail: String::new(),
                 lean_axioms: None,
                 lean_signature: None,
+                lean_import_hashes: BTreeMap::new(),
             },
         );
         let (foot_left, _, left_err, _) = card_slot_telemetry(td, doc, st, Some(&ev), 0, 0);
