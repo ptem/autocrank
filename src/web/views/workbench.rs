@@ -1270,6 +1270,118 @@ pub fn render_claim_panes(
             ));
         }
 
+        // Compact opt-in Statement Fidelity Check subform (collapsed by default; available on all
+        // card kinds; driver selector + POST form strictly gated on runnable drivers).
+        let latest_fid_cur = ev.and_then(|e| {
+            e.statement_history
+                .iter()
+                .rev()
+                .find(|h| {
+                    h.action == StatementAction::FidelityCheck
+                        && h.to_statement_hash == st.statement_hash
+                })
+                .or_else(|| {
+                    e.statement_history
+                        .iter()
+                        .rev()
+                        .find(|h| h.action == StatementAction::FidelityCheck)
+                })
+        });
+        let fid_summary_tag = latest_fid_cur
+            .and_then(|h| h.fidelity.as_deref())
+            .map(|f| {
+                let is_cur =
+                    latest_fid_cur.is_some_and(|h| h.to_statement_hash == st.statement_hash);
+                let cls = match f.trim().to_ascii_lowercase().as_str() {
+                    "equivalent" => "muted",
+                    "stronger" | "abstain" => "warn",
+                    _ => "err",
+                };
+                let stale_s = if is_cur { "" } else { ", prior" };
+                format!(
+                    r#" <span class="small {cls}">({f}{stale_s})</span>"#,
+                    f = escape_html(f.trim())
+                )
+            })
+            .unwrap_or_default();
+        let fid_last_html = latest_fid_cur
+            .map(|h| {
+                let v = h.fidelity.as_deref().unwrap_or("recorded");
+                let rsn = h.reason.as_deref().unwrap_or("");
+                let stale_note = if h.to_statement_hash == st.statement_hash {
+                    ""
+                } else {
+                    " (from an earlier statement revision)"
+                };
+                format!(
+                    r#"<div class="small muted" style="margin-bottom:6px"><strong>Last check:</strong> <code>{v}</code>{stale_note} {rsn}</div>"#,
+                    v = escape_html(v),
+                    rsn = escape_html(rsn),
+                )
+            })
+            .unwrap_or_default();
+        let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
+            r#"<option value="excerpt">Audited excerpt</option>"#
+        } else {
+            ""
+        };
+        let runnable_fid = runnable_drivers(drivers);
+        let fid_form_inner = if !runnable_fid.is_empty() {
+            let mut f_opts = String::new();
+            let default_ref = effective_ref_driver.as_deref().unwrap_or("");
+            for (name, cfg) in &runnable_fid {
+                let sel = if *name == default_ref {
+                    " selected"
+                } else {
+                    ""
+                };
+                let kind_lbl = match cfg {
+                    DriverConfig::Cli { .. } => "CLI",
+                    DriverConfig::OpenAiCompat { .. } => "API/local",
+                    DriverConfig::Anthropic { .. } => "API",
+                };
+                f_opts.push_str(&format!(
+                    r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
+                    n = escape_html(name)
+                ));
+            }
+            format!(
+                r#"<form method="post" action="/t/{slug}/c/{cid}/run-fidelity" class="form-stack">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select id="wb-fid-mode" name="mode" aria-label="Fidelity baseline">
+      <option value="auto">Auto (latest git change or excerpt)</option>
+      {excerpt_opt}
+      <option value="git">Specific git ref</option>
+    </select>
+    <input id="wb-fid-ref" type="text" name="against" placeholder="Git ref (when Specific git ref, e.g. HEAD~1)" style="min-width:0;box-sizing:border-box" />
+    <select name="driver" aria-label="Fidelity driver">{f_opts}</select>
+    <button type="submit">Run fidelity check</button>
+  </form>"#,
+                csrf = escape_html(csrf_token),
+            )
+        } else {
+            format!(
+                r#"<div class="form-stack">
+    <select id="wb-fid-mode" aria-label="Fidelity baseline">
+      <option value="auto">Auto (latest git change or excerpt)</option>
+      {excerpt_opt}
+      <option value="git">Specific git ref</option>
+    </select>
+    <input id="wb-fid-ref" type="text" placeholder="Git ref (when Specific git ref, e.g. HEAD~1)" style="min-width:0;box-sizing:border-box" />
+  </div>"#
+            )
+        };
+        ref_html.push_str(&format!(
+            r#"<details class="rr-subform">
+  <summary class="muted">Statement fidelity check{fid_summary_tag}</summary>
+  {fid_last_html}{fid_form_inner}
+  <div class="rr-actions-meta" style="margin-top:6px">
+    <button type="button" class="btn-link" onclick="copyFidelityPrompt(this, '/t/{slug}/c/{cid}/fidelity-prompt', 'wb-fid-mode', 'wb-fid-ref', 'wb-fid-copy-err')">Copy blind fidelity prompt</button>
+  </div>
+  <div id="wb-fid-copy-err" class="small err" hidden></div>
+</details>"#
+        ));
+
         let kind_disabled = if st.statement_locked { " disabled" } else { "" };
         let kind_title = if st.statement_locked {
             r#" title="Unlock statement before changing card kind""#
@@ -1348,6 +1460,74 @@ pub fn render_claim_panes(
                 ""
             },
         ));
+    } else {
+        let latest_fid_ro = ev.and_then(|e| {
+            e.statement_history
+                .iter()
+                .rev()
+                .find(|h| {
+                    h.action == StatementAction::FidelityCheck
+                        && h.to_statement_hash == st.statement_hash
+                })
+                .or_else(|| {
+                    e.statement_history
+                        .iter()
+                        .rev()
+                        .find(|h| h.action == StatementAction::FidelityCheck)
+                })
+        });
+        if mode.is_static_export() {
+            if let Some(h) = latest_fid_ro {
+                let v = h.fidelity.as_deref().unwrap_or("recorded");
+                let rsn = h.reason.as_deref().unwrap_or("");
+                ref_html.push_str(&format!(
+                    r#"<div class="small muted" style="margin-top:8px"><strong>Statement fidelity:</strong> <code>{v}</code> {rsn}</div>"#,
+                    v = escape_html(v),
+                    rsn = escape_html(rsn),
+                ));
+            }
+        } else {
+            let fid_tag = latest_fid_ro
+                .and_then(|h| h.fidelity.as_deref())
+                .map(|f| {
+                    format!(
+                        r#" <span class="small muted">({})</span>"#,
+                        escape_html(f.trim())
+                    )
+                })
+                .unwrap_or_default();
+            let fid_last = latest_fid_ro
+                .map(|h| {
+                    let v = h.fidelity.as_deref().unwrap_or("recorded");
+                    let rsn = h.reason.as_deref().unwrap_or("");
+                    format!(
+                        r#"<div class="small muted" style="margin-bottom:6px"><strong>Last check:</strong> <code>{v}</code> {rsn}</div>"#,
+                        v = escape_html(v),
+                        rsn = escape_html(rsn),
+                    )
+                })
+                .unwrap_or_default();
+            let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
+                r#"<option value="excerpt">Audited excerpt</option>"#
+            } else {
+                ""
+            };
+            ref_html.push_str(&format!(
+                r#"<details class="rr-subform">
+  <summary class="muted">Statement fidelity check{fid_tag}</summary>
+  {fid_last}<div class="form-stack">
+    <select id="wb-fid-mode" aria-label="Fidelity baseline">
+      <option value="auto">Auto (recent git change or excerpt)</option>
+      {excerpt_opt}
+    </select>
+  </div>
+  <div class="rr-actions-meta" style="margin-top:6px">
+    <button type="button" class="btn-link" onclick="copyFidelityPrompt(this, '/t/{slug}/c/{cid}/fidelity-prompt', 'wb-fid-mode', '', 'wb-fid-copy-err')">Copy blind fidelity prompt</button>
+  </div>
+  <div id="wb-fid-copy-err" class="small err" hidden></div>
+</details>"#
+            ));
+        }
     }
 
     // Shared Unlink helper (modal-confirmed via shell.rs)

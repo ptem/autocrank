@@ -104,10 +104,26 @@ pub struct SwarmCardStatus {
     pub summary: String,
     pub can_land: bool,
     pub can_discard: bool,
+    pub can_fidelity_check: bool,
+    pub fidelity_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_diff: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SwarmFidelityRecord {
+    branch_head_sha: String,
+    from_statement_hash: String,
+    to_statement_hash: String,
+    verdict: String,
+    summary: String,
+    driver: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +149,10 @@ struct SwarmCardRuntime {
     max_steps: usize,
     branch: Option<String>,
     worktree: Option<PathBuf>,
+    base_sha: Option<String>,
+    branch_head_sha: Option<String>,
+    fidelity_running: bool,
+    fidelity_result: Option<SwarmFidelityRecord>,
     summary: String,
     review_reasons: Vec<String>,
     review_diff: Option<String>,
@@ -148,6 +168,7 @@ impl SwarmCardRuntime {
     fn snapshot(&self) -> SwarmCardStatus {
         let has_branch = self.branch.is_some();
         let can_land = has_branch
+            && !self.fidelity_running
             && matches!(
                 self.phase,
                 SwarmCardPhase::Passed
@@ -156,8 +177,14 @@ impl SwarmCardRuntime {
                     | SwarmCardPhase::Gap
                     | SwarmCardPhase::Abstained
             );
-        let can_discard =
-            has_branch && self.phase.is_terminal() && self.phase != SwarmCardPhase::Landed;
+        let can_discard = has_branch
+            && !self.fidelity_running
+            && self.phase.is_terminal()
+            && self.phase != SwarmCardPhase::Landed;
+        let can_fidelity_check = has_branch
+            && self.base_sha.is_some()
+            && self.phase == SwarmCardPhase::ReviewRequired
+            && !self.fidelity_running;
         SwarmCardStatus {
             key: self.key(),
             thread: self.thread.clone(),
@@ -174,6 +201,10 @@ impl SwarmCardRuntime {
             summary: self.summary.clone(),
             can_land,
             can_discard,
+            can_fidelity_check,
+            fidelity_running: self.fidelity_running,
+            fidelity_verdict: self.fidelity_result.as_ref().map(|f| f.verdict.clone()),
+            fidelity_summary: self.fidelity_result.as_ref().map(|f| f.summary.clone()),
             review_reasons: self.review_reasons.clone(),
             review_diff: self.review_diff.clone(),
         }
@@ -197,8 +228,17 @@ struct SwarmRunInternal {
     cancelled: bool,
     auto_land: bool,
     concurrency: usize,
+    referee_driver: String,
+    referee_model: Option<String>,
+    referee_effort: EffortLevel,
     cancel_tx: watch::Sender<bool>,
     cards: Vec<SwarmCardRuntime>,
+}
+
+impl SwarmRunInternal {
+    fn any_fidelity_running(&self) -> bool {
+        self.cards.iter().any(|c| c.fidelity_running)
+    }
 }
 
 impl SwarmRunInternal {
@@ -1298,10 +1338,13 @@ impl SwarmManager {
 
     pub fn dismiss(&self) -> Result<()> {
         let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref run) = *guard
-            && run.active
-        {
-            bail!("Cannot dismiss an active swarm wave; cancel it first.");
+        if let Some(ref run) = *guard {
+            if run.active {
+                bail!("Cannot dismiss an active swarm wave; cancel it first.");
+            }
+            if run.any_fidelity_running() {
+                bail!("Cannot dismiss swarm wave while a statement-fidelity check is in progress.");
+            }
         }
         *guard = None;
         Ok(())
@@ -1566,10 +1609,16 @@ impl SwarmManager {
 
         let initial_snap = {
             let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref existing) = *guard
-                && existing.active
-            {
-                bail!("A swarm wave (`{}`) is already running.", existing.id);
+            if let Some(ref existing) = *guard {
+                if existing.active {
+                    bail!("A swarm wave (`{}`) is already running.", existing.id);
+                }
+                if existing.any_fidelity_running() {
+                    bail!(
+                        "A statement-fidelity check is still running on swarm wave `{}`.",
+                        existing.id
+                    );
+                }
             }
             let cards = dedup_targets
                 .iter()
@@ -1584,6 +1633,10 @@ impl SwarmManager {
                         max_steps,
                         branch: None,
                         worktree: None,
+                        base_sha: None,
+                        branch_head_sha: None,
+                        fidelity_running: false,
+                        fidelity_result: None,
                         summary: "Queued".into(),
                         review_reasons: Vec::new(),
                         review_diff: None,
@@ -1600,6 +1653,9 @@ impl SwarmManager {
                 cancelled: false,
                 auto_land: cfg.auto_land,
                 concurrency,
+                referee_driver: cfg.referee_driver.clone(),
+                referee_model: cfg.referee_model.clone(),
+                referee_effort: cfg.referee_effort,
                 cancel_tx,
                 cards,
             };
@@ -1728,6 +1784,7 @@ impl SwarmManager {
                             mgr_c.update_card(&run_id_c, &thread, &card, |c| {
                                 c.branch = Some(outcome.branch.clone());
                                 c.worktree = Some(outcome.worktree.clone());
+                                c.base_sha = Some(outcome.base_sha.clone());
                                 c.step = outcome.steps_run;
                             });
                             if cancelled_now && outcome.final_phase == CookPhase::Stopped {
@@ -1758,9 +1815,23 @@ impl SwarmManager {
                                     }
                                 });
                                 if !drift.reasons.is_empty() {
+                                    let branch_head = run_git_raw(
+                                        &ws_root_c,
+                                        &[
+                                            "rev-parse",
+                                            "--verify",
+                                            &format!("refs/heads/{}", outcome.branch),
+                                        ],
+                                    )
+                                    .await
+                                    .ok()
+                                    .filter(|o| o.success())
+                                    .map(|o| o.stdout.trim().to_string())
+                                    .filter(|s| !s.is_empty());
                                     let reason_summary = drift.reasons.join("; ");
                                     mgr_c.update_card(&run_id_c, &thread, &card, |c| {
                                         c.phase = SwarmCardPhase::ReviewRequired;
+                                        c.branch_head_sha = branch_head;
                                         c.review_reasons = drift.reasons.clone();
                                         c.review_diff = drift.diff.clone();
                                         c.summary = format!("Review required: {reason_summary}");
@@ -1919,15 +1990,255 @@ impl SwarmManager {
         Ok(initial_snap)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_card_fidelity(
+        self: &Arc<Self>,
+        ws_root: &Path,
+        run_id: &str,
+        thread: &str,
+        card: &str,
+        driver_override: Option<String>,
+        model_override: Option<String>,
+        effort_override: Option<EffortLevel>,
+    ) -> Result<SwarmRunSnapshot> {
+        let (branch, worktree, base_sha, wave_drv, wave_model, wave_eff) = {
+            let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            let run = guard
+                .as_mut()
+                .ok_or_else(|| anyhow!("No swarm wave found"))?;
+            if run.id != run_id {
+                bail!("Swarm wave `{run_id}` not found");
+            }
+            let wave_drv = run.referee_driver.clone();
+            let wave_model = run.referee_model.clone();
+            let wave_eff = run.referee_effort;
+            let c = run
+                .find_card_mut(thread, card)
+                .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in swarm wave"))?;
+            if c.phase != SwarmCardPhase::ReviewRequired {
+                bail!(
+                    "Card `{thread}/{card}` is not paused in ReviewRequired (phase={:?})",
+                    c.phase
+                );
+            }
+            if c.fidelity_running {
+                bail!("Statement-fidelity check is already running for `{thread}/{card}`");
+            }
+            let branch = c
+                .branch
+                .clone()
+                .ok_or_else(|| anyhow!("No held branch for `{thread}/{card}`"))?;
+            let base_sha = c
+                .base_sha
+                .clone()
+                .ok_or_else(|| anyhow!("No base commit recorded for `{thread}/{card}`"))?;
+            c.fidelity_running = true;
+            c.push_log(format!(
+                "[fidelity] starting blind statement-fidelity check for branch `{branch}`..."
+            ));
+            (
+                branch,
+                c.worktree.clone(),
+                base_sha,
+                wave_drv,
+                wave_model,
+                wave_eff,
+            )
+        };
+
+        struct RunningReset<'a> {
+            mgr: &'a SwarmManager,
+            run_id: String,
+            thread: String,
+            card: String,
+        }
+        impl Drop for RunningReset<'_> {
+            fn drop(&mut self) {
+                self.mgr
+                    .update_card(&self.run_id, &self.thread, &self.card, |c| {
+                        c.fidelity_running = false;
+                    });
+            }
+        }
+        let _reset_guard = RunningReset {
+            mgr: self,
+            run_id: run_id.to_string(),
+            thread: thread.to_string(),
+            card: card.to_string(),
+        };
+
+        let head_out = run_git_raw(
+            ws_root,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .await?;
+        if !head_out.success() {
+            bail!(
+                "held swarm branch `{branch}` no longer exists: {}",
+                head_out.stderr.trim()
+            );
+        }
+        let branch_head_sha = head_out.stdout.trim().to_string();
+
+        // Warn if worktree has uncommitted edits that `Land` will ignore.
+        if let Some(ref wt) = worktree
+            && wt.is_dir()
+        {
+            let card_rel = format!("threads/{thread}/cards/{card}.md");
+            let thread_conv = format!("threads/{thread}/conventions.toml");
+            if let Ok(st) = run_git_raw(
+                wt,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--",
+                    &card_rel,
+                    "conventions.toml",
+                    &thread_conv,
+                ],
+            )
+            .await
+                && st.success()
+                && !st.stdout.trim().is_empty()
+            {
+                self.update_card(run_id, thread, card, |c| {
+                    c.push_log(format!(
+                        "[fidelity:warn] worktree has uncommitted edits that Land ignores; auditing committed branch tip {}",
+                        &branch_head_sha[..7.min(branch_head_sha.len())]
+                    ));
+                });
+            }
+        }
+
+        let ws_root_buf = ws_root.to_path_buf();
+        let thread_s = thread.to_string();
+        let card_s = card.to_string();
+        let base_s = base_sha.clone();
+        let head_s = branch_head_sha.clone();
+        let label = format!(
+            "swarm:{}..{}",
+            &base_sha[..7.min(base_sha.len())],
+            &branch_head_sha[..7.min(branch_head_sha.len())]
+        );
+        let prepared = tokio::task::spawn_blocking(move || {
+            let ws = Workspace::load(&ws_root_buf)?;
+            let target = crate::referee::FidelityTarget::GitPair {
+                base_oid: base_s,
+                head_oid: head_s,
+                label,
+            };
+            crate::referee::prepare_fidelity_pass(&ws, &thread_s, &card_s, &target, 1)
+        })
+        .await
+        .map_err(|e| anyhow!("fidelity preparation task panicked: {e}"))??;
+
+        let ws_cfg = Workspace::load(ws_root)?;
+        let eff_settings = crate::settings::load_effective_settings(&ws_cfg);
+        let driver_name = driver_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if wave_drv.trim().is_empty() {
+                    None
+                } else {
+                    Some(wave_drv)
+                }
+            })
+            .or(eff_settings.default_referee_driver)
+            .unwrap_or_else(|| "claude-code".into());
+        let model = model_override
+            .filter(|s| !s.trim().is_empty())
+            .or(wave_model);
+        let effort = effort_override.unwrap_or(wave_eff);
+        let drivers = crate::drivers::load_drivers(ws_root)?;
+        let drv = drivers
+            .drivers
+            .get(&driver_name)
+            .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?
+            .clone();
+
+        let (fid_tx, mut fid_rx) = broadcast::channel::<String>(128);
+        let mgr_stream = Arc::clone(self);
+        let run_id_st = run_id.to_string();
+        let thread_st = thread.to_string();
+        let card_st = card.to_string();
+        let pump = tokio::spawn(async move {
+            loop {
+                match fid_rx.recv().await {
+                    Ok(line) => {
+                        mgr_stream.update_card(&run_id_st, &thread_st, &card_st, |c| {
+                            c.push_log(line);
+                        });
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        let exec_opts = crate::referee::FidelityExecOptions {
+            ws_root,
+            ledger_root: ws_root,
+            driver_name: &driver_name,
+            driver: &drv,
+            model,
+            effort,
+            step_timeout: Some(std::time::Duration::from_secs(300)),
+            log_tx: Some(&fid_tx),
+            cancel_rx: None,
+            evidence_lock: None,
+            persist_evidence: false,
+        };
+        let res = crate::referee::execute_fidelity_pass(&prepared, &exec_opts).await;
+        drop(fid_tx);
+        let _ = pump.await;
+
+        let crate::referee::FidelityExecResult::Completed(out) = res? else {
+            bail!("statement-fidelity check cancelled");
+        };
+
+        let verdict_str = out.verdict.as_str().to_string();
+        let verdict_upper = out.verdict.as_upper().to_string();
+        let summary_clean: String = out
+            .summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(240)
+            .collect();
+        let rec = SwarmFidelityRecord {
+            branch_head_sha: branch_head_sha.clone(),
+            from_statement_hash: out.baseline.from_statement_hash.clone(),
+            to_statement_hash: out.baseline.to_statement_hash.clone(),
+            verdict: verdict_str,
+            summary: summary_clean.clone(),
+            driver: driver_name,
+        };
+        self.update_card(run_id, thread, card, |c| {
+            if c.branch.as_deref() == Some(branch.as_str()) {
+                c.branch_head_sha = Some(branch_head_sha.clone());
+                c.fidelity_result = Some(rec);
+                c.push_log(format!(
+                    "[fidelity] verdict={verdict_upper} — {summary_clean}"
+                ));
+            }
+        });
+        drop(_reset_guard);
+
+        self.snapshot()
+            .ok_or_else(|| anyhow!("Swarm wave disappeared"))
+    }
+
     pub async fn land_card(
         &self,
         ws_root: &Path,
         sync_lock: &AsyncMutex<()>,
+        evidence_lock: &AsyncMutex<()>,
         run_id: &str,
         thread: &str,
         card: &str,
     ) -> Result<SwarmRunSnapshot> {
-        let (branch, worktree) = {
+        let (branch, worktree, cached_fidelity) = {
             let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
             let run = guard
                 .as_ref()
@@ -1941,14 +2252,30 @@ impl SwarmManager {
             if c.phase.is_active() {
                 bail!("Card `{thread}/{card}` is still running");
             }
+            if c.fidelity_running {
+                bail!("Statement-fidelity check is still running for `{thread}/{card}`");
+            }
             let branch = c
                 .branch
                 .clone()
                 .ok_or_else(|| anyhow!("No branch remaining to land for `{thread}/{card}`"))?;
-            (branch, c.worktree.clone())
+            (branch, c.worktree.clone(), c.fidelity_result.clone())
         };
 
-        let _guard = sync_lock.lock().await;
+        // Fixed lock order (`sync_lock` -> `evidence_lock`) prevents deadlocks and closes races
+        // with Workbench evidence writers.
+        let _sync_guard = sync_lock.lock().await;
+        let _ev_guard = evidence_lock.lock().await;
+        let landed_branch_sha = run_git_raw(
+            ws_root,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .await
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty());
+
         let pre_sh = Workspace::load(ws_root).ok().and_then(|ws| {
             ws.card(thread, card)
                 .map(|d| compute_card_statement_hash(d.frontmatter.kind, &d.statement_section))
@@ -1962,6 +2289,10 @@ impl SwarmManager {
                         doc_post.frontmatter.kind,
                         &doc_post.statement_section,
                     );
+                    let matched_fid = cached_fidelity.as_ref().filter(|f| {
+                        landed_branch_sha.as_deref() == Some(f.branch_head_sha.as_str())
+                            && f.to_statement_hash == post_sh
+                    });
                     if pre_sh.is_some() && pre_sh.as_deref() != Some(post_sh.as_str()) {
                         let landed_sha = run_git_raw(ws_root, &["rev-parse", "HEAD"])
                             .await
@@ -1969,6 +2300,9 @@ impl SwarmManager {
                             .filter(|o| o.success())
                             .map(|o| o.stdout.trim().to_string())
                             .filter(|s| !s.is_empty());
+                        let fid_for_accept = matched_fid
+                            .filter(|f| Some(f.from_statement_hash.as_str()) == pre_sh.as_deref())
+                            .map(|f| f.verdict.clone());
                         let mut ev = ws_post.load_evidence(thread, card);
                         ev.append_statement_history(StatementHistoryEntry {
                             from_statement_hash: pre_sh,
@@ -1976,7 +2310,7 @@ impl SwarmManager {
                             recorded_at: Utc::now(),
                             action: StatementAction::AcceptedRevision,
                             reason: Some(format!("Swarm branch `{branch}` landed after review")),
-                            fidelity: None,
+                            fidelity: fid_for_accept,
                             git_sha: landed_sha,
                         });
                         ws_post.save_evidence(thread, card, &ev)?;
@@ -1989,6 +2323,42 @@ impl SwarmManager {
                         if !commit_out.success() {
                             bail!(
                                 "failed to commit accepted statement revision for `{thread}/{card}`: {}",
+                                commit_out.stderr.trim()
+                            );
+                        }
+                    } else if let Some(fid) = matched_fid {
+                        // Convention-only or Definition-dep ReviewRequired drift: preserve the
+                        // blind fidelity check record in `.evidence/` even though statement text
+                        // stayed identical (`pre_sh == post_sh`).
+                        let landed_sha = run_git_raw(ws_root, &["rev-parse", "HEAD"])
+                            .await
+                            .ok()
+                            .filter(|o| o.success())
+                            .map(|o| o.stdout.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let mut ev = ws_post.load_evidence(thread, card);
+                        ev.append_statement_history(StatementHistoryEntry {
+                            from_statement_hash: Some(fid.from_statement_hash.clone()),
+                            to_statement_hash: post_sh,
+                            recorded_at: Utc::now(),
+                            action: StatementAction::FidelityCheck,
+                            reason: Some(format!(
+                                "[swarm branch `{branch}` via {}] {}",
+                                fid.driver, fid.summary
+                            )),
+                            fidelity: Some(fid.verdict.clone()),
+                            git_sha: landed_sha,
+                        });
+                        ws_post.save_evidence(thread, card, &ev)?;
+                        let ev_rel = format!(".evidence/{thread}/{card}.json");
+                        let _ = run_git_raw(ws_root, &["add", "--", &ev_rel]).await;
+                        let commit_msg =
+                            format!("Record statement fidelity check for {thread}/{card}");
+                        let commit_out =
+                            run_git_raw(ws_root, &["commit", "-m", &commit_msg]).await?;
+                        if !commit_out.success() {
+                            bail!(
+                                "failed to commit statement fidelity check for `{thread}/{card}`: {}",
                                 commit_out.stderr.trim()
                             );
                         }
@@ -2036,6 +2406,9 @@ impl SwarmManager {
                 .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in swarm wave"))?;
             if c.phase.is_active() {
                 bail!("Card `{thread}/{card}` is still running");
+            }
+            if c.fidelity_running {
+                bail!("Statement-fidelity check is still running for `{thread}/{card}`");
             }
             (c.branch.clone(), c.worktree.clone())
         };
@@ -2916,8 +3289,9 @@ EOF
 
         // Remove workspace edit (keeping harmless notes-dirty.txt!) and trigger one-click manual land
         fs::remove_file(root.join("threads/t1/notes/in-flight-edit.md")).unwrap();
+        let ev_lock = AsyncMutex::new(());
         let landed = mgr
-            .land_card(root, &sync_lock, &run_id, "t1", "leaf-a")
+            .land_card(root, &sync_lock, &ev_lock, &run_id, "t1", "leaf-a")
             .await
             .unwrap();
         assert_eq!(landed.cards[0].phase, SwarmCardPhase::Landed);
@@ -3011,6 +3385,10 @@ EOF
             max_steps: 3,
             branch: None,
             worktree: None,
+            base_sha: None,
+            branch_head_sha: None,
+            fidelity_running: false,
+            fidelity_result: None,
             summary: String::new(),
             review_reasons: Vec::new(),
             review_diff: None,
@@ -3777,5 +4155,149 @@ EOF
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Second-opinion driver `mock-so`"));
+    }
+
+    #[tokio::test]
+    async fn swarm_review_required_fidelity_check_stamps_accepted_revision_on_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "swarm-fid",
+            "t1",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+        let card_path = root.join("threads/t1/cards/c1.md");
+        fs::write(
+            &card_path,
+            "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nFor all integers $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nInitial draft.\n",
+        )
+        .unwrap();
+        run_git_raw(root, &["init", "-b", "main"]).await.unwrap();
+        run_git_raw(root, &["config", "user.email", "t@example.com"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["config", "user.name", "T"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["add", "-A"]).await.unwrap();
+        run_git_raw(root, &["commit", "-m", "base"]).await.unwrap();
+        let base_sha = run_git_raw(root, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+
+        // Create a held swarm branch that weakens the statement, then switch back to main
+        run_git_raw(root, &["checkout", "-b", "swarm/t1-c1"])
+            .await
+            .unwrap();
+        fs::write(
+            &card_path,
+            "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nFor all integers $n \\ge 2$, $n^2 \\ge n$.\n\n## Proof\n\nComplete proof.\n",
+        )
+        .unwrap();
+        run_git_raw(root, &["add", "-A"]).await.unwrap();
+        run_git_raw(root, &["commit", "-m", "worker weakened statement"])
+            .await
+            .unwrap();
+        let branch_head = run_git_raw(root, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+        run_git_raw(root, &["checkout", "main"]).await.unwrap();
+
+        // Register a stub fidelity driver in repo drivers.toml (gitignored) and keep shim in a separate tempdir
+        let shim_dir = tempfile::tempdir().unwrap();
+        let shim = shim_dir.path().join("fid-shim.sh");
+        fs::write(
+            &shim,
+            "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-fidelity\\nVERDICT: WEAKENED\\nCHANGES: [BEFORE:1] \"n \\\\ge 1\" vs [AFTER:1] \"n \\\\ge 2\" — dropped n=1\\nABSTAIN_REASON: none\\nSUMMARY: Weakened domain to n >= 2.\\n```\\n'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&shim).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&shim, perms).unwrap();
+        }
+        fs::write(
+            root.join("drivers.toml"),
+            format!(
+                "[drivers.mock-fid]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+                shim.display()
+            ),
+        )
+        .unwrap();
+
+        let mgr = Arc::new(SwarmManager::new());
+        let (log_tx, _rx) = broadcast::channel::<String>(32);
+        let (cancel_tx, _crx) = watch::channel(false);
+        {
+            let mut guard = mgr.current.lock().unwrap();
+            *guard = Some(SwarmRunInternal {
+                id: "run-fid".into(),
+                started_at: Utc::now(),
+                finished_at: Some(Utc::now()),
+                active: false,
+                cancelled: false,
+                auto_land: true,
+                concurrency: 1,
+                referee_driver: "mock-fid".into(),
+                referee_model: None,
+                referee_effort: EffortLevel::Low,
+                cancel_tx,
+                cards: vec![SwarmCardRuntime {
+                    thread: "t1".into(),
+                    card: "c1".into(),
+                    title: "Claim 1".into(),
+                    phase: SwarmCardPhase::ReviewRequired,
+                    step: 1,
+                    max_steps: 2,
+                    branch: Some("swarm/t1-c1".into()),
+                    worktree: None,
+                    base_sha: Some(base_sha),
+                    branch_head_sha: Some(branch_head),
+                    fidelity_running: false,
+                    fidelity_result: None,
+                    summary: "Review required: statement changed".into(),
+                    review_reasons: vec!["statement changed".into()],
+                    review_diff: None,
+                    logs: Vec::new(),
+                    log_tx,
+                }],
+            });
+        }
+
+        // 1. Run check_card_fidelity with worktree=None (committed branch objects only) ->
+        //    succeeds and does NOT mutate main's .evidence/ yet.
+        let snap = mgr
+            .check_card_fidelity(root, "run-fid", "t1", "c1", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(snap.cards[0].fidelity_verdict.as_deref(), Some("weakened"));
+        assert!(!root.join(".evidence/t1/c1.json").exists());
+
+        // 2. Landing the branch stamps `fidelity = "weakened"` onto AcceptedRevision in .evidence/.
+        let sync_lock = AsyncMutex::new(());
+        let ev_lock = AsyncMutex::new(());
+        let landed = mgr
+            .land_card(root, &sync_lock, &ev_lock, "run-fid", "t1", "c1")
+            .await
+            .unwrap();
+        assert_eq!(landed.cards[0].phase, SwarmCardPhase::Landed);
+        let ws_after = Workspace::load(root).unwrap();
+        let ev_after = ws_after.load_evidence("t1", "c1");
+        let acc = ev_after
+            .statement_history
+            .iter()
+            .find(|h| h.action == StatementAction::AcceptedRevision)
+            .expect("expected AcceptedRevision in statement_history after landing");
+        assert_eq!(acc.fidelity.as_deref(), Some("weakened"));
     }
 }

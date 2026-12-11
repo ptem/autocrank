@@ -668,11 +668,14 @@ fn short_h(h: &str) -> &str {
     &h[..7.min(h.len())]
 }
 
+type RevEventKey = (String, String, String, Option<String>, Option<String>);
+
 fn collect_statement_revisions(st: &DerivedClaimState, ev: &EvidenceFile) -> Vec<String> {
     let mut transitions = Vec::new();
-    let mut seen_events: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut seen_events: BTreeSet<RevEventKey> = BTreeSet::new();
 
-    // 1. Explicit statement_history entries (ignoring pure initial Lock with from == None).
+    // 1. Explicit statement_history entries (ignoring pure initial Lock with from == None,
+    //    and omitting clean unchanged-hash H -> H fidelity=equivalent observations).
     let mut sh_entries = ev.statement_history.clone();
     sort_and_dedup_statement_history(&mut sh_entries);
     let mut last_hash: Option<String> = None;
@@ -687,6 +690,15 @@ fn collect_statement_revisions(st: &DerivedClaimState, ev: &EvidenceFile) -> Vec
             .map(short_h)
             .unwrap_or("none");
         let to_s = short_h(&entry.to_statement_hash);
+        if entry.action == StatementAction::FidelityCheck
+            && entry.from_statement_hash.as_deref() == Some(entry.to_statement_hash.as_str())
+            && entry
+                .fidelity
+                .as_deref()
+                .is_some_and(|f| f.trim().eq_ignore_ascii_case("equivalent"))
+        {
+            continue;
+        }
         let action_s = match entry.action {
             StatementAction::Lock => "lock",
             StatementAction::Relock => "relock",
@@ -694,7 +706,26 @@ fn collect_statement_revisions(st: &DerivedClaimState, ev: &EvidenceFile) -> Vec
             StatementAction::AcceptedRevision => "accepted_revision",
             StatementAction::FidelityCheck => "fidelity_check",
         };
-        let key = (from_s.to_string(), to_s.to_string(), action_s.to_string());
+        let key = if entry.action == StatementAction::FidelityCheck {
+            (
+                from_s.to_string(),
+                to_s.to_string(),
+                action_s.to_string(),
+                entry.git_sha.as_deref().map(|s| short_h(s).to_string()),
+                entry
+                    .fidelity
+                    .as_deref()
+                    .map(|f| f.trim().to_ascii_lowercase()),
+            )
+        } else {
+            (
+                from_s.to_string(),
+                to_s.to_string(),
+                action_s.to_string(),
+                None,
+                None,
+            )
+        };
         if seen_events.insert(key) {
             let mut line = format!("{from_s} -> {to_s} ({action_s}");
             if let Some(ref fid) = entry.fidelity
@@ -713,7 +744,11 @@ fn collect_statement_revisions(st: &DerivedClaimState, ev: &EvidenceFile) -> Vec
             }
             transitions.push(line);
         }
-        last_hash = Some(entry.to_statement_hash.clone());
+        // Only canonical state transitions advance `last_hash`; observational FidelityCheck
+        // entries must not mask unrecorded statement drift in Step 3.
+        if entry.action != StatementAction::FidelityCheck {
+            last_hash = Some(entry.to_statement_hash.clone());
+        }
     }
 
     // 2. Distinct statement_hash transitions observed across referee_history (skipping legacy None).
@@ -727,12 +762,16 @@ fn collect_statement_revisions(st: &DerivedClaimState, ev: &EvidenceFile) -> Vec
         {
             let from_s = short_h(prev);
             let to_s = short_h(cur_sh);
-            let already_recorded = seen_events.iter().any(|(f, t, _)| f == from_s && t == to_s);
+            let already_recorded = seen_events
+                .iter()
+                .any(|(f, t, a, _, _)| f == from_s && t == to_s && a != "fidelity_check");
             if !already_recorded
                 && seen_events.insert((
                     from_s.to_string(),
                     to_s.to_string(),
                     "referee_observed".to_string(),
+                    None,
+                    None,
                 ))
             {
                 let mut line = format!("{from_s} -> {to_s} (observed across referee passes");
@@ -753,7 +792,9 @@ fn collect_statement_revisions(st: &DerivedClaimState, ev: &EvidenceFile) -> Vec
     {
         let from_s = short_h(&prev);
         let to_s = short_h(&st.statement_hash);
-        let already_recorded = seen_events.iter().any(|(f, t, _)| f == from_s && t == to_s);
+        let already_recorded = seen_events
+            .iter()
+            .any(|(f, t, a, _, _)| f == from_s && t == to_s && a != "fidelity_check");
         if !already_recorded {
             transitions.push(format!("{from_s} -> {to_s} (current working statement)"));
         }
@@ -2082,5 +2123,86 @@ mod tests {
             "worktree .ledger/ must not trigger dirty"
         );
         assert!(rep_wt.git.summary.ends_with("(clean)"));
+    }
+
+    #[test]
+    fn statement_revisions_preserves_multiple_fidelity_verdicts_and_does_not_mask_drift() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "rev-test", "t1", VerificationMode::Hybrid).unwrap();
+        let card_path = root.join("threads/t1/cards/c1.md");
+        fs::write(
+            &card_path,
+            "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nVersion two statement.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+        let st = eval.card("t1", "c1").unwrap();
+        let s2 = st.statement_hash.clone();
+        let s1 = "1111111111111111111111111111111111111111111111111111111111111111".to_string();
+
+        let mut ev = EvidenceFile::default();
+        let t0 = chrono::Utc::now();
+        // Initial Lock at S1
+        ev.append_statement_history(StatementHistoryEntry {
+            from_statement_hash: None,
+            to_statement_hash: s1.clone(),
+            recorded_at: t0,
+            action: StatementAction::Lock,
+            reason: None,
+            fidelity: None,
+            git_sha: None,
+        });
+        // Two fidelity checks on the same (S1 -> S2) pair with different verdicts:
+        // earlier EQUIVALENT, later WEAKENED — BOTH must be retained!
+        ev.append_statement_history(StatementHistoryEntry {
+            from_statement_hash: Some(s1.clone()),
+            to_statement_hash: s2.clone(),
+            recorded_at: t0 + chrono::Duration::seconds(10),
+            action: StatementAction::FidelityCheck,
+            reason: Some("first pass".into()),
+            fidelity: Some("equivalent".into()),
+            git_sha: None,
+        });
+        ev.append_statement_history(StatementHistoryEntry {
+            from_statement_hash: Some(s1.clone()),
+            to_statement_hash: s2.clone(),
+            recorded_at: t0 + chrono::Duration::seconds(20),
+            action: StatementAction::FidelityCheck,
+            reason: Some("stronger model caught gap".into()),
+            fidelity: Some("weakened".into()),
+            git_sha: None,
+        });
+        // Clean unchanged-hash H -> H (fidelity=equivalent) must be omitted
+        ev.append_statement_history(StatementHistoryEntry {
+            from_statement_hash: Some(s2.clone()),
+            to_statement_hash: s2.clone(),
+            recorded_at: t0 + chrono::Duration::seconds(30),
+            action: StatementAction::FidelityCheck,
+            reason: Some("clean check".into()),
+            fidelity: Some("equivalent".into()),
+            git_sha: None,
+        });
+
+        let lines = collect_statement_revisions(st, &ev);
+        assert!(
+            lines.iter().any(|l| l.contains("fidelity=equivalent")),
+            "expected first fidelity=equivalent entry: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("fidelity=weakened")),
+            "expected newer fidelity=weakened entry not to be dropped: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("current working statement")),
+            "observational FidelityCheck must NOT mask unrecorded S1 -> S2 drift: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("clean check")),
+            "clean unchanged-hash H -> H (fidelity=equivalent) should be omitted: {lines:?}"
+        );
     }
 }

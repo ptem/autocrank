@@ -340,12 +340,85 @@ pub async fn swarm_land_handler(
     }
     match state
         .swarm
-        .land_card(&state.root, &state.sync_lock, &run_id, &thread, &card)
+        .land_card(
+            &state.root,
+            &state.sync_lock,
+            &state.evidence_lock,
+            &run_id,
+            &thread,
+            &card,
+        )
         .await
     {
         Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
         Err(e) => (
             StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": e.to_string(),
+                "run": state.swarm.snapshot(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct SwarmFidelityReq {
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+pub async fn swarm_fidelity_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((run_id, thread, card)): AxPath<(String, String, String)>,
+    body: Option<Json<SwarmFidelityReq>>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, None) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) || !is_valid_slug(&card) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or card slug").into_response();
+    }
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let effort = match req
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match EffortLevel::parse(raw) {
+            Some(e) => Some(e),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("invalid effort `{raw}`") })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    match state
+        .swarm
+        .check_card_fidelity(
+            &state.root,
+            &run_id,
+            &thread,
+            &card,
+            req.driver,
+            req.model,
+            effort,
+        )
+        .await
+    {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": e.to_string(),
                 "run": state.swarm.snapshot(),

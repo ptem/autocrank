@@ -110,6 +110,7 @@ pub(crate) fn snapshot_active_referees(state: &AppState) -> BTreeMap<String, Str
         .unwrap_or_else(|e| e.into_inner());
     guard
         .iter()
+        .filter(|(k, _)| !k.starts_with("fidelity:"))
         .map(|(k, v)| (k.clone(), v.job_id.clone()))
         .collect()
 }
@@ -119,7 +120,11 @@ pub(crate) fn snapshot_active_referee_details(state: &AppState) -> BTreeMap<Stri
         .active_referees
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    guard
+        .iter()
+        .filter(|(k, _)| !k.starts_with("fidelity:"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 fn lock_jobs(state: &AppState) -> std::sync::MutexGuard<'_, JobStore> {
@@ -318,6 +323,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/t/{thread}/c/{claim}/context-prompt",
             get(workbench::context_prompt_handler),
         )
+        .route(
+            "/t/{thread}/c/{claim}/fidelity-prompt",
+            get(workbench::fidelity_prompt_handler),
+        )
         .route("/t/{thread}/notes", get(notes::notes_handler))
         .route("/t/{thread}/routes", get(routes::routes_handler))
         .route("/t/{thread}/ledger", get(ledger::ledger_handler))
@@ -434,6 +443,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 post(workbench::run_referee_handler),
             )
             .route(
+                "/t/{thread}/c/{claim}/run-fidelity",
+                post(workbench::run_fidelity_handler),
+            )
+            .route(
                 "/t/{thread}/c/{claim}/referee",
                 post(workbench::record_referee_handler),
             )
@@ -481,6 +494,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route(
                 "/api/swarm/{id}/land/{thread}/{card}",
                 post(swarm::swarm_land_handler),
+            )
+            .route(
+                "/api/swarm/{id}/fidelity/{thread}/{card}",
+                post(swarm::swarm_fidelity_handler),
             )
             .route(
                 "/api/swarm/{id}/discard/{thread}/{card}",

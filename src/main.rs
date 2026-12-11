@@ -48,9 +48,10 @@ use crate::merkle::{
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::referee::{
-    PromptRole, RefereeExecOptions, RefereeExecResult, RefereePrep, compose_prompt,
-    execute_prepared_referee_pass, parse_referee_output, prepare_referee_pass,
-    record_manual_referee_pass,
+    FidelityExecOptions, FidelityExecResult, FidelityTarget, PromptRole, RefereeExecOptions,
+    RefereeExecResult, RefereePrep, compose_fidelity_prompt, compose_prompt, execute_fidelity_pass,
+    execute_prepared_referee_pass, parse_referee_output, prepare_fidelity_pass,
+    prepare_referee_pass, record_manual_referee_pass,
 };
 use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
 use crate::web::views::AccessMode;
@@ -210,10 +211,16 @@ enum Commands {
     },
     /// Export a self-contained prompt packet for HITL paste or piping into an agent CLI
     Prompt {
-        /// Role: context | scout | falsify | develop | fix | referee
+        /// Role: context | scout | falsify | develop | fix | referee | fidelity
         role: String,
         thread: String,
         claim: Option<String>,
+        /// Baseline git revision for `fidelity` role (e.g. HEAD~1 or commit SHA)
+        #[arg(long, conflicts_with = "against_excerpt")]
+        against: Option<String>,
+        /// Compare against the card's `audited_excerpt` (for `fidelity` role)
+        #[arg(long, conflicts_with = "against")]
+        against_excerpt: bool,
     },
     /// Compact, token-lean orientation dump for a thread or single card (exact slug or title match)
     Context {
@@ -699,6 +706,33 @@ enum RefereeAction {
         #[arg(long)]
         skip_prechecks: bool,
     },
+    /// Opt-in blind statement-fidelity check comparing current statement against git history or audited excerpt
+    Fidelity {
+        thread: String,
+        claim: String,
+        /// Baseline git revision to compare against (e.g. HEAD~1 or commit SHA)
+        #[arg(long, conflicts_with = "against_excerpt")]
+        against: Option<String>,
+        /// Compare against the card's `audited_excerpt` verbatim text
+        #[arg(long, conflicts_with = "against")]
+        against_excerpt: bool,
+        /// Driver name from drivers.toml (defaults to project.toml default_referee_driver)
+        #[arg(long)]
+        driver: Option<String>,
+        /// Optional model override passed to the blind driver
+        #[arg(long)]
+        model: Option<String>,
+        /// Reasoning effort override: low | medium | high | max (defaults to configured referee effort)
+        #[arg(long)]
+        effort: Option<String>,
+    },
+}
+
+fn is_cook_worker_env() -> bool {
+    std::env::var(COOK_WORKER_ENV).ok().is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+    })
 }
 
 fn resolve_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
@@ -1332,6 +1366,78 @@ async fn main() -> Result<()> {
                     out.notes
                 );
             }
+            RefereeAction::Fidelity {
+                thread,
+                claim,
+                against,
+                against_excerpt,
+                driver,
+                model,
+                effort,
+            } => {
+                if is_cook_worker_env() {
+                    bail!(
+                        "refusing to run `autocrank referee fidelity` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`): workers must not write `.evidence/`"
+                    );
+                }
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let target = if against_excerpt {
+                    FidelityTarget::Excerpt
+                } else if let Some(r) = against {
+                    FidelityTarget::GitRef(r)
+                } else {
+                    FidelityTarget::Auto
+                };
+                let prepared = prepare_fidelity_pass(&ws, &thread, &claim, &target, 50)?;
+
+                let eff = crate::settings::load_effective_settings(&ws);
+                let driver_name = driver
+                    .or(eff.default_referee_driver)
+                    .unwrap_or_else(|| "claude-code".into());
+                let eff_level = match effort.as_deref() {
+                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
+                        anyhow!(
+                            "invalid `--effort` value `{raw}` (expected low | medium | high | max)"
+                        )
+                    })?,
+                    None => eff.default_referee_effort,
+                };
+                let drivers = load_drivers(&root)?;
+                let drv = drivers
+                    .drivers
+                    .get(&driver_name)
+                    .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
+                let exec_opts = FidelityExecOptions {
+                    ws_root: &root,
+                    ledger_root: &root,
+                    driver_name: &driver_name,
+                    driver: drv,
+                    model,
+                    effort: eff_level,
+                    step_timeout: None,
+                    log_tx: None,
+                    cancel_rx: None,
+                    evidence_lock: None,
+                    persist_evidence: true,
+                };
+                let FidelityExecResult::Completed(out) =
+                    execute_fidelity_pass(&prepared, &exec_opts).await?
+                else {
+                    bail!("fidelity check cancelled");
+                };
+                for w in &out.invocation.warnings {
+                    eprintln!("[warn] {w}");
+                }
+                let from_short = &out.baseline.from_statement_hash
+                    [..7.min(out.baseline.from_statement_hash.len())];
+                let to_short =
+                    &out.baseline.to_statement_hash[..7.min(out.baseline.to_statement_hash.len())];
+                println!(
+                    "Statement fidelity `{}` recorded on `{thread}/{claim}` (baseline `{}`, {from_short} -> {to_short}) [effort={eff_level}, {}ms]\n{}",
+                    out.verdict, out.baseline.label, out.invocation.wall_ms, out.notes
+                );
+            }
         },
         Commands::Verify {
             thread,
@@ -1440,11 +1546,33 @@ async fn main() -> Result<()> {
             role,
             thread,
             claim,
+            against,
+            against_excerpt,
         } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
             let r = PromptRole::from_str(&role)?;
-            print!("{}", compose_prompt(&ws, &thread, claim.as_deref(), r)?);
+            if r != PromptRole::Fidelity && (against.is_some() || against_excerpt) {
+                bail!(
+                    "`--against` and `--against-excerpt` are only supported with role `fidelity`"
+                );
+            }
+            if r == PromptRole::Fidelity {
+                let cid = claim
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("role `fidelity` requires a `<claim>` card slug"))?;
+                let target = if against_excerpt {
+                    FidelityTarget::Excerpt
+                } else if let Some(ref_str) = against {
+                    FidelityTarget::GitRef(ref_str)
+                } else {
+                    FidelityTarget::Auto
+                };
+                let (prompt, _) = compose_fidelity_prompt(&ws, &thread, cid, &target, 50)?;
+                print!("{prompt}");
+            } else {
+                print!("{}", compose_prompt(&ws, &thread, claim.as_deref(), r)?);
+            }
         }
         Commands::Context { thread, claim } => {
             let root = resolve_root(cli.root)?;

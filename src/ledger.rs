@@ -800,7 +800,10 @@ pub fn compute_advanced_ledger_stats(
                 outcomes: BTreeMap::new(),
             });
         crow.runs += 1;
-        if is_ref {
+        let is_audit_role = is_ref
+            || e.role.eq_ignore_ascii_case("referee")
+            || e.role.eq_ignore_ascii_case("fidelity");
+        if is_audit_role {
             crow.referee_runs += 1;
         } else {
             crow.dev_runs += 1;

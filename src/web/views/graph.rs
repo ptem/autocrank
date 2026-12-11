@@ -1531,6 +1531,10 @@ pub fn render_graph_page(
     <div id="cb-swarm-review" class="cb-swarm-review" hidden>
       <div class="cb-swarm-review-head">Auto-land paused for human review</div>
       <ul id="cb-swarm-review-reasons" class="cb-swarm-review-reasons"></ul>
+      <div class="cb-swarm-review-actions" style="display:flex;align-items:center;gap:8px;margin-top:6px;flex-wrap:wrap">
+        <button type="button" id="cb-swarm-fidelity-btn" class="rr-btn-compact" hidden>Check statement fidelity</button>
+        <span id="cb-swarm-fidelity-out" class="small muted" hidden></span>
+      </div>
       <details id="cb-swarm-review-diff-wrap" class="cb-swarm-review-diff-wrap" hidden>
         <summary>Inspect branch diff</summary>
         <pre id="cb-swarm-review-diff" class="cb-swarm-review-diff"></pre>
@@ -3253,6 +3257,8 @@ pub fn render_graph_page(
   var swarmLogPre = document.getElementById("cb-swarm-log");
   var swarmReviewBox = document.getElementById("cb-swarm-review");
   var swarmReviewReasons = document.getElementById("cb-swarm-review-reasons");
+  var swarmFidelityBtn = document.getElementById("cb-swarm-fidelity-btn");
+  var swarmFidelityOut = document.getElementById("cb-swarm-fidelity-out");
   var swarmReviewDiffWrap = document.getElementById("cb-swarm-review-diff-wrap");
   var swarmReviewDiff = document.getElementById("cb-swarm-review-diff");
 
@@ -3306,6 +3312,20 @@ pub fn render_graph_page(
       var d = cardObj.review_diff || "";
       swarmReviewDiffWrap.hidden = !d;
       swarmReviewDiff.textContent = d;
+    }}
+    if (swarmFidelityBtn) {{
+      swarmFidelityBtn.hidden = !(cardObj.can_fidelity_check || cardObj.fidelity_running);
+      swarmFidelityBtn.disabled = !!cardObj.fidelity_running;
+      swarmFidelityBtn.textContent = cardObj.fidelity_running ? "Checking fidelity…" : "Check statement fidelity";
+    }}
+    if (swarmFidelityOut) {{
+      if (cardObj.fidelity_verdict) {{
+        swarmFidelityOut.hidden = false;
+        swarmFidelityOut.textContent = "Fidelity: " + String(cardObj.fidelity_verdict).toUpperCase() + (cardObj.fidelity_summary ? " — " + cardObj.fidelity_summary : "");
+      }} else {{
+        swarmFidelityOut.hidden = true;
+        swarmFidelityOut.textContent = "";
+      }}
     }}
   }}
   function isSwarmPhaseActive(phase) {{
@@ -4044,6 +4064,43 @@ pub fn render_graph_page(
         .catch(function () {{
           swarmLandBtn.disabled = false;
           swarmLandBtn.textContent = "Land branch";
+        }});
+    }});
+  }}
+  if (swarmFidelityBtn) {{
+    swarmFidelityBtn.addEventListener("click", function () {{
+      if (!swarmRun || !swarmSelectedKey) return;
+      var cardObj = swarmRun.cards.find(function (c) {{ return c.key === swarmSelectedKey; }});
+      if (!cardObj) return;
+      swarmFidelityBtn.disabled = true;
+      swarmFidelityBtn.textContent = "Checking fidelity…";
+      var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/fidelity/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
+      fetch(url, {{
+        method: "POST",
+        headers: {{
+          "X-Autocrank-Csrf": DATA.csrf,
+          "Content-Type": "application/json"
+        }},
+        body: "{{}}"
+      }})
+        .then(function (r) {{ return r.json().then(function (j) {{ return {{ ok: r.ok, body: j }}; }}); }})
+        .then(function (res) {{
+          if (res.ok && res.body) {{
+            renderSwarmState(res.body);
+          }} else if (res.body && res.body.run) {{
+            renderSwarmState(res.body.run);
+            if (swarmFidelityOut && res.body.error) {{
+              swarmFidelityOut.hidden = false;
+              swarmFidelityOut.textContent = "Error: " + res.body.error;
+            }}
+          }} else {{
+            swarmFidelityBtn.disabled = false;
+            swarmFidelityBtn.textContent = "Check statement fidelity";
+          }}
+        }})
+        .catch(function () {{
+          swarmFidelityBtn.disabled = false;
+          swarmFidelityBtn.textContent = "Check statement fidelity";
         }});
     }});
   }}

@@ -741,8 +741,10 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/t/t1/c/c1/links",
         "/t/t1/c/c1/run-check",
         "/t/t1/c/c1/run-referee",
+        "/t/t1/c/c1/run-fidelity",
         "/t/t1/c/c1/referee",
         "/t/t1/c/c1/verify",
+        "/api/swarm/s1/fidelity/t1/c1",
         "/t/t1/notes/save",
         "/t/t1/manuscript/verify",
         "/t/t1/compile-pdf",
@@ -4941,4 +4943,129 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
     let out2 = tempdir().unwrap();
     let rep2 = crate::export::export_static_site(root, out2.path(), false).unwrap();
     assert!(rep2.pages > 0);
+}
+
+#[tokio::test]
+async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "fid-web", "t1", VerificationMode::Hybrid).unwrap();
+    let pdf = root.join("p.pdf");
+    std::fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+    let (sid, _) = crate::library::add_local_pdf(root, &pdf, Some("Paper"), None, false)
+        .await
+        .unwrap();
+    let (ex_slug, _) = crate::library::create_excerpt_with_body(
+        root,
+        &sid,
+        "Lemma 1",
+        Some("2"),
+        Some(2),
+        ExcerptStatus::Verified,
+        Some("For all $x \\in X$, $f(x) \\ge 0$."),
+    )
+    .unwrap();
+    let ex_ref = format!("{sid}#{ex_slug}");
+    crate::workspace::create_card_from_excerpt(root, "t1", &ex_ref, Some("c1"), None, false)
+        .unwrap();
+
+    // Persist a FidelityCheck entry so Workbench renders its persisted summary across reloads
+    let ws0 = Workspace::load(root).unwrap();
+    let st0 = evaluate_workspace(&ws0)
+        .card("t1", "c1")
+        .unwrap()
+        .statement_hash
+        .clone();
+    let mut ev0 = EvidenceFile::default();
+    ev0.append_statement_history(StatementHistoryEntry {
+        from_statement_hash: Some(st0.clone()),
+        to_statement_hash: st0.clone(),
+        recorded_at: chrono::Utc::now(),
+        action: StatementAction::FidelityCheck,
+        reason: Some("[against excerpt via stub] Exact match.".into()),
+        fidelity: Some("equivalent".into()),
+        git_sha: None,
+    });
+    ws0.save_evidence("t1", "c1", &ev0).unwrap();
+
+    let canon = root.canonicalize().unwrap();
+    let ro_state = Arc::new(AppState::new(
+        canon.clone(),
+        AccessMode::ReadOnly,
+        String::new(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let ro_app = build_router(ro_state);
+
+    // 1. ReadOnly allows ?mode=excerpt fidelity-prompt, but rejects arbitrary git refs!
+    let r_ex = ro_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1/fidelity-prompt?mode=excerpt")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ex.status(), StatusCode::OK);
+    let body_ex = String::from_utf8(
+        r_ex.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body_ex.contains("Statement Fidelity Audit"));
+    assert!(body_ex.contains("[BEFORE:1]"));
+
+    let r_bad_ref = ro_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1/fidelity-prompt?mode=git&against=swarm/secret")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_ref.status(), StatusCode::BAD_REQUEST);
+
+    // 2. ReadOnly Workbench shows collapsed Statement fidelity check & Last check, with zero POST forms
+    let ro_wb = String::from_utf8(
+        ro_app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/c/c1")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(ro_wb.contains("Statement fidelity check"));
+    assert!(ro_wb.contains("Copy blind fidelity prompt"));
+    assert!(ro_wb.contains("Exact match."));
+    assert!(!ro_wb.to_ascii_lowercase().contains("method=\"post\""));
+
+    // 3. StaticExport omits /fidelity-prompt and passes static export link check cleanly
+    let out_dir = tempdir().unwrap();
+    let stats = crate::export::export_static_site(root, out_dir.path(), false).unwrap();
+    assert!(stats.pages > 0);
+    let exported_card =
+        std::fs::read_to_string(out_dir.path().join("t/t1/c/c1/index.html")).unwrap();
+    assert!(!exported_card.contains("/fidelity-prompt"));
+    assert!(exported_card.contains("Statement fidelity:"));
 }

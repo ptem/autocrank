@@ -4,9 +4,10 @@ use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown
 use crate::merkle::{compute_next_frontier, evaluate_workspace, sha256_bytes};
 use crate::model::*;
 use crate::referee::{
-    PromptRole, RefereeExecOptions, RefereeExecResult, RefereePrep, compose_prompt,
-    execute_prepared_referee_pass, parse_referee_output, prepare_referee_pass,
-    record_manual_referee_pass,
+    FidelityExecOptions, FidelityExecResult, FidelityTarget, PromptRole, RefereeExecOptions,
+    RefereeExecResult, RefereePrep, compose_fidelity_prompt, compose_prompt, execute_fidelity_pass,
+    execute_prepared_referee_pass, is_read_only_safe_git_ref, parse_referee_output,
+    prepare_fidelity_pass, prepare_referee_pass, record_manual_referee_pass,
 };
 use crate::runners::run_bound_check;
 use crate::web::views;
@@ -439,6 +440,116 @@ pub async fn context_prompt_handler(
         )
             .into_response()),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct FidelityPromptQuery {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub against: Option<String>,
+}
+
+fn parse_web_fidelity_target(
+    mode: Option<&str>,
+    against: Option<&str>,
+    read_only: bool,
+) -> Result<(FidelityTarget, usize), String> {
+    let m = mode.unwrap_or("auto").trim().to_ascii_lowercase();
+    let max_depth = if read_only { 10 } else { 50 };
+    match m.as_str() {
+        "" | "auto" => {
+            if let Some(r) = against.map(str::trim).filter(|s| !s.is_empty()) {
+                if read_only && !is_read_only_safe_git_ref(r) {
+                    return Err(
+                        "read-only mode allows only `HEAD` or `HEAD~1..=HEAD~10` for `against`"
+                            .into(),
+                    );
+                }
+                Ok((FidelityTarget::GitRef(r.to_string()), max_depth))
+            } else {
+                Ok((FidelityTarget::Auto, max_depth))
+            }
+        }
+        "excerpt" => Ok((FidelityTarget::Excerpt, max_depth)),
+        "git" => {
+            let r = against
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "specify a git revision (e.g. HEAD~1 or commit SHA)".to_string())?;
+            if read_only && !is_read_only_safe_git_ref(r) {
+                return Err(
+                    "read-only mode allows only `HEAD` or `HEAD~1..=HEAD~10` for `against`".into(),
+                );
+            }
+            Ok((FidelityTarget::GitRef(r.to_string()), max_depth))
+        }
+        other => Err(format!(
+            "invalid baseline mode `{other}` (expected auto | excerpt | git)"
+        )),
+    }
+}
+
+pub async fn fidelity_prompt_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Query(q): Query<FidelityPromptQuery>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
+    }
+    let (target, max_depth) = parse_web_fidelity_target(
+        q.mode.as_deref(),
+        q.against.as_deref(),
+        state.mode.is_read_only(),
+    )
+    .map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+
+    let root = state.root.clone();
+    let thread_s = thread.clone();
+    let claim_s = claim.clone();
+    let is_ro = state.mode.is_read_only();
+    let res = tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, String)> {
+        let ws = Workspace::load(&root)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let Some(td) = ws.threads.get(&thread_s) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("Thread `{thread_s}` not found"),
+            ));
+        };
+        if !td.claims.contains_key(&claim_s) {
+            return Err((StatusCode::NOT_FOUND, "Card not found".into()));
+        }
+        compose_fidelity_prompt(&ws, &thread_s, &claim_s, &target, max_depth)
+            .map(|(p, _)| p)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        )
+            .into_response()
+    })?;
+
+    match res {
+        Ok(prompt) => Ok((
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            prompt,
+        )
+            .into_response()),
+        Err((StatusCode::NOT_FOUND, _))
+            if !is_ro && state.root.join(".git/MERGE_HEAD").is_file() =>
+        {
+            Err(Redirect::temporary("/sync").into_response())
+        }
+        Err((code, msg)) => Err((code, msg).into_response()),
     }
 }
 
@@ -977,6 +1088,237 @@ pub async fn run_referee_handler(
         .to_string();
         return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
     }
+    Redirect::to(&format!("/t/{thread}/c/{claim}?job={job_id}")).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RunFidelityForm {
+    csrf: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    against: String,
+    #[serde(default)]
+    driver: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    effort: String,
+}
+
+pub async fn run_fidelity_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<RunFidelityForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+    }
+    let (target, max_depth) =
+        match parse_web_fidelity_target(Some(&form.mode), Some(&form.against), false) {
+            Ok(v) => v,
+            Err(msg) => {
+                let encoded = crate::web::percent_encode_query(&msg);
+                return Redirect::to(&format!("/t/{thread}/c/{claim}?err={encoded}"))
+                    .into_response();
+            }
+        };
+
+    let ws_init = match load_ws(&state) {
+        Ok(w) => w,
+        Err(e) => return e,
+    };
+    let td = match require_thread(&ws_init, &thread) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if !td.claims.contains_key(&claim) {
+        return (StatusCode::NOT_FOUND, "Card not found").into_response();
+    }
+    let eff_init = crate::settings::load_effective_settings(&ws_init);
+    let driver_name = if form.driver.trim().is_empty() {
+        eff_init
+            .default_referee_driver
+            .unwrap_or_else(|| "claude-code".into())
+    } else {
+        form.driver.trim().to_string()
+    };
+    let model_raw = if form.model.trim().is_empty() {
+        None
+    } else {
+        Some(form.model.trim().to_string())
+    };
+    let effort_bg = EffortLevel::parse(&form.effort);
+
+    let fid_key = format!("fidelity:{thread}/{claim}");
+    let seq = REF_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let new_job_id = format!("fid-{}-{seq}", Utc::now().timestamp_millis());
+    let existing_job = {
+        let mut active = state
+            .active_referees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = active.get(&fid_key) {
+            Some(existing.job_id.clone())
+        } else {
+            active.insert(
+                fid_key.clone(),
+                ActiveJobInfo::new(
+                    new_job_id.clone(),
+                    "FID".into(),
+                    model_raw.clone().unwrap_or_else(|| driver_name.clone()),
+                ),
+            );
+            None
+        }
+    };
+    if let Some(existing_job_id) = existing_job {
+        return Redirect::to(&format!("/t/{thread}/c/{claim}?job={existing_job_id}"))
+            .into_response();
+    }
+
+    let job_id = new_job_id;
+    let active_guard = ActiveRefGuard {
+        state: Arc::clone(&state),
+        key: fid_key,
+        job_id: job_id.clone(),
+    };
+    let _tx = register_job(&state, job_id.clone());
+    append_job_line(
+        &state,
+        &job_id,
+        format!(
+            "[fidelity] starting blind statement-fidelity check via `{driver_name}` on `{thread}/{claim}` ..."
+        ),
+    );
+
+    let state_bg = state;
+    let jid_bg = job_id.clone();
+    let thread_bg = thread.clone();
+    let claim_bg = claim.clone();
+    let driver_bg = driver_name;
+    let model_bg = model_raw;
+    tokio::spawn(async move {
+        let _active_guard = active_guard;
+        let root_prep = state_bg.root.clone();
+        let thread_prep = thread_bg.clone();
+        let claim_prep = claim_bg.clone();
+        let prepared = match tokio::task::spawn_blocking(move || {
+            let ws = Workspace::load(&root_prep)?;
+            prepare_fidelity_pass(&ws, &thread_prep, &claim_prep, &target, max_depth)
+        })
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] {e:#}"));
+                return;
+            }
+            Err(e) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] prep task failed: {e}"));
+                return;
+            }
+        };
+        append_job_line(
+            &state_bg,
+            &jid_bg,
+            format!(
+                "[fidelity] comparing baseline `{}` ...",
+                prepared.baseline.label
+            ),
+        );
+
+        let ws = match Workspace::load(&state_bg.root) {
+            Ok(w) => w,
+            Err(e) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] workspace load: {e:#}"));
+                return;
+            }
+        };
+        let drivers = match load_drivers(&state_bg.root) {
+            Ok(d) => d,
+            Err(e) => {
+                append_job_line(&state_bg, &jid_bg, format!("[error] drivers.toml: {e:#}"));
+                return;
+            }
+        };
+        let Some(drv) = drivers.drivers.get(&driver_bg).cloned() else {
+            append_job_line(
+                &state_bg,
+                &jid_bg,
+                format!("[error] unknown driver `{driver_bg}`"),
+            );
+            return;
+        };
+        let eff_settings = crate::settings::load_effective_settings(&ws);
+        let eff_level = effort_bg.unwrap_or(eff_settings.default_referee_effort);
+        let (fid_tx, mut fid_rx) = tokio::sync::broadcast::channel::<String>(256);
+        let state_stream = state_bg.clone();
+        let jid_stream = jid_bg.clone();
+        let stream_pump = tokio::spawn(async move {
+            loop {
+                match fid_rx.recv().await {
+                    Ok(line) => append_job_line(&state_stream, &jid_stream, line),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        let exec_opts = FidelityExecOptions {
+            ws_root: &state_bg.root,
+            ledger_root: &state_bg.root,
+            driver_name: &driver_bg,
+            driver: &drv,
+            model: model_bg,
+            effort: eff_level,
+            step_timeout: Some(std::time::Duration::from_secs(300)),
+            log_tx: Some(&fid_tx),
+            cancel_rx: None,
+            evidence_lock: Some(&state_bg.evidence_lock),
+            persist_evidence: true,
+        };
+        let res = execute_fidelity_pass(&prepared, &exec_opts).await;
+        drop(fid_tx);
+        let _ = stream_pump.await;
+        match res {
+            Ok(FidelityExecResult::Completed(out)) => {
+                for w in &out.invocation.warnings {
+                    append_job_line(&state_bg, &jid_bg, format!("[warn] {w}"));
+                }
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!(
+                        "[fidelity] verdict={} against `{}` [effort={eff_level}, {}ms]",
+                        out.verdict, out.baseline.label, out.invocation.wall_ms
+                    ),
+                );
+                for line in out.notes.lines().take(25) {
+                    append_job_line(&state_bg, &jid_bg, format!("  {line}"));
+                }
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!("[done] fidelity={}", out.verdict),
+                );
+            }
+            Ok(FidelityExecResult::Cancelled) => {
+                append_job_line(&state_bg, &jid_bg, "[done] cancelled".into());
+            }
+            Err(e) => {
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!("[error] fidelity check failed: {e:#}"),
+                );
+            }
+        }
+    });
+
     Redirect::to(&format!("/t/{thread}/c/{claim}?job={job_id}")).into_response()
 }
 

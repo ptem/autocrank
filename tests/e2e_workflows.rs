@@ -2050,3 +2050,120 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
         "expected human-only gate error mentioning CLAUDECODE"
     );
 }
+
+#[test]
+fn e2e_blind_statement_fidelity_cli_and_audit_workflow() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init", "--name", "fid-e2e", "--thread", "main", "--mode", "hybrid",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let card_path = root.join("threads/main/cards/c1.md");
+    fs::write(
+        &card_path,
+        "+++\ntitle = \"Main Claim\"\n+++\n\n## Statement\n\nFor all integers $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSECRET_PROOF_TEXT.\n\n## Notes\n\nSECRET_NOTES_TEXT.\n",
+    )
+    .unwrap();
+    run_git(root, &["init", "-b", "main"]);
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "v1 statement"]);
+
+    // Weaken the statement (add extra restriction n >= 2)
+    fs::write(
+        &card_path,
+        "+++\ntitle = \"Main Claim\"\n+++\n\n## Statement\n\nFor all integers $n \\ge 2$, $n^2 \\ge n$.\n\n## Proof\n\nSECRET_PROOF_TEXT.\n\n## Notes\n\nSECRET_NOTES_TEXT.\n",
+    )
+    .unwrap();
+    run_git(root, &["add", "-A"]);
+    run_git(root, &["commit", "-m", "v2 weakened statement"]);
+
+    // 1. `prompt fidelity` exports isolated blind prompt without proof/notes;
+    //    `--against` on non-fidelity role is rejected.
+    let bad_flag = run_ac(
+        root,
+        &["prompt", "referee", "main", "c1", "--against", "HEAD~1"],
+    );
+    assert!(!bad_flag.status.success());
+
+    let prompt_out = run_ac(
+        root,
+        &["prompt", "fidelity", "main", "c1", "--against", "HEAD~1"],
+    );
+    assert!(
+        prompt_out.status.success(),
+        "prompt fidelity failed:\n{}",
+        String::from_utf8_lossy(&prompt_out.stderr)
+    );
+    let prompt_txt = String::from_utf8_lossy(&prompt_out.stdout);
+    assert!(prompt_txt.contains("[BEFORE:1] For all integers $n \\ge 1$"));
+    assert!(prompt_txt.contains("[AFTER:1] For all integers $n \\ge 2$"));
+    assert!(!prompt_txt.contains("SECRET_PROOF_TEXT"));
+    assert!(!prompt_txt.contains("SECRET_NOTES_TEXT"));
+
+    // 2. `referee fidelity` is blocked inside AUTOCRANK_COOK_WORKER=1
+    let worker_blocked = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(["referee", "fidelity", "main", "c1"])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(!worker_blocked.status.success());
+    assert!(String::from_utf8_lossy(&worker_blocked.stderr).contains("AUTOCRANK_COOK_WORKER"));
+
+    // 3. Configure a local stub CLI driver and run `autocrank referee fidelity main c1`
+    let shim = root.join("stub-fid.sh");
+    write_exec_script(
+        &shim,
+        "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-fidelity\\nVERDICT: WEAKENED\\nCHANGES: [BEFORE:1] \"n \\\\ge 1\" vs [AFTER:1] \"n \\\\ge 2\" — dropped n=1\\nABSTAIN_REASON: none\\nSUMMARY: Statement weakened by restricting n >= 2.\\n```\\n'\n",
+    );
+    let xdg_dir = root.join(".xdg/autocrank");
+    fs::create_dir_all(&xdg_dir).unwrap();
+    fs::write(
+        xdg_dir.join("drivers.toml"),
+        format!(
+            "[drivers.fid-stub]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+            shim.display()
+        ),
+    )
+    .unwrap();
+
+    let fid_run = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(["referee", "fidelity", "main", "c1", "--driver", "fid-stub"])
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".xdg"))
+        .output()
+        .unwrap();
+    assert!(
+        fid_run.status.success(),
+        "referee fidelity failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&fid_run.stdout),
+        String::from_utf8_lossy(&fid_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&fid_run.stdout).contains("Statement fidelity `WEAKENED`"));
+
+    // 4. `audit --json` surfaces the recorded fidelity_check transition
+    let audit_out = run_ac(root, &["audit", "--thread", "main", "--json"]);
+    assert!(audit_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    let revs = parsed["statement_revisions"].as_array().unwrap();
+    assert_eq!(revs.len(), 1);
+    let transitions = revs[0]["transitions"].as_array().unwrap();
+    assert!(
+        transitions.iter().any(|t| t
+            .as_str()
+            .is_some_and(|s| s.contains("fidelity_check, fidelity=weakened"))),
+        "expected fidelity_check transition in audit JSON: {transitions:?}"
+    );
+}

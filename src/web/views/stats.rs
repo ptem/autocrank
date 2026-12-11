@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 
 fn outcome_tone(outcome: &str) -> &'static str {
     match outcome.to_ascii_uppercase().as_str() {
-        "PASS" | "OK" => "success",
-        "GAP" | "ABSTAIN" | "UNVERIFIABLE" | "NEEDS_REVISION" => "warning",
-        "FAIL" | "ERROR" => "error",
+        "PASS" | "OK" | "EQUIVALENT" => "success",
+        "GAP" | "ABSTAIN" | "UNVERIFIABLE" | "NEEDS_REVISION" | "STRONGER" => "warning",
+        "FAIL" | "ERROR" | "WEAKENED" | "DIFFERENT" | "PARSE_ERROR" => "error",
         _ => "muted",
     }
 }
@@ -26,10 +26,15 @@ fn render_outcome_dots(outcomes: &BTreeMap<String, usize>) -> String {
     }
     let order = [
         "PASS",
+        "EQUIVALENT",
+        "STRONGER",
         "GAP",
         "ABSTAIN",
         "FAIL",
+        "WEAKENED",
+        "DIFFERENT",
         "NEEDS_REVISION",
+        "PARSE_ERROR",
         "ok",
         "error",
     ];

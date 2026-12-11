@@ -4,11 +4,15 @@ use crate::drivers::{
 };
 use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
 use crate::merkle::{
-    CardKey, compute_next_frontier, current_check_file_hashes, evaluate_workspace, parse_card_ref,
+    CardKey, compute_card_statement_hash, compute_next_frontier, current_check_file_hashes,
+    evaluate_workspace, parse_card_ref,
 };
 use crate::model::*;
 use crate::prechecks::{PrecheckReport, run_referee_prechecks};
-use crate::workspace::{ThreadData, Workspace, normalize_repo_rel_path, safe_join};
+use crate::workspace::{
+    ThreadData, Workspace, demote_h2_outside_fences, normalize_repo_rel_path, parse_claim_file,
+    read_evidence_strict, safe_join,
+};
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
@@ -27,6 +31,8 @@ const QUOTE_RETRY_MAX_SECS: u64 = 90;
 const QUOTE_RETRY_MIN_REMAINING_SECS: u64 = 15;
 
 pub const REFEREE_SYSTEM_PROMPT: &str = "You are a blind, adversarial mathematical referee auditing a single self-contained claim packet. Do NOT attempt to invoke tools, read files, or inspect external context—everything you need is inlined in the user prompt with section line anchors ([S:N], [P:N], [PF:N], [DEP:N], [CONV:N], [EX:N], [CHK:N], [DIFF:N]). Report only concrete mathematical errors, logical gaps, unverified or mismatched excerpts, and deficient or circular check scripts, grounding every CRITICAL_ERRORS and GAPS item in an exact [SECTION:LINE] anchor and verbatim quoted snippet from the packet, and end with the exact fenced `autocrank-verdict` block.";
+
+pub const FIDELITY_SYSTEM_PROMPT: &str = "You are a blind mathematical statement-fidelity auditor comparing a BEFORE statement against an AFTER statement (plus linked conventions, definitions, and excerpt context) in a single self-contained packet. Do NOT invoke tools, read files, or inspect proofs or external context. Compare logical strength strictly: EQUIVALENT means BEFORE <=> AFTER under the stated conventions/definitions (cosmetic/notation cleanup only); STRONGER means AFTER => BEFORE strictly (weaker/fewer hypotheses or stronger conclusion); WEAKENED means BEFORE => AFTER strictly (added/narrowed hypotheses, restricted quantifiers/edge cases, or weaker/dropped conclusion — WARNING: adding a hypothesis makes the theorem WEAKENED, NOT STRONGER); DIFFERENT means incomparable claims or changed underlying object/definition semantics; ABSTAIN means logical equivalence cannot be determined from this packet alone. Quote exact [BEFORE:L] and [AFTER:M] lines for every semantic change, and end with the exact fenced `autocrank-fidelity` block.";
 
 const AUDIT_SECTION_ORDER: &[&str] = &["S", "P", "PF", "DEP", "CONV", "EX", "CHK", "DIFF"];
 
@@ -112,6 +118,7 @@ pub enum PromptRole {
     Develop,
     Fix,
     Referee,
+    Fidelity,
 }
 
 impl PromptRole {
@@ -123,8 +130,9 @@ impl PromptRole {
             "develop" => Ok(Self::Develop),
             "fix" | "fixer" => Ok(Self::Fix),
             "referee" => Ok(Self::Referee),
+            "fidelity" => Ok(Self::Fidelity),
             _ => bail!(
-                "unknown role `{s}` (expected context | scout | falsify | develop | fix | referee)"
+                "unknown role `{s}` (expected context | scout | falsify | develop | fix | referee | fidelity)"
             ),
         }
     }
@@ -176,14 +184,100 @@ fn sha256_bytes_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-fn git_show_file_bytes(root: &Path, git_ref: &str, rel_path: &str) -> Option<Vec<u8>> {
-    if !root.join(".git").exists() {
-        return None;
+/// Validate a user-supplied git revision reference against an explicit safe allowlist
+/// (blocks leading `-` options, reflog `@{...}`, commit-message search `^{/...}`, range `..`,
+/// index specifiers `:`, whitespace, and control bytes).
+pub fn validate_git_ref(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("git ref cannot be empty");
+    }
+    if trimmed.len() > 128 {
+        bail!("git ref exceeds maximum length (128 chars)");
+    }
+    if trimmed.starts_with('-') {
+        bail!("invalid git ref `{trimmed}` (cannot start with `-`)");
+    }
+    if trimmed.contains("..")
+        || trimmed.contains("@{")
+        || trimmed.contains("^{")
+        || trimmed.contains(':')
+        || trimmed.contains('\\')
+    {
+        bail!("invalid git ref `{trimmed}` (disallowed revision operator)");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'~' | b'^' | b'-'))
+    {
+        bail!("invalid git ref `{trimmed}` (contains disallowed characters)");
+    }
+    Ok(trimmed)
+}
+
+/// Restrict `--read-only` web fidelity-prompt lookups to `HEAD` or `HEAD~1..=HEAD~10` so
+/// unauthenticated read-only viewers cannot probe arbitrary branches or commit history.
+pub fn is_read_only_safe_git_ref(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed == "HEAD" {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("HEAD~")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = rest.parse::<usize>()
+        && (1..=10).contains(&n)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_inside_git_work_tree(root: &Path) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .ok()
+        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+fn resolve_git_commit_oid(root: &Path, git_ref: &str) -> Result<String> {
+    let safe_ref = validate_git_ref(git_ref)?;
+    if !is_inside_git_work_tree(root) {
+        bail!("workspace is not inside a git work tree");
     }
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["show", &format!("{git_ref}:{rel_path}")])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{safe_ref}^{{commit}}"),
+        ])
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("cannot resolve git revision `{safe_ref}`: {stderr}");
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if oid.len() < 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("unexpected commit OID `{oid}` for git revision `{safe_ref}`");
+    }
+    Ok(oid)
+}
+
+fn git_show_file_bytes(root: &Path, git_ref: &str, rel_path: &str) -> Option<Vec<u8>> {
+    if !is_inside_git_work_tree(root) {
+        return None;
+    }
+    let rel_clean = rel_path.trim_start_matches("./");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["show", &format!("{git_ref}:./{rel_clean}")])
         .output()
         .ok()?;
     if out.status.success() {
@@ -490,6 +584,11 @@ pub fn compose_prompt(
     claim_id: Option<&str>,
     role: PromptRole,
 ) -> Result<String> {
+    if role == PromptRole::Fidelity {
+        let cid =
+            claim_id.ok_or_else(|| anyhow!("role `fidelity` requires a specific `<card>` slug"))?;
+        return Ok(compose_fidelity_prompt(ws, thread_slug, cid, &FidelityTarget::Auto, 50)?.0);
+    }
     Ok(compose_prompt_with_corpus(ws, thread_slug, claim_id, role, None)?.0)
 }
 
@@ -1330,6 +1429,9 @@ fn compose_prompt_with_corpus(
                  ```\n",
             );
         }
+        PromptRole::Fidelity => {
+            unreachable!("PromptRole::Fidelity is handled by compose_fidelity_prompt")
+        }
     }
 
     Ok((out, corpus))
@@ -1342,7 +1444,7 @@ pub fn append_cook_worker_instructions(prompt: &mut String, thread: &str, claim:
     prompt.push_str(&format!(
         "\n## Automated Worker Turn (`{}=1` — Overrides Interactive `AGENTS.md`)\n\
          You are executing inside an automated `autocrank cook` / Swarm worker turn.\n\
-         - **Do NOT run `autocrank referee run` or `autocrank referee record`, and do NOT spawn blind referee subagents.** \
+         - **Do NOT run `autocrank referee run`, `autocrank referee record`, or `autocrank referee fidelity`, and do NOT spawn blind referee subagents.** \
          The harness automatically runs bound checks, persists `.evidence/`, runs prechecks, and launches a fresh blind referee right after you exit.\n\
          - **Never modify `.evidence/`.** You may test bound checks directly or via `autocrank run-check {thread} {claim}` (dry-run mode in worker turns; does not write `.evidence/`) and run `autocrank referee precheck {thread} {claim}`.\n\
          - **Keep changes strictly in scope** (`threads/{thread}/cards/{claim}.md`, its `proof_file`, its bound checks under `threads/{thread}/checks/`, `threads/{thread}/routes.toml`, `conventions.toml`, or draft `library/excerpts/`). Do not leave temporary helper scripts (e.g. `rewrite.py`) in the repository.\n\
@@ -2645,6 +2747,1329 @@ pub async fn execute_prepared_referee_pass(
         changed_during_run: recorded.changed_during_run,
         skipped_clobber: recorded.skipped_clobber,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in Blind Statement-Fidelity Check (`PromptRole::Fidelity`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FidelityVerdict {
+    Equivalent,
+    Stronger,
+    Weakened,
+    Different,
+    Abstain,
+}
+
+impl FidelityVerdict {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let token = raw
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| {
+                matches!(c, '*' | '`' | '_' | '[' | ']' | ':' | '.' | ',' | ';')
+            });
+        match token.to_ascii_uppercase().as_str() {
+            "EQUIVALENT" => Some(Self::Equivalent),
+            "STRONGER" => Some(Self::Stronger),
+            "WEAKENED" => Some(Self::Weakened),
+            "DIFFERENT" => Some(Self::Different),
+            "ABSTAIN" | "UNVERIFIABLE" | "ABSTAINED" => Some(Self::Abstain),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Equivalent => "equivalent",
+            Self::Stronger => "stronger",
+            Self::Weakened => "weakened",
+            Self::Different => "different",
+            Self::Abstain => "abstain",
+        }
+    }
+
+    pub fn as_upper(self) -> &'static str {
+        match self {
+            Self::Equivalent => "EQUIVALENT",
+            Self::Stronger => "STRONGER",
+            Self::Weakened => "WEAKENED",
+            Self::Different => "DIFFERENT",
+            Self::Abstain => "ABSTAIN",
+        }
+    }
+}
+
+impl std::fmt::Display for FidelityVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_upper())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum FidelityTarget {
+    /// Walk recent git history for the latest statement/convention/definition change; if none,
+    /// fall back to `audited_excerpt` when present.
+    Auto,
+    /// Compare against an explicit git revision (validated against `validate_git_ref`).
+    GitRef(String),
+    /// Compare against the card's `audited_excerpt` verbatim body (normalized via `demote_h2_outside_fences`).
+    Excerpt,
+    /// Compare two committed git revisions directly (used for held Swarm `ReviewRequired` branches
+    /// so uncommitted worktree edits are never audited).
+    GitPair {
+        base_oid: String,
+        head_oid: String,
+        label: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct FidelityBaseline {
+    pub thread: String,
+    pub card: String,
+    pub title: String,
+    pub label: String,
+    pub before_kind: CardKind,
+    pub before_statement: String,
+    pub from_statement_hash: String,
+    pub after_kind: CardKind,
+    pub after_statement: String,
+    pub to_statement_hash: String,
+    /// Target (`to`) commit SHA at snapshot time (matches `Lock`/`AcceptedRevision` `git_sha` convention).
+    pub to_git_sha: Option<String>,
+    pub convention_diffs: Vec<String>,
+    pub dep_def_diffs: Vec<String>,
+    pub linked_conventions: Vec<(String, String, String, Option<String>)>,
+    pub linked_def_deps: Vec<(String, String, String)>,
+    pub context_excerpts: Vec<(String, String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedFidelityPass {
+    pub baseline: FidelityBaseline,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedFidelityOutput {
+    pub verdict: FidelityVerdict,
+    pub summary: String,
+    pub notes: String,
+}
+
+pub struct FidelityExecOptions<'a> {
+    pub ws_root: &'a Path,
+    pub ledger_root: &'a Path,
+    pub driver_name: &'a str,
+    pub driver: &'a DriverConfig,
+    pub model: Option<String>,
+    pub effort: EffortLevel,
+    pub step_timeout: Option<Duration>,
+    pub log_tx: Option<&'a broadcast::Sender<String>>,
+    pub cancel_rx: Option<watch::Receiver<bool>>,
+    pub evidence_lock: Option<&'a tokio::sync::Mutex<()>>,
+    /// Persist `StatementAction::FidelityCheck` into `.evidence/<t>/<c>.json` (`true` for CLI and
+    /// Workbench; `false` for held Swarm branches before Land).
+    pub persist_evidence: bool,
+}
+
+#[derive(Debug)]
+pub struct FidelityRunOutcome {
+    pub verdict: FidelityVerdict,
+    pub summary: String,
+    pub notes: String,
+    pub baseline: FidelityBaseline,
+    pub invocation: DriverInvocation,
+}
+
+#[derive(Debug)]
+pub enum FidelityExecResult {
+    Completed(Box<FidelityRunOutcome>),
+    Cancelled,
+}
+
+fn load_effective_conventions_at_oid(
+    root: &Path,
+    oid: &str,
+    thread: &str,
+) -> BTreeMap<String, Convention> {
+    let mut map = BTreeMap::new();
+    if let Some(bytes) = git_show_file_bytes(root, oid, "conventions.toml")
+        && let Ok(raw) = String::from_utf8(bytes)
+        && let Ok(cf) = toml::from_str::<ConventionsFile>(&raw)
+    {
+        for (k, v) in cf.symbols {
+            map.insert(k, v);
+        }
+    }
+    let thread_rel = format!("threads/{thread}/conventions.toml");
+    if let Some(bytes) = git_show_file_bytes(root, oid, &thread_rel)
+        && let Ok(raw) = String::from_utf8(bytes)
+        && let Ok(cf) = toml::from_str::<ConventionsFile>(&raw)
+    {
+        for (k, v) in cf.symbols {
+            map.insert(k, v);
+        }
+    }
+    map
+}
+
+fn compute_convention_diffs(
+    old_ids: &[String],
+    cur_ids: &[String],
+    old_convs: &BTreeMap<String, Convention>,
+    cur_convs: &BTreeMap<String, Convention>,
+) -> Vec<String> {
+    let old_set: BTreeSet<&str> = old_ids.iter().map(String::as_str).collect();
+    let cur_set: BTreeSet<&str> = cur_ids.iter().map(String::as_str).collect();
+    let mut union: BTreeSet<&str> = BTreeSet::new();
+    union.extend(old_set.iter().copied());
+    union.extend(cur_set.iter().copied());
+
+    let mut diffs = Vec::new();
+    for id in union {
+        let in_old = old_set.contains(id);
+        let in_cur = cur_set.contains(id);
+        match (in_old, in_cur) {
+            (false, true) => {
+                let desc = cur_convs
+                    .get(id)
+                    .map(|c| format!("{} := {}", c.symbol, c.definition))
+                    .unwrap_or_else(|| "(undefined)".into());
+                diffs.push(format!("convention `{id}` added to card: {desc}"));
+            }
+            (true, false) => {
+                let desc = old_convs
+                    .get(id)
+                    .map(|c| format!("{} := {}", c.symbol, c.definition))
+                    .unwrap_or_else(|| "(undefined)".into());
+                diffs.push(format!("convention `{id}` removed from card: {desc}"));
+            }
+            (true, true) => match (old_convs.get(id), cur_convs.get(id)) {
+                (Some(a), Some(b))
+                    if a.symbol != b.symbol
+                        || a.definition != b.definition
+                        || a.source_notation != b.source_notation =>
+                {
+                    let a_sn = a
+                        .source_notation
+                        .as_deref()
+                        .map(|s| format!(" [src: {s}]"))
+                        .unwrap_or_default();
+                    let b_sn = b
+                        .source_notation
+                        .as_deref()
+                        .map(|s| format!(" [src: {s}]"))
+                        .unwrap_or_default();
+                    diffs.push(format!(
+                        "convention `{id}` changed: BEFORE `{}` := {}{} -> AFTER `{}` := {}{}",
+                        a.symbol, a.definition, a_sn, b.symbol, b.definition, b_sn
+                    ));
+                }
+                (None, Some(b)) => {
+                    diffs.push(format!(
+                        "convention `{id}` newly defined: `{}` := {}",
+                        b.symbol, b.definition
+                    ));
+                }
+                (Some(a), None) => {
+                    diffs.push(format!(
+                        "convention `{id}` removed from conventions.toml (was `{}` := {})",
+                        a.symbol, a.definition
+                    ));
+                }
+                _ => {}
+            },
+            (false, false) => {}
+        }
+    }
+    diffs
+}
+
+fn collect_linked_def_deps_workspace(
+    ws: &Workspace,
+    thread: &str,
+    deps: &[String],
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    for raw_dep in deps {
+        let (dt, dc) = parse_card_ref(thread, raw_dep);
+        if !seen.insert((dt.to_string(), dc.to_string())) {
+            continue;
+        }
+        if let Some(dep_doc) = ws.card(dt, dc)
+            && dep_doc.frontmatter.kind == CardKind::Definition
+        {
+            out.push((
+                format!("{dt}/{dc}"),
+                dep_doc.frontmatter.title.clone(),
+                dep_doc.statement_section.trim().to_string(),
+            ));
+        }
+    }
+    out
+}
+
+fn compute_def_dep_diffs_vs_oid(
+    root: &Path,
+    base_oid: &str,
+    head_oid: Option<&str>,
+    ws: &Workspace,
+    thread: &str,
+    old_deps: &[String],
+    cur_deps: &[String],
+) -> Vec<String> {
+    let mut all_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    for d in old_deps.iter().chain(cur_deps.iter()) {
+        let (dt, dc) = parse_card_ref(thread, d);
+        all_keys.insert((dt.to_string(), dc.to_string()));
+    }
+    let mut diffs = Vec::new();
+    for (dt, dc) in all_keys {
+        let rel = format!("threads/{dt}/cards/{dc}.md");
+        let old_doc = git_show_file_bytes(root, base_oid, &rel)
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| parse_claim_file(&s).ok());
+        let cur_doc = match head_oid {
+            Some(h) => git_show_file_bytes(root, h, &rel)
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|s| parse_claim_file(&s).ok()),
+            None => ws.card(&dt, &dc).cloned(),
+        };
+        let is_def = old_doc
+            .as_ref()
+            .is_some_and(|d| d.frontmatter.kind == CardKind::Definition)
+            || cur_doc
+                .as_ref()
+                .is_some_and(|d| d.frontmatter.kind == CardKind::Definition);
+        if !is_def {
+            continue;
+        }
+        match (old_doc, cur_doc) {
+            (Some(a), Some(b)) => {
+                let ah = compute_card_statement_hash(a.frontmatter.kind, &a.statement_section);
+                let bh = compute_card_statement_hash(b.frontmatter.kind, &b.statement_section);
+                if ah != bh {
+                    let ud = render_unified_diff(
+                        &format!("{dt}/{dc}"),
+                        a.statement_section.trim(),
+                        b.statement_section.trim(),
+                        2_048,
+                    );
+                    diffs.push(format!(
+                        "linked Definition `{dt}/{dc}` ({}) changed:\n{ud}",
+                        b.frontmatter.title
+                    ));
+                }
+            }
+            (None, Some(b)) => {
+                diffs.push(format!(
+                    "linked Definition `{dt}/{dc}` ({}) added since baseline",
+                    b.frontmatter.title
+                ));
+            }
+            (Some(a), None) => {
+                diffs.push(format!(
+                    "linked Definition `{dt}/{dc}` ({}) removed since baseline",
+                    a.frontmatter.title
+                ));
+            }
+            (None, None) => {}
+        }
+    }
+    diffs
+}
+
+fn collect_context_excerpts_for_fidelity(
+    ws: &Workspace,
+    seed_refs: &[String],
+    skip_self: Option<(&str, &str)>,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some((sid, ex)) = skip_self {
+        seen.insert((sid.to_string(), ex.to_string()));
+    }
+    let mut queue: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::new();
+    for raw in seed_refs {
+        let (sid, ex_opt) = parse_source_ref(raw);
+        if let Some(ex_slug) = ex_opt {
+            queue.push_back((sid.to_string(), ex_slug.to_string()));
+        }
+    }
+    while let Some((sid, ex_slug)) = queue.pop_front() {
+        if out.len() >= 12 {
+            break;
+        }
+        if !seen.insert((sid.clone(), ex_slug.clone())) {
+            continue;
+        }
+        let Some(ex_doc) = ws.library.excerpts.get(&sid).and_then(|m| m.get(&ex_slug)) else {
+            continue;
+        };
+        let verbatim = ex_doc.verbatim_body.trim();
+        if !verbatim.is_empty() {
+            out.push((
+                format!("{sid}#{ex_slug}"),
+                ex_doc.frontmatter.title.clone(),
+                verbatim.to_string(),
+            ));
+        }
+        for ctx in &ex_doc.frontmatter.context {
+            let (csid, cex) = resolve_excerpt_context_ref(&sid, ctx);
+            let pair = (csid.to_string(), cex.to_string());
+            if !seen.contains(&pair) {
+                queue.push_back(pair);
+            }
+        }
+    }
+    out
+}
+
+fn git_log_oids_for_paths(root: &Path, rel_paths: &[String], limit: usize) -> Vec<String> {
+    if !is_inside_git_work_tree(root) || rel_paths.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args(["log", "-n", &limit.to_string(), "--format=%H", "--"]);
+    for rel in rel_paths {
+        let clean = rel.trim_start_matches("./");
+        cmd.arg(format!("./{clean}"));
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(String::from)
+        .collect()
+}
+
+fn build_git_ref_baseline(
+    ws: &Workspace,
+    thread: &str,
+    card: &str,
+    cur_doc: &ClaimDoc,
+    oid: &str,
+    to_git_sha: Option<String>,
+) -> Result<FidelityBaseline> {
+    let card_rel = format!("threads/{thread}/cards/{card}.md");
+    let old_bytes = git_show_file_bytes(&ws.root, oid, &card_rel).ok_or_else(|| {
+        anyhow!(
+            "card `{thread}/{card}` does not exist at git revision `{}`",
+            &oid[..7.min(oid.len())]
+        )
+    })?;
+    let old_raw = String::from_utf8(old_bytes)
+        .map_err(|_| anyhow!("card `{thread}/{card}` at `{oid}` is not valid UTF-8"))?;
+    let old_doc = parse_claim_file(&old_raw)?;
+
+    let before_stmt = old_doc.statement_section.trim().to_string();
+    let after_stmt = cur_doc.statement_section.trim().to_string();
+    let from_sh = compute_card_statement_hash(old_doc.frontmatter.kind, &old_doc.statement_section);
+    let to_sh = compute_card_statement_hash(cur_doc.frontmatter.kind, &cur_doc.statement_section);
+
+    let old_convs = load_effective_conventions_at_oid(&ws.root, oid, thread);
+    let mut cur_convs = ws.conventions.symbols.clone();
+    for (k, v) in &ws.threads[thread].conventions.symbols {
+        cur_convs.insert(k.clone(), v.clone());
+    }
+    let convention_diffs = compute_convention_diffs(
+        &old_doc.frontmatter.conventions,
+        &cur_doc.frontmatter.conventions,
+        &old_convs,
+        &cur_convs,
+    );
+    let dep_def_diffs = compute_def_dep_diffs_vs_oid(
+        &ws.root,
+        oid,
+        None,
+        ws,
+        thread,
+        &old_doc.frontmatter.deps,
+        &cur_doc.frontmatter.deps,
+    );
+
+    let mut conv_ids: BTreeSet<String> = cur_doc.frontmatter.conventions.iter().cloned().collect();
+    conv_ids.extend(old_doc.frontmatter.conventions.iter().cloned());
+    let linked_conventions: Vec<(String, String, String, Option<String>)> = conv_ids
+        .into_iter()
+        .filter_map(|id| {
+            cur_convs.get(&id).map(|c| {
+                (
+                    id,
+                    c.symbol.clone(),
+                    c.definition.clone(),
+                    c.source_notation.clone(),
+                )
+            })
+        })
+        .collect();
+
+    let linked_def_deps = collect_linked_def_deps_workspace(ws, thread, &cur_doc.frontmatter.deps);
+    let skip_self = cur_doc
+        .frontmatter
+        .audited_excerpt
+        .as_deref()
+        .and_then(|ae| {
+            let (s, e) = parse_source_ref(ae);
+            e.map(|ex| (s, ex))
+        });
+    let context_excerpts =
+        collect_context_excerpts_for_fidelity(ws, &cur_doc.frontmatter.sources, skip_self);
+
+    Ok(FidelityBaseline {
+        thread: thread.to_string(),
+        card: card.to_string(),
+        title: cur_doc.frontmatter.title.clone(),
+        label: format!("git:{}", &oid[..7.min(oid.len())]),
+        before_kind: old_doc.frontmatter.kind,
+        before_statement: before_stmt,
+        from_statement_hash: from_sh,
+        after_kind: cur_doc.frontmatter.kind,
+        after_statement: after_stmt,
+        to_statement_hash: to_sh,
+        to_git_sha,
+        convention_diffs,
+        dep_def_diffs,
+        linked_conventions,
+        linked_def_deps,
+        context_excerpts,
+    })
+}
+
+fn build_excerpt_baseline(
+    ws: &Workspace,
+    thread: &str,
+    card: &str,
+    cur_doc: &ClaimDoc,
+    to_git_sha: Option<String>,
+) -> Result<FidelityBaseline> {
+    let ae_raw = cur_doc.frontmatter.audited_excerpt.as_deref().ok_or_else(|| {
+        anyhow!(
+            "card `{thread}/{card}` has no `audited_excerpt` in frontmatter; pass `--against <git-ref>` instead"
+        )
+    })?;
+    let (sid, ex_opt) = parse_source_ref(ae_raw);
+    let Some(ex_slug) = ex_opt else {
+        bail!(
+            "invalid `audited_excerpt` `{ae_raw}` on `{thread}/{card}` (expected `<source>#<excerpt>`)"
+        );
+    };
+    if !ws.library.index.sources.contains_key(sid) {
+        bail!(
+            "dangling `audited_excerpt` `{sid}#{ex_slug}`: source `{sid}` is not registered in library/index.toml"
+        );
+    }
+    let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex_slug)) else {
+        bail!("dangling `audited_excerpt` `{sid}#{ex_slug}`: excerpt file not found");
+    };
+    let verbatim = ex_doc.verbatim_body.trim();
+    if verbatim.is_empty()
+        || verbatim
+            .to_ascii_lowercase()
+            .contains("transcribe the exact theorem statement")
+    {
+        bail!(
+            "audited excerpt `{sid}#{ex_slug}` is empty or still contains the untranscribed starter stub"
+        );
+    }
+
+    // Normalize verbatim excerpt through the same `demote_h2_outside_fences` transform used by
+    // `create_card_from_excerpt` so freshly seeded cards match with zero spurious `## -> ###` diff.
+    let before_stmt = demote_h2_outside_fences(verbatim).trim().to_string();
+    let after_stmt = cur_doc.statement_section.trim().to_string();
+    let from_sh = compute_card_statement_hash(cur_doc.frontmatter.kind, &before_stmt);
+    let to_sh = compute_card_statement_hash(cur_doc.frontmatter.kind, &cur_doc.statement_section);
+
+    // Collect conventions from card + excerpt + transitive excerpt context (cycle-safe)
+    let mut conv_ids: BTreeSet<String> = cur_doc.frontmatter.conventions.iter().cloned().collect();
+    conv_ids.extend(ex_doc.frontmatter.conventions.iter().cloned());
+    let mut ctx_refs: Vec<String> = Vec::new();
+    for c in &ex_doc.frontmatter.context {
+        let (csid, cex) = resolve_excerpt_context_ref(sid, c);
+        ctx_refs.push(format!("{csid}#{cex}"));
+    }
+    ctx_refs.extend(cur_doc.frontmatter.sources.iter().cloned());
+    let context_excerpts =
+        collect_context_excerpts_for_fidelity(ws, &ctx_refs, Some((sid, ex_slug)));
+    for (cref, _, _) in &context_excerpts {
+        let (csid, cex_opt) = parse_source_ref(cref);
+        if let Some(cex) = cex_opt
+            && let Some(cdoc) = ws.library.excerpts.get(csid).and_then(|m| m.get(cex))
+        {
+            conv_ids.extend(cdoc.frontmatter.conventions.iter().cloned());
+        }
+    }
+
+    let cur_convs = &ws.threads[thread].conventions.symbols;
+    let shared_convs = &ws.conventions.symbols;
+    let mut convention_diffs = Vec::new();
+    let mut linked_conventions = Vec::new();
+    for id in conv_ids {
+        // Flag if the thread shadows a root convention used by the excerpt
+        if let (Some(sh), Some(th)) = (shared_convs.get(&id), cur_convs.get(&id))
+            && (sh.symbol != th.symbol
+                || sh.definition != th.definition
+                || sh.source_notation != th.source_notation)
+        {
+            convention_diffs.push(format!(
+                "convention `{id}` is shadowed in `threads/{thread}/conventions.toml`: shared `{}` := {} vs thread `{}` := {}",
+                sh.symbol, sh.definition, th.symbol, th.definition
+            ));
+        }
+        if let Some(c) = cur_convs.get(&id).or_else(|| shared_convs.get(&id)) {
+            linked_conventions.push((
+                id,
+                c.symbol.clone(),
+                c.definition.clone(),
+                c.source_notation.clone(),
+            ));
+        }
+    }
+    let linked_def_deps = collect_linked_def_deps_workspace(ws, thread, &cur_doc.frontmatter.deps);
+
+    Ok(FidelityBaseline {
+        thread: thread.to_string(),
+        card: card.to_string(),
+        title: cur_doc.frontmatter.title.clone(),
+        label: format!("excerpt:{sid}#{ex_slug}"),
+        before_kind: cur_doc.frontmatter.kind,
+        before_statement: before_stmt,
+        from_statement_hash: from_sh,
+        after_kind: cur_doc.frontmatter.kind,
+        after_statement: after_stmt,
+        to_statement_hash: to_sh,
+        to_git_sha,
+        convention_diffs,
+        dep_def_diffs: Vec::new(),
+        linked_conventions,
+        linked_def_deps,
+        context_excerpts,
+    })
+}
+
+fn build_git_pair_baseline(
+    ws: &Workspace,
+    thread: &str,
+    card: &str,
+    base_ref: &str,
+    head_ref: &str,
+    label: &str,
+) -> Result<FidelityBaseline> {
+    let base_oid = resolve_git_commit_oid(&ws.root, base_ref)?;
+    let head_oid = resolve_git_commit_oid(&ws.root, head_ref)?;
+    let card_rel = format!("threads/{thread}/cards/{card}.md");
+    let old_bytes = git_show_file_bytes(&ws.root, &base_oid, &card_rel).ok_or_else(|| {
+        anyhow!(
+            "card `{thread}/{card}` does not exist at base commit `{}`",
+            &base_oid[..7.min(base_oid.len())]
+        )
+    })?;
+    let new_bytes = git_show_file_bytes(&ws.root, &head_oid, &card_rel).ok_or_else(|| {
+        anyhow!(
+            "card `{thread}/{card}` does not exist at branch commit `{}`",
+            &head_oid[..7.min(head_oid.len())]
+        )
+    })?;
+    let old_doc = parse_claim_file(&String::from_utf8(old_bytes)?)?;
+    let new_doc = parse_claim_file(&String::from_utf8(new_bytes)?)?;
+
+    let before_stmt = old_doc.statement_section.trim().to_string();
+    let after_stmt = new_doc.statement_section.trim().to_string();
+    let from_sh = compute_card_statement_hash(old_doc.frontmatter.kind, &old_doc.statement_section);
+    let to_sh = compute_card_statement_hash(new_doc.frontmatter.kind, &new_doc.statement_section);
+
+    let old_convs = load_effective_conventions_at_oid(&ws.root, &base_oid, thread);
+    let new_convs = load_effective_conventions_at_oid(&ws.root, &head_oid, thread);
+    let convention_diffs = compute_convention_diffs(
+        &old_doc.frontmatter.conventions,
+        &new_doc.frontmatter.conventions,
+        &old_convs,
+        &new_convs,
+    );
+    let dep_def_diffs = compute_def_dep_diffs_vs_oid(
+        &ws.root,
+        &base_oid,
+        Some(&head_oid),
+        ws,
+        thread,
+        &old_doc.frontmatter.deps,
+        &new_doc.frontmatter.deps,
+    );
+
+    let mut conv_ids: BTreeSet<String> = new_doc.frontmatter.conventions.iter().cloned().collect();
+    conv_ids.extend(old_doc.frontmatter.conventions.iter().cloned());
+    let linked_conventions: Vec<(String, String, String, Option<String>)> = conv_ids
+        .into_iter()
+        .filter_map(|id| {
+            new_convs.get(&id).or_else(|| old_convs.get(&id)).map(|c| {
+                (
+                    id,
+                    c.symbol.clone(),
+                    c.definition.clone(),
+                    c.source_notation.clone(),
+                )
+            })
+        })
+        .collect();
+
+    // Load linked Definition dep statements from committed `head_oid`
+    let mut linked_def_deps = Vec::new();
+    let mut seen_deps: BTreeSet<(String, String)> = BTreeSet::new();
+    for raw_dep in &new_doc.frontmatter.deps {
+        let (dt, dc) = parse_card_ref(thread, raw_dep);
+        if !seen_deps.insert((dt.to_string(), dc.to_string())) {
+            continue;
+        }
+        let rel = format!("threads/{dt}/cards/{dc}.md");
+        if let Some(bytes) = git_show_file_bytes(&ws.root, &head_oid, &rel)
+            && let Ok(raw) = String::from_utf8(bytes)
+            && let Ok(dep_doc) = parse_claim_file(&raw)
+            && dep_doc.frontmatter.kind == CardKind::Definition
+        {
+            linked_def_deps.push((
+                format!("{dt}/{dc}"),
+                dep_doc.frontmatter.title,
+                dep_doc.statement_section.trim().to_string(),
+            ));
+        }
+    }
+
+    let skip_self = new_doc
+        .frontmatter
+        .audited_excerpt
+        .as_deref()
+        .and_then(|ae| {
+            let (s, e) = parse_source_ref(ae);
+            e.map(|ex| (s, ex))
+        });
+    let context_excerpts =
+        collect_context_excerpts_for_fidelity(ws, &new_doc.frontmatter.sources, skip_self);
+
+    Ok(FidelityBaseline {
+        thread: thread.to_string(),
+        card: card.to_string(),
+        title: new_doc.frontmatter.title,
+        label: label.to_string(),
+        before_kind: old_doc.frontmatter.kind,
+        before_statement: before_stmt,
+        from_statement_hash: from_sh,
+        after_kind: new_doc.frontmatter.kind,
+        after_statement: after_stmt,
+        to_statement_hash: to_sh,
+        to_git_sha: Some(head_oid),
+        convention_diffs,
+        dep_def_diffs,
+        linked_conventions,
+        linked_def_deps,
+        context_excerpts,
+    })
+}
+
+fn baseline_has_any_change(b: &FidelityBaseline) -> bool {
+    b.from_statement_hash != b.to_statement_hash
+        || b.before_kind != b.after_kind
+        || !b.convention_diffs.is_empty()
+        || !b.dep_def_diffs.is_empty()
+}
+
+pub fn resolve_fidelity_baseline(
+    ws: &Workspace,
+    thread: &str,
+    card: &str,
+    target: &FidelityTarget,
+    max_git_depth: usize,
+) -> Result<FidelityBaseline> {
+    if let FidelityTarget::GitPair {
+        base_oid,
+        head_oid,
+        label,
+    } = target
+    {
+        return build_git_pair_baseline(ws, thread, card, base_oid, head_oid, label);
+    }
+
+    let td = ws
+        .threads
+        .get(thread)
+        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+    let cur_doc = td
+        .claims
+        .get(card)
+        .ok_or_else(|| anyhow!("unknown card `{thread}/{card}`"))?;
+    let to_git_sha = resolve_git_commit_oid(&ws.root, "HEAD").ok();
+
+    match target {
+        FidelityTarget::GitRef(r) => {
+            let oid = resolve_git_commit_oid(&ws.root, r)?;
+            build_git_ref_baseline(ws, thread, card, cur_doc, &oid, to_git_sha)
+        }
+        FidelityTarget::Excerpt => build_excerpt_baseline(ws, thread, card, cur_doc, to_git_sha),
+        FidelityTarget::Auto => {
+            if is_inside_git_work_tree(&ws.root) {
+                let mut seen_oids: BTreeSet<String> = BTreeSet::new();
+                // 1. Check dirty working tree vs HEAD first
+                if let Some(ref head_oid) = to_git_sha
+                    && seen_oids.insert(head_oid.clone())
+                    && let Ok(b) = build_git_ref_baseline(
+                        ws,
+                        thread,
+                        card,
+                        cur_doc,
+                        head_oid,
+                        to_git_sha.clone(),
+                    )
+                    && baseline_has_any_change(&b)
+                {
+                    return Ok(b);
+                }
+
+                // 2. Walk recent commits touching the card file
+                let card_rel = format!("threads/{thread}/cards/{card}.md");
+                for oid in git_log_oids_for_paths(&ws.root, &[card_rel], max_git_depth) {
+                    if !seen_oids.insert(oid.clone()) {
+                        continue;
+                    }
+                    if let Ok(b) =
+                        build_git_ref_baseline(ws, thread, card, cur_doc, &oid, to_git_sha.clone())
+                        && baseline_has_any_change(&b)
+                    {
+                        return Ok(b);
+                    }
+                }
+
+                // 3. Walk recent commits touching conventions or linked Definition deps
+                let mut aux_paths = vec![
+                    "conventions.toml".to_string(),
+                    format!("threads/{thread}/conventions.toml"),
+                ];
+                for raw_dep in &cur_doc.frontmatter.deps {
+                    let (dt, dc) = parse_card_ref(thread, raw_dep);
+                    if ws
+                        .card(dt, dc)
+                        .is_some_and(|d| d.frontmatter.kind == CardKind::Definition)
+                    {
+                        aux_paths.push(format!("threads/{dt}/cards/{dc}.md"));
+                    }
+                }
+                for oid in git_log_oids_for_paths(&ws.root, &aux_paths, max_git_depth.min(20)) {
+                    if !seen_oids.insert(oid.clone()) {
+                        continue;
+                    }
+                    if let Ok(b) =
+                        build_git_ref_baseline(ws, thread, card, cur_doc, &oid, to_git_sha.clone())
+                        && baseline_has_any_change(&b)
+                    {
+                        return Ok(b);
+                    }
+                }
+            }
+
+            // 4. Fall back to `audited_excerpt` when present
+            if cur_doc.frontmatter.audited_excerpt.is_some() {
+                return build_excerpt_baseline(ws, thread, card, cur_doc, to_git_sha);
+            }
+
+            bail!(
+                "no prior statement, convention, or linked definition revision found in git history for `{thread}/{card}` and card has no `audited_excerpt`; pass `--against <git-ref>`"
+            )
+        }
+        FidelityTarget::GitPair { .. } => unreachable!(),
+    }
+}
+
+fn push_fidelity_anchored(out: &mut String, tag: &str, text: &str) {
+    let mut lines = text.lines().peekable();
+    if lines.peek().is_none() {
+        out.push_str(&format!("[{tag}:1] (empty)\n"));
+        return;
+    }
+    for (idx, line) in lines.enumerate() {
+        out.push_str(&format!("[{tag}:{}] {line}\n", idx + 1));
+    }
+}
+
+/// Compose an isolated blind statement-fidelity prompt packet (strictly omitting `## Proof`,
+/// `proof_file`, `## Notes`, `routes.toml`, and `.evidence/`).
+pub fn compose_fidelity_prompt(
+    ws: &Workspace,
+    thread: &str,
+    card: &str,
+    target: &FidelityTarget,
+    max_git_depth: usize,
+) -> Result<(String, FidelityBaseline)> {
+    let b = resolve_fidelity_baseline(ws, thread, card, target, max_git_depth)?;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Statement Fidelity Audit — `{}/{}` ({})\n",
+        b.thread, b.card, b.title
+    ));
+    out.push_str(&format!("- Baseline: `{}`\n", b.label));
+    if b.before_kind != b.after_kind {
+        out.push_str(&format!(
+            "- Card kind changed: `{}` -> `{}`\n",
+            b.before_kind.label(),
+            b.after_kind.label()
+        ));
+    } else {
+        out.push_str(&format!("- Card kind: `{}`\n", b.after_kind.label()));
+    }
+    out.push_str(&format!(
+        "- Statement hashes: `{}` -> `{}`\n\n",
+        &b.from_statement_hash[..8.min(b.from_statement_hash.len())],
+        &b.to_statement_hash[..8.min(b.to_statement_hash.len())]
+    ));
+
+    if !b.linked_conventions.is_empty() {
+        out.push_str("## Linked conventions & source notation\n");
+        for (id, sym, def, sn) in &b.linked_conventions {
+            match sn.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(s) => {
+                    out.push_str(&format!("- `{id}` ({sym}): {def} [source notation: {s}]\n"))
+                }
+                None => out.push_str(&format!("- `{id}` ({sym}): {def}\n")),
+            }
+        }
+        out.push('\n');
+    }
+
+    if !b.convention_diffs.is_empty() {
+        out.push_str("## Convention changes since baseline\n");
+        for d in &b.convention_diffs {
+            out.push_str(&format!("- {d}\n"));
+        }
+        out.push('\n');
+    }
+
+    if !b.dep_def_diffs.is_empty() {
+        out.push_str("## Linked Definition dependency changes since baseline\n");
+        for d in &b.dep_def_diffs {
+            out.push_str(&format!("- {d}\n"));
+        }
+        out.push('\n');
+    }
+
+    if !b.linked_def_deps.is_empty() {
+        out.push_str("## Linked Definition dependencies (statement only)\n");
+        for (qid, title, stmt) in &b.linked_def_deps {
+            out.push_str(&format!("### `{qid}` — {title}\n{stmt}\n\n"));
+        }
+    }
+
+    if !b.context_excerpts.is_empty() {
+        out.push_str("## Prerequisite source context excerpts\n");
+        for (ex_ref, title, verbatim) in &b.context_excerpts {
+            out.push_str(&format!("### `{ex_ref}` — {title}\n{verbatim}\n\n"));
+        }
+    }
+
+    out.push_str("## BEFORE statement\n```markdown\n");
+    push_fidelity_anchored(&mut out, "BEFORE", &b.before_statement);
+    out.push_str("```\n\n## AFTER statement\n```markdown\n");
+    push_fidelity_anchored(&mut out, "AFTER", &b.after_statement);
+    out.push_str("```\n\n");
+
+    let diff = render_unified_diff(
+        &format!("{}/{}", b.thread, b.card),
+        &b.before_statement,
+        &b.after_statement,
+        MAX_CHECK_DIFF_BYTES,
+    );
+    if !diff.trim().is_empty() {
+        out.push_str("## Unified diff (BEFORE -> AFTER)\n```diff\n");
+        out.push_str(&diff);
+        if !diff.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("```\n\n");
+    } else {
+        out.push_str("## Unified diff (BEFORE -> AFTER)\n(statement text identical; inspect convention and Definition dependency changes above)\n\n");
+    }
+
+    out.push_str(
+        "## Instructions (Blind Statement-Fidelity Check)\n\
+         Compare ONLY the mathematical meaning of **BEFORE** vs **AFTER** under the linked conventions, definitions, and source context above. Do NOT attempt to prove or verify the theorem itself.\n\
+         Classify logical strength strictly:\n\
+         - `EQUIVALENT`: **BEFORE <=> AFTER** under the stated conventions and definitions (purely cosmetic rewording, notation refactoring matching `source_notation`, or manifestly equivalent restatement; NO hidden assumption, domain, or edge-case change). Set `CHANGES: none`.\n\
+         - `STRONGER`: **AFTER => BEFORE** strictly (weaker/fewer hypotheses OR stronger conclusion; every proof of AFTER implies BEFORE).\n\
+         - `WEAKENED`: **BEFORE => AFTER** strictly (extra or narrower hypotheses, restricted quantifiers/domains/edge cases, OR weaker/dropped conclusion). **WARNING: adding a hypothesis makes the theorem WEAKENED, NOT STRONGER.**\n\
+         - `DIFFERENT`: incomparable claims (neither implication holds) or underlying object/definition semantics shifted.\n\
+         - `ABSTAIN`: cannot determine equivalence from this self-contained packet alone (must provide a concrete `ABSTAIN_REASON:`).\n\n\
+         When `VERDICT` is `STRONGER`, `WEAKENED`, or `DIFFERENT`, list every concrete semantic delta in `CHANGES:` citing `[BEFORE:L]` and `[AFTER:M]` quotes (or the specific changed convention/Definition).\n\
+         End your response with this exact fenced block:\n\
+         ```autocrank-fidelity\n\
+         VERDICT: EQUIVALENT | STRONGER | WEAKENED | DIFFERENT | ABSTAIN\n\
+         CHANGES: none | <[BEFORE:L] \"quote\" vs [AFTER:M] \"quote\" — concrete logical delta>\n\
+         ABSTAIN_REASON: none | <required when VERDICT is ABSTAIN>\n\
+         SUMMARY: <concise 1-2 sentence technical verdict>\n\
+         ```\n",
+    );
+
+    Ok((out, b))
+}
+
+pub fn prepare_fidelity_pass(
+    ws: &Workspace,
+    thread: &str,
+    card: &str,
+    target: &FidelityTarget,
+    max_git_depth: usize,
+) -> Result<PreparedFidelityPass> {
+    let (prompt, baseline) = compose_fidelity_prompt(ws, thread, card, target, max_git_depth)?;
+    Ok(PreparedFidelityPass { baseline, prompt })
+}
+
+/// Deterministically parse a fenced `autocrank-fidelity` block (or plain `VERDICT:` lines) and
+/// enforce consistency between `VERDICT`, `CHANGES`, and `ABSTAIN_REASON`.
+pub fn parse_fidelity_output(text: &str) -> Result<ParsedFidelityOutput> {
+    let block = if let Some(start) = text.find("```autocrank-fidelity") {
+        let after = &text[start + "```autocrank-fidelity".len()..];
+        if let Some(end) = after.find("```") {
+            after[..end].trim()
+        } else {
+            after.trim()
+        }
+    } else {
+        text
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Field {
+        None,
+        Changes,
+        AbstainReason,
+        Summary,
+    }
+
+    let mut verdict: Option<FidelityVerdict> = None;
+    let mut change_lines: Vec<String> = Vec::new();
+    let mut abstain_lines: Vec<String> = Vec::new();
+    let mut summary_lines: Vec<String> = Vec::new();
+    let mut active = Field::None;
+
+    for line in block.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("VERDICT:") {
+            let rest = &trimmed["VERDICT:".len()..];
+            verdict = FidelityVerdict::parse(rest);
+            active = Field::None;
+        } else if upper.starts_with("CHANGES:") {
+            let rest = trimmed["CHANGES:".len()..].trim();
+            active = Field::Changes;
+            if !rest.is_empty() {
+                change_lines.push(rest.to_string());
+            }
+        } else if upper.starts_with("ABSTAIN_REASON:") || upper.starts_with("ABSTAIN REASON:") {
+            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
+            active = Field::AbstainReason;
+            if !rest.is_empty() {
+                abstain_lines.push(rest.to_string());
+            }
+        } else if upper.starts_with("SUMMARY:") {
+            let rest = trimmed["SUMMARY:".len()..].trim();
+            active = Field::Summary;
+            if !rest.is_empty() {
+                summary_lines.push(rest.to_string());
+            }
+        } else if !trimmed.is_empty() && !trimmed.starts_with("```") {
+            match active {
+                Field::Changes => change_lines.push(trimmed.to_string()),
+                Field::AbstainReason => abstain_lines.push(trimmed.to_string()),
+                Field::Summary => summary_lines.push(trimmed.to_string()),
+                Field::None => {}
+            }
+        }
+    }
+
+    let verdict = verdict.ok_or_else(|| {
+        anyhow!(
+            "missing parseable `VERDICT: EQUIVALENT | STRONGER | WEAKENED | DIFFERENT | ABSTAIN`"
+        )
+    })?;
+
+    let changes: Vec<String> = if is_empty_finding_field(&change_lines) {
+        Vec::new()
+    } else {
+        change_lines
+            .into_iter()
+            .filter(|l| !is_empty_finding_field(std::slice::from_ref(l)))
+            .collect()
+    };
+    let abstain_reason = if is_empty_finding_field(&abstain_lines) {
+        None
+    } else {
+        Some(
+            abstain_lines
+                .into_iter()
+                .filter(|l| !is_empty_finding_field(std::slice::from_ref(l)))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    };
+
+    if verdict == FidelityVerdict::Abstain && abstain_reason.is_none() {
+        bail!("`VERDICT: ABSTAIN` requires a concrete non-empty `ABSTAIN_REASON:`");
+    }
+    if verdict == FidelityVerdict::Equivalent && !changes.is_empty() {
+        bail!(
+            "`VERDICT: EQUIVALENT` contradicts non-empty `CHANGES:` (set `CHANGES: none` if purely cosmetic, or use `STRONGER`/`WEAKENED`/`DIFFERENT` if semantic)"
+        );
+    }
+    if matches!(
+        verdict,
+        FidelityVerdict::Stronger | FidelityVerdict::Weakened | FidelityVerdict::Different
+    ) && changes.is_empty()
+    {
+        bail!(
+            "`VERDICT: {verdict}` requires at least one concrete semantic delta in `CHANGES:` citing `[BEFORE:L]` / `[AFTER:M]`"
+        );
+    }
+
+    let summary = if !summary_lines.is_empty() {
+        summary_lines.join(" ")
+    } else if let Some(ref ar) = abstain_reason {
+        ar.clone()
+    } else if !changes.is_empty() {
+        changes[0].clone()
+    } else {
+        format!("Statement fidelity: {verdict}")
+    };
+
+    let mut notes = String::new();
+    notes.push_str(&format!("Verdict: {verdict}\n"));
+    if let Some(ref ar) = abstain_reason {
+        notes.push_str(&format!("Abstain reason: {ar}\n"));
+    }
+    if !changes.is_empty() {
+        notes.push_str("Changes:\n");
+        for c in &changes {
+            notes.push_str(&format!("- {c}\n"));
+        }
+    }
+    notes.push_str(&format!("Summary: {summary}"));
+
+    Ok(ParsedFidelityOutput {
+        verdict,
+        summary,
+        notes,
+    })
+}
+
+/// Run an opt-in blind statement-fidelity check using `DriverRole::Referee` + `FIDELITY_SYSTEM_PROMPT`,
+/// performing at most one lightweight formatting/consistency repair retry at `EffortLevel::Low`,
+/// logging to `.ledger/runs/`, and optionally appending `StatementAction::FidelityCheck` to `.evidence/`.
+pub async fn execute_fidelity_pass(
+    prepared: &PreparedFidelityPass,
+    opts: &FidelityExecOptions<'_>,
+) -> Result<FidelityExecResult> {
+    let invoke_opts = InvokeOptions {
+        role: DriverRole::Referee,
+        model: opts.model.clone(),
+        effort: Some(opts.effort),
+        no_session_persistence: true,
+        cook_worker: true,
+        system_prompt: Some(FIDELITY_SYSTEM_PROMPT.to_string()),
+    };
+
+    let started = Instant::now();
+    let call1_fut = invoke_driver_with_options_streaming(
+        opts.driver,
+        &prepared.prompt,
+        opts.ws_root,
+        &invoke_opts,
+        opts.log_tx,
+        opts.cancel_rx.clone(),
+    );
+    let mut inv = match opts.step_timeout {
+        Some(dur) => match tokio::time::timeout(dur, call1_fut).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(_)) if is_cancelled(opts.cancel_rx.as_ref()) => {
+                return Ok(FidelityExecResult::Cancelled);
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => bail!("fidelity check step timed out"),
+        },
+        None => match call1_fut.await {
+            Ok(v) => v,
+            Err(_) if is_cancelled(opts.cancel_rx.as_ref()) => {
+                return Ok(FidelityExecResult::Cancelled);
+            }
+            Err(e) => return Err(e),
+        },
+    };
+
+    let parsed = match parse_fidelity_output(&inv.text) {
+        Ok(p) => p,
+        Err(parse_err) => {
+            if is_cancelled(opts.cancel_rx.as_ref()) {
+                return Ok(FidelityExecResult::Cancelled);
+            }
+            let retry_timeout = match opts.step_timeout {
+                Some(total) => {
+                    let rem = total.saturating_sub(started.elapsed());
+                    if rem < Duration::from_secs(QUOTE_RETRY_MIN_REMAINING_SECS) {
+                        let ledger_entry = crate::ledger::build_ledger_entry(
+                            "fidelity_check",
+                            "fidelity",
+                            &prepared.baseline.thread,
+                            Some(&prepared.baseline.card),
+                            Some(&prepared.baseline.from_statement_hash),
+                            Some(&prepared.baseline.to_statement_hash),
+                            opts.driver_name,
+                            Some(opts.effort.as_str()),
+                            "parse_error",
+                            &inv,
+                        );
+                        crate::ledger::record_run_ledger_best_effort(
+                            opts.ledger_root,
+                            &ledger_entry,
+                        );
+                        bail!(
+                            "fidelity output parse error (insufficient timeout for retry): {parse_err}"
+                        );
+                    }
+                    rem.min(Duration::from_secs(QUOTE_RETRY_MAX_SECS))
+                }
+                None => Duration::from_secs(QUOTE_RETRY_MAX_SECS),
+            };
+            let prior: String = inv.text.chars().take(6000).collect();
+            let repair_prompt = format!(
+                "Your previous statement-fidelity response failed validation: {parse_err}\n\
+                 Re-emit ONLY the exact fenced `autocrank-fidelity` block below. Remember:\n\
+                 - `EQUIVALENT` requires `CHANGES: none`.\n\
+                 - `STRONGER` (AFTER => BEFORE), `WEAKENED` (BEFORE => AFTER; adding hypotheses = WEAKENED), and `DIFFERENT` require concrete `[BEFORE:L]` / `[AFTER:M]` quotes in `CHANGES:`.\n\
+                 - `ABSTAIN` requires a concrete `ABSTAIN_REASON:`.\n\
+                 ```autocrank-fidelity\n\
+                 VERDICT: EQUIVALENT | STRONGER | WEAKENED | DIFFERENT | ABSTAIN\n\
+                 CHANGES: none | <[BEFORE:L] \"quote\" vs [AFTER:M] \"quote\" — delta>\n\
+                 ABSTAIN_REASON: none | <required if ABSTAIN>\n\
+                 SUMMARY: <concise technical verdict>\n\
+                 ```\n\nPrevious response:\n{prior}\n"
+            );
+            let mut retry_opts = invoke_opts.clone();
+            retry_opts.effort = Some(EffortLevel::Low);
+            let call2_fut = invoke_driver_with_options_streaming(
+                opts.driver,
+                &repair_prompt,
+                opts.ws_root,
+                &retry_opts,
+                opts.log_tx,
+                opts.cancel_rx.clone(),
+            );
+            match tokio::time::timeout(retry_timeout, call2_fut).await {
+                Ok(Ok(inv2)) => {
+                    let txt2 = inv2.text.clone();
+                    merge_retry_invocation(&mut inv, inv2);
+                    match parse_fidelity_output(&txt2) {
+                        Ok(p2) => p2,
+                        Err(e2) => {
+                            let ledger_entry = crate::ledger::build_ledger_entry(
+                                "fidelity_check",
+                                "fidelity",
+                                &prepared.baseline.thread,
+                                Some(&prepared.baseline.card),
+                                Some(&prepared.baseline.from_statement_hash),
+                                Some(&prepared.baseline.to_statement_hash),
+                                opts.driver_name,
+                                Some(opts.effort.as_str()),
+                                "parse_error",
+                                &inv,
+                            );
+                            crate::ledger::record_run_ledger_best_effort(
+                                opts.ledger_root,
+                                &ledger_entry,
+                            );
+                            let preview: String = txt2.trim().chars().take(240).collect();
+                            bail!(
+                                "blind fidelity output failed validation after formatting retry ({e2}); token usage logged and `.evidence/` unchanged: {preview}"
+                            );
+                        }
+                    }
+                }
+                Ok(Err(_)) if is_cancelled(opts.cancel_rx.as_ref()) => {
+                    return Ok(FidelityExecResult::Cancelled);
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => bail!("fidelity formatting retry timed out"),
+            }
+        }
+    };
+
+    let ledger_entry = crate::ledger::build_ledger_entry(
+        "fidelity_check",
+        "fidelity",
+        &prepared.baseline.thread,
+        Some(&prepared.baseline.card),
+        Some(&prepared.baseline.from_statement_hash),
+        Some(&prepared.baseline.to_statement_hash),
+        opts.driver_name,
+        Some(opts.effort.as_str()),
+        parsed.verdict.as_upper(),
+        &inv,
+    );
+    crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
+
+    if opts.persist_evidence {
+        let _guard = match opts.evidence_lock {
+            Some(m) => Some(m.lock().await),
+            None => None,
+        };
+        let mut ev = read_evidence_strict(
+            opts.ws_root,
+            &prepared.baseline.thread,
+            &prepared.baseline.card,
+        )?
+        .unwrap_or_default();
+        let summary_clean: String = parsed
+            .summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(240)
+            .collect();
+        let drv_tag = match inv.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            Some(m) => format!("{}/{}", opts.driver_name, m.trim()),
+            None => opts.driver_name.to_string(),
+        };
+        ev.append_statement_history(StatementHistoryEntry {
+            from_statement_hash: Some(prepared.baseline.from_statement_hash.clone()),
+            to_statement_hash: prepared.baseline.to_statement_hash.clone(),
+            recorded_at: Utc::now(),
+            action: StatementAction::FidelityCheck,
+            reason: Some(format!(
+                "[against {} via {drv_tag}] {summary_clean}",
+                prepared.baseline.label
+            )),
+            fidelity: Some(parsed.verdict.as_str().to_string()),
+            git_sha: prepared.baseline.to_git_sha.clone(),
+        });
+        let ws_now = Workspace::load(opts.ws_root)?;
+        ws_now.save_evidence(&prepared.baseline.thread, &prepared.baseline.card, &ev)?;
+    }
+
+    Ok(FidelityExecResult::Completed(Box::new(
+        FidelityRunOutcome {
+            verdict: parsed.verdict,
+            summary: parsed.summary,
+            notes: parsed.notes,
+            baseline: prepared.baseline.clone(),
+            invocation: inv,
+        },
+    )))
 }
 
 #[cfg(test)]
@@ -3969,5 +5394,255 @@ mod tests {
         assert_eq!(fs::read_to_string(&s5).unwrap().lines().count(), 2);
         assert!(inv5.policy_flags.contains(&"parse_retry".to_string()));
         assert!(!inv5.policy_flags.contains(&"quote_retry".to_string()));
+    }
+
+    #[test]
+    fn fidelity_git_ref_validation_and_parser_consistency_rules() {
+        // Git ref allowlist rejects options, reflogs, commit-message regex, ranges, colons, spaces.
+        assert!(validate_git_ref("HEAD").is_ok());
+        assert!(validate_git_ref("HEAD~3").is_ok());
+        assert!(validate_git_ref("v0.1.0").is_ok());
+        assert!(validate_git_ref("main").is_ok());
+        assert!(validate_git_ref("-flag").is_err());
+        assert!(validate_git_ref("HEAD^{/fix}").is_err());
+        assert!(validate_git_ref("HEAD@{0}").is_err());
+        assert!(validate_git_ref("a..b").is_err());
+        assert!(validate_git_ref(":0:file").is_err());
+        assert!(validate_git_ref("bad ref").is_err());
+
+        // Read-only git ref guard permits only HEAD and HEAD~1..=HEAD~10.
+        assert!(is_read_only_safe_git_ref("HEAD"));
+        assert!(is_read_only_safe_git_ref("HEAD~1"));
+        assert!(is_read_only_safe_git_ref("HEAD~10"));
+        assert!(!is_read_only_safe_git_ref("HEAD~0"));
+        assert!(!is_read_only_safe_git_ref("HEAD~11"));
+        assert!(!is_read_only_safe_git_ref("swarm/secret-branch"));
+
+        // Parser consistency rules.
+        let eq_ok = parse_fidelity_output(
+            "```autocrank-fidelity\nVERDICT: EQUIVALENT\nCHANGES: none\nABSTAIN_REASON: none\nSUMMARY: Pure notation rename matching source_notation.\n```",
+        )
+        .unwrap();
+        assert_eq!(eq_ok.verdict, FidelityVerdict::Equivalent);
+
+        // EQUIVALENT with non-empty CHANGES must fail validation.
+        assert!(
+            parse_fidelity_output(
+                "```autocrank-fidelity\nVERDICT: EQUIVALENT\nCHANGES: [AFTER:1] added assumption $n > 0$\nSUMMARY: Changed.\n```"
+            )
+            .is_err()
+        );
+
+        // WEAKENED with empty CHANGES must fail validation.
+        assert!(
+            parse_fidelity_output(
+                "```autocrank-fidelity\nVERDICT: WEAKENED\nCHANGES: none\nSUMMARY: Weakened.\n```"
+            )
+            .is_err()
+        );
+
+        // ABSTAIN without concrete ABSTAIN_REASON must fail validation.
+        assert!(
+            parse_fidelity_output(
+                "```autocrank-fidelity\nVERDICT: ABSTAIN\nCHANGES: none\nABSTAIN_REASON: none\nSUMMARY: Missing def.\n```"
+            )
+            .is_err()
+        );
+
+        let wk_ok = parse_fidelity_output(
+            "```autocrank-fidelity\nVERDICT: WEAKENED\nCHANGES: [BEFORE:1] \"all n >= 1\" vs [AFTER:1] \"all n >= 2\" — dropped n=1 case\nABSTAIN_REASON: none\nSUMMARY: Restricted domain.\n```",
+        )
+        .unwrap();
+        assert_eq!(wk_ok.verdict, FidelityVerdict::Weakened);
+        assert!(wk_ok.notes.contains("dropped n=1 case"));
+    }
+
+    #[test]
+    fn fidelity_prompt_isolates_secrets_normalizes_excerpt_h2_and_detects_convention_drift() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "fid-demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::add_shared_convention(
+            root,
+            "g-grp",
+            "$G$",
+            "Finite group",
+            None,
+            Some("H in Paper".into()),
+        )
+        .unwrap();
+        add_route(
+            root,
+            "t1",
+            Some("secret-route"),
+            RouteEntry {
+                title: "Secret dead-end route".into(),
+                status: RouteStatus::DeadEnd,
+                summary: "Dead end".into(),
+                obstacle: "Blocked".into(),
+                revisit_when: String::new(),
+                claims: Vec::new(),
+                updated_at: None,
+            },
+        )
+        .unwrap();
+
+        // Register source + excerpt containing a raw `## Subheading` AND unhashed `## Notes`
+        fs::create_dir_all(root.join("library/excerpts/paper")).unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.paper]\ncitation = \"Paper (2025)\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/excerpts/paper/thm1.md"),
+            "+++\ntitle = \"Theorem 1\"\nstatus = \"verified\"\nconventions = [\"g-grp\"]\n+++\n\n## Part A\n\nFor every $G$, $|G| \\ge 1$.\n\n## Notes\n\nSECRET_EXCERPT_NOTE_DO_NOT_LEAK\n",
+        )
+        .unwrap();
+
+        let created = crate::workspace::create_card_from_excerpt(
+            root,
+            "t1",
+            "paper#thm1",
+            Some("audit-thm1"),
+            None,
+            false,
+        )
+        .unwrap();
+        // Add secret proof & notes to the card
+        let raw_card = fs::read_to_string(&created.path).unwrap();
+        let with_proof = raw_card
+            .replace(
+                "Write the proof here (or set `proof_file = \"notes/audit-thm1.tex\"` in frontmatter for a full LaTeX proof).",
+                "SECRET_PROOF_BODY_DO_NOT_LEAK",
+            )
+            + "\nSECRET_CARD_NOTE_DO_NOT_LEAK\n";
+        fs::write(&created.path, with_proof).unwrap();
+
+        // 1. Freshly seeded card against its audited_excerpt has identical hash (thanks to demote_h2 normalization)
+        //    and ZERO leakage of proof, card notes, routes, or excerpt notes!
+        let ws = Workspace::load(root).unwrap();
+        let (prompt_ex, b_ex) =
+            compose_fidelity_prompt(&ws, "t1", "audit-thm1", &FidelityTarget::Excerpt, 50).unwrap();
+        assert_eq!(b_ex.from_statement_hash, b_ex.to_statement_hash);
+        assert!(prompt_ex.contains("### Part A"));
+        assert!(prompt_ex.contains("source notation: H in Paper"));
+        assert!(!prompt_ex.contains("SECRET_PROOF_BODY_DO_NOT_LEAK"));
+        assert!(!prompt_ex.contains("SECRET_CARD_NOTE_DO_NOT_LEAK"));
+        assert!(!prompt_ex.contains("SECRET_EXCERPT_NOTE_DO_NOT_LEAK"));
+        assert!(!prompt_ex.contains("Secret dead-end route"));
+
+        // 2. Commit workspace, then mutate ONLY conventions.toml (leaving card text untouched!) ->
+        //    Auto baseline detects convention drift against HEAD!
+        let run_git = |args: &[&str]| {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "T"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        // Edit shared convention definition without touching card file
+        let conv_path = root.join("conventions.toml");
+        let conv_raw = fs::read_to_string(&conv_path).unwrap();
+        fs::write(
+            &conv_path,
+            conv_raw.replace("Finite group", "Finite abelian group"),
+        )
+        .unwrap();
+
+        let ws2 = Workspace::load(root).unwrap();
+        let (prompt_conv, b_conv) =
+            compose_fidelity_prompt(&ws2, "t1", "audit-thm1", &FidelityTarget::Auto, 50).unwrap();
+        assert!(b_conv.label.starts_with("git:"));
+        assert!(!b_conv.convention_diffs.is_empty());
+        assert!(prompt_conv.contains("Convention changes since baseline"));
+        assert!(prompt_conv.contains("Finite abelian group"));
+        assert!(!prompt_conv.contains("SECRET_PROOF_BODY_DO_NOT_LEAK"));
+
+        // 3. Execute fidelity pass with a stub CLI driver that fails format once, then returns WEAKENED
+        //    -> retries once, logs `fidelity_check` to .ledger/runs/, and appends `StatementAction::FidelityCheck`.
+        let state_file = root.join(".fid_calls.txt");
+        let shim_path = root.join("fid-shim.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(
+                &shim_path,
+                format!(
+                    "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{s}\"\nCNT=$(wc -l < \"{s}\")\nif [ \"$CNT\" -eq 1 ]; then\n  printf 'VERDICT: EQUIVALENT\\nCHANGES: [CONV] changed to abelian\\nSUMMARY: contradictory\\n'\nelse\n  printf '```autocrank-fidelity\\nVERDICT: WEAKENED\\nCHANGES: convention g-grp narrowed from Finite group to Finite abelian group\\nABSTAIN_REASON: none\\nSUMMARY: Narrowed convention restricts statement to abelian groups.\\n```\\n'\nfi\n",
+                    s = state_file.display(),
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&shim_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&shim_path, perms).unwrap();
+        }
+        let drv = DriverConfig::Cli {
+            cmd: vec![shim_path.to_string_lossy().to_string()],
+            stdin_prompt: true,
+            model_family: Some("stub".into()),
+        };
+        let prepared =
+            prepare_fidelity_pass(&ws2, "t1", "audit-thm1", &FidelityTarget::Auto, 50).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let exec_opts = FidelityExecOptions {
+            ws_root: root,
+            ledger_root: root,
+            driver_name: "fid-stub",
+            driver: &drv,
+            model: None,
+            effort: EffortLevel::Medium,
+            step_timeout: Some(Duration::from_secs(30)),
+            log_tx: None,
+            cancel_rx: None,
+            evidence_lock: None,
+            persist_evidence: true,
+        };
+        let FidelityExecResult::Completed(out) = rt
+            .block_on(execute_fidelity_pass(&prepared, &exec_opts))
+            .unwrap()
+        else {
+            panic!("expected Completed");
+        };
+        assert_eq!(out.verdict, FidelityVerdict::Weakened);
+        assert_eq!(fs::read_to_string(&state_file).unwrap().lines().count(), 2);
+
+        let ws3 = Workspace::load(root).unwrap();
+        let ev = ws3.load_evidence("t1", "audit-thm1");
+        assert!(
+            ev.referee.is_none(),
+            "fidelity check must not touch ev.referee"
+        );
+        assert_eq!(ev.statement_history.len(), 1);
+        assert_eq!(
+            ev.statement_history[0].action,
+            StatementAction::FidelityCheck
+        );
+        assert_eq!(
+            ev.statement_history[0].fidelity.as_deref(),
+            Some("weakened")
+        );
+
+        // Verify ledger recorded `fidelity_check` and `/stats` hotspots do NOT count it as dev_runs!
+        let runs = crate::ledger::load_run_ledger(root, None);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].task_type, "fidelity_check");
+        let summary = crate::ledger::summarize_ledger(&runs);
+        let adv = crate::ledger::compute_advanced_ledger_stats(
+            &runs,
+            &summary,
+            &crate::ledger::WorkspaceProgressStats::default(),
+        );
+        assert_eq!(adv.card_hotspots[0].referee_runs, 1);
+        assert_eq!(adv.card_hotspots[0].dev_runs, 0);
     }
 }

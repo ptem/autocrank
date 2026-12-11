@@ -1966,7 +1966,7 @@ pub fn set_card_kind(
     })
 }
 
-fn demote_h2_outside_fences(raw: &str) -> String {
+pub(crate) fn demote_h2_outside_fences(raw: &str) -> String {
     let mut fence = FenceState::default();
     let mut out = String::with_capacity(raw.len());
     for raw_line in raw.split_inclusive('\n') {

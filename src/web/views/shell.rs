@@ -851,6 +851,53 @@ pub fn page_shell(
           setTimeout(function () {{ btn.textContent = orig; }}, 1600);
         }});
     }}
+    function copyFidelityPrompt(btn, baseUrl, modeSelId, refInputId, errOutId) {{
+      if (!btn || typeof fetch !== "function") return;
+      var orig = btn.textContent;
+      var errEl = errOutId ? document.getElementById(errOutId) : null;
+      if (errEl) {{ errEl.textContent = ""; errEl.hidden = true; }}
+      var modeEl = modeSelId ? document.getElementById(modeSelId) : null;
+      var refEl = refInputId ? document.getElementById(refInputId) : null;
+      var mode = modeEl ? modeEl.value : "auto";
+      var refVal = refEl ? refEl.value.trim() : "";
+      var qs = [];
+      if (mode && mode !== "auto") qs.push("mode=" + encodeURIComponent(mode));
+      if (mode === "git" && refVal) qs.push("against=" + encodeURIComponent(refVal));
+      var url = baseUrl + (qs.length ? "?" + qs.join("&") : "");
+      btn.textContent = "Loading...";
+      fetch(url, {{ cache: "no-store" }})
+        .then(function (r) {{
+          return r.text().then(function (txt) {{
+            if (!r.ok) throw new Error(txt || ("HTTP " + r.status));
+            return txt;
+          }});
+        }})
+        .then(function (txt) {{
+          if (navigator.clipboard && navigator.clipboard.writeText) {{
+            return navigator.clipboard.writeText(txt);
+          }}
+          var ta = document.createElement("textarea");
+          ta.value = txt;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }})
+        .then(function () {{
+          btn.textContent = "Copied fidelity prompt";
+          setTimeout(function () {{ btn.textContent = orig; }}, 1600);
+        }})
+        .catch(function (e) {{
+          btn.textContent = "Copy failed";
+          if (errEl) {{
+            errEl.textContent = (e && e.message) ? e.message : "Could not build fidelity prompt";
+            errEl.hidden = false;
+          }}
+          setTimeout(function () {{ btn.textContent = orig; }}, 1600);
+        }});
+    }}
     function reloadPreservingScroll() {{
       try {{
         var p = document.querySelector(".ws-preview-col");
