@@ -2,23 +2,23 @@
 
 # Cards and sources
 
-`autocrank` uses two separate card systems: **Thread cards** (`CLAIM`, `DEF`, `EX`) and **Library cards** (`SRC`).
+`autocrank` uses two separate card systems: **Thread cards** (`CLAIM`, `DEF`, `EX`, `DEAD`) and **Library cards** (`SRC`).
 
-- Use **Thread cards** for any math you prove, decompile, test, or audit — including published proofs that you unpack and verify step by step.
+- Use **Thread cards** for any math you prove, decompile, test, refute, or audit, including published proofs that you unpack and verify step by step.
 - Use **Library cards (`SRC`)** for verbatim external statements that you cite as given, or as source anchors during a paper decompilation. An `SRC` card tracks transcription fidelity against the primary PDF or `.tex`, not proof correctness.
 
 ---
 
 ## Thread cards vs Library cards
 
-| Property | Thread cards (`CLAIM`, `DEF`, `EX`) | Library cards (`SRC`) |
+| Property | Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`) | Library cards (`SRC`) |
 | --- | --- | --- |
-| **Purpose** | Hold definitions, examples, and claims you prove, decompile, test, or audit. | Hold one canonical verbatim excerpt of an external statement cited as given (or used to anchor a decompilation). |
+| **Purpose** | Hold definitions, examples, claims you prove or audit, and refuted dead-end approaches (`DEAD`). | Hold one canonical verbatim excerpt of an external statement cited as given (or used to anchor a decompilation). |
 | **File path** | `threads/<thread>/cards/<slug>.md` | `library/excerpts/<source>/<slug>.md` |
-| **Visual rule** | `2px` top horizontal rule on a raised surface. | `2.5px` left vertical rule on a recessed surface. |
-| **Board position** | Main dependency graph. | Left source column, toggled by **Sources (`S`)**. |
+| **Visual rule** | `2px` top horizontal rule on a raised surface (`DEAD` uses muted dead-end styling). | `2.5px` left vertical rule on a recessed surface. |
+| **Board position** | Main dependency graph (`DEAD` cards hide by default behind **Dead ends (`D`)** flush-nest overlays). | Left source column, toggled by **Sources (`S`)**. |
 | **Edges on Board** | Solid arrows within a thread; dashed arrows across threads. | Dashed arrows from the source column into citing thread cards. |
-| **Hashed content** | `## Statement` / `## Definition` / `## Example`, `## Proof`, `proof_file`, linked `deps`, linked `sources`, linked `conventions`. | Verbatim body, linked `context` excerpts, and linked workspace-root `conventions`. |
+| **Hashed content** | `## Statement` / `## Definition` / `## Example`, `## Proof`, `proof_file` (whole file or scoped `path#label` with transitive macros), linked `deps`, linked `sources`, linked `conventions`. | Verbatim body, linked `context` excerpts, and linked workspace-root `conventions`. |
 | **Unhashed content** | `## Notes` (excluded from hashes and hidden from blind referees). | `## Notes` (excluded from hashes and hidden from blind referees). |
 | **Verification** | Bound checks (`run-check`), blind referee (`referee run`), and optional human sign-off (`verify`). | Transcription check only: exact arXiv `.tex` environment match (`OpenedTex`) or human check against the PDF (`source verify-excerpt`). |
 | **Reuse scope** | Cited via `deps = ["slug"]` or `deps = ["other-thread/slug"]`. | Cited from any thread via `sources = ["source#slug"]`. |
@@ -52,15 +52,16 @@ Every Thread card uses the same three-slot layout on the Board and in the Workbe
 
 ### Card types (`kind`)
 
-Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|definition|example>` or the Workbench left-rail form.
+Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|definition|example|dead_end>` or the Workbench left-rail form.
 
 | Kind | Code | Required sections | Checks | Blind referee | Statement lock | Role in graph |
 | --- | --- | --- | --- | --- | --- | --- |
 | `claim` (default) | `CLAIM` | `## Statement`, `## Proof` (or `proof_file`) | Optional (`falsification`, `formal_proof`, `sanity`) | Required (unless `formal_proof` passes in `formal`/`hybrid` mode) | Supported (`lock-statement`) | Enters Frontier (`autocrank next`) until proved and refereed. |
 | `definition` | `DEF` | `## Definition` | Optional (`sanity` or `formal_proof`) | Not required | Supported (`lock-statement`) | Hashes cleanly into downstream `deps`. Does not enter Frontier unless it has a structural blocker or failed check. |
 | `example` | `EX` | `## Example` | Recommended (`sanity` or `falsification`) | Not required | Supported (`lock-statement`) | Runs toy models or concrete calculations. Clean (`OK`) after its bound checks pass, or `UNCK` before checks run. |
+| `dead_end` | `DEAD` | `## Approach`, `## Obstruction` (optional `## Revisit When`) | Optional counterexample `falsification` witness (`CX WITNESS` when exit is non-zero) | Excluded (hidden from blind referee packets) | Not used | Records refuted strategies attached via `targets` (attacked claims) and `deps` (premise branched from). Excluded from Frontier; toggles on Board via **Dead ends (`D`)**. |
 
-**Notes on statement locks and kind conversions:** `autocrank lock-statement <thread> <card>` records the SHA-256 hash of `kind` plus `## Statement` (or `## Definition` / `## Example`) inside `.evidence/`. If anyone edits the locked text or changes `kind` without unlocking first, the card turns `LOCK!` (red) and blocks verification. Use `autocrank card set-kind <thread> <card> <claim|definition|example>` (or the Workbench **Kind** control) to convert a card safely: it rewrites the first non-fenced primary heading while preserving suffixes and `## Notes`, refuses locked cards, requires `--force` before converting a `claim` with existing proof text or `proof_file`, and restricts `claim` downgrades to humans. To turn an ingested Library `SRC` excerpt into an audited `CLAIM` card without circular `sources` citations or `suspect` deadlocks, run `autocrank card from-excerpt <thread> <source>#<excerpt>` (which records `audited_excerpt` separately from `sources`).
+**Notes on statement locks and kind conversions:** `autocrank lock-statement <thread> <card>` records the SHA-256 hash of `kind` plus `## Statement` (or `## Definition` / `## Example`) inside `.evidence/`. If anyone edits the locked text or changes `kind` without unlocking first, the card turns `LOCK!` (red) and blocks verification. Use `autocrank card set-kind <thread> <card> <claim|definition|example|dead_end>` (or the Workbench **Kind** control) to convert a card safely: it rewrites the first non-fenced primary heading while preserving suffixes and `## Notes`, refuses locked cards, requires `--force` before converting a `claim` with existing proof text or `proof_file`, and restricts `claim` downgrades to humans. To turn an ingested Library `SRC` excerpt into an audited `CLAIM` card without circular `sources` citations or `suspect` deadlocks, run `autocrank card from-excerpt <thread> <source>#<excerpt>` (which records `audited_excerpt` separately from `sources`).
 
 ### Thread card states
 
@@ -106,7 +107,7 @@ Non-active cards hide by default behind **Show archived** in the Workbench left 
 - **Click title:** opens the card directly in the Workbench.
 - **Click card body:** pins the card's upstream premises and downstream blast radius. Direct 1-hop arrows highlight at full weight; transitive cone arrows render at medium weight; unrelated cards dim. Click empty canvas or press `Escape` to unpin.
 - **Preview drawer:** opens by default at the bottom of the Board so clicking any card shows its full-width KaTeX `Statement`/`Proof` beside blockers and links. Press `Space` or hover the center of the footer bar and click the chevron to collapse or reopen it (change the default in **Settings**).
-- **`Frontier (F)` and `Sources (S)`:** toggle Frontier highlights or the left Library source column in place without moving the camera. Press `0` to fit the full Board or `/` to jump to a card.
+- **`Frontier (F)`, `Sources (S)`, and `Dead ends (D)`:** toggle Frontier highlights, the left Library source column, or the flush-nested `DEAD` card overlay in place without moving the camera. Press `0` to fit the full Board or `/` to jump to a card.
 
 ---
 
@@ -200,4 +201,4 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 
 ### Upgrading older workspaces
 
-If you upgrade an existing workspace to this version, run `autocrank migrate-hashes` once at the repo root. It backfills tamper-evident `.evidence/_excerpts/` receipts for previously verified excerpts and re-stamps legacy receipts cleanly.
+If you upgrade an existing workspace to this version, run `autocrank migrate-hashes` once at the repo root to backfill tamper-evident `.evidence/_excerpts/` receipts and re-stamp legacy receipts cleanly. If your repo still has legacy `threads/<slug>/routes.toml` files, run `autocrank migrate-routes` to convert dead-end and parked entries into `DEAD` cards and archive active/succeeded notes into `notes/scratch.md`.

@@ -272,8 +272,15 @@ def main() -> int:
                 "path": "/t/spectral-gap/ledger",
             },
             {
-                "name": "routes-board",
-                "path": "/t/spectral-gap/routes",
+                "name": "dead-ends-board",
+                "path": "/t/spectral-gap/graph",
+                "after_js": (
+                    "document.getElementById('cb-zoom-fit')?.click();"
+                    "document.getElementById('cb-dead-btn')?.click();"
+                    "document.querySelector('.cb-dead-skirt-btn')?.click();"
+                    "document.querySelector('.cb-dead-pop .cb-dead-row')?.click();"
+                ),
+                "ready_js": "document.querySelector('.cb-dead-pop .cb-dead-row') && document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col')",
             },
             {
                 "name": "library-verifier",

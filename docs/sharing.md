@@ -207,7 +207,7 @@ To share a portable verification summary with collaborators or enforce clean gre
 
 ## 4. Static offline HTML bundle (zero server)
 
-Export the entire workspace (all threads, cards, interactive single-thread and workspace-wide Crank Boards, resolved `[[slug]]` wiki-links, two-tier conventions, routes, scratch notes, library excerpts, compiled thread PDFs, and bundled offline KaTeX/CSS/fonts) to a static directory:
+Export the entire workspace (all threads, cards including `DEAD` cards, interactive single-thread and workspace-wide Crank Boards with `Dead ends (D)` overlays, resolved `[[slug]]` wiki-links, two-pane Conventions Index of Notation, scratch notes, library excerpts, compiled thread PDFs, and bundled offline KaTeX/CSS/fonts) to a static directory:
 
 ```bash
 autocrank export --out ./site

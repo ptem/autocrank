@@ -13,9 +13,9 @@ Real math research rarely splits cleanly between reading a paper and proving som
 Most sessions follow the same four steps, whether you work by hand, with a web chatbot, or with a coding agent:
 
 1. **Orient:** Run `autocrank next` (or press `F` for **Frontier** on the Board) to see unblocked leaves at the bottom of the graph. If you work with collaborators, sync incoming changes first (`autocrank sync` or the **Sync** tab), and check open `?` questions in `## Notes` or `notes/scratch.md`.
-2. **Work the math:** Add papers as `SRC` excerpts, pin shared symbols in `conventions.toml`, sketch rough ideas in `notes/scratch.md` or unhashed `## Notes`, and promote concrete setups, calculations, and claims into `DEF`, `EX`, and `CLAIM` cards. Lock settled theorem statements (`autocrank lock-statement`), log refuted attempts in `routes.toml`, and bind Python, Sage, PARI/GP, or Lean 4 checks (`autocrank run-check`).
+2. **Work the math:** Add papers as `SRC` excerpts, pin shared symbols in `conventions.toml`, sketch rough ideas in `notes/scratch.md` or unhashed `## Notes`, and promote concrete setups, calculations, and claims into `DEF`, `EX`, and `CLAIM` cards. Lock settled theorem statements (`autocrank lock-statement`), record refuted strategies as `DEAD` cards (`autocrank new-card ... --kind dead_end`), and bind Python, Sage, PARI/GP, or Lean 4 checks (`autocrank run-check`).
 3. **Audit and sign off:** Run deterministic pre-checks (`autocrank referee precheck`), then run a blind referee in a fresh zero-history process (`autocrank referee run` or **Copy blind referee prompt**). Get a cross-family second opinion on tough cards if you want one. Confirm transcribed `SRC` excerpts against their PDF pages in the **Library** tab, and record human sign-off (`autocrank verify`) once you have checked the proof yourself.
-4. **Wrap up:** Distill key heuristics, errata, and open `?` questions into `## Notes` or `notes/scratch.md` before closing a long chat. Run `autocrank check` (and `autocrank manuscript verify` before sending out a full `.tex`/`.typ` paper), then sync with `autocrank sync`.
+4. **Wrap up:** Distill key heuristics, errata, and open `?` questions into `## Notes` or `notes/scratch.md` before closing a long chat. Run `autocrank check` (which also emits non-blocking KaTeX lint and stale-receipt warnings; pass `--strict-math` to fail CI on KaTeX warnings) and `autocrank manuscript verify` before sending out a full `.tex`/`.typ` paper, then sync with `autocrank sync`.
 
 ---
 
@@ -25,9 +25,9 @@ You can adopt as much or as little automation as fits the problem:
 
 1. **Manual / shared lab workstation (zero AI):** Edit cards in the browser Workbench or your own editor, run local Python/Sage/PARI/Lean scripts, lock statements, check PDF excerpts side by side in **Library**, and sync with collaborators through `/sync`.
 2. **Ideate by hand, automate checks and formalization:** Write definitions, statements, and proof sketches yourself, lock the statements with `autocrank lock-statement`, and bring an agent in only to write falsification scripts, chase index algebra, or formalize finished steps in Lean 4.
-3. **Plain web chatbot (ChatGPT, Claude.ai, Gemini web; zero CLI install):** Open any card in the Workbench and click **Copy card context** in the right rail. That copies a self-contained packet (scoped conventions, full card plus `## Notes`, upstream premises, cited excerpts, bound check results and sources, prior referee reports, and logged routes) ready to paste into a browser chat. When the proof is ready for review, open a *fresh* chat, click **Copy blind referee prompt** (which strips `## Notes` and routes), and paste the returned `autocrank-verdict` block into the right-rail **Record manual referee verdict** drawer.
+3. **Plain web chatbot (ChatGPT, Claude.ai, Gemini web; zero CLI install):** Open any card in the Workbench and click **Copy card context** in the right rail. That copies a self-contained packet (scoped conventions, full card plus `## Notes`, upstream premises, cited excerpts, bound check results and sources, prior referee reports, and linked dead ends) ready to paste into a browser chat. When the proof is ready for review, open a *fresh* chat, click **Copy blind referee prompt** (which strips `## Notes` and dead ends), and paste the returned `autocrank-verdict` block into the right-rail **Record manual referee verdict** drawer.
 4. **Coding agent beside the browser (`Claude Code`, `OpenAI Codex`, `Antigravity`, `Gemini CLI`, `pi`):** Open your math repo directly in your agent and keep `autocrank serve` open beside it. Edits, check receipts, and referee verdicts refresh live without clobbering unsaved browser text (see [Agents](./agents.md)).
-5. **Headless CLI and optional batch mode:** Drive the full loop from a terminal (`next`, `context`, `run-check`, `referee run`, `verify`, `sync`). Once a project already has several unblocked frontier cards, `autocrank cook` and Board **Swarm** offer an optional isolated-worktree batch mode. It is useful for grinding through a multi-card queue, never required to use `autocrank`.
+5. **Headless CLI and optional batch mode:** Drive the full loop from a terminal (`next`, `context`, `run-check`, `referee run`, `verify`, `sync`). Once a project already has several unblocked frontier cards, `autocrank cook` and Board **Swarm** offer an optional isolated-worktree batch mode, and `autocrank cook diff <branch>` / `autocrank cook merge <branch>` let you inspect drift, verify `.evidence/` integrity, and land branches safely from the terminal. Batch mode is optional, never required to use `autocrank`.
 
 ---
 
@@ -55,7 +55,7 @@ Keep notation consistent across the whole workspace while letting individual thr
 
 Attach `--source-notation` to map awkward paper symbols back to your workspace notation. Every convention linked to a card hashes `(symbol, definition, source_notation)` into that card's Merkle hash and renders in the right rail, the **Conventions** ledger, and every prompt packet.
 
-![Two-tier Conventions ledger showing shared workspace conventions and thread conventions with inline Edit controls](./images/conventions-ledger.png)
+![Two-pane Conventions Index of notation showing By scope and By paper views on the left and the convention inspector on the right](./images/conventions-ledger.png)
 
 ---
 
@@ -66,6 +66,7 @@ Keep rough hunches, partial sketches, and reading reminders in `threads/<thread>
 - **`definition` (`DEF`, `## Definition`):** multi-paragraph setups and constructions. Downstream cards referencing it hash its definition automatically; editing it stales downstream proofs without requiring a proof or referee pass on the definition itself.
 - **`claim` (`CLAIM`, default, `## Statement` + `## Proof`):** theorems, lemmas, propositions, and corollaries that enter the proof frontier (`autocrank next`), take bound checks, and require blind referee review.
 - **`example` (`EX`, `## Example`):** worked examples, toy models, or computational tables with bound runnable scripts. Excluded from the proof queue unless a bound check fails.
+- **`dead_end` (`DEAD`, `## Approach` + `## Obstruction`):** refuted strategies linked via `targets` (the claim they tried to prove) and `deps` (the premise they branched from), with optional runnable counterexample witnesses. Excluded from the Frontier and blind referee packets so future sessions do not re-walk dead ends.
 
 Keep card titles in plain prose and put dense formulas in the body. Cross-reference cards and excerpts anywhere in prose with nLab-style wiki-links (`[[slug]]`, `[[other-thread/slug]]`, `[[slug|label]]`, `[[source#excerpt]]`). Math spans like `$\mathbb{Z}_p[[T]]$` and code spans are skipped automatically. Wire local or cross-thread `deps`, `sources`, and `conventions` via `autocrank link` (or the Workbench **Premises** / **Notation** tabs).
 
@@ -89,17 +90,17 @@ Run `autocrank next` (or `autocrank next --thread <slug> --json`) to list unbloc
 
 Ties break by `unblocks_count` descending so the leaf that unblocks the most downstream cards comes first.
 
-Before writing a proof, map candidate strategies and log refuted attempts or paper typos in `routes.toml` (`autocrank route add/set`) so future sessions do not re-walk dead ends.
+Before writing a proof, check existing `DEAD` cards in `autocrank context <thread>` or press `D` on the Board to see pruned dead-end approaches nested flush beneath the claims they attacked. Log refuted attempts with `autocrank new-card <thread> "<title>" --kind dead_end --dep <premise> --target <claim> --approach "..." --obstruction "..."` (and optionally bind a `falsification` script that exits non-zero as a `CX WITNESS`), so future sessions never re-walk the same obstruction. Legacy `routes.toml` files can be converted in one step via `autocrank migrate-routes`.
 
-![Routes and dead-end board tracking active strategies and refuted approaches](./images/routes-board.png)
+![Crank Board with Dead ends (D) toggled on, showing flush-nested DEAD cards tucked under target claims and a dead-end card open in the KaTeX preview drawer](./images/dead-ends-board.png)
 
 Bind runnable scripts in the card frontmatter (`[[checks]]`, see [CLI reference § Common recipes](./cli-reference.md#common-recipes)) and run them with `autocrank run-check <thread> <card>`:
 
-- **`falsification`:** actively tries to break the claim on small, boundary, or non-abelian cases with non-trivial actions. A failing `falsification` check marks the card `FAIL` (`Falsified`).
+- **`falsification`:** actively tries to break the claim on small, boundary, or non-abelian cases with non-trivial actions. A failing `falsification` check marks a `CLAIM` card `FAIL` (`Falsified`), or marks a `DEAD` card `CX WITNESS` as a confirmed counterexample witness.
 - **`sanity`:** auxiliary check or worked-example computation (marks an `EX` card `OK` when passing or `FAIL` when failing; never upgrades a `CLAIM` card's epistemic state).
 - **`formal_proof`:** runs Lean 4 with random-nonce sentinel markers around `#check` and `#print axioms` on `target`, validates identifiers and module paths, scans `.lean` files and Lake configs for kernel-bypass patterns (`skipKernelTC`, `addDeclWithoutChecking`, macro/elab hijacking), and fails if `sorryAx` or any custom axiom outside `{propext, Classical.choice, Quot.sound}` appears. Set `fresh_checker = true` plus `module = "MyModule"` to also replay through `leanchecker --fresh`.
 
-For long proofs or paper drafts, keep a normal `.tex` or `.typ` file and point the card at it with `proof_file = "notes/my_proof.tex"`. `autocrank` hashes the file, compiles it with `-no-shell-escape` (`autocrank compile-pdf`), and renders the PDF inline.
+For long proofs or multi-theorem paper drafts, keep a normal `.tex` or `.typ` file and point the card at either the whole file (`proof_file = "notes/my_proof.tex"`) or a specific label (`proof_file = "notes/paper.tex#thm:main"` or `notes/paper.typ#thm:main`). Scoped `#label` references hash only the target theorem/section, its paired or delayed proof, and transitively referenced preceding macros (including local `\input` macro files), so editing a sibling lemma or an unrelated preamble macro does not stale the card. `autocrank compile-pdf` strips `#label` fragments automatically and compiles the document with `-no-shell-escape`.
 
 ---
 

@@ -92,8 +92,7 @@ threads/<thread>/
   thread.toml                        # title, research question, mode, tools
   conventions.toml                   # thread symbols/overrides, source_notation, KaTeX macros
   sources.toml                       # optional thread-local source overrides
-  routes.toml                        # active, parked, dead_end, and succeeded routes
-  cards/                             # atomic cards (kind = claim | definition | example)
+  cards/                             # atomic cards (kind = claim | definition | example | dead_end)
   checks/                            # Python / Sage / Lean 4 scripts bound to cards
   formal/                            # optional Lean 4 files (hybrid and formal modes)
   notes/scratch.md                   # free-form scratchpad outside the Merkle hash
@@ -108,9 +107,10 @@ You do not need any external math tools or AI CLIs to start editing cards and vi
 
 ```bash
 autocrank doctor
+autocrank doctor --probe   # also checks live CLI auth and model availability (zero generation tokens)
 ```
 
-`autocrank doctor` checks installed CLI agents, API keys (warning if `ANTHROPIC_API_KEY` is exported alongside `claude`, which overrides Claude Pro/Max subscription OAuth), PDF tools (`pdftotext`, `pdftoppm`), and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`), and prints grouped, OS-specific install commands for anything missing (or tells you which keys to add to `flake.nix` inside a Nix workspace).
+`autocrank doctor` checks installed CLI agents, API keys (warning if `ANTHROPIC_API_KEY` is exported alongside `claude`, which overrides Claude Pro/Max subscription OAuth), PDF tools (`pdftotext`, `pdftoppm`), and math runners (`python3`, `sage`, `gp`, `lean`, `lake`, `leanchecker`, `pdflatex`, `typst`), and prints grouped, OS-specific install commands for anything missing (or tells you which keys to add to `flake.nix` inside a Nix workspace). Passing `--probe` checks live CLI login status and reachable model catalogs without spending generation tokens, and works even outside a workspace.
 
 To add or change Nix tools later, edit the `tools = [ ... ]` list in `flake.nix`:
 

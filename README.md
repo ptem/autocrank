@@ -22,7 +22,7 @@ At the same time, a good chunk of research work is mechanical enough to automate
 
 ## How it works
 
-- You split a project into small cards (`CLAIM`, `DEF`, `EX`), and `autocrank` hashes each card with its dependencies, linked notation (`conventions.toml`), and cited excerpts. When you edit a definition or sign convention, `autocrank` marks downstream cards `STALE` or `DEPS`. You keep rough scratch work in `## Notes` and `scratch.md` outside the hash.
+- You split a project into small cards (`CLAIM`, `DEF`, `EX`, `DEAD`), and `autocrank` hashes each card with its dependencies, linked notation (`conventions.toml`), and cited excerpts. When you edit a definition or sign convention, `autocrank` marks downstream cards `STALE` or `DEPS`. You log refuted approaches as `DEAD` cards (with optional runnable counterexample scripts) and keep rough scratch work in `## Notes` and `scratch.md` outside the hash.
 - You store external papers in the Library as `SRC` excerpts tied to exact pages. Cite a theorem as accepted truth, or unpack its proof into `CLAIM` cards to audit it yourself. An agent can transcribe an excerpt as `draft`, and only you can mark it verified against the original source.
 - You lock fixed theorem statements (`autocrank lock-statement`) so an agent cannot weaken what it is trying to prove. `autocrank` blocks agent shells from running human signoff or excerpt verification.
 - You bind computation or verification scripts to any card, and `autocrank` writes JSON receipts under `.evidence/` tied to the exact card hash. When you run a blind referee, it starts in a fresh process with no prior chat history and reads both your proof and the check script source.
@@ -48,7 +48,7 @@ direnv allow          # or: nix develop
 autocrank serve
 ```
 
-To build from source instead (requires Rust 1.87+), run `cargo install --git https://github.com/ptem/autocrank --locked`. Run `autocrank doctor` anytime to see OS-specific install commands for optional PDF, Python, Sage, PARI/GP, or Lean 4 tools.
+To build from source instead (requires Rust 1.87+), run `cargo install --git https://github.com/ptem/autocrank --locked`. Run `autocrank doctor` (or `autocrank doctor --probe` to check live CLI auth and models) anytime to see OS-specific install commands for optional PDF, Python, Sage, PARI/GP, or Lean 4 tools.
 
 Open `http://127.0.0.1:8765`, pull in a paper or create a card, and work by hand, with a web chatbot, or with a coding agent:
 
@@ -80,7 +80,7 @@ Full guides live at **[ptem.github.io/autocrank](https://ptem.github.io/autocran
 
 - [Overview](./docs/index.md)
 - [Getting started](./docs/getting-started.md): prebuilt binaries, Nix and `direnv`, `cargo` install, and optional math tools
-- [Cards & sources](./docs/cards.md): Thread cards (`CLAIM`, `DEF`, `EX`), Library cards (`SRC`), states, and manual vs automated actions
+- [Cards & sources](./docs/cards.md): Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`), Library cards (`SRC`), states, and manual vs automated actions
 - [Workflows](./docs/workflows.md): the 4-step daily loop, five ways to work, reading papers, checks, and blind audits
 - [Working with agents](./docs/agents.md): Claude Code, OpenAI Codex, Antigravity, Gemini CLI, web chatbots, and worker permissions
 - [The web workbench](./docs/workbench.md): Board, Workbench, Library verifier, Stats, and themes

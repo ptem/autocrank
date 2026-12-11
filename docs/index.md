@@ -14,7 +14,7 @@ Most math projects break down in the same way: you edit a definition in lemma 2,
 
 `autocrank` fixes that with five rules:
 
-1. **Every card gets a workspace-wide Merkle hash.** Cards live under `threads/<thread>/cards/*.md` with `kind = "claim"` (default), `"definition"`, or `"example"`. `autocrank` hashes `## Statement` (or `## Definition` / `## Example`), `## Proof`, optional external `proof_file`, referenced shared or thread conventions, cited excerpts, and upstream card hashes — including cross-thread dependencies (`other-thread/card`). Cross-reference cards and excerpts anywhere in prose using nLab-style `[[slug]]` wiki-links (leaving math spans like `$\mathbb{Z}_p[[T]]$` untouched).
+1. **Every card gets a workspace-wide Merkle hash.** Cards live under `threads/<thread>/cards/*.md` with `kind = "claim"` (default), `"definition"`, `"example"`, or `"dead_end"`. `autocrank` hashes `## Statement` (or `## Definition` / `## Example`), `## Proof`, optional external `proof_file` (whole `.tex`/`.typ` file or scoped `path#label` fragment with transitively referenced macros), referenced shared or thread conventions, cited excerpts, and upstream card hashes, including cross-thread dependencies (`other-thread/card`). Cross-reference cards and excerpts anywhere in prose using nLab-style `[[slug]]` wiki-links (leaving math spans like `$\mathbb{Z}_p[[T]]$` untouched).
 2. **Working notes stay unhashed.** Anything under `## Notes` (or inside `notes/scratch.md`) is outside the hash. You can jot down intuition, open `?` questions, or paper typos without invalidating verdicts.
 3. **Status comes from CLI receipts, never hand-edited badges.** Check runs, blind referee verdicts (including independent **second-opinion** passes aggregated conservatively under `FAIL > GAP > ABSTAIN > PASS`), statement locks, and human sign-offs (with optional finding-bound `--waive-gap` waivers; `FAIL` is never waivable) live as JSON receipts under `.evidence/`, bound to the exact card hash they tested. Edit a premise, and downstream cards automatically turn `Stale`.
 4. **Upstream issues propagate downstream and excerpt verification stays human-only.** If an upstream claim has an open referee gap, a broken statement lock, a failed check, or an unverified excerpt or scanned PDF, downstream cards stay flagged (`DEPS` or `SRC?`) instead of turning green. Agents leave newly transcribed excerpts `draft`/`ocr_unverified` and cannot invoke `source verify-excerpt` (which requires a real human TTY or browser click). Definitions hash into downstream cards cleanly without requiring a proof of their own.
@@ -28,10 +28,10 @@ Most real math work mixes reading dense papers with pushing past them into new c
 
 ## Where to go next
 
-- [Getting started](./getting-started.md) — install `autocrank`, initialize a workspace, and wire up Python, Sage, or Lean 4.
-- [Cards & sources](./cards.md) — direct guide to Thread cards (`CLAIM`, `DEF`, `EX`), Library cards (`SRC`), states, visual cues, and automation vs human-only actions.
-- [Workflows](./workflows.md) — the 4-step daily loop, five ways to work (from zero AI to coding agents), reading papers, checks, and blind audits.
-- [Agents](./agents.md) — point Claude Code, OpenAI Codex, or Antigravity at your math repo using built-in skills and hooks.
-- [Workbench](./workbench.md) — tour of the 16:9 browser UI, Crank Board DAG view, keyboard shortcuts, Library verifier, and themes.
-- [Team workflow & sharing](./sharing.md) — set up a shared math repo, onboard collaborators, sync via `autocrank sync` / `/sync` (with conflict resolution screenshots), add PR CI, export static HTML, or host `--read-only`.
-- [CLI reference](./cli-reference.md) — exact syntax for every subcommand and flag.
+- [Getting started](./getting-started.md): install `autocrank`, initialize a workspace, and wire up Python, Sage, or Lean 4.
+- [Cards & sources](./cards.md): direct guide to Thread cards (`CLAIM`, `DEF`, `EX`, `DEAD`), Library cards (`SRC`), states, visual cues, and automation vs human-only actions.
+- [Workflows](./workflows.md): the 4-step daily loop, five ways to work (from zero AI to coding agents), reading papers, checks, and blind audits.
+- [Agents](./agents.md): point Claude Code, OpenAI Codex, or Antigravity at your math repo using built-in skills and hooks.
+- [Workbench](./workbench.md): tour of the 16:9 browser UI, Crank Board DAG view, Conventions Index of Notation, keyboard shortcuts, Library verifier, and themes.
+- [Team workflow & sharing](./sharing.md): set up a shared math repo, onboard collaborators, sync via `autocrank sync` / `/sync` (with conflict resolution screenshots), add PR CI, export static HTML, or host `--read-only`.
+- [CLI reference](./cli-reference.md): exact syntax for every subcommand and flag.

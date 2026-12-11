@@ -86,7 +86,7 @@ This writes:
 In Claude Code invoke these as slash commands (`/autocrank-orient`, `/autocrank-ingest`, `/autocrank-decompile`, `/autocrank-referee`). In OpenAI Codex and Antigravity they load automatically from `.agents/skills/`.
 
 ### `autocrank-orient`
-Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank next`, `autocrank status`, and `autocrank context <thread> [card]`, checks `routes.toml` and open `?` questions in `notes/scratch.md`, and recommends the next concrete unblocked step without editing files.
+Use at the start of any fresh chat so the agent does not burn context reading every file by hand. Runs `autocrank check`, `autocrank next`, `autocrank status`, and `autocrank context <thread> [card]` (including the transitive upstream cone, bound check failure tails, and linked `DEAD` cards), checks open `?` questions in `notes/scratch.md`, and recommends the next concrete unblocked step without editing files.
 
 ### `autocrank-ingest`
 Default workflow for background papers taken as fact: registers the PDF or arXiv source, adds workspace-root shared `conventions.toml` entries (`--source-notation`) and optional `DEF` cards, captures verbatim `SRC` excerpts with `--context`, `--conv`, and unhashed `## Notes` (leaving them `draft`/`ocr_unverified` for human verification), and optionally adds `EX` sanity checks. Creates zero `claim` cards.
@@ -112,8 +112,8 @@ Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq
 
 - **Claude Code (`PreToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-pre-edit` blocks direct edits under `.evidence/` AND blocks edits setting `status = "verified"` under `library/excerpts/` with exit code `2`.
 - **Claude Code (`PreToolUse` on `Bash`):** `autocrank hook claude-pre-bash` blocks `autocrank source verify-excerpt`, `autocrank source suspect --clear`, `autocrank verify`, `autocrank lock-statement --unlock`, `autocrank card set-kind` downgrades off `claim` (fail-closed allowlist permitting only literal promotions to `claim`), and shell mutations targeting `.evidence/` or `library/excerpts/` with exit code `2`.
-- **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, `conventions.toml`, or `project.toml`, surfacing schema, link, cycle, or broken statement-lock errors immediately.
-- **Antigravity (`PostToolUse` on file edit/write tools):** `autocrank hook agy-post-edit` returns `{}` when clean, or returns `overwriteResult` with exact diagnostics if `.evidence/` was edited or `autocrank check` fails.
+- **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, `conventions.toml`, or `project.toml`. Structural errors exit `2` on stderr; scoped KaTeX syntax lint issues (on `.md` cards/notes and `conventions.toml`) and newly stale receipts on directly affected cards emit non-blocking `PostToolUse` `additionalContext` JSON with exit `0`.
+- **Antigravity (`PostToolUse` on file edit/write tools):** `autocrank hook agy-post-edit` preserves native tool errors untouched (returns `{}` immediately if the incoming payload contains an `"error"`), returns `{}` when clean, or returns `overwriteResult` with exact diagnostics if `.evidence/` was edited, `autocrank check` fails, or scoped KaTeX/stale advisory warnings apply.
 
 **What hooks and human-only checks do (and don't do):** A coding agent on your machine runs with your account's file permissions. Hooks and human-only CLI checks stop an eager agent from signing off proofs, unlocking statements, or marking excerpts verified by accident — they are guardrails, not a security sandbox. Still glance at `.evidence/` and `library/excerpts/` changes in `git diff` or `autocrank sync` before committing or merging. In unattended `cook` and `swarm` runs, `autocrank` checks the worktree after every worker step and reverts any changes to `.evidence/`, card-kind downgrades, forged `verified` excerpts, or unrelated tracked files automatically.
 
@@ -123,9 +123,9 @@ Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq
 
 You do not need an Anthropic or OpenAI API key, or a coding-agent CLI, to discuss cards or run blind referee passes:
 
-- **Discuss or draft a card in any web chatbot (ChatGPT, Claude.ai, Gemini web):** click **Copy card context** in the Workbench right-rail **Actions** box (backed by `GET /t/{thread}/c/{claim}/context-prompt`, or run `autocrank prompt context <thread> <card>`). It is available on every card kind (including `DEF`) and in live `--read-only` mode, and packs scoped conventions, the full card plus `## Notes`, upstream premises, cited excerpts, bound check results and sources, prior referee reports, and logged routes into one clipboard paste.
+- **Discuss or draft a card in any web chatbot (ChatGPT, Claude.ai, Gemini web):** click **Copy card context** in the Workbench right-rail **Actions** box (backed by `GET /t/{thread}/c/{claim}/context-prompt`, or run `autocrank prompt --role context <thread> <card>`). It is available on every card kind (including `DEF` and `DEAD`) and in live `--read-only` mode, and packs scoped conventions, the full card plus `## Notes`, upstream premises, cited excerpts, bound check results and sources, prior referee reports, and linked dead ends into one clipboard paste.
 - **Run a blind referee inside Claude Code, Codex, or Antigravity:** invoke `autocrank-referee` (runs a fresh `codex exec -` / `claude -p` subprocess or spawns a fresh read-only subagent with only the stripped referee packet).
-- **Run a blind referee in a plain web chatbot:** click **Copy blind referee prompt** in the right-rail **Actions** box (backed by `GET /t/{thread}/c/{claim}/referee-prompt`; strips `## Notes` and routes). Paste it into a fresh chat, then paste the returned `autocrank-verdict` block into `autocrank referee record <thread> <claim>` or the **Record manual referee verdict** drawer in the right rail.
+- **Run a blind referee in a plain web chatbot:** click **Copy blind referee prompt** in the right-rail **Actions** box (backed by `GET /t/{thread}/c/{claim}/referee-prompt`; strips `## Notes` and dead ends). Paste it into a fresh chat, then paste the returned `autocrank-verdict` block into `autocrank referee record <thread> <claim>` or the **Record manual referee verdict** drawer in the right rail.
 
 ---
 
@@ -190,7 +190,13 @@ autocrank cook --thread main --max-steps 4 \
   --dev-driver claude-code --dev-effort high \
   --referee-driver codex-cli --referee-effort high \
   --second-opinion-driver gemini-cli
+
+# Inspect drift, receipts, and unified diff on the finished branch, then merge safely:
+autocrank cook diff cook/main/20261211-120000
+autocrank cook merge cook/main/20261211-120000
 ```
+
+`autocrank cook merge` refuses to run inside `AUTOCRANK_COOK_WORKER=1`, refuses dirty linked worktrees, blocks unauthorized `.evidence/` tampering unconditionally, blocks statement/convention/source/check drift unless `--accept-drift` is passed, records `StatementAction::AcceptedRevision` when accepted statements change, and cleans up the `.autocrank-worktrees/` checkout (pass `--keep-branch` to retain the local branch ref).
 
 ### CLI permissions, what each mode needs, and how to manage them
 
