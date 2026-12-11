@@ -1062,7 +1062,8 @@ async fn stage_and_commit_worker_changes(
         }
     }
     let protected_paths: Vec<String> = protected_set.into_iter().collect();
-    let stray: std::collections::BTreeSet<String> = detect_out_of_scope_files(
+    let cards_prefix = format!("threads/{thread}/cards/");
+    let mut stray: std::collections::BTreeSet<String> = detect_out_of_scope_files(
         &all_paths,
         thread,
         claim,
@@ -1072,6 +1073,25 @@ async fn stage_and_commit_worker_changes(
     )
     .into_iter()
     .collect();
+    // Allow cook/Swarm workers to log or update second-class `kind = "dead_end"` cards
+    // inside the same thread without tripping out-of-scope reversion, while forbidding any
+    // edit to pre-existing non-DeadEnd sibling cards.
+    stray.retain(|p| {
+        if let Some(rest) = p.strip_prefix(&cards_prefix)
+            && let Some(stem) = rest.strip_suffix(".md")
+            && !rest.contains('/')
+            && !protected_paths.iter().any(|pr| pr == p)
+            && fallback_ws
+                .card(thread, stem)
+                .is_none_or(|d| d.frontmatter.kind == CardKind::DeadEnd)
+            && let Ok(raw) = std::fs::read_to_string(wt_dir.join(p))
+            && let Ok((fm, _)) = crate::workspace::split_frontmatter(&raw)
+            && fm.kind == CardKind::DeadEnd
+        {
+            return false;
+        }
+        true
+    });
 
     let mut untracked_stray = Vec::new();
     let mut tracked_stray = std::collections::BTreeSet::new();

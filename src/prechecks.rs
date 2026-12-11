@@ -53,6 +53,7 @@ const PLACEHOLDER_STATEMENTS: &[&str] = &[
     "state the precise claim, objects, maps, and reduction to the known classical case.",
     "give the precise setup, objects, assumptions, and constructions here.",
     "describe the worked example, toy model, or computational experiment here.",
+    "describe the approach that was attempted here.",
 ];
 const PLACEHOLDER_PROOF: &str = "write the proof here";
 
@@ -221,7 +222,7 @@ pub fn run_referee_prechecks(
         report.warnings.push(PrecheckFinding {
             code: "non_claim_card",
             message: format!(
-                "Card `{claim_id}` has `kind = \"{}\"` (definitions and examples do not require blind referee passes).",
+                "Card `{claim_id}` has `kind = \"{}\"` (definitions, examples, and dead ends do not require blind referee passes).",
                 doc.frontmatter.kind.label()
             ),
         });

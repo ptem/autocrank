@@ -776,7 +776,21 @@ fn compose_prompt_with_corpus(
             out.push('\n');
         }
     }
-    if role != PromptRole::Referee && !thread.routes.routes.is_empty() {
+    if role != PromptRole::Referee {
+        // 1. First-class `kind = "dead_end"` cards targeting this claim (or thread-wide)
+        let dead_cards: Vec<(&str, &str, &ClaimDoc)> = match claim_id {
+            Some(cid) => ws.dead_ends_for_prompt(&thread.slug, cid),
+            None => thread
+                .claims
+                .iter()
+                .filter(|(_, d)| {
+                    d.frontmatter.kind == CardKind::DeadEnd
+                        && d.frontmatter.lifecycle == Lifecycle::Active
+                })
+                .map(|(cid, d)| (thread.slug.as_str(), cid.as_str(), d))
+                .collect(),
+        };
+        // 2. Unmigrated legacy `threads/<slug>/routes.toml` entries (read-only fallback)
         let matching_routes: Vec<_> = thread
             .routes
             .routes
@@ -788,8 +802,41 @@ fn compose_prompt_with_corpus(
                 r.claims.is_empty() || claim_id.is_some_and(|cid| r.claims.iter().any(|c| c == cid))
             })
             .collect();
-        if !matching_routes.is_empty() {
-            out.push_str("## Thread routes & dead ends (do not repeat refuted paths)\n");
+
+        if !dead_cards.is_empty() || !matching_routes.is_empty() {
+            out.push_str("## Pruned approaches & dead ends (do not repeat refuted paths)\n");
+            for (dts, dcid, ddoc) in dead_cards {
+                let dref = if dts == thread.slug {
+                    dcid.to_string()
+                } else {
+                    format!("{dts}/{dcid}")
+                };
+                out.push_str(&format!(
+                    "- `{dref}` [dead_end] **{}**",
+                    ddoc.frontmatter.title
+                ));
+                if !ddoc.statement_section.trim().is_empty() {
+                    out.push_str(&format!(" — {}", ddoc.statement_section.trim()));
+                }
+                if !ddoc.proof_section.trim().is_empty() {
+                    out.push_str(&format!(
+                        "\n  Obstruction/counterexample: {}",
+                        ddoc.proof_section.trim()
+                    ));
+                }
+                if let Some(ref rw) = ddoc.frontmatter.revisit_when
+                    && !rw.trim().is_empty()
+                {
+                    out.push_str(&format!("\n  Revisit when: {}", rw.trim()));
+                }
+                if !ddoc.frontmatter.targets.is_empty() {
+                    out.push_str(&format!(
+                        "\n  Targets: {}",
+                        ddoc.frontmatter.targets.join(", ")
+                    ));
+                }
+                out.push('\n');
+            }
             for (rid, r) in matching_routes {
                 out.push_str(&format!("- `{rid}` [{}] **{}**", r.status.label(), r.title));
                 if !r.summary.trim().is_empty() {
@@ -883,6 +930,7 @@ fn compose_prompt_with_corpus(
             let stmt_heading = match claim.frontmatter.kind {
                 CardKind::Definition => "Definition",
                 CardKind::Example => "Example",
+                CardKind::DeadEnd => "Approach",
                 CardKind::Claim => "Statement",
             };
             let stmt_anchored = corpus.push_multiline("S", claim.statement_section.trim());
@@ -1393,7 +1441,7 @@ fn compose_prompt_with_corpus(
                 "## Instructions (Scout)\n\
                  Map 3-5 distinct candidate approaches to the thread question (<=150 words each): \
                  core idea, key dependencies (mark recalled citations `[UNVERIFIED]`), and cheapest falsification test. \
-                 Check `Thread routes & dead ends` above and skip already-refuted paths unless their revisit condition now holds. \
+                 Check `Pruned approaches & dead ends` above and skip already-refuted paths unless their revisit condition now holds. \
                  Do not write proofs yet.\n",
             );
         }
@@ -1402,7 +1450,7 @@ fn compose_prompt_with_corpus(
                 "## Instructions (Falsification First)\n\
                  Your ONLY goal is to BREAK the target claim on small, boundary, or degenerate cases.\n\
                  Write a runnable falsification script under `checks/` (and register it with `kind = \"falsification\"` in frontmatter).\n\
-                 If you find a counterexample, record the dead end in `threads/<thread>/routes.toml` (via `autocrank route add`).\n\
+                 If you find a counterexample, record it as a `DEAD` card (`autocrank new-card <thread> \"<title>\" --kind dead_end --target <claim>`).\n\
                  Do not edit `.evidence/`, do not run `autocrank referee run`/`record` or spawn referee subagents, and do not leave stray scratch scripts outside `checks/`.\n\
                  Exit non-zero if a counterexample is found.\n",
             );
@@ -1435,7 +1483,7 @@ fn compose_prompt_with_corpus(
                  Leave newly transcribed excerpts in `draft`/`ocr_unverified` status and pause cleanly for the repository owner to verify them (never run `autocrank source verify-excerpt` or set `status = \"verified\"` yourself).\n\
                  - If a prior referee bug report is attached above: fix every genuine error or gap rigorously. \
                  If you believe a referee item misunderstood a valid step, do NOT blindly rewrite it—add an explicit justification right where the confusion arose so a fresh referee cannot misread it.\n\
-                 - If this approach hits a decisive obstruction, log it as a `dead_end` in `routes.toml` instead of papering over the gap.\n"
+                 - If this approach hits a decisive obstruction, log it as a `DEAD` card (`autocrank new-card <thread> \"<title>\" --kind dead_end --target <claim>`) instead of papering over the gap.\n"
             ));
         }
         PromptRole::Fix => {

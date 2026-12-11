@@ -2,7 +2,6 @@ mod graph;
 mod ledger;
 mod library;
 mod notes;
-mod routes;
 mod settings;
 mod shell;
 mod stats;
@@ -17,7 +16,6 @@ pub use graph::{
 pub use ledger::render_ledger_page;
 pub use library::{render_library_page, render_library_partial};
 pub use notes::render_notes_workbench;
-pub use routes::render_routes_page;
 pub use settings::render_settings_page;
 pub use shell::AccessMode;
 pub use stats::render_stats_page;

@@ -167,6 +167,8 @@ pub struct ClaimTierCounts {
     pub total_active_claims: usize,
     pub active_definitions: usize,
     pub active_examples: usize,
+    #[serde(default)]
+    pub active_dead_ends: usize,
     pub tier_0_blocked_or_open: usize,
     pub tier_1_passed_with_caveats: usize,
     pub tier_2_clean_human_verified: usize,
@@ -1200,6 +1202,10 @@ pub fn build_audit_report(
                 counts.active_examples += 1;
                 continue;
             }
+            CardKind::DeadEnd => {
+                counts.active_dead_ends += 1;
+                continue;
+            }
             CardKind::Claim => {
                 counts.total_active_claims += 1;
             }
@@ -1569,8 +1575,13 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
         ));
     }
     let c = &report.counts;
+    let dead_suffix = if c.active_dead_ends > 0 {
+        format!(" · {} pruned dead ends", c.active_dead_ends)
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "- **Active cards:** {} claims ({} clean human-verified [{} formal+human, {} human+referee, {} gap-waived, {} override], {} clean formal, {} clean refereed, {} passed with caveats, {} blocked/open) · {} definitions · {} examples\n",
+        "- **Active cards:** {} claims ({} clean human-verified [{} formal+human, {} human+referee, {} gap-waived, {} override], {} clean formal, {} clean refereed, {} passed with caveats, {} blocked/open) · {} definitions · {} examples{dead_suffix}\n",
         c.total_active_claims,
         c.tier_2_clean_human_verified,
         c.human_breakdown.formal_and_human,

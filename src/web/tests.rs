@@ -355,20 +355,84 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
     });
     let app = build_router(st);
 
-    // 1. Add a dead_end route via POST and confirm it renders on /t/t1/routes
+    // 1. Log a DEAD card targeting c1 via POST /t/t1/cards/new-dead-end and confirm it renders
+    //    both on its own Workbench card page and inside c1's Premises -> Pruned approaches, while
+    //    legacy /t/t1/routes redirects cleanly to /t/t1.
     let add_req = Request::builder()
         .method("POST")
-        .uri("/t/t1/routes/add")
+        .uri("/t/t1/cards/new-dead-end")
         .header("host", "127.0.0.1:8765")
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from(
-            "csrf=tok&title=Direct+sieve&status=dead_end&obstacle=Parity+barrier&claims=c1",
+            "csrf=tok&title=Direct+sieve&source_card=c1&relation=target&obstruction=Parity+barrier&revisit_when=If+parity+is+broken",
         ))
         .unwrap();
     let add_resp = app.clone().oneshot(add_req).await.unwrap();
     assert_eq!(add_resp.status(), StatusCode::SEE_OTHER);
+    let dead_loc = add_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(dead_loc.starts_with("/t/t1/c/direct-sieve"), "{dead_loc}");
 
-    let page_resp = app
+    let dead_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&dead_loc)
+                .header("host", "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dead_resp.status(), StatusCode::OK);
+    let dead_html = String::from_utf8(
+        dead_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(dead_html.contains("Direct sieve"));
+    assert!(dead_html.contains("Parity barrier"));
+    assert!(dead_html.contains("If parity is broken"));
+    assert!(dead_html.contains("Revive as CLAIM"));
+    assert!(dead_html.contains("Claim 1"));
+
+    let c1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header("host", "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c1_resp.status(), StatusCode::OK);
+    let c1_html = String::from_utf8(
+        c1_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(c1_html.contains("Pruned approaches"));
+    assert!(c1_html.contains("Direct sieve"));
+    assert!(c1_html.contains("Dead ends (1)"));
+
+    let legacy_routes_resp = app
         .clone()
         .oneshot(
             Request::builder()
@@ -379,22 +443,16 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
         )
         .await
         .unwrap();
-    assert_eq!(page_resp.status(), StatusCode::OK);
-    let html = String::from_utf8(
-        page_resp
-            .into_body()
-            .collect()
-            .await
+    assert_eq!(legacy_routes_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        legacy_routes_resp
+            .headers()
+            .get(header::LOCATION)
             .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(html.contains("Direct sieve"));
-    assert!(html.contains("Parity barrier"));
-    assert!(html.contains("+ Log route"));
-    assert!(html.contains("Claim 1"));
-    assert!(!html.contains("Log route or dead end"));
+            .to_str()
+            .unwrap(),
+        "/t/t1"
+    );
 
     // 2. Trigger run-referee on placeholder claim c1 with a nonexistent driver:
     //    deterministic precheck must block BEFORE loading/invoking any driver and write GAP evidence.
@@ -547,14 +605,27 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
     });
     let app = build_router(st);
 
+    crate::workspace::create_dead_end_card(
+        dir.path(),
+        "t1",
+        "Dead Approach",
+        "Attempted direct bound.",
+        "Fails on boundary case.",
+        Some("If stronger bound holds"),
+        vec![],
+        vec!["c1".into()],
+        Some("dead-approach"),
+    )
+    .unwrap();
+
     let pages = [
         "/t/t1",
         "/t/t1/graph",
         "/graph",
         "/t/t1/c/c1",
+        "/t/t1/c/dead-approach",
         "/t/t1/notes",
         "/t/t1/notes?file=draft.tex",
-        "/t/t1/routes",
         "/t/t1/ledger",
         "/stats?t=t1",
         "/library",
@@ -642,6 +713,18 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
     let dir = tempdir().unwrap();
     init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
     create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    crate::workspace::create_dead_end_card(
+        dir.path(),
+        "t1",
+        "Dead Approach",
+        "Attempted direct bound.",
+        "Fails on boundary case.",
+        None,
+        vec![],
+        vec!["c1".into()],
+        Some("dead-approach"),
+    )
+    .unwrap();
     let pdf_src = dir.path().join("book.pdf");
     fs::write(&pdf_src, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
     crate::library::add_local_pdf(
@@ -682,8 +765,8 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
     for uri in [
         "/t/t1",
         "/t/t1/c/c1",
+        "/t/t1/c/dead-approach",
         "/t/t1/notes",
-        "/t/t1/routes",
         "/t/t1/ledger",
         "/library",
         "/library/book-1990",
@@ -736,9 +819,8 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/library/book-1990/e/theorem-1/save",
         "/library/book-1990/e/theorem-1/verify",
         "/t/t1/cards/new",
+        "/t/t1/cards/new-dead-end",
         "/t/t1/notes/new",
-        "/t/t1/routes/add",
-        "/t/t1/routes/update",
         "/t/t1/conventions/save",
         "/t/t1/conventions/delete",
         "/t/t1/conventions/promote",
@@ -1350,8 +1432,9 @@ async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workb
             .to_vec(),
     )
     .unwrap();
-    assert!(healthy_html.contains("Routes"));
+    assert!(healthy_html.contains("Board"));
     assert!(healthy_html.contains("Conventions"));
+    assert!(!healthy_html.contains("/t/t1/routes"));
     assert!(healthy_html.contains("Cook"));
     assert!(healthy_html.contains("Select thread"));
     assert!(healthy_html.contains("if (false && typeof fetch"));
@@ -2223,19 +2306,16 @@ async fn wikilinks_render_across_workbench_notes_routes_and_live_preview() {
         "Check [[base-lem|Base]] before [[main-thm]].\n",
     )
     .unwrap();
-    crate::workspace::add_route(
+    crate::workspace::create_dead_end_card(
         root,
         "t1",
-        Some("r1"),
-        RouteEntry {
-            title: "Direct route".into(),
-            status: RouteStatus::Active,
-            summary: "Reduce via [[base-lem]].".into(),
-            obstacle: String::new(),
-            revisit_when: String::new(),
-            claims: vec![],
-            updated_at: None,
-        },
+        "Direct route dead end",
+        "Reduce via [[base-lem]].",
+        "Obstruction references [[base-lem]].",
+        None,
+        vec![],
+        vec!["main-thm".into()],
+        Some("dead-direct-route"),
     )
     .unwrap();
 
@@ -2301,21 +2381,21 @@ async fn wikilinks_render_across_workbench_notes_routes_and_live_preview() {
     assert!(notes_html.contains(">Base</a>"));
     assert!(notes_html.contains(">Main Theorem</a>"));
 
-    // 3. Routes view
-    let r_routes = app
+    // 3. Dead-End card view renders wiki-links in Approach & Obstruction
+    let r_dead = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/t/t1/routes")
+                .uri("/t/t1/c/dead-direct-route")
                 .header(header::HOST, "127.0.0.1:8765")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(r_routes.status(), StatusCode::OK);
-    let routes_html = String::from_utf8(
-        r_routes
+    assert_eq!(r_dead.status(), StatusCode::OK);
+    let dead_html = String::from_utf8(
+        r_dead
             .into_body()
             .collect()
             .await
@@ -2324,7 +2404,7 @@ async fn wikilinks_render_across_workbench_notes_routes_and_live_preview() {
             .to_vec(),
     )
     .unwrap();
-    assert!(routes_html.contains(r#"href="/t/t1/c/base-lem""#));
+    assert!(dead_html.contains(r#"href="/t/t1/c/base-lem""#));
 
     // 4. Live HTMX preview endpoint
     let r_prev = app
@@ -5712,4 +5792,354 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
     .unwrap();
     assert!(html_leg.contains("conv-legacy-wrap"));
     assert!(html_leg.contains("Legacy Paper (1999)"));
+}
+
+#[tokio::test]
+async fn dead_end_cards_morphing_migration_merkle_referee_board_and_stats() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "dead-test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "base-lem", "Base Lemma", CardKind::Claim).unwrap();
+    create_card(root, "t1", "main-thm", "Main Theorem", CardKind::Claim).unwrap();
+
+    // Give main-thm a real inline proof, then morph CLAIM -> DEAD -> CLAIM losslessly.
+    let main_path = root.join("threads/t1/cards/main-thm.md");
+    fs::write(
+        &main_path,
+        "+++\ntitle = \"Main Theorem\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $f(n) > 0$.\n\n## Proof\n\nAttempted induction on $n$ using the naive inequality.\n\n## Notes\n\nOriginal note.\n",
+    )
+    .unwrap();
+
+    // Refuses without force when proof exists
+    assert!(
+        crate::workspace::set_card_kind(root, "t1", "main-thm", CardKind::DeadEnd, false).is_err()
+    );
+    // Morph CLAIM -> DEAD with force=true archives proof draft under ## Notes and adds ## Obstruction
+    let m1 =
+        crate::workspace::set_card_kind(root, "t1", "main-thm", CardKind::DeadEnd, true).unwrap();
+    assert!(m1.changed);
+    let after_dead = fs::read_to_string(&main_path).unwrap();
+    assert!(after_dead.contains("kind = \"dead_end\""));
+    assert!(after_dead.contains("## Approach"));
+    assert!(after_dead.contains("## Obstruction"));
+    assert!(after_dead.contains("### Prior proof draft"));
+    assert!(after_dead.contains("Attempted induction on $n$"));
+    assert!(after_dead.contains("Original note."));
+
+    // Fill in a concrete obstruction and revive DEAD -> CLAIM
+    let with_obs = after_dead.replace(
+        "Record the concrete obstruction or counterexample here.",
+        "Counterexample at $n = 2$: $f(2) = -1$.",
+    );
+    fs::write(&main_path, with_obs).unwrap();
+    let m2 =
+        crate::workspace::set_card_kind(root, "t1", "main-thm", CardKind::Claim, false).unwrap();
+    assert!(m2.changed);
+    let after_revive = fs::read_to_string(&main_path).unwrap();
+    assert!(after_revive.contains("## Statement"));
+    assert!(after_revive.contains("## Proof"));
+    assert!(after_revive.contains("### Prior obstruction"));
+    assert!(after_revive.contains("Counterexample at $n = 2$"));
+    assert!(after_revive.contains("### Prior proof draft"));
+
+    // Test migrate_routes converting legacy routes.toml -> DEAD cards + scratch.md
+    crate::workspace::add_route(
+        root,
+        "t1",
+        Some("old-sieve"),
+        RouteEntry {
+            title: "Legacy Sieve Dead End".into(),
+            status: RouteStatus::DeadEnd,
+            summary: "Try Selberg sieve directly.".into(),
+            obstacle: "Parity barrier blocks lower bound.".into(),
+            revisit_when: "If bilinear estimate improves.".into(),
+            claims: vec!["main-thm".into()],
+            updated_at: None,
+        },
+    )
+    .unwrap();
+    crate::workspace::add_route(
+        root,
+        "t1",
+        Some("active-plan"),
+        RouteEntry {
+            title: "Active Strategy Note".into(),
+            status: RouteStatus::Active,
+            summary: "Use spectral flattening.".into(),
+            obstacle: String::new(),
+            revisit_when: String::new(),
+            claims: vec![],
+            updated_at: None,
+        },
+    )
+    .unwrap();
+    let mig = crate::workspace::migrate_routes(root).unwrap();
+    assert_eq!(mig.routes_files_removed, 1);
+    assert_eq!(mig.dead_end_cards_created.len(), 1);
+    assert_eq!(mig.scratch_notes_migrated, 1);
+    assert!(!root.join("threads/t1/routes.toml").exists());
+    let scratch = fs::read_to_string(root.join("threads/t1/notes/scratch.md")).unwrap();
+    assert!(scratch.contains("Active Strategy Note"));
+
+    // Create a second DEAD card branching from base-lem and targeting main-thm, plus a thread-wide DEAD card,
+    // and attach a falsification counterexample check that exits non-zero (using built-in `sh` runner for portability).
+    fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+    fs::write(
+        root.join("threads/t1/checks/cx_witness.sh"),
+        "echo 'counterexample n=2'\nexit 1\n",
+    )
+    .unwrap();
+    crate::workspace::create_dead_end_card(
+        root,
+        "t1",
+        "Branching Naive Bound",
+        "Branch off base-lem directly.",
+        "Counterexample at n=2.",
+        Some("Only for abelian case"),
+        vec!["base-lem".into()],
+        vec!["main-thm".into()],
+        Some("dead-branch"),
+    )
+    .unwrap();
+    // Bind falsification check on dead-branch and run it (non-zero exit = cx witness!)
+    let db_path = root.join("threads/t1/cards/dead-branch.md");
+    let db_raw = fs::read_to_string(&db_path).unwrap();
+    let db_with_chk = db_raw.replacen(
+        "checks = []\n+++\n",
+        "\n[[checks]]\nid = \"cx\"\nrunner = \"sh\"\npath = \"checks/cx_witness.sh\"\nkind = \"falsification\"\n+++\n",
+        1,
+    );
+    fs::write(&db_path, db_with_chk).unwrap();
+    let ws0 = Workspace::load(root).unwrap();
+    let _rec = crate::runners::run_bound_check(&ws0, "t1", "dead-branch", "cx")
+        .await
+        .unwrap();
+
+    // Create an unattached thread-wide DEAD card
+    crate::workspace::create_dead_end_card(
+        root,
+        "t1",
+        "Thread-Wide Dead Idea",
+        "Try global Fourier inversion.",
+        "Non-abelian characters do not commute.",
+        None,
+        vec![],
+        vec![],
+        Some("dead-global"),
+    )
+    .unwrap();
+
+    // Record a run ledger entry on dead-branch to verify Stats preserves compute telemetry
+    crate::ledger::write_run_ledger_entry(
+        root,
+        &crate::ledger::RunLedgerEntry {
+            schema_version: crate::ledger::LEDGER_SCHEMA_VERSION,
+            run_id: "run-dead-1".into(),
+            recorded_at: chrono::Utc::now(),
+            task_type: "referee".into(),
+            role: "referee".into(),
+            thread: "t1".into(),
+            card: Some("dead-branch".into()),
+            claim_hash_before: None,
+            claim_hash_after: None,
+            driver: "mock".into(),
+            model: Some("mock-m".into()),
+            effort: None,
+            harness: "mock".into(),
+            wall_ms: 420,
+            raw_outcome: "FAIL".into(),
+            policy_flags: vec![],
+            requests: vec![crate::drivers::TokenUsage {
+                input_tokens: 1000,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+                output_tokens: 250,
+            }],
+        },
+    )
+    .unwrap();
+
+    // Editing upstream live card `base-lem` must NOT stale `dead-branch`'s cx witness receipt!
+    let base_path = root.join("threads/t1/cards/base-lem.md");
+    let base_orig = fs::read_to_string(&base_path).unwrap();
+    fs::write(&base_path, format!("{base_orig}\nExtra proof detail.\n")).unwrap();
+
+    // Adding `targets` on a live Claim card is cleanly rejected
+    assert!(
+        crate::workspace::update_claim_link(root, "t1", "main-thm", "targets", "base-lem", true)
+            .is_err()
+    );
+
+    let ws = Workspace::load(root).unwrap();
+    let ws_eval = evaluate_workspace(&ws);
+
+    // Merkle: DEAD card has EpistemicState::DeadEnd + "cx" witness glyph, has_failed_check == false,
+    // stays current even after base-lem was edited, is excluded from Frontier,
+    // and NOT counted in count_direct_card_uses of base-lem!
+    let db_st = ws_eval.card("t1", "dead-branch").unwrap();
+    assert_eq!(db_st.state, EpistemicState::DeadEnd);
+    assert_eq!(db_st.label, "Dead end (cx witness)");
+    assert!(!db_st.has_failed_check);
+    assert_eq!(crate::graph::card_status_glyph(db_st).quiet_code, "cx");
+    assert_eq!(
+        crate::graph::count_direct_card_uses(&ws, "t1", "base-lem"),
+        0
+    );
+    let frontier = crate::merkle::compute_next_frontier(&ws, &ws_eval, Some("t1"));
+    assert!(
+        frontier
+            .iter()
+            .all(|f| f.card != "dead-branch" && f.card != "dead-global")
+    );
+    assert!(crate::merkle::check_card_cookable(&ws, &ws_eval, "t1", "dead-branch").is_err());
+
+    // Prompts: Develop prompt injects dead ends, blind Referee prompt strictly excludes them!
+    let dev_prompt = crate::referee::compose_prompt(
+        &ws,
+        "t1",
+        Some("main-thm"),
+        crate::referee::PromptRole::Develop,
+    )
+    .unwrap();
+    assert!(dev_prompt.contains("Pruned approaches & dead ends"));
+    assert!(dev_prompt.contains("Branching Naive Bound"));
+    assert!(dev_prompt.contains("Legacy Sieve Dead End"));
+
+    let ref_prompt = crate::referee::compose_prompt(
+        &ws,
+        "t1",
+        Some("main-thm"),
+        crate::referee::PromptRole::Referee,
+    )
+    .unwrap();
+    assert!(!ref_prompt.contains("Branching Naive Bound"));
+    assert!(!ref_prompt.contains("Legacy Sieve Dead End"));
+    assert!(!ref_prompt.contains("Thread-Wide Dead Idea"));
+
+    // Manuscript precheck flags citations to DEAD card slugs
+    let mpre = crate::manuscript::run_manuscript_prechecks_in_thread(
+        "\\section{Main}\nBy \\ref{dead-branch}, we conclude.",
+        ws.threads.get("t1"),
+    );
+    assert!(mpre.warnings.iter().any(|w| w.code == "dead_end_ref"));
+
+    // Stats excludes DEAD cards from active_cards/claims while surfacing dead_ends and preserving ledger telemetry
+    let entries = crate::ledger::load_run_ledger(root, Some("t1"));
+    let stats = crate::ledger::WorkspaceProgressStats::compute(&ws, &ws_eval, Some("t1"), &entries);
+    assert_eq!(stats.claims, 2);
+    assert_eq!(stats.active_cards, 2);
+    assert_eq!(stats.dead_ends, 3);
+    let summary = crate::ledger::summarize_ledger(&entries);
+    assert_eq!(summary.total_runs, 1);
+    assert_eq!(summary.total_input_tokens, 1000);
+
+    // Board & Preview Drawer & Workbench rendering
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(st);
+    let r_graph = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_graph.status(), StatusCode::OK);
+    let graph_html = String::from_utf8(
+        r_graph
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(graph_html.contains(r#"id="cb-dead-btn""#));
+    assert!(graph_html.contains(r#"data-show-dead="0""#));
+    assert!(graph_html.contains("dead:t1/dead-branch"));
+    assert!(graph_html.contains("dead:t1/dead-global"));
+    assert!(!graph_html.contains(r#"data-card-key="t1/dead-branch""#));
+
+    // Workbench rendering of dead-branch shows CX WITNESS (not Stale/FAIL) and omits Statement fidelity check
+    let r_wb_dead = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/dead-branch")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wb_dead.status(), StatusCode::OK);
+    let wb_dead_html = String::from_utf8(
+        r_wb_dead
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(wb_dead_html.contains("CX WITNESS"));
+    assert!(!wb_dead_html.contains("Statement fidelity check"));
+    assert!(wb_dead_html.contains("Revive as CLAIM"));
+
+    // Preview drawer for DEAD card shows witness output and target jump chips
+    let r_prev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/dead-branch/preview-drawer")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_prev.status(), StatusCode::OK);
+    let prev_html = String::from_utf8(
+        r_prev
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prev_html.contains("DEAD END"));
+    assert!(prev_html.contains("counterexample n=2"));
+    assert!(prev_html.contains("data-cb-jump=\"card:t1/main-thm\""));
+    assert!(prev_html.contains("data-cb-jump=\"card:t1/base-lem\""));
+
+    // Active card depending on a DEAD card immediately raises a Structural blocker and blocks cook!
+    crate::workspace::update_claim_link(root, "t1", "main-thm", "deps", "dead-branch", true)
+        .unwrap();
+    let ws2 = Workspace::load(root).unwrap();
+    let eval2 = evaluate_workspace(&ws2);
+    let main_st = eval2.card("t1", "main-thm").unwrap();
+    assert!(
+        main_st
+            .taint_entries
+            .iter()
+            .any(|t| t.message.contains("depends on DEAD card: dead-branch"))
+    );
+    assert!(crate::merkle::check_card_cookable(&ws2, &eval2, "t1", "main-thm").is_err());
+    let fr2 = crate::merkle::compute_next_frontier(&ws2, &eval2, Some("t1"));
+    assert!(
+        fr2.iter()
+            .any(|f| f.card == "main-thm" && f.reason == crate::merkle::FrontierReason::Broken)
+    );
 }

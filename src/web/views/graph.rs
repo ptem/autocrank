@@ -527,58 +527,131 @@ pub fn render_card_preview_drawer(
     };
     let rendered = render_markdown_in_workspace(&doc.body, ws, &td.slug);
 
-    // Right column: active blockers + cited SRC excerpts + upstream/downstream jump buttons
+    // Right column: active blockers (or dead-end metadata) + cited SRC excerpts + upstream/downstream jump buttons
     let mut ctx_html = String::new();
-    ctx_html.push_str(r#"<div class="cb-prev-sec-lbl mono">ATTENTION &amp; BLOCKERS</div>"#);
-    let mut blockers: Vec<(bool, String)> = Vec::new();
-    if st.statement_lock_broken {
-        blockers.push((true, "Statement lock broken.".into()));
-    }
-    if let Some(r) = td.evidence.get(card_id).and_then(|e| e.referee.as_ref())
-        && st.referee_current
-        && matches!(
-            r.verdict,
-            crate::model::RefereeVerdict::Fail
-                | crate::model::RefereeVerdict::Gap
-                | crate::model::RefereeVerdict::Abstain
-        )
-        && let Some(lead) = r.lead_finding(200)
-    {
-        let prefix = if r.is_precheck() {
-            "Pre-check"
-        } else if r.verdict == crate::model::RefereeVerdict::Fail {
-            "Referee FAIL"
-        } else if r.verdict == crate::model::RefereeVerdict::Abstain {
-            "Referee ABSTAIN"
+    let is_dead_end = doc.frontmatter.kind == CardKind::DeadEnd;
+    if is_dead_end {
+        ctx_html.push_str(r#"<div class="cb-prev-sec-lbl mono">DEAD END</div>"#);
+        let glyph = crate::graph::card_status_glyph(st);
+        let st_msg = if glyph.quiet_code == "cx" {
+            "Confirmed counterexample witness (excluded from Frontier &amp; Referee)."
         } else {
-            "Referee GAP"
+            "Pruned approach (excluded from Frontier &amp; Referee)."
         };
-        blockers.push((
-            r.verdict != crate::model::RefereeVerdict::Abstain,
-            format!("{prefix}: {lead}"),
+        ctx_html.push_str(&format!(
+            r#"<div class="small muted" style="margin-bottom:8px">{st_msg}</div>"#
         ));
-    }
-    if st.check_modified_since_referee {
-        blockers.push((
-            false,
-            "Check script modified since last referee pass.".into(),
-        ));
-    }
-    for te in &st.taint_entries {
-        let is_err = matches!(
-            te.category,
-            TaintCategory::Structural | TaintCategory::SuspectSource
-        );
-        if te.message != "statement lock broken" {
-            blockers.push((is_err, te.message.clone()));
+        if let Some(rev) = doc
+            .frontmatter
+            .revisit_when
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ctx_html.push_str(&format!(
+                r#"<div class="cb-prev-sec-lbl mono" style="margin-top:8px">REVISIT WHEN</div><div class="ctx-line">{}</div>"#,
+                escape_html(rev)
+            ));
         }
-    }
-    if blockers.is_empty() {
-        ctx_html.push_str(r#"<div class="small t-ok" style="margin-bottom:10px">Clean on current revision.</div>"#);
+        if !doc.frontmatter.targets.is_empty() {
+            ctx_html.push_str(&format!(
+                r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">TARGETS ({})</div><div class="cb-prev-chips">"#,
+                doc.frontmatter.targets.len()
+            ));
+            for raw_t in &doc.frontmatter.targets {
+                let (tt, tc) = crate::merkle::parse_card_ref(&td.slug, raw_t);
+                let tone = ws_eval
+                    .card(tt, tc)
+                    .map(|s| crate::graph::card_status_glyph(s).tone)
+                    .unwrap_or("warn");
+                let label = if tt == td.slug {
+                    tc.to_string()
+                } else {
+                    format!("{tt}/{tc}")
+                };
+                ctx_html.push_str(&format!(
+                    r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="card:{tt_e}/{tc_e}"><span class="st-dot {tone}"></span><span>&times; {lbl}</span></button>"#,
+                    tt_e = escape_html(tt),
+                    tc_e = escape_html(tc),
+                    lbl = escape_html(&label),
+                ));
+            }
+            ctx_html.push_str("</div>");
+        }
+        if let Some(ev) = td.evidence.get(card_id) {
+            for ch in &doc.frontmatter.checks {
+                if let Some(rec) = ev.checks.get(&ch.id) {
+                    let out = if !rec.stderr_tail.trim().is_empty() {
+                        rec.stderr_tail.trim()
+                    } else {
+                        rec.stdout_tail.trim()
+                    };
+                    if !out.is_empty() {
+                        let snippet: String = out.chars().take(360).collect();
+                        ctx_html.push_str(&format!(
+                            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">WITNESS OUTPUT (exit {})</div><pre class="rr-code-pre">{}</pre>"#,
+                            rec.exit_code,
+                            escape_html(&snippet)
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
     } else {
-        for (is_err, msg) in blockers.iter().take(6) {
-            let cls = if *is_err { "ctx-line err" } else { "ctx-line" };
-            ctx_html.push_str(&format!(r#"<div class="{cls}">{}</div>"#, escape_html(msg)));
+        ctx_html.push_str(r#"<div class="cb-prev-sec-lbl mono">ATTENTION &amp; BLOCKERS</div>"#);
+        let mut blockers: Vec<(bool, String)> = Vec::new();
+        if st.statement_lock_broken {
+            blockers.push((true, "Statement lock broken.".into()));
+        }
+        if let Some(r) = td.evidence.get(card_id).and_then(|e| e.referee.as_ref())
+            && st.referee_current
+            && matches!(
+                r.verdict,
+                crate::model::RefereeVerdict::Fail
+                    | crate::model::RefereeVerdict::Gap
+                    | crate::model::RefereeVerdict::Abstain
+            )
+            && let Some(lead) = r.lead_finding(200)
+        {
+            let prefix = if r.is_precheck() {
+                "Pre-check"
+            } else if r.verdict == crate::model::RefereeVerdict::Fail {
+                "Referee FAIL"
+            } else if r.verdict == crate::model::RefereeVerdict::Abstain {
+                "Referee ABSTAIN"
+            } else {
+                "Referee GAP"
+            };
+            blockers.push((
+                r.verdict != crate::model::RefereeVerdict::Abstain,
+                format!("{prefix}: {lead}"),
+            ));
+        }
+        if st.check_modified_since_referee {
+            blockers.push((
+                false,
+                "Check script modified since last referee pass.".into(),
+            ));
+        }
+        for te in &st.taint_entries {
+            let is_err = matches!(
+                te.category,
+                TaintCategory::Structural | TaintCategory::SuspectSource
+            );
+            if te.message != "statement lock broken" {
+                blockers.push((is_err, te.message.clone()));
+            }
+        }
+        if blockers.is_empty() {
+            ctx_html.push_str(
+                r#"<div class="small t-ok" style="margin-bottom:10px">Clean on current revision.</div>"#,
+            );
+        } else {
+            for (is_err, msg) in blockers.iter().take(6) {
+                let cls = if *is_err { "ctx-line err" } else { "ctx-line" };
+                ctx_html.push_str(&format!(r#"<div class="{cls}">{}</div>"#, escape_html(msg)));
+            }
         }
     }
 
@@ -607,10 +680,15 @@ pub fn render_card_preview_drawer(
         ctx_html.push_str("</div>");
     }
 
-    // Direct upstream deps
+    // Direct upstream deps (or Branched from on DEAD cards)
     if !doc.frontmatter.deps.is_empty() {
+        let up_lbl = if is_dead_end {
+            "BRANCHED FROM"
+        } else {
+            "UPSTREAM"
+        };
         ctx_html.push_str(&format!(
-            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">UPSTREAM ({})</div><div class="cb-prev-chips">"#,
+            r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">{up_lbl} ({})</div><div class="cb-prev-chips">"#,
             doc.frontmatter.deps.len()
         ));
         for raw_dep in &doc.frontmatter.deps {
@@ -634,11 +712,13 @@ pub fn render_card_preview_drawer(
         ctx_html.push_str("</div>");
     }
 
-    // Direct downstream dependents
+    // Direct downstream dependents (live cards only)
     let mut down_cards: Vec<(String, String, &str)> = Vec::new();
     for (ot, otd) in &ws.threads {
         for (oc, odoc) in &otd.claims {
-            if odoc.frontmatter.lifecycle != crate::model::Lifecycle::Active {
+            if odoc.frontmatter.lifecycle != crate::model::Lifecycle::Active
+                || odoc.frontmatter.kind == CardKind::DeadEnd
+            {
                 continue;
             }
             if odoc.frontmatter.deps.iter().any(|raw| {
@@ -672,6 +752,36 @@ pub fn render_card_preview_drawer(
             ));
         }
         ctx_html.push_str("</div>");
+    }
+
+    if !is_dead_end {
+        let mut seen_d = std::collections::BTreeSet::new();
+        let mut dead_links: Vec<(String, String, &'static str, &str)> = Vec::new();
+        for (dt, dc, ddoc) in ws.dead_ends_targeting(&td.slug, card_id) {
+            if seen_d.insert((dt.to_string(), dc.to_string())) {
+                dead_links.push((dt.to_string(), dc.to_string(), "×", &ddoc.frontmatter.title));
+            }
+        }
+        for (dt, dc, ddoc) in ws.dead_ends_branching_from(&td.slug, card_id) {
+            if seen_d.insert((dt.to_string(), dc.to_string())) {
+                dead_links.push((dt.to_string(), dc.to_string(), "↘", &ddoc.frontmatter.title));
+            }
+        }
+        if !dead_links.is_empty() {
+            ctx_html.push_str(&format!(
+                r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">PRUNED APPROACHES ({})</div><div class="cb-prev-chips">"#,
+                dead_links.len()
+            ));
+            for (dt, dc, glyph_ch, title) in &dead_links {
+                ctx_html.push_str(&format!(
+                    r#"<button type="button" class="chip-hairline cb-prev-jump" data-cb-jump="dead:{dt_e}/{dc_e}"><span class="mono t-mute">{glyph_ch}</span><span>{title_e}</span></button>"#,
+                    dt_e = escape_html(dt),
+                    dc_e = escape_html(dc),
+                    title_e = escape_html(title),
+                ));
+            }
+            ctx_html.push_str("</div>");
+        }
     }
 
     format!(
@@ -1277,8 +1387,121 @@ pub fn render_graph_page(
             })
         })
         .collect();
+    // Collect in-scope active DEAD cards for the Board Flush Nest overlay (default hidden)
+    let mut dead_ends_json: Vec<serde_json::Value> = Vec::new();
+    let dead_thread_iter: Vec<(&String, &ThreadData)> = match scope {
+        GraphScope::Workspace => ws.threads.iter().collect(),
+        GraphScope::Thread(slug) => ws.threads.get_key_value(slug).into_iter().collect(),
+    };
+    for (dt_slug, dtd) in dead_thread_iter {
+        for (dc_id, ddoc) in &dtd.claims {
+            if ddoc.frontmatter.kind != CardKind::DeadEnd
+                || ddoc.frontmatter.lifecycle != crate::model::Lifecycle::Active
+            {
+                continue;
+            }
+            let dead_id = format!("dead:{dt_slug}/{dc_id}");
+            let st_opt = ws_eval.card(dt_slug, dc_id);
+            let glyph_code = st_opt
+                .map(|s| crate::graph::card_status_glyph(s).quiet_code)
+                .unwrap_or("");
+            let has_cx = glyph_code == "cx";
+            let state_lbl = st_opt.map(|s| s.label.as_str()).unwrap_or("Dead end");
+            let short_hash = st_opt.map(|s| s.short_hash.as_str()).unwrap_or("");
+            let href = if mode.is_static_export() {
+                if is_workspace {
+                    format!("../t/{dt_slug}/c/{dc_id}/index.html")
+                } else {
+                    format!("../../../t/{dt_slug}/c/{dc_id}/index.html")
+                }
+            } else {
+                format!("/t/{dt_slug}/c/{dc_id}")
+            };
+            let target_ids: Vec<String> = ddoc
+                .frontmatter
+                .targets
+                .iter()
+                .map(|raw| {
+                    let (tt, tc) = crate::merkle::parse_card_ref(dt_slug, raw);
+                    format!("card:{tt}/{tc}")
+                })
+                .filter(|nid| meta_map.contains_key(nid))
+                .collect();
+            let dep_ids: Vec<String> = ddoc
+                .frontmatter
+                .deps
+                .iter()
+                .map(|raw| {
+                    let (dep_t, dep_c) = crate::merkle::parse_card_ref(dt_slug, raw);
+                    format!("card:{dep_t}/{dep_c}")
+                })
+                .filter(|nid| meta_map.contains_key(nid))
+                .collect();
+            let revisit = ddoc
+                .frontmatter
+                .revisit_when
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            meta_map.insert(
+                dead_id.clone(),
+                serde_json::json!({
+                    "kind": "dead_end",
+                    "cardKind": "dead_end",
+                    "cardKey": format!("{dt_slug}/{dc_id}"),
+                    "canReferee": false,
+                    "canCook": false,
+                    "isNonFrontier": false,
+                    "openUpstreamDeps": [],
+                    "hasFormalProof": false,
+                    "thread": dt_slug,
+                    "slug": dc_id,
+                    "title": ddoc.frontmatter.title,
+                    "state": state_lbl,
+                    "tone": "muted",
+                    "statusTone": "mute",
+                    "quietCode": glyph_code,
+                    "headerCode": "DEAD",
+                    "humanVerified": false,
+                    "footLeft": "",
+                    "footRight": "",
+                    "href": href,
+                    "hash": short_hash,
+                    "locked": false,
+                    "lockBroken": false,
+                    "checkModified": false,
+                    "unchangedRefBlocked": false,
+                    "isSuspect": false,
+                    "needsProofWork": false,
+                    "directSignoff": 0,
+                    "inheritedSignoff": 0,
+                    "blockers": [],
+                    "upstream": dep_ids,
+                    "downstream": target_ids,
+                    "blastCards": 0,
+                    "revisitWhen": revisit,
+                    "hasCx": has_cx,
+                }),
+            );
+            dead_ends_json.push(serde_json::json!({
+                "id": dead_id,
+                "thread": dt_slug,
+                "slug": dc_id,
+                "title": ddoc.frontmatter.title,
+                "hasCx": has_cx,
+                "revisitWhen": revisit,
+                "targets": target_ids,
+                "deps": dep_ids,
+                "href": href,
+            }));
+        }
+    }
+    let dead_end_count = dead_ends_json.len();
+
     let payload = serde_json::json!({
         "nodes": meta_map,
+        "deadEnds": dead_ends_json,
         "sourceEdges": source_edges_json,
         "shiftX": shift_x,
         "shiftY": shift_y,
@@ -1719,6 +1942,13 @@ pub fn render_graph_page(
     } else {
         String::new()
     };
+    let dead_hud_btn = if dead_end_count > 0 {
+        format!(
+            r#"<button type="button" id="cb-dead-btn" class="cb-hud-btn" aria-pressed="false" title="Toggle pruned dead-end approaches (D)"><span class="hud-led" aria-hidden="true"></span><span><span class="hk">D</span>ead ends ({dead_end_count})</span></button>"#,
+        )
+    } else {
+        String::new()
+    };
     let extra_stats = {
         let mut s = String::new();
         if layout.signoff_count > 0 {
@@ -1780,7 +2010,7 @@ pub fn render_graph_page(
     } else {
         ""
     };
-    let datalist_opts: String = layout
+    let mut datalist_opts: String = layout
         .nodes
         .iter()
         .filter(|n| n.node_kind == "card")
@@ -1793,6 +2023,20 @@ pub fn render_graph_page(
             )
         })
         .collect();
+    for d in &dead_ends_json {
+        if let (Some(t), Some(th), Some(sl)) = (
+            d.get("title").and_then(|v| v.as_str()),
+            d.get("thread").and_then(|v| v.as_str()),
+            d.get("slug").and_then(|v| v.as_str()),
+        ) {
+            datalist_opts.push_str(&format!(
+                r#"<option value="[DEAD] {t} ({th}/{sl})"></option>"#,
+                t = escape_html(t),
+                th = escape_html(th),
+                sl = escape_html(sl),
+            ));
+        }
+    }
 
     let body_inner = format!(
         r##"<div class="cb-shell">
@@ -1812,7 +2056,7 @@ pub fn render_graph_page(
       {swarm_btn}
     </div>
   </div>
-  <div id="cb-viewport" class="cb-viewport" data-show-sources="0" data-peek-sources="0">
+  <div id="cb-viewport" class="cb-viewport" data-show-sources="0" data-peek-sources="0" data-show-dead="0">
     {empty_hint}
     <div id="cb-stage" class="cb-stage" style="width:{stage_w:.1}px;height:{stage_h:.1}px">
       {lanes_html}
@@ -1838,10 +2082,13 @@ pub fn render_graph_page(
       </svg>
       <div id="cb-src-frames" class="cb-src-frames"></div>
       <div class="cb-nodes">{nodes_html}</div>
+      <div id="cb-dead-layer" class="cb-dead-layer"></div>
     </div>
+    <div id="cb-dead-unattached" class="cb-dead-unattached" hidden></div>
     <div id="cb-canvas-hud" class="cb-canvas-hud" role="toolbar" aria-label="Canvas display controls">
       <button type="button" id="cb-frontier-btn" class="cb-hud-btn" aria-pressed="false" title="Highlight &amp; frame unblocked next-step frontier (F, or hold Ctrl to peek)"><span class="hud-led" aria-hidden="true"></span><span><span class="hk">F</span>rontier ({fc})</span></button>
       {src_hud_btn}
+      {dead_hud_btn}
       <div class="vsep" style="height:14px" aria-hidden="true"></div>
       <div class="cb-hud-zoom" role="group" aria-label="Zoom controls">
         <button type="button" id="cb-zoom-out" title="Zoom out">&minus;</button>
@@ -1908,6 +2155,9 @@ pub fn render_graph_page(
   var frontierBtn = document.getElementById("cb-frontier-btn");
   var signoffBtn = document.getElementById("cb-signoff-btn");
   var sourcesBtn = document.getElementById("cb-sources-btn");
+  var deadBtn = document.getElementById("cb-dead-btn");
+  var deadLayerEl = document.getElementById("cb-dead-layer");
+  var deadUnattachedEl = document.getElementById("cb-dead-unattached");
   var inspLegend = document.getElementById("cb-insp-legend");
   var inspDetail = document.getElementById("cb-insp-detail");
   var inspBadge = document.getElementById("cb-insp-badge");
@@ -1963,12 +2213,17 @@ pub fn render_graph_page(
   var RESTORE_KEY = "autocrank-board-restore:" + window.location.pathname;
   var baseStageH = parseFloat(stage.style.height) || 400;
 
+  var showDead = false;
+  var openDeadSkirtCardId = null;
+  var openUnattachedDead = false;
+
   function saveRestoreState() {{
     try {{
       sessionStorage.setItem(RESTORE_KEY, JSON.stringify({{
         pinnedId: pinnedId,
         frontierOnly: frontierOnly,
         showSources: showSources,
+        showDead: showDead,
         previewOpen: previewOpen
       }}));
     }} catch (e) {{}}
@@ -2069,8 +2324,10 @@ pub fn render_graph_page(
       }}
       if (ev.altKey) return;
       ev.preventDefault();
+      closeDeadPopovers();
       pinnedId = (pinnedId === id) ? null : id;
       renderHighlight();
+      if (showDead) renderDeadEnds();
       if (previewOpen) {{
         if (pinnedId) loadPreviewForNode(pinnedId);
         else renderEmptyPreview();
@@ -2533,7 +2790,7 @@ pub fn render_graph_page(
   // ---- Inline Expandable KaTeX Preview Drawer ----
   function previewUrlForNode(id, info) {{
     if (!info) return null;
-    if (info.kind === "card") {{
+    if (info.kind === "card" || info.kind === "dead_end") {{
       return "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/preview-drawer";
     }}
     if (info.kind === "source" && info.sourceId && info.excerptSlug) {{
@@ -2880,9 +3137,284 @@ pub fn render_graph_page(
     fitBounds(b, 1.15);
   }}
 
+  // ---- Dead Ends Flush Nest Layer ----
+  function clearDeadPeerHighlights() {{
+    nodeEls.forEach(function (el) {{
+      el.classList.remove("is-dead-peer");
+    }});
+  }}
+
+  function highlightDeadPeers(deadItem) {{
+    clearDeadPeerHighlights();
+    if (!deadItem) return;
+    var peers = (deadItem.targets || []).concat(deadItem.deps || []);
+    peers.forEach(function (cid) {{
+      if (nodeById[cid]) nodeById[cid].classList.add("is-dead-peer");
+    }});
+  }}
+
+  function selectDeadEnd(deadId) {{
+    if (!deadId || !DATA.nodes[deadId]) return;
+    pinnedId = deadId;
+    hoveredId = null;
+    frontierOnly = false;
+    if (frontierBtn) {{
+      frontierBtn.setAttribute("aria-pressed", "false");
+      frontierBtn.classList.remove("is-on");
+    }}
+    renderHighlight();
+    if (!DATA.staticExport && previewDrawer) {{
+      if (!previewOpen) setPreviewOpen(true);
+      else loadPreviewForNode(deadId);
+    }}
+    renderDeadEnds();
+  }}
+
+  function closeDeadPopovers() {{
+    if (!openDeadSkirtCardId && !openUnattachedDead) return false;
+    openDeadSkirtCardId = null;
+    openUnattachedDead = false;
+    clearDeadPeerHighlights();
+    renderDeadEnds();
+    return true;
+  }}
+
+  function renderDeadEnds() {{
+    if (!deadLayerEl) return;
+    var list = DATA.deadEnds || [];
+    vp.setAttribute("data-show-dead", showDead ? "1" : "0");
+    if (deadBtn) {{
+      deadBtn.setAttribute("aria-pressed", showDead ? "true" : "false");
+      deadBtn.classList.toggle("is-on", showDead);
+    }}
+    if (!showDead || !list.length) {{
+      deadLayerEl.innerHTML = "";
+      if (deadUnattachedEl) {{
+        deadUnattachedEl.hidden = true;
+        deadUnattachedEl.innerHTML = "";
+      }}
+      clearDeadPeerHighlights();
+      return;
+    }}
+
+    // Group dead ends under attached live cards (targets as ×, deps as ↘; deduplicated per card)
+    var byCard = Object.create(null);
+    var unattached = [];
+    list.forEach(function (d) {{
+      var attachedAny = false;
+      var seenForThis = Object.create(null);
+      (d.targets || []).forEach(function (cid) {{
+        if (!DATA.nodes[cid]) return;
+        attachedAny = true;
+        seenForThis[cid] = true;
+        if (!byCard[cid]) byCard[cid] = [];
+        byCard[cid].push({{ dead: d, role: "×", roleLabel: "Failed attack targeting this card" }});
+      }});
+      (d.deps || []).forEach(function (cid) {{
+        if (!DATA.nodes[cid]) return;
+        attachedAny = true;
+        if (seenForThis[cid]) return;
+        seenForThis[cid] = true;
+        if (!byCard[cid]) byCard[cid] = [];
+        byCard[cid].push({{ dead: d, role: "↘", roleLabel: "Failed branch depending on this card" }});
+      }});
+      if (!attachedAny) {{
+        unattached.push(d);
+      }}
+    }});
+
+    deadLayerEl.innerHTML = "";
+    Object.keys(byCard).forEach(function (cid) {{
+      var host = DATA.nodes[cid];
+      if (!host) return;
+      var entries = byCard[cid];
+      var isOpen = openDeadSkirtCardId === cid;
+      var anyCx = entries.some(function (e) {{ return !!e.dead.hasCx; }});
+      var hasActiveDead = entries.some(function (e) {{ return e.dead.id === pinnedId; }});
+
+      var skirt = document.createElement("div");
+      skirt.className = "cb-dead-skirt" + (isOpen ? " is-open" : "") + (hasActiveDead ? " is-active" : "");
+      skirt.setAttribute("data-host-id", cid);
+      skirt.style.left = host.x.toFixed(1) + "px";
+      skirt.style.top = (host.y + host.h - 1).toFixed(1) + "px";
+      skirt.style.width = host.w.toFixed(1) + "px";
+
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cb-dead-skirt-btn";
+      btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+
+      var leftSpan = document.createElement("span");
+      leftSpan.className = "cb-dead-skirt-left";
+      var tag = document.createElement("span");
+      tag.className = "c-kind is-dead";
+      tag.textContent = "DEAD";
+      var cnt = document.createElement("span");
+      cnt.className = "mono t-sub";
+      cnt.textContent = "· " + entries.length + " pruned";
+      leftSpan.appendChild(tag);
+      leftSpan.appendChild(cnt);
+      if (anyCx) {{
+        var cx = document.createElement("span");
+        cx.className = "mono t-mute dead-cx-tag";
+        cx.textContent = "cx";
+        leftSpan.appendChild(cx);
+      }}
+      var chev = document.createElement("span");
+      chev.className = "cb-dead-skirt-chev";
+      chev.textContent = isOpen ? "▾" : "▸";
+      btn.appendChild(leftSpan);
+      btn.appendChild(chev);
+
+      btn.addEventListener("click", function (ev) {{
+        ev.stopPropagation();
+        openUnattachedDead = false;
+        openDeadSkirtCardId = isOpen ? null : cid;
+        clearDeadPeerHighlights();
+        renderDeadEnds();
+      }});
+      skirt.appendChild(btn);
+
+      if (isOpen) {{
+        var pop = document.createElement("div");
+        pop.className = "cb-dead-pop";
+        entries.forEach(function (item) {{
+          var row = document.createElement("button");
+          row.type = "button";
+          row.className = "cb-dead-row" + (pinnedId === item.dead.id ? " is-selected" : "");
+          row.title = item.dead.title + " — " + item.roleLabel;
+          var rGlyph = document.createElement("span");
+          rGlyph.className = "mono t-mute cb-dead-row-glyph";
+          rGlyph.textContent = item.role;
+          var rTitle = document.createElement("span");
+          rTitle.className = "cb-dead-row-title";
+          rTitle.textContent = item.dead.title;
+          row.appendChild(rGlyph);
+          row.appendChild(rTitle);
+          if (item.dead.hasCx) {{
+            var rCx = document.createElement("span");
+            rCx.className = "mono t-mute dead-cx-tag";
+            rCx.textContent = "cx";
+            row.appendChild(rCx);
+          }}
+          row.addEventListener("mouseenter", function () {{ highlightDeadPeers(item.dead); }});
+          row.addEventListener("mouseleave", function () {{ clearDeadPeerHighlights(); }});
+          row.addEventListener("click", function (ev) {{
+            ev.stopPropagation();
+            selectDeadEnd(item.dead.id);
+          }});
+          pop.appendChild(row);
+        }});
+        skirt.appendChild(pop);
+      }}
+
+      deadLayerEl.appendChild(skirt);
+    }});
+
+    if (deadUnattachedEl) {{
+      if (!unattached.length) {{
+        deadUnattachedEl.hidden = true;
+        deadUnattachedEl.innerHTML = "";
+      }} else {{
+        deadUnattachedEl.hidden = false;
+        deadUnattachedEl.innerHTML = "";
+        if (openUnattachedDead) {{
+          var uPop = document.createElement("div");
+          uPop.className = "cb-dead-unattached-pop";
+          unattached.forEach(function (d) {{
+            var row = document.createElement("button");
+            row.type = "button";
+            row.className = "cb-dead-row" + (pinnedId === d.id ? " is-selected" : "");
+            row.title = d.title;
+            var rGlyph = document.createElement("span");
+            rGlyph.className = "mono t-mute cb-dead-row-glyph";
+            rGlyph.textContent = "×";
+            var rTitle = document.createElement("span");
+            rTitle.className = "cb-dead-row-title";
+            rTitle.textContent = d.title;
+            row.appendChild(rGlyph);
+            row.appendChild(rTitle);
+            if (d.hasCx) {{
+              var rCx = document.createElement("span");
+              rCx.className = "mono t-mute dead-cx-tag";
+              rCx.textContent = "cx";
+              row.appendChild(rCx);
+            }}
+            row.addEventListener("click", function (ev) {{
+              ev.stopPropagation();
+              selectDeadEnd(d.id);
+            }});
+            uPop.appendChild(row);
+          }});
+          deadUnattachedEl.appendChild(uPop);
+        }}
+        var uBtn = document.createElement("button");
+        uBtn.type = "button";
+        uBtn.className = "cb-hud-btn cb-dead-unattached-btn" + (openUnattachedDead ? " is-on" : "");
+        uBtn.setAttribute("aria-expanded", openUnattachedDead ? "true" : "false");
+        uBtn.innerHTML = '<span class="c-kind is-dead">DEAD</span><span>Thread dead ends (' + unattached.length + ')</span><span class="cb-dead-skirt-chev">' + (openUnattachedDead ? '▾' : '▸') + '</span>';
+        uBtn.addEventListener("click", function (ev) {{
+          ev.stopPropagation();
+          openDeadSkirtCardId = null;
+          openUnattachedDead = !openUnattachedDead;
+          renderDeadEnds();
+        }});
+        deadUnattachedEl.appendChild(uBtn);
+      }}
+    }}
+    syncDeadSkirtDimming();
+  }}
+
+  function syncDeadSkirtDimming() {{
+    if (!deadLayerEl) return;
+    deadLayerEl.querySelectorAll(".cb-dead-skirt").forEach(function (sk) {{
+      var hid = sk.getAttribute("data-host-id");
+      var hostEl = hid ? nodeById[hid] : null;
+      var dim = !!(hostEl && hostEl.classList.contains("is-dim")) && !sk.classList.contains("is-open") && !sk.classList.contains("is-active");
+      sk.classList.toggle("is-dim", dim);
+    }});
+  }}
+
+  function setShowDead(next) {{
+    showDead = !!next;
+    if (!showDead) {{
+      openDeadSkirtCardId = null;
+      openUnattachedDead = false;
+      if (pinnedId && pinnedId.indexOf("dead:") === 0) {{
+        pinnedId = null;
+        if (previewOpen) renderEmptyPreview();
+        renderHighlight();
+      }}
+    }}
+    renderDeadEnds();
+  }}
+
   function focusNode(id) {{
     var info = DATA.nodes[id];
     if (!info) return;
+    if (info.kind === "dead_end") {{
+      if (!showDead) showDead = true;
+      var anchorCard = (info.downstream && info.downstream[0]) || (info.upstream && info.upstream[0]) || null;
+      if (anchorCard && DATA.nodes[anchorCard]) {{
+        openDeadSkirtCardId = anchorCard;
+        openUnattachedDead = false;
+      }} else {{
+        openDeadSkirtCardId = null;
+        openUnattachedDead = true;
+      }}
+      selectDeadEnd(id);
+      if (anchorCard && nodeById[anchorCard]) {{
+        var aEl = nodeById[anchorCard];
+        var vr = vp.getBoundingClientRect();
+        var ax = (parseFloat(aEl.style.left) || 0) + (parseFloat(aEl.style.width) || 244) * 0.5;
+        var ay = (parseFloat(aEl.style.top) || 0) + (parseFloat(aEl.style.height) || 96) * 0.5;
+        scale = Math.max(scale, 0.92);
+        tx = vr.width * 0.5 - ax * scale;
+        ty = vr.height * 0.5 - ay * scale;
+        applyTransform();
+      }}
+      return;
+    }}
     // Unfold parent paper stack if targeting an excerpt inside a collapsed stack
     if (info.kind === "source" && activeStackForChild[id] && info.sourceId) {{
       expandedSources[info.sourceId] = true;
@@ -2943,6 +3475,7 @@ pub fn render_graph_page(
         el.classList.remove("is-lit", "is-direct", "is-trans");
         el.classList.add("is-dim");
       }});
+      syncDeadSkirtDimming();
       return;
     }}
     var activeId = pinnedId || hoveredId;
@@ -2997,35 +3530,47 @@ pub fn render_graph_page(
       inspBadge.textContent = info.state;
       inspTitle.textContent = info.title;
       inspTitle.setAttribute("title", info.title);
-      inspRef.textContent = info.kind === "card" ? (info.thread + "/" + info.slug + " · " + info.hash) : info.slug;
-      inspCounts.textContent = "Upstream: " + (info.upstream ? info.upstream.length : 0) + " · Blast radius: " + info.blastCards + (info.blastCards === 1 ? " card" : " cards");
-      if (info.blockers && info.blockers.length > 0) {{
-        inspBlockers.className = "cb-insp-blockers cb-insp-err";
-        var firstB = info.blockers[0] || "";
-        var hasPrefix = /^(Referee gap:|Pre-check blocked:|Referee FAIL:|Referee ABSTAIN:)/.test(firstB);
-        inspBlockers.textContent = (hasPrefix ? "" : "Blockers: ") + info.blockers.slice(0, 3).join(" · ");
-      }} else if (info.frontierRank) {{
-        inspBlockers.className = "cb-insp-blockers cb-insp-frontier";
-        inspBlockers.textContent = "Frontier #" + info.frontierRank + ": " + (info.frontierAction || "");
-      }} else if (info.isSuspect) {{
-        inspBlockers.className = "cb-insp-blockers cb-insp-err";
-        inspBlockers.textContent = "Suspect source — downstream frontier paused.";
-      }} else if (info.directSignoff > 0 || info.inheritedSignoff > 0) {{
-        inspBlockers.className = "cb-insp-blockers cb-insp-signoff";
-        var parts = [];
-        if (info.directSignoff > 0) parts.push(info.directSignoff + " direct");
-        if (info.inheritedSignoff > 0) parts.push(info.inheritedSignoff + " inherited");
-        inspBlockers.textContent = "Human sign-off: " + parts.join(" · ") + " (agents unblocked)";
-      }} else {{
+      inspRef.textContent = (info.kind === "card" || info.kind === "dead_end") ? (info.thread + "/" + info.slug + " · " + info.hash) : info.slug;
+      if (info.kind === "dead_end") {{
+        var tLen = info.downstream ? info.downstream.length : 0;
+        var dLen = info.upstream ? info.upstream.length : 0;
+        inspCounts.textContent = (tLen || dLen)
+          ? ("Targets: " + tLen + " · Branched from: " + dLen)
+          : "Thread-wide dead end";
         inspBlockers.className = "cb-insp-blockers muted";
-        inspBlockers.textContent = "No active blockers.";
+        inspBlockers.textContent = info.revisitWhen
+          ? ("Revisit when: " + info.revisitWhen)
+          : "Pruned approach · excluded from Frontier & Referee";
+      }} else {{
+        inspCounts.textContent = "Upstream: " + (info.upstream ? info.upstream.length : 0) + " · Blast radius: " + info.blastCards + (info.blastCards === 1 ? " card" : " cards");
+        if (info.blockers && info.blockers.length > 0) {{
+          inspBlockers.className = "cb-insp-blockers cb-insp-err";
+          var firstB = info.blockers[0] || "";
+          var hasPrefix = /^(Referee gap:|Pre-check blocked:|Referee FAIL:|Referee ABSTAIN:)/.test(firstB);
+          inspBlockers.textContent = (hasPrefix ? "" : "Blockers: ") + info.blockers.slice(0, 3).join(" · ");
+        }} else if (info.frontierRank) {{
+          inspBlockers.className = "cb-insp-blockers cb-insp-frontier";
+          inspBlockers.textContent = "Frontier #" + info.frontierRank + ": " + (info.frontierAction || "");
+        }} else if (info.isSuspect) {{
+          inspBlockers.className = "cb-insp-blockers cb-insp-err";
+          inspBlockers.textContent = "Suspect source — downstream frontier paused.";
+        }} else if (info.directSignoff > 0 || info.inheritedSignoff > 0) {{
+          inspBlockers.className = "cb-insp-blockers cb-insp-signoff";
+          var parts = [];
+          if (info.directSignoff > 0) parts.push(info.directSignoff + " direct");
+          if (info.inheritedSignoff > 0) parts.push(info.inheritedSignoff + " inherited");
+          inspBlockers.textContent = "Human sign-off: " + parts.join(" · ") + " (agents unblocked)";
+        }} else {{
+          inspBlockers.className = "cb-insp-blockers muted";
+          inspBlockers.textContent = "No active blockers.";
+        }}
       }}
       inspBlockers.setAttribute("title", inspBlockers.textContent);
       var href = info.href || (nodeById[activeId] && nodeById[activeId].querySelector("a.cb-open-link") && nodeById[activeId].querySelector("a.cb-open-link").getAttribute("href"));
       if (href) {{
         inspTitle.setAttribute("href", href);
         inspOpen.setAttribute("href", href);
-        inspOpen.textContent = info.kind === "card" ? "Open card →" : "Open source →";
+        inspOpen.textContent = (info.kind === "card" || info.kind === "dead_end") ? "Open card →" : "Open source →";
         inspOpen.hidden = false;
       }} else {{
         inspTitle.removeAttribute("href");
@@ -3057,6 +3602,7 @@ pub fn render_graph_page(
       inspDetail.hidden = true;
       syncInspActions(null);
     }}
+    syncDeadSkirtDimming();
   }}
 
   function openSignoffModal(url, heading) {{
@@ -3186,7 +3732,7 @@ pub fn render_graph_page(
   var dragging = false, startX = 0, startY = 0, origTx = 0, origTy = 0, moved = false;
   vp.addEventListener("mousedown", function (ev) {{
     if (ev.button !== 0) return;
-    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame"))) return;
+    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached"))) return;
     dragging = true; moved = false;
     startX = ev.clientX; startY = ev.clientY;
     origTx = tx; origTy = ty;
@@ -3205,21 +3751,24 @@ pub fn render_graph_page(
     vp.classList.remove("is-panning");
   }});
   vp.addEventListener("click", function (ev) {{
-    if (ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame"))) return;
-    if (!moved && pinnedId) {{
-      pinnedId = null;
-      hoveredId = null;
-      if (previewOpen) renderEmptyPreview();
-      renderHighlight();
+    if (ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached"))) return;
+    if (!moved) {{
+      closeDeadPopovers();
+      if (pinnedId) {{
+        pinnedId = null;
+        hoveredId = null;
+        if (previewOpen) renderEmptyPreview();
+        renderHighlight();
+      }}
     }}
   }});
   vp.addEventListener("dblclick", function (ev) {{
-    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame"))) return;
+    if (ev.target.closest && (ev.target.closest(".cb-node") || ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-src-group-frame") || ev.target.closest(".cb-dead-skirt") || ev.target.closest(".cb-dead-unattached"))) return;
     fitBoard();
   }});
   vp.addEventListener("wheel", function (ev) {{
-    if (ev.target.closest && ev.target.closest(".cb-canvas-hud")) return;
-    var scrollBox = ev.target.closest && ev.target.closest(".cb-src-group-scroll");
+    if (ev.target.closest && (ev.target.closest(".cb-canvas-hud") || ev.target.closest(".cb-dead-unattached"))) return;
+    var scrollBox = ev.target.closest && (ev.target.closest(".cb-src-group-scroll") || ev.target.closest(".cb-dead-pop"));
     if (scrollBox && scrollBox.scrollHeight > scrollBox.clientHeight + 1) return;
     ev.preventDefault();
     var r = vp.getBoundingClientRect();
@@ -3409,9 +3958,11 @@ pub fn render_graph_page(
       Object.keys(DATA.nodes).forEach(function (id) {{
         if (best) return;
         var info = DATA.nodes[id];
-        if (info.kind !== "card") return;
-        var full = (info.title + " (" + info.thread + "/" + info.slug + ")").toLowerCase();
-        if (full === ql || (info.thread + "/" + info.slug).toLowerCase() === ql || info.slug.toLowerCase() === ql) {{
+        if (info.kind !== "card" && info.kind !== "dead_end") return;
+        var prefix = info.kind === "dead_end" ? "[dead] " : "";
+        var full = (prefix + info.title + " (" + info.thread + "/" + info.slug + ")").toLowerCase();
+        var plain = (info.title + " (" + info.thread + "/" + info.slug + ")").toLowerCase();
+        if (full === ql || plain === ql || (info.thread + "/" + info.slug).toLowerCase() === ql || info.slug.toLowerCase() === ql) {{
           best = id;
         }}
       }});
@@ -3419,7 +3970,7 @@ pub fn render_graph_page(
         Object.keys(DATA.nodes).forEach(function (id) {{
           if (best) return;
           var info = DATA.nodes[id];
-          if (info.kind !== "card") return;
+          if (info.kind !== "card" && info.kind !== "dead_end") return;
           var hay = (info.title + " " + info.thread + "/" + info.slug).toLowerCase();
           if (hay.indexOf(ql) !== -1) best = id;
         }});
@@ -3437,6 +3988,9 @@ pub fn render_graph_page(
     vp.setAttribute("data-peek-sources", "0");
     sourcesBtn.setAttribute("aria-pressed", showSources ? "true" : "false");
     sourcesBtn.classList.toggle("is-on", showSources);
+  }});
+  if (deadBtn) deadBtn.addEventListener("click", function () {{
+    setShowDead(!showDead);
   }});
 
   function clearModifierPeeks() {{
@@ -3484,7 +4038,9 @@ pub fn render_graph_page(
         window.location = dest;
       }}
     }} else if (ev.key === "Escape") {{
-      if (pinnedId) {{
+      if (closeDeadPopovers()) {{
+        return;
+      }} else if (pinnedId) {{
         pinnedId = null;
         hoveredId = null;
         if (previewOpen) renderEmptyPreview();
@@ -3497,6 +4053,7 @@ pub fn render_graph_page(
     else if (ev.key === "f" || ev.key === "F") {{ if (frontierBtn) frontierBtn.click(); }}
     else if (ev.key === "v" || ev.key === "V") {{ if (signoffBtn) signoffBtn.click(); }}
     else if (ev.key === "s" || ev.key === "S") {{ if (sourcesBtn) sourcesBtn.click(); }}
+    else if (ev.key === "d" || ev.key === "D") {{ if (deadBtn) deadBtn.click(); }}
   }});
   document.addEventListener("keyup", function (ev) {{
     if (ev.key === "Shift") {{
@@ -3519,6 +4076,9 @@ pub fn render_graph_page(
         vp.setAttribute("data-show-sources", "1");
         sourcesBtn.setAttribute("aria-pressed", "true");
         sourcesBtn.classList.add("is-on");
+      }}
+      if (st && st.showDead && deadBtn) {{
+        setShowDead(true);
       }}
       if (st && st.pinnedId && DATA.nodes[st.pinnedId]) {{
         pinnedId = st.pinnedId;

@@ -682,11 +682,13 @@ fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
         (ChildGuard(child), addr)
     };
 
-    // 1. LocalEdit server on ephemeral port 0 serves workbench + routes + library + vendored assets
+    // 1. LocalEdit server on ephemeral port 0 serves workbench + board + ledger + library + vendored assets,
+    //    and redirects legacy /t/main/routes -> /t/main
     let (_edit_guard, edit_addr) = spawn_server(false);
     for path in [
         "/t/main",
-        "/t/main/routes",
+        "/t/main/graph",
+        "/t/main/ledger",
         "/library",
         "/assets/katex.min.js",
     ] {
@@ -700,6 +702,15 @@ fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
             resp.lines().next().unwrap_or("")
         );
     }
+    let legacy_routes = http_request(
+        &edit_addr,
+        &format!("GET /t/main/routes HTTP/1.1\r\nHost: {edit_addr}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(
+        legacy_routes.starts_with("HTTP/1.1 303 See Other"),
+        "GET /t/main/routes should redirect:\n{}",
+        legacy_routes.lines().next().unwrap_or("")
+    );
 
     // 2. ReadOnly server on ephemeral port 0 serves pages but blocks POST mutations
     let (_ro_guard, ro_addr) = spawn_server(true);

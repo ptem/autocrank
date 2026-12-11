@@ -109,9 +109,8 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 - **Directory map:**
   - `project.toml` — project config, runners, optional `theme = "balmer"`
   - `conventions.toml` — optional workspace-wide shared notation inherited by all threads
-  - `threads/<thread>/cards/*.md` — atomic cards (`kind = "claim" | "definition" | "example"`; `## Statement`/`## Definition`/`## Example` + `## Proof` hashed; `## Notes` unhashed)
+  - `threads/<thread>/cards/*.md` — atomic cards (`kind = "claim" | "definition" | "example" | "dead_end"`; `## Statement`/`## Definition`/`## Example`/`## Approach` + `## Proof`/`## Obstruction` hashed; `## Notes` unhashed)
   - `threads/<thread>/conventions.toml` — thread-local notation additions or overrides, KaTeX macros, and `source_notation` mappings
-  - `threads/<thread>/routes.toml` — active strategies and logged dead ends
   - `threads/<thread>/checks/` & `formal/` — Python/Sage/PARI/Lean 4 checks bound in card frontmatter
   - `threads/<thread>/notes/` — `scratch.md` and full `.tex`/`.typ` manuscripts
   - `library/index.toml` & `library/excerpts/<source>/*.md` — registered papers and unified `SRC` theorem excerpts (`verbatim` statement + optional `context`, root `conventions`, unhashed `## Notes`, `suspect`)
@@ -133,12 +132,13 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 4. **Respect statement locks:** if a card is statement-locked (`LOCKED`), do NOT alter `## Statement`
    (or `## Definition`) without explicit user approval and `autocrank lock-statement --unlock`.
    Breaking a lock fails `autocrank check` and blocks verification.
-5. **Two-stage funnel, three card kinds, and unified `SRC` excerpts:** keep rough brainstorming in
+5. **Two-stage funnel, four card kinds, and unified `SRC` excerpts:** keep rough brainstorming in
    `threads/<thread>/notes/scratch.md` or unhashed `## Notes`. Promote to `cards/` via
-   `autocrank new-card <thread> "<title>" [--kind claim|definition|example]` once concrete:
+   `autocrank new-card <thread> "<title>" [--kind claim|definition|example|dead_end]` once concrete:
    - `claim` (default) — theorems, lemmas, propositions **this project proves or audits** (requires checks + blind referee).
    - `definition` — multi-paragraph setups/constructions hashed into downstream `deps` (no proof/referee required).
    - `example` — worked examples, toy models, or computational sanity checks (including numerical surveys of external theorems).
+   - `dead_end` (`DEAD`) — pruned approaches, obstructions, and counterexamples (`deps` = branched from, `targets` = claims attacked; excluded from Frontier/referee and auto-injected into proving prompts).
    **External literature taken as fact belongs once in `library/excerpts/<source>/<slug>.md` (`SRC`), never duplicated into `claim` cards.**
    Cite `SRC` excerpts directly via `sources = ["<source>#<slug>"]`. Attach `context = [...]` (prerequisite excerpts in `library/`), workspace-root `conventions = [...]` (with `source_notation`), and unhashed `## Notes` on the excerpt. If you later suspect an error in a published result, flag it via `autocrank source suspect <source> <slug>` (pauses downstream Frontier/Swarm; clearing `--clear` is human-only).
    **When asked to "import a paper":** default to `/autocrank-ingest` (zero `claim` cards) or ask one question first: *"Take these results as adopted facts (`/autocrank-ingest`) or audit their proofs (`/autocrank-decompile`)?"*
@@ -162,9 +162,10 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    `sanity` (auxiliary check or example computation), or `formal_proof` (Lean 4 target; forbid
    `sorry`/`admit`/custom axioms and verify `#print axioms` stays within `propext`, `Quot.sound`,
    `Classical.choice`). Bound check script sources are inlined into blind referee prompts for audit.
-10. **Log dead ends, parked routes, and source typos:** whenever an approach stalls or a paper has a
-    printed typo, record the concrete obstruction or counterexample in `routes.toml` via
-    `autocrank route add/set` and in the affected card's `## Notes`.
+10. **Log dead ends and source typos:** whenever an approach stalls or a paper has a
+    printed typo, record the concrete obstruction or counterexample as a `dead_end` card via
+    `autocrank new-card <thread> "<title>" --kind dead_end --target <claim>` (or morph a refuted claim via
+    `autocrank card set-kind <thread> <card> dead_end`) and note errata in the affected card's `## Notes`.
 11. **Whole-manuscript seam check & team sync:** before sharing or submitting a `.tex`/`.typ` writeup, run
     `autocrank manuscript precheck <thread> notes/<paper>.tex` and
     `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone draft with zero
@@ -190,7 +191,7 @@ Portable skills are installed in both `.claude/skills/` (Claude Code) and `.agen
 ### Original research loop
 
 - **Scout:** Run `autocrank context <thread>` first so you do not repeat logged dead ends. Map 3 to 5
-  candidate routes in `notes/scratch.md` (`autocrank route add`) with cheapest falsification tests.
+  candidate approaches in `notes/scratch.md` with cheapest falsification tests, and log refuted paths as `dead_end` cards.
 - **Falsify:** Try to break the claim on small, boundary, or degenerate cases. Bind a runnable script
   under `threads/<thread>/checks/` with `kind = "falsification"` and run `autocrank run-check`.
 - **Develop:** Develop the proof in `## Proof` (or `proof_file` `.tex`, or `formal/*.lean`), then run
@@ -219,7 +220,7 @@ Stay read-only during orientation unless the user asks for an edit.
 2. Run `autocrank check`, `autocrank next`, and `autocrank status` from the repository root.
 3. For the active thread (or a specific card), run `autocrank context <thread> [card]`
    instead of reading every card file by hand.
-4. Check `threads/<thread>/routes.toml` and any open `?` questions in `threads/<thread>/notes/scratch.md`.
+4. Check logged `dead_end` cards and any open `?` questions in `threads/<thread>/notes/scratch.md`.
 5. Report concisely:
    - Current epistemic state of active cards and any blockers or flags.
    - Logged dead ends or source errata so we do not repeat refuted work.

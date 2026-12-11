@@ -222,6 +222,7 @@ pub fn render_claim_panes(
                         formal_n += 1;
                     } else if te.message.starts_with("missing ")
                         || te.message.starts_with("undefined ")
+                        || te.message.starts_with("depends on DEAD card:")
                     {
                         broken_n += 1;
                     } else if te.message != "statement lock broken"
@@ -349,6 +350,23 @@ pub fn render_claim_panes(
         )
     };
 
+    let revisit_strip = if doc.frontmatter.kind == CardKind::DeadEnd {
+        doc.frontmatter
+            .revisit_when
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| {
+                format!(
+                    r#"<div class="dead-revisit-strip"><span class="mono t-mute">REVISIT WHEN</span><span>{}</span></div>"#,
+                    escape_html(r)
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
     let center_html = format!(
         r#"  <div class="center-head st-{hdr_tone}">
     <div class="center-head-row">
@@ -356,7 +374,7 @@ pub fn render_claim_panes(
       {view_toggle}
     </div>
     <div class="center-meta-strip">
-      <span class="c-kind">{head_kind_code}</span>
+      <span class="c-kind{dead_kind_cls}">{head_kind_code}</span>
       <span class="meta-sep">|</span>
       <span title="{label}">{head_status_chip}</span>
       <span class="meta-sep">|</span>
@@ -370,12 +388,18 @@ pub fn render_claim_panes(
     <span>Workspace changed on disk while editing.</span>
     <button type="button" onclick="reloadPreservingScroll()">Reload</button>
   </div>
+  {revisit_strip}
   {diags_html}
   {flash_html}
   {job_stream_html}
   {pdf_drawer}
   <div class="center-body">{split_area}</div>"#,
         hdr_tone = glyph.tone,
+        dead_kind_cls = if doc.frontmatter.kind == CardKind::DeadEnd {
+            " is-dead"
+        } else {
+            ""
+        },
         label = escape_html(&st.label),
         tele_left_esc = escape_html(&tele_left),
         short_hash = escape_html(&st.short_hash),
@@ -707,7 +731,23 @@ pub fn render_claim_panes(
             )
         };
 
-        if doc.frontmatter.kind == CardKind::Definition {
+        if doc.frontmatter.kind == CardKind::DeadEnd {
+            actions_block.push_str(&format!(
+                r#"<div class="rr-actions">
+  <div class="rr-actions-meta">
+    <span class="muted">Dead end &middot; pruned approach</span>
+    <form method="post" action="/t/{slug}/c/{cid}/kind" class="rr-inline-form">
+      <input type="hidden" name="csrf" value="{csrf_e}" />
+      <input type="hidden" name="kind" value="claim" />
+      <button type="submit" class="rr-btn-compact">Revive as CLAIM</button>
+    </form>
+  </div>
+  <div class="rr-actions-meta">
+    {copy_context_btn}
+  </div>
+</div>"#
+            ));
+        } else if doc.frontmatter.kind == CardKind::Definition {
             let lock_btn_html = if st.statement_lock_broken {
                 format!(
                     r#"<div class="rr-actions-row">
@@ -817,7 +857,16 @@ pub fn render_claim_panes(
     } else if !mode.is_static_export() {
         // Live `--read-only` server: keep zero mutating forms while letting readers copy
         // card context (and blind referee prompt on Claim/Example cards) for external chats.
-        if doc.frontmatter.kind == CardKind::Definition {
+        if doc.frontmatter.kind == CardKind::DeadEnd {
+            actions_block.push_str(&format!(
+                r#"<div class="rr-actions">
+  <div class="rr-actions-meta">
+    <span class="muted">Dead end &middot; pruned approach</span>
+    {copy_context_btn}
+  </div>
+</div>"#
+            ));
+        } else if doc.frontmatter.kind == CardKind::Definition {
             actions_block.push_str(&format!(
                 r#"<div class="rr-actions">
   <div class="rr-actions-meta">
@@ -851,8 +900,23 @@ pub fn render_claim_panes(
             None => ("muted", "Unrun".to_string()),
             Some(r) if !is_check_receipt_current_for_state(td, ch, r, st) => (
                 "warning",
-                format!("Stale ({})", if r.passed { "pass" } else { "fail" }),
+                if doc.frontmatter.kind == CardKind::DeadEnd && ch.kind == CheckKind::Falsification
+                {
+                    format!("Stale ({})", if !r.passed { "cx" } else { "no cx" })
+                } else {
+                    format!("Stale ({})", if r.passed { "pass" } else { "fail" })
+                },
             ),
+            Some(r)
+                if doc.frontmatter.kind == CardKind::DeadEnd
+                    && ch.kind == CheckKind::Falsification =>
+            {
+                if !r.passed {
+                    ("muted", "CX WITNESS".to_string())
+                } else {
+                    ("warning", "NO CX".to_string())
+                }
+            }
             Some(r) if r.passed => ("success", "PASS".to_string()),
             Some(_) => ("error", "FAIL".to_string()),
         };
@@ -973,10 +1037,13 @@ pub fn render_claim_panes(
         }
     }
     if doc.frontmatter.kind != CardKind::Claim {
-        let msg = if doc.frontmatter.kind == CardKind::Definition {
-            "Definitions do not require a referee pass."
-        } else {
-            "Examples do not require a referee pass."
+        let msg = match doc.frontmatter.kind {
+            CardKind::Definition => "Definitions do not require a referee pass.",
+            CardKind::Example => "Examples do not require a referee pass.",
+            CardKind::DeadEnd => {
+                "Dead ends are pruned approaches and never enter Frontier, Cook, or blind Referee."
+            }
+            CardKind::Claim => "",
         };
         ref_html.push_str(&format!(r#"<div class="small muted">{msg}</div>"#));
         if let Some(r) = ev.and_then(|e| e.referee.as_ref()) {
@@ -1293,41 +1360,42 @@ pub fn render_claim_panes(
             ));
         }
 
-        // Compact opt-in Statement Fidelity Check subform (collapsed by default; available on all
-        // card kinds; driver selector + POST form strictly gated on runnable drivers).
-        let latest_fid_cur = ev.and_then(|e| {
-            e.statement_history
-                .iter()
-                .rev()
-                .find(|h| {
-                    h.action == StatementAction::FidelityCheck
-                        && h.to_statement_hash == st.statement_hash
+        // Compact opt-in Statement Fidelity Check subform (collapsed by default; omitted on DEAD cards;
+        // driver selector + POST form strictly gated on runnable drivers).
+        if doc.frontmatter.kind != CardKind::DeadEnd {
+            let latest_fid_cur = ev.and_then(|e| {
+                e.statement_history
+                    .iter()
+                    .rev()
+                    .find(|h| {
+                        h.action == StatementAction::FidelityCheck
+                            && h.to_statement_hash == st.statement_hash
+                    })
+                    .or_else(|| {
+                        e.statement_history
+                            .iter()
+                            .rev()
+                            .find(|h| h.action == StatementAction::FidelityCheck)
+                    })
+            });
+            let fid_summary_tag = latest_fid_cur
+                .and_then(|h| h.fidelity.as_deref())
+                .map(|f| {
+                    let is_cur =
+                        latest_fid_cur.is_some_and(|h| h.to_statement_hash == st.statement_hash);
+                    let cls = match f.trim().to_ascii_lowercase().as_str() {
+                        "equivalent" => "muted",
+                        "stronger" | "abstain" => "warn",
+                        _ => "err",
+                    };
+                    let stale_s = if is_cur { "" } else { ", prior" };
+                    format!(
+                        r#" <span class="small {cls}">({f}{stale_s})</span>"#,
+                        f = escape_html(f.trim())
+                    )
                 })
-                .or_else(|| {
-                    e.statement_history
-                        .iter()
-                        .rev()
-                        .find(|h| h.action == StatementAction::FidelityCheck)
-                })
-        });
-        let fid_summary_tag = latest_fid_cur
-            .and_then(|h| h.fidelity.as_deref())
-            .map(|f| {
-                let is_cur =
-                    latest_fid_cur.is_some_and(|h| h.to_statement_hash == st.statement_hash);
-                let cls = match f.trim().to_ascii_lowercase().as_str() {
-                    "equivalent" => "muted",
-                    "stronger" | "abstain" => "warn",
-                    _ => "err",
-                };
-                let stale_s = if is_cur { "" } else { ", prior" };
-                format!(
-                    r#" <span class="small {cls}">({f}{stale_s})</span>"#,
-                    f = escape_html(f.trim())
-                )
-            })
-            .unwrap_or_default();
-        let fid_last_html = latest_fid_cur
+                .unwrap_or_default();
+            let fid_last_html = latest_fid_cur
             .map(|h| {
                 let v = h.fidelity.as_deref().unwrap_or("recorded");
                 let rsn = h.reason.as_deref().unwrap_or("");
@@ -1343,33 +1411,33 @@ pub fn render_claim_panes(
                 )
             })
             .unwrap_or_default();
-        let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
-            r#"<option value="excerpt">Audited excerpt</option>"#
-        } else {
-            ""
-        };
-        let runnable_fid = runnable_drivers(drivers);
-        let fid_form_inner = if !runnable_fid.is_empty() {
-            let mut f_opts = String::new();
-            let default_ref = effective_ref_driver.as_deref().unwrap_or("");
-            for (name, cfg) in &runnable_fid {
-                let sel = if *name == default_ref {
-                    " selected"
-                } else {
-                    ""
-                };
-                let kind_lbl = match cfg {
-                    DriverConfig::Cli { .. } => "CLI",
-                    DriverConfig::OpenAiCompat { .. } => "API/local",
-                    DriverConfig::Anthropic { .. } => "API",
-                };
-                f_opts.push_str(&format!(
-                    r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
-                    n = escape_html(name)
-                ));
-            }
-            format!(
-                r#"<form method="post" action="/t/{slug}/c/{cid}/run-fidelity" class="form-stack">
+            let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
+                r#"<option value="excerpt">Audited excerpt</option>"#
+            } else {
+                ""
+            };
+            let runnable_fid = runnable_drivers(drivers);
+            let fid_form_inner = if !runnable_fid.is_empty() {
+                let mut f_opts = String::new();
+                let default_ref = effective_ref_driver.as_deref().unwrap_or("");
+                for (name, cfg) in &runnable_fid {
+                    let sel = if *name == default_ref {
+                        " selected"
+                    } else {
+                        ""
+                    };
+                    let kind_lbl = match cfg {
+                        DriverConfig::Cli { .. } => "CLI",
+                        DriverConfig::OpenAiCompat { .. } => "API/local",
+                        DriverConfig::Anthropic { .. } => "API",
+                    };
+                    f_opts.push_str(&format!(
+                        r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
+                        n = escape_html(name)
+                    ));
+                }
+                format!(
+                    r#"<form method="post" action="/t/{slug}/c/{cid}/run-fidelity" class="form-stack">
     <input type="hidden" name="csrf" value="{csrf}" />
     <select id="wb-fid-mode" name="mode" aria-label="Fidelity baseline">
       <option value="auto">Auto (latest git change or excerpt)</option>
@@ -1380,11 +1448,11 @@ pub fn render_claim_panes(
     <select name="driver" aria-label="Fidelity driver">{f_opts}</select>
     <button type="submit">Run fidelity check</button>
   </form>"#,
-                csrf = escape_html(csrf_token),
-            )
-        } else {
-            format!(
-                r#"<div class="form-stack">
+                    csrf = escape_html(csrf_token),
+                )
+            } else {
+                format!(
+                    r#"<div class="form-stack">
     <select id="wb-fid-mode" aria-label="Fidelity baseline">
       <option value="auto">Auto (latest git change or excerpt)</option>
       {excerpt_opt}
@@ -1392,9 +1460,9 @@ pub fn render_claim_panes(
     </select>
     <input id="wb-fid-ref" type="text" placeholder="Git ref (when Specific git ref, e.g. HEAD~1)" style="min-width:0;box-sizing:border-box" />
   </div>"#
-            )
-        };
-        ref_html.push_str(&format!(
+                )
+            };
+            ref_html.push_str(&format!(
             r#"<details class="rr-subform">
   <summary class="muted">Statement fidelity check{fid_summary_tag}</summary>
   {fid_last_html}{fid_form_inner}
@@ -1403,7 +1471,8 @@ pub fn render_claim_panes(
   </div>
   <div id="wb-fid-copy-err" class="small err" hidden></div>
 </details>"#
-        ));
+            ));
+        }
 
         let kind_disabled = if st.statement_locked { " disabled" } else { "" };
         let kind_title = if st.statement_locked {
@@ -1429,6 +1498,7 @@ pub fn render_claim_panes(
       <option value="claim"{k_clm}>claim</option>
       <option value="definition"{k_def}>definition</option>
       <option value="example"{k_ex}>example</option>
+      <option value="dead_end"{k_dead}>dead_end</option>
     </select>
     <button type="submit" class="rr-btn-compact"{kind_disabled}>Update</button>
   </form>
@@ -1458,6 +1528,11 @@ pub fn render_claim_panes(
                 ""
             },
             k_ex = if doc.frontmatter.kind == CardKind::Example {
+                " selected"
+            } else {
+                ""
+            },
+            k_dead = if doc.frontmatter.kind == CardKind::DeadEnd {
                 " selected"
             } else {
                 ""
@@ -1499,27 +1574,28 @@ pub fn render_claim_panes(
                         .find(|h| h.action == StatementAction::FidelityCheck)
                 })
         });
-        if mode.is_static_export() {
-            if let Some(h) = latest_fid_ro {
-                let v = h.fidelity.as_deref().unwrap_or("recorded");
-                let rsn = h.reason.as_deref().unwrap_or("");
-                ref_html.push_str(&format!(
+        if doc.frontmatter.kind != CardKind::DeadEnd {
+            if mode.is_static_export() {
+                if let Some(h) = latest_fid_ro {
+                    let v = h.fidelity.as_deref().unwrap_or("recorded");
+                    let rsn = h.reason.as_deref().unwrap_or("");
+                    ref_html.push_str(&format!(
                     r#"<div class="small muted" style="margin-top:8px"><strong>Statement fidelity:</strong> <code>{v}</code> {rsn}</div>"#,
                     v = escape_html(v),
                     rsn = escape_html(rsn),
                 ));
-            }
-        } else {
-            let fid_tag = latest_fid_ro
-                .and_then(|h| h.fidelity.as_deref())
-                .map(|f| {
-                    format!(
-                        r#" <span class="small muted">({})</span>"#,
-                        escape_html(f.trim())
-                    )
-                })
-                .unwrap_or_default();
-            let fid_last = latest_fid_ro
+                }
+            } else {
+                let fid_tag = latest_fid_ro
+                    .and_then(|h| h.fidelity.as_deref())
+                    .map(|f| {
+                        format!(
+                            r#" <span class="small muted">({})</span>"#,
+                            escape_html(f.trim())
+                        )
+                    })
+                    .unwrap_or_default();
+                let fid_last = latest_fid_ro
                 .map(|h| {
                     let v = h.fidelity.as_deref().unwrap_or("recorded");
                     let rsn = h.reason.as_deref().unwrap_or("");
@@ -1530,12 +1606,12 @@ pub fn render_claim_panes(
                     )
                 })
                 .unwrap_or_default();
-            let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
-                r#"<option value="excerpt">Audited excerpt</option>"#
-            } else {
-                ""
-            };
-            ref_html.push_str(&format!(
+                let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
+                    r#"<option value="excerpt">Audited excerpt</option>"#
+                } else {
+                    ""
+                };
+                ref_html.push_str(&format!(
                 r#"<details class="rr-subform">
   <summary class="muted">Statement fidelity check{fid_tag}</summary>
   {fid_last}<div class="form-stack">
@@ -1550,6 +1626,7 @@ pub fn render_claim_panes(
   <div id="wb-fid-copy-err" class="small err" hidden></div>
 </details>"#
             ));
+            }
         }
     }
 
@@ -1756,9 +1833,80 @@ pub fn render_claim_panes(
         sources_html.push_str(r#"<div class="small muted">No sources or excerpts linked.</div>"#);
     }
 
+    let is_dead_end = doc.frontmatter.kind == CardKind::DeadEnd;
+
+    let mut targets_section = String::new();
+    if is_dead_end {
+        let mut t_html = String::new();
+        for t_raw in &doc.frontmatter.targets {
+            let (tgt_t, tgt_c) = parse_card_ref(&td.slug, t_raw);
+            if let (Some(tc), Some(tst)) = (ws.card(tgt_t, tgt_c), ws_eval.card(tgt_t, tgt_c)) {
+                let disp_title = if tgt_t != td.slug {
+                    format!("{tgt_t}: {}", tc.frontmatter.title)
+                } else {
+                    tc.frontmatter.title.clone()
+                };
+                let unlink = make_unlink_form("targets", t_raw, "target claim", &disp_title);
+                let foot = if unlink.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
+                };
+                let thread_prefix = if tgt_t != td.slug {
+                    format!(
+                        r#"<span class="rr-tag-prefix">{}/</span>"#,
+                        escape_html(tgt_t)
+                    )
+                } else {
+                    String::new()
+                };
+                let bcls = badge_class(tst.tone);
+                t_html.push_str(&format!(
+                    r#"<div class="premise-item">
+  <div class="link-row">
+    <a href="/t/{tt}/c/{tc}">{thread_prefix}{title}</a>
+    <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{lbl}</span>
+  </div>
+  {foot}
+</div>"#,
+                    tt = escape_html(tgt_t),
+                    tc = escape_html(tgt_c),
+                    title = escape_html(&tc.frontmatter.title),
+                    lbl = escape_html(&tst.label),
+                ));
+            } else {
+                let unlink = make_unlink_form("targets", t_raw, "target claim", t_raw);
+                let foot = if unlink.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
+                };
+                t_html.push_str(&format!(
+                    r#"<div class="premise-item"><div class="link-row"><span class="rr-status-inline warning"><code>{}</code> (missing target)</span></div>{foot}</div>"#,
+                    escape_html(t_raw)
+                ));
+            }
+        }
+        if t_html.is_empty() {
+            t_html.push_str(
+                r#"<div class="small muted">Thread-wide (no specific target claim).</div>"#,
+            );
+        }
+        targets_section = format!(
+            r#"<div class="rr-section">
+        <div class="rr-head-row"><h2>Targets (attacked claims)</h2><span class="tabular">{nt}</span></div>
+        {t_html}
+      </div>"#,
+            nt = doc.frontmatter.targets.len(),
+        );
+    }
+
     let mut downstream: Vec<(&str, &str, &ClaimDoc)> = Vec::new();
     for (ot_slug, otd) in &ws.threads {
         for (oid, other) in &otd.claims {
+            if other.frontmatter.kind == CardKind::DeadEnd {
+                continue;
+            }
             if other
                 .frontmatter
                 .deps
@@ -1790,6 +1938,88 @@ pub fn render_claim_panes(
     if downstream_html.is_empty() {
         downstream_html
             .push_str(r#"<div class="small muted">Nothing depends on this card yet.</div>"#);
+    }
+
+    // Pruned approaches attached to this live card (hidden from blind referee)
+    let mut pruned_section = String::new();
+    if !is_dead_end {
+        let mut seen_dead: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        let mut pruned_rows: Vec<(String, String, &'static str, &ClaimDoc)> = Vec::new();
+        for (dt, dc, ddoc) in ws.dead_ends_targeting(&td.slug, cid_raw) {
+            if seen_dead.insert((dt.to_string(), dc.to_string())) {
+                pruned_rows.push((dt.to_string(), dc.to_string(), "×", ddoc));
+            }
+        }
+        for (dt, dc, ddoc) in ws.dead_ends_branching_from(&td.slug, cid_raw) {
+            if seen_dead.insert((dt.to_string(), dc.to_string())) {
+                pruned_rows.push((dt.to_string(), dc.to_string(), "↘", ddoc));
+            }
+        }
+        let mut pruned_list_html = String::new();
+        for (dt, dc, role_glyph, ddoc) in &pruned_rows {
+            let prefix = if dt != &td.slug {
+                format!(r#"<span class="rr-tag-prefix">{}/</span>"#, escape_html(dt))
+            } else {
+                String::new()
+            };
+            let cx_tag = ws_eval
+                .card(dt, dc)
+                .map(|dst| crate::graph::card_status_glyph(dst).quiet_code)
+                .filter(|c| !c.is_empty())
+                .map(|c| format!(r#"<span class="mono t-mute dead-cx-tag">{c}</span>"#))
+                .unwrap_or_default();
+            let role_title = if *role_glyph == "×" {
+                "Failed attack targeting this card"
+            } else {
+                "Failed branch depending on this card"
+            };
+            pruned_list_html.push_str(&format!(
+                r#"<div class="premise-item premise-dead-row">
+  <div class="link-row">
+    <a href="/t/{dt_e}/c/{dc_e}"><span class="mono t-mute dead-role-glyph" title="{role_title}">{role_glyph}</span>{prefix}{title}</a>
+    {cx_tag}
+  </div>
+</div>"#,
+                dt_e = escape_html(dt),
+                dc_e = escape_html(dc),
+                title = escape_html(&ddoc.frontmatter.title),
+            ));
+        }
+        if pruned_list_html.is_empty() {
+            pruned_list_html.push_str(
+                r#"<div class="small muted">No pruned approaches logged for this card.</div>"#,
+            );
+        }
+        let log_dead_form = if mode.is_read_only() {
+            String::new()
+        } else {
+            format!(
+                r#"<details class="rr-subform rr-dead-add">
+  <summary class="small"><a>+ Log dead end</a></summary>
+  <form method="post" action="/t/{slug}/cards/new-dead-end" class="form-stack" style="margin-top:6px">
+    <input type="hidden" name="csrf" value="{csrf_esc}" />
+    <input type="hidden" name="source_card" value="{cid}" />
+    <select name="relation" aria-label="Relation to current card">
+      <option value="target">Failed attack on this card (target)</option>
+      <option value="dep">Failed branch from this card (dep)</option>
+    </select>
+    <input type="text" name="title" placeholder="Dead-end approach title..." required />
+    <textarea name="obstruction" rows="2" placeholder="Concrete obstruction or counterexample (optional)..."></textarea>
+    <input type="text" name="revisit_when" placeholder="Revisit when... (optional)" />
+    <button type="submit" class="rr-btn-compact">Log dead end</button>
+  </form>
+</details>"#
+            )
+        };
+        pruned_section = format!(
+            r#"<div class="rr-section">
+        <div class="rr-head-row"><h2>Pruned approaches</h2><span class="small muted">hidden from referee &middot; <span class="tabular">{np}</span></span></div>
+        {pruned_list_html}
+        {log_dead_form}
+      </div>"#,
+            np = pruned_rows.len(),
+        );
     }
 
     // Tab 3: Notation (Promoted out of Premises into its own 1-click tab)
@@ -1872,11 +2102,61 @@ pub fn render_claim_panes(
                 CardKey::new(dt, dc)
             })
             .collect();
+        if is_dead_end {
+            let existing_targets: std::collections::BTreeSet<CardKey> = doc
+                .frontmatter
+                .targets
+                .iter()
+                .map(|raw| {
+                    let (tt, tc) = parse_card_ref(&td.slug, raw);
+                    CardKey::new(tt, tc)
+                })
+                .collect();
+            let mut tgt_opts: String = td
+                .claims
+                .iter()
+                .filter(|(k, c)| {
+                    k.as_str() != cid_raw
+                        && c.frontmatter.kind != CardKind::DeadEnd
+                        && !existing_targets.contains(&CardKey::new(&td.slug, k.as_str()))
+                })
+                .map(|(k, c)| {
+                    format!(
+                        r#"<option value="targets:{k}">{t}</option>"#,
+                        k = escape_html(k),
+                        t = escape_html(&c.frontmatter.title)
+                    )
+                })
+                .collect();
+            for (ot_slug, otd) in &ws.threads {
+                if ot_slug == &td.slug {
+                    continue;
+                }
+                for (ok, oc) in &otd.claims {
+                    if oc.frontmatter.kind != CardKind::DeadEnd
+                        && !existing_targets.contains(&CardKey::new(ot_slug.as_str(), ok.as_str()))
+                    {
+                        tgt_opts.push_str(&format!(
+                            r#"<option value="targets:{ot}/{ok}">{ot}: {t}</option>"#,
+                            ot = escape_html(ot_slug),
+                            ok = escape_html(ok),
+                            t = escape_html(&oc.frontmatter.title)
+                        ));
+                    }
+                }
+            }
+            if !tgt_opts.is_empty() {
+                premise_optgroups.push_str(&format!(
+                    r#"<optgroup label="Target claims (attacked)">{tgt_opts}</optgroup>"#
+                ));
+            }
+        }
         let dep_opts: String = td
             .claims
             .iter()
-            .filter(|(k, _)| {
+            .filter(|(k, c)| {
                 k.as_str() != cid_raw
+                    && c.frontmatter.kind != CardKind::DeadEnd
                     && !existing_deps.contains(&CardKey::new(&td.slug, k.as_str()))
             })
             .map(|(k, c)| {
@@ -1899,7 +2179,9 @@ pub fn render_claim_panes(
                 continue;
             }
             for (ok, oc) in &otd.claims {
-                if !existing_deps.contains(&CardKey::new(ot_slug.as_str(), ok.as_str())) {
+                if oc.frontmatter.kind != CardKind::DeadEnd
+                    && !existing_deps.contains(&CardKey::new(ot_slug.as_str(), ok.as_str()))
+                {
                     xdep_opts.push_str(&format!(
                         r#"<option value="deps:{ot}/{ok}">{ot}: {t}</option>"#,
                         ot = escape_html(ot_slug),
@@ -2046,10 +2328,24 @@ pub fn render_claim_panes(
     let is_claim = doc.frontmatter.kind == CardKind::Claim;
     let audit_count = doc.frontmatter.checks.len()
         + usize::from(is_claim && ev.and_then(|e| e.referee.as_ref()).is_some());
-    let premises_count =
-        doc.frontmatter.deps.len() + doc.frontmatter.sources.len() + downstream_count;
+    let premises_count = doc.frontmatter.deps.len()
+        + doc.frontmatter.sources.len()
+        + downstream_count
+        + if is_dead_end {
+            doc.frontmatter.targets.len()
+        } else {
+            0
+        };
     let notation_count = doc.frontmatter.conventions.len();
-    let audit_dot = if st.has_failed_check
+    let dead_has_non_cx_fail = is_dead_end
+        && doc.frontmatter.checks.iter().any(|ch| {
+            ch.kind != CheckKind::Falsification
+                && ev
+                    .and_then(|e| e.checks.get(&ch.id))
+                    .is_some_and(|r| !r.passed)
+        });
+    let audit_dot = if (!is_dead_end && st.has_failed_check)
+        || dead_has_non_cx_fail
         || st.statement_lock_broken
         || (is_claim
             && ev.and_then(|e| e.referee.as_ref()).is_some_and(|r| {
@@ -2061,12 +2357,36 @@ pub fn render_claim_panes(
     } else {
         ""
     };
-    let default_tab =
-        if doc.frontmatter.kind == CardKind::Definition && doc.frontmatter.checks.is_empty() {
-            "premises"
+    let default_tab = if matches!(
+        doc.frontmatter.kind,
+        CardKind::Definition | CardKind::DeadEnd
+    ) && doc.frontmatter.checks.is_empty()
+    {
+        "premises"
+    } else {
+        "audit"
+    };
+    let upstream_heading = if is_dead_end {
+        "Branched from (upstream deps)"
+    } else {
+        "Upstream cards"
+    };
+    let downstream_section = if is_dead_end && downstream_count == 0 {
+        String::new()
+    } else {
+        let heading = if is_dead_end {
+            "Used by (blocked — active cards depend on this DEAD card)"
         } else {
-            "audit"
+            "Used by (staled on edit)"
         };
+        format!(
+            r#"<div class="rr-section">
+        <div class="rr-head-row"><h2>{heading}</h2><span class="tabular">{nu}</span></div>
+        {downstream_html}
+      </div>"#,
+            nu = downstream_count,
+        )
+    };
     let audit_active = if default_tab == "audit" {
         " active"
     } else {
@@ -2104,18 +2424,17 @@ pub fn render_claim_panes(
     </div>
     <div class="rr-panel{premises_active}" data-rr-panel="premises">
       {audited_excerpt_section}
+      {targets_section}
       <div class="rr-section">
-        <div class="rr-head-row"><h2>Upstream cards</h2><span class="tabular">{nd}</span></div>
+        <div class="rr-head-row"><h2>{upstream_heading}</h2><span class="tabular">{nd}</span></div>
         {upstream_html}
       </div>
       <div class="rr-section">
         <div class="rr-head-row"><h2>Cited sources &amp; excerpts</h2><span class="tabular">{ns}</span></div>
         {sources_html}
       </div>
-      <div class="rr-section">
-        <div class="rr-head-row"><h2>Used by (staled on edit)</h2><span class="tabular">{nu}</span></div>
-        {downstream_html}
-      </div>
+      {downstream_section}
+      {pruned_section}
       {link_premise_section}
     </div>
     <div class="rr-panel" data-rr-panel="notation">
@@ -2140,7 +2459,6 @@ pub fn render_claim_panes(
         nc = doc.frontmatter.checks.len(),
         nd = doc.frontmatter.deps.len(),
         ns = doc.frontmatter.sources.len(),
-        nu = downstream_count,
     );
 
     ClaimPanes {

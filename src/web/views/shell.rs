@@ -45,6 +45,7 @@ pub fn card_kind_code(kind: CardKind) -> &'static str {
         CardKind::Claim => "CLAIM",
         CardKind::Definition => "DEF",
         CardKind::Example => "EX",
+        CardKind::DeadEnd => "DEAD",
     }
 }
 
@@ -273,6 +274,8 @@ const SOFT_NAV_SCRIPT: &str = r##"
           });
           if (activeCard) {
             activeCard.classList.add("active");
+            var deadDetails = activeCard.closest ? activeCard.closest("details.wb-dead-details") : null;
+            if (deadDetails) deadDetails.open = true;
             if (!preserveScroll) {
               try { activeCard.scrollIntoView({ block: "nearest" }); } catch (_) {}
             }
@@ -1557,7 +1560,6 @@ pub fn page_shell(
         <nav class="nav" aria-label="Main navigation">
           <a href="/t/{slug_esc}" class="{wb_cls}">Workbench</a>
           <a href="/t/{slug_esc}/graph" class="{gr_cls}">Board</a>
-          <a href="/t/{slug_esc}/routes" class="{rt_cls}">Routes</a>
           <a href="/t/{slug_esc}/ledger" class="{led_cls}">Conventions</a>
           <a href="/library" class="{lib_cls}">Library</a>
           {sync_nav}
@@ -1593,7 +1595,6 @@ pub fn page_shell(
             ""
         },
         gr_cls = if active_tab == "graph" { "active" } else { "" },
-        rt_cls = if active_tab == "routes" { "active" } else { "" },
         led_cls = if active_tab == "ledger" { "active" } else { "" },
         lib_cls = if active_tab == "library" {
             "active"
@@ -1667,7 +1668,9 @@ pub(super) fn render_left_rail(
             .enumerate()
             .filter_map(|(idx, item)| {
                 let doc = td.claims.get(&item.card)?;
-                if !show_inactive && doc.frontmatter.lifecycle != Lifecycle::Active {
+                if doc.frontmatter.kind == CardKind::DeadEnd
+                    || (!show_inactive && doc.frontmatter.lifecycle != Lifecycle::Active)
+                {
                     return None;
                 }
                 Some((item.card.clone(), Some(idx + 1)))
@@ -1677,7 +1680,9 @@ pub(super) fn render_left_rail(
         td.claims
             .iter()
             .filter_map(|(id, doc)| {
-                if !show_inactive && doc.frontmatter.lifecycle != Lifecycle::Active {
+                if doc.frontmatter.kind == CardKind::DeadEnd
+                    || (!show_inactive && doc.frontmatter.lifecycle != Lifecycle::Active)
+                {
                     return None;
                 }
                 let st = &eval.states[id];
@@ -1703,6 +1708,20 @@ pub(super) fn render_left_rail(
             })
             .collect()
     };
+
+    let dead_ids: Vec<&String> = td
+        .claims
+        .iter()
+        .filter_map(|(id, doc)| {
+            if doc.frontmatter.kind != CardKind::DeadEnd {
+                return None;
+            }
+            if !show_inactive && doc.frontmatter.lifecycle != Lifecycle::Active {
+                return None;
+            }
+            Some(id)
+        })
+        .collect();
 
     // Precompute frontier rank map so active frontier rank shows consistently in All view too
     let frontier_rank_map: BTreeMap<String, usize> = frontier_items
@@ -1812,11 +1831,89 @@ pub(super) fn render_left_rail(
     <option value="claim">claim</option>
     <option value="definition">def</option>
     <option value="example">ex</option>
+    <option value="dead_end">dead</option>
   </select>
   <input type="text" name="title" placeholder="New card title..." required />
   <button type="submit">+</button>
 </form>"#,
             csrf = escape_html(csrf_token)
+        )
+    };
+
+    let dead_section_html = if dead_ids.is_empty() {
+        String::new()
+    } else {
+        let active_is_dead =
+            active_claim.is_some_and(|ac| dead_ids.iter().any(|id| id.as_str() == ac));
+        let open_attr = if active_is_dead { " open" } else { "" };
+        let mut dead_items = String::new();
+        for id in &dead_ids {
+            let Some(doc) = td.claims.get(*id) else {
+                continue;
+            };
+            let st = &eval.states[*id];
+            let is_act = active_claim == Some(id.as_str());
+            let act_cls = if is_act { " active" } else { "" };
+            let dead_href = if mode.is_static_export() {
+                format!("/t/{slug}/c/{cid}", cid = escape_html(id))
+            } else {
+                format!(
+                    "/t/{slug}/c/{cid}?filter={f}{inact_q}",
+                    cid = escape_html(id),
+                    f = escape_html(filter)
+                )
+            };
+            let card_key_esc = escape_html(&format!("{}/{id}", td.slug));
+            let glyph = crate::graph::card_status_glyph(st);
+            let cx_chip = if !glyph.quiet_code.is_empty() {
+                format!(
+                    r#"<span class="mono t-mute dead-cx-tag">{}</span>"#,
+                    escape_html(glyph.quiet_code)
+                )
+            } else {
+                String::new()
+            };
+            let rel_hint = if !doc.frontmatter.targets.is_empty() {
+                let first = &doc.frontmatter.targets[0];
+                if doc.frontmatter.targets.len() > 1 {
+                    format!("× {first} +{}", doc.frontmatter.targets.len() - 1)
+                } else {
+                    format!("× {first}")
+                }
+            } else if !doc.frontmatter.deps.is_empty() {
+                let first = &doc.frontmatter.deps[0];
+                if doc.frontmatter.deps.len() > 1 {
+                    format!("↘ {first} +{}", doc.frontmatter.deps.len() - 1)
+                } else {
+                    format!("↘ {first}")
+                }
+            } else {
+                "thread-wide".to_string()
+            };
+            dead_items.push_str(&format!(
+                r#"<a href="{dead_href}" class="scard scard-dead st-mute{act_cls}" data-card-key="{card_key_esc}" data-static-tone="st-mute" title="{title_esc} — {state_lbl}">
+  <div class="slot-top">
+    <span class="slot-top-left"><span class="c-kind is-dead">DEAD</span>{cx_chip}</span>
+    <span class="mono t-sub dead-rel-hint">{rel_esc}</span>
+  </div>
+  <div class="slot-title-2">{title_esc}</div>
+</a>"#,
+                rel_esc = escape_html(&rel_hint),
+                title_esc = escape_html(&doc.frontmatter.title),
+                state_lbl = escape_html(&st.label),
+            ));
+        }
+        format!(
+            r#"<div class="rail-section wb-dead-section">
+    <details class="wb-dead-details"{open_attr}>
+      <summary class="rail-head wb-dead-summary">
+        <span>Dead ends ({n})</span>
+        <span class="wb-dead-chev" aria-hidden="true">&#x25B8;</span>
+      </summary>
+      <div class="rail-list wb-dead-list">{dead_items}</div>
+    </details>
+  </div>"#,
+            n = dead_ids.len(),
         )
     };
 
@@ -1979,11 +2076,13 @@ pub(super) fn render_left_rail(
     <div class="rail-list">{claim_items}</div>
     {new_claim_form}
   </div>
+  {dead_section_html}
   <div class="rail-section" style="border-bottom:0">
     <div class="rail-head"><span>Notes &amp; scratch</span></div>
     <div class="rail-list">{note_items}</div>
     {new_note_form}
   </div>
+  <script>(function(){{var a=document.querySelector('.left-rail a.scard.active');if(a&&a.scrollIntoView)try{{a.scrollIntoView({{block:'nearest'}});}}catch(_){{}}}})();</script>
   {live_rail_script}
 </aside>"#,
         card_cnt = ordered_ids.len(),

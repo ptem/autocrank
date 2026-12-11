@@ -22,11 +22,20 @@ pub struct ThreadData {
 }
 
 impl ThreadData {
-    /// Preferred landing card for workbench/static index pages: first active card, else first card.
+    /// Preferred landing card for workbench/static index pages: first active non-dead-end card,
+    /// falling back to any active card, then any card.
     pub fn default_card_id(&self) -> Option<&str> {
         self.claims
             .iter()
-            .find(|(_, d)| d.frontmatter.lifecycle == Lifecycle::Active)
+            .find(|(_, d)| {
+                d.frontmatter.lifecycle == Lifecycle::Active
+                    && d.frontmatter.kind != CardKind::DeadEnd
+            })
+            .or_else(|| {
+                self.claims
+                    .iter()
+                    .find(|(_, d)| d.frontmatter.lifecycle == Lifecycle::Active)
+            })
             .or_else(|| self.claims.iter().next())
             .map(|(id, _)| id.as_str())
     }
@@ -225,10 +234,11 @@ pub fn split_body_sections(body: &str) -> (String, String, String) {
 
     for line in body.lines() {
         if !fence.step(line) {
-            if match_h2_keyword(line, &["statement", "definition", "example"]).is_some() {
+            if match_h2_keyword(line, &["statement", "definition", "example", "approach"]).is_some()
+            {
                 cur = Sec::Statement;
                 continue;
-            } else if match_h2_keyword(line, &["proof"]).is_some() {
+            } else if match_h2_keyword(line, &["proof", "obstruction"]).is_some() {
                 cur = Sec::Proof;
                 continue;
             } else if match_h2_keyword(line, &["notes"]).is_some() {
@@ -650,6 +660,96 @@ impl Workspace {
             for (k, cv) in &td.conventions.symbols {
                 let shadows = self.conventions.symbols.contains_key(k);
                 out.insert(k.clone(), (cv, false, shadows));
+            }
+        }
+        out
+    }
+
+    /// Return all active `dead_end` cards across the workspace whose `targets` list explicitly
+    /// targets `(thread, card_id)`.
+    pub fn dead_ends_targeting(&self, thread: &str, card_id: &str) -> Vec<(&str, &str, &ClaimDoc)> {
+        let mut out = Vec::new();
+        for (tslug, td) in &self.threads {
+            for (cid, doc) in &td.claims {
+                if doc.frontmatter.kind != CardKind::DeadEnd
+                    || doc.frontmatter.lifecycle != Lifecycle::Active
+                {
+                    continue;
+                }
+                let hits = doc
+                    .frontmatter
+                    .targets
+                    .iter()
+                    .any(|raw| crate::merkle::parse_card_ref(tslug, raw) == (thread, card_id));
+                if hits {
+                    out.push((tslug.as_str(), cid.as_str(), doc));
+                }
+            }
+        }
+        out
+    }
+
+    /// Return active `dead_end` cards relevant to proving `(thread, card_id)`:
+    /// all `dead_end` cards explicitly targeting `(thread, card_id)` plus any thread-wide
+    /// `dead_end` cards in `thread` whose `targets` list is empty.
+    pub fn dead_ends_for_prompt(
+        &self,
+        thread: &str,
+        card_id: &str,
+    ) -> Vec<(&str, &str, &ClaimDoc)> {
+        let mut out = Vec::new();
+        for (tslug, td) in &self.threads {
+            for (cid, doc) in &td.claims {
+                if doc.frontmatter.kind != CardKind::DeadEnd
+                    || doc.frontmatter.lifecycle != Lifecycle::Active
+                {
+                    continue;
+                }
+                if tslug == thread && cid == card_id {
+                    continue;
+                }
+                let explicit = doc
+                    .frontmatter
+                    .targets
+                    .iter()
+                    .any(|raw| crate::merkle::parse_card_ref(tslug, raw) == (thread, card_id));
+                let thread_wide = tslug == thread && doc.frontmatter.targets.is_empty();
+                if explicit || thread_wide {
+                    out.push((tslug.as_str(), cid.as_str(), doc));
+                }
+            }
+        }
+        out
+    }
+
+    /// Return active `dead_end` cards that branched out from `(thread, card_id)` via `deps`
+    /// (excluding cards already listed under `targets` for `(thread, card_id)`).
+    pub fn dead_ends_branching_from(
+        &self,
+        thread: &str,
+        card_id: &str,
+    ) -> Vec<(&str, &str, &ClaimDoc)> {
+        let mut out = Vec::new();
+        for (tslug, td) in &self.threads {
+            for (cid, doc) in &td.claims {
+                if doc.frontmatter.kind != CardKind::DeadEnd
+                    || doc.frontmatter.lifecycle != Lifecycle::Active
+                {
+                    continue;
+                }
+                let from_dep = doc
+                    .frontmatter
+                    .deps
+                    .iter()
+                    .any(|raw| crate::merkle::parse_card_ref(tslug, raw) == (thread, card_id));
+                let also_target = doc
+                    .frontmatter
+                    .targets
+                    .iter()
+                    .any(|raw| crate::merkle::parse_card_ref(tslug, raw) == (thread, card_id));
+                if from_dep && !also_target {
+                    out.push((tslug.as_str(), cid.as_str(), doc));
+                }
             }
         }
         out
@@ -1082,14 +1182,6 @@ pub fn create_thread(
     )?;
 
     fs::write(
-        tdir.join("routes.toml"),
-        "# Thread route board & dead-end log (outside the claim Merkle hash).\n\
-         # status: active | parked | dead_end | succeeded\n\
-         # Entries here are auto-injected into scout/falsify/develop prompts so failed paths are not re-walked.\n\n\
-         [routes]\n",
-    )?;
-
-    fs::write(
         tdir.join("notes").join("scratch.md"),
         format!(
             "# Scratch & ideas ({slug})\n\n\
@@ -1173,9 +1265,127 @@ pub fn create_card(
              Observations, parameter regimes, and follow-up experiments.\n\
              Edits under `## Notes` do not invalidate the Merkle hash.\n"
         ),
+        CardKind::DeadEnd => format!(
+            "+++\n\
+             title = {title:?}\n\
+             kind = \"dead_end\"\n\
+             lifecycle = \"active\"\n\
+             deps = []\n\
+             targets = []\n\
+             conventions = []\n\
+             sources = []\n\
+             checks = []\n\
+             +++\n\n\
+             ## Approach\n\n\
+             Describe the strategy, reduction, or conjecture branch attempted here.\n\n\
+             ## Obstruction\n\n\
+             Record the concrete obstruction, gap, or counterexample explaining why this path failed.\n\n\
+             ## Notes\n\n\
+             Working notes, failed parameter checks, or references. Hidden from blind referees.\n"
+        ),
     };
     fs::write(&path, content)?;
     Ok(path)
+}
+
+/// Create a populated `kind = "dead_end"` card with approach, obstruction, optional `revisit_when`,
+/// premise `deps` (branched from), and `targets` (claims attacked). Returns `(slug, path)`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_dead_end_card(
+    root: &Path,
+    thread: &str,
+    title: &str,
+    approach: &str,
+    obstruction: &str,
+    revisit_when: Option<&str>,
+    deps: Vec<String>,
+    targets: Vec<String>,
+    explicit_slug: Option<&str>,
+) -> Result<(String, PathBuf)> {
+    if !is_valid_slug(thread) {
+        bail!("invalid thread slug `{thread}`");
+    }
+    let tdir = root.join("threads").join(thread);
+    if !tdir.join("thread.toml").is_file() {
+        bail!("unknown thread `{thread}`");
+    }
+    let cards_dir = tdir.join("cards");
+    fs::create_dir_all(&cards_dir)?;
+    let slug = match explicit_slug {
+        Some(s) if !s.trim().is_empty() => {
+            let trimmed = s.trim();
+            if !is_valid_slug(trimmed) {
+                bail!("invalid card slug `{trimmed}`");
+            }
+            if cards_dir.join(format!("{trimmed}.md")).exists() {
+                bail!("card `{thread}/{trimmed}` already exists");
+            }
+            trimmed.to_string()
+        }
+        _ => unique_slug_in(&cards_dir, &slugify(title), ".md"),
+    };
+
+    let clean_refs = |vals: Vec<String>| -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for raw in vals {
+            let v = raw.trim();
+            if v.is_empty() {
+                continue;
+            }
+            let (rt, rc) = crate::merkle::parse_card_ref(thread, v);
+            if !is_valid_slug(rt) || !is_valid_slug(rc) {
+                bail!("invalid card reference `{v}`");
+            }
+            if rt == thread && rc == slug {
+                continue;
+            }
+            let norm = if rt == thread {
+                rc.to_string()
+            } else {
+                format!("{rt}/{rc}")
+            };
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+        Ok(out)
+    };
+
+    let fm = ClaimFrontmatter {
+        title: title.trim().to_string(),
+        kind: CardKind::DeadEnd,
+        lifecycle: Lifecycle::Active,
+        superseded_by: None,
+        deps: clean_refs(deps)?,
+        targets: clean_refs(targets)?,
+        revisit_when: revisit_when
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        conventions: Vec::new(),
+        sources: Vec::new(),
+        audited_excerpt: None,
+        proof_file: None,
+        pdf_file: None,
+        checks: Vec::new(),
+    };
+    let app_txt = if approach.trim().is_empty() {
+        "Describe the strategy or branch attempted here."
+    } else {
+        approach.trim()
+    };
+    let obs_txt = if obstruction.trim().is_empty() {
+        "Record the concrete obstruction or counterexample here."
+    } else {
+        obstruction.trim()
+    };
+    let content = format!(
+        "+++\n{}+++\n\n## Approach\n\n{app_txt}\n\n## Obstruction\n\n{obs_txt}\n\n## Notes\n\n",
+        toml::to_string_pretty(&fm)?
+    );
+    let path = cards_dir.join(format!("{slug}.md"));
+    fs::write(&path, content)?;
+    Ok((slug, path))
 }
 
 /// Create a card from just a title, auto-deriving a unique slug. Returns `(slug, path)`.
@@ -1258,20 +1468,28 @@ pub fn update_claim_link(
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let (mut fm, body) = split_frontmatter(&raw)?;
     let (list, norm_val) = match field {
-        "deps" => {
+        "deps" | "targets" => {
+            if add && field == "targets" && fm.kind != CardKind::DeadEnd {
+                bail!("`targets` can only be added on `kind = \"dead_end\"` cards");
+            }
             let (dep_t, dep_c) = crate::merkle::parse_card_ref(thread, val);
             if add && dep_t == thread && dep_c == claim {
-                bail!("card cannot depend on itself");
+                bail!("card cannot reference itself in `{field}`");
             }
             if add && (!is_valid_slug(dep_t) || !is_valid_slug(dep_c)) {
-                bail!("invalid dependency reference `{val}`");
+                bail!("invalid card reference `{val}`");
             }
             let norm = if dep_t == thread {
                 dep_c.to_string()
             } else {
                 format!("{dep_t}/{dep_c}")
             };
-            (&mut fm.deps, norm)
+            let target_vec = if field == "deps" {
+                &mut fm.deps
+            } else {
+                &mut fm.targets
+            };
+            (target_vec, norm)
         }
         "sources" => {
             if add
@@ -1288,7 +1506,7 @@ pub fn update_claim_link(
         _ => bail!("unsupported link field `{field}`"),
     };
     if add {
-        if field == "deps" {
+        if field == "deps" || field == "targets" {
             let target_ref = crate::merkle::parse_card_ref(thread, &norm_val);
             if !list
                 .iter()
@@ -1299,7 +1517,7 @@ pub fn update_claim_link(
         } else if !list.iter().any(|x| x == &norm_val) {
             list.push(norm_val);
         }
-    } else if field == "deps" {
+    } else if field == "deps" || field == "targets" {
         let target_ref = crate::merkle::parse_card_ref(thread, val);
         list.retain(|x| crate::merkle::parse_card_ref(thread, x) != target_ref);
     } else {
@@ -1855,11 +2073,18 @@ fn canonical_primary_heading(kind: CardKind) -> &'static str {
         CardKind::Claim => "Statement",
         CardKind::Definition => "Definition",
         CardKind::Example => "Example",
+        CardKind::DeadEnd => "Approach",
     }
+}
+
+fn is_starter_obstruction_placeholder(obs: &str) -> bool {
+    let t = obs.trim().to_ascii_lowercase();
+    t.is_empty() || t.starts_with("record the concrete obstruction")
 }
 
 fn rewrite_body_for_kind_change(
     body: &str,
+    old_kind: CardKind,
     new_kind: CardKind,
     strip_starter_proof: bool,
 ) -> String {
@@ -1867,9 +2092,18 @@ fn rewrite_body_for_kind_change(
     let mut fence = FenceState::default();
     let mut replaced_primary = false;
     let mut has_proof_heading = false;
+    let mut has_obstruction_heading = false;
     let mut skipping_starter_proof = false;
+    let mut capturing_obstruction = false;
+    let mut captured_obstruction: Vec<String> = Vec::new();
+    let mut capturing_proof = false;
+    let mut captured_proof: Vec<String> = Vec::new();
     let mut lines_out: Vec<String> = Vec::new();
     let mut first_notes_idx: Option<usize> = None;
+
+    let archive_obstruction = old_kind == CardKind::DeadEnd && new_kind != CardKind::DeadEnd;
+    let archive_proof =
+        old_kind == CardKind::Claim && new_kind == CardKind::DeadEnd && !strip_starter_proof;
 
     for raw_line in body.split_inclusive('\n') {
         let (line_no_nl, nl) = match raw_line.strip_suffix('\n') {
@@ -1885,11 +2119,29 @@ fn rewrite_body_for_kind_change(
                 continue;
             }
         }
+        if capturing_obstruction {
+            if !in_fence && line_no_nl.trim_start().starts_with("## ") {
+                capturing_obstruction = false;
+            } else {
+                captured_obstruction.push(raw_line.to_string());
+                continue;
+            }
+        }
+        if capturing_proof {
+            if !in_fence && line_no_nl.trim_start().starts_with("## ") {
+                capturing_proof = false;
+            } else {
+                captured_proof.push(raw_line.to_string());
+                continue;
+            }
+        }
 
         if !in_fence {
             if !replaced_primary
-                && let Some((prefix, _kw, suffix)) =
-                    match_h2_keyword(line_no_nl, &["statement", "definition", "example"])
+                && let Some((prefix, _kw, suffix)) = match_h2_keyword(
+                    line_no_nl,
+                    &["statement", "definition", "example", "approach"],
+                )
             {
                 replaced_primary = true;
                 lines_out.push(format!("{prefix}{target_kw}{suffix}{nl}"));
@@ -1900,7 +2152,17 @@ fn rewrite_body_for_kind_change(
                     skipping_starter_proof = true;
                     continue;
                 }
+                if archive_proof {
+                    capturing_proof = true;
+                    continue;
+                }
                 has_proof_heading = true;
+            } else if match_h2_keyword(line_no_nl, &["obstruction"]).is_some() {
+                if archive_obstruction {
+                    capturing_obstruction = true;
+                    continue;
+                }
+                has_obstruction_heading = true;
             } else if first_notes_idx.is_none()
                 && match_h2_keyword(line_no_nl, &["notes"]).is_some()
             {
@@ -1911,16 +2173,24 @@ fn rewrite_body_for_kind_change(
         lines_out.push(raw_line.to_string());
     }
 
-    if new_kind == CardKind::Claim && !has_proof_heading {
-        let proof_block = "## Proof\n\nWrite the proof here.\n\n".to_string();
+    // Ensure `## Proof` when converting to Claim, or `## Obstruction` when converting to DeadEnd
+    let needed_section = if new_kind == CardKind::Claim && !has_proof_heading {
+        Some("## Proof\n\nWrite the proof here.\n\n")
+    } else if new_kind == CardKind::DeadEnd && !has_obstruction_heading {
+        Some("## Obstruction\n\nRecord the concrete obstruction or counterexample here.\n\n")
+    } else {
+        None
+    };
+
+    if let Some(sec_block) = needed_section {
         if let Some(idx) = first_notes_idx {
             let needs_leading_blank = idx > 0
                 && !lines_out[idx - 1].trim().is_empty()
                 && !lines_out[idx - 1].ends_with("\n\n");
             if needs_leading_blank {
-                lines_out.insert(idx, format!("\n{proof_block}"));
+                lines_out.insert(idx, format!("\n{sec_block}"));
             } else {
-                lines_out.insert(idx, proof_block);
+                lines_out.insert(idx, sec_block.to_string());
             }
         } else {
             let mut joined = lines_out.concat();
@@ -1930,12 +2200,77 @@ fn rewrite_body_for_kind_change(
             if !joined.is_empty() && !joined.ends_with("\n\n") {
                 joined.push('\n');
             }
-            joined.push_str("## Proof\n\nWrite the proof here.\n");
-            return joined;
+            joined.push_str(sec_block.trim_end_matches('\n'));
+            joined.push('\n');
+            lines_out = vec![joined];
         }
     }
 
-    lines_out.concat()
+    let mut archived_blocks: Vec<(&'static str, String)> = Vec::new();
+    let obs_text = captured_obstruction.concat();
+    if archive_obstruction && !is_starter_obstruction_placeholder(&obs_text) {
+        archived_blocks.push((
+            "Prior obstruction",
+            demote_h2_outside_fences(obs_text.trim()),
+        ));
+    }
+    let proof_text = captured_proof.concat();
+    if archive_proof && !is_starter_proof_placeholder(&proof_text) {
+        archived_blocks.push((
+            "Prior proof draft",
+            demote_h2_outside_fences(proof_text.trim()),
+        ));
+    }
+
+    let mut out = lines_out.concat();
+    if !archived_blocks.is_empty() {
+        let mut snippet = String::new();
+        for (heading, content) in archived_blocks {
+            snippet.push_str(&format!("### {heading}\n\n{content}\n\n"));
+        }
+        // Place archived notes inside `## Notes` (before any subsequent non-Notes `## ` section).
+        let mut f = FenceState::default();
+        let mut in_notes = false;
+        let mut insert_byte: Option<usize> = None;
+        let mut saw_notes = false;
+        let mut offset = 0usize;
+        for raw_line in out.split_inclusive('\n') {
+            let line_no_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+            let fenced = f.step(line_no_nl);
+            if !fenced {
+                if !saw_notes && match_h2_keyword(line_no_nl, &["notes"]).is_some() {
+                    saw_notes = true;
+                    in_notes = true;
+                } else if in_notes && line_no_nl.trim_start().starts_with("## ") {
+                    insert_byte = Some(offset);
+                    break;
+                }
+            }
+            offset += raw_line.len();
+        }
+        if let Some(pos) = insert_byte {
+            let prefix_needs_blank = !out[..pos].ends_with("\n\n");
+            let ins = if prefix_needs_blank {
+                format!("\n{snippet}")
+            } else {
+                snippet
+            };
+            out.insert_str(pos, &ins);
+        } else {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            if !saw_notes {
+                out.push_str("\n## Notes\n\n");
+            } else if !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            out.push_str(snippet.trim_end_matches('\n'));
+            out.push('\n');
+        }
+    }
+
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -2018,7 +2353,7 @@ pub fn set_card_kind(
 
     let (mut fm, body) = split_frontmatter(&raw)?;
     fm.kind = new_kind;
-    let new_body = rewrite_body_for_kind_change(&body, new_kind, strip_starter_proof);
+    let new_body = rewrite_body_for_kind_change(&body, old_kind, new_kind, strip_starter_proof);
     let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, new_body);
     fs::write(&path, updated)?;
     Ok(SetCardKindOutcome {
@@ -2026,6 +2361,92 @@ pub fn set_card_kind(
         new_kind,
         changed: true,
     })
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct MigrateRoutesOutcome {
+    pub dead_end_cards_created: Vec<String>,
+    pub scratch_notes_migrated: usize,
+    pub routes_files_removed: usize,
+}
+
+/// Migrate legacy `threads/<slug>/routes.toml` registries into second-class `kind = "dead_end"`
+/// cards (`dead_end`/`parked`) and `notes/scratch.md` strategy notes (`active`/`succeeded`), then
+/// remove the migrated `routes.toml` files.
+pub fn migrate_routes(root: &Path) -> Result<MigrateRoutesOutcome> {
+    let ws = Workspace::load(root)?;
+    let mut out = MigrateRoutesOutcome::default();
+
+    for (slug, td) in &ws.threads {
+        let rpath = root.join("threads").join(slug).join("routes.toml");
+        if !rpath.is_file() {
+            continue;
+        }
+        let mut scratch_entries: Vec<String> = Vec::new();
+        for (rid, r) in &td.routes.routes {
+            match r.status {
+                RouteStatus::DeadEnd | RouteStatus::Parked => {
+                    let cards_dir = root.join("threads").join(slug).join("cards");
+                    let desired = if rid.starts_with("dead-") {
+                        rid.clone()
+                    } else {
+                        format!("dead-{rid}")
+                    };
+                    let card_slug = unique_slug_in(&cards_dir, &desired, ".md");
+                    let (created_slug, _) = create_dead_end_card(
+                        root,
+                        slug,
+                        &r.title,
+                        &r.summary,
+                        &r.obstacle,
+                        if r.revisit_when.trim().is_empty() {
+                            None
+                        } else {
+                            Some(r.revisit_when.as_str())
+                        },
+                        Vec::new(),
+                        r.claims.clone(),
+                        Some(&card_slug),
+                    )?;
+                    out.dead_end_cards_created
+                        .push(format!("{slug}/{created_slug}"));
+                }
+                RouteStatus::Active | RouteStatus::Succeeded => {
+                    let tag = r.status.label();
+                    let mut entry = format!("- **{}** (`{tag}`)", r.title.trim());
+                    if !r.summary.trim().is_empty() {
+                        entry.push_str(&format!(": {}", r.summary.trim()));
+                    }
+                    if !r.claims.is_empty() {
+                        entry.push_str(&format!(" (claims: `{}`)", r.claims.join("`, `")));
+                    }
+                    scratch_entries.push(entry);
+                }
+            }
+        }
+        if !scratch_entries.is_empty() {
+            let scratch_path = root
+                .join("threads")
+                .join(slug)
+                .join("notes")
+                .join("scratch.md");
+            let mut cur = fs::read_to_string(&scratch_path).unwrap_or_default();
+            if !cur.is_empty() && !cur.ends_with('\n') {
+                cur.push('\n');
+            }
+            cur.push_str("\n## Migrated strategy notes (from routes.toml)\n\n");
+            for line in &scratch_entries {
+                cur.push_str(line);
+                cur.push('\n');
+            }
+            fs::write(&scratch_path, cur)?;
+            out.scratch_notes_migrated += scratch_entries.len();
+        }
+        fs::remove_file(&rpath)?;
+        out.routes_files_removed += 1;
+    }
+
+    Ok(out)
 }
 
 pub(crate) fn demote_h2_outside_fences(raw: &str) -> String {
@@ -2190,6 +2611,8 @@ pub fn create_card_from_excerpt(
         lifecycle: Lifecycle::Active,
         superseded_by: None,
         deps: Vec::new(),
+        targets: Vec::new(),
+        revisit_when: None,
         conventions: conventions.clone(),
         sources: sources.clone(),
         audited_excerpt: Some(canonical_ae.clone()),
@@ -2346,14 +2769,20 @@ pub fn render_thread_context(
         let stmt_heading = match doc.frontmatter.kind {
             CardKind::Definition => "Definition",
             CardKind::Example => "Example",
+            CardKind::DeadEnd => "Approach",
             CardKind::Claim => "Statement",
+        };
+        let sec_heading = if doc.frontmatter.kind == CardKind::DeadEnd {
+            "Obstruction"
+        } else {
+            "Proof"
         };
         out.push_str(&format!(
             "\n### {stmt_heading}\n{}\n",
             doc.statement_section
         ));
         if !doc.proof_section.trim().is_empty() {
-            out.push_str(&format!("\n### Proof\n{}\n", doc.proof_section));
+            out.push_str(&format!("\n### {sec_heading}\n{}\n", doc.proof_section));
         }
         let (_, _, notes_sec) = split_body_sections(&doc.body);
         if !notes_sec.is_empty() {

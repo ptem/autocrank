@@ -17,9 +17,9 @@ use crate::web::{
     snapshot_active_referee_details, snapshot_active_referees, verify_mutation,
 };
 use crate::workspace::{
-    Workspace, create_card_from_title, create_thread, is_valid_slug, lock_card_statement,
-    set_card_kind, set_claim_lifecycle, slugify, split_frontmatter, unique_slug_in,
-    update_claim_link,
+    Workspace, create_card_from_title, create_dead_end_card, create_thread, is_valid_slug,
+    lock_card_statement, set_card_kind, set_claim_lifecycle, slugify, split_frontmatter,
+    unique_slug_in, update_claim_link,
 };
 use axum::{
     Form,
@@ -753,11 +753,23 @@ pub async fn set_card_kind_handler(
     let _guard = state.evidence_lock.lock().await;
     match set_card_kind(&state.root, &thread, &claim, new_kind, force) {
         Ok(out) => {
-            let msg = if out.changed {
+            let mut msg = if out.changed {
                 format!("Kind updated: {} -> {}", out.old_kind, out.new_kind)
             } else {
                 format!("Kind unchanged ({})", out.new_kind)
             };
+            if out.changed
+                && out.new_kind == CardKind::DeadEnd
+                && let Ok(ws_after) = Workspace::load(&state.root)
+            {
+                let dep_cnt = crate::graph::count_direct_card_uses(&ws_after, &thread, &claim);
+                if dep_cnt > 0 {
+                    msg.push_str(&format!(
+                        " ({dep_cnt} active downstream card{} now blocked on this DEAD card)",
+                        if dep_cnt == 1 { "" } else { "s" }
+                    ));
+                }
+            }
             let msg_enc = crate::web::percent_encode_query(&msg);
             Redirect::to(&format!("/t/{thread}/c/{claim}?msg={msg_enc}")).into_response()
         }
@@ -806,6 +818,71 @@ pub async fn new_claim_handler(
         form.slug.as_deref(),
     ) {
         Ok((slug, _)) => Redirect::to(&format!("/t/{thread}/c/{slug}")).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NewDeadEndForm {
+    csrf: String,
+    title: String,
+    #[serde(default)]
+    source_card: String,
+    #[serde(default)]
+    relation: String,
+    #[serde(default)]
+    approach: String,
+    #[serde(default)]
+    obstruction: String,
+    #[serde(default)]
+    revisit_when: String,
+}
+
+pub async fn new_dead_end_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<NewDeadEndForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
+    let title = form.title.trim();
+    if title.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Dead-end title cannot be empty").into_response();
+    }
+    let src = form.source_card.trim();
+    let mut deps = Vec::new();
+    let mut targets = Vec::new();
+    if !src.is_empty() {
+        if !is_valid_slug(src) {
+            return (StatusCode::BAD_REQUEST, "Invalid source card slug").into_response();
+        }
+        match form.relation.trim() {
+            "dep" => deps.push(src.to_string()),
+            "thread" => {}
+            _ => targets.push(src.to_string()),
+        }
+    }
+    let rev = form.revisit_when.trim();
+    let revisit_opt = if rev.is_empty() { None } else { Some(rev) };
+    match create_dead_end_card(
+        &state.root,
+        &thread,
+        title,
+        form.approach.trim(),
+        form.obstruction.trim(),
+        revisit_opt,
+        deps,
+        targets,
+        None,
+    ) {
+        Ok((slug, _)) => {
+            Redirect::to(&format!("/t/{thread}/c/{slug}?msg=Dead%20end%20logged")).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }

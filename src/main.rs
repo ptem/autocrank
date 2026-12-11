@@ -46,7 +46,8 @@ use crate::library::{
     verify_all_source_excerpts,
 };
 use crate::manuscript::{
-    ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks, verify_manuscript,
+    ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_in_thread,
+    verify_manuscript,
 };
 use crate::merkle::{
     compute_next_frontier, compute_signoff_queue, evaluate_workspace, sha256_file,
@@ -63,10 +64,10 @@ use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
     InitOptions, Workspace, add_convention, add_route, add_shared_convention,
-    create_card_from_excerpt, create_card_from_title, create_thread, detect_default_drivers,
-    find_executable, init_workspace_with_options, is_valid_slug, lock_card_statement,
-    parse_claim_file, render_thread_context, set_card_kind, set_claim_lifecycle, slugify,
-    unique_slug_in, update_claim_link, update_route,
+    create_card_from_excerpt, create_card_from_title, create_dead_end_card, create_thread,
+    detect_default_drivers, find_executable, init_workspace_with_options, is_valid_slug,
+    lock_card_statement, migrate_routes, parse_claim_file, render_thread_context, set_card_kind,
+    set_claim_lifecycle, slugify, unique_slug_in, update_claim_link, update_route,
 };
 
 #[derive(Parser)]
@@ -143,17 +144,34 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ModeArg::Hybrid)]
         mode: ModeArg,
     },
-    /// Create a new card (claim, definition, or example) inside a thread
+    /// Create a new card (claim, definition, example, or dead_end) inside a thread
     #[command(alias = "new-claim")]
     NewCard {
         thread: String,
         title: String,
-        /// Card role: claim | definition | example
+        /// Card role: claim | definition | example | dead_end
         #[arg(long, default_value = "claim")]
         kind: String,
         #[arg(long)]
         slug: Option<String>,
+        /// Upstream premise card(s) this card depends on / branches from (repeatable)
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+        /// Claim slug(s) attacked by a dead_end card (repeatable; empty = thread-wide)
+        #[arg(long = "target")]
+        targets: Vec<String>,
+        /// Initial `## Approach` text (for `--kind dead_end`)
+        #[arg(long)]
+        approach: Option<String>,
+        /// Initial `## Obstruction` text (for `--kind dead_end`)
+        #[arg(long)]
+        obstruction: Option<String>,
+        /// Optional revisit condition (for `--kind dead_end`)
+        #[arg(long)]
+        revisit_when: Option<String>,
     },
+    /// Migrate legacy `threads/<slug>/routes.toml` files into `DEAD` cards and `notes/scratch.md`
+    MigrateRoutes,
     /// Cryptographically re-stamp legacy `.evidence/` receipts and backfill `.evidence/_excerpts/` receipts
     MigrateHashes,
     /// Lock (or --unlock) a card's canonical statement hash inside CLI-owned `.evidence/`
@@ -242,12 +260,15 @@ enum Commands {
         /// Optional card slug or unique title substring
         claim: Option<String>,
     },
-    /// Link or unlink upstream cards, sources/excerpts, or conventions on a card
+    /// Link or unlink upstream cards, dead-end targets, sources/excerpts, or conventions on a card
     Link {
         thread: String,
         claim: String,
         #[arg(long = "dep")]
         deps: Vec<String>,
+        /// Target claim slug(s) attacked by a `dead_end` card (repeatable)
+        #[arg(long = "target")]
+        targets: Vec<String>,
         #[arg(long = "source")]
         sources: Vec<String>,
         #[arg(long = "conv")]
@@ -689,11 +710,11 @@ enum ClaimAction {
         /// active | parked | superseded | abandoned
         lifecycle: String,
     },
-    /// Convert a card between `claim`, `definition`, and `example`
+    /// Convert a card between `claim`, `definition`, `example`, and `dead_end`
     SetKind {
         thread: String,
         claim: String,
-        /// claim | definition | example
+        /// claim | definition | example | dead_end
         kind: String,
         /// Allow converting a `claim` that already has an inline proof or `proof_file` (preserves text)
         #[arg(long)]
@@ -885,6 +906,11 @@ async fn main() -> Result<()> {
             title,
             kind,
             slug,
+            deps,
+            targets,
+            approach,
+            obstruction,
+            revisit_when,
         } => {
             let root = resolve_root(cli.root)?;
             let k_low = kind.trim().to_ascii_lowercase();
@@ -894,15 +920,57 @@ async fn main() -> Result<()> {
                 );
             }
             let parsed_kind = CardKind::parse(&kind).ok_or_else(|| {
-                anyhow!("invalid card kind `{kind}` (expected claim | definition | example)")
+                anyhow!(
+                    "invalid card kind `{kind}` (expected claim | definition | example | dead_end)"
+                )
             })?;
-            let (resolved_slug, p) =
-                create_card_from_title(&root, &thread, &title, parsed_kind, slug.as_deref())?;
+            let (resolved_slug, p) = if parsed_kind == CardKind::DeadEnd {
+                create_dead_end_card(
+                    &root,
+                    &thread,
+                    &title,
+                    approach.as_deref().unwrap_or(""),
+                    obstruction.as_deref().unwrap_or(""),
+                    revisit_when.as_deref(),
+                    deps,
+                    targets,
+                    slug.as_deref(),
+                )?
+            } else {
+                if !targets.is_empty()
+                    || approach.is_some()
+                    || obstruction.is_some()
+                    || revisit_when.is_some()
+                {
+                    bail!(
+                        "`--target`, `--approach`, `--obstruction`, and `--revisit-when` are only valid with `--kind dead_end`"
+                    );
+                }
+                let res =
+                    create_card_from_title(&root, &thread, &title, parsed_kind, slug.as_deref())?;
+                for d in deps {
+                    update_claim_link(&root, &thread, &res.0, "deps", &d, true)?;
+                }
+                res
+            };
             println!(
                 "Created {} card `{thread}/{resolved_slug}` at {}",
                 parsed_kind.label(),
                 p.display()
             );
+        }
+        Commands::MigrateRoutes => {
+            let root = resolve_root(cli.root)?;
+            let out = migrate_routes(&root)?;
+            println!(
+                "Migrated {} legacy routes.toml file(s): created {} DEAD card(s) and archived {} active/succeeded note(s) into scratch.md.",
+                out.routes_files_removed,
+                out.dead_end_cards_created.len(),
+                out.scratch_notes_migrated
+            );
+            for card in &out.dead_end_cards_created {
+                println!("  + {card}");
+            }
         }
         Commands::MigrateHashes => {
             let root = resolve_root(cli.root)?;
@@ -1229,6 +1297,7 @@ async fn main() -> Result<()> {
             if ids.is_empty() {
                 bail!("no checks declared on `{thread}/{claim}`");
             }
+            let is_dead_end = doc.frontmatter.kind == CardKind::DeadEnd;
             let cook_worker = std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1");
             let mut any_failed = false;
             for cid in ids {
@@ -1237,9 +1306,16 @@ async fn main() -> Result<()> {
                 } else {
                     run_bound_check(&ws, &thread, &claim, &cid).await?
                 };
+                let is_dead_cx = is_dead_end && rec.kind == CheckKind::Falsification;
+                let tag = if is_dead_cx {
+                    if !rec.passed { "CX WITNESS" } else { "NO CX" }
+                } else if rec.passed {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
                 println!(
-                    "[{}] {} ({}) exit={} {}ms hash={}{}",
-                    if rec.passed { "PASS" } else { "FAIL" },
+                    "[{tag}] {} ({}) exit={} {}ms hash={}{}",
                     rec.check_id,
                     rec.kind.label(),
                     rec.exit_code,
@@ -1257,7 +1333,7 @@ async fn main() -> Result<()> {
                 if let Some(ref sig) = rec.lean_signature {
                     println!("  Lean type:   {sig}");
                 }
-                if !rec.passed {
+                if !rec.passed && !is_dead_cx {
                     any_failed = true;
                     if !rec.stderr_tail.trim().is_empty() {
                         eprintln!("{}", rec.stderr_tail.trim());
@@ -1698,6 +1774,7 @@ async fn main() -> Result<()> {
             thread,
             claim,
             deps,
+            targets,
             sources,
             conventions,
             unlink,
@@ -1709,6 +1786,10 @@ async fn main() -> Result<()> {
                 update_claim_link(&root, &thread, &claim, "deps", &d, add)?;
                 ops += 1;
             }
+            for t in targets {
+                update_claim_link(&root, &thread, &claim, "targets", &t, add)?;
+                ops += 1;
+            }
             for s in sources {
                 update_claim_link(&root, &thread, &claim, "sources", &s, add)?;
                 ops += 1;
@@ -1718,7 +1799,7 @@ async fn main() -> Result<()> {
                 ops += 1;
             }
             if ops == 0 {
-                bail!("pass at least one of --dep, --source, or --conv");
+                bail!("pass at least one of --dep, --target, --source, or --conv");
             }
             println!(
                 "{} {ops} premise link(s) on `{thread}/{claim}`",
@@ -1863,7 +1944,9 @@ async fn main() -> Result<()> {
                 }
                 let root = resolve_root(cli.root)?;
                 let new_kind = CardKind::parse(&kind).ok_or_else(|| {
-                    anyhow!("invalid card kind `{kind}` (expected claim | definition | example)")
+                    anyhow!(
+                        "invalid card kind `{kind}` (expected claim | definition | example | dead_end)"
+                    )
                 })?;
                 if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
                     bail!("invalid thread or card slug");
@@ -2848,7 +2931,7 @@ async fn main() -> Result<()> {
                         .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
                     let abs = crate::workspace::safe_join(&td.dir, &path)?;
                     let raw = std::fs::read_to_string(&abs)?;
-                    let pre = run_manuscript_prechecks(&raw);
+                    let pre = run_manuscript_prechecks_in_thread(&raw, Some(td));
                     for b in &pre.blockers {
                         println!("[BLOCKER:{}] {}", b.code, b.message);
                     }

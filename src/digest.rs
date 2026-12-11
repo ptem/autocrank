@@ -102,6 +102,7 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
             .filter(|(id, doc)| {
                 let st = &eval.states[*id];
                 doc.frontmatter.lifecycle == Lifecycle::Active
+                    && doc.frontmatter.kind != CardKind::DeadEnd
                     && (st.statement_lock_broken
                         || st.has_failed_check
                         || st.has_blocking_taint()

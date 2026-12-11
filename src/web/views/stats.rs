@@ -127,14 +127,18 @@ fn render_advanced_sections(
             ),
         ),
         (
-            "Routes",
-            format!(
-                "{} active · {} succeeded · {} parked · {} dead ends",
-                ws_stats.routes_active,
-                ws_stats.routes_succeeded,
-                ws_stats.routes_parked,
-                ws_stats.routes_dead_end,
-            ),
+            "Dead ends",
+            if ws_stats.routes_active + ws_stats.routes_succeeded + ws_stats.routes_parked > 0 {
+                format!(
+                    "{} DEAD cards · legacy routes {} active / {} succeeded / {} parked",
+                    ws_stats.dead_ends,
+                    ws_stats.routes_active,
+                    ws_stats.routes_succeeded,
+                    ws_stats.routes_parked,
+                )
+            } else {
+                format!("{} pruned dead ends", ws_stats.routes_dead_end)
+            },
         ),
         (
             "Library provenance",
@@ -574,10 +578,17 @@ pub fn render_stats_page(
         "falsified or cycle".to_string()
     };
 
-    let cards_sub = format!(
-        "{} claims · {} defs · {} examples",
-        ws_stats.claims, ws_stats.definitions, ws_stats.examples
-    );
+    let cards_sub = if ws_stats.dead_ends > 0 {
+        format!(
+            "{} claims · {} defs · {} examples · {} dead ends",
+            ws_stats.claims, ws_stats.definitions, ws_stats.examples, ws_stats.dead_ends
+        )
+    } else {
+        format!(
+            "{} claims · {} defs · {} examples",
+            ws_stats.claims, ws_stats.definitions, ws_stats.examples
+        )
+    };
     let clean_sub = if ws_stats.claims > 0 {
         let pct = (ws_stats.clean_green as f64 * 100.0) / ws_stats.claims as f64;
         if ws_stats.passed_tainted > 0 {

@@ -468,6 +468,9 @@ pub enum CardKind {
     Definition,
     /// A worked example, toy model, or computational experiment (no proof/referee required).
     Example,
+    /// A pruned research branch / obstruction / refuted approach (excluded from frontier and referee).
+    #[serde(rename = "dead_end")]
+    DeadEnd,
 }
 
 impl CardKind {
@@ -476,6 +479,7 @@ impl CardKind {
             CardKind::Claim => "claim",
             CardKind::Definition => "definition",
             CardKind::Example => "example",
+            CardKind::DeadEnd => "dead_end",
         }
     }
 
@@ -484,6 +488,7 @@ impl CardKind {
             CardKind::Claim => None,
             CardKind::Definition => Some("DEF"),
             CardKind::Example => Some("EX"),
+            CardKind::DeadEnd => Some("DEAD"),
         }
     }
 
@@ -492,6 +497,7 @@ impl CardKind {
             "claim" | "lemma" | "theorem" | "proposition" | "corollary" => Some(Self::Claim),
             "definition" | "def" | "setup" | "construction" => Some(Self::Definition),
             "example" | "ex" | "computation" | "experiment" => Some(Self::Example),
+            "dead_end" | "dead-end" | "dead" | "obstruction" => Some(Self::DeadEnd),
             _ => None,
         }
     }
@@ -567,6 +573,13 @@ pub struct ClaimFrontmatter {
     pub superseded_by: Option<String>,
     #[serde(default)]
     pub deps: Vec<String>,
+    /// Optional target claim(s) that a `dead_end` card attempted and failed to prove
+    /// (empty on a `dead_end` card means thread-wide; supports `other-thread/card`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    /// Optional condition under which a `dead_end` card should be revisited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisit_when: Option<String>,
     #[serde(default)]
     pub conventions: Vec<String>,
     #[serde(default)]
@@ -1310,6 +1323,7 @@ pub enum EpistemicState {
     Cycle,
     Definition,
     Example,
+    DeadEnd,
 }
 
 /// Ownership and frontier-blocking semantics of a taint attached to a card.
@@ -1406,7 +1420,9 @@ impl DerivedClaimState {
         self.taint_entries.iter().any(|t| {
             t.category == TaintCategory::Structural
                 && t.direct
-                && (t.message.starts_with("missing ") || t.message.starts_with("undefined "))
+                && (t.message.starts_with("missing ")
+                    || t.message.starts_with("undefined ")
+                    || t.message.starts_with("depends on DEAD card:"))
         })
     }
 

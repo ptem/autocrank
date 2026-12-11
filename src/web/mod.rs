@@ -403,12 +403,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 post(library::library_suspect_excerpt_handler),
             )
             .route("/t/{thread}/cards/new", post(workbench::new_claim_handler))
-            .route("/t/{thread}/notes/new", post(notes::new_note_handler))
-            .route("/t/{thread}/routes/add", post(routes::add_route_handler))
             .route(
-                "/t/{thread}/routes/update",
-                post(routes::update_route_handler),
+                "/t/{thread}/cards/new-dead-end",
+                post(workbench::new_dead_end_handler),
             )
+            .route("/t/{thread}/notes/new", post(notes::new_note_handler))
             .route(
                 "/t/{thread}/conventions/save",
                 post(ledger::save_convention_handler),

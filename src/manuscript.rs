@@ -236,6 +236,48 @@ pub fn run_manuscript_prechecks(raw: &str) -> ManuscriptPrecheckReport {
     report
 }
 
+/// Run deterministic manuscript prechecks plus a thread-aware check warning if the draft cites
+/// any `kind = "dead_end"` card slug as a result.
+pub fn run_manuscript_prechecks_in_thread(
+    raw: &str,
+    td: Option<&crate::workspace::ThreadData>,
+) -> ManuscriptPrecheckReport {
+    let mut report = run_manuscript_prechecks(raw);
+    let Some(td) = td else {
+        return report;
+    };
+    let dead_slugs: Vec<&str> = td
+        .claims
+        .iter()
+        .filter(|(_, d)| d.frontmatter.kind == crate::model::CardKind::DeadEnd)
+        .map(|(cid, _)| cid.as_str())
+        .collect();
+    if dead_slugs.is_empty() {
+        return report;
+    }
+    let body = extract_document_body(raw);
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (idx, line) in body.lines().enumerate() {
+        let code_line = strip_tex_comment(line);
+        let lno = idx + 1;
+        for slug in &dead_slugs {
+            if seen.contains(slug) {
+                continue;
+            }
+            if code_line.contains(slug) {
+                seen.insert(slug);
+                report.warnings.push(ManuscriptPrecheckFinding {
+                    code: "dead_end_ref".into(),
+                    message: format!(
+                        "Line {lno}: references dead-end card `{slug}`; confirm this pruned approach is not cited as a proved result."
+                    ),
+                });
+            }
+        }
+    }
+    report
+}
+
 /// Build the standalone whole-manuscript seam verification prompt.
 /// Intentionally receives NO claim cards, NO routes.toml, and NO `.evidence/` context:
 /// the paper must stand on its own in reading order.
@@ -471,7 +513,7 @@ pub async fn verify_manuscript(
     let raw = fs::read_to_string(&abs)
         .with_context(|| format!("failed reading manuscript {}", abs.display()))?;
     let file_hash = sha256_file(&abs).unwrap_or_default();
-    let pre = run_manuscript_prechecks(&raw);
+    let pre = run_manuscript_prechecks_in_thread(&raw, Some(td));
 
     if !skip_prechecks && pre.has_blockers() {
         let must_fix: Vec<String> = pre

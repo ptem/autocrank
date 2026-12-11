@@ -347,6 +347,7 @@ pub struct WorkspaceProgressStats {
     pub claims: usize,
     pub definitions: usize,
     pub examples: usize,
+    pub dead_ends: usize,
     pub clean_green: usize,
     pub passed_tainted: usize,
     pub refereed_pass: usize,
@@ -446,6 +447,11 @@ impl WorkspaceProgressStats {
                 if doc.frontmatter.lifecycle != Lifecycle::Active {
                     continue;
                 }
+                if doc.frontmatter.kind == CardKind::DeadEnd {
+                    s.dead_ends += 1;
+                    s.routes_dead_end += 1;
+                    continue;
+                }
                 s.active_cards += 1;
                 tr.active_cards += 1;
                 match doc.frontmatter.kind {
@@ -455,6 +461,7 @@ impl WorkspaceProgressStats {
                     }
                     CardKind::Definition => s.definitions += 1,
                     CardKind::Example => s.examples += 1,
+                    CardKind::DeadEnd => unreachable!(),
                 }
                 for src_ref in &doc.frontmatter.sources {
                     let (src_id, ex_opt) = parse_source_ref(src_ref);
@@ -511,7 +518,9 @@ impl WorkspaceProgressStats {
                             EpistemicState::Stale => s.stale += 1,
                             EpistemicState::NeedsReferee => s.needs_referee += 1,
                             EpistemicState::Untested => s.untested += 1,
-                            EpistemicState::Definition | EpistemicState::Example => {}
+                            EpistemicState::Definition
+                            | EpistemicState::Example
+                            | EpistemicState::DeadEnd => {}
                         }
                         if let Some(ev) = td.evidence.get(cid) {
                             let cur_passes = ev
@@ -981,13 +990,24 @@ pub fn render_stats_markdown(
             String::new()
         },
     ));
+    let legacy_routes_note =
+        if ws_stats.routes_active + ws_stats.routes_succeeded + ws_stats.routes_parked > 0 {
+            format!(
+                " · legacy routes {} active / {} succeeded / {} parked",
+                ws_stats.routes_active, ws_stats.routes_succeeded, ws_stats.routes_parked
+            )
+        } else {
+            String::new()
+        };
+    let dead_note = if ws_stats.dead_ends > 0 {
+        format!(" ({} DEAD cards)", ws_stats.dead_ends)
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "- **Provenance & research state:** {} shared + {} thread conventions · routes {} active / {} succeeded / {} parked / {} dead ends · library {} sources ({} verified / {} unverified excerpts)\n",
+        "- **Provenance & research state:** {} shared + {} thread conventions · {} dead ends{dead_note}{legacy_routes_note} · library {} sources ({} verified / {} unverified excerpts)\n",
         ws_stats.conventions_shared,
         ws_stats.conventions_thread,
-        ws_stats.routes_active,
-        ws_stats.routes_succeeded,
-        ws_stats.routes_parked,
         ws_stats.routes_dead_end,
         ws_stats.sources_count,
         ws_stats.excerpts_verified,

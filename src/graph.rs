@@ -12,7 +12,7 @@ pub const CARD_H: f64 = 92.0;
 pub const SRC_W: f64 = 224.0;
 pub const SRC_H: f64 = 68.0;
 const COL_STEP: f64 = 332.0;
-const ROW_STEP: f64 = 114.0;
+const ROW_STEP: f64 = 122.0;
 const LANE_PAD_X: f64 = 22.0;
 const LANE_PAD_TOP: f64 = 40.0;
 const LANE_PAD_BOT: f64 = 22.0;
@@ -70,6 +70,18 @@ fn flagged_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
 }
 
 pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
+    if st.state == EpistemicState::DeadEnd {
+        return CardStatusGlyph {
+            tone: "mute",
+            quiet_code: if st.label.contains("cx witness") {
+                "cx"
+            } else {
+                ""
+            },
+            header_code: "DEAD",
+            human_verified: false,
+        };
+    }
     if st.statement_lock_broken {
         return CardStatusGlyph {
             tone: "err",
@@ -210,7 +222,8 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
         | EpistemicState::RefereeAbstain
         | EpistemicState::Falsified
         | EpistemicState::Stale
-        | EpistemicState::Cycle => unreachable!(),
+        | EpistemicState::Cycle
+        | EpistemicState::DeadEnd => unreachable!(),
     }
 }
 
@@ -263,7 +276,9 @@ pub fn count_direct_card_uses(ws: &Workspace, target_thread: &str, target_card: 
     let mut uses = 0usize;
     for (t_slug, td) in &ws.threads {
         for doc in td.claims.values() {
-            if doc.frontmatter.lifecycle != Lifecycle::Active {
+            if doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind == CardKind::DeadEnd
+            {
                 continue;
             }
             if doc.frontmatter.deps.iter().any(|raw| {
@@ -345,6 +360,15 @@ pub fn card_slot_telemetry(
                 parts.push(format!("{src_count} src"));
             }
             parts.join(" · ")
+        }
+        CardKind::DeadEnd => {
+            if st.label.contains("cx witness") {
+                "cx witness".to_string()
+            } else if checks_total > 0 {
+                "check bound".to_string()
+            } else {
+                "pruned".to_string()
+            }
         }
         CardKind::Claim => {
             let mut parts = Vec::new();
@@ -564,6 +588,7 @@ fn kind_sort_rank(k: CardKind) -> u8 {
         CardKind::Definition => 0,
         CardKind::Claim => 1,
         CardKind::Example => 2,
+        CardKind::DeadEnd => 3,
     }
 }
 
@@ -603,7 +628,9 @@ pub fn build_dag_layout(
         GraphScope::Workspace => {
             for (t_slug, td) in &ws.threads {
                 for (cid, doc) in &td.claims {
-                    if doc.frontmatter.lifecycle == Lifecycle::Active {
+                    if doc.frontmatter.lifecycle == Lifecycle::Active
+                        && doc.frontmatter.kind != CardKind::DeadEnd
+                    {
                         primary_cards.insert(CardKey::new(t_slug, cid));
                     }
                 }
@@ -612,7 +639,9 @@ pub fn build_dag_layout(
         GraphScope::Thread(slug) => {
             if let Some(td) = ws.threads.get(slug) {
                 for (cid, doc) in &td.claims {
-                    if doc.frontmatter.lifecycle == Lifecycle::Active {
+                    if doc.frontmatter.lifecycle == Lifecycle::Active
+                        && doc.frontmatter.kind != CardKind::DeadEnd
+                    {
                         primary_cards.insert(CardKey::new(slug, cid));
                     }
                 }

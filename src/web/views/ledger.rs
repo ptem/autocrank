@@ -78,6 +78,7 @@ fn card_kind_tag(kind: CardKind) -> &'static str {
         CardKind::Claim => "CLAIM",
         CardKind::Definition => "DEF",
         CardKind::Example => "EX",
+        CardKind::DeadEnd => "DEAD",
     }
 }
 

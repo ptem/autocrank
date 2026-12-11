@@ -5,7 +5,7 @@ use crate::merkle::evaluate_workspace;
 use crate::web::assets;
 use crate::web::views::{
     AccessMode, render_claim_workbench, render_graph_page, render_ledger_page, render_library_page,
-    render_notes_workbench, render_routes_page,
+    render_notes_workbench,
 };
 use crate::workspace::{Workspace, safe_join};
 use anyhow::{Result, bail};
@@ -81,14 +81,6 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         let graph_html =
             render_graph_page(&ws, td, &ws_eval, GraphScope::Thread(slug), None, mode, "");
         write_page(out_dir, &format!("t/{slug}/graph"), &graph_html, &mut stats)?;
-
-        let routes_html = render_routes_page(&ws, td, None, mode, "");
-        write_page(
-            out_dir,
-            &format!("t/{slug}/routes"),
-            &routes_html,
-            &mut stats,
-        )?;
 
         let ledger_html = render_ledger_page(&ws, td, None, mode, "");
         write_page(
@@ -453,6 +445,18 @@ mod tests {
             "c2",
             "Follow-up Corollary",
             CardKind::Claim,
+        )
+        .unwrap();
+        crate::workspace::create_dead_end_card(
+            dir.path(),
+            "t1",
+            "Pruned Bound",
+            "Try direct elementary bound.",
+            "Fails on boundary case.",
+            Some("Only if stronger constant holds"),
+            vec!["c1".into()],
+            vec!["c2".into()],
+            Some("dead-pruned"),
         )
         .unwrap();
         create_note(dir.path(), "t1", "draft.tex").unwrap();

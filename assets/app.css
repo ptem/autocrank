@@ -2598,6 +2598,18 @@ input[type="text"].settings-hex-input {
   white-space: nowrap;
 }
 .c-kind.is-src { color: var(--subtle); }
+.c-kind.is-dead { color: var(--subtle); }
+.dead-cx-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font-size: 9.5px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
 
 .c-rank,
 .rail-frontier-rank {
@@ -2744,6 +2756,81 @@ input[type="text"].settings-hex-input {
 .scard.ws-card.active.st-warn { border-top-color: var(--warning); }
 .scard.ws-card.active.st-err  { border-top-color: var(--error); }
 .scard.ws-card.active.st-live { border-top-color: color-mix(in srgb, var(--live) 32%, var(--border)); }
+
+/* Dead-End (DEAD) cards in Workbench left rail & Premises */
+.wb-dead-section {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+.wb-dead-details > summary.wb-dead-summary {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  margin-bottom: 0;
+}
+.wb-dead-details > summary.wb-dead-summary::-webkit-details-marker { display: none; }
+.wb-dead-details[open] > summary.wb-dead-summary { margin-bottom: 6px; }
+.wb-dead-chev {
+  font-size: 10px;
+  color: var(--subtle);
+  transition: transform 110ms ease-out;
+}
+.wb-dead-details[open] .wb-dead-chev {
+  transform: rotate(90deg);
+}
+.scard.scard-dead {
+  min-height: 54px;
+  height: auto;
+  border-style: dashed;
+  background: color-mix(in srgb, var(--bg) 55%, var(--card));
+  opacity: 0.92;
+  padding: 6px 8px;
+  gap: 3px;
+}
+.scard.scard-dead:hover {
+  opacity: 1;
+  border-color: var(--border-strong);
+  background: var(--card-hover);
+}
+.scard.scard-dead.active {
+  opacity: 1;
+  border-color: var(--fg);
+}
+.dead-rel-hint {
+  font-size: 10.5px;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dead-revisit-strip {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.dead-revisit-strip > .mono {
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  flex: 0 0 auto;
+}
+.premise-dead-row .dead-role-glyph {
+  display: inline-block;
+  width: 14px;
+  text-align: center;
+  margin-right: 4px;
+}
+.rr-dead-add {
+  margin-top: 8px;
+}
+.rr-dead-add textarea {
+  resize: vertical;
+  min-height: 48px;
+}
 
 .rail-item {
   display: block;
@@ -4015,6 +4102,160 @@ html[data-theme="balmer"][data-color-scheme="dark"] .cb-viewport {
   border-color: var(--fg);
   box-shadow: 0 0 0 1px var(--fg);
   z-index: 6;
+}
+.cb-node.is-dead-peer {
+  border-color: var(--fg);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 42%, transparent);
+  z-index: 7;
+}
+
+/* Board Flush Nest layer for Dead-End (DEAD) cards */
+.cb-dead-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 8;
+}
+.cb-dead-skirt {
+  position: absolute;
+  pointer-events: auto;
+  box-sizing: border-box;
+  transition: opacity 120ms ease-out;
+}
+.cb-dead-skirt.is-dim {
+  opacity: 0.24;
+}
+.cb-dead-skirt.is-open {
+  z-index: 35;
+}
+.cb-dead-skirt-btn {
+  width: 100%;
+  height: 20px;
+  padding: 0 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  box-sizing: border-box;
+  background: color-mix(in srgb, var(--bg) 78%, var(--surface));
+  border: 1px dashed var(--border-strong);
+  border-top: 1px dashed var(--border);
+  border-radius: 0 0 var(--radius) var(--radius);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 10.5px;
+  line-height: 1;
+  cursor: pointer;
+}
+.cb-dead-skirt-btn:hover,
+.cb-dead-skirt.is-open .cb-dead-skirt-btn {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--fg);
+}
+.cb-dead-skirt.is-active .cb-dead-skirt-btn {
+  border-color: var(--fg);
+  color: var(--fg);
+}
+.cb-dead-skirt.is-open .cb-dead-skirt-btn {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.cb-dead-skirt-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.cb-dead-skirt-chev {
+  font-size: 10px;
+  color: var(--subtle);
+  flex: 0 0 auto;
+}
+.cb-dead-pop {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  margin-top: -1px;
+  z-index: 36;
+  background: var(--surface);
+  border: 1px dashed var(--border-strong);
+  border-radius: 0 0 var(--radius) var(--radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  max-height: 224px;
+  overflow-y: auto;
+  padding: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cb-dead-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.cb-dead-row:hover {
+  background: var(--accent-bg);
+  border-color: transparent;
+}
+.cb-dead-row.is-selected {
+  background: var(--accent-bg);
+  border-color: var(--border-strong);
+}
+.cb-dead-row-glyph {
+  width: 12px;
+  text-align: center;
+  flex: 0 0 auto;
+}
+.cb-dead-row-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cb-dead-unattached {
+  position: absolute;
+  left: 14px;
+  bottom: 12px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.cb-dead-unattached-btn {
+  height: calc(var(--ctrl-h-sm) + 8px);
+  padding: 0 10px;
+  background: var(--surface);
+  border: 1px dashed var(--border-strong);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+}
+.cb-dead-unattached-pop {
+  width: 268px;
+  max-height: 224px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .cb-node.cb-card.is-selected.st-ok   { border-top-color: var(--success); }
 .cb-node.cb-card.is-selected.st-warn { border-top-color: var(--warning); }

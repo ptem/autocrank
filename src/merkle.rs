@@ -283,11 +283,18 @@ fn compute_hash(
     dep_keys.dedup_by(|a, b| a.1 == b.1);
 
     for (dep_label, dk) in &dep_keys {
-        let dh = compute_hash(ws, dk, include_excerpt_status, stack, hashes, cycles);
-        hasher.update(b"\nDEP:");
-        hasher.update(dep_label.as_bytes());
-        hasher.update(b"=");
-        hasher.update(dh.as_bytes());
+        if claim.frontmatter.kind == CardKind::DeadEnd {
+            // DEAD cards record which premises they branched from, without pulling live
+            // upstream proof edits into their own check-witness Merkle hash.
+            hasher.update(b"\nDEAD_DEP:");
+            hasher.update(dep_label.as_bytes());
+        } else {
+            let dh = compute_hash(ws, dk, include_excerpt_status, stack, hashes, cycles);
+            hasher.update(b"\nDEP:");
+            hasher.update(dep_label.as_bytes());
+            hasher.update(b"=");
+            hasher.update(dh.as_bytes());
+        }
     }
 
     // Referenced conventions (thread-local overriding optional workspace-root `conventions.toml`)
@@ -1016,6 +1023,9 @@ fn derive_card(
             continue;
         }
         let up = derive_card(ws, &dk, visiting, hashes, legacy_hashes, cycles, states);
+        if kind == CardKind::DeadEnd {
+            continue;
+        }
         let up_clean_role = matches!(
             up.state,
             EpistemicState::RefereedPass
@@ -1024,6 +1034,20 @@ fn derive_card(
                 | EpistemicState::Definition
                 | EpistemicState::Example
         );
+        if up.state == EpistemicState::DeadEnd {
+            diagnostics.push(format!("depends on DEAD card `{dep_disp}`"));
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    message: format!("depends on DEAD card: {dep_disp}"),
+                    direct: true,
+                    origin: Some(dk.to_string()),
+                    excerpt_ref: None,
+                },
+            );
+            continue;
+        }
         if !up_clean_role {
             push_taint_entry(
                 &mut taint_entries,
@@ -1081,6 +1105,7 @@ fn derive_card(
     let mut has_failed_falsify = false;
     let mut has_passed_falsification = false;
     let mut has_passed_formal = false;
+    let mut has_passed_sanity = false;
     let mut has_any_passed_check = false;
     let mut has_failed_check = false;
 
@@ -1095,7 +1120,9 @@ fn derive_card(
                     == Some(rec.file_hash.as_str())
             {
                 if !rec.passed {
-                    has_failed_check = true;
+                    if !(kind == CardKind::DeadEnd && ch.kind == CheckKind::Falsification) {
+                        has_failed_check = true;
+                    }
                     if ch.kind == CheckKind::Falsification {
                         has_failed_falsify = true;
                     }
@@ -1104,7 +1131,7 @@ fn derive_card(
                     match ch.kind {
                         CheckKind::Falsification => has_passed_falsification = true,
                         CheckKind::FormalProof => has_passed_formal = true,
-                        CheckKind::Sanity => {} // explicitly non-proving for Claim cards!
+                        CheckKind::Sanity => has_passed_sanity = true, // explicitly non-proving for Claim cards!
                     }
                 }
             }
@@ -1225,6 +1252,7 @@ fn derive_card(
                 EpistemicState::Example
             }
         }
+        CardKind::DeadEnd => EpistemicState::DeadEnd,
         CardKind::Claim => {
             if has_failed_falsify
                 || (referee_current && referee.is_some_and(|r| r.verdict == RefereeVerdict::Fail))
@@ -1282,6 +1310,13 @@ fn derive_card(
                 ("Example (checked)".into(), BadgeTone::Primary, false)
             } else {
                 ("Example".into(), BadgeTone::Muted, false)
+            }
+        }
+        EpistemicState::DeadEnd => {
+            if has_failed_falsify || has_passed_sanity {
+                ("Dead end (cx witness)".into(), BadgeTone::Muted, false)
+            } else {
+                ("Dead end".into(), BadgeTone::Muted, false)
             }
         }
         EpistemicState::Falsified => {
@@ -1547,7 +1582,9 @@ pub fn compute_next_frontier(
             continue;
         }
         for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active {
+            if doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind == CardKind::DeadEnd
+            {
                 continue;
             }
             let Some(st) = eval.card(t_slug, c_id) else {
@@ -1566,6 +1603,17 @@ pub fn compute_next_frontier(
                     None
                 } else {
                     Some(CardKey::new(dt, dc).display_for(t_slug))
+                }
+            });
+            let dead_dep = doc.frontmatter.deps.iter().find_map(|raw| {
+                let (dt, dc) = parse_card_ref(t_slug, raw);
+                let is_dead = ws
+                    .card(dt, dc)
+                    .is_some_and(|d| d.frontmatter.kind == CardKind::DeadEnd);
+                if is_dead {
+                    Some(CardKey::new(dt, dc).display_for(t_slug))
+                } else {
+                    None
                 }
             });
 
@@ -1634,6 +1682,24 @@ pub fn compute_next_frontier(
                     unblocks_count: count_downstream(&key),
                     detail: format!("missing upstream dependency `{mdep}`"),
                     suggested_action: format!("create `{mdep}` or fix `deps` on `{t_slug}/{c_id}`"),
+                });
+                continue;
+            }
+            if let Some(ddep) = dead_dep {
+                items.push(FrontierItem {
+                    thread: t_slug.clone(),
+                    card: c_id.clone(),
+                    title: doc.frontmatter.title.clone(),
+                    kind: doc.frontmatter.kind,
+                    reason: FrontierReason::Broken,
+                    state: st.state,
+                    label: st.label.clone(),
+                    short_hash: st.short_hash.clone(),
+                    unblocks_count: count_downstream(&key),
+                    detail: format!("depends on DEAD card `{ddep}`"),
+                    suggested_action: format!(
+                        "replace or remove `{ddep}` from `deps` on `{t_slug}/{c_id}`"
+                    ),
                 });
                 continue;
             }
@@ -1843,6 +1909,16 @@ pub fn check_card_cookable(
     }) {
         return Err(format!(
             "Card `{thread}/{card}` has missing upstream dependency `{mdep}`"
+        ));
+    }
+    if let Some(ddep) = doc.frontmatter.deps.iter().find_map(|raw| {
+        let (dt, dc) = parse_card_ref(thread, raw);
+        ws.card(dt, dc)
+            .is_some_and(|d| d.frontmatter.kind == CardKind::DeadEnd)
+            .then(|| CardKey::new(dt, dc).display_for(thread))
+    }) {
+        return Err(format!(
+            "Card `{thread}/{card}` depends on DEAD card `{ddep}`; unlink or revive it before cooking"
         ));
     }
     if st.has_direct_broken_ref() {
