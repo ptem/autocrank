@@ -1654,6 +1654,7 @@ tr[id^="conv-"]:target {
   font-size: 13px;
 }
 .rr-lifecycle-row form { display: flex; align-items: center; gap: 6px; }
+.rr-lifecycle-row select { min-width: 112px; }
 
 .rr-check-head {
   display: flex;

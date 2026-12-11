@@ -922,6 +922,12 @@ pub fn build_audit_report(
         // Track transitive excerpt files in cone_paths for accurate thread-cone git dirty checks
         let mut ex_q: VecDeque<(String, String)> = VecDeque::new();
         let mut seen_ex: BTreeSet<(String, String)> = BTreeSet::new();
+        if let Some(ref ae) = doc.frontmatter.audited_excerpt {
+            let (ae_sid, ae_ex) = parse_source_ref(ae);
+            if let Some(ae_slug) = ae_ex {
+                seen_ex.insert((ae_sid.to_string(), ae_slug.to_string()));
+            }
+        }
         for raw_src in &doc.frontmatter.sources {
             let (sid, ex_opt) = parse_source_ref(raw_src);
             if let Some(ex_slug) = ex_opt
@@ -1282,6 +1288,12 @@ pub fn build_audit_report(
         }
         let mut ex_q: VecDeque<(String, String)> = VecDeque::new();
         let mut seen_ex: BTreeSet<(String, String)> = BTreeSet::new();
+        if let Some(ref ae) = doc.frontmatter.audited_excerpt {
+            let (ae_sid, ae_ex) = parse_source_ref(ae);
+            if let Some(ae_slug) = ae_ex {
+                seen_ex.insert((ae_sid.to_string(), ae_slug.to_string()));
+            }
+        }
         for raw_src in &doc.frontmatter.sources {
             let (sid, ex_opt) = parse_source_ref(raw_src);
             if let Some(ex_slug) = ex_opt {

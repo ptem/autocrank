@@ -54,6 +54,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             false,
             None,
             None,
+            None,
             mode,
             "",
         );
@@ -68,6 +69,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                 Some(cid.as_str()),
                 "all",
                 false,
+                None,
                 None,
                 None,
                 mode,

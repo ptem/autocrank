@@ -571,6 +571,11 @@ pub struct ClaimFrontmatter {
     pub conventions: Vec<String>,
     #[serde(default)]
     pub sources: Vec<String>,
+    /// Optional `source#excerpt` reference when this card audits/proves a published result
+    /// imported into `library/excerpts/` (kept separate from `sources` to avoid circular
+    /// citations and `suspect` deadlocks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audited_excerpt: Option<String>,
     #[serde(default)]
     pub proof_file: Option<String>,
     #[serde(default)]

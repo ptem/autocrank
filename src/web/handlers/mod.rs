@@ -14,6 +14,7 @@ use serde::Deserialize;
 #[derive(Deserialize, Default)]
 pub struct FlashQuery {
     pub msg: Option<String>,
+    pub err: Option<String>,
     pub job: Option<String>,
     pub filter: Option<String>,
     pub inactive: Option<String>,

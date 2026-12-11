@@ -1734,3 +1734,319 @@ fn e2e_audit_dossier_markdown_json_and_strict_gates() {
         "uncommitted .evidence/ must trigger dirty"
     );
 }
+
+#[test]
+fn e2e_card_set_kind_and_from_excerpt_workflow() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init",
+            "--name",
+            "bridge-e2e",
+            "--thread",
+            "main",
+            "--mode",
+            "hybrid",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    // Add a shared convention + a thread-local shadowing convention
+    assert!(
+        run_ac(
+            root,
+            &[
+                "convention",
+                "add",
+                "--shared",
+                "g-group",
+                "--symbol",
+                "$G$",
+                "--def",
+                "Finite group",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "convention",
+                "add",
+                "main",
+                "g-group",
+                "--symbol",
+                "$G$",
+                "--def",
+                "Local shadowed group",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    // Register a local PDF and add prerequisite + main excerpts
+    let pdf = root.join("paper.pdf");
+    fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+    assert!(
+        run_ac(
+            root,
+            &[
+                "source",
+                "add",
+                pdf.to_str().unwrap(),
+                "--id",
+                "sample-paper",
+                "--citation",
+                "Sample Paper (2025)",
+            ],
+        )
+        .status
+        .success()
+    );
+    let sid = "sample-paper".to_string();
+
+    let mut ex_ctx = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args([
+            "source",
+            "add-excerpt",
+            &sid,
+            "Setup Definition",
+            "--pages",
+            "1",
+            "--stdin",
+        ])
+        .env("HOME", root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    ex_ctx
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Let $G$ be a finite group.\n")
+        .unwrap();
+    assert!(ex_ctx.wait_with_output().unwrap().status.success());
+
+    let ctx_ref = format!("{sid}#setup-definition");
+    let mut ex_main = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args([
+            "source",
+            "add-excerpt",
+            &sid,
+            "Main Lemma",
+            "--pages",
+            "2",
+            "--context",
+            &ctx_ref,
+            "--conv",
+            "g-group",
+            "--stdin",
+        ])
+        .env("HOME", root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ex_main
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Every finite group $G$ has order $|G| \\ge 1$.\n")
+        .unwrap();
+    assert!(ex_main.wait_with_output().unwrap().status.success());
+
+    let main_ref = format!("{sid}#main-lemma");
+
+    // 1. `card from-excerpt --lock` is blocked under AUTOCRANK_COOK_WORKER=1
+    let cook_lock = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args([
+            "card",
+            "from-excerpt",
+            "main",
+            &main_ref,
+            "--slug",
+            "audit-blocked",
+            "--lock",
+        ])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(!cook_lock.status.success());
+    assert!(
+        String::from_utf8_lossy(&cook_lock.stderr).contains("AUTOCRANK_COOK_WORKER"),
+        "expected cook worker refusal, got: {}",
+        String::from_utf8_lossy(&cook_lock.stderr)
+    );
+
+    // 2. `card from-excerpt` succeeds, warns about shadowed convention, wires context into sources (not self), and supports --lock
+    let from_out = run_ac(
+        root,
+        &[
+            "card",
+            "from-excerpt",
+            "main",
+            &main_ref,
+            "--slug",
+            "audit-main",
+            "--lock",
+        ],
+    );
+    assert!(
+        from_out.status.success(),
+        "card from-excerpt failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&from_out.stdout),
+        String::from_utf8_lossy(&from_out.stderr)
+    );
+    let from_stderr = String::from_utf8_lossy(&from_out.stderr);
+    assert!(
+        from_stderr.contains("is shadowed in"),
+        "expected thread-shadow convention warning on stderr:\n{from_stderr}"
+    );
+    let card_raw = fs::read_to_string(root.join("threads/main/cards/audit-main.md")).unwrap();
+    assert!(card_raw.contains(&format!("audited_excerpt = \"{main_ref}\"")));
+    assert!(card_raw.contains(&format!("\"{ctx_ref}\"")));
+
+    // 3. Flagging the audited excerpt as suspect does NOT taint the audit card (unlike a card citing it in sources)
+    assert!(
+        run_ac(root, &["source", "suspect", &sid, "main-lemma"])
+            .status
+            .success()
+    );
+    assert!(
+        run_ac(root, &["new-card", "main", "Downstream Consumer"])
+            .status
+            .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &["link", "main", "downstream-consumer", "--source", &main_ref,],
+        )
+        .status
+        .success()
+    );
+    let audit_json = run_ac(root, &["audit", "--thread", "main", "--json"]);
+    assert!(audit_json.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&audit_json.stdout).unwrap();
+    let excerpts = parsed["excerpts"].as_array().unwrap();
+    let main_ex_row = excerpts
+        .iter()
+        .find(|e| e["source_id"] == sid && e["excerpt_slug"] == "main-lemma")
+        .expect("expected sample-paper#main-lemma in audit excerpts");
+    assert_eq!(main_ex_row["blast_radius"], 1);
+    let affected: Vec<&str> = main_ex_row["affected_cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        affected.contains(&"main/downstream-consumer"),
+        "downstream card citing suspect excerpt must be in blast radius: {affected:?}"
+    );
+    assert!(
+        !affected.contains(&"main/audit-main"),
+        "audit card must NOT be in blast radius of its own audited_excerpt: {affected:?}"
+    );
+    let next_out = String::from_utf8_lossy(&run_ac(root, &["next"]).stdout).to_string();
+    let frontier_block = next_out
+        .split("== Human sign-off queue")
+        .next()
+        .unwrap_or(&next_out);
+    assert!(
+        frontier_block.contains("audit-main"),
+        "audit-main should remain unpaused on frontier:\n{next_out}"
+    );
+    assert!(
+        !frontier_block.contains("downstream-consumer"),
+        "downstream-consumer should be paused off frontier by suspect excerpt:\n{next_out}"
+    );
+    assert!(
+        next_out.contains("[suspect source] main/downstream-consumer"),
+        "downstream-consumer should show [suspect source] in sign-off queue:\n{next_out}"
+    );
+    assert!(
+        !next_out.contains("[suspect source] main/audit-main"),
+        "audit-main must NOT show [suspect source] from its own audited_excerpt:\n{next_out}"
+    );
+
+    // 4. `card set-kind`: locked card fails; Definition -> Claim promotion succeeds even with CLAUDECODE=1;
+    //    Claim -> Definition fails under CLAUDECODE=1 and non-TTY; ALL set-kind fails under AUTOCRANK_COOK_WORKER=1.
+    assert!(
+        !run_ac(
+            root,
+            &["card", "set-kind", "main", "audit-main", "definition"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &["new-card", "main", "Promotable Def", "--kind", "definition"]
+        )
+        .status
+        .success()
+    );
+    let cook_promote = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(["card", "set-kind", "main", "promotable-def", "claim"])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(!cook_promote.status.success());
+
+    let agent_promote = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(["card", "set-kind", "main", "promotable-def", "claim"])
+        .env("HOME", root)
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        agent_promote.status.success(),
+        "Definition -> Claim promotion should succeed even under CLAUDECODE=1:\n{}",
+        String::from_utf8_lossy(&agent_promote.stderr)
+    );
+    let promoted_raw =
+        fs::read_to_string(root.join("threads/main/cards/promotable-def.md")).unwrap();
+    assert!(!promoted_raw.contains("kind = \"definition\""));
+    assert!(promoted_raw.contains("## Statement"));
+    assert!(promoted_raw.contains("## Proof"));
+
+    let agent_downgrade = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(["card", "set-kind", "main", "promotable-def", "definition"])
+        .env("HOME", root)
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    assert!(!agent_downgrade.status.success());
+    assert!(
+        String::from_utf8_lossy(&agent_downgrade.stderr).contains("CLAUDECODE"),
+        "expected human-only gate error mentioning CLAUDECODE"
+    );
+}

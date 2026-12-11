@@ -148,7 +148,7 @@ fn append_job_line(state: &AppState, job_id: &str, line: String) {
     }
 }
 
-fn percent_encode_query(s: &str) -> String {
+pub(crate) fn percent_encode_query(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -412,6 +412,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route(
                 "/t/{thread}/c/{claim}/lifecycle",
                 post(workbench::set_claim_lifecycle_handler),
+            )
+            .route(
+                "/t/{thread}/c/{claim}/kind",
+                post(workbench::set_card_kind_handler),
             )
             .route(
                 "/t/{thread}/c/{claim}/lock-statement",

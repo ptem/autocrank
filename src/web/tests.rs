@@ -317,6 +317,7 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
         false,
         None,
         None,
+        None,
         AccessMode::LocalEdit,
         "tok",
     );
@@ -735,6 +736,7 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/t/t1/conventions/save",
         "/t/t1/c/c1/save",
         "/t/t1/c/c1/lifecycle",
+        "/t/t1/c/c1/kind",
         "/t/t1/c/c1/lock-statement",
         "/t/t1/c/c1/links",
         "/t/t1/c/c1/run-check",
@@ -958,6 +960,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         false,
         None,
         None,
+        None,
         AccessMode::LocalEdit,
         "tok",
     );
@@ -978,6 +981,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         false,
         None,
         None,
+        None,
         AccessMode::LocalEdit,
         "tok",
     );
@@ -993,6 +997,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         Some("c1"),
         "all",
         false,
+        None,
         None,
         None,
         AccessMode::ReadOnly,
@@ -1014,6 +1019,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         Some("c1"),
         "all",
         false,
+        None,
         None,
         None,
         AccessMode::StaticExport {
@@ -1041,6 +1047,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         Some("c1"),
         "all",
         false,
+        None,
         None,
         None,
         AccessMode::LocalEdit,
@@ -4653,4 +4660,285 @@ async fn verify_blocks_empty_note_on_abstain_and_surfaces_abstain_across_views()
     )
     .unwrap();
     assert!(unanch_html.contains("unanchored quote"));
+}
+
+#[tokio::test]
+async fn card_set_kind_and_audited_excerpt_web_and_export() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Substantive Claim", CardKind::Claim).unwrap();
+
+    // Give c1 a substantive proof + a prior referee record, then lock it.
+    let card_path = root.join("threads/t1/cards/c1.md");
+    std::fs::write(
+        &card_path,
+        "+++\nid = \"c1\"\ntitle = \"Substantive Claim\"\nkind = \"claim\"\n+++\n\n## Statement\n\n$2 + 2 = 4$.\n\n## Proof\n\nBy elementary Peano arithmetic.\n\n## Notes\n\nKeep me.\n",
+    )
+    .unwrap();
+    let ws0 = Workspace::load(root).unwrap();
+    let mut ev_rec = EvidenceFile::default();
+    ev_rec.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Fail,
+        claim_hash: "deadbeef".into(),
+        reviewer: "driver:stub".into(),
+        driver: Some("stub".into()),
+        model: None,
+        model_family: None,
+        effort: None,
+        notes: "old gap".into(),
+        recorded_at: chrono::Utc::now(),
+        check_file_hashes: BTreeMap::new(),
+        unanchored_quote: false,
+    });
+    ws0.save_evidence("t1", "c1", &ev_rec).unwrap();
+    crate::workspace::lock_card_statement(&ws0, "t1", "c1", false).unwrap();
+
+    let canon = root.canonicalize().unwrap();
+    let state = Arc::new(AppState::new(
+        canon,
+        AccessMode::LocalEdit,
+        "csrf-kind".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(state.clone());
+
+    // 1. Locked card refuses kind change and redirects with ?err=...
+    let r_locked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/kind")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=csrf-kind&kind=definition"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_locked.status(), StatusCode::SEE_OTHER);
+    let loc_locked = r_locked
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        loc_locked.contains("?err="),
+        "expected ?err= redirect for locked card, got {loc_locked}"
+    );
+    // Rendering the redirected URL shows the error alert banner
+    let locked_page = String::from_utf8(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(loc_locked)
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(locked_page.contains(r#"<div class="alert error">"#));
+    assert!(locked_page.contains("has a locked statement"));
+
+    // 2. Unlock, then try downgrade without force -> refuses because substantive proof exists
+    let ws1 = Workspace::load(root).unwrap();
+    crate::workspace::lock_card_statement(&ws1, "t1", "c1", true).unwrap();
+    let r_noforce = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/kind")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=csrf-kind&kind=definition"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_noforce.status(), StatusCode::SEE_OTHER);
+    let loc_nf = r_noforce
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        loc_nf.contains("?err="),
+        "expected ?err= without force, got {loc_nf}"
+    );
+
+    // 3. Downgrade with force=1 succeeds, preserves proof body, clears stale-referee badge,
+    //    and moves prior referee record inside collapsed details.
+    let r_force = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/kind")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=csrf-kind&kind=definition&force=1"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_force.status(), StatusCode::SEE_OTHER);
+    let loc_ok = r_force
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        loc_ok.contains("?msg="),
+        "expected ?msg= on force downgrade, got {loc_ok}"
+    );
+    let after_raw = std::fs::read_to_string(&card_path).unwrap();
+    assert!(after_raw.contains("kind = \"definition\""));
+    assert!(after_raw.contains("## Definition"));
+    assert!(after_raw.contains("By elementary Peano arithmetic."));
+
+    let def_html = String::from_utf8(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/c/c1")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !def_html.contains("dot-red"),
+        "downgraded Definition must not show stale referee red dot"
+    );
+    assert!(
+        !def_html.contains("dot-amber"),
+        "downgraded Definition must not show stale referee amber dot"
+    );
+    assert!(
+        def_html.contains("Prior claim referee record"),
+        "prior claim referee record should be kept quietly in collapsed details"
+    );
+
+    // 4. Ingest-to-Audit bridge: create source + excerpt + card via create_card_from_excerpt,
+    //    verify Workbench Premises link, Library "Audited by" row, exclusion from + Link picker,
+    //    and clean static export (both valid and dangling audited_excerpt).
+    let pdf = root.join("sample-book.pdf");
+    std::fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+    let (sid, _) = crate::library::add_local_pdf(root, &pdf, Some("Sample Book"), None, false)
+        .await
+        .unwrap();
+    let (ex_slug, _) = crate::library::create_excerpt_with_body(
+        root,
+        &sid,
+        "Theorem 1",
+        Some("p. 4"),
+        Some(4),
+        ExcerptStatus::Draft,
+        Some("Every compact metric space is complete."),
+    )
+    .unwrap();
+    let ex_ref = format!("{sid}#{ex_slug}");
+    let created = crate::workspace::create_card_from_excerpt(
+        root,
+        "t1",
+        &ex_ref,
+        Some("audit-thm-1"),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(created.slug, "audit-thm-1");
+
+    // Workbench shows Audited excerpt link and excludes it from + Link picker
+    let audit_html = String::from_utf8(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/c/audit-thm-1")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(audit_html.contains("Audited excerpt"));
+    assert!(audit_html.contains(&format!(r#"href="/library/{sid}/e/{ex_slug}""#)));
+    assert!(
+        !audit_html.contains(&format!(r#"value="{ex_ref}""#)),
+        "audited_excerpt must be filtered out of + Link premise/source picker"
+    );
+
+    // Library excerpt view renders Audited by (1)
+    let lib_html = String::from_utf8(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/library/{sid}/e/{ex_slug}"))
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(lib_html.contains("Audited by (1)"));
+    assert!(lib_html.contains("/t/t1/c/audit-thm-1"));
+
+    // Static export succeeds with valid audited_excerpt AND also when audited_excerpt is dangling
+    let out1 = tempdir().unwrap();
+    let rep1 = crate::export::export_static_site(root, out1.path(), false).unwrap();
+    assert!(rep1.pages > 0);
+
+    // Add a card with a dangling audited_excerpt -> must render plain code (no broken <a>) so export passes
+    create_card(root, "t1", "dangling-ae", "Dangling Audit", CardKind::Claim).unwrap();
+    let dangling_path = root.join("threads/t1/cards/dangling-ae.md");
+    std::fs::write(
+        &dangling_path,
+        "+++\nid = \"dangling-ae\"\ntitle = \"Dangling Audit\"\nkind = \"claim\"\naudited_excerpt = \"ghost#missing\"\n+++\n\n## Statement\n\nStatement.\n\n## Proof\n\nProof.\n",
+    )
+    .unwrap();
+    let out2 = tempdir().unwrap();
+    let rep2 = crate::export::export_static_site(root, out2.path(), false).unwrap();
+    assert!(rep2.pages > 0);
 }

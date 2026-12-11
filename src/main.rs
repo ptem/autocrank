@@ -56,9 +56,10 @@ use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
     InitOptions, Workspace, add_convention, add_route, add_shared_convention,
-    create_card_from_title, create_thread, detect_default_drivers, find_executable,
-    init_workspace_with_options, lock_card_statement, render_thread_context, set_claim_lifecycle,
-    slugify, unique_slug_in, update_claim_link, update_route,
+    create_card_from_excerpt, create_card_from_title, create_thread, detect_default_drivers,
+    find_executable, init_workspace_with_options, is_valid_slug, lock_card_statement,
+    parse_claim_file, render_thread_context, set_card_kind, set_claim_lifecycle, slugify,
+    unique_slug_in, update_claim_link, update_route,
 };
 
 #[derive(Parser)]
@@ -239,7 +240,7 @@ enum Commands {
         #[command(subcommand)]
         action: ConventionAction,
     },
-    /// Update card metadata (lifecycle disposition)
+    /// Manage card lifecycle, kind conversions, and excerpt audit creation
     #[command(alias = "claim")]
     Card {
         #[command(subcommand)]
@@ -636,6 +637,32 @@ enum ClaimAction {
         claim: String,
         /// active | parked | superseded | abandoned
         lifecycle: String,
+    },
+    /// Convert a card between `claim`, `definition`, and `example`
+    SetKind {
+        thread: String,
+        claim: String,
+        /// claim | definition | example
+        kind: String,
+        /// Allow converting a `claim` that already has an inline proof or `proof_file` (preserves text)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Create a new `claim` card auditing an ingested `library/excerpts/` theorem
+    FromExcerpt {
+        /// Target thread slug
+        thread: String,
+        /// Library excerpt reference (`<source>#<excerpt>`)
+        excerpt: String,
+        /// Optional custom card slug (defaults to unique slug derived from the excerpt)
+        #[arg(long)]
+        slug: Option<String>,
+        /// Optional custom card title (defaults to excerpt title)
+        #[arg(long)]
+        title: Option<String>,
+        /// Lock the seeded `## Statement` immediately
+        #[arg(long)]
+        lock: bool,
     },
 }
 
@@ -1576,6 +1603,102 @@ async fn main() -> Result<()> {
                 })?;
                 set_claim_lifecycle(&root, &thread, &claim, lc)?;
                 println!("Updated `{thread}/{claim}` lifecycle -> {lc}");
+            }
+            ClaimAction::SetKind {
+                thread,
+                claim,
+                kind,
+                force,
+            } => {
+                if std::env::var(COOK_WORKER_ENV).ok().is_some_and(|v| {
+                    let t = v.trim();
+                    !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+                }) {
+                    bail!(
+                        "refusing to run `autocrank card set-kind` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
+                    );
+                }
+                let root = resolve_root(cli.root)?;
+                let new_kind = CardKind::parse(&kind).ok_or_else(|| {
+                    anyhow!("invalid card kind `{kind}` (expected claim | definition | example)")
+                })?;
+                if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+                    bail!("invalid thread or card slug");
+                }
+                let card_path = root
+                    .join("threads")
+                    .join(&thread)
+                    .join("cards")
+                    .join(format!("{claim}.md"));
+                if !card_path.is_file() {
+                    bail!("unknown card `{thread}/{claim}`");
+                }
+                let cur_raw = std::fs::read_to_string(&card_path)?;
+                let cur_doc = parse_claim_file(&cur_raw)?;
+                if cur_doc.frontmatter.kind == CardKind::Claim && new_kind != CardKind::Claim {
+                    check_human_only_gate(
+                        "card set-kind <claim -> non-claim>",
+                        std::io::stdin().is_terminal(),
+                        |k| std::env::var(k).ok(),
+                    )?;
+                }
+                let out = set_card_kind(&root, &thread, &claim, new_kind, force)?;
+                if out.changed {
+                    println!(
+                        "Updated `{thread}/{claim}` kind: {} -> {}",
+                        out.old_kind, out.new_kind
+                    );
+                } else {
+                    println!(
+                        "`{thread}/{claim}` is already `kind = \"{}\"` (no change).",
+                        out.new_kind
+                    );
+                }
+            }
+            ClaimAction::FromExcerpt {
+                thread,
+                excerpt,
+                slug,
+                title,
+                lock,
+            } => {
+                if lock
+                    && std::env::var(COOK_WORKER_ENV).ok().is_some_and(|v| {
+                        let t = v.trim();
+                        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+                    })
+                {
+                    bail!(
+                        "refusing to run `autocrank card from-excerpt --lock` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`): workers must not write `.evidence/`"
+                    );
+                }
+                let root = resolve_root(cli.root)?;
+                let out = create_card_from_excerpt(
+                    &root,
+                    &thread,
+                    &excerpt,
+                    slug.as_deref(),
+                    title.as_deref(),
+                    lock,
+                )?;
+                for w in &out.warnings {
+                    eprintln!("[warn] {w}");
+                }
+                println!(
+                    "Created `{thread}/{}` auditing `{}` ({})",
+                    out.slug,
+                    out.audited_excerpt,
+                    out.path.display()
+                );
+                if !out.conventions.is_empty() {
+                    println!("  conventions: {}", out.conventions.join(", "));
+                }
+                if !out.sources.is_empty() {
+                    println!("  context sources: {}", out.sources.join(", "));
+                }
+                if out.locked {
+                    println!("  statement locked in .evidence/{thread}/{}.json", out.slug);
+                }
             }
         },
         Commands::Doctor => {

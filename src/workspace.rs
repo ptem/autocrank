@@ -133,8 +133,79 @@ pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
     Ok((fm, body))
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct FenceState {
+    active: Option<(u8, usize)>,
+}
+
+impl FenceState {
+    /// Feed one line and return `true` if this line is inside (or opens/closes) a CommonMark
+    /// fenced code block (` ``` ` or `~~~`, >= 3 fence chars, up to 3 leading spaces).
+    fn step(&mut self, line: &str) -> bool {
+        let bytes = line.as_bytes();
+        let mut indent = 0usize;
+        while indent < bytes.len() && bytes[indent] == b' ' {
+            indent += 1;
+        }
+        if indent <= 3 && indent < bytes.len() {
+            let ch = bytes[indent];
+            if ch == b'`' || ch == b'~' {
+                let run = bytes[indent..].iter().take_while(|&&b| b == ch).count();
+                if run >= 3 {
+                    let after = &line[indent + run..];
+                    match self.active {
+                        None => {
+                            if ch == b'~' || !after.contains('`') {
+                                self.active = Some((ch, run));
+                                return true;
+                            }
+                        }
+                        Some((fch, flen))
+                            if fch == ch && run >= flen && after.trim().is_empty() =>
+                        {
+                            self.active = None;
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.active.is_some()
+    }
+}
+
+/// Match a top-level `## <keyword>...` Markdown heading with an ASCII word boundary after the
+/// keyword (allowing EOL, whitespace, `:`, `(`, `-`, etc., while rejecting `## Statements`).
+/// Returns `(prefix_before_keyword, matched_keyword, suffix_after_keyword)`.
+fn match_h2_keyword<'a>(line: &'a str, keywords: &[&str]) -> Option<(&'a str, &'a str, &'a str)> {
+    let lead_ws = line.len() - line.trim_start().len();
+    let rest = &line[lead_ws..];
+    let after_hashes = rest.strip_prefix("## ")?;
+    let ws_after = after_hashes.len() - after_hashes.trim_start().len();
+    let title = &after_hashes[ws_after..];
+    let prefix_len = lead_ws + 3 + ws_after;
+    for &kw in keywords {
+        if title.len() >= kw.len()
+            && title.is_char_boundary(kw.len())
+            && title[..kw.len()].eq_ignore_ascii_case(kw)
+        {
+            let suffix = &title[kw.len()..];
+            let boundary_ok = suffix.is_empty()
+                || suffix
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_');
+            if boundary_ok {
+                return Some((&line[..prefix_len], &title[..kw.len()], suffix));
+            }
+        }
+    }
+    None
+}
+
 /// Partition markdown body into `## Statement` (or `## Definition` / `## Example`),
-/// `## Proof`, and `## Notes` (case-insensitive heading match).
+/// `## Proof`, and `## Notes` (case-insensitive heading match outside CommonMark code fences).
 /// ONLY `## Notes` is excluded from the Merkle hash; any subsequent non-Notes `## ` heading
 /// (such as `## Appendix` or `## Proof (continued)`) switches back into `Proof` so it is hashed.
 pub fn split_body_sections(body: &str) -> (String, String, String) {
@@ -150,24 +221,20 @@ pub fn split_body_sections(body: &str) -> (String, String, String) {
         Notes,
     }
     let mut cur = Sec::Pre;
+    let mut fence = FenceState::default();
 
     for line in body.lines() {
-        let trimmed = line.trim();
-        if let Some(h) = trimmed.strip_prefix("## ") {
-            let low = h.trim().to_ascii_lowercase();
-            if low.starts_with("statement")
-                || low.starts_with("definition")
-                || low.starts_with("example")
-            {
+        if !fence.step(line) {
+            if match_h2_keyword(line, &["statement", "definition", "example"]).is_some() {
                 cur = Sec::Statement;
                 continue;
-            } else if low.starts_with("proof") {
+            } else if match_h2_keyword(line, &["proof"]).is_some() {
                 cur = Sec::Proof;
                 continue;
-            } else if low.starts_with("notes") {
+            } else if match_h2_keyword(line, &["notes"]).is_some() {
                 cur = Sec::Notes;
                 continue;
-            } else if cur == Sec::Notes {
+            } else if cur == Sec::Notes && line.trim_start().starts_with("## ") {
                 // Any non-Notes heading after `## Notes` is treated as mathematical content.
                 cur = Sec::Proof;
             }
@@ -233,7 +300,8 @@ pub fn slugify(title: &str) -> String {
     }
 }
 
-/// Pick a unique slug inside `dir` (checking `<slug><suffix>`), appending `-2`, `-3`, ... on collision.
+/// Pick a unique slug inside `dir` (checking `<slug><suffix>`), appending `-2`, `-3`, ... on collision
+/// while guaranteeing the resulting slug stays within `is_valid_slug`'s 64-character limit.
 pub fn unique_slug_in(dir: &Path, base: &str, suffix: &str) -> String {
     let clean = if is_valid_slug(base) {
         base.to_string()
@@ -243,13 +311,19 @@ pub fn unique_slug_in(dir: &Path, base: &str, suffix: &str) -> String {
     if !dir.join(format!("{clean}{suffix}")).exists() {
         return clean;
     }
+    let capped = if clean.len() > 58 {
+        let cut = clean[..58].trim_end_matches('-');
+        if cut.is_empty() { "card" } else { cut }
+    } else {
+        clean.as_str()
+    };
     for n in 2..1000 {
-        let cand = format!("{clean}-{n}");
+        let cand = format!("{capped}-{n}");
         if !dir.join(format!("{cand}{suffix}")).exists() {
             return cand;
         }
     }
-    format!("{clean}-new")
+    format!("{capped}-new")
 }
 
 impl Workspace {
@@ -1199,7 +1273,17 @@ pub fn update_claim_link(
             };
             (&mut fm.deps, norm)
         }
-        "sources" => (&mut fm.sources, val.to_string()),
+        "sources" => {
+            if add
+                && let Some(ref ae) = fm.audited_excerpt
+                && crate::library::parse_source_ref(ae) == crate::library::parse_source_ref(val)
+            {
+                bail!(
+                    "cannot link `{val}` in `sources`: this card already audits it via `audited_excerpt` (citing it as a premise would be circular)"
+                );
+            }
+            (&mut fm.sources, val.to_string())
+        }
         "conventions" => (&mut fm.conventions, val.to_string()),
         _ => bail!("unsupported link field `{field}`"),
     };
@@ -1654,6 +1738,441 @@ pub fn lock_card_statement(
     }
 }
 
+/// Strictly read and parse `.evidence/<thread>/<card_id>.json` if it exists on disk, failing
+/// closed on I/O or JSON parse errors (unlike `Workspace::load_evidence`).
+pub fn read_evidence_strict(
+    root: &Path,
+    thread: &str,
+    card_id: &str,
+) -> Result<Option<EvidenceFile>> {
+    let p = root
+        .join(".evidence")
+        .join(thread)
+        .join(format!("{card_id}.json"));
+    if !p.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+    let ev: EvidenceFile = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "parse {} (refusing to bypass evidence checks on corrupt receipt)",
+            p.display()
+        )
+    })?;
+    Ok(Some(ev))
+}
+
+/// True when `proof_section` is empty or contains only the untouched starter template placeholder
+/// written by `create_card(..., CardKind::Claim)`.
+pub fn is_starter_proof_placeholder(proof_section: &str) -> bool {
+    let non_empty: Vec<&str> = proof_section
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return true;
+    }
+    non_empty.len() == 1
+        && non_empty[0]
+            .to_ascii_lowercase()
+            .starts_with("write the proof here")
+}
+
+/// True when a card carries either a non-placeholder inline `## Proof` or a declared `proof_file`.
+pub fn has_substantive_proof(doc: &ClaimDoc) -> bool {
+    doc.frontmatter
+        .proof_file
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || !is_starter_proof_placeholder(&doc.proof_section)
+}
+
+fn canonical_primary_heading(kind: CardKind) -> &'static str {
+    match kind {
+        CardKind::Claim => "Statement",
+        CardKind::Definition => "Definition",
+        CardKind::Example => "Example",
+    }
+}
+
+fn rewrite_body_for_kind_change(
+    body: &str,
+    new_kind: CardKind,
+    strip_starter_proof: bool,
+) -> String {
+    let target_kw = canonical_primary_heading(new_kind);
+    let mut fence = FenceState::default();
+    let mut replaced_primary = false;
+    let mut has_proof_heading = false;
+    let mut skipping_starter_proof = false;
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut first_notes_idx: Option<usize> = None;
+
+    for raw_line in body.split_inclusive('\n') {
+        let (line_no_nl, nl) = match raw_line.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (raw_line, ""),
+        };
+        let in_fence = fence.step(line_no_nl);
+
+        if skipping_starter_proof {
+            if !in_fence && line_no_nl.trim_start().starts_with("## ") {
+                skipping_starter_proof = false;
+            } else {
+                continue;
+            }
+        }
+
+        if !in_fence {
+            if !replaced_primary
+                && let Some((prefix, _kw, suffix)) =
+                    match_h2_keyword(line_no_nl, &["statement", "definition", "example"])
+            {
+                replaced_primary = true;
+                lines_out.push(format!("{prefix}{target_kw}{suffix}{nl}"));
+                continue;
+            }
+            if match_h2_keyword(line_no_nl, &["proof"]).is_some() {
+                if strip_starter_proof {
+                    skipping_starter_proof = true;
+                    continue;
+                }
+                has_proof_heading = true;
+            } else if first_notes_idx.is_none()
+                && match_h2_keyword(line_no_nl, &["notes"]).is_some()
+            {
+                first_notes_idx = Some(lines_out.len());
+            }
+        }
+
+        lines_out.push(raw_line.to_string());
+    }
+
+    if new_kind == CardKind::Claim && !has_proof_heading {
+        let proof_block = "## Proof\n\nWrite the proof here.\n\n".to_string();
+        if let Some(idx) = first_notes_idx {
+            let needs_leading_blank = idx > 0
+                && !lines_out[idx - 1].trim().is_empty()
+                && !lines_out[idx - 1].ends_with("\n\n");
+            if needs_leading_blank {
+                lines_out.insert(idx, format!("\n{proof_block}"));
+            } else {
+                lines_out.insert(idx, proof_block);
+            }
+        } else {
+            let mut joined = lines_out.concat();
+            if !joined.is_empty() && !joined.ends_with('\n') {
+                joined.push('\n');
+            }
+            if !joined.is_empty() && !joined.ends_with("\n\n") {
+                joined.push('\n');
+            }
+            joined.push_str("## Proof\n\nWrite the proof here.\n");
+            return joined;
+        }
+    }
+
+    lines_out.concat()
+}
+
+#[derive(Debug, Clone)]
+pub struct SetCardKindOutcome {
+    pub old_kind: CardKind,
+    pub new_kind: CardKind,
+    pub changed: bool,
+}
+
+/// Safely convert a card between `claim`, `definition`, and `example`.
+/// Fails closed if the card's statement is locked (or `.evidence/` is corrupt), guards against
+/// unintentional proof loss when converting off `claim` unless `force = true`, and rewrites ONLY
+/// the first non-fenced primary section heading (preserving trailing suffixes, proof, and notes).
+pub fn set_card_kind(
+    root: &Path,
+    thread: &str,
+    card_id: &str,
+    new_kind: CardKind,
+    force: bool,
+) -> Result<SetCardKindOutcome> {
+    if !is_valid_slug(thread) || !is_valid_slug(card_id) {
+        bail!("invalid thread or card slug");
+    }
+    let path = root
+        .join("threads")
+        .join(thread)
+        .join("cards")
+        .join(format!("{card_id}.md"));
+    if !path.is_file() {
+        bail!("unknown card `{thread}/{card_id}`");
+    }
+
+    if let Some(ev) = read_evidence_strict(root, thread, card_id)?
+        && ev.locked_statement_hash.is_some()
+    {
+        bail!(
+            "card `{thread}/{card_id}` has a locked statement; unlock it with `autocrank lock-statement --unlock {thread} {card_id}` before changing its kind"
+        );
+    }
+
+    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let doc = parse_claim_file(&raw)?;
+    let old_kind = doc.frontmatter.kind;
+    if old_kind == new_kind {
+        return Ok(SetCardKindOutcome {
+            old_kind,
+            new_kind,
+            changed: false,
+        });
+    }
+
+    let strip_starter_proof = if old_kind == CardKind::Claim && new_kind != CardKind::Claim {
+        if has_substantive_proof(&doc) {
+            if !force {
+                let mut reasons = Vec::new();
+                if !is_starter_proof_placeholder(&doc.proof_section) {
+                    reasons.push("inline `## Proof`");
+                }
+                if doc
+                    .frontmatter
+                    .proof_file
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    reasons.push("frontmatter `proof_file`");
+                }
+                bail!(
+                    "refusing to convert claim `{thread}/{card_id}` to `{}` because it has existing proof content ({}); pass `--force` to convert while keeping the proof text intact",
+                    new_kind.label(),
+                    reasons.join(" and ")
+                );
+            }
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+
+    let (mut fm, body) = split_frontmatter(&raw)?;
+    fm.kind = new_kind;
+    let new_body = rewrite_body_for_kind_change(&body, new_kind, strip_starter_proof);
+    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, new_body);
+    fs::write(&path, updated)?;
+    Ok(SetCardKindOutcome {
+        old_kind,
+        new_kind,
+        changed: true,
+    })
+}
+
+fn demote_h2_outside_fences(raw: &str) -> String {
+    let mut fence = FenceState::default();
+    let mut out = String::with_capacity(raw.len());
+    for raw_line in raw.split_inclusive('\n') {
+        let (line_no_nl, nl) = match raw_line.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (raw_line, ""),
+        };
+        if !fence.step(line_no_nl) {
+            let lead_ws = line_no_nl.len() - line_no_nl.trim_start().len();
+            if lead_ws <= 3 && line_no_nl[lead_ws..].starts_with("## ") {
+                out.push_str(&line_no_nl[..lead_ws]);
+                out.push_str("### ");
+                out.push_str(&line_no_nl[lead_ws + 3..]);
+                out.push_str(nl);
+                continue;
+            }
+        }
+        out.push_str(raw_line);
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct FromExcerptOutcome {
+    pub slug: String,
+    pub path: PathBuf,
+    pub audited_excerpt: String,
+    pub conventions: Vec<String>,
+    pub sources: Vec<String>,
+    pub warnings: Vec<String>,
+    pub locked: bool,
+}
+
+/// Create a new `claim` card auditing an ingested `library/excerpts/<source>/<slug>.md` theorem.
+/// Records `audited_excerpt` (separate from `sources` to avoid circular citations and `suspect`
+/// deadlocks), seeds `## Statement` from `ex.verbatim_body`, copies root + transitive context
+/// `conventions` (warning on thread-local shadows), and links canonicalized prerequisite `context`
+/// excerpts (excluding the audited excerpt itself) in `sources`.
+pub fn create_card_from_excerpt(
+    root: &Path,
+    thread: &str,
+    excerpt_ref: &str,
+    explicit_slug: Option<&str>,
+    explicit_title: Option<&str>,
+    lock: bool,
+) -> Result<FromExcerptOutcome> {
+    if !is_valid_slug(thread) {
+        bail!("invalid thread slug `{thread}`");
+    }
+    let ws = Workspace::load(root)?;
+    let Some(td) = ws.threads.get(thread) else {
+        bail!("unknown thread `{thread}`");
+    };
+
+    let (source_id, ex_opt) = crate::library::parse_source_ref(excerpt_ref);
+    let Some(ex_slug) = ex_opt else {
+        bail!("expected `<source>#<excerpt>` reference, got `{excerpt_ref}`");
+    };
+    let Some(ex_doc) = ws
+        .library
+        .excerpts
+        .get(source_id)
+        .and_then(|m| m.get(ex_slug))
+    else {
+        bail!("unknown library excerpt `{source_id}#{ex_slug}`");
+    };
+
+    let verbatim = ex_doc.verbatim_body.trim();
+    if verbatim.is_empty()
+        || verbatim
+            .to_ascii_lowercase()
+            .contains("transcribe the exact theorem statement")
+    {
+        bail!(
+            "excerpt `{source_id}#{ex_slug}` is empty or still contains the untranscribed starter stub; transcribe the statement before creating an audit card"
+        );
+    }
+
+    let canonical_ae = format!("{source_id}#{ex_slug}");
+
+    // Collect canonicalized direct prerequisite `context` excerpts (excluding the audited excerpt itself)
+    let mut sources_set: BTreeSet<String> = BTreeSet::new();
+    for raw_ctx in &ex_doc.frontmatter.context {
+        let (csid, cex) = crate::library::resolve_excerpt_context_ref(source_id, raw_ctx);
+        if csid == source_id && cex == ex_slug {
+            continue;
+        }
+        sources_set.insert(format!("{csid}#{cex}"));
+    }
+
+    // Collect root + transitive context `conventions` with explicit cycle protection
+    let mut conv_set: BTreeSet<String> = BTreeSet::new();
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::new();
+    visited.insert((source_id.to_string(), ex_slug.to_string()));
+    queue.push_back((source_id.to_string(), ex_slug.to_string()));
+    while let Some((cur_sid, cur_slug)) = queue.pop_front() {
+        let Some(cur_ex) = ws
+            .library
+            .excerpts
+            .get(&cur_sid)
+            .and_then(|m| m.get(&cur_slug))
+        else {
+            continue;
+        };
+        for ck in &cur_ex.frontmatter.conventions {
+            conv_set.insert(ck.clone());
+        }
+        for raw_ctx in &cur_ex.frontmatter.context {
+            let (csid, cex) = crate::library::resolve_excerpt_context_ref(&cur_sid, raw_ctx);
+            if visited.insert((csid.to_string(), cex.to_string())) {
+                queue.push_back((csid.to_string(), cex.to_string()));
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for ck in &conv_set {
+        let in_root = ws.conventions.symbols.contains_key(ck);
+        let in_thread = td.conventions.symbols.contains_key(ck);
+        if in_root && in_thread {
+            warnings.push(format!(
+                "convention `{ck}` is shadowed in `threads/{thread}/conventions.toml`; verify notation matches `{canonical_ae}`"
+            ));
+        } else if !in_root && !in_thread {
+            warnings.push(format!(
+                "convention `{ck}` referenced by `{canonical_ae}` (or its context) is not defined in `conventions.toml`"
+            ));
+        }
+    }
+
+    let title = explicit_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ex_doc.frontmatter.title.as_str())
+        .to_string();
+
+    let cards_dir = td.dir.join("cards");
+    fs::create_dir_all(&cards_dir)?;
+    let slug = match explicit_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if !is_valid_slug(s) {
+                bail!("invalid card slug `{s}`");
+            }
+            s.to_string()
+        }
+        None => unique_slug_in(&cards_dir, ex_slug, ".md"),
+    };
+    let card_path = cards_dir.join(format!("{slug}.md"));
+    if card_path.exists() {
+        bail!("card `{thread}/{slug}` already exists");
+    }
+
+    let conventions: Vec<String> = conv_set.into_iter().collect();
+    let sources: Vec<String> = sources_set.into_iter().collect();
+    let fm = ClaimFrontmatter {
+        title,
+        kind: CardKind::Claim,
+        lifecycle: Lifecycle::Active,
+        superseded_by: None,
+        deps: Vec::new(),
+        conventions: conventions.clone(),
+        sources: sources.clone(),
+        audited_excerpt: Some(canonical_ae.clone()),
+        proof_file: None,
+        pdf_file: None,
+        checks: Vec::new(),
+    };
+
+    let seeded_stmt = demote_h2_outside_fences(verbatim);
+    let pages_note = ex_doc
+        .frontmatter
+        .pages
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| format!(" (pages {})", p.trim()))
+        .unwrap_or_default();
+    let body = format!(
+        "\n## Statement\n\n{seeded_stmt}\n\n\
+         ## Proof\n\n\
+         Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
+         ## Notes\n\n\
+         Auditing ingested excerpt `{canonical_ae}`{pages_note} (`library/excerpts/{source_id}/{ex_slug}.md`).\n\
+         Edits under `## Notes` do not invalidate the Merkle hash.\n"
+    );
+    let content = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
+    fs::write(&card_path, content)?;
+
+    let mut locked = false;
+    if lock {
+        let ws2 = Workspace::load(root)?;
+        lock_card_statement(&ws2, thread, &slug, false)?;
+        locked = true;
+    }
+
+    Ok(FromExcerptOutcome {
+        slug,
+        path: card_path,
+        audited_excerpt: canonical_ae,
+        conventions,
+        sources,
+        warnings,
+        locked,
+    })
+}
+
 /// Update `lifecycle` on a card without disturbing its Markdown body or notes.
 pub fn set_claim_lifecycle(
     root: &Path,
@@ -1759,6 +2278,9 @@ pub fn render_thread_context(
         if let Some(ref pf) = doc.frontmatter.proof_file {
             out.push_str(&format!("Proof file: `{pf}`\n"));
         }
+        if let Some(ref ae) = doc.frontmatter.audited_excerpt {
+            out.push_str(&format!("Audited excerpt: `{ae}`\n"));
+        }
         let stmt_heading = match doc.frontmatter.kind {
             CardKind::Definition => "Definition",
             CardKind::Example => "Example",
@@ -1776,7 +2298,8 @@ pub fn render_thread_context(
             out.push_str(&format!("\n### Notes (unhashed)\n{notes_sec}\n"));
         }
 
-        if let Some(ev) = td.evidence.get(cid)
+        if doc.frontmatter.kind == CardKind::Claim
+            && let Some(ev) = td.evidence.get(cid)
             && let Some(ref rr) = ev.referee
         {
             let stale_tag = if st.referee_stale { " [STALE]" } else { "" };
@@ -2325,5 +2848,292 @@ mod tests {
             Some(s2.as_str())
         );
         assert_ne!(ev3.statement_history[2].to_statement_hash, s2);
+    }
+
+    #[test]
+    fn split_body_sections_respects_commonmark_fences_and_word_boundaries() {
+        let body = "\
+## Statement (Theorem 3.1)
+
+Main statement text.
+
+```markdown
+## Proof
+
+Fenced proof inside statement must NOT split sections.
+```
+
+   ~~~~text
+## Notes
+
+Tilde-fenced notes inside statement must NOT split sections.
+   ~~~~
+
+## Statements
+
+Not a real statement heading (word boundary rejects plural).
+
+## Proof (Sketch)
+
+Actual proof body with ````inline backtick fence-like text ```` still in proof.
+
+## Notes
+
+Actual notes section.
+";
+        let (stmt, proof, notes) = split_body_sections(body);
+        assert!(stmt.contains("Main statement text."));
+        assert!(stmt.contains("Fenced proof inside statement"));
+        assert!(stmt.contains("Tilde-fenced notes inside statement"));
+        assert!(stmt.contains("## Statements"));
+        assert!(proof.contains("Actual proof body"));
+        assert!(!proof.contains("Fenced proof inside statement"));
+        assert!(notes.contains("Actual notes section."));
+        assert!(!notes.contains("Tilde-fenced notes inside statement"));
+    }
+
+    #[test]
+    fn set_card_kind_safe_rewrite_lock_and_force_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "c1", "Starter Claim", CardKind::Claim).unwrap();
+
+        // 1. Claim with untouched starter proof + trailing heading suffix -> Definition strips starter proof and preserves suffix + fenced ## Proof.
+        let p = root.join("threads/t1/cards/c1.md");
+        fs::write(
+            &p,
+            "+++\ntitle = \"Starter Claim\"\nkind = \"claim\"\n+++\n\n## Statement (Theorem 1)\n\nLet $x \\in X$.\n\n```md\n## Proof\nkeep inside fence\n```\n\n## Proof\n\nWrite the proof here (or set `proof_file = \"notes/c1.tex\"` in frontmatter for a full LaTeX proof).\n\n## Notes\n\nKeep note.\n",
+        )
+        .unwrap();
+        let out = set_card_kind(root, "t1", "c1", CardKind::Definition, false).unwrap();
+        assert_eq!(out.old_kind, CardKind::Claim);
+        assert_eq!(out.new_kind, CardKind::Definition);
+        assert!(out.changed);
+        let raw_def = fs::read_to_string(&p).unwrap();
+        assert!(raw_def.contains("kind = \"definition\""));
+        assert!(raw_def.contains("## Definition (Theorem 1)"));
+        assert!(raw_def.contains("keep inside fence"));
+        assert!(raw_def.contains("## Notes\n\nKeep note."));
+        assert!(!raw_def.contains("Write the proof here"));
+
+        // 2. Definition -> Claim rewrites heading preserving suffix and inserts ## Proof before ## Notes.
+        let out2 = set_card_kind(root, "t1", "c1", CardKind::Claim, false).unwrap();
+        assert!(out2.changed);
+        let raw_claim = fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            parse_claim_file(&raw_claim).unwrap().frontmatter.kind,
+            CardKind::Claim
+        );
+        assert!(!raw_claim.contains("kind = \"definition\""));
+        assert!(raw_claim.contains("## Statement (Theorem 1)"));
+        let proof_pos = raw_claim.rfind("\n## Proof\n").unwrap();
+        let notes_pos = raw_claim.rfind("\n## Notes\n").unwrap();
+        assert!(
+            proof_pos < notes_pos,
+            "inserted ## Proof must precede ## Notes:\n{raw_claim}"
+        );
+
+        // 3. Substantive inline proof blocks Claim -> Example without force, succeeds with force and preserves proof.
+        fs::write(
+            &p,
+            "+++\ntitle = \"Starter Claim\"\nkind = \"claim\"\n+++\n\n## Statement\n\n$1 + 1 = 2$.\n\n## Proof\n\nImmediate from successor axiom.\n\n## Notes\n\nKeep.\n",
+        )
+        .unwrap();
+        assert!(
+            set_card_kind(root, "t1", "c1", CardKind::Example, false).is_err(),
+            "substantive proof must require force"
+        );
+        let out3 = set_card_kind(root, "t1", "c1", CardKind::Example, true).unwrap();
+        assert!(out3.changed);
+        let raw_ex = fs::read_to_string(&p).unwrap();
+        assert!(raw_ex.contains("kind = \"example\""));
+        assert!(raw_ex.contains("## Example"));
+        assert!(raw_ex.contains("Immediate from successor axiom."));
+
+        // 4. External proof_file also requires force on downgrade.
+        fs::write(
+            &p,
+            "+++\ntitle = \"External Proof Claim\"\nkind = \"claim\"\nproof_file = \"notes/p.tex\"\n+++\n\n## Statement\n\nClaim statement.\n",
+        )
+        .unwrap();
+        assert!(set_card_kind(root, "t1", "c1", CardKind::Definition, false).is_err());
+        let out4 = set_card_kind(root, "t1", "c1", CardKind::Definition, true).unwrap();
+        assert!(out4.changed);
+
+        // 5. Locked statement fails closed, and corrupt .evidence JSON also fails closed.
+        let ws = Workspace::load(root).unwrap();
+        lock_card_statement(&ws, "t1", "c1", false).unwrap();
+        assert!(set_card_kind(root, "t1", "c1", CardKind::Claim, true).is_err());
+
+        let ev_path = root.join(".evidence/t1/c1.json");
+        fs::write(&ev_path, "{corrupt json").unwrap();
+        let err = set_card_kind(root, "t1", "c1", CardKind::Claim, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refusing to bypass evidence checks on corrupt receipt"),
+            "corrupt evidence must fail closed, got: {err}"
+        );
+
+        // 6. unique_slug_in respects the 64-char slug ceiling even when appending -2.
+        let long_base = "a".repeat(64);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let s1 = unique_slug_in(tmp_dir.path(), &long_base, ".md");
+        assert!(is_valid_slug(&s1));
+        fs::write(tmp_dir.path().join(format!("{s1}.md")), "").unwrap();
+        let s2 = unique_slug_in(tmp_dir.path(), &long_base, ".md");
+        assert!(
+            is_valid_slug(&s2),
+            "expected valid slug <= 64 chars, got {s2}"
+        );
+        assert!(s2.ends_with("-2"));
+    }
+
+    #[test]
+    fn create_card_from_excerpt_context_conventions_cycles_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+
+        // Add workspace shared conventions + a shadowing thread-local convention.
+        add_shared_convention(
+            root,
+            "g-group",
+            "$G$",
+            "Finite group",
+            None,
+            Some("H".to_string()),
+        )
+        .unwrap();
+        add_shared_convention(
+            root,
+            "k-field",
+            "$K$",
+            "Algebraically closed field",
+            None,
+            None,
+        )
+        .unwrap();
+        add_convention(
+            root,
+            "t1",
+            "g-group",
+            "$G$",
+            "Thread-local override group",
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Create a library source + cyclic context excerpts + stub excerpt.
+        fs::create_dir_all(root.join("library/excerpts/paper")).unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.paper]\ncitation = \"Paper (2025)\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/excerpts/paper/stub.md"),
+            "+++\nsource = \"paper\"\ntitle = \"Stub\"\nstatus = \"draft\"\n+++\n\nTranscribe the exact theorem statement and hypotheses here, then verify side-by-side against the PDF page.\n",
+        )
+        .unwrap();
+        // ex_b cites ex_a in context (creating a cycle ex_a -> ex_b -> ex_a) and adds conv k-field + missing conv ghost-conv
+        fs::write(
+            root.join("library/excerpts/paper/ex-b.md"),
+            "+++\nsource = \"paper\"\ntitle = \"Context Lemma B\"\nstatus = \"verified\"\ncontext = [\"paper#ex-a\"]\nconventions = [\"k-field\", \"ghost-conv\"]\n+++\n\nEvery $K$-space has a basis.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/excerpts/paper/ex-a.md"),
+            "+++\nsource = \"paper\"\ntitle = \"Main Theorem A\"\nstatus = \"verified\"\nsuspect = true\nsuspect_note = \"Check edge case\"\ncontext = [\"paper#ex-b\", \"paper#ex-a\"]\nconventions = [\"g-group\"]\n+++\n\n## Subheading inside excerpt\n\nFor every $G$, statement A holds.\n\n```md\n## Keep fenced heading\n```\n\n## Notes\n\nExcerpt notes should stay in excerpt.\n",
+        )
+        .unwrap();
+
+        // Unknown thread fails fast.
+        assert!(
+            create_card_from_excerpt(root, "missing", "paper#ex-a", None, None, false).is_err()
+        );
+        // Stub excerpt fails cleanly.
+        assert!(create_card_from_excerpt(root, "t1", "paper#stub", None, None, false).is_err());
+
+        // Create card from ex-a with --lock.
+        let created =
+            create_card_from_excerpt(root, "t1", "paper#ex-a", Some("audit-a"), None, true)
+                .unwrap();
+        assert_eq!(created.slug, "audit-a");
+        assert_eq!(created.audited_excerpt, "paper#ex-a");
+        assert!(created.locked);
+        assert_eq!(created.sources, vec!["paper#ex-b".to_string()]);
+        assert_eq!(
+            created.conventions,
+            vec![
+                "g-group".to_string(),
+                "ghost-conv".to_string(),
+                "k-field".to_string()
+            ]
+        );
+        assert!(
+            created
+                .warnings
+                .iter()
+                .any(|w| w.contains("g-group") && w.contains("shadowed")),
+            "expected shadow warning for g-group, got: {:?}",
+            created.warnings
+        );
+        assert!(
+            created.warnings.iter().any(|w| w.contains("ghost-conv")),
+            "expected missing convention warning for ghost-conv, got: {:?}",
+            created.warnings
+        );
+
+        let card_raw = fs::read_to_string(&created.path).unwrap();
+        assert!(card_raw.contains("audited_excerpt = \"paper#ex-a\""));
+        assert!(card_raw.contains("### Subheading inside excerpt"));
+        assert!(card_raw.contains("```md\n## Keep fenced heading\n```"));
+        assert!(!card_raw.contains("Excerpt notes should stay in excerpt."));
+
+        // Linking a card's own audited_excerpt in sources is rejected.
+        let link_err = update_claim_link(root, "t1", "audit-a", "sources", "paper#ex-a", true)
+            .unwrap_err()
+            .to_string();
+        assert!(link_err.contains("already audits it via `audited_excerpt`"));
+
+        // Merkle evaluation, blind referee prompt, and audit dossier MUST terminate cleanly on cyclic context
+        // and MUST NOT pull ex-a back in (no suspect taint on audit-a, no ex-a in [EX:N]!).
+        // Define `ghost-conv` now so only an unwanted `suspect` / `ex-a` taint could remain.
+        add_shared_convention(root, "ghost-conv", "$\\Gamma$", "Defined now", None, None).unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let eval = crate::merkle::evaluate_workspace(&ws);
+        let st = eval.card("t1", "audit-a").unwrap();
+        assert!(st.statement_locked);
+        assert!(
+            st.taint_entries.is_empty(),
+            "audited_excerpt suspect flag must NOT taint audit-a (even under cyclic context), got: {:?}",
+            st.taint_entries
+        );
+        let (prompt, _corpus) =
+            crate::referee::compose_referee_packet(&ws, "t1", "audit-a", None).unwrap();
+        let sources_block = prompt
+            .split("### Cited sources & excerpts")
+            .nth(1)
+            .expect("expected Cited sources & excerpts block");
+        assert!(sources_block.contains("Context Lemma B"));
+        assert!(
+            !sources_block.contains("paper#ex-a") && !sources_block.contains("Main Theorem A"),
+            "cyclic context must not inline audited_excerpt ex-a as a referee source excerpt:\n{sources_block}"
+        );
+        let report = crate::audit::build_audit_report(
+            &ws,
+            &eval,
+            &crate::drivers::DriversFile::default(),
+            Some("t1"),
+        )
+        .unwrap();
+        assert!(
+            report.integrity_errors.is_empty(),
+            "unexpected integrity errors: {:?}",
+            report.integrity_errors
+        );
     }
 }

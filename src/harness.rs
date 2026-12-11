@@ -273,7 +273,8 @@ If the user explicitly wants to re-prove or audit the paper's proofs line-by-lin
 5. **Do NOT create `claim` cards for adopted background theorems:**
    - Cite `sources = ["<slug>#<ex>"]` directly from your own new `claim` cards.
    - If you later doubt a published result, flag it with `autocrank source suspect <slug> <ex>` (pauses downstream Frontier/Swarm)
-     and offer to audit it in a dedicated thread via `/autocrank-decompile`.
+     and offer to audit it via `autocrank card from-excerpt <audit-thread> <slug>#<ex>` (seeds `## Statement` from the excerpt,
+     sets `audited_excerpt` without circular `sources`, and copies root + transitive context conventions) or `/autocrank-decompile`.
 "#
 }
 
@@ -321,6 +322,7 @@ If the user just wants to cite the paper's theorems as background facts, use `/a
    - Earlier sections you trust without auditing stay **ONLY as `SRC` excerpts** (cite via `sources = ["<slug>#<ex>"]`).
    - Never run `autocrank source verify-excerpt` or set `status = "verified"` yourself.
 4. **Split ONLY the audited proofs into atomic, prose-titled cards:**
+   - `autocrank card from-excerpt <thread> <slug>#<excerpt>` to seed a `claim` card directly from an ingested `SRC` excerpt (records `audited_excerpt`, links prerequisite `context` excerpts in `sources`, and copies root + transitive context conventions)
    - `autocrank new-card <thread> "<clean prose title>" --kind definition` for setups/constructions
    - `autocrank new-card <thread> "<clean prose title>"` (default `claim`) for each lemma/theorem whose proof you are auditing
    - `autocrank new-card <thread> "<clean prose title>" --kind example` for worked computations/toy models
@@ -764,6 +766,97 @@ fn check_post_excerpt_integrity(ws_root: &Path, rel: &Path) -> Option<String> {
     None
 }
 
+fn split_shell_segments(cmd: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = cmd.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b';' | b'\n' | b'|' | b'&' => {
+                out.push(&cmd[start..i]);
+                if i + 1 < bytes.len()
+                    && bytes[i + 1] == bytes[i]
+                    && matches!(bytes[i], b'|' | b'&')
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push(&cmd[start..]);
+    out
+}
+
+/// Fail-closed allowlist for `autocrank card|claim set-kind`: permits ONLY plain, unquoted,
+/// unexpanded promotions to `claim` (or its claim aliases) and blocks every downgrade, obfuscation,
+/// quoting, escaping, variable/command expansion, subshell, or unknown flag.
+fn is_allowed_agent_set_kind_segment(seg: &str) -> bool {
+    if seg
+        .chars()
+        .any(|c| matches!(c, '\'' | '"' | '`' | '$' | '\\' | '(' | ')' | '{' | '}'))
+    {
+        return false;
+    }
+    let tokens: Vec<String> = seg
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let Some(ac_idx) = tokens
+        .iter()
+        .position(|t| t == "autocrank" || t.ends_with("/autocrank"))
+    else {
+        return false;
+    };
+    let mut i = ac_idx + 1;
+    // Skip optional global `--root <dir>` / `--root=<dir>` before `card|claim`
+    while i < tokens.len() {
+        if tokens[i] == "--root" {
+            i += 2;
+        } else if tokens[i].starts_with("--root=") {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i + 1 >= tokens.len()
+        || !matches!(tokens[i].as_str(), "card" | "claim")
+        || tokens[i + 1] != "set-kind"
+    {
+        return false;
+    }
+    i += 2;
+    let mut positionals: Vec<&str> = Vec::new();
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--root" {
+            if i + 1 >= tokens.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if tok.starts_with("--root=") || tok == "--force" {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            return false;
+        }
+        positionals.push(tok);
+        i += 1;
+    }
+    positionals.len() == 3
+        && matches!(
+            positionals[2],
+            "claim" | "lemma" | "theorem" | "proposition" | "corollary"
+        )
+}
+
 fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
     let low = cmd.to_ascii_lowercase();
     if low.contains("verify-excerpt") {
@@ -781,13 +874,40 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
             "Blocked by autocrank hook: `autocrank lock-statement --unlock` is human-only. Ask the repository owner to unlock the statement in an interactive terminal or `autocrank serve`.\n",
         );
     }
-    // Block `autocrank verify <thread> <claim>` (human-only sign-off), while allowing `manuscript verify`.
-    let tokens: Vec<&str> = low.split_whitespace().collect();
-    for win in tokens.windows(2) {
-        if (win[0] == "autocrank" || win[0].ends_with("/autocrank")) && win[1] == "verify" {
+    for seg in split_shell_segments(cmd) {
+        let seg_low = seg.to_ascii_lowercase();
+        let seg_tokens: Vec<&str> = seg_low.split_whitespace().collect();
+        if seg_tokens.first().copied() == Some("git") {
+            continue;
+        }
+        if seg_low.contains("autocrank")
+            && seg_low.contains("set-kind")
+            && !is_allowed_agent_set_kind_segment(seg)
+        {
             return Some(
-                "Blocked by autocrank hook: `autocrank verify` (human sign-off) is human-only. Run `autocrank referee run` for blind auditing and leave human sign-off to the repository owner.\n",
+                "Blocked by autocrank hook: downgrading or obfuscating `autocrank card set-kind` is human-only. Agents may only run plain literal promotions to `claim` (e.g. `autocrank card set-kind <thread> <card> claim`).\n",
             );
+        }
+        // Block `autocrank [--root <dir>] verify <thread> <claim>` (human-only sign-off), while allowing `manuscript verify`.
+        if let Some(ac_idx) = seg_tokens
+            .iter()
+            .position(|t| *t == "autocrank" || t.ends_with("/autocrank"))
+        {
+            let mut j = ac_idx + 1;
+            while j < seg_tokens.len() {
+                if seg_tokens[j] == "--root" {
+                    j += 2;
+                } else if seg_tokens[j].starts_with("--root=") {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if seg_tokens.get(j).copied() == Some("verify") {
+                return Some(
+                    "Blocked by autocrank hook: `autocrank verify` (human sign-off) is human-only. Run `autocrank referee run` for blind auditing and leave human sign-off to the repository owner.\n",
+                );
+            }
         }
     }
     if low.contains("library/excerpts") && low.contains("verified") {
@@ -1424,5 +1544,50 @@ mod tests {
             evaluate_hook(EditHookEvent::ClaudePreBash, &initial_lock_bash, root).exit_code,
             0
         );
+
+        // Fail-closed `set-kind` allowlist: blocks downgrades, aliases, quotes, escapes, expansions,
+        // subshells, and --root reordering; allows plain literal promotions even on `setup`/`def` slugs.
+        for blocked_cmd in [
+            "autocrank card set-kind main c1 definition",
+            "autocrank claim set-kind main c1 def",
+            "autocrank --root /tmp/x card set-kind main c1 example --force",
+            "autocrank card set-kind main c1 ex",
+            "autocrank card set-kind main c1 setup",
+            "autocrank card set-kind main c1 \"def\"",
+            "autocrank card set-kind main c1 d''ef",
+            "autocrank card set-kind main c1 d\\ef",
+            "K=def; autocrank card set-kind main c1 $K",
+            "(autocrank card set-kind main c1 definition)",
+            "autocrank --root /tmp/x verify main c1",
+        ] {
+            let payload = serde_json::json!({
+                "cwd": root,
+                "tool_input": { "command": blocked_cmd }
+            })
+            .to_string();
+            assert_eq!(
+                evaluate_hook(EditHookEvent::ClaudePreBash, &payload, root).exit_code,
+                2,
+                "expected hook to block `{blocked_cmd}`"
+            );
+        }
+        for allowed_cmd in [
+            "autocrank card set-kind main setup claim",
+            "autocrank --root /tmp/x claim set-kind main def lemma",
+            "direnv exec . autocrank card set-kind main ex-1 theorem",
+            "autocrank manuscript verify main notes/paper.tex",
+            "git commit -m \"Add autocrank card set-kind\"",
+        ] {
+            let payload = serde_json::json!({
+                "cwd": root,
+                "tool_input": { "command": allowed_cmd }
+            })
+            .to_string();
+            assert_eq!(
+                evaluate_hook(EditHookEvent::ClaudePreBash, &payload, root).exit_code,
+                0,
+                "expected hook to allow `{allowed_cmd}`"
+            );
+        }
     }
 }

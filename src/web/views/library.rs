@@ -284,6 +284,7 @@ pub fn render_library_partial(
             };
 
             let mut used_by_links: Vec<String> = Vec::new();
+            let mut audited_by_links: Vec<String> = Vec::new();
             for (t_slug, td) in &ws.threads {
                 for (c_id, cdoc) in &td.claims {
                     let cites_direct = cdoc.frontmatter.sources.iter().any(|raw| {
@@ -298,6 +299,22 @@ pub fn render_library_partial(
                             title = escape_html(&cdoc.frontmatter.title),
                         ));
                     }
+                    let audits_direct =
+                        cdoc.frontmatter
+                            .audited_excerpt
+                            .as_deref()
+                            .is_some_and(|raw| {
+                                let (s, e) = crate::library::parse_source_ref(raw);
+                                s == sid && e == Some(ex_slug)
+                            });
+                    if audits_direct {
+                        audited_by_links.push(format!(
+                            r#"<a class="chip-hairline" href="/t/{t}/c/{c}" title="{title}">{t}/{c}</a>"#,
+                            t = escape_html(t_slug),
+                            c = escape_html(c_id),
+                            title = escape_html(&cdoc.frontmatter.title),
+                        ));
+                    }
                 }
             }
             let mut meta_rows = String::new();
@@ -306,6 +323,13 @@ pub fn render_library_partial(
                     r#"<div class="ex-meta-row"><span class="ex-meta-label">Used by ({n})</span><div class="ex-meta-chips">{links}</div></div>"#,
                     n = used_by_links.len(),
                     links = used_by_links.join(" "),
+                ));
+            }
+            if !audited_by_links.is_empty() {
+                meta_rows.push_str(&format!(
+                    r#"<div class="ex-meta-row"><span class="ex-meta-label">Audited by ({n})</span><div class="ex-meta-chips">{links}</div></div>"#,
+                    n = audited_by_links.len(),
+                    links = audited_by_links.join(" "),
                 ));
             }
             if !ex_doc.frontmatter.context.is_empty() {

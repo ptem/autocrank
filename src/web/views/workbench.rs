@@ -32,6 +32,7 @@ pub fn render_claim_panes(
     drivers: &DriversFile,
     cid_raw: &str,
     flash: Option<&str>,
+    err_flash: Option<&str>,
     active_job_id: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
@@ -53,9 +54,19 @@ pub fn render_claim_panes(
         diags_html.push_str("</div>");
     }
 
-    let flash_html = flash
-        .map(|m| format!(r#"<div class="alert success">{}</div>"#, escape_html(m)))
-        .unwrap_or_default();
+    let mut flash_html = String::new();
+    if let Some(m) = flash {
+        flash_html.push_str(&format!(
+            r#"<div class="alert success">{}</div>"#,
+            escape_html(m)
+        ));
+    }
+    if let Some(e) = err_flash {
+        flash_html.push_str(&format!(
+            r#"<div class="alert error">{}</div>"#,
+            escape_html(e)
+        ));
+    }
 
     let job_stream_html = if let Some(jid) = active_job_id {
         let jid_esc = escape_html(jid);
@@ -938,7 +949,24 @@ pub fn render_claim_panes(
             ));
         }
     }
-    if let Some(r) = ev.and_then(|e| e.referee.as_ref()) {
+    if doc.frontmatter.kind != CardKind::Claim {
+        let msg = if doc.frontmatter.kind == CardKind::Definition {
+            "Definitions do not require a referee pass."
+        } else {
+            "Examples do not require a referee pass."
+        };
+        ref_html.push_str(&format!(r#"<div class="small muted">{msg}</div>"#));
+        if let Some(r) = ev.and_then(|e| e.referee.as_ref()) {
+            ref_html.push_str(&format!(
+                r#"<details class="rr-subform">
+  <summary class="small muted">Prior claim referee record ({v}, historical)</summary>
+  <div class="rr-verdict-notes">{notes}</div>
+</details>"#,
+                v = r.verdict,
+                notes = escape_html(&r.notes),
+            ));
+        }
+    } else if let Some(r) = ev.and_then(|e| e.referee.as_ref()) {
         if st.referee_stale {
             ref_html.push_str(&format!(
                 r#"<div class="rr-blocker-line">Outdated: bound to <code>{}</code>, current hash is <code>{}</code>.</div>"#,
@@ -1014,14 +1042,7 @@ pub fn render_claim_panes(
             ));
         }
     } else {
-        let msg = if doc.frontmatter.kind == CardKind::Definition {
-            "Definitions do not require a referee pass."
-        } else if doc.frontmatter.kind == CardKind::Example {
-            "Examples do not require a referee pass."
-        } else {
-            "No referee record yet."
-        };
-        ref_html.push_str(&format!(r#"<div class="small muted">{msg}</div>"#));
+        ref_html.push_str(r#"<div class="small muted">No referee record yet.</div>"#);
     }
 
     if doc.frontmatter.kind == CardKind::Claim
@@ -1075,7 +1096,9 @@ pub fn render_claim_panes(
         }
     }
 
-    if let Some(hs) = ev.and_then(|e| e.human_signoff.as_ref()) {
+    if doc.frontmatter.kind == CardKind::Claim
+        && let Some(hs) = ev.and_then(|e| e.human_signoff.as_ref())
+    {
         let hs_label = if st.human_current && st.referee_gap_waived {
             format!(
                 "Signed on <code>{}</code> &middot; waived referee gap",
@@ -1247,8 +1270,35 @@ pub fn render_claim_panes(
             ));
         }
 
+        let kind_disabled = if st.statement_locked { " disabled" } else { "" };
+        let kind_title = if st.statement_locked {
+            r#" title="Unlock statement before changing card kind""#
+        } else {
+            ""
+        };
+        let kind_extra = if st.statement_locked {
+            r#"<div class="small muted" style="margin-top:4px">Unlock statement to change card kind.</div>"#.to_string()
+        } else if doc.frontmatter.kind == CardKind::Claim
+            && crate::workspace::has_substantive_proof(doc)
+        {
+            r#"<label class="rr-check-opt" style="margin-top:4px"><input type="checkbox" name="force" value="1" form="wb-kind-form" /><span>Keep existing proof when converting off claim</span></label>"#.to_string()
+        } else {
+            String::new()
+        };
         ref_html.push_str(&format!(
-            r#"<div class="rr-lifecycle-row">
+            r#"<div class="rr-lifecycle-row"{kind_title}>
+  <span class="muted">Kind</span>
+  <form id="wb-kind-form" method="post" action="/t/{slug}/c/{cid}/kind">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select name="kind" aria-label="Card kind"{kind_disabled}>
+      <option value="claim"{k_clm}>claim</option>
+      <option value="definition"{k_def}>definition</option>
+      <option value="example"{k_ex}>example</option>
+    </select>
+    <button type="submit" class="rr-btn-compact"{kind_disabled}>Update</button>
+  </form>
+</div>{kind_extra}
+<div class="rr-lifecycle-row">
   <span class="muted">Lifecycle</span>
   <form method="post" action="/t/{slug}/c/{cid}/lifecycle">
     <input type="hidden" name="csrf" value="{csrf}" />
@@ -1262,6 +1312,21 @@ pub fn render_claim_panes(
   </form>
 </div>"#,
             csrf = escape_html(csrf_token),
+            k_clm = if doc.frontmatter.kind == CardKind::Claim {
+                " selected"
+            } else {
+                ""
+            },
+            k_def = if doc.frontmatter.kind == CardKind::Definition {
+                " selected"
+            } else {
+                ""
+            },
+            k_ex = if doc.frontmatter.kind == CardKind::Example {
+                " selected"
+            } else {
+                ""
+            },
             lc_act = if doc.frontmatter.lifecycle == Lifecycle::Active {
                 " selected"
             } else {
@@ -1657,11 +1722,16 @@ pub fn render_claim_panes(
                 ));
             }
         }
+        let audited_pair = doc.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
+            let (s, e) = parse_source_ref(ae);
+            e.map(|ex| (s, ex))
+        });
         for (sid, ls) in &ws.library.index.sources {
             if let Some(ex_map) = ws.library.excerpts.get(sid) {
                 for (ex, ex_doc) in ex_map {
                     let full = format!("{sid}#{ex}");
-                    if !doc.frontmatter.sources.contains(&full) {
+                    let is_audited_self = audited_pair == Some((sid.as_str(), ex.as_str()));
+                    if !is_audited_self && !doc.frontmatter.sources.contains(&full) {
                         src_opts.push_str(&format!(
                             r#"<option value="sources:{full}">{full} — {t}</option>"#,
                             full = escape_html(&full),
@@ -1734,19 +1804,56 @@ pub fn render_claim_panes(
         }
     }
 
-    let audit_count =
-        doc.frontmatter.checks.len() + usize::from(ev.and_then(|e| e.referee.as_ref()).is_some());
+    let audited_excerpt_section = if let Some(ref raw_ae) = doc.frontmatter.audited_excerpt {
+        let (ae_sid, ae_ex_opt) = parse_source_ref(raw_ae);
+        let resolved_ex = ae_ex_opt.and_then(|ex_slug| {
+            if ws.library.index.sources.contains_key(ae_sid) {
+                ws.library
+                    .excerpts
+                    .get(ae_sid)
+                    .and_then(|m| m.get(ex_slug))
+                    .map(|ex_doc| (ex_slug, ex_doc))
+            } else {
+                None
+            }
+        });
+        let inner = if let Some((ex_slug, ex_doc)) = resolved_ex {
+            format!(
+                r#"<div class="premise-item"><div class="link-row"><a href="/library/{s}/e/{e}">{t}</a><span class="small muted"><code>{s}#{e}</code></span></div></div>"#,
+                s = escape_html(ae_sid),
+                e = escape_html(ex_slug),
+                t = escape_html(&ex_doc.frontmatter.title),
+            )
+        } else {
+            format!(
+                r#"<div class="premise-item"><div class="link-row"><span class="rr-status-inline error"><code>{}</code> (missing excerpt)</span></div></div>"#,
+                escape_html(raw_ae),
+            )
+        };
+        format!(
+            r#"<div class="rr-section">
+        <div class="rr-head-row"><h2>Audited excerpt</h2></div>
+        {inner}
+      </div>"#
+        )
+    } else {
+        String::new()
+    };
+
+    let is_claim = doc.frontmatter.kind == CardKind::Claim;
+    let audit_count = doc.frontmatter.checks.len()
+        + usize::from(is_claim && ev.and_then(|e| e.referee.as_ref()).is_some());
     let premises_count =
         doc.frontmatter.deps.len() + doc.frontmatter.sources.len() + downstream_count;
     let notation_count = doc.frontmatter.conventions.len();
     let audit_dot = if st.has_failed_check
         || st.statement_lock_broken
-        || ev
-            .and_then(|e| e.referee.as_ref())
-            .is_some_and(|r| r.verdict == RefereeVerdict::Fail || r.verdict == RefereeVerdict::Gap)
-    {
+        || (is_claim
+            && ev.and_then(|e| e.referee.as_ref()).is_some_and(|r| {
+                r.verdict == RefereeVerdict::Fail || r.verdict == RefereeVerdict::Gap
+            })) {
         r#"<span class="rr-dot error"></span>"#
-    } else if !blocker_items.is_empty() || st.referee_stale {
+    } else if !blocker_items.is_empty() || (is_claim && st.referee_stale) {
         r#"<span class="rr-dot warning"></span>"#
     } else {
         ""
@@ -1793,6 +1900,7 @@ pub fn render_claim_panes(
       </div>
     </div>
     <div class="rr-panel{premises_active}" data-rr-panel="premises">
+      {audited_excerpt_section}
       <div class="rr-section">
         <div class="rr-head-row"><h2>Upstream cards</h2><span class="tabular">{nd}</span></div>
         {upstream_html}
@@ -1852,6 +1960,7 @@ pub fn render_claim_workbench(
     filter: &str,
     show_inactive: bool,
     flash: Option<&str>,
+    err_flash: Option<&str>,
     active_job_id: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
@@ -1907,6 +2016,7 @@ pub fn render_claim_workbench(
         drivers,
         cid_raw,
         flash,
+        err_flash,
         active_job_id,
         mode,
         csrf_token,

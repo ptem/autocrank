@@ -149,6 +149,9 @@ pub async fn detect_card_integrity_drift(
                 if old_fm.sources != now_fm.sources {
                     reasons.push("Cited card sources/excerpts changed".into());
                 }
+                if old_fm.audited_excerpt != now_fm.audited_excerpt {
+                    reasons.push("Audited excerpt provenance target changed".into());
+                }
                 if old_fm.deps != now_fm.deps {
                     reasons.push("Card upstream dependencies changed".into());
                 }

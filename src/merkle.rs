@@ -349,6 +349,12 @@ fn compute_hash(
                 hasher.update(b":");
                 hasher.update(canonicalize_text(&ex_doc.verbatim_body).as_bytes());
                 let mut seen_ctx = BTreeSet::new();
+                if let Some(ref ae) = claim.frontmatter.audited_excerpt {
+                    let (ae_sid, ae_ex) = parse_source_ref(ae);
+                    if let Some(ae_slug) = ae_ex {
+                        seen_ctx.insert((ae_sid.to_string(), ae_slug.to_string()));
+                    }
+                }
                 seen_ctx.insert((sid.to_string(), ex_slug.to_string()));
                 hash_excerpt_extras(
                     ws,
@@ -868,6 +874,12 @@ fn derive_card(
                 }
                 Some(d) => {
                     let mut seen_ctx = BTreeSet::new();
+                    if let Some(ref ae) = claim.frontmatter.audited_excerpt {
+                        let (ae_sid, ae_ex) = parse_source_ref(ae);
+                        if let Some(ae_slug) = ae_ex {
+                            seen_ctx.insert((ae_sid.to_string(), ae_slug.to_string()));
+                        }
+                    }
                     seen_ctx.insert((sid.to_string(), ex_slug.to_string()));
                     collect_excerpt_taints(
                         ws,
@@ -942,6 +954,19 @@ fn derive_card(
                     excerpt_ref: None,
                 },
             );
+        }
+    }
+    if let Some(ref raw_ae) = claim.frontmatter.audited_excerpt {
+        let (ae_sid, ae_ex_opt) = parse_source_ref(raw_ae);
+        let resolved = ae_ex_opt.is_some_and(|ex_slug| {
+            ws.library
+                .excerpts
+                .get(ae_sid)
+                .and_then(|m| m.get(ex_slug))
+                .is_some()
+        });
+        if !resolved {
+            diagnostics.push(format!("unresolved audited_excerpt `{raw_ae}`"));
         }
     }
     for ch in &claim.frontmatter.checks {

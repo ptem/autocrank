@@ -17,7 +17,8 @@ use crate::web::{
 };
 use crate::workspace::{
     Workspace, create_card_from_title, create_thread, is_valid_slug, lock_card_statement,
-    set_claim_lifecycle, slugify, split_frontmatter, unique_slug_in, update_claim_link,
+    set_card_kind, set_claim_lifecycle, slugify, split_frontmatter, unique_slug_in,
+    update_claim_link,
 };
 use axum::{
     Form,
@@ -99,6 +100,7 @@ pub async fn thread_workbench_handler(
             cid,
             None,
             None,
+            None,
             state.mode,
             &state.csrf_token,
         );
@@ -113,6 +115,7 @@ pub async fn thread_workbench_handler(
         first_claim,
         filter,
         q.inactive.is_some(),
+        None,
         None,
         None,
         state.mode,
@@ -359,6 +362,7 @@ pub async fn workbench_handler(
             &drivers,
             &claim,
             q.msg.as_deref(),
+            q.err.as_deref(),
             None,
             state.mode,
             &state.csrf_token,
@@ -374,6 +378,7 @@ pub async fn workbench_handler(
         q.filter.as_deref().unwrap_or("all"),
         q.inactive.is_some(),
         q.msg.as_deref(),
+        q.err.as_deref(),
         q.job.as_deref(),
         state.mode,
         &state.csrf_token,
@@ -592,6 +597,50 @@ pub async fn set_claim_lifecycle_handler(
             .into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SetCardKindForm {
+    csrf: String,
+    kind: String,
+    #[serde(default)]
+    force: Option<String>,
+}
+
+pub async fn set_card_kind_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<SetCardKindForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let Some(new_kind) = CardKind::parse(&form.kind) else {
+        let err_enc =
+            crate::web::percent_encode_query(&format!("Invalid card kind `{}`", form.kind.trim()));
+        return Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response();
+    };
+    let force = form
+        .force
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"));
+    let _guard = state.evidence_lock.lock().await;
+    match set_card_kind(&state.root, &thread, &claim, new_kind, force) {
+        Ok(out) => {
+            let msg = if out.changed {
+                format!("Kind updated: {} -> {}", out.old_kind, out.new_kind)
+            } else {
+                format!("Kind unchanged ({})", out.new_kind)
+            };
+            let msg_enc = crate::web::percent_encode_query(&msg);
+            Redirect::to(&format!("/t/{thread}/c/{claim}?msg={msg_enc}")).into_response()
+        }
+        Err(e) => {
+            let err_enc = crate::web::percent_encode_query(&e.to_string());
+            Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response()
+        }
     }
 }
 

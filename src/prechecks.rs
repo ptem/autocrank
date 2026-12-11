@@ -50,8 +50,11 @@ const HANDWAVE_PHRASES: &[&str] = &[
     "by a routine argument",
 ];
 
-const PLACEHOLDER_STATEMENT: &str =
-    "state the precise claim, objects, maps, and reduction to the known classical case.";
+const PLACEHOLDER_STATEMENTS: &[&str] = &[
+    "state the precise claim, objects, maps, and reduction to the known classical case.",
+    "give the precise setup, objects, assumptions, and constructions here.",
+    "describe the worked example, toy model, or computational experiment here.",
+];
 const PLACEHOLDER_PROOF: &str = "write the proof here";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,10 +228,28 @@ pub fn run_referee_prechecks(
         });
     }
 
+    if let Some(ref ae) = doc.frontmatter.audited_excerpt {
+        let (ae_sid, ae_ex) = crate::library::parse_source_ref(ae);
+        if ae_ex.is_some()
+            && doc
+                .frontmatter
+                .sources
+                .iter()
+                .any(|s| crate::library::parse_source_ref(s) == (ae_sid, ae_ex))
+        {
+            report.warnings.push(PrecheckFinding {
+                code: "circular_audited_excerpt",
+                message: format!(
+                    "`audited_excerpt = \"{ae}\"` is also listed in `sources`; remove it from `sources` to avoid circular citations and `suspect` deadlocks."
+                ),
+            });
+        }
+    }
+
     // 1. Statement vacuousness / starter placeholder check
     let stmt_clean = strip_markdown_noise(&doc.statement_section);
     let stmt_low = stmt_clean.to_ascii_lowercase();
-    if stmt_low.contains(PLACEHOLDER_STATEMENT) {
+    if PLACEHOLDER_STATEMENTS.iter().any(|p| stmt_low.contains(p)) {
         report.blockers.push(PrecheckFinding {
             code: "placeholder_statement",
             message: "`## Statement` still contains the default starter placeholder text.".into(),

@@ -915,6 +915,12 @@ fn compose_prompt_with_corpus(
             out.push_str("### Cited sources & excerpts\n");
             let mut excerpt_shared_convs: BTreeSet<String> = BTreeSet::new();
             let mut seen_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
+            if let Some(ref ae) = claim.frontmatter.audited_excerpt {
+                let (ae_sid, ae_ex) = parse_source_ref(ae);
+                if let Some(ae_slug) = ae_ex {
+                    seen_excerpts.insert((ae_sid.to_string(), ae_slug.to_string()));
+                }
+            }
             for raw_ref in &claim.frontmatter.sources {
                 let (sid, ex_opt) = parse_source_ref(raw_ref);
                 if let Some(s) = thread.sources.sources.get(sid) {

@@ -61,11 +61,14 @@ pub fn render_digest(ws: &Workspace, thread_filter: Option<&str>) -> String {
         out.push_str("|---|---|---|---|---|---|---|\n");
         for (cid, doc) in &td.claims {
             let st = &eval.states[cid];
-            let ref_col = match td.evidence.get(cid).and_then(|e| e.referee.as_ref()) {
-                None if doc.frontmatter.kind != CardKind::Claim => "n/a".to_string(),
-                None => "none".to_string(),
-                Some(r) if st.referee_stale => format!("{} (stale)", r.verdict),
-                Some(r) => format!("{} ({})", r.verdict, r.reviewer),
+            let ref_col = if doc.frontmatter.kind != CardKind::Claim {
+                "n/a".to_string()
+            } else {
+                match td.evidence.get(cid).and_then(|e| e.referee.as_ref()) {
+                    None => "none".to_string(),
+                    Some(r) if st.referee_stale => format!("{} (stale)", r.verdict),
+                    Some(r) => format!("{} ({})", r.verdict, r.reviewer),
+                }
             };
             let taint_col = if st.taints.is_empty() {
                 "clean".to_string()
