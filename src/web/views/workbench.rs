@@ -861,9 +861,14 @@ pub fn render_claim_panes(
                 }
                 let mut s = String::new();
                 if let Some(ref ax) = r.lean_axioms {
+                    let ax_display = if ax.is_empty() {
+                        "none".to_string()
+                    } else {
+                        ax.join(", ")
+                    };
                     s.push_str(&format!(
                         r#"<div class="rr-check-path">Axioms: <code>{}</code></div>"#,
-                        escape_html(&ax.join(", "))
+                        escape_html(&ax_display)
                     ));
                 }
                 if let Some(ref sig) = r.lean_signature {

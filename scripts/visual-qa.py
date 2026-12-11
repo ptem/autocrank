@@ -444,6 +444,56 @@ def wait_until(cdp: SimpleCDPClient, js_expr: str, timeout: float = 3.0) -> bool
     return False
 
 
+def build_isolated_env(repo_root: Path, tmp_dir: Path) -> dict[str, str]:
+    """Isolate an ephemeral autocrank server from host HOME, API keys, and real agent CLIs."""
+    qa_home = tmp_dir / "home"
+    qa_home.mkdir(parents=True, exist_ok=True)
+    qa_bin = tmp_dir / "qa-bin"
+    qa_bin.mkdir(parents=True, exist_ok=True)
+    for tool in (
+        "git", "sh", "bash", "cat", "dirname", "basename", "readlink",
+        "sleep", "env", "python3", "pdftoppm", "pdfinfo", "pdftotext",
+        "lean", "lake",
+    ):
+        resolved = shutil.which(tool)
+        if resolved and not (qa_bin / tool).exists():
+            (qa_bin / tool).symlink_to(resolved)
+    shim_dir = repo_root / "tests" / "fixtures" / "cli-shims"
+    srv_env = os.environ.copy()
+    srv_env["HOME"] = str(qa_home)
+    srv_env["XDG_CONFIG_HOME"] = str(tmp_dir / "xdg-config")
+    srv_env["PATH"] = f"{shim_dir}{os.pathsep}{qa_bin}"
+    for k in (
+        "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+        "CLAUDECODE", "CODEX_CI", "AUTOCRANK_SHIM_SCENARIO", "AUTOCRANK_SHIM_LOG",
+    ):
+        srv_env.pop(k, None)
+    return srv_env
+
+
+def start_isolated_server(
+    ac_bin: str,
+    ws_dir: Path,
+    repo_root: Path,
+    tmp_dir: Path,
+) -> tuple[subprocess.Popen[str], str]:
+    srv_env = build_isolated_env(repo_root, tmp_dir)
+    proc = subprocess.Popen(
+        [ac_bin, "--root", str(ws_dir), "serve", "--host", "127.0.0.1", "--port", "0"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=srv_env,
+    )
+    assert proc.stdout is not None
+    line = proc.stdout.readline()
+    m = re.search(r"http://127\.0\.0\.1:\d+", line)
+    if not m:
+        err = proc.stderr.read() if proc.stderr else ""
+        raise RuntimeError(f"Failed to parse autocrank serve URL from: {line!r}\n{err}")
+    return proc, m.group(0)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Headless Chromium visual & geometry QA for autocrank")
     parser.add_argument("--out-dir", default=".agents/screenshots", help="Directory for captured PNGs")
@@ -462,6 +512,9 @@ def main() -> int:
 
     all_checks: list[tuple[str, str, str | None, str | None]] = [
         ("workbench", "/t/spectral-gap/c/mixing-time-corollary", None, None),
+        ("workbench-abstain", "/t/spectral-gap/c/small-prime-constant", None, None),
+        ("workbench-audited", "/t/spectral-gap/c/flattening-lemma", None, None),
+        ("workbench-stale", "/t/spectral-gap/c/quasirandom-multiplicity", None, None),
         ("workbench-frontier", "/t/spectral-gap?filter=frontier", None, None),
         ("graph", "/t/spectral-gap/graph", None, None),
         ("graph-sources", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn')?.click(); document.getElementById('cb-zoom-fit')?.click()", None),
@@ -473,7 +526,8 @@ def main() -> int:
         ("graph-all", "/graph", None, None),
         ("routes-popover", "/t/spectral-gap/routes", "document.querySelector('.wide-page details.pop-wrap')?.setAttribute('open', '')", None),
         ("notes-tex", "/t/spectral-gap/notes?file=spectral-gap-draft.tex", None, None),
-        ("library-excerpt", "/library/ausoni-2009/e/theorem-1-1", None, None),
+        ("library-excerpt", "/library/bourgain-gamburd-2008/e/prop-4-1-trace", None, None),
+        ("library-verified", "/library/bourgain-gamburd-2008/e/thm-3-4-flattening", None, None),
         ("ledger", "/t/spectral-gap/ledger", None, None),
         ("stats", "/stats?t=spectral-gap&scope=all", None, None),
         ("stats-detailed", "/stats?t=spectral-gap&scope=all&detail=full", None, None),
@@ -541,165 +595,7 @@ def main() -> int:
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
-            # Seed realistic local run-ledger entries so /stats tests the populated table & KPI strip
-            ledger_dir = ws_dir / ".ledger" / "runs"
-            ledger_dir.mkdir(parents=True, exist_ok=True)
-            demo_runs = [
-                {
-                    "schema_version": 1,
-                    "run_id": "2026-04-09T14-12-00Z-referee-cheeger",
-                    "recorded_at": "2026-04-09T14:12:00Z",
-                    "task_type": "referee",
-                    "role": "referee",
-                    "thread": "spectral-gap",
-                    "card": "cheeger-lower-bound",
-                    "driver": "claude-cli",
-                    "model": "claude-opus-4-6",
-                    "effort": "high",
-                    "harness": "claude-cli-locked",
-                    "wall_ms": 18400,
-                    "raw_outcome": "PASS",
-                    "policy_flags": ["no-cache"],
-                    "requests": [
-                        {
-                            "input_tokens": 21400,
-                            "cache_write_tokens": 0,
-                            "cache_read_tokens": 0,
-                            "output_tokens": 1180,
-                        }
-                    ],
-                },
-                {
-                    "schema_version": 1,
-                    "run_id": "2026-04-09T14-18-30Z-referee-mixing",
-                    "recorded_at": "2026-04-09T14:18:30Z",
-                    "task_type": "referee",
-                    "role": "referee",
-                    "thread": "spectral-gap",
-                    "card": "mixing-time-corollary",
-                    "driver": "codex-cli",
-                    "model": "gpt-5.4",
-                    "effort": "high",
-                    "harness": "codex-cli",
-                    "wall_ms": 26100,
-                    "raw_outcome": "GAP",
-                    "policy_flags": [],
-                    "requests": [
-                        {
-                            "input_tokens": 19200,
-                            "cache_write_tokens": 0,
-                            "cache_read_tokens": 0,
-                            "output_tokens": 1640,
-                        }
-                    ],
-                },
-                {
-                    "schema_version": 1,
-                    "run_id": "2026-04-09T15-04-10Z-cook-mixing",
-                    "recorded_at": "2026-04-09T15:04:10Z",
-                    "task_type": "cook",
-                    "role": "develop",
-                    "thread": "spectral-gap",
-                    "card": "mixing-time-corollary",
-                    "driver": "claude-cli",
-                    "model": "claude-sonnet-4-6",
-                    "effort": "medium",
-                    "harness": "claude-cli",
-                    "wall_ms": 48200,
-                    "raw_outcome": "ok",
-                    "policy_flags": [],
-                    "requests": [
-                        {
-                            "input_tokens": 6400,
-                            "cache_write_tokens": 14800,
-                            "cache_read_tokens": 86200,
-                            "output_tokens": 3920,
-                        }
-                    ],
-                },
-            ]
-            for run in demo_runs:
-                (ledger_dir / f"{run['run_id']}.json").write_text(json.dumps(run, indent=2), encoding="utf-8")
-            # Seed shared convention, context excerpt, and mock CLI driver so Board Sources (Shift-peek), Sign-off, Library excerpt meta strip, and Swarm modals are tested visually
-            (ws_dir / "conventions.toml").write_text(
-                '[symbols.smith_toda]\nsymbol = "$V(1)$"\ndefinition = "Mod-(p, v_1) Smith-Toda complex for prime p >= 5."\nsource_notation = "V(1) in Ausoni 2009 §1"\n',
-                encoding="utf-8",
-            )
-            (ws_dir / "library" / "excerpts" / "ausoni-2009" / "standing-assumptions.md").write_text(
-                '+++\ntitle = "Standing Assumptions (§1)"\npages = "2"\npage_start = 2\nstatus = "verified"\nconventions = ["smith_toda"]\n+++\n\nThroughout the paper, $p \\ge 5$ is a fixed prime and $ku$ denotes connective complex $K$-theory.\n',
-                encoding="utf-8",
-            )
-            (ws_dir / "library" / "excerpts" / "ausoni-2009" / "theorem-1-1.md").write_text(
-                '+++\ntitle = "Theorem 1.1"\npages = "4-5"\npage_start = 4\nstatus = "ocr_unverified"\ncontext = ["standing-assumptions"]\nconventions = ["smith_toda"]\n+++\n\nLet $p \\ge 5$ be prime and $V(1)$ the Smith-Toda complex. Then $V(1)_* K(ku)$ is a free $P(v_2)$-module on explicitly listed generators.\n\n## Notes\n\nUnhashed notation reminder: hidden from blind referees.\n',
-                encoding="utf-8",
-            )
-            for ex_slug, ex_title, ex_pg in [
-                ("lemma-2-1", "Lemma 2.1 (Tate square)", "7"),
-                ("prop-3-4", "Proposition 3.4 (Bockstein)", "11"),
-                ("cor-4-1", "Corollary 4.1 (Adams collapse)", "14"),
-                ("rem-5-2", "Remark 5.2 (Small primes)", "19"),
-            ]:
-                (ws_dir / "library" / "excerpts" / "ausoni-2009" / f"{ex_slug}.md").write_text(
-                    f'+++\ntitle = "{ex_title}"\npages = "{ex_pg}"\npage_start = {ex_pg}\nstatus = "verified"\n+++\n\nVerified statement for {ex_title} ($p \\ge 5$).\n',
-                    encoding="utf-8",
-                )
-            esp_path = ws_dir / "threads" / "spectral-gap" / "cards" / "explicit-small-prime-constant.md"
-            esp_txt = esp_path.read_text(encoding="utf-8")
-            esp_path.write_text(
-                esp_txt.replace(
-                    'sources = ["draft-preprint"]',
-                    'sources = ["draft-preprint", "ausoni-2009#standing-assumptions", "ausoni-2009#theorem-1-1", "ausoni-2009#lemma-2-1", "ausoni-2009#prop-3-4", "ausoni-2009#cor-4-1", "ausoni-2009#rem-5-2"]',
-                ),
-                encoding="utf-8",
-            )
-            if (ws_dir / ".git").exists() and shutil.which("git"):
-                subprocess.run(["git", "-C", str(ws_dir), "add", "-A"], check=True, stdout=subprocess.DEVNULL)
-                subprocess.run(
-                    [
-                        "git", "-C", str(ws_dir),
-                        "-c", "user.name=autocrank-qa",
-                        "-c", "user.email=qa@autocrank.local",
-                        "commit", "-q", "--allow-empty", "-m", "qa: seed extra fixtures",
-                    ],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                )
-            # Isolate the ephemeral server from host HOME, API keys, and real agent CLIs
-            # by placing deterministic demo shims (`claude`, `agy`) ahead of a minimal tool bin.
-            qa_home = tmp_dir / "home"
-            qa_home.mkdir(parents=True, exist_ok=True)
-            qa_bin = tmp_dir / "qa-bin"
-            qa_bin.mkdir(parents=True, exist_ok=True)
-            for tool in (
-                "git", "sh", "bash", "cat", "dirname", "basename", "readlink",
-                "sleep", "env", "python3", "pdftoppm", "pdfinfo", "pdftotext",
-            ):
-                resolved = shutil.which(tool)
-                if resolved and not (qa_bin / tool).exists():
-                    (qa_bin / tool).symlink_to(resolved)
-            shim_dir = repo_root / "tests" / "fixtures" / "cli-shims"
-            srv_env = os.environ.copy()
-            srv_env["HOME"] = str(qa_home)
-            srv_env["XDG_CONFIG_HOME"] = str(tmp_dir / "xdg-config")
-            srv_env["PATH"] = f"{shim_dir}{os.pathsep}{qa_bin}"
-            for k in (
-                "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
-                "CLAUDECODE", "CODEX_CI", "AUTOCRANK_SHIM_SCENARIO", "AUTOCRANK_SHIM_LOG",
-            ):
-                srv_env.pop(k, None)
-            server_proc = subprocess.Popen(
-                [ac_bin, "--root", str(ws_dir), "serve", "--host", "127.0.0.1", "--port", "0"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=srv_env,
-            )
-            assert server_proc.stdout is not None
-            line = server_proc.stdout.readline()
-            m = re.search(r"http://127\.0\.0\.1:\d+", line)
-            if not m:
-                raise RuntimeError(f"Failed to parse autocrank serve URL from: {line!r}")
-            base_url = m.group(0)
+            server_proc, base_url = start_isolated_server(ac_bin, ws_dir, repo_root, tmp_dir)
 
         cdp_port = find_free_port()
         profile_dir = tmp_dir / "chrome-profile"
@@ -727,6 +623,9 @@ def main() -> int:
         captured: list[str] = []
         snap_views = {
             "workbench",
+            "workbench-abstain",
+            "workbench-audited",
+            "workbench-stale",
             "workbench-frontier",
             "graph",
             "graph-sources",
@@ -735,9 +634,12 @@ def main() -> int:
             "graph-preview-drawer",
             "graph-signoff-modal",
             "graph-swarm-modal",
+            "graph-all",
             "routes-popover",
             "notes-tex",
             "library-excerpt",
+            "library-verified",
+            "ledger",
             "stats",
             "stats-detailed",
             "settings",
@@ -902,7 +804,7 @@ def main() -> int:
                       const frameH = frame ? parseFloat(frame.style.height) : 9999;
                       const sc = frame ? frame.querySelector('.cb-src-group-scroll') : null;
                       const canScroll = !!(sc && sc.scrollHeight > sc.clientHeight + 10);
-                      const firstEdge = document.querySelector('#cb-stack-edges path[data-from^="src:ausoni-2009#"]');
+                      const firstEdge = document.querySelector('#cb-stack-edges path[data-from^="src:bourgain-gamburd-2008#"]');
                       const edgeBefore = firstEdge ? firstEdge.getAttribute('d') : '';
                       if (sc) {
                         sc.scrollTop = 90;
@@ -936,7 +838,7 @@ def main() -> int:
                     "expression": """(() => {
                       const d = document.getElementById('cb-preview-drawer');
                       const mc = d?.querySelector('.cb-preview-math-col');
-                      const firstEdge = document.querySelector('#cb-stack-edges path[data-from^="src:ausoni-2009#"]');
+                      const firstEdge = document.querySelector('#cb-stack-edges path[data-from^="src:bourgain-gamburd-2008#"]');
                       return {
                         hasMathCol: !!mc,
                         hasCtxCol: !!d?.querySelector('.cb-preview-ctx-col'),
@@ -1051,7 +953,7 @@ def main() -> int:
                 print(f"[PASS] workbench-sash-drag-collapse       -> {sash_res['w0']}px -> {sash_res['wGrow']}px -> collapsed -> reset {sash_res['wReset']}px")
 
             # Verify unified collapsible Library tree status filters (All | Todo | Susp | Clean)
-            navigate_and_wait(cdp, f"{base_url}/library/ausoni-2009/e/theorem-1-1")
+            navigate_and_wait(cdp, f"{base_url}/library/bourgain-gamburd-2008/e/prop-4-1-trace")
             lib_res = cdp.call(
                 "Runtime.evaluate",
                 {
@@ -1061,23 +963,26 @@ def main() -> int:
                       const cleanVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
                       document.querySelector('[data-lib-filter="todo"]')?.click();
                       const todoVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
+                      document.querySelector('[data-lib-filter="susp"]')?.click();
+                      const suspVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
                       document.querySelector('[data-lib-filter="all"]')?.click();
                       const restoredVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
-                      return { allCards, cleanVis, todoVis, restoredVis };
+                      return { allCards, cleanVis, todoVis, suspVis, restoredVis };
                     })()""",
                     "returnByValue": True,
                 },
             ).get("result", {}).get("value", {})
             if (
-                lib_res.get("allCards", 0) < 2
-                or lib_res.get("cleanVis", 0) < 1
+                lib_res.get("allCards", 0) < 6
+                or lib_res.get("cleanVis", 0) < 5
                 or lib_res.get("todoVis", 0) < 1
+                or lib_res.get("suspVis", 0) < 1
                 or lib_res.get("restoredVis") != lib_res.get("allCards")
             ):
                 failures.append(f"library-tree-filters: unexpected {lib_res!r}")
                 print(f"[FAIL] library-tree-filters               -> {lib_res!r}")
             else:
-                print(f"[PASS] library-tree-filters               -> all={lib_res['allCards']} clean={lib_res['cleanVis']} todo={lib_res['todoVis']}")
+                print(f"[PASS] library-tree-filters               -> all={lib_res['allCards']} clean={lib_res['cleanVis']} todo={lib_res['todoVis']} susp={lib_res['suspVis']}")
 
             # Verify zero-reload Library excerpt + source switching, persistent PDF iframe, and popstate Back
             cdp.call(
@@ -1087,14 +992,14 @@ def main() -> int:
                       window.__navToken = 'lib-alive-1';
                       const f = document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active');
                       if (f) f.__origFrame = true;
-                      document.querySelector('.lib-ex-card[data-lib-source="ausoni-2009"][data-lib-excerpt="standing-assumptions"]')?.click();
+                      document.querySelector('.lib-ex-card[data-lib-source="bourgain-gamburd-2008"][data-lib-excerpt="sec-2-setup"]')?.click();
                     })()"""
                 },
             )
             wait_until(
                 cdp,
-                "location.pathname === '/library/ausoni-2009/e/standing-assumptions'"
-                " && document.querySelector('.lib-ex-card.active')?.getAttribute('data-lib-excerpt') === 'standing-assumptions'"
+                "location.pathname === '/library/bourgain-gamburd-2008/e/sec-2-setup'"
+                " && document.querySelector('.lib-ex-card.active')?.getAttribute('data-lib-excerpt') === 'sec-2-setup'"
                 " && document.querySelectorAll('#lib-pdf-stage iframe.pdf-frame').length === 1"
                 " && (document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active')?.getAttribute('src') || '').includes('page=2')",
             )
@@ -1121,7 +1026,7 @@ def main() -> int:
                     "expression": """(() => {
                       const f = document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active');
                       if (f) f.__beforeSource = true;
-                      document.querySelector('#lib-head-slot .lib-breadcrumb a[href="/library/ausoni-2009"]')?.click();
+                      document.querySelector('#lib-head-slot .lib-breadcrumb a[href="/library/bourgain-gamburd-2008"]')?.click();
                     })()"""
                 },
             )
@@ -1140,7 +1045,7 @@ def main() -> int:
             ).get("result", {}).get("value", {})
             # Browser Back -> restores excerpt with zero full page reload
             cdp.call("Runtime.evaluate", {"expression": "history.back()"})
-            wait_until(cdp, "location.pathname === '/library/ausoni-2009/e/standing-assumptions'")
+            wait_until(cdp, "location.pathname === '/library/bourgain-gamburd-2008/e/sec-2-setup'")
             lib_back = cdp.call(
                 "Runtime.evaluate",
                 {
@@ -1150,8 +1055,8 @@ def main() -> int:
             ).get("result", {}).get("value", {})
             if (
                 lib_nav1.get("token") != "lib-alive-1"
-                or lib_nav1.get("path") != "/library/ausoni-2009/e/standing-assumptions"
-                or lib_nav1.get("activeEx") != "standing-assumptions"
+                or lib_nav1.get("path") != "/library/bourgain-gamburd-2008/e/sec-2-setup"
+                or lib_nav1.get("activeEx") != "sec-2-setup"
                 or lib_nav1.get("katex", 0) < 1
                 or lib_nav1.get("activeFrames") != 1
                 or lib_nav1.get("totalFrames") != 1
@@ -1159,7 +1064,7 @@ def main() -> int:
                 or lib_nav2.get("mode") != "source"
                 or not lib_nav2.get("sameIframe")
                 or lib_back.get("token") != "lib-alive-1"
-                or lib_back.get("path") != "/library/ausoni-2009/e/standing-assumptions"
+                or lib_back.get("path") != "/library/bourgain-gamburd-2008/e/sec-2-setup"
             ):
                 failures.append(f"library-zero-reload-nav: nav1={lib_nav1!r} nav2={lib_nav2!r} back={lib_back!r}")
                 print(f"[FAIL] library-zero-reload-nav            -> nav1={lib_nav1!r} nav2={lib_nav2!r} back={lib_back!r}")
@@ -1264,7 +1169,7 @@ def main() -> int:
                 or not sel_res.get("secondSel")
                 or sel_res.get("pathAfter1") != "/t/spectral-gap/graph"
                 or sel_res.get("pathAfter2") != "/t/spectral-gap/graph"
-                or not nav_path.startswith("/t/spectral-gap/c/")
+                or not re.match(r"^/t/[^/]+/c/[^/]+$", nav_path)
             ):
                 failures.append(f"board-select-and-open: sel={sel_res!r} nav={nav_path!r}")
                 print(f"[FAIL] board-select-and-open              -> sel={sel_res!r} nav={nav_path!r}")

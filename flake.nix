@@ -124,6 +124,7 @@
               pkgs.rustfmt
               pkgs.clippy
               pkgs.git
+              pkgs.watchexec
             ] ++ linuxDevPkgs;
           };
           qa = mkDevShell {
@@ -135,6 +136,8 @@
               pkgs.git
               pkgs.python3
               pkgs.poppler-utils
+              pkgs.lean4
+              pkgs.watchexec
             ] ++ linuxDevPkgs ++ pkgs.lib.optionals isLinux [ pkgs.chromium ];
             shellHook = ''
               echo "autocrank QA shell ready (run ./scripts/check.sh [--fast] or python3 ./scripts/visual-qa.py [--fast])"
