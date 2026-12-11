@@ -4055,6 +4055,8 @@ mod tests {
             );
         };
         git_sync(root, &["init", "-b", "main"]);
+        git_sync(root, &["config", "user.name", "Test"]);
+        git_sync(root, &["config", "user.email", "test@example.com"]);
         git_sync(root, &["add", "."]);
         git_sync(root, &["commit", "-m", "initial"]);
 
