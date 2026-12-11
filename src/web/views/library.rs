@@ -1,6 +1,6 @@
 use super::shell::{AccessMode, page_shell, render_status_chip};
 use crate::graph::excerpt_status_glyph;
-use crate::library::{SearchHit, TheoremSearchHit, parse_source_ref};
+use crate::library::{SearchReport, TheoremSearchHit, parse_source_ref};
 use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::BTreeMap;
@@ -30,7 +30,7 @@ pub fn render_library_partial(
     selected_source: Option<&str>,
     selected_excerpt: Option<&str>,
     search_query: Option<&str>,
-    search_hits: &[SearchHit],
+    search_report: Option<&SearchReport>,
     thm_query: Option<&str>,
     thm_hits: &[TheoremSearchHit],
     thm_error: Option<&str>,
@@ -139,6 +139,16 @@ pub fn render_library_partial(
     }
 
     if !q_val.trim().is_empty() {
+        let search_hits = search_report.map_or(&[][..], |r| r.hits.as_slice());
+        let summary_html = search_report
+            .and_then(SearchReport::format_summary)
+            .map(|s| {
+                format!(
+                    r#"<div class="small muted" style="margin:-6px 0 12px">{}</div>"#,
+                    escape_html(&s)
+                )
+            })
+            .unwrap_or_default();
         let mut rows = String::new();
         for h in search_hits {
             let link = match &h.excerpt_slug {
@@ -162,12 +172,13 @@ pub fn render_library_partial(
                 snip = escape_html(&h.snippet),
             ));
         }
-        if rows.is_empty() {
+        if rows.is_empty() && search_report.is_none_or(|r| r.total_matches == 0) {
             rows.push_str(r#"<tr><td colspan="4" class="muted" style="text-align:center;padding:24px">No matches across excerpts, arXiv .tex sources, or PDF caches.</td></tr>"#);
         }
         let left_html = format!(
             r#"<div style="padding:20px 24px">
   <h1 style="font-size:18px;margin:0 0 12px">Search results for <code>{qv}</code></h1>
+  {summary_html}
   <div class="table-wrap">
     <table>
       <thead><tr><th>Tier</th><th>Source</th><th>Location</th><th>Match</th></tr></thead>
@@ -657,7 +668,7 @@ pub fn render_library_page(
     selected_source: Option<&str>,
     selected_excerpt: Option<&str>,
     search_query: Option<&str>,
-    search_hits: &[SearchHit],
+    search_report: Option<&SearchReport>,
     thm_query: Option<&str>,
     thm_hits: &[TheoremSearchHit],
     thm_error: Option<&str>,
@@ -1075,7 +1086,7 @@ pub fn render_library_page(
         selected_source,
         selected_excerpt,
         search_query,
-        search_hits,
+        search_report,
         thm_query,
         thm_hits,
         thm_error,

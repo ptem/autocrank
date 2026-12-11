@@ -679,7 +679,9 @@ fn collect_target_relevant_paths(ws: &Workspace, th_slug: &str, card_id: &str) -
             continue;
         };
         if let Some(ref pf) = doc.frontmatter.proof_file {
-            paths.insert(norm_rel_path(&format!("threads/{t}/{pf}")));
+            let td_dir = ws.threads.get(&t).map(|td| td.dir.as_path());
+            let phys = crate::proof_file::proof_file_path_str(td_dir, pf);
+            paths.insert(norm_rel_path(&format!("threads/{t}/{phys}")));
         }
         for spec in &doc.frontmatter.checks {
             paths.insert(norm_rel_path(&format!("threads/{t}/{}", spec.path)));
@@ -1584,6 +1586,27 @@ impl SwarmManager {
                     };
                     bail!(
                         "`{desc_disp}` depends on `{anc_disp}`: cannot run both in one wave (landing `{anc_disp}` immediately stales `{desc_disp}` receipts)."
+                    );
+                }
+            }
+        }
+
+        // Reject any multi-target wave where two targets share the same physical `proof_file`
+        // (even with distinct `#label` fragments): concurrent edits to one `.tex`/`.typ` file
+        // can conflict or silently mutate shared preamble macros.
+        let mut proof_file_owners: BTreeMap<String, String> = BTreeMap::new();
+        for (th, card, _, _) in &dedup_targets {
+            if let Some(td) = ws.threads.get(th)
+                && let Some(doc) = td.claims.get(card)
+                && let Some(ref pf) = doc.frontmatter.proof_file
+            {
+                let phys = crate::proof_file::proof_file_path_str(Some(&td.dir), pf);
+                let norm = norm_rel_path(&format!("threads/{th}/{phys}"));
+                let cur_label = format!("{th}/{card}");
+                if let Some(prev_label) = proof_file_owners.insert(norm.clone(), cur_label.clone())
+                {
+                    bail!(
+                        "`{cur_label}` and `{prev_label}` share physical proof_file `{norm}`: cannot run both in one wave (run them sequentially so edits cannot collide)."
                     );
                 }
             }
@@ -2569,22 +2592,40 @@ async fn git_show_ref_path(dir: &Path, rev: &str, rel: &str) -> Option<String> {
     }
 }
 
+/// Returns true iff `candidate` resolves strictly inside `ws_root/.autocrank-worktrees/`
+/// (preventing any caller from ever removing `ws_root` or an external directory).
+pub(crate) fn is_strictly_inside_autocrank_worktrees(ws_root: &Path, candidate: &Path) -> bool {
+    let wt_base = ws_root.join(".autocrank-worktrees");
+    let Ok(canon_base) = std::fs::canonicalize(&wt_base) else {
+        return false;
+    };
+    let Ok(canon_cand) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_cand.starts_with(&canon_base) && canon_cand != canon_base
+}
+
 async fn cleanup_worktree_and_branch(
     ws_root: &Path,
     branch: Option<&str>,
     worktree: Option<&Path>,
 ) {
-    if let Some(wt) = worktree {
+    if let Some(wt) = worktree
+        && is_strictly_inside_autocrank_worktrees(ws_root, wt)
+    {
         if let Some(wt_str) = wt.to_str() {
-            let _ = run_git_raw(ws_root, &["worktree", "remove", "--force", wt_str]).await;
+            let _ = run_git_raw(ws_root, &["worktree", "remove", "--force", "--", wt_str]).await;
         }
-        if wt.exists() {
+        if wt.exists() && is_strictly_inside_autocrank_worktrees(ws_root, wt) {
             let _ = tokio::fs::remove_dir_all(wt).await;
         }
     }
     let _ = run_git_raw(ws_root, &["worktree", "prune"]).await;
-    if let Some(br) = branch {
-        let _ = run_git_raw(ws_root, &["branch", "-D", br]).await;
+    if let Some(br) = branch
+        && !br.trim().is_empty()
+        && !br.starts_with('-')
+    {
+        let _ = run_git_raw(ws_root, &["branch", "-D", "--", br]).await;
     }
 }
 
@@ -2661,6 +2702,25 @@ pub async fn land_branch_into_workspace(
     branch: &str,
     worktree: Option<&Path>,
 ) -> Result<LandResult> {
+    land_branch_into_workspace_with_options(ws_root, branch, worktree, false).await
+}
+
+pub async fn land_branch_into_workspace_with_options(
+    ws_root: &Path,
+    branch: &str,
+    worktree: Option<&Path>,
+    keep_branch: bool,
+) -> Result<LandResult> {
+    let branch = branch.trim();
+    if branch.is_empty() || branch.starts_with('-') {
+        bail!("invalid branch name `{branch}`");
+    }
+    let branch_ref = format!("refs/heads/{branch}");
+    let verify = run_git_raw(ws_root, &["rev-parse", "--verify", &branch_ref]).await?;
+    if !verify.success() {
+        bail!("unknown local branch `{branch}`");
+    }
+
     let wt = crate::sync::scan_working_tree(ws_root).await?;
     if !wt.stage_add.is_empty()
         || !wt.stage_rm.is_empty()
@@ -2672,17 +2732,19 @@ pub async fn land_branch_into_workspace(
         ));
     }
 
+    let delete_branch_opt = if keep_branch { None } else { Some(branch) };
+
     let ahead = run_git_raw(
         ws_root,
-        &["rev-list", "--count", &format!("HEAD..{branch}")],
+        &["rev-list", "--count", &format!("HEAD..{branch_ref}")],
     )
     .await?;
     if ahead.success() && ahead.stdout.trim() == "0" {
-        cleanup_worktree_and_branch(ws_root, Some(branch), worktree).await;
+        cleanup_worktree_and_branch(ws_root, delete_branch_opt, worktree).await;
         return Ok(LandResult::Landed("Already up to date".into()));
     }
 
-    let mb_out = run_git_raw(ws_root, &["merge-base", "HEAD", branch]).await?;
+    let mb_out = run_git_raw(ws_root, &["merge-base", "HEAD", &branch_ref]).await?;
     if !mb_out.success() || mb_out.stdout.trim().is_empty() {
         return Ok(LandResult::Conflict(format!(
             "Branch `{branch}` shares no common ancestor with HEAD"
@@ -2702,16 +2764,20 @@ pub async fn land_branch_into_workspace(
     .map(String::from)
     .collect();
     if ours_changed.is_empty() {
-        let ff = run_git_raw(ws_root, &["merge", "--ff-only", branch]).await?;
+        let ff = run_git_raw(ws_root, &["merge", "--ff-only", &branch_ref]).await?;
         if ff.success() {
-            cleanup_worktree_and_branch(ws_root, Some(branch), worktree).await;
+            cleanup_worktree_and_branch(ws_root, delete_branch_opt, worktree).await;
             return Ok(LandResult::Landed("Merged cleanly".into()));
         }
     }
 
     let theirs_changed: BTreeSet<String> = run_git_raw(
         ws_root,
-        &["diff", "--name-only", &format!("{merge_base}..{branch}")],
+        &[
+            "diff",
+            "--name-only",
+            &format!("{merge_base}..{branch_ref}"),
+        ],
     )
     .await?
     .stdout
@@ -2728,7 +2794,7 @@ pub async fn land_branch_into_workspace(
     // Run 3-way merge without committing yet so structured registries and `.evidence/` JSON files
     // always go through semantic 3-way merging whenever modified on BOTH sides (even if Git's
     // text merger exited 0 on disjoint hunks).
-    let merge = run_git_raw(ws_root, &["merge", "--no-commit", "--no-ff", branch]).await?;
+    let merge = run_git_raw(ws_root, &["merge", "--no-commit", "--no-ff", &branch_ref]).await?;
     let unmerged_out = run_git_raw(ws_root, &["diff", "--name-only", "--diff-filter=U"]).await?;
     let unmerged: Vec<String> = unmerged_out
         .stdout
@@ -2795,7 +2861,7 @@ pub async fn land_branch_into_workspace(
         };
         let base = git_show_ref_path(ws_root, &merge_base, rel).await;
         let ours = git_show_ref_path(ws_root, "HEAD", rel).await;
-        let theirs = git_show_ref_path(ws_root, branch, rel).await;
+        let theirs = git_show_ref_path(ws_root, &branch_ref, rel).await;
         match merge_toml_table_3way(
             base.as_deref(),
             ours.as_deref(),
@@ -2862,7 +2928,7 @@ pub async fn land_branch_into_workspace(
                     rel,
                 ),
                 parse_opt_stage::<EvidenceFile>(
-                    git_show_ref_path(ws_root, branch, rel).await,
+                    git_show_ref_path(ws_root, &branch_ref, rel).await,
                     "theirs",
                     rel,
                 ),
@@ -2943,7 +3009,7 @@ pub async fn land_branch_into_workspace(
                     rel,
                 ),
                 parse_opt_stage::<ExcerptVerifyReceipt>(
-                    git_show_ref_path(ws_root, branch, rel).await,
+                    git_show_ref_path(ws_root, &branch_ref, rel).await,
                     "theirs",
                     rel,
                 ),
@@ -3013,7 +3079,7 @@ pub async fn land_branch_into_workspace(
         )));
     }
 
-    cleanup_worktree_and_branch(ws_root, Some(branch), worktree).await;
+    cleanup_worktree_and_branch(ws_root, delete_branch_opt, worktree).await;
     if auto_resolved.is_empty() {
         Ok(LandResult::Landed("Merged cleanly".into()))
     } else {

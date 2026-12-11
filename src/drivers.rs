@@ -1084,7 +1084,7 @@ pub fn user_drivers_path() -> Option<PathBuf> {
         .map(|d| d.join("autocrank").join("drivers.toml"))
 }
 
-pub fn load_drivers(ws_root: &Path) -> Result<DriversFile> {
+pub fn load_drivers_optional_ws(ws_root: Option<&Path>) -> Result<DriversFile> {
     let mut cfg = DriversFile::default();
     if let Some(p) = user_drivers_path()
         && p.is_file()
@@ -1093,13 +1093,19 @@ pub fn load_drivers(ws_root: &Path) -> Result<DriversFile> {
             .with_context(|| format!("parse {}", p.display()))?;
         cfg.drivers.extend(user_cfg.drivers);
     }
-    let local = ws_root.join("drivers.toml");
-    if local.is_file() {
-        let local_cfg: DriversFile = toml::from_str(&fs::read_to_string(&local)?)
-            .with_context(|| format!("parse {}", local.display()))?;
-        cfg.drivers.extend(local_cfg.drivers);
+    if let Some(root) = ws_root {
+        let local = root.join("drivers.toml");
+        if local.is_file() {
+            let local_cfg: DriversFile = toml::from_str(&fs::read_to_string(&local)?)
+                .with_context(|| format!("parse {}", local.display()))?;
+            cfg.drivers.extend(local_cfg.drivers);
+        }
     }
     Ok(cfg)
+}
+
+pub fn load_drivers(ws_root: &Path) -> Result<DriversFile> {
+    load_drivers_optional_ws(Some(ws_root))
 }
 
 /// Returns `true` when the configured driver can actually be invoked from this environment
@@ -2394,6 +2400,7 @@ pub async fn probe_claude_cli_auth(bin: &str) -> Option<ClaudeAuthStatus> {
         Command::new(bin)
             .args(["auth", "status", "--json"])
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -2578,13 +2585,23 @@ fn describe_agy_model_tier(id: &str) -> Option<String> {
 }
 
 /// Probe configured drivers for live/preset model catalogs, auth/billing status, local `.ledger/`
-/// telemetry, and any active provider cooldowns. Zero LLM generation tokens are spent.
+/// telemetry (when `ws_root` is `Some`), and any active provider cooldowns. Zero LLM generation tokens are spent.
 pub async fn probe_driver_catalog(
     ws_root: &Path,
     drivers: &DriversFile,
     cooldowns: &BTreeMap<(String, String), String>,
 ) -> Vec<DriverCatalogEntry> {
-    let ledger_entries = crate::ledger::load_run_ledger(ws_root, None);
+    probe_driver_catalog_optional_ws(Some(ws_root), drivers, cooldowns).await
+}
+
+pub async fn probe_driver_catalog_optional_ws(
+    ws_root: Option<&Path>,
+    drivers: &DriversFile,
+    cooldowns: &BTreeMap<(String, String), String>,
+) -> Vec<DriverCatalogEntry> {
+    let ledger_entries = ws_root
+        .map(|r| crate::ledger::load_run_ledger(r, None))
+        .unwrap_or_default();
     let mut agg_by_driver_model: BTreeMap<(String, String), LedgerModelAgg> = BTreeMap::new();
     for entry in &ledger_entries {
         let Some(ref m) = entry.model else {
@@ -2656,6 +2673,7 @@ pub async fn probe_driver_catalog(
                                     Command::new(&bin)
                                         .arg("models")
                                         .stdin(Stdio::null())
+                                        .kill_on_drop(true)
                                         .output(),
                                 )
                                 .await

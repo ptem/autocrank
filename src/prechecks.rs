@@ -1,7 +1,6 @@
 use crate::merkle::{ThreadEvaluation, is_check_receipt_current_for_state};
 use crate::model::*;
-use crate::workspace::{ThreadData, safe_join};
-use std::fs;
+use crate::workspace::ThreadData;
 
 const MIN_STATEMENT_CHARS: usize = 15;
 const MIN_STATEMENT_WORDS: usize = 3;
@@ -267,17 +266,17 @@ pub fn run_referee_prechecks(
         });
     }
 
-    // 2. Resolve proof text (inline `## Proof` + optional `proof_file`) — Claim cards only!
+    // 2. Resolve proof text (inline `## Proof` + optional `proof_file` or `proof_file#label`) — Claim cards only!
     let mut external_proof = String::new();
     if doc.frontmatter.kind == CardKind::Claim
         && let Some(ref pf) = doc.frontmatter.proof_file
     {
-        match safe_join(&td.dir, pf).and_then(|p| Ok(fs::read_to_string(p)?)) {
-            Ok(txt) => external_proof = txt,
+        match crate::proof_file::resolve_proof_file(&td.dir, pf) {
+            Ok(resolved) => external_proof = resolved.target_text_for_prechecks(),
             Err(e) => {
                 report.blockers.push(PrecheckFinding {
                     code: "missing_proof_file",
-                    message: format!("Declared `proof_file = \"{pf}\"` cannot be read: {e}"),
+                    message: format!("Declared `proof_file = \"{pf}\"` cannot be resolved: {e}"),
                 });
             }
         }
@@ -453,6 +452,7 @@ mod tests {
     use super::*;
     use crate::merkle::evaluate_workspace;
     use crate::workspace::{Workspace, create_card, init_workspace};
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
@@ -543,6 +543,45 @@ mod tests {
             !rep_def.has_blockers(),
             "definitions must not trigger proof blockers: {:?}",
             rep_def.blockers
+        );
+
+        // Scoped `proof_file#label`: preamble macros and TeX comments must NOT pad a vacuous proof!
+        fs::create_dir_all(dir.path().join("threads/t1/notes")).unwrap();
+        let padded_tex = concat!(
+            "\\newcommand{\\LongMacroOne}{This very long macro text has plenty of words to fool naive checkers.}\n",
+            "\\newcommand{\\LongMacroTwo}{Another huge macro with many words and symbols for padding.}\n",
+            "\\begin{document}\n",
+            "\\begin{theorem}\\label{thm:short}\n",
+            "\\LongMacroOne\n",
+            "\\end{theorem}\n",
+            "\\begin{proof}\n",
+            "% Commented out long fake proof with twenty extra words and TODO should be stripped completely!\n",
+            "Trivial.\n",
+            "\\end{proof}\n",
+            "\\end{document}\n",
+        );
+        fs::write(dir.path().join("threads/t1/notes/paper.tex"), padded_tex).unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/c-short.md"),
+            "+++\ntitle = \"Short Fragment\"\nproof_file = \"notes/paper.tex#thm:short\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, the bounded operator $T_n$ has non-negative trace.\n",
+        )
+        .unwrap();
+        let ws_pf = Workspace::load(dir.path()).unwrap();
+        let rep_pf = run_referee_prechecks(
+            &ws_pf,
+            &ws_pf.threads["t1"],
+            &evaluate_workspace(&ws_pf).threads["t1"],
+            "c-short",
+        );
+        assert!(
+            rep_pf.blockers.iter().any(|b| b.code == "vacuous_proof"),
+            "expected vacuous_proof blocker ignoring preamble/comments, got blockers={:?} warnings={:?}",
+            rep_pf.blockers,
+            rep_pf.warnings
+        );
+        assert!(
+            !rep_pf.blockers.iter().any(|b| b.code == "todo_placeholder"),
+            "commented TODO must not trigger todo_placeholder blocker"
         );
     }
 }

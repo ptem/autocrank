@@ -13,6 +13,7 @@ mod merge;
 mod merkle;
 mod model;
 mod prechecks;
+mod proof_file;
 mod referee;
 mod runners;
 mod settings;
@@ -27,16 +28,21 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
-use crate::cook::{CookOptions, run_cook};
+use crate::cook::{
+    CookOptions, format_cook_diff_report, inspect_cook_branch, merge_cook_branch, run_cook,
+};
 use crate::digest::render_digest;
-use crate::drivers::{COOK_WORKER_ENV, DriverConfig, detect_cli_family, load_drivers};
+use crate::drivers::{
+    COOK_WORKER_ENV, DriverConfig, detect_cli_family, load_drivers, load_drivers_optional_ws,
+    probe_driver_catalog_optional_ws,
+};
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
     add_arxiv_source, add_local_pdf, add_url_pdf, attach_local_pdf, backfill_excerpt_receipts,
     check_human_excerpt_verify_gate, check_human_only_gate, collect_pdf_files,
     create_excerpt_with_meta, find_arxiv_theorems, hydrate_arxiv_source,
     hydrate_local_pdfs_from_paths, hydrate_url_pdf, load_library, normalize_arxiv_id,
-    render_pdf_pages, search_library, set_excerpt_status, set_excerpt_suspect,
+    render_pdf_pages, search_library_detailed, set_excerpt_status, set_excerpt_suspect,
     verify_all_source_excerpts,
 };
 use crate::manuscript::{
@@ -172,6 +178,9 @@ enum Commands {
         /// Optional single thread to check
         #[arg(long)]
         thread: Option<String>,
+        /// Fail with non-zero exit status if KaTeX math lint warnings are found
+        #[arg(long)]
+        strict_math: bool,
     },
     /// Print derived epistemic status table
     Status {
@@ -210,11 +219,16 @@ enum Commands {
         waive_gap: bool,
     },
     /// Export a self-contained prompt packet for HITL paste or piping into an agent CLI
+    #[command(
+        override_usage = "autocrank prompt <ROLE> <THREAD> [CLAIM] [OPTIONS]\n       autocrank prompt --role <ROLE> <THREAD> [CLAIM] [OPTIONS]"
+    )]
     Prompt {
-        /// Role: context | scout | falsify | develop | fix | referee | fidelity
-        role: String,
-        thread: String,
-        claim: Option<String>,
+        /// Optional role flag alias (equivalent to passing `<ROLE>` positionally): context | scout | falsify | develop | fix | referee | fidelity
+        #[arg(long = "role", value_name = "ROLE")]
+        role_flag: Option<String>,
+        /// Positional arguments: `<ROLE> <THREAD> [CLAIM]` (or `<THREAD> [CLAIM]` when `--role` is passed)
+        #[arg(required = true, num_args = 1..=3, value_name = "ARG")]
+        args: Vec<String>,
         /// Baseline git revision for `fidelity` role (e.g. HEAD~1 or commit SHA)
         #[arg(long, conflicts_with = "against_excerpt")]
         against: Option<String>,
@@ -254,7 +268,11 @@ enum Commands {
         action: ClaimAction,
     },
     /// Check installed subscription CLIs, API keys, PDF tools, and math runners
-    Doctor,
+    Doctor {
+        /// Probe configured CLI/API drivers for live auth, reachability, and model catalog (zero generation tokens)
+        #[arg(long)]
+        probe: bool,
+    },
     /// Summarize local driver invocations and token usage recorded in `.ledger/runs/`
     Stats {
         /// Restrict stats to a single thread slug
@@ -283,10 +301,13 @@ enum Commands {
         #[arg(long)]
         strict: bool,
     },
-    /// Run a bounded unattended cook loop on an isolated git worktree
+    /// Run a bounded unattended cook loop on an isolated git worktree, or diff/merge a cook branch
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Cook {
-        #[arg(long)]
-        thread: String,
+        #[command(subcommand)]
+        action: Option<CookAction>,
+        #[arg(long, required = true)]
+        thread: Option<String>,
         #[arg(long)]
         claim: Option<String>,
         #[arg(long, default_value_t = 4)]
@@ -424,6 +445,29 @@ impl From<HookEventArg> for EditHookEvent {
             HookEventArg::AgyPost => EditHookEvent::AgyPost,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum CookAction {
+    /// Inspect summary, drift/tamper checks, and unified diff for a cook/swarm branch
+    Diff {
+        /// Local git branch name (e.g. cook/main/20261211-120000 or swarm/...)
+        branch: String,
+        /// Show only summary, touched cards, integrity findings, and diffstat (omit full patch)
+        #[arg(long)]
+        stat: bool,
+    },
+    /// Safely merge a cook/swarm branch into the current workspace (auto-merges .evidence/ & TOMLs)
+    Merge {
+        /// Local git branch name (e.g. cook/main/20261211-120000 or swarm/...)
+        branch: String,
+        /// Explicitly accept statement, convention, source, or check drift after reviewing `cook diff`
+        #[arg(long)]
+        accept_drift: bool,
+        /// Preserve the local branch after merging instead of deleting it
+        #[arg(long)]
+        keep_branch: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -980,7 +1024,10 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Check { thread } => {
+        Commands::Check {
+            thread,
+            strict_math,
+        } => {
             let root = resolve_root(cli.root)?;
             let conflict_files = crate::merge::scan_workspace_conflict_markers(&root);
             let mut total_errors = 0usize;
@@ -1002,7 +1049,16 @@ async fn main() -> Result<()> {
                     total_errors += 1;
                 }
             }
-            for slug in ws.threads.keys() {
+            let mut katex_warnings: Vec<String> = Vec::new();
+            let mut stale_warnings: Vec<String> = Vec::new();
+
+            if thread.is_none() {
+                for w in crate::markdown::lint_katex_conventions(&ws.conventions) {
+                    katex_warnings.push(format!("conventions.toml: {w}"));
+                }
+            }
+
+            for (slug, td) in &ws.threads {
                 if let Some(ref tf) = thread
                     && tf != slug
                 {
@@ -1018,12 +1074,71 @@ async fn main() -> Result<()> {
                         eprintln!("[ERROR] {slug}/{cid}: dependency cycle");
                         total_errors += 1;
                     }
+                    let is_active = td
+                        .claims
+                        .get(cid)
+                        .is_some_and(|c| c.frontmatter.lifecycle == Lifecycle::Active);
+                    if is_active {
+                        if st.check_modified_since_referee {
+                            stale_warnings.push(format!(
+                                "{slug}/{cid}: bound check script modified since last blind referee pass (re-run referee)"
+                            ));
+                        }
+                        if st.state == EpistemicState::Stale {
+                            stale_warnings.push(format!(
+                                "{slug}/{cid}: stale ({}; receipts exist on an older revision)",
+                                st.label
+                            ));
+                        }
+                    }
+                }
+                for w in crate::markdown::lint_katex_conventions(&td.conventions) {
+                    katex_warnings.push(format!("threads/{slug}/conventions.toml: {w}"));
+                }
+                for (cid, doc) in &td.claims {
+                    for w in crate::markdown::lint_card_markdown_file(&doc.raw_text) {
+                        katex_warnings.push(format!(
+                            "threads/{slug}/cards/{cid}.md:L{}: [{}] {}",
+                            w.line, w.code, w.message
+                        ));
+                    }
+                }
+                for note in &td.notes {
+                    if !note.is_tex && note.slug.to_ascii_lowercase().ends_with(".md") {
+                        for w in crate::markdown::lint_katex_markdown(&note.raw_text) {
+                            katex_warnings.push(format!(
+                                "threads/{slug}/notes/{}:L{}: [{}] {}",
+                                note.slug, w.line, w.code, w.message
+                            ));
+                        }
+                    }
                 }
             }
+
+            for w in &katex_warnings {
+                eprintln!("[WARN] {w}");
+            }
+            for w in &stale_warnings {
+                eprintln!("[WARN] {w}");
+            }
+
             if total_errors > 0 {
                 bail!("check failed with {total_errors} structural error(s)");
             }
-            println!("OK: all threads, schemas, references, and DAG checks passed.");
+            if strict_math && !katex_warnings.is_empty() {
+                bail!(
+                    "check failed with {} KaTeX lint warning(s) (`--strict-math`)",
+                    katex_warnings.len()
+                );
+            }
+            let total_warnings = katex_warnings.len() + stale_warnings.len();
+            if total_warnings > 0 {
+                println!(
+                    "OK: all threads, schemas, references, and DAG checks passed ({total_warnings} warning(s))."
+                );
+            } else {
+                println!("OK: all threads, schemas, references, and DAG checks passed.");
+            }
         }
         Commands::Status { thread, json } => {
             let root = resolve_root(cli.root)?;
@@ -1543,12 +1658,12 @@ async fn main() -> Result<()> {
             );
         }
         Commands::Prompt {
-            role,
-            thread,
-            claim,
+            role_flag,
+            args,
             against,
             against_excerpt,
         } => {
+            let (role, thread, claim) = resolve_prompt_args(role_flag, &args)?;
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
             let r = PromptRole::from_str(&role)?;
@@ -1829,7 +1944,7 @@ async fn main() -> Result<()> {
                 }
             }
         },
-        Commands::Doctor => {
+        Commands::Doctor { probe } => {
             println!("== autocrank doctor ==");
             println!("\nSubscription CLIs & local models:");
             for (bin, drv) in [
@@ -1884,78 +1999,91 @@ async fn main() -> Result<()> {
             println!("\nRecommended drivers on this machine: dev=`{rec_dev}`, referee=`{rec_ref}`");
 
             let mut has_nix_flake = false;
-            if let Ok(root) = resolve_root(cli.root.clone())
-                && let Ok(ws) = Workspace::load(&root)
-                && let Ok(drivers) = load_drivers(&root)
+            let resolved_root = resolve_root(cli.root.clone()).ok();
+            if let Some(ref root) = resolved_root
+                && let Ok(ws) = Workspace::load(root)
             {
                 println!("\nWorkspace `{}` ({}):", ws.config.name, root.display());
-                let eff = crate::settings::load_effective_settings(&ws);
-                for (role, drv_opt) in [
-                    ("default_dev_driver", eff.default_dev_driver.as_deref()),
-                    (
-                        "default_referee_driver",
-                        eff.default_referee_driver.as_deref(),
-                    ),
-                ] {
-                    let Some(name) = drv_opt else {
-                        println!("  [warn]    {role} is unset");
-                        continue;
-                    };
-                    match drivers.drivers.get(name) {
-                        None => println!("  [error]   {role} = `{name}` not found in drivers.toml"),
-                        Some(DriverConfig::Cli { cmd, .. }) => {
-                            let bin = cmd.first().map_or("", |s| s.as_str());
-                            if find_executable(bin).is_some() || std::path::Path::new(bin).is_file()
-                            {
-                                println!("  [ok]      {role} = `{name}` (CLI `{bin}` found)");
-                                if detect_cli_family(bin) == "claude"
-                                    && std::env::var("ANTHROPIC_API_KEY")
-                                        .is_ok_and(|v| !v.trim().is_empty())
-                                {
-                                    println!(
-                                        "  [warn]    ANTHROPIC_API_KEY is set in this shell — `{bin}` will bill API credits instead of Claude Pro/Max subscription OAuth"
-                                    );
-                                }
-                            } else {
-                                println!(
-                                    "  [warn]    {role} = `{name}` requires CLI `{bin}`, which is not in PATH"
-                                );
-                            }
-                        }
-                        Some(DriverConfig::Anthropic { api_key_env, .. }) => {
-                            let set =
-                                std::env::var(api_key_env).is_ok_and(|v| !v.trim().is_empty());
-                            if set {
-                                println!("  [ok]      {role} = `{name}` ({api_key_env} set)");
-                            } else if rec_ref != name {
-                                println!(
-                                    "  [warn]    {role} = `{name}` needs `{api_key_env}` (unset; consider setting `{rec_ref}` in project.toml)"
-                                );
-                            } else {
-                                println!(
-                                    "  [warn]    {role} = `{name}` needs `{api_key_env}` (unset; export it or install a subscription CLI like claude/codex/gemini)"
-                                );
-                            }
-                        }
-                        Some(DriverConfig::OpenAiCompat {
-                            api_key_env,
-                            base_url,
-                            ..
-                        }) => match api_key_env {
-                            Some(env_k) => {
-                                let set = std::env::var(env_k).is_ok_and(|v| !v.trim().is_empty());
-                                if set {
-                                    println!("  [ok]      {role} = `{name}` ({env_k} set)");
-                                } else {
-                                    println!(
-                                        "  [warn]    {role} = `{name}` needs `{env_k}` (unset; consider `{rec_ref}`)"
-                                    );
-                                }
-                            }
-                            None => println!(
-                                "  [ok]      {role} = `{name}` (local endpoint {base_url})"
+                match load_drivers(root) {
+                    Err(e) => println!("  [error]   drivers config failed to load: {e}"),
+                    Ok(drivers) => {
+                        let eff = crate::settings::load_effective_settings(&ws);
+                        for (role, drv_opt) in [
+                            ("default_dev_driver", eff.default_dev_driver.as_deref()),
+                            (
+                                "default_referee_driver",
+                                eff.default_referee_driver.as_deref(),
                             ),
-                        },
+                        ] {
+                            let Some(name) = drv_opt else {
+                                println!("  [warn]    {role} is unset");
+                                continue;
+                            };
+                            match drivers.drivers.get(name) {
+                                None => println!(
+                                    "  [error]   {role} = `{name}` not found in drivers.toml"
+                                ),
+                                Some(DriverConfig::Cli { cmd, .. }) => {
+                                    let bin = cmd.first().map_or("", |s| s.as_str());
+                                    if find_executable(bin).is_some()
+                                        || std::path::Path::new(bin).is_file()
+                                    {
+                                        println!(
+                                            "  [ok]      {role} = `{name}` (CLI `{bin}` found)"
+                                        );
+                                        if detect_cli_family(bin) == "claude"
+                                            && std::env::var("ANTHROPIC_API_KEY")
+                                                .is_ok_and(|v| !v.trim().is_empty())
+                                        {
+                                            println!(
+                                                "  [warn]    ANTHROPIC_API_KEY is set in this shell — `{bin}` will bill API credits instead of Claude Pro/Max subscription OAuth"
+                                            );
+                                        }
+                                    } else {
+                                        println!(
+                                            "  [warn]    {role} = `{name}` requires CLI `{bin}`, which is not in PATH"
+                                        );
+                                    }
+                                }
+                                Some(DriverConfig::Anthropic { api_key_env, .. }) => {
+                                    let set = std::env::var(api_key_env)
+                                        .is_ok_and(|v| !v.trim().is_empty());
+                                    if set {
+                                        println!(
+                                            "  [ok]      {role} = `{name}` ({api_key_env} set)"
+                                        );
+                                    } else if rec_ref != name {
+                                        println!(
+                                            "  [warn]    {role} = `{name}` needs `{api_key_env}` (unset; consider setting `{rec_ref}` in project.toml)"
+                                        );
+                                    } else {
+                                        println!(
+                                            "  [warn]    {role} = `{name}` needs `{api_key_env}` (unset; export it or install a subscription CLI like claude/codex/gemini)"
+                                        );
+                                    }
+                                }
+                                Some(DriverConfig::OpenAiCompat {
+                                    api_key_env,
+                                    base_url,
+                                    ..
+                                }) => match api_key_env {
+                                    Some(env_k) => {
+                                        let set = std::env::var(env_k)
+                                            .is_ok_and(|v| !v.trim().is_empty());
+                                        if set {
+                                            println!("  [ok]      {role} = `{name}` ({env_k} set)");
+                                        } else {
+                                            println!(
+                                                "  [warn]    {role} = `{name}` needs `{env_k}` (unset; consider `{rec_ref}`)"
+                                            );
+                                        }
+                                    }
+                                    None => println!(
+                                        "  [ok]      {role} = `{name}` (local endpoint {base_url})"
+                                    ),
+                                },
+                            }
+                        }
                     }
                 }
                 if root.join("flake.nix").is_file() && find_executable("nix").is_some() {
@@ -1987,6 +2115,59 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            if probe {
+                println!("\nLive driver probes (zero generation tokens):");
+                let drivers = load_drivers_optional_ws(resolved_root.as_deref())?;
+                let catalog = probe_driver_catalog_optional_ws(
+                    resolved_root.as_deref(),
+                    &drivers,
+                    &std::collections::BTreeMap::new(),
+                )
+                .await;
+                let mut skipped: Vec<String> = Vec::new();
+                for entry in &catalog {
+                    if !entry.runnable {
+                        skipped.push(entry.name.clone());
+                        continue;
+                    }
+                    let tag = if entry.auth_ok {
+                        "[ok]     "
+                    } else {
+                        "[auth]   "
+                    };
+                    let live_count = entry.models.iter().filter(|m| m.source == "live").count();
+                    let mut extras = Vec::new();
+                    if let Some(ref dm) = entry.default_model
+                        && !dm.trim().is_empty()
+                    {
+                        extras.push(format!("default: {dm}"));
+                    }
+                    if live_count > 0 && !entry.auth_status.contains("live model") {
+                        extras.push(format!(
+                            "{live_count} live {}",
+                            if live_count == 1 { "model" } else { "models" }
+                        ));
+                    }
+                    let extra_str = if extras.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", extras.join(", "))
+                    };
+                    println!(
+                        "  {tag} {:<16} {}{extra_str}",
+                        entry.name, entry.auth_status
+                    );
+                    if let Some(ref note) = entry.billing_note {
+                        println!("            note: {note}");
+                    }
+                }
+                if !skipped.is_empty() {
+                    println!(
+                        "  [skipped] not installed or API key unset: {}",
+                        skipped.join(", ")
+                    );
+                }
+            }
             let install_hints = format_doctor_install_hints(
                 &missing_tools,
                 cfg!(target_os = "macos"),
@@ -2005,6 +2186,7 @@ async fn main() -> Result<()> {
             print!("{}", render_digest(&ws, thread.as_deref()));
         }
         Commands::Cook {
+            action,
             thread,
             claim,
             max_steps,
@@ -2020,91 +2202,138 @@ async fn main() -> Result<()> {
             second_opinion_effort,
             allow_unattended,
         } => {
-            let root = resolve_root(cli.root)?;
-            let ws = Workspace::load(&root)?;
-            let eff = crate::settings::load_effective_settings(&ws);
-            let dev = dev_driver
-                .or(eff.default_dev_driver)
-                .unwrap_or_else(|| "claude-code".into());
-            let ref_d = referee_driver
-                .or(eff.default_referee_driver)
-                .unwrap_or_else(|| "claude-code".into());
-            let drivers = load_drivers(&root)?;
-            if let Some(dev_cfg) = drivers.drivers.get(&dev)
-                && let Some(flag_desc) =
-                    crate::drivers::dev_driver_unattended_flag_description(dev_cfg)
-                && !eff.allow_unattended_workers
-            {
-                if allow_unattended {
-                    let saved = crate::settings::grant_repo_unattended_workers(&root)?;
-                    eprintln!(
-                        "Enabled unattended worker permissions (`{flag_desc}`) in {}",
-                        saved.display()
-                    );
-                } else if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
-                    eprint!(
-                        "Unattended cook passes `{flag_desc}` inside an isolated git worktree so the agent can edit cards and run checks without prompts.\nAllow unattended worker permissions for this workspace and save to .autocrank/local.toml? [y/N] "
-                    );
-                    let _ = std::io::stderr().flush();
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer)?;
-                    let ans = answer.trim().to_ascii_lowercase();
-                    if ans == "y" || ans == "yes" {
+            if let Some(cook_action) = action {
+                let root = resolve_root(cli.root)?;
+                match cook_action {
+                    CookAction::Diff { branch, stat } => {
+                        let insp = inspect_cook_branch(&root, &branch, !stat).await?;
+                        print!("{}", format_cook_diff_report(&insp));
+                    }
+                    CookAction::Merge {
+                        branch,
+                        accept_drift,
+                        keep_branch,
+                    } => {
+                        let outcome =
+                            merge_cook_branch(&root, &branch, accept_drift, keep_branch).await?;
+                        println!(
+                            "Merged `{branch}`: {}{}",
+                            outcome.message,
+                            if outcome.kept_branch {
+                                " (branch kept)"
+                            } else {
+                                ""
+                            }
+                        );
+                        if !outcome.accepted_revisions.is_empty() {
+                            let list: Vec<String> = outcome
+                                .accepted_revisions
+                                .iter()
+                                .map(|(t, c)| format!("{t}/{c}"))
+                                .collect();
+                            println!(
+                                "Recorded `AcceptedRevision` statement history for: {}",
+                                list.join(", ")
+                            );
+                        }
+                    }
+                }
+            } else {
+                let thread = thread.ok_or_else(|| {
+                    anyhow!(
+                        "missing `--thread <THREAD>` (or use `autocrank cook diff|merge <branch>`)"
+                    )
+                })?;
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let eff = crate::settings::load_effective_settings(&ws);
+                let dev = dev_driver
+                    .or(eff.default_dev_driver)
+                    .unwrap_or_else(|| "claude-code".into());
+                let ref_d = referee_driver
+                    .or(eff.default_referee_driver)
+                    .unwrap_or_else(|| "claude-code".into());
+                let drivers = load_drivers(&root)?;
+                if let Some(dev_cfg) = drivers.drivers.get(&dev)
+                    && let Some(flag_desc) =
+                        crate::drivers::dev_driver_unattended_flag_description(dev_cfg)
+                    && !eff.allow_unattended_workers
+                {
+                    if allow_unattended {
                         let saved = crate::settings::grant_repo_unattended_workers(&root)?;
                         eprintln!(
-                            "Saved unattended worker consent in {} (change anytime in /settings).",
+                            "Enabled unattended worker permissions (`{flag_desc}`) in {}",
                             saved.display()
                         );
+                    } else if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                        eprint!(
+                            "Unattended cook passes `{flag_desc}` inside an isolated git worktree so the agent can edit cards and run checks without prompts.\nAllow unattended worker permissions for this workspace and save to .autocrank/local.toml? [y/N] "
+                        );
+                        let _ = std::io::stderr().flush();
+                        let mut answer = String::new();
+                        std::io::stdin().read_line(&mut answer)?;
+                        let ans = answer.trim().to_ascii_lowercase();
+                        if ans == "y" || ans == "yes" {
+                            let saved = crate::settings::grant_repo_unattended_workers(&root)?;
+                            eprintln!(
+                                "Saved unattended worker consent in {} (change anytime in /settings).",
+                                saved.display()
+                            );
+                        } else {
+                            bail!("Aborted: unattended worker permissions were not granted.");
+                        }
                     } else {
-                        bail!("Aborted: unattended worker permissions were not granted.");
+                        bail!(
+                            "Unattended worker permissions are not enabled for this workspace (`{flag_desc}`). Pass `--allow-unattended` once to opt in and save to .autocrank/local.toml, or enable it in /settings."
+                        );
                     }
-                } else {
-                    bail!(
-                        "Unattended worker permissions are not enabled for this workspace (`{flag_desc}`). Pass `--allow-unattended` once to opt in and save to .autocrank/local.toml, or enable it in /settings."
-                    );
                 }
+                let dev_eff = match dev_effort.as_deref() {
+                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
+                        anyhow!(
+                            "invalid `--dev-effort` value `{raw}` (expected low | medium | high | max)"
+                        )
+                    })?,
+                    None => eff.default_dev_effort,
+                };
+                let ref_eff = match referee_effort.as_deref() {
+                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
+                        anyhow!(
+                            "invalid `--referee-effort` value `{raw}` (expected low | medium | high | max)"
+                        )
+                    })?,
+                    None => eff.default_referee_effort,
+                };
+                let so_eff = match second_opinion_effort.as_deref() {
+                    Some(raw) => Some(EffortLevel::parse(raw).ok_or_else(|| {
+                        anyhow!(
+                            "invalid `--second-opinion-effort` value `{raw}` (expected low | medium | high | max)"
+                        )
+                    })?),
+                    None => None,
+                };
+                let branch = run_cook(
+                    &root,
+                    CookOptions {
+                        thread,
+                        claim,
+                        max_steps,
+                        step_timeout_secs,
+                        dev_driver: dev,
+                        referee_driver: ref_d,
+                        dev_model,
+                        referee_model,
+                        dev_effort: dev_eff,
+                        referee_effort: ref_eff,
+                        second_opinion_driver,
+                        second_opinion_model,
+                        second_opinion_effort: so_eff,
+                    },
+                    None,
+                )
+                .await?;
+                println!("Cook finished on branch `{branch}`");
             }
-            let dev_eff = match dev_effort.as_deref() {
-                Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                    anyhow!(
-                        "invalid `--dev-effort` value `{raw}` (expected low | medium | high | max)"
-                    )
-                })?,
-                None => eff.default_dev_effort,
-            };
-            let ref_eff = match referee_effort.as_deref() {
-                Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                    anyhow!("invalid `--referee-effort` value `{raw}` (expected low | medium | high | max)")
-                })?,
-                None => eff.default_referee_effort,
-            };
-            let so_eff = match second_opinion_effort.as_deref() {
-                Some(raw) => Some(EffortLevel::parse(raw).ok_or_else(|| {
-                    anyhow!("invalid `--second-opinion-effort` value `{raw}` (expected low | medium | high | max)")
-                })?),
-                None => None,
-            };
-            let branch = run_cook(
-                &root,
-                CookOptions {
-                    thread,
-                    claim,
-                    max_steps,
-                    step_timeout_secs,
-                    dev_driver: dev,
-                    referee_driver: ref_d,
-                    dev_model,
-                    referee_model,
-                    dev_effort: dev_eff,
-                    referee_effort: ref_eff,
-                    second_opinion_driver,
-                    second_opinion_model,
-                    second_opinion_effort: so_eff,
-                },
-                None,
-            )
-            .await?;
-            println!("Cook finished on branch `{branch}`");
         }
         Commands::Source { action } => match action {
             SourceAction::Add {
@@ -2351,15 +2580,24 @@ async fn main() -> Result<()> {
                 limit,
             } => {
                 let root = resolve_root(cli.root)?;
-                let hits = search_library(&root, &query, source.as_deref(), limit);
-                if hits.is_empty() {
+                let report = search_library_detailed(&root, &query, source.as_deref(), limit);
+                if report.total_matches == 0 {
                     println!("No matches for `{query}`.");
                 } else {
-                    for h in hits {
+                    for h in &report.hits {
                         println!(
                             "[{}] {} ({})  {}",
                             h.tier, h.source_id, h.location, h.snippet
                         );
+                    }
+                    if let Some(summary) = report.format_summary() {
+                        if report.hits.len() < report.total_matches {
+                            println!(
+                                "\n{summary}. Pass `--limit <N>` or `--source <id>` to see more."
+                            );
+                        } else {
+                            println!("\n{summary}.");
+                        }
                     }
                 }
             }
@@ -3111,6 +3349,35 @@ fn format_doctor_install_hints(
     hints
 }
 
+fn resolve_prompt_args(
+    role_flag: Option<String>,
+    args: &[String],
+) -> Result<(String, String, Option<String>)> {
+    match (role_flag, args) {
+        (Some(r), [t]) => Ok((r, t.clone(), None)),
+        (Some(r), [t, c]) => Ok((r, t.clone(), Some(c.clone()))),
+        (Some(_), [_, _, ..]) => bail!(
+            "too many positional arguments when `--role` is passed; expected `<THREAD> [CLAIM]`"
+        ),
+        (Some(_), []) => {
+            bail!(
+                "missing `<THREAD>` argument; expected `autocrank prompt --role <ROLE> <THREAD> [CLAIM]`"
+            )
+        }
+        (None, [r, t]) => Ok((r.clone(), t.clone(), None)),
+        (None, [r, t, c]) => Ok((r.clone(), t.clone(), Some(c.clone()))),
+        (None, [_]) => bail!(
+            "missing `<THREAD>` argument; expected `autocrank prompt <ROLE> <THREAD> [CLAIM]` or `--role <ROLE> <THREAD> [CLAIM]`"
+        ),
+        (None, []) => {
+            bail!("missing arguments; expected `autocrank prompt <ROLE> <THREAD> [CLAIM]`")
+        }
+        (None, [_, _, _, ..]) => {
+            bail!("too many positional arguments; expected `<ROLE> <THREAD> [CLAIM]`")
+        }
+    }
+}
+
 #[cfg(test)]
 mod doctor_tests {
     use super::format_doctor_install_hints;
@@ -3169,5 +3436,143 @@ mod doctor_tests {
         let nix = format_doctor_install_hints(&missing, false, true);
         assert_eq!(nix.len(), 1);
         assert!(nix[0].contains("flake.nix"));
+    }
+
+    #[test]
+    fn cli_parses_prompt_role_alias_doctor_probe_strict_math_and_cook_subcommands() {
+        use super::{Cli, Commands, CookAction, resolve_prompt_args};
+        use clap::Parser;
+
+        // 1. `prompt` positional and `--role` alias
+        let cli = Cli::try_parse_from(["autocrank", "prompt", "referee", "main", "c1"]).unwrap();
+        match cli.command {
+            Commands::Prompt {
+                role_flag, args, ..
+            } => {
+                assert_eq!(
+                    resolve_prompt_args(role_flag, &args).unwrap(),
+                    ("referee".into(), "main".into(), Some("c1".into()))
+                );
+            }
+            _ => panic!("expected Prompt"),
+        }
+
+        let cli = Cli::try_parse_from(["autocrank", "prompt", "--role", "referee", "main", "c1"])
+            .unwrap();
+        match cli.command {
+            Commands::Prompt {
+                role_flag, args, ..
+            } => {
+                assert_eq!(
+                    resolve_prompt_args(role_flag, &args).unwrap(),
+                    ("referee".into(), "main".into(), Some("c1".into()))
+                );
+            }
+            _ => panic!("expected Prompt"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["autocrank", "prompt", "--role", "context", "main"]).unwrap();
+        match cli.command {
+            Commands::Prompt {
+                role_flag, args, ..
+            } => {
+                assert_eq!(
+                    resolve_prompt_args(role_flag, &args).unwrap(),
+                    ("context".into(), "main".into(), None)
+                );
+            }
+            _ => panic!("expected Prompt"),
+        }
+
+        // Invalid `prompt` arities fail cleanly
+        let cli = Cli::try_parse_from([
+            "autocrank",
+            "prompt",
+            "--role",
+            "referee",
+            "main",
+            "c1",
+            "extra",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Prompt {
+                role_flag, args, ..
+            } => {
+                assert!(resolve_prompt_args(role_flag, &args).is_err());
+            }
+            _ => panic!("expected Prompt"),
+        }
+        let cli = Cli::try_parse_from(["autocrank", "prompt", "main"]).unwrap();
+        match cli.command {
+            Commands::Prompt {
+                role_flag, args, ..
+            } => {
+                assert!(resolve_prompt_args(role_flag, &args).is_err());
+            }
+            _ => panic!("expected Prompt"),
+        }
+
+        // 2. `doctor --probe` and `check --strict-math`
+        let cli = Cli::try_parse_from(["autocrank", "doctor", "--probe"]).unwrap();
+        assert!(matches!(cli.command, Commands::Doctor { probe: true }));
+        let cli = Cli::try_parse_from(["autocrank", "check", "--strict-math"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Check {
+                strict_math: true,
+                ..
+            }
+        ));
+
+        // 3. `cook` backward-compat, `cook diff`, `cook merge`, and invalid shapes
+        let cli = Cli::try_parse_from(["autocrank", "cook", "--thread", "main"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Cook {
+                action: None,
+                thread: Some(_),
+                ..
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["autocrank", "cook", "diff", "cook/main/20261211", "--stat"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Cook {
+                action: Some(CookAction::Diff { stat: true, .. }),
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "autocrank",
+            "cook",
+            "merge",
+            "cook/main/20261211",
+            "--accept-drift",
+            "--keep-branch",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Cook {
+                action: Some(CookAction::Merge {
+                    accept_drift: true,
+                    keep_branch: true,
+                    ..
+                }),
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["autocrank", "cook"]).is_err(),
+            "bare `autocrank cook` must require --thread or a subcommand"
+        );
+        assert!(
+            Cli::try_parse_from(["autocrank", "cook", "--thread", "main", "diff", "br"]).is_err(),
+            "mixing --thread with cook subcommands must fail"
+        );
     }
 }

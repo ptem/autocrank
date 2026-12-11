@@ -1499,6 +1499,67 @@ pub fn add_shared_convention(
     )
 }
 
+fn remove_from_convention_file(cpath: &Path, key: &str) -> Result<()> {
+    if !cpath.is_file() {
+        bail!("convention `{key}` not found in {}", cpath.display());
+    }
+    let mut cf: ConventionsFile = toml::from_str(&fs::read_to_string(cpath)?)
+        .with_context(|| format!("parse {}", cpath.display()))?;
+    if cf.symbols.remove(key).is_none() {
+        bail!("convention `{key}` not found in {}", cpath.display());
+    }
+    let body = toml::to_string_pretty(&cf)?;
+    fs::write(cpath, body)?;
+    Ok(())
+}
+
+/// Remove a symbol entry from `threads/<thread>/conventions.toml`.
+pub fn remove_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
+    if !is_valid_slug(thread) || !is_valid_slug(key) {
+        bail!("invalid thread slug `{thread}` or convention key `{key}`");
+    }
+    let tdir = root.join("threads").join(thread);
+    if !tdir.join("thread.toml").is_file() {
+        bail!("unknown thread `{thread}`");
+    }
+    remove_from_convention_file(&tdir.join("conventions.toml"), key)
+}
+
+/// Remove a symbol entry from `<root>/conventions.toml`.
+pub fn remove_shared_convention(root: &Path, key: &str) -> Result<()> {
+    if !is_valid_slug(key) {
+        bail!("invalid convention key `{key}`");
+    }
+    remove_from_convention_file(&root.join("conventions.toml"), key)
+}
+
+/// Promote a thread-local convention into `<root>/conventions.toml` and remove the thread copy.
+pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
+    if !is_valid_slug(thread) || !is_valid_slug(key) {
+        bail!("invalid thread slug `{thread}` or convention key `{key}`");
+    }
+    let tpath = root.join("threads").join(thread).join("conventions.toml");
+    if !tpath.is_file() {
+        bail!("thread convention `{key}` not found in `{thread}`");
+    }
+    let mut tcf: ConventionsFile = toml::from_str(&fs::read_to_string(&tpath)?)
+        .with_context(|| format!("parse {}", tpath.display()))?;
+    let cv = tcf
+        .symbols
+        .remove(key)
+        .ok_or_else(|| anyhow!("thread convention `{key}` not found in `{thread}`"))?;
+    upsert_convention_file(
+        &root.join("conventions.toml"),
+        key,
+        &cv.symbol,
+        &cv.definition,
+        cv.katex_macro,
+        cv.source_notation,
+    )?;
+    fs::write(&tpath, toml::to_string_pretty(&tcf)?)?;
+    Ok(())
+}
+
 /// Normalize a path relative to `base_dir` into a `/`-separated path relative to `ws_root`,
 /// stripping `.` segments and rejecting escapes outside `ws_root`.
 pub fn normalize_repo_rel_path(ws_root: &Path, base_dir: &Path, rel: &str) -> Option<String> {
@@ -1620,10 +1681,11 @@ pub fn git_head_if_card_cone_clean(ws: &Workspace, thread: &str, card_id: &str) 
         let Some(doc) = td.claims.get(&c) else {
             continue;
         };
-        if let Some(ref pf) = doc.frontmatter.proof_file
-            && let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, pf)
-        {
-            paths.insert(rel);
+        if let Some(ref pf) = doc.frontmatter.proof_file {
+            let pf_phys = crate::proof_file::proof_file_path_str(Some(&td.dir), pf);
+            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, pf_phys) {
+                paths.insert(rel);
+            }
         }
         for spec in &doc.frontmatter.checks {
             if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, &spec.path) {
@@ -2309,26 +2371,148 @@ pub fn render_thread_context(
             ));
         }
 
+        if !doc.frontmatter.checks.is_empty() {
+            out.push_str("\n### Bound Checks\n");
+            let ev_opt = td.evidence.get(cid);
+            for spec in &doc.frontmatter.checks {
+                let rec_opt = ev_opt.and_then(|e| e.checks.get(&spec.id));
+                match rec_opt {
+                    None => {
+                        out.push_str(&format!(
+                            "- `{}` ({}, `{}`) — UNRUN\n",
+                            spec.id,
+                            spec.kind.label(),
+                            spec.path
+                        ));
+                    }
+                    Some(rec) => {
+                        let current =
+                            crate::merkle::is_check_receipt_current_for_state(td, spec, rec, st);
+                        let status = if !current {
+                            if rec.passed {
+                                "STALE (last run passed)"
+                            } else {
+                                "STALE (last run FAILED)"
+                            }
+                        } else if rec.passed {
+                            "PASS"
+                        } else {
+                            "FAIL"
+                        };
+                        out.push_str(&format!(
+                            "- `{}` ({}, `{}`) — {status} (exit {})\n",
+                            spec.id,
+                            spec.kind.label(),
+                            spec.path,
+                            rec.exit_code
+                        ));
+                        if let Some(ref sig) = rec.lean_signature {
+                            out.push_str(&format!("  signature: `{sig}`\n"));
+                        }
+                        if let Some(ref axioms) = rec.lean_axioms {
+                            let ax_disp = if axioms.is_empty() {
+                                "none".to_string()
+                            } else {
+                                axioms.join(", ")
+                            };
+                            out.push_str(&format!("  axioms: {ax_disp}\n"));
+                        }
+                        if !rec.passed {
+                            let slice_tail = |raw: &str| -> String {
+                                let trimmed = raw.trim();
+                                let lines: Vec<&str> = trimmed.lines().collect();
+                                let tail_lines = if lines.len() > 15 {
+                                    lines[lines.len() - 15..].join("\n")
+                                } else {
+                                    trimmed.to_string()
+                                };
+                                if tail_lines.len() <= 800 {
+                                    tail_lines
+                                } else {
+                                    let mut start = tail_lines.len() - 800;
+                                    while start < tail_lines.len()
+                                        && !tail_lines.is_char_boundary(start)
+                                    {
+                                        start += 1;
+                                    }
+                                    format!("...{}", &tail_lines[start..])
+                                }
+                            };
+                            if !rec.stderr_tail.trim().is_empty() {
+                                let t = slice_tail(&rec.stderr_tail).replace('\n', "\n    ");
+                                out.push_str(&format!("  stderr_tail:\n    {t}\n"));
+                            }
+                            if !rec.stdout_tail.trim().is_empty() {
+                                let t = slice_tail(&rec.stdout_tail).replace('\n', "\n    ");
+                                out.push_str(&format!("  stdout_tail:\n    {t}\n"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if !doc.frontmatter.deps.is_empty() {
-            out.push_str("\n### Upstream Cards (1-hop)\n");
+            const MAX_TRANSITIVE_CONTEXT_CARDS: usize = 32;
+            let mut visited: std::collections::BTreeSet<(String, String)> =
+                std::collections::BTreeSet::new();
+            visited.insert((thread_slug.to_string(), cid.to_string()));
+            let mut queue: std::collections::VecDeque<(String, String, usize)> =
+                std::collections::VecDeque::new();
+            let mut cone_entries: Vec<(String, String, usize)> = Vec::new();
+
             for d in &doc.frontmatter.deps {
                 let (dt, dc_id) = crate::merkle::parse_card_ref(thread_slug, d);
+                let key = (dt.to_string(), dc_id.to_string());
+                if visited.insert(key.clone()) {
+                    queue.push_back((key.0, key.1, 1));
+                }
+            }
+            while let Some((ct, cc, depth)) = queue.pop_front() {
+                cone_entries.push((ct.clone(), cc.clone(), depth));
+                if let Some(dc) = ws.card(&ct, &cc) {
+                    for raw_dep in &dc.frontmatter.deps {
+                        let (dt, dc_id) = crate::merkle::parse_card_ref(&ct, raw_dep);
+                        let key = (dt.to_string(), dc_id.to_string());
+                        if visited.insert(key.clone()) {
+                            queue.push_back((key.0, key.1, depth + 1));
+                        }
+                    }
+                }
+            }
+
+            out.push_str("\n### Upstream Cone (transitive)\n");
+            let total_cone = cone_entries.len();
+            for (dt, dc_id, depth) in cone_entries.into_iter().take(MAX_TRANSITIVE_CONTEXT_CARDS) {
                 let label_id = if dt == thread_slug {
-                    dc_id.to_string()
+                    dc_id.clone()
                 } else {
                     format!("{dt}/{dc_id}")
                 };
-                if let (Some(dc), Some(dst)) = (ws.card(dt, dc_id), ws_eval.card(dt, dc_id)) {
+                let depth_tag = if depth == 1 {
+                    "direct".to_string()
+                } else {
+                    format!("depth {depth}")
+                };
+                let cap = if depth == 1 { 200 } else { 120 };
+                if let (Some(dc), Some(dst)) = (ws.card(&dt, &dc_id), ws_eval.card(&dt, &dc_id)) {
                     let st_one = dc.statement_section.replace('\n', " ");
                     out.push_str(&format!(
-                        "- `{label_id}` [{}]: {} — {}\n",
+                        "- `{label_id}` [{}, {depth_tag}, {}]: {} — {}\n",
                         dst.label,
+                        dst.short_hash,
                         dc.frontmatter.title,
-                        st_one.chars().take(200).collect::<String>()
+                        st_one.chars().take(cap).collect::<String>()
                     ));
                 } else {
-                    out.push_str(&format!("- `{label_id}` [MISSING]\n"));
+                    out.push_str(&format!("- `{label_id}` [MISSING, {depth_tag}]\n"));
                 }
+            }
+            if total_cone > MAX_TRANSITIVE_CONTEXT_CARDS {
+                out.push_str(&format!(
+                    "- … +{} more transitive upstream card(s)\n",
+                    total_cone - MAX_TRANSITIVE_CONTEXT_CARDS
+                ));
             }
         }
 
@@ -3135,5 +3319,78 @@ Actual notes section.
             "unexpected integrity errors: {:?}",
             report.integrity_errors
         );
+    }
+
+    #[test]
+    fn context_shows_transitive_upstream_cone_and_bound_check_tails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "ctx-demo", "t1", VerificationMode::Hybrid).unwrap();
+        create_thread(root, "t2", "Base", "Q", VerificationMode::Hybrid).unwrap();
+
+        fs::write(
+            root.join("threads/t2/cards/root-def.md"),
+            "+++\ntitle = \"Root Def\"\nkind = \"definition\"\n+++\n\n## Definition\n\nRoot setup object $X$.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/mid-lem.md"),
+            "+++\ntitle = \"Middle Lemma\"\ndeps = [\"t2/root-def\"]\n+++\n\n## Statement\n\nMiddle property on $X$.\n\n## Proof\n\nDirect.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+        fs::write(root.join("threads/t1/checks/fail.py"), "assert False\n").unwrap();
+        fs::write(
+            root.join("threads/t1/cards/top-thm.md"),
+            "+++\ntitle = \"Top Theorem\"\ndeps = [\"mid-lem\"]\n\n[[checks]]\nid = \"lean-check\"\nkind = \"formal_proof\"\npath = \"checks/fail.py\"\n+++\n\n## Statement\n\nFinal consequence on $X$.\n\n## Proof\n\nBy middle lemma.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = crate::merkle::evaluate_workspace(&ws0);
+        let st = eval0.card("t1", "top-thm").unwrap();
+        let mut ev = EvidenceFile::default();
+        // Multi-KB Lean stdout where the real error sits at the TAIL (must not take head!)
+        let long_stdout = format!(
+            "{}\nFINAL_LEAN_ERROR: unsolved goals at end of proof",
+            "info: elaborating step...\n".repeat(60)
+        );
+        ev.checks.insert(
+            "lean-check".into(),
+            CheckReceipt {
+                check_id: "lean-check".into(),
+                kind: CheckKind::FormalProof,
+                claim_hash: st.merkle_hash.clone(),
+                file_hash: crate::merkle::sha256_file(&root.join("threads/t1/checks/fail.py"))
+                    .unwrap(),
+                passed: false,
+                exit_code: 1,
+                duration_ms: 42,
+                ran_at: chrono::Utc::now(),
+                stdout_tail: long_stdout,
+                stderr_tail: "stderr: check exited with 1".into(),
+                lean_axioms: Some(vec!["propext".into()]),
+                lean_signature: Some("theorem top : True".into()),
+            },
+        );
+        ws0.save_evidence("t1", "top-thm", &ev).unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ctx = render_thread_context(&ws, "t1", Some("top-thm")).unwrap();
+        assert!(
+            ctx.contains("### Bound Checks"),
+            "missing Bound Checks:\n{ctx}"
+        );
+        assert!(
+            ctx.contains("`lean-check` (formal_proof, `checks/fail.py`)")
+                && ctx.contains("FAIL (exit 1)"),
+            "unexpected Bound Checks output:\n{ctx}"
+        );
+        assert!(ctx.contains("FINAL_LEAN_ERROR: unsolved goals at end of proof"));
+        assert!(ctx.contains("stderr: check exited with 1"));
+        assert!(ctx.contains("signature: `theorem top : True`"));
+        assert!(ctx.contains("### Upstream Cone (transitive)"));
+        assert!(ctx.contains("- `mid-lem` [Untested, direct,"));
+        assert!(ctx.contains("- `t2/root-def` [Definition, depth 2,"));
     }
 }

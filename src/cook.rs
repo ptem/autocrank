@@ -119,79 +119,101 @@ pub async fn detect_card_integrity_drift(
     thread: &str,
     claim: &str,
 ) -> Result<CardDriftReport> {
+    detect_card_integrity_drift_between(wt_dir, base_sha, "HEAD", thread, claim).await
+}
+
+/// Inspect a git range (`base_ref..target_ref`) inside `repo_dir` for security-sensitive drift on
+/// `(thread, claim)` without requiring a checked-out worktree.
+pub async fn detect_card_integrity_drift_between(
+    repo_dir: &Path,
+    base_ref: &str,
+    target_ref: &str,
+    thread: &str,
+    claim: &str,
+) -> Result<CardDriftReport> {
     let mut reasons = Vec::new();
     let card_rel = format!("threads/{thread}/cards/{claim}.md");
-    let old_card_raw = run_git_raw_stdout(wt_dir, &["show", &format!("{base_sha}:{card_rel}")])
+    let old_card_raw = run_git_raw_stdout(repo_dir, &["show", &format!("{base_ref}:{card_rel}")])
         .await
         .ok();
-    let now_card_raw = run_git_raw_stdout(wt_dir, &["show", &format!("HEAD:{card_rel}")])
+    let now_card_raw = run_git_raw_stdout(repo_dir, &["show", &format!("{target_ref}:{card_rel}")])
         .await
         .ok();
 
     let mut had_preexisting_checks = false;
-    if let (Some(old_raw), Some(now_raw)) = (old_card_raw.as_deref(), now_card_raw.as_deref()) {
-        match (
-            crate::workspace::split_frontmatter(old_raw),
-            crate::workspace::split_frontmatter(now_raw),
-        ) {
-            (Ok((old_fm, old_body)), Ok((now_fm, now_body))) => {
-                had_preexisting_checks = !old_fm.checks.is_empty();
-                let (old_stmt, _, _) = crate::workspace::split_body_sections(&old_body);
-                let (now_stmt, _, _) = crate::workspace::split_body_sections(&now_body);
-                if compute_card_statement_hash(old_fm.kind, &old_stmt)
-                    != compute_card_statement_hash(now_fm.kind, &now_stmt)
-                {
-                    reasons.push("Statement text or card kind changed".into());
-                }
-                if old_fm.conventions != now_fm.conventions {
-                    reasons.push("Linked card conventions changed".into());
-                }
-                if old_fm.sources != now_fm.sources {
-                    reasons.push("Cited card sources/excerpts changed".into());
-                }
-                if old_fm.audited_excerpt != now_fm.audited_excerpt {
-                    reasons.push("Audited excerpt provenance target changed".into());
-                }
-                if old_fm.deps != now_fm.deps {
-                    reasons.push("Card upstream dependencies changed".into());
-                }
-                let now_checks: BTreeMap<&str, &CheckSpec> =
-                    now_fm.checks.iter().map(|c| (c.id.as_str(), c)).collect();
-                for old_chk in &old_fm.checks {
-                    match now_checks.get(old_chk.id.as_str()) {
-                        None => {
-                            reasons.push(format!("Pre-existing check `{}` was removed", old_chk.id))
+    match (old_card_raw.as_deref(), now_card_raw.as_deref()) {
+        (Some(_), None) => {
+            reasons.push(format!("Pre-existing card `{thread}/{claim}` was deleted"));
+        }
+        (Some(old_raw), Some(now_raw)) => {
+            match (
+                crate::workspace::split_frontmatter(old_raw),
+                crate::workspace::split_frontmatter(now_raw),
+            ) {
+                (Ok((old_fm, old_body)), Ok((now_fm, now_body))) => {
+                    had_preexisting_checks = !old_fm.checks.is_empty();
+                    let (old_stmt, _, _) = crate::workspace::split_body_sections(&old_body);
+                    let (now_stmt, _, _) = crate::workspace::split_body_sections(&now_body);
+                    if compute_card_statement_hash(old_fm.kind, &old_stmt)
+                        != compute_card_statement_hash(now_fm.kind, &now_stmt)
+                    {
+                        reasons.push("Statement text or card kind changed".into());
+                    }
+                    if old_fm.conventions != now_fm.conventions {
+                        reasons.push("Linked card conventions changed".into());
+                    }
+                    if old_fm.sources != now_fm.sources {
+                        reasons.push("Cited card sources/excerpts changed".into());
+                    }
+                    if old_fm.audited_excerpt != now_fm.audited_excerpt {
+                        reasons.push("Audited excerpt provenance target changed".into());
+                    }
+                    if old_fm.deps != now_fm.deps {
+                        reasons.push("Card upstream dependencies changed".into());
+                    }
+                    if old_fm.proof_file != now_fm.proof_file {
+                        reasons.push("Declared `proof_file` changed".into());
+                    }
+                    let now_checks: BTreeMap<&str, &CheckSpec> =
+                        now_fm.checks.iter().map(|c| (c.id.as_str(), c)).collect();
+                    for old_chk in &old_fm.checks {
+                        match now_checks.get(old_chk.id.as_str()) {
+                            None => reasons
+                                .push(format!("Pre-existing check `{}` was removed", old_chk.id)),
+                            Some(now_chk)
+                                if check_spec_security_tuple(old_chk)
+                                    != check_spec_security_tuple(now_chk) =>
+                            {
+                                reasons.push(format!(
+                                    "Pre-existing check `{}` spec was modified",
+                                    old_chk.id
+                                ));
+                            }
+                            Some(_) => {}
                         }
-                        Some(now_chk)
-                            if check_spec_security_tuple(old_chk)
-                                != check_spec_security_tuple(now_chk) =>
-                        {
-                            reasons.push(format!(
-                                "Pre-existing check `{}` spec was modified",
-                                old_chk.id
-                            ));
-                        }
-                        Some(_) => {}
                     }
                 }
-            }
-            _ => {
-                reasons.push(format!("Card `{card_rel}` frontmatter changed unparseably"));
+                _ => {
+                    reasons.push(format!("Card `{card_rel}` frontmatter changed unparseably"));
+                }
             }
         }
+        _ => {}
     }
 
     // Check root & thread conventions.toml for mutations, deletions, or shadowing of pre-existing keys
     let old_root_conv: Option<ConventionsFile> =
-        run_git_raw_stdout(wt_dir, &["show", &format!("{base_sha}:conventions.toml")])
+        run_git_raw_stdout(repo_dir, &["show", &format!("{base_ref}:conventions.toml")])
             .await
             .ok()
             .and_then(|s| toml::from_str(&s).ok());
-    let now_root_conv: Option<ConventionsFile> =
-        run_git_raw_stdout(wt_dir, &["show", "HEAD:conventions.toml"])
-            .await
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok());
+    let now_root_conv: Option<ConventionsFile> = run_git_raw_stdout(
+        repo_dir,
+        &["show", &format!("{target_ref}:conventions.toml")],
+    )
+    .await
+    .ok()
+    .and_then(|s| toml::from_str(&s).ok());
     if let Some(ref old_rc) = old_root_conv {
         match now_root_conv.as_ref() {
             None => {
@@ -226,16 +248,20 @@ pub async fn detect_card_integrity_drift(
     }
 
     let thread_conv_rel = format!("threads/{thread}/conventions.toml");
-    let old_thread_conv: Option<ConventionsFile> =
-        run_git_raw_stdout(wt_dir, &["show", &format!("{base_sha}:{thread_conv_rel}")])
-            .await
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok());
-    let now_thread_conv: Option<ConventionsFile> =
-        run_git_raw_stdout(wt_dir, &["show", &format!("HEAD:{thread_conv_rel}")])
-            .await
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok());
+    let old_thread_conv: Option<ConventionsFile> = run_git_raw_stdout(
+        repo_dir,
+        &["show", &format!("{base_ref}:{thread_conv_rel}")],
+    )
+    .await
+    .ok()
+    .and_then(|s| toml::from_str(&s).ok());
+    let now_thread_conv: Option<ConventionsFile> = run_git_raw_stdout(
+        repo_dir,
+        &["show", &format!("{target_ref}:{thread_conv_rel}")],
+    )
+    .await
+    .ok()
+    .and_then(|s| toml::from_str(&s).ok());
     if let Some(ref old_tc) = old_thread_conv {
         match now_thread_conv.as_ref() {
             None => reasons.push(format!(
@@ -281,7 +307,7 @@ pub async fn detect_card_integrity_drift(
         }
     }
 
-    // Inspect git name-status diff across base_sha..HEAD for source/excerpt/check/helper drift
+    // Inspect git name-status diff across base_ref..target_ref for source/excerpt/check/helper drift
     let checks_prefix = format!("threads/{thread}/checks/");
     let formal_prefix = format!("threads/{thread}/formal/");
     let thread_sources_rel = format!("threads/{thread}/sources.toml");
@@ -291,8 +317,12 @@ pub async fn detect_card_integrity_drift(
     let mut touched_thread_sources = false;
 
     if let Ok(ns_out) = run_git_raw_stdout(
-        wt_dir,
-        &["diff", "--name-status", &format!("{base_sha}..HEAD")],
+        repo_dir,
+        &[
+            "diff",
+            "--name-status",
+            &format!("{base_ref}..{target_ref}"),
+        ],
     )
     .await
     {
@@ -348,6 +378,86 @@ pub async fn detect_card_integrity_drift(
         reasons.push(format!("Branch modified `{thread_sources_rel}`"));
     }
 
+    // Shared `proof_file` sibling drift: if any modified file under `threads/{thread}/` is also
+    // referenced as a `proof_file` by another card in `{thread}`, verify that sibling's resolved
+    // fragment/file Merkle token did not change or break.
+    let thread_prefix = format!("threads/{thread}/");
+    let modified_in_thread: std::collections::BTreeSet<String> = diff_paths
+        .iter()
+        .filter(|p| p.starts_with(&thread_prefix))
+        .cloned()
+        .collect();
+    if !modified_in_thread.is_empty()
+        && let Ok(tree_out) = run_git_raw_stdout(
+            repo_dir,
+            &[
+                "ls-tree",
+                "--name-only",
+                &format!("{base_ref}:threads/{thread}/cards"),
+            ],
+        )
+        .await
+    {
+        for fname in tree_out.lines() {
+            let Some(other_slug) = fname.strip_suffix(".md") else {
+                continue;
+            };
+            if other_slug == claim {
+                continue;
+            }
+            let other_rel = format!("threads/{thread}/cards/{fname}");
+            let Ok(other_raw) =
+                run_git_raw_stdout(repo_dir, &["show", &format!("{base_ref}:{other_rel}")]).await
+            else {
+                continue;
+            };
+            let Ok((other_fm, _)) = crate::workspace::split_frontmatter(&other_raw) else {
+                continue;
+            };
+            let Some(ref sib_pf) = other_fm.proof_file else {
+                continue;
+            };
+            let Ok(sib_ref) = crate::proof_file::split_proof_file_ref_checked(None, sib_pf) else {
+                continue;
+            };
+            let pf_repo_rel = format!(
+                "threads/{thread}/{}",
+                sib_ref.path_str.trim_start_matches("./")
+            );
+            if !modified_in_thread.contains(&pf_repo_rel) {
+                continue;
+            }
+            let old_blob =
+                run_git_raw_stdout(repo_dir, &["show", &format!("{base_ref}:{pf_repo_rel}")])
+                    .await
+                    .ok();
+            let now_blob =
+                run_git_raw_stdout(repo_dir, &["show", &format!("{target_ref}:{pf_repo_rel}")])
+                    .await
+                    .ok();
+            let token_of = |blob: Option<&str>| -> String {
+                let Some(text) = blob else {
+                    return "MISSING_FILE".to_string();
+                };
+                match crate::proof_file::resolve_proof_file_from_text(
+                    &sib_ref.path_str,
+                    PathBuf::from(&pf_repo_rel),
+                    text,
+                    sib_ref.fragment.as_deref(),
+                    None,
+                ) {
+                    Ok(res) => res.merkle_hash_token(),
+                    Err(e) => e.merkle_sentinel().to_string(),
+                }
+            };
+            if token_of(old_blob.as_deref()) != token_of(now_blob.as_deref()) {
+                reasons.push(format!(
+                    "Shared proof_file edit modified or broke sibling card `{thread}/{other_slug}` (`{sib_pf}`)"
+                ));
+            }
+        }
+    }
+
     if reasons.is_empty() {
         return Ok(CardDriftReport::default());
     }
@@ -355,11 +465,11 @@ pub async fn detect_card_integrity_drift(
     diff_paths.sort();
     diff_paths.dedup();
     let diff = if !diff_paths.is_empty() {
-        let mut args: Vec<&str> = vec!["diff", "--no-color", base_sha, "HEAD", "--"];
+        let mut args: Vec<&str> = vec!["diff", "--no-color", base_ref, target_ref, "--"];
         for p in &diff_paths {
             args.push(p.as_str());
         }
-        run_git_raw_stdout(wt_dir, &args).await.ok().map(|raw| {
+        run_git_raw_stdout(repo_dir, &args).await.ok().map(|raw| {
             if raw.len() > MAX_REVIEW_DIFF_BYTES {
                 let mut end = MAX_REVIEW_DIFF_BYTES;
                 while end > 0 && !raw.is_char_boundary(end) {
@@ -761,8 +871,10 @@ pub fn detect_out_of_scope_files(
     let routes_path = format!("threads/{thread}/routes.toml");
     let thread_conv = format!("threads/{thread}/conventions.toml");
     let thread_sources = format!("threads/{thread}/sources.toml");
-    let proof_rel =
-        proof_file.map(|pf| format!("threads/{thread}/{}", pf.trim_start_matches("./")));
+    let proof_rel = proof_file.map(|pf| {
+        let phys = crate::proof_file::proof_file_path_str(None, pf);
+        format!("threads/{thread}/{}", phys.trim_start_matches("./"))
+    });
     let check_rels: Vec<String> = declared_check_paths
         .iter()
         .map(|p| format!("threads/{thread}/{}", p.trim_start_matches("./")))
@@ -780,11 +892,11 @@ pub fn detect_out_of_scope_files(
             if p.is_empty() {
                 return false;
             }
-            let own_declared =
-                check_rels.iter().any(|cp| cp == p) || proof_rel.as_deref() == Some(p);
-            if !own_declared && protected_set.contains(p) {
+            if protected_set.contains(p) {
                 return true;
             }
+            let own_declared =
+                check_rels.iter().any(|cp| cp == p) || proof_rel.as_deref() == Some(p);
             let in_scope = p == target_card
                 || p.starts_with(&checks_prefix)
                 || p.starts_with(&formal_prefix)
@@ -884,16 +996,37 @@ async fn stage_and_commit_worker_changes(
         .threads
         .get(thread)
         .and_then(|t| t.claims.get(claim));
+    let thread_dir = wt_dir.join("threads").join(thread);
     let mut check_paths_set = std::collections::BTreeSet::new();
+    let mut preexisting_own_rels = std::collections::BTreeSet::new();
     for doc in [fallback_doc, post_doc].into_iter().flatten() {
         for c in &doc.frontmatter.checks {
             check_paths_set.insert(c.path.clone());
         }
     }
-    let proof_file = post_doc
+    if let Some(fb) = fallback_doc {
+        for c in &fb.frontmatter.checks {
+            preexisting_own_rels.insert(format!(
+                "threads/{thread}/{}",
+                c.path.trim_start_matches("./")
+            ));
+        }
+        if let Some(fb_pf) = fb.frontmatter.proof_file.as_deref() {
+            let phys = crate::proof_file::proof_file_path_str(Some(&thread_dir), fb_pf);
+            preexisting_own_rels.insert(format!(
+                "threads/{thread}/{}",
+                phys.trim_start_matches("./")
+            ));
+        }
+    }
+    let post_pf_phys = post_doc
         .and_then(|d| d.frontmatter.proof_file.as_deref())
-        .or_else(|| fallback_doc.and_then(|d| d.frontmatter.proof_file.as_deref()));
-    if let Some(fb_pf) = fallback_doc.and_then(|d| d.frontmatter.proof_file.as_deref())
+        .map(|pf| crate::proof_file::proof_file_path_str(Some(&thread_dir), pf));
+    let fb_pf_phys = fallback_doc
+        .and_then(|d| d.frontmatter.proof_file.as_deref())
+        .map(|pf| crate::proof_file::proof_file_path_str(Some(&thread_dir), pf));
+    let proof_file = post_pf_phys.or(fb_pf_phys);
+    if let Some(fb_pf) = fb_pf_phys
         && Some(fb_pf) != proof_file
     {
         check_paths_set.insert(fb_pf.to_string());
@@ -914,13 +1047,17 @@ async fn stage_and_commit_worker_changes(
                 continue;
             }
             for c in &other_doc.frontmatter.checks {
-                protected_set.insert(format!(
-                    "threads/{thread}/{}",
-                    c.path.trim_start_matches("./")
-                ));
+                let rel = format!("threads/{thread}/{}", c.path.trim_start_matches("./"));
+                if !preexisting_own_rels.contains(&rel) {
+                    protected_set.insert(rel);
+                }
             }
             if let Some(pf) = other_doc.frontmatter.proof_file.as_deref() {
-                protected_set.insert(format!("threads/{thread}/{}", pf.trim_start_matches("./")));
+                let phys = crate::proof_file::proof_file_path_str(Some(&thread_dir), pf);
+                let rel = format!("threads/{thread}/{}", phys.trim_start_matches("./"));
+                if !preexisting_own_rels.contains(&rel) {
+                    protected_set.insert(rel);
+                }
             }
         }
     }
@@ -2081,7 +2218,7 @@ pub async fn run_cook_with_hooks(
     emit(
         &log_tx,
         format!(
-            "[cook] finished. Inspect `git log --stat {branch}` or run `autocrank serve` inside {} before merging.",
+            "[cook] finished. Inspect with `autocrank cook diff {branch}` (or `autocrank serve` inside {}) and merge via `autocrank cook merge {branch}`.",
             wt_dir.display()
         ),
     );
@@ -2133,6 +2270,771 @@ async fn cleanup_if_untouched_worktree(
         log_tx,
         format!("[cook] cleaned up untouched worktree and empty branch `{branch}`."),
     );
+}
+
+// ============================================================================
+// CLI `autocrank cook diff <branch>` & `autocrank cook merge <branch>`
+// ============================================================================
+
+/// Returns true when running inside an automated cook/swarm worker environment (`AUTOCRANK_COOK_WORKER=1`).
+pub fn is_cook_worker_env() -> bool {
+    std::env::var(crate::drivers::COOK_WORKER_ENV)
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+}
+
+#[derive(Debug, Clone)]
+pub struct CookBranchInfo {
+    pub branch: String,
+    pub branch_ref: String,
+    pub branch_sha: String,
+    pub merge_base: String,
+    pub commits_ahead: usize,
+    /// Linked worktree path eligible for cleanup (ONLY when strictly inside `.autocrank-worktrees/`).
+    pub linked_worktree: Option<PathBuf>,
+    /// True if ANY linked worktree checked out on `branch` (inside or outside `.autocrank-worktrees/`) has uncommitted changes.
+    pub linked_worktree_dirty: bool,
+    pub dirty_worktree_path: Option<PathBuf>,
+    pub touched_cards: Vec<(String, String)>,
+    pub touched_threads: Vec<String>,
+    pub changed_paths: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CookBranchCardSummary {
+    pub thread: String,
+    pub card: String,
+    pub deleted: bool,
+    pub statement_changed: bool,
+    pub referee_summary: Option<String>,
+    pub checks_summary: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CookBranchInspection {
+    pub info: CookBranchInfo,
+    pub drift_reasons: Vec<String>,
+    pub evidence_tampering: Vec<String>,
+    pub card_summaries: Vec<CookBranchCardSummary>,
+    pub diff_stat: String,
+    pub full_diff: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CookMergeOutcome {
+    pub message: String,
+    pub accepted_revisions: Vec<(String, String)>,
+    pub kept_branch: bool,
+}
+
+fn parse_card_path(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("threads/")?;
+    let (thread, tail) = rest.split_once("/cards/")?;
+    if thread.is_empty() || thread.contains('/') || tail.contains('/') {
+        return None;
+    }
+    let card = tail.strip_suffix(".md")?;
+    if card.is_empty() {
+        return None;
+    }
+    Some((thread.to_string(), card.to_string()))
+}
+
+fn parse_thread_from_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("threads/")?;
+    let (thread, _) = rest.split_once('/')?;
+    if thread.is_empty() {
+        None
+    } else {
+        Some(thread.to_string())
+    }
+}
+
+/// Validate a local branch target and collect commits, worktree status, and touched cards/paths
+/// via `git diff --name-status <merge_base>..refs/heads/<branch>`.
+pub async fn validate_cook_branch_target(ws_root: &Path, branch: &str) -> Result<CookBranchInfo> {
+    let branch = branch.trim();
+    if branch.is_empty() || branch.starts_with('-') {
+        bail!("invalid branch name `{branch}`");
+    }
+    if let Ok(cur_branch) = run_git(ws_root, &["symbolic-ref", "--short", "HEAD"]).await
+        && cur_branch == branch
+    {
+        bail!(
+            "branch `{branch}` is currently checked out as HEAD; switch to your main branch before diffing/merging it"
+        );
+    }
+
+    let branch_ref = format!("refs/heads/{branch}");
+    let branch_sha = run_git(ws_root, &["rev-parse", "--verify", &branch_ref])
+        .await
+        .with_context(|| format!("unknown local branch `{branch}`"))?;
+    let merge_base = run_git(ws_root, &["merge-base", "HEAD", &branch_ref])
+        .await
+        .with_context(|| format!("branch `{branch}` shares no common ancestor with HEAD"))?;
+    let commits_ahead = run_git(
+        ws_root,
+        &["rev-list", "--count", &format!("HEAD..{branch_ref}")],
+    )
+    .await
+    .ok()
+    .and_then(|s| s.trim().parse::<usize>().ok())
+    .unwrap_or(0);
+
+    // Inspect linked worktrees safely using canonical path containment (never match `ws_root`).
+    let canon_root = std::fs::canonicalize(ws_root).ok();
+    let mut linked_worktree: Option<PathBuf> = None;
+    let mut linked_worktree_dirty = false;
+    let mut dirty_worktree_path: Option<PathBuf> = None;
+    if let Ok(porcelain) = run_git_raw_stdout(ws_root, &["worktree", "list", "--porcelain"]).await {
+        let mut cur_path: Option<PathBuf> = None;
+        let mut cur_branch: Option<String> = None;
+        let flush = |p: PathBuf, br: Option<String>, out: &mut Vec<PathBuf>| {
+            if br.as_deref() == Some(branch_ref.as_str()) {
+                let is_main_root = canon_root
+                    .as_ref()
+                    .zip(std::fs::canonicalize(&p).ok().as_ref())
+                    .is_some_and(|(a, b)| a == b);
+                if !is_main_root {
+                    out.push(p);
+                }
+            }
+        };
+        let mut matching_wts: Vec<PathBuf> = Vec::new();
+        for line in porcelain.lines() {
+            if line.trim().is_empty() {
+                if let Some(p) = cur_path.take() {
+                    flush(p, cur_branch.take(), &mut matching_wts);
+                }
+            } else if let Some(rest) = line.strip_prefix("worktree ") {
+                cur_path = Some(PathBuf::from(rest.trim()));
+            } else if let Some(rest) = line.strip_prefix("branch ") {
+                cur_branch = Some(rest.trim().to_string());
+            }
+        }
+        if let Some(p) = cur_path.take() {
+            flush(p, cur_branch.take(), &mut matching_wts);
+        }
+
+        for wt_p in matching_wts {
+            let is_dirty = run_git_raw_stdout(&wt_p, &["status", "--porcelain", "-uall"])
+                .await
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
+            if is_dirty {
+                linked_worktree_dirty = true;
+                if dirty_worktree_path.is_none() {
+                    dirty_worktree_path = Some(wt_p.clone());
+                }
+            }
+            if linked_worktree.is_none()
+                && crate::swarm::is_strictly_inside_autocrank_worktrees(ws_root, &wt_p)
+            {
+                linked_worktree = Some(wt_p);
+            }
+        }
+    }
+
+    let ns_raw = run_git_raw_stdout(
+        ws_root,
+        &[
+            "diff",
+            "--name-status",
+            &format!("{merge_base}..{branch_ref}"),
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    let mut touched_cards_set: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    let mut touched_threads_set: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut changed_paths: Vec<(String, String)> = Vec::new();
+
+    for line in ns_raw.lines() {
+        let mut cols = line.split('\t');
+        let Some(status) = cols.next() else {
+            continue;
+        };
+        let Some(path1) = cols.next() else {
+            continue;
+        };
+        let path2 = cols.next();
+        let primary = path2.unwrap_or(path1);
+        changed_paths.push((status.to_string(), primary.to_string()));
+        for p in [Some(path1), path2].into_iter().flatten() {
+            if let Some(tc) = parse_card_path(p) {
+                touched_threads_set.insert(tc.0.clone());
+                touched_cards_set.insert(tc);
+            } else if let Some(th) = parse_thread_from_path(p) {
+                touched_threads_set.insert(th);
+            }
+        }
+    }
+
+    Ok(CookBranchInfo {
+        branch: branch.to_string(),
+        branch_ref,
+        branch_sha,
+        merge_base,
+        commits_ahead,
+        linked_worktree,
+        linked_worktree_dirty,
+        dirty_worktree_path,
+        touched_cards: touched_cards_set.into_iter().collect(),
+        touched_threads: touched_threads_set.into_iter().collect(),
+        changed_paths,
+    })
+}
+
+fn excerpt_receipt_eq(a: &ExcerptVerifyReceipt, b: &ExcerptVerifyReceipt) -> bool {
+    a.source_id == b.source_id
+        && a.excerpt_slug == b.excerpt_slug
+        && a.body_hash == b.body_hash
+        && a.method == b.method
+        && a.verified_at == b.verified_at
+        && a.extra == b.extra
+}
+
+fn human_only_statement_history(ev: &EvidenceFile) -> Vec<&StatementHistoryEntry> {
+    ev.statement_history
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.action,
+                StatementAction::Lock
+                    | StatementAction::Relock
+                    | StatementAction::Unlock
+                    | StatementAction::AcceptedRevision
+            )
+        })
+        .collect()
+}
+
+/// Detect unauthorized mutations to human-only `.evidence/` fields (`human_signoff`,
+/// `waived_referee_gap_hash`, `locked_statement_hash`, human `statement_history` actions,
+/// or non-`OpenedTexExact` excerpt verification receipts) on `merge_base..branch_ref`.
+pub async fn detect_unauthorized_evidence_tampering(
+    ws_root: &Path,
+    merge_base: &str,
+    branch_ref: &str,
+) -> Result<Vec<String>> {
+    let mut findings = Vec::new();
+    let ns_raw = run_git_raw_stdout(
+        ws_root,
+        &[
+            "diff",
+            "--name-status",
+            &format!("{merge_base}..{branch_ref}"),
+            "--",
+            ".evidence",
+        ],
+    )
+    .await
+    .unwrap_or_default();
+
+    for line in ns_raw.lines() {
+        let mut cols = line.split('\t');
+        let Some(status) = cols.next() else {
+            continue;
+        };
+        let Some(path1) = cols.next() else {
+            continue;
+        };
+        let path2 = cols.next();
+        let rel = path2.unwrap_or(path1);
+
+        if status.starts_with('D') {
+            findings.push(format!("Evidence file `{path1}` was deleted on branch"));
+            continue;
+        }
+        if let Some(rest) = rel.strip_prefix(".evidence/_excerpts/")
+            && rest.ends_with(".json")
+        {
+            let base_raw = run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])
+                .await
+                .ok();
+            let branch_raw = run_git_raw_stdout(ws_root, &["show", &format!("{branch_ref}:{rel}")])
+                .await
+                .ok();
+            let base_rec = base_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<ExcerptVerifyReceipt>(s).ok());
+            let branch_rec = match branch_raw.as_deref() {
+                None => {
+                    findings.push(format!("Excerpt receipt `{rel}` is missing on branch"));
+                    continue;
+                }
+                Some(s) => match serde_json::from_str::<ExcerptVerifyReceipt>(s) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        findings.push(format!("Unparseable excerpt receipt `{rel}`: {e}"));
+                        continue;
+                    }
+                },
+            };
+            let unchanged = base_rec
+                .as_ref()
+                .is_some_and(|b| excerpt_receipt_eq(b, &branch_rec));
+            if !unchanged {
+                let downgraded_human = base_rec
+                    .as_ref()
+                    .is_some_and(|b| b.method == ExcerptVerifyMethod::HumanVerified);
+                if downgraded_human || branch_rec.method != ExcerptVerifyMethod::OpenedTexExact {
+                    findings.push(format!(
+                        "Unauthorized change to excerpt verification receipt `{rel}` (only automatic `OpenedTexExact` receipts may originate from a branch)"
+                    ));
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = rel.strip_prefix(".evidence/")
+            && !rest.starts_with('_')
+            && rest.ends_with(".json")
+        {
+            let base_ev: EvidenceFile =
+                run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])
+                    .await
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+            let branch_raw = run_git_raw_stdout(ws_root, &["show", &format!("{branch_ref}:{rel}")])
+                .await
+                .ok();
+            let branch_ev: EvidenceFile = match branch_raw.as_deref() {
+                None => {
+                    findings.push(format!("Card evidence `{rel}` is missing on branch"));
+                    continue;
+                }
+                Some(s) => match serde_json::from_str(s) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        findings.push(format!("Unparseable card evidence `{rel}`: {err}"));
+                        continue;
+                    }
+                },
+            };
+            if base_ev.human_signoff != branch_ev.human_signoff {
+                findings.push(format!(
+                    "Unauthorized change to `human_signoff` (or `waived_referee_gap_hash`) in `{rel}`"
+                ));
+            }
+            if base_ev.locked_statement_hash != branch_ev.locked_statement_hash {
+                findings.push(format!(
+                    "Unauthorized change to `locked_statement_hash` in `{rel}`"
+                ));
+            }
+            if human_only_statement_history(&base_ev) != human_only_statement_history(&branch_ev) {
+                findings.push(format!(
+                    "Unauthorized change to human-only `statement_history` actions in `{rel}`"
+                ));
+            }
+        }
+    }
+
+    Ok(findings)
+}
+
+/// Inspect a cook/swarm branch without mutating the workspace: touched cards, verdicts/checks,
+/// integrity drift, `.evidence/` tampering, diffstat, and optional unified diff.
+pub async fn inspect_cook_branch(
+    ws_root: &Path,
+    branch: &str,
+    include_full_diff: bool,
+) -> Result<CookBranchInspection> {
+    let info = validate_cook_branch_target(ws_root, branch).await?;
+    let evidence_tampering =
+        detect_unauthorized_evidence_tampering(ws_root, &info.merge_base, &info.branch_ref).await?;
+
+    let mut drift_reasons: Vec<String> = Vec::new();
+    let mut seen_reasons: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut push_reason = |prefix: Option<&str>, r: String| {
+        let formatted = match prefix {
+            Some(p) => format!("[{p}] {r}"),
+            None => r,
+        };
+        if seen_reasons.insert(formatted.clone()) {
+            drift_reasons.push(formatted);
+        }
+    };
+
+    let multi_card = info.touched_cards.len() > 1;
+    let mut threads_checked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (th, cid) in &info.touched_cards {
+        threads_checked.insert(th.clone());
+        let rep = detect_card_integrity_drift_between(
+            ws_root,
+            &info.merge_base,
+            &info.branch_ref,
+            th,
+            cid,
+        )
+        .await?;
+        let pref = if multi_card {
+            Some(format!("{th}/{cid}"))
+        } else {
+            None
+        };
+        for r in rep.reasons {
+            push_reason(pref.as_deref(), r);
+        }
+    }
+    // Also audit threads touched without card edits (e.g., convention/check/source-only branches)
+    for th in &info.touched_threads {
+        if threads_checked.contains(th) {
+            continue;
+        }
+        let rep = detect_card_integrity_drift_between(
+            ws_root,
+            &info.merge_base,
+            &info.branch_ref,
+            th,
+            "__thread_only__",
+        )
+        .await?;
+        for r in rep.reasons {
+            push_reason(None, r);
+        }
+    }
+    // Also audit root-only branches (e.g., only `conventions.toml` or `library/excerpts/` changed)
+    if info.touched_cards.is_empty()
+        && info.touched_threads.is_empty()
+        && !info.changed_paths.is_empty()
+    {
+        let rep = detect_card_integrity_drift_between(
+            ws_root,
+            &info.merge_base,
+            &info.branch_ref,
+            "__root__",
+            "__root__",
+        )
+        .await?;
+        for r in rep.reasons {
+            push_reason(None, r);
+        }
+    }
+
+    // Build per-card summaries on the branch
+    let mut card_summaries = Vec::new();
+    for (th, cid) in &info.touched_cards {
+        let rel = format!("threads/{th}/cards/{cid}.md");
+        let old_raw = run_git_raw_stdout(ws_root, &["show", &format!("{}:{rel}", info.merge_base)])
+            .await
+            .ok();
+        let now_raw = run_git_raw_stdout(ws_root, &["show", &format!("{}:{rel}", info.branch_ref)])
+            .await
+            .ok();
+        let deleted = old_raw.is_some() && now_raw.is_none();
+        let statement_changed = match (old_raw.as_deref(), now_raw.as_deref()) {
+            (Some(o), Some(n)) => {
+                match (
+                    crate::workspace::split_frontmatter(o),
+                    crate::workspace::split_frontmatter(n),
+                ) {
+                    (Ok((ofm, ob)), Ok((nfm, nb))) => {
+                        let (os, _, _) = crate::workspace::split_body_sections(&ob);
+                        let (ns, _, _) = crate::workspace::split_body_sections(&nb);
+                        compute_card_statement_hash(ofm.kind, &os)
+                            != compute_card_statement_hash(nfm.kind, &ns)
+                    }
+                    _ => true,
+                }
+            }
+            _ => false,
+        };
+        let ev_rel = format!(".evidence/{th}/{cid}.json");
+        let branch_ev: Option<EvidenceFile> =
+            run_git_raw_stdout(ws_root, &["show", &format!("{}:{ev_rel}", info.branch_ref)])
+                .await
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+        let referee_summary = branch_ev
+            .as_ref()
+            .and_then(|e| e.referee.as_ref())
+            .map(|r| {
+                format!(
+                    "{} ({}, hash {})",
+                    r.verdict,
+                    r.reviewer,
+                    &r.claim_hash[..7.min(r.claim_hash.len())]
+                )
+            });
+        let checks_summary = branch_ev
+            .as_ref()
+            .filter(|e| !e.checks.is_empty())
+            .map(|e| {
+                let total = e.checks.len();
+                let passed = e.checks.values().filter(|c| c.passed).count();
+                format!("{passed}/{total} checks passed")
+            });
+        card_summaries.push(CookBranchCardSummary {
+            thread: th.clone(),
+            card: cid.clone(),
+            deleted,
+            statement_changed,
+            referee_summary,
+            checks_summary,
+        });
+    }
+
+    let diff_stat = run_git_raw_stdout(
+        ws_root,
+        &[
+            "diff",
+            "--stat",
+            "--no-color",
+            &format!("{}..{}", info.merge_base, info.branch_ref),
+        ],
+    )
+    .await
+    .unwrap_or_default();
+
+    let full_diff = if include_full_diff {
+        run_git_raw_stdout(
+            ws_root,
+            &[
+                "diff",
+                "--no-color",
+                &format!("{}..{}", info.merge_base, info.branch_ref),
+                "--",
+                ".",
+                ":(exclude).evidence",
+            ],
+        )
+        .await
+        .ok()
+    } else {
+        None
+    };
+
+    Ok(CookBranchInspection {
+        info,
+        drift_reasons,
+        evidence_tampering,
+        card_summaries,
+        diff_stat,
+        full_diff,
+    })
+}
+
+/// Format a human-readable `autocrank cook diff <branch>` report.
+pub fn format_cook_diff_report(insp: &CookBranchInspection) -> String {
+    let mut out = String::new();
+    let short_sha = &insp.info.branch_sha[..7.min(insp.info.branch_sha.len())];
+    let short_mb = &insp.info.merge_base[..7.min(insp.info.merge_base.len())];
+    out.push_str(&format!(
+        "== Cook branch `{}` ({short_sha}, {} commit(s) ahead of HEAD, merge-base {short_mb}) ==\n",
+        insp.info.branch, insp.info.commits_ahead
+    ));
+    if let Some(ref wt) = insp.info.linked_worktree {
+        out.push_str(&format!(
+            "Worktree: {} ({})\n",
+            wt.display(),
+            if insp.info.linked_worktree_dirty {
+                "DIRTY"
+            } else {
+                "clean"
+            }
+        ));
+    } else if insp.info.linked_worktree_dirty
+        && let Some(ref dwt) = insp.info.dirty_worktree_path
+    {
+        out.push_str(&format!("External worktree: {} (DIRTY)\n", dwt.display()));
+    }
+
+    if !insp.card_summaries.is_empty() {
+        out.push_str("\nTouched cards:\n");
+        for cs in &insp.card_summaries {
+            let mut tags = Vec::new();
+            if cs.deleted {
+                tags.push("DELETED".to_string());
+            }
+            if cs.statement_changed {
+                tags.push("statement changed".to_string());
+            }
+            if let Some(ref r) = cs.referee_summary {
+                tags.push(format!("referee: {r}"));
+            }
+            if let Some(ref c) = cs.checks_summary {
+                tags.push(c.clone());
+            }
+            let detail = if tags.is_empty() {
+                "no receipts on branch".to_string()
+            } else {
+                tags.join(" | ")
+            };
+            out.push_str(&format!("  - {}/{}: {detail}\n", cs.thread, cs.card));
+        }
+    }
+
+    if !insp.evidence_tampering.is_empty() {
+        out.push_str("\n[BLOCKED] Unauthorized `.evidence/` tampering detected:\n");
+        for t in &insp.evidence_tampering {
+            out.push_str(&format!("  ! {t}\n"));
+        }
+    }
+    if !insp.drift_reasons.is_empty() {
+        out.push_str("\n[DRIFT] Integrity drift findings (requires `--accept-drift` to merge):\n");
+        for r in &insp.drift_reasons {
+            out.push_str(&format!("  - {r}\n"));
+        }
+    } else if insp.evidence_tampering.is_empty() {
+        out.push_str(
+            "\nIntegrity check: clean (no statement, convention, source, or check drift).\n",
+        );
+    }
+
+    if !insp.diff_stat.trim().is_empty() {
+        out.push_str("\nDiffstat:\n");
+        out.push_str(insp.diff_stat.trim_end());
+        out.push('\n');
+    }
+    if let Some(ref patch) = insp.full_diff
+        && !patch.trim().is_empty()
+    {
+        out.push_str("\nPatch (excluding `.evidence/`):\n");
+        out.push_str(patch.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// Safely merge a cook/swarm branch into the current workspace with full worker-env,
+/// dirty-worktree, tamper, drift, and `AcceptedRevision` provenance gates.
+pub async fn merge_cook_branch(
+    ws_root: &Path,
+    branch: &str,
+    accept_drift: bool,
+    keep_branch: bool,
+) -> Result<CookMergeOutcome> {
+    if is_cook_worker_env() {
+        bail!(
+            "refusing to run `autocrank cook merge` inside an automated cook/swarm worker (`{}=1`)",
+            crate::drivers::COOK_WORKER_ENV
+        );
+    }
+
+    let insp = inspect_cook_branch(ws_root, branch, false).await?;
+    if insp.info.linked_worktree_dirty {
+        let wt_desc = insp
+            .info
+            .dirty_worktree_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| branch.to_string());
+        bail!(
+            "linked worktree `{wt_desc}` for branch `{branch}` has uncommitted changes; commit or discard them before merging"
+        );
+    }
+    if !insp.evidence_tampering.is_empty() {
+        let details = insp.evidence_tampering.join("; ");
+        bail!(
+            "refusing to merge `{branch}` due to unauthorized `.evidence/` tampering (cannot be overridden with `--accept-drift`): {details}"
+        );
+    }
+    if !insp.drift_reasons.is_empty() && !accept_drift {
+        let details = insp
+            .drift_reasons
+            .iter()
+            .map(|r| format!("  - {r}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!(
+            "refusing to merge `{branch}` due to {} integrity drift finding(s):\n{details}\nInspect with `autocrank cook diff {branch}` and re-run with `--accept-drift` to confirm.",
+            insp.drift_reasons.len()
+        );
+    }
+
+    // Snapshot pre-land statement hashes on touched cards so any accepted statement revision
+    // is recorded in `.evidence/<thread>/<card>.json` after landing.
+    let mut pre_sh_map: BTreeMap<(String, String), String> = BTreeMap::new();
+    if let Ok(ws_pre) = Workspace::load(ws_root) {
+        for (th, cid) in &insp.info.touched_cards {
+            if let Some(doc) = ws_pre.card(th, cid) {
+                pre_sh_map.insert(
+                    (th.clone(), cid.clone()),
+                    compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section),
+                );
+            }
+        }
+    }
+
+    let landed_msg = match crate::swarm::land_branch_into_workspace_with_options(
+        ws_root,
+        &insp.info.branch,
+        insp.info.linked_worktree.as_deref(),
+        keep_branch,
+    )
+    .await?
+    {
+        crate::swarm::LandResult::Landed(msg) => msg,
+        crate::swarm::LandResult::Conflict(reason) => {
+            bail!(
+                "merge conflict (workspace left clean, branch `{}` preserved): {reason}",
+                insp.info.branch
+            );
+        }
+    };
+
+    let mut accepted_revisions = Vec::new();
+    if !pre_sh_map.is_empty()
+        && let Ok(ws_post) = Workspace::load(ws_root)
+    {
+        let landed_sha = run_git(ws_root, &["rev-parse", "HEAD"]).await.ok();
+        let mut updated_ev_paths = Vec::new();
+        for ((th, cid), pre_sh) in pre_sh_map {
+            if let Some(doc_post) = ws_post.card(&th, &cid) {
+                let post_sh = compute_card_statement_hash(
+                    doc_post.frontmatter.kind,
+                    &doc_post.statement_section,
+                );
+                if post_sh != pre_sh {
+                    let mut ev = ws_post.load_evidence(&th, &cid);
+                    ev.append_statement_history(StatementHistoryEntry {
+                        from_statement_hash: Some(pre_sh),
+                        to_statement_hash: post_sh,
+                        recorded_at: chrono::Utc::now(),
+                        action: StatementAction::AcceptedRevision,
+                        reason: Some(format!(
+                            "Branch `{}` merged via `autocrank cook merge --accept-drift`",
+                            insp.info.branch
+                        )),
+                        fidelity: None,
+                        git_sha: landed_sha.clone(),
+                    });
+                    ws_post.save_evidence(&th, &cid, &ev)?;
+                    updated_ev_paths.push(format!(".evidence/{th}/{cid}.json"));
+                    accepted_revisions.push((th, cid));
+                }
+            }
+        }
+        if !updated_ev_paths.is_empty() {
+            let mut add_args: Vec<&str> = vec!["add", "--"];
+            for p in &updated_ev_paths {
+                add_args.push(p.as_str());
+            }
+            run_git(ws_root, &add_args).await?;
+            let cards_lbl: Vec<String> = accepted_revisions
+                .iter()
+                .map(|(t, c)| format!("{t}/{c}"))
+                .collect();
+            let commit_msg = format!(
+                "Record accepted statement revision(s) for {} from `{}`",
+                cards_lbl.join(", "),
+                insp.info.branch
+            );
+            run_git(ws_root, &["commit", "-m", &commit_msg]).await?;
+        }
+    }
+
+    Ok(CookMergeOutcome {
+        message: landed_msg,
+        accepted_revisions,
+        kept_branch: keep_branch,
+    })
 }
 
 #[cfg(test)]
@@ -3088,6 +3990,221 @@ mod tests {
         assert_eq!(
             ev.referee.as_ref().unwrap().verdict,
             RefereeVerdict::Abstain
+        );
+    }
+
+    #[test]
+    fn cook_diff_and_merge_enforce_drift_tamper_dirty_worktree_and_accepted_revision() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "cook-merge-test", "t1", VerificationMode::Informal)
+            .unwrap();
+        fs::create_dir_all(root.join("threads/t1/notes")).unwrap();
+        fs::write(
+            root.join("threads/t1/notes/paper.tex"),
+            "\\begin{document}\n\\begin{theorem}\\label{thm:a}A.\\end{theorem}\n\\begin{proof}Proof A.\\end{proof}\n\\begin{theorem}\\label{thm:b}B.\\end{theorem}\n\\begin{proof}Proof B.\\end{proof}\n\\end{document}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim One\"\nproof_file = \"notes/paper.tex#thm:a\"\n+++\n\n## Statement\n\nOriginal statement for claim one.\n\n## Proof\n\nInitial draft.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c2.md"),
+            "+++\ntitle = \"Claim Two\"\nproof_file = \"notes/paper.tex#thm:b\"\n+++\n\n## Statement\n\nStatement two.\n",
+        )
+        .unwrap();
+
+        let git_sync = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_sync(root, &["init", "-b", "main"]);
+        git_sync(root, &["add", "."]);
+        git_sync(root, &["commit", "-m", "initial"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 0. Guardrails: reject `-flag`, current HEAD branch `main`, and worktree containment on `ws_root`
+        assert!(!crate::swarm::is_strictly_inside_autocrank_worktrees(
+            root, root
+        ));
+        assert!(
+            rt.block_on(validate_cook_branch_target(root, "-D"))
+                .is_err()
+        );
+        assert!(
+            rt.block_on(validate_cook_branch_target(root, "main"))
+                .is_err()
+        );
+
+        // 1. Clean proof-only branch in `.autocrank-worktrees/` with dirty check + clean merge + `--keep-branch`
+        let wt_clean = root.join(".autocrank-worktrees/cook-t1-clean");
+        fs::create_dir_all(root.join(".autocrank-worktrees")).unwrap();
+        git_sync(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "cook/t1/clean",
+                wt_clean.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        fs::write(
+            wt_clean.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim One\"\nproof_file = \"notes/paper.tex#thm:a\"\n+++\n\n## Statement\n\nOriginal statement for claim one.\n\n## Proof\n\nExpanded rigorous proof body.\n",
+        )
+        .unwrap();
+        git_sync(&wt_clean, &["add", "threads/t1/cards/c1.md"]);
+        git_sync(&wt_clean, &["commit", "-m", "expand proof"]);
+        // Leave an untracked dirty file in linked worktree -> merge MUST refuse!
+        fs::write(wt_clean.join("dirty.md"), "uncommitted").unwrap();
+        let dirty_err = rt
+            .block_on(merge_cook_branch(root, "cook/t1/clean", false, false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dirty_err.contains("uncommitted changes"),
+            "got: {dirty_err}"
+        );
+        fs::remove_file(wt_clean.join("dirty.md")).unwrap();
+
+        // Inspect diff & merge with keep_branch = true
+        let insp_clean = rt
+            .block_on(inspect_cook_branch(root, "cook/t1/clean", true))
+            .unwrap();
+        assert!(insp_clean.drift_reasons.is_empty());
+        assert!(insp_clean.evidence_tampering.is_empty());
+        let diff_txt = format_cook_diff_report(&insp_clean);
+        assert!(diff_txt.contains("Expanded rigorous proof body."));
+        let res_clean = rt
+            .block_on(merge_cook_branch(root, "cook/t1/clean", false, true))
+            .unwrap();
+        assert!(res_clean.kept_branch);
+        assert!(
+            !wt_clean.exists(),
+            "linked worktree inside .autocrank-worktrees should be removed"
+        );
+        // Branch ref must still exist because keep_branch = true
+        let br_check = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/cook/t1/clean"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(br_check.status.success());
+
+        // 2. Branch with unauthorized `.evidence/` human_signoff tampering MUST be blocked even with `--accept-drift`!
+        let wt_tamper = root.join(".autocrank-worktrees/cook-t1-tamper");
+        git_sync(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "cook/t1/tamper",
+                wt_tamper.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let ws_t = Workspace::load(&wt_tamper).unwrap();
+        let ev_t = EvidenceFile {
+            human_signoff: Some(HumanSignoff {
+                claim_hash: "deadbeef".into(),
+                note: "forged".into(),
+                signed_at: chrono::Utc::now(),
+                had_override_warnings: Vec::new(),
+                waived_referee_gap_hash: None,
+            }),
+            ..EvidenceFile::default()
+        };
+        ws_t.save_evidence("t1", "c1", &ev_t).unwrap();
+        git_sync(&wt_tamper, &["add", ".evidence"]);
+        git_sync(&wt_tamper, &["commit", "-m", "forged signoff"]);
+        let tamper_err = rt
+            .block_on(merge_cook_branch(root, "cook/t1/tamper", true, false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            tamper_err.contains("unauthorized `.evidence/` tampering"),
+            "got: {tamper_err}"
+        );
+
+        // 3. Branch with statement drift AND sibling shared `proof_file` drift:
+        // blocked without `--accept-drift`, succeeds with `--accept-drift`, and records `AcceptedRevision`!
+        let wt_drift = root.join(".autocrank-worktrees/cook-t1-drift");
+        git_sync(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "cook/t1/drift",
+                wt_drift.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        fs::write(
+            wt_drift.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim One\"\nproof_file = \"notes/paper.tex#thm:a\"\n+++\n\n## Statement\n\nWeakened statement for claim one.\n\n## Proof\n\nExpanded rigorous proof body.\n",
+        )
+        .unwrap();
+        // Also touch sibling thm:b inside shared paper.tex to verify sibling drift detection
+        fs::write(
+            wt_drift.join("threads/t1/notes/paper.tex"),
+            "\\begin{document}\n\\begin{theorem}\\label{thm:a}A.\\end{theorem}\n\\begin{proof}Proof A.\\end{proof}\n\\begin{theorem}\\label{thm:b}B tampered.\\end{theorem}\n\\begin{proof}Proof B.\\end{proof}\n\\end{document}\n",
+        )
+        .unwrap();
+        git_sync(&wt_drift, &["add", "."]);
+        git_sync(
+            &wt_drift,
+            &["commit", "-m", "statement and shared file drift"],
+        );
+
+        let drift_err = rt
+            .block_on(merge_cook_branch(root, "cook/t1/drift", false, false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            drift_err.contains("Statement text or card kind changed"),
+            "got: {drift_err}"
+        );
+        assert!(
+            drift_err.contains("sibling card `t1/c2`"),
+            "got: {drift_err}"
+        );
+
+        let accepted = rt
+            .block_on(merge_cook_branch(root, "cook/t1/drift", true, false))
+            .unwrap();
+        assert_eq!(
+            accepted.accepted_revisions,
+            vec![("t1".into(), "c1".into())]
+        );
+        let ev_post = Workspace::load(root).unwrap().load_evidence("t1", "c1");
+        assert!(
+            ev_post
+                .statement_history
+                .iter()
+                .any(|e| e.action == StatementAction::AcceptedRevision),
+            "expected AcceptedRevision entry in statement_history: {:?}",
+            ev_post.statement_history
         );
     }
 }

@@ -944,10 +944,11 @@ pub fn build_audit_report(
         let Some(doc) = td.claims.get(&key.card) else {
             continue;
         };
-        if let Some(ref pf) = doc.frontmatter.proof_file
-            && let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, pf)
-        {
-            cone_paths.insert(rel);
+        if let Some(ref pf) = doc.frontmatter.proof_file {
+            let pf_phys = crate::proof_file::proof_file_path_str(Some(&td.dir), pf);
+            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, pf_phys) {
+                cone_paths.insert(rel);
+            }
         }
         for spec in &doc.frontmatter.checks {
             if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, &spec.path) {

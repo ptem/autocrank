@@ -255,15 +255,15 @@ fn compute_hash(
     hasher.update(b"\nPROOF:\n");
     hasher.update(canonicalize_text(&claim.proof_section).as_bytes());
 
-    // Optional external LaTeX/text proof file
+    // Optional external LaTeX/Typst proof file (whole file or `path#label` fragment)
     if let Some(ref pf) = claim.frontmatter.proof_file {
         hasher.update(b"\nPROOF_FILE:");
         hasher.update(pf.as_bytes());
         hasher.update(b":");
-        let fh = safe_join(&thread.dir, pf)
-            .ok()
-            .and_then(|p| sha256_file(&p))
-            .unwrap_or_else(|| "MISSING_FILE".to_string());
+        let fh = match crate::proof_file::resolve_proof_file(&thread.dir, pf) {
+            Ok(resolved) => resolved.merkle_hash_token(),
+            Err(err) => err.merkle_sentinel().to_string(),
+        };
         hasher.update(fh.as_bytes());
     }
 
@@ -828,12 +828,21 @@ fn derive_card(
         );
     }
 
-    // Check missing files or references
+    // Check missing files, broken `#label` fragments, or references
     if let Some(ref pf) = claim.frontmatter.proof_file {
-        match safe_join(&thread.dir, pf) {
-            Ok(p) if p.is_file() => {}
-            Ok(_) => diagnostics.push(format!("missing proof_file `{pf}`")),
-            Err(e) => diagnostics.push(format!("invalid proof_file `{pf}`: {e}")),
+        if let Err(err) = crate::proof_file::resolve_proof_file(&thread.dir, pf) {
+            let msg = err.to_string();
+            diagnostics.push(msg.clone());
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    message: msg,
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: None,
+                },
+            );
         }
     }
     for cid in &claim.frontmatter.conventions {
@@ -3185,5 +3194,73 @@ mod tests {
             t.category == TaintCategory::Structural
                 && t.message == "referee abstained (sign-off note required)"
         }));
+    }
+
+    #[test]
+    fn scoped_proof_file_fragment_hashes_independently_and_taints_missing_label() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "pf-merkle", "t1", VerificationMode::Informal).unwrap();
+        fs::create_dir_all(root.join("threads/t1/notes")).unwrap();
+        let tex = concat!(
+            "\\newcommand{\\Used}{\\mathbb{Q}}\n",
+            "\\newcommand{\\Other}{\\mathbb{C}}\n",
+            "\\begin{document}\n",
+            "\\begin{theorem}\\label{thm:a}Over $\\Used$, $x=x$.\\end{theorem}\n",
+            "\\begin{proof}Reflexivity over $\\Used$.\\end{proof}\n",
+            "\\begin{theorem}\\label{thm:b}Over $\\Other$, $y=y$.\\end{theorem}\n",
+            "\\begin{proof}Reflexivity over $\\Other$.\\end{proof}\n",
+            "\\end{document}\n",
+        );
+        fs::write(root.join("threads/t1/notes/paper.tex"), tex).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Card A\"\nproof_file = \"notes/paper.tex#thm:a\"\n+++\n\n## Statement\n\nStatement A.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c-missing.md"),
+            "+++\ntitle = \"Missing Label\"\nproof_file = \"notes/paper.tex#thm:nope\"\n+++\n\n## Statement\n\nStatement missing.\n",
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        let eval1 = evaluate_workspace(&ws1);
+        let h_a1 = eval1.card("t1", "c1").unwrap().merkle_hash.clone();
+        let st_missing = eval1.card("t1", "c-missing").unwrap();
+        assert!(
+            st_missing
+                .taint_entries
+                .iter()
+                .any(|t| t.category == TaintCategory::Structural
+                    && t.direct
+                    && t.message.contains("thm:nope")),
+            "missing proof_file label must attach direct Structural taint, got: {:?}",
+            st_missing.taint_entries
+        );
+
+        // Editing sibling thm:b AND unrelated macro \Other must NOT change c1's Merkle hash!
+        let tex2 = tex
+            .replace("\\mathbb{C}", "\\mathbb{R}")
+            .replace("Reflexivity over $\\Other$.", "Rewritten sibling proof.");
+        fs::write(root.join("threads/t1/notes/paper.tex"), &tex2).unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let h_a2 = evaluate_workspace(&ws2)
+            .card("t1", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        assert_eq!(h_a1, h_a2);
+
+        // Editing referenced macro \Used MUST change c1's Merkle hash!
+        let tex3 = tex2.replace("\\mathbb{Q}", "\\mathbb{F}_p");
+        fs::write(root.join("threads/t1/notes/paper.tex"), &tex3).unwrap();
+        let ws3 = Workspace::load(root).unwrap();
+        let h_a3 = evaluate_workspace(&ws3)
+            .card("t1", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        assert_ne!(h_a1, h_a3);
     }
 }

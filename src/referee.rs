@@ -899,35 +899,43 @@ fn compose_prompt_with_corpus(
             out.push_str("\n```\n\n");
         }
 
-        if let Some(ref pf) = claim.frontmatter.proof_file
-            && let Ok(p) = safe_join(&thread.dir, pf)
-            && let Ok(tex) = fs::read_to_string(&p)
-        {
-            let trimmed = tex.trim();
-            let body = if role == PromptRole::Context
-                && trimmed.len() > MAX_INLINED_PROOF_FILE_BYTES
-            {
-                let mut end = MAX_INLINED_PROOF_FILE_BYTES;
-                while end > 0 && !trimmed.is_char_boundary(end) {
-                    end -= 1;
+        if let Some(ref pf) = claim.frontmatter.proof_file {
+            match crate::proof_file::resolve_proof_file(&thread.dir, pf) {
+                Ok(resolved) => {
+                    let formatted = resolved.format_for_prompt();
+                    let trimmed = formatted.trim();
+                    let fence_lang = resolved.fence_lang();
+                    let body = if role == PromptRole::Context
+                        && trimmed.len() > MAX_INLINED_PROOF_FILE_BYTES
+                    {
+                        let mut end = MAX_INLINED_PROOF_FILE_BYTES;
+                        while end > 0 && !trimmed.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        format!(
+                            "{}\n% ... [truncated external proof_file after {MAX_INLINED_PROOF_FILE_BYTES} bytes of {} total]",
+                            &trimmed[..end],
+                            trimmed.len()
+                        )
+                    } else {
+                        trimmed.to_string()
+                    };
+                    if use_anchors {
+                        let pf_anchored = corpus.push_multiline("PF", &body);
+                        out.push_str(&format!(
+                            "### External proof file (`{pf}`)\n```{fence_lang}\n{pf_anchored}```\n\n",
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "### External proof file (`{pf}`)\n```{fence_lang}\n{body}\n```\n\n",
+                        ));
+                    }
                 }
-                format!(
-                    "{}\n% ... [truncated external proof_file after {MAX_INLINED_PROOF_FILE_BYTES} bytes of {} total]",
-                    &trimmed[..end],
-                    trimmed.len()
-                )
-            } else {
-                trimmed.to_string()
-            };
-            if use_anchors {
-                let pf_anchored = corpus.push_multiline("PF", &body);
-                out.push_str(&format!(
-                    "### External proof file (`{pf}`)\n```latex\n{pf_anchored}```\n\n",
-                ));
-            } else {
-                out.push_str(&format!(
-                    "### External proof file (`{pf}`)\n```latex\n{body}\n```\n\n",
-                ));
+                Err(err) => {
+                    out.push_str(&format!(
+                        "### External proof file (`{pf}`)\n[UNRESOLVED proof_file: {err}]\n\n",
+                    ));
+                }
             }
         }
 
@@ -1400,9 +1408,25 @@ fn compose_prompt_with_corpus(
             );
         }
         PromptRole::Develop => {
-            out.push_str(
+            let pf_scope_note = claim_id
+                .and_then(|cid| thread.claims.get(cid))
+                .and_then(|c| c.frontmatter.proof_file.as_deref())
+                .and_then(|pf| {
+                    crate::proof_file::split_proof_file_ref_checked(Some(&thread.dir), pf).ok()
+                })
+                .and_then(|r| {
+                    r.fragment.map(|frag| {
+                        format!(
+                            "- This card scopes its `proof_file` to label `{frag}` inside `threads/{}/{}`. Edit ONLY that labeled section/proof and leave sibling sections untouched.\n",
+                            thread.slug, r.path_str
+                        )
+                    })
+                })
+                .unwrap_or_default();
+            out.push_str(&format!(
                 "## Instructions (Develop)\n\
                  Develop the proof of ONLY this claim (or its `proof_file` / Lean target if formal/hybrid).\n\
+                 {pf_scope_note}\
                  - Never edit `.evidence/` (state is derived by autocrank).\n\
                  - Never run `autocrank referee run`/`record` or spawn blind referee subagents during a development turn — a separate fresh referee audits once you finish.\n\
                  - Do NOT leave stray temporary scripts (e.g. `rewrite.py`) in the repository root or edit unrelated files.\n\
@@ -1411,18 +1435,32 @@ fn compose_prompt_with_corpus(
                  Leave newly transcribed excerpts in `draft`/`ocr_unverified` status and pause cleanly for the repository owner to verify them (never run `autocrank source verify-excerpt` or set `status = \"verified\"` yourself).\n\
                  - If a prior referee bug report is attached above: fix every genuine error or gap rigorously. \
                  If you believe a referee item misunderstood a valid step, do NOT blindly rewrite it—add an explicit justification right where the confusion arose so a fresh referee cannot misread it.\n\
-                 - If this approach hits a decisive obstruction, log it as a `dead_end` in `routes.toml` instead of papering over the gap.\n",
-            );
+                 - If this approach hits a decisive obstruction, log it as a `dead_end` in `routes.toml` instead of papering over the gap.\n"
+            ));
         }
         PromptRole::Fix => {
             let cid = claim_id.unwrap_or("<claim>");
+            let pf_target_desc = claim_id
+                .and_then(|cid| thread.claims.get(cid))
+                .and_then(|c| c.frontmatter.proof_file.as_deref())
+                .and_then(|pf| {
+                    crate::proof_file::split_proof_file_ref_checked(Some(&thread.dir), pf).ok()
+                })
+                .map(|r| match r.fragment {
+                    Some(frag) => format!(
+                        "`threads/{}/{}` (ONLY within the `{frag}` section/proof)",
+                        thread.slug, r.path_str
+                    ),
+                    None => format!("`threads/{}/{}`", thread.slug, r.path_str),
+                })
+                .unwrap_or_else(|| "its declared `proof_file` (if any)".into());
             out.push_str(&format!(
                 "## Instructions (Scoped Fixer — Pre-Packed Context)\n\
                  Everything you need to resolve the referee findings above (the full target card, referee report(s), \
                  linked conventions, upstream dependency statements, cited excerpts, and numbered check script sources) \
                  is ALREADY inlined above.\n\
                  - Do NOT waste turns re-reading `AGENTS.md`, `project.toml`, or running `autocrank context` / `autocrank status`.\n\
-                 - Edit ONLY `threads/{t}/cards/{cid}.md`, its declared `proof_file` (if any), and its bound check script(s) under `threads/{t}/checks/`.\n\
+                 - Edit ONLY `threads/{t}/cards/{cid}.md`, {pf_target_desc}, and its bound check script(s) under `threads/{t}/checks/`.\n\
                  - Do NOT create stray draft, scratch, or helper scripts (e.g. `rewrite.py`) under `notes/` or elsewhere in the repository.\n\
                  - Never edit `.evidence/`, never run `autocrank referee run`/`record` or spawn referee subagents, and never run `autocrank source verify-excerpt` or set `status = \"verified\"` in `library/excerpts/`. \
                  If fixing a gap requires an unverified or missing excerpt, add/update it as `draft` and state clearly that repository owner verification is required.\n\

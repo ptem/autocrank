@@ -1898,49 +1898,183 @@ pub struct SearchHit {
     pub excerpt_slug: Option<String>,
 }
 
+/// Detailed search report including exact per-source hit totals even when `hits` is truncated at `max_hits`.
+#[derive(Debug, Clone, Default)]
+pub struct SearchReport {
+    pub hits: Vec<SearchHit>,
+    pub total_matches: usize,
+    pub per_source_counts: BTreeMap<String, usize>,
+    pub shown_per_source: BTreeMap<String, usize>,
+}
+
+impl SearchReport {
+    /// Format a compact human-readable match summary with per-source counts and truncation notice.
+    pub fn format_summary(&self) -> Option<String> {
+        if self.total_matches == 0 {
+            return None;
+        }
+        let src_count = self.per_source_counts.len();
+        let src_word = if src_count == 1 { "source" } else { "sources" };
+        if self.hits.len() < self.total_matches {
+            let mut hidden_parts = Vec::new();
+            for (src_id, &total) in &self.per_source_counts {
+                let shown = self.shown_per_source.get(src_id).copied().unwrap_or(0);
+                let hidden = total.saturating_sub(shown);
+                if hidden == 0 {
+                    continue;
+                }
+                if shown > 0 {
+                    hidden_parts.push(format!("+{hidden} more in {src_id}"));
+                } else {
+                    let mw = if total == 1 { "match" } else { "matches" };
+                    hidden_parts.push(format!("{total} {mw} in {src_id} (not shown)"));
+                }
+            }
+            let detail = if hidden_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", hidden_parts.join("; "))
+            };
+            Some(format!(
+                "Showing {} of {} matches across {} {}{detail}",
+                self.hits.len(),
+                self.total_matches,
+                src_count,
+                src_word,
+            ))
+        } else {
+            let parts: Vec<String> = self
+                .per_source_counts
+                .iter()
+                .map(|(src_id, total)| format!("{src_id}: {total}"))
+                .collect();
+            let mw = if self.total_matches == 1 {
+                "match"
+            } else {
+                "matches"
+            };
+            Some(format!(
+                "{} {mw} across {} {src_word} ({})",
+                self.total_matches,
+                src_count,
+                parts.join(", ")
+            ))
+        }
+    }
+}
+
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb))
+    } else {
+        haystack.to_ascii_lowercase().contains(needle_lower)
+    }
+}
+
 /// Fast deterministic search across (1) curated excerpts, (2) unpacked arXiv `.tex`,
 /// and (3) page-indexed PDF text caches. Zero embeddings, exact matches first.
+#[cfg(test)]
 pub fn search_library(
     root: &Path,
     query: &str,
     source_filter: Option<&str>,
     max_hits: usize,
 ) -> Vec<SearchHit> {
+    search_library_detailed(root, query, source_filter, max_hits).hits
+}
+
+pub fn search_library_detailed(
+    root: &Path,
+    query: &str,
+    source_filter: Option<&str>,
+    max_hits: usize,
+) -> SearchReport {
+    let lib = load_library(root);
+    search_library_in_data(root, &lib, query, source_filter, max_hits)
+}
+
+pub fn search_library_in_data(
+    root: &Path,
+    lib: &LibraryData,
+    query: &str,
+    source_filter: Option<&str>,
+    max_hits: usize,
+) -> SearchReport {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
-        return vec![];
+        return SearchReport::default();
     }
-    let lib = load_library(root);
     let lib_dir = root.join("library");
-    let mut hits = Vec::new();
+    let mut report = SearchReport::default();
 
-    // Tier 1: Curated excerpts (highest fidelity)
+    let record_hit = |report: &mut SearchReport, hit_fn: &dyn Fn() -> SearchHit, src_id: &str| {
+        report.total_matches += 1;
+        *report
+            .per_source_counts
+            .entry(src_id.to_string())
+            .or_insert(0) += 1;
+        if report.hits.len() < max_hits {
+            report.hits.push(hit_fn());
+            *report
+                .shown_per_source
+                .entry(src_id.to_string())
+                .or_insert(0) += 1;
+        }
+    };
+
+    // Tier 1: Curated excerpts (highest fidelity; match title even when body is empty)
     for (src_id, ex_map) in &lib.excerpts {
         if source_filter.is_some_and(|sf| sf != src_id) {
             continue;
         }
         for (ex_slug, doc) in ex_map {
+            let title_match = contains_ignore_case(&doc.frontmatter.title, &q);
+            let mut matched = false;
             for (ln, line) in doc.body.lines().enumerate() {
-                if line.to_ascii_lowercase().contains(&q)
-                    || doc.frontmatter.title.to_ascii_lowercase().contains(&q)
-                {
-                    hits.push(SearchHit {
+                if title_match || contains_ignore_case(line, &q) {
+                    record_hit(
+                        &mut report,
+                        &|| SearchHit {
+                            tier: "excerpt",
+                            source_id: src_id.clone(),
+                            location: format!(
+                                "{} (L{}, {})",
+                                doc.frontmatter.title,
+                                ln + 1,
+                                doc.frontmatter.status.label()
+                            ),
+                            snippet: line.trim().chars().take(180).collect(),
+                            excerpt_slug: Some(ex_slug.clone()),
+                        },
+                        src_id,
+                    );
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched && title_match {
+                record_hit(
+                    &mut report,
+                    &|| SearchHit {
                         tier: "excerpt",
                         source_id: src_id.clone(),
                         location: format!(
-                            "{} (L{}, {})",
+                            "{} (title, {})",
                             doc.frontmatter.title,
-                            ln + 1,
                             doc.frontmatter.status.label()
                         ),
-                        snippet: line.trim().chars().take(180).collect(),
+                        snippet: doc.frontmatter.title.trim().chars().take(180).collect(),
                         excerpt_slug: Some(ex_slug.clone()),
-                    });
-                    if hits.len() >= max_hits {
-                        return hits;
-                    }
-                    break;
-                }
+                    },
+                    src_id,
+                );
             }
         }
     }
@@ -1953,10 +2087,7 @@ pub fn search_library(
         if let Some(ref td) = src.tex_dir
             && let Ok(dir_path) = safe_join(&lib_dir, td)
         {
-            search_tex_dir(&dir_path, src_id, &q, max_hits, &mut hits);
-            if hits.len() >= max_hits {
-                return hits;
-            }
+            search_tex_dir(&dir_path, src_id, &q, max_hits, 0, &mut report);
         }
     }
 
@@ -1976,23 +2107,25 @@ pub fn search_library(
                     cur_page = rest.trim_end_matches(" ===").trim().to_string();
                     continue;
                 }
-                if line.to_ascii_lowercase().contains(&q) {
-                    hits.push(SearchHit {
-                        tier: "pdf-cache",
-                        source_id: src_id.clone(),
-                        location: format!("page {cur_page}"),
-                        snippet: line.trim().chars().take(180).collect(),
-                        excerpt_slug: None,
-                    });
-                    if hits.len() >= max_hits {
-                        return hits;
-                    }
+                if contains_ignore_case(line, &q) {
+                    let page_snap = cur_page.clone();
+                    record_hit(
+                        &mut report,
+                        &|| SearchHit {
+                            tier: "pdf-cache",
+                            source_id: src_id.clone(),
+                            location: format!("page {page_snap}"),
+                            snippet: line.trim().chars().take(180).collect(),
+                            excerpt_slug: None,
+                        },
+                        src_id,
+                    );
                 }
             }
         }
     }
 
-    hits
+    report
 }
 
 const DEFAULT_MATLAS_URL: &str = "https://leansearch.net/thm/search";
@@ -2146,18 +2279,20 @@ fn search_tex_dir(
     src_id: &str,
     q_lower: &str,
     max_hits: usize,
-    hits: &mut Vec<SearchHit>,
+    depth: usize,
+    report: &mut SearchReport,
 ) {
+    if depth > 6 {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for e in entries.filter_map(|x| x.ok()) {
-        if hits.len() >= max_hits {
-            return;
-        }
-        let p = e.path();
+    let mut paths: Vec<PathBuf> = entries.filter_map(|x| x.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for p in paths {
         if p.is_dir() {
-            search_tex_dir(&p, src_id, q_lower, max_hits, hits);
+            search_tex_dir(&p, src_id, q_lower, max_hits, depth + 1, report);
         } else if p.extension().and_then(|s| s.to_str()) == Some("tex") {
             let fname = p
                 .file_name()
@@ -2166,16 +2301,24 @@ fn search_tex_dir(
                 .to_string();
             if let Ok(txt) = fs::read_to_string(&p) {
                 for (idx, line) in txt.lines().enumerate() {
-                    if line.to_ascii_lowercase().contains(q_lower) {
-                        hits.push(SearchHit {
-                            tier: "tex",
-                            source_id: src_id.to_string(),
-                            location: format!("{fname}:L{}", idx + 1),
-                            snippet: line.trim().chars().take(180).collect(),
-                            excerpt_slug: None,
-                        });
-                        if hits.len() >= max_hits {
-                            return;
+                    if contains_ignore_case(line, q_lower) {
+                        report.total_matches += 1;
+                        *report
+                            .per_source_counts
+                            .entry(src_id.to_string())
+                            .or_insert(0) += 1;
+                        if report.hits.len() < max_hits {
+                            report.hits.push(SearchHit {
+                                tier: "tex",
+                                source_id: src_id.to_string(),
+                                location: format!("{fname}:L{}", idx + 1),
+                                snippet: line.trim().chars().take(180).collect(),
+                                excerpt_slug: None,
+                            });
+                            *report
+                                .shown_per_source
+                                .entry(src_id.to_string())
+                                .or_insert(0) += 1;
                         }
                     }
                 }
@@ -2618,5 +2761,72 @@ mod tests {
             corrupt_content,
             "backfill must never overwrite an unreadable receipt file"
         );
+    }
+
+    #[test]
+    fn search_library_detailed_reports_per_source_counts_truncation_and_limit_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("library/excerpts/src-a")).unwrap();
+        fs::create_dir_all(root.join("library/cache")).unwrap();
+        fs::create_dir_all(root.join("library/tex/src-b")).unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            concat!(
+                "[sources.src-a]\ncitation = \"Alpha\"\nprovenance = \"local_pdf\"\ntext_cache = \"cache/src-a.pages.txt\"\n",
+                "[sources.src-b]\ncitation = \"Beta\"\nprovenance = \"opened_tex\"\ntex_dir = \"tex/src-b\"\n",
+            ),
+        )
+        .unwrap();
+        // Empty-body excerpt whose title matches (verifying empty-body Tier 1 fix)
+        fs::write(
+            root.join("library/excerpts/src-a/ex1.md"),
+            "+++\ntitle = \"Spectral Theorem\"\nstatus = \"draft\"\n+++\n",
+        )
+        .unwrap();
+        // Tier 2 tex hits in src-b (2 hits)
+        fs::write(
+            root.join("library/tex/src-b/main.tex"),
+            "Spectral gap line one.\nSpectral gap line two.\n",
+        )
+        .unwrap();
+        // Tier 3 pdf-cache hits in src-a (2 hits)
+        fs::write(
+            root.join("library/cache/src-a.pages.txt"),
+            "=== PAGE 1 ===\nSpectral radius alpha.\nSpectral radius beta.\n",
+        )
+        .unwrap();
+
+        // Full search preserves tier order (excerpt -> .tex -> pdf-cache)
+        let full = search_library_detailed(root, "spectral", None, 20);
+        assert_eq!(full.total_matches, 5);
+        assert_eq!(full.hits.len(), 5);
+        assert_eq!(full.hits[0].tier, "excerpt");
+        assert_eq!(full.hits[1].tier, "tex");
+        assert_eq!(full.hits[2].tier, "tex");
+        assert_eq!(full.hits[3].tier, "pdf-cache");
+        assert_eq!(full.per_source_counts.get("src-a"), Some(&3));
+        assert_eq!(full.per_source_counts.get("src-b"), Some(&2));
+        let full_sum = full.format_summary().unwrap();
+        assert!(full_sum.contains("5 matches across 2 sources"));
+        assert!(full_sum.contains("src-a: 3"));
+        assert!(full_sum.contains("src-b: 2"));
+
+        // Truncated search (`limit = 1`) still reports exact hidden counts across BOTH sources
+        let trunc = search_library_detailed(root, "spectral", None, 1);
+        assert_eq!(trunc.hits.len(), 1);
+        assert_eq!(trunc.total_matches, 5);
+        let trunc_sum = trunc.format_summary().unwrap();
+        assert!(trunc_sum.contains("Showing 1 of 5 matches"));
+        assert!(trunc_sum.contains("+2 more in src-a"));
+        assert!(trunc_sum.contains("2 matches in src-b (not shown)"));
+
+        // `--limit 0` must never report zero matches or panic
+        let zero = search_library_detailed(root, "spectral", None, 0);
+        assert!(zero.hits.is_empty());
+        assert_eq!(zero.total_matches, 5);
+        let zero_sum = zero.format_summary().unwrap();
+        assert!(zero_sum.contains("Showing 0 of 5 matches"));
+        assert!(zero_sum.contains("3 matches in src-a (not shown)"));
     }
 }

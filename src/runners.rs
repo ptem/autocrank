@@ -736,7 +736,8 @@ pub async fn compile_pdf(
         .threads
         .get(thread_slug)
         .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
-    let src_path = safe_join(&thread.dir, rel_source)?;
+    let clean_source = crate::proof_file::proof_file_path_str(Some(&thread.dir), rel_source);
+    let src_path = safe_join(&thread.dir, clean_source)?;
     if !src_path.is_file() {
         bail!("source document not found: {}", src_path.display());
     }

@@ -119,20 +119,23 @@ pub fn render_claim_panes(
         String::new()
     };
 
-    // Opt-in PDF drawer (for explicit pdf_file or proof_file .tex/.typ)
+    // Opt-in PDF drawer (for explicit pdf_file or proof_file .tex/.typ, stripping any `#label` fragment)
+    let pf_phys: Option<&str> = doc
+        .frontmatter
+        .proof_file
+        .as_deref()
+        .map(|pf| crate::proof_file::proof_file_path_str(Some(&td.dir), pf));
     let pdf_rel: Option<String> = doc.frontmatter.pdf_file.clone().or_else(|| {
-        doc.frontmatter.proof_file.as_ref().map(|pf| {
+        pf_phys.map(|pf| {
             std::path::Path::new(pf)
                 .with_extension("pdf")
                 .to_string_lossy()
                 .to_string()
         })
     });
-    let tex_source: Option<String> = doc
-        .frontmatter
-        .proof_file
-        .clone()
-        .filter(|pf| pf.ends_with(".tex") || pf.ends_with(".typ"));
+    let tex_source: Option<String> = pf_phys
+        .filter(|pf| pf.ends_with(".tex") || pf.ends_with(".typ"))
+        .map(|s| s.to_string());
 
     let pdf_drawer = if let Some(ref prel) = pdf_rel {
         let prel_esc = escape_html(prel);

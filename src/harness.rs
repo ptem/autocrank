@@ -988,6 +988,212 @@ fn collect_check_errors(ws_root: &Path, edited_rel: &Path) -> Vec<String> {
     errs
 }
 
+fn collect_scoped_post_warnings(ws_root: &Path, edited_rel: &Path) -> Vec<String> {
+    if ws_root.join(".git/MERGE_HEAD").is_file() {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    let rel_str = edited_rel.to_string_lossy().replace('\\', "/");
+    let abs_path = ws_root.join(edited_rel);
+
+    // 1. KaTeX syntax lint scoped strictly to the edited KaTeX-rendered file
+    if abs_path.is_file() {
+        if rel_str == "conventions.toml"
+            || (rel_str.starts_with("threads/") && rel_str.ends_with("/conventions.toml"))
+        {
+            if let Ok(raw) = fs::read_to_string(&abs_path)
+                && let Ok(conv) = toml::from_str::<crate::model::ConventionsFile>(&raw)
+            {
+                for w in crate::markdown::lint_katex_conventions(&conv) {
+                    warnings.push(format!("{rel_str}: {w}"));
+                }
+            }
+        } else if is_card_path(edited_rel) {
+            if let Ok(raw) = fs::read_to_string(&abs_path) {
+                for w in crate::markdown::lint_card_markdown_file(&raw) {
+                    warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
+                }
+            }
+        } else if rel_str.starts_with("threads/")
+            && rel_str.contains("/notes/")
+            && rel_str.to_ascii_lowercase().ends_with(".md")
+            && let Ok(raw) = fs::read_to_string(&abs_path)
+        {
+            for w in crate::markdown::lint_katex_markdown(&raw) {
+                warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
+            }
+        }
+    }
+
+    // 2. Stale-receipt / modified-check warnings scoped strictly to directly affected cards
+    let Ok(ws) = Workspace::load(ws_root) else {
+        return warnings;
+    };
+    let ws_eval = evaluate_workspace(&ws);
+
+    let comps: Vec<String> = edited_rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+
+    if comps.len() == 4
+        && comps[0] == "threads"
+        && comps[2] == "cards"
+        && let Some(card_slug) = comps[3].strip_suffix(".md")
+    {
+        let th_slug = comps[1].as_str();
+        if let Some(st) = ws_eval.card(th_slug, card_slug) {
+            if st.check_modified_since_referee {
+                warnings.push(format!(
+                    "{th_slug}/{card_slug}: bound check script modified since last blind referee pass (re-run referee)"
+                ));
+            }
+            if st.state == EpistemicState::Stale {
+                warnings.push(format!(
+                    "{th_slug}/{card_slug}: receipts are now stale ({}; re-run checks/referee)",
+                    st.label
+                ));
+            }
+        }
+        // Mention up to 3 directly dependent active cards that became stale
+        let mut stale_deps = Vec::new();
+        for (other_th, td) in &ws.threads {
+            for (other_cid, other_doc) in &td.claims {
+                if other_doc.frontmatter.lifecycle != crate::model::Lifecycle::Active {
+                    continue;
+                }
+                let depends_on_edited = other_doc.frontmatter.deps.iter().any(|raw_dep| {
+                    let (dt, dc) = crate::merkle::parse_card_ref(other_th, raw_dep);
+                    dt == th_slug && dc == card_slug
+                });
+                if depends_on_edited
+                    && let Some(ost) = ws_eval.card(other_th, other_cid)
+                    && ost.state == EpistemicState::Stale
+                {
+                    stale_deps.push(format!("{other_th}/{other_cid}"));
+                }
+            }
+        }
+        if !stale_deps.is_empty() {
+            let preview: Vec<&str> = stale_deps.iter().take(3).map(|s| s.as_str()).collect();
+            let extra = stale_deps.len().saturating_sub(preview.len());
+            let tail = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+            warnings.push(format!(
+                "direct dependent card(s) now stale: {}{tail}",
+                preview.join(", ")
+            ));
+        }
+    } else if comps.len() >= 3 && comps[0] == "threads" {
+        let th_slug = comps[1].as_str();
+        let rel_in_thread = comps[2..].join("/");
+        if let Some(td) = ws.threads.get(th_slug) {
+            if rel_in_thread == "conventions.toml" {
+                let mut stale_cards = Vec::new();
+                for (cid, doc) in &td.claims {
+                    if doc.frontmatter.lifecycle == crate::model::Lifecycle::Active
+                        && !doc.frontmatter.conventions.is_empty()
+                        && let Some(st) = ws_eval.card(th_slug, cid)
+                        && st.state == EpistemicState::Stale
+                    {
+                        stale_cards.push(format!("{th_slug}/{cid}"));
+                    }
+                }
+                if !stale_cards.is_empty() {
+                    let preview: Vec<&str> =
+                        stale_cards.iter().take(4).map(|s| s.as_str()).collect();
+                    let extra = stale_cards.len().saturating_sub(preview.len());
+                    let tail = if extra > 0 {
+                        format!(" (+{extra} more)")
+                    } else {
+                        String::new()
+                    };
+                    warnings.push(format!(
+                        "card(s) linking conventions now stale: {}{tail}",
+                        preview.join(", ")
+                    ));
+                }
+            } else {
+                for (cid, doc) in &td.claims {
+                    if doc.frontmatter.lifecycle != crate::model::Lifecycle::Active {
+                        continue;
+                    }
+                    let binds_check = doc
+                        .frontmatter
+                        .checks
+                        .iter()
+                        .any(|ch| ch.path.trim_start_matches("./") == rel_in_thread);
+                    let binds_pf = doc.frontmatter.proof_file.as_deref().is_some_and(|pf| {
+                        let phys = crate::proof_file::proof_file_path_str(Some(&td.dir), pf);
+                        phys.trim_start_matches("./") == rel_in_thread
+                    });
+                    if !binds_check && !binds_pf {
+                        continue;
+                    }
+                    if let Some(st) = ws_eval.card(th_slug, cid) {
+                        if st.check_modified_since_referee {
+                            warnings.push(format!(
+                                "{th_slug}/{cid}: bound check script modified since last blind referee pass (re-run referee)"
+                            ));
+                        }
+                        if st.state == EpistemicState::Stale {
+                            warnings.push(format!(
+                                "{th_slug}/{cid}: receipts are now stale ({}; re-run checks/referee)",
+                                st.label
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    } else if rel_str == "conventions.toml" {
+        let mut stale_cards = Vec::new();
+        for (th_slug, td) in &ws.threads {
+            for (cid, doc) in &td.claims {
+                if doc.frontmatter.lifecycle == crate::model::Lifecycle::Active
+                    && !doc.frontmatter.conventions.is_empty()
+                    && let Some(st) = ws_eval.card(th_slug, cid)
+                    && st.state == EpistemicState::Stale
+                {
+                    stale_cards.push(format!("{th_slug}/{cid}"));
+                }
+            }
+        }
+        if !stale_cards.is_empty() {
+            let preview: Vec<&str> = stale_cards.iter().take(4).map(|s| s.as_str()).collect();
+            let extra = stale_cards.len().saturating_sub(preview.len());
+            let tail = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+            warnings.push(format!(
+                "card(s) linking shared conventions now stale: {}{tail}",
+                preview.join(", ")
+            ));
+        }
+    }
+
+    warnings
+}
+
+fn agy_hook_payload_has_error(parsed: &Value) -> bool {
+    match parsed.get("error") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(_) => true,
+    }
+}
+
 /// Evaluate a deterministic harness hook payload (pure/testable; never calls `process::exit`).
 pub fn evaluate_hook(
     event: EditHookEvent,
@@ -1101,9 +1307,8 @@ pub fn evaluate_hook(
             if let Some(ex_err) = check_post_excerpt_integrity(&ws_root, &rel) {
                 errs.insert(0, ex_err);
             }
-            if errs.is_empty() {
-                ok_noop(event)
-            } else {
+            let warnings = collect_scoped_post_warnings(&ws_root, &rel);
+            if !errs.is_empty() {
                 let mut msg = format!(
                     "autocrank check failed after editing `{}`:\n",
                     rel.display()
@@ -1111,14 +1316,42 @@ pub fn evaluate_hook(
                 for e in errs.iter().take(12) {
                     msg.push_str(&format!("  [ERROR] {e}\n"));
                 }
+                for w in warnings.iter().take(6) {
+                    msg.push_str(&format!("  [WARN] {w}\n"));
+                }
                 HookOutcome {
                     exit_code: 2,
                     stdout: String::new(),
                     stderr: msg,
                 }
+            } else if !warnings.is_empty() {
+                let mut ctx = format!(
+                    "autocrank advisory warnings after editing `{}` (non-blocking):\n",
+                    rel.display()
+                );
+                for w in warnings.iter().take(12) {
+                    ctx.push_str(&format!("  [WARN] {w}\n"));
+                }
+                let obj = serde_json::json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": ctx.trim_end(),
+                    }
+                });
+                HookOutcome {
+                    exit_code: 0,
+                    stdout: format!("{obj}\n"),
+                    stderr: String::new(),
+                }
+            } else {
+                ok_noop(event)
             }
         }
         EditHookEvent::AgyPost => {
+            // Preserve native tool errors: never overwrite a failed edit response.
+            if agy_hook_payload_has_error(&parsed) {
+                return ok_noop(event);
+            }
             if is_evidence_path(&rel) {
                 let obj = serde_json::json!({
                     "overwriteResult": "ERROR (autocrank hook): Direct edit to `.evidence/` is forbidden. Revert this file and use `autocrank run-check`, `autocrank referee record`, or `autocrank verify` instead."
@@ -1136,23 +1369,38 @@ pub fn evaluate_hook(
             if let Some(ex_err) = check_post_excerpt_integrity(&ws_root, &rel) {
                 errs.insert(0, ex_err);
             }
-            if errs.is_empty() {
-                ok_noop(event)
-            } else {
-                let body = errs
-                    .iter()
-                    .take(12)
-                    .map(|e| format!("- {e}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+            let warnings = collect_scoped_post_warnings(&ws_root, &rel);
+            if !errs.is_empty() {
+                let mut lines: Vec<String> =
+                    errs.iter().take(12).map(|e| format!("- {e}")).collect();
+                for w in warnings.iter().take(6) {
+                    lines.push(format!("- [warn] {w}"));
+                }
                 let obj = serde_json::json!({
-                    "overwriteResult": format!("Edit to `{}` applied, but `autocrank check` reported errors:\n{}", rel.display(), body)
+                    "overwriteResult": format!("Edit to `{}` applied, but `autocrank check` reported errors:\n{}", rel.display(), lines.join("\n"))
                 });
                 HookOutcome {
                     exit_code: 0,
                     stdout: format!("{obj}\n"),
                     stderr: String::new(),
                 }
+            } else if !warnings.is_empty() {
+                let body = warnings
+                    .iter()
+                    .take(12)
+                    .map(|w| format!("- {w}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let obj = serde_json::json!({
+                    "overwriteResult": format!("Edit to `{}` applied. Advisory warnings (non-blocking):\n{}", rel.display(), body)
+                });
+                HookOutcome {
+                    exit_code: 0,
+                    stdout: format!("{obj}\n"),
+                    stderr: String::new(),
+                }
+            } else {
+                ok_noop(event)
             }
         }
     }
@@ -1589,5 +1837,76 @@ mod tests {
                 "expected hook to allow `{allowed_cmd}`"
             );
         }
+    }
+
+    #[test]
+    fn post_hooks_emit_nonblocking_scoped_warnings_and_preserve_agy_errors() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "hook-warn", "main", VerificationMode::Informal).unwrap();
+
+        let card_path = root.join("threads/main/cards/c1.md");
+        fs::write(
+            &card_path,
+            "+++\ntitle = \"Math Card\"\n+++\n\n## Statement\n\nWe have $\\,^2$ and $a^b^c$.\n\n## Proof\n\nProof text.\n",
+        )
+        .unwrap();
+
+        // 1. ClaudePost on warnings-only MUST exit 0 with PostToolUse JSON `additionalContext`
+        let claude_payload = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "file_path": card_path }
+        })
+        .to_string();
+        let claude_out = evaluate_hook(EditHookEvent::ClaudePost, &claude_payload, root);
+        assert_eq!(
+            claude_out.exit_code, 0,
+            "warnings must never block ClaudePost"
+        );
+        assert!(claude_out.stderr.is_empty());
+        let cj: Value = serde_json::from_str(&claude_out.stdout).expect("valid ClaudePost JSON");
+        assert_eq!(cj["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        let add_ctx = cj["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(add_ctx.contains("script_after_spacing"));
+        assert!(add_ctx.contains("double_superscript"));
+
+        // 2. AgyPost with non-empty `"error"` MUST return `{}` (never mask failed tool call!)
+        let agy_err_payload = serde_json::json!({
+            "cwd": root,
+            "error": "Target string not found",
+            "tool_input": { "file_path": card_path }
+        })
+        .to_string();
+        let agy_err_out = evaluate_hook(EditHookEvent::AgyPost, &agy_err_payload, root);
+        assert_eq!(agy_err_out.exit_code, 0);
+        assert_eq!(agy_err_out.stdout.trim(), "{}");
+
+        // 3. AgyPost without `"error"` emits clearly non-error advisory wording
+        let agy_ok_payload = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "file_path": card_path }
+        })
+        .to_string();
+        let agy_ok_out = evaluate_hook(EditHookEvent::AgyPost, &agy_ok_payload, root);
+        assert_eq!(agy_ok_out.exit_code, 0);
+        let aj: Value = serde_json::from_str(&agy_ok_out.stdout).unwrap();
+        let ow = aj["overwriteResult"].as_str().unwrap();
+        assert!(ow.contains("Advisory warnings (non-blocking)"));
+        assert!(!ow.contains("reported errors"));
+        assert!(ow.contains("script_after_spacing"));
+
+        // 4. Editing a clean unrelated note must NOT leak c1's warnings!
+        let note_path = root.join("threads/main/notes/clean.md");
+        fs::write(&note_path, "Clean note with $a^2 + b^2 = c^2$.\n").unwrap();
+        let clean_payload = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "file_path": note_path }
+        })
+        .to_string();
+        let clean_out = evaluate_hook(EditHookEvent::ClaudePost, &clean_payload, root);
+        assert_eq!(clean_out.exit_code, 0);
+        assert!(clean_out.stdout.is_empty());
     }
 }

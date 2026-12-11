@@ -1,6 +1,6 @@
 use crate::library::{
     add_arxiv_source, add_url_pdf, create_excerpt, excerpt_matches_source_tex, fetch_arxiv_preview,
-    find_arxiv_theorems, normalize_arxiv_id, remove_excerpt_verify_receipt, search_library,
+    find_arxiv_theorems, normalize_arxiv_id, remove_excerpt_verify_receipt, search_library_in_data,
     set_excerpt_status, set_excerpt_suspect, split_excerpt_body, split_excerpt_frontmatter,
     verify_all_source_excerpts, write_excerpt_verify_receipt,
 };
@@ -37,11 +37,28 @@ pub async fn library_index_handler(
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
     let td = require_default_thread(&ws)?;
-    let hits =
-        q.q.as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| search_library(&state.root, s, None, 50))
-            .unwrap_or_default();
+    let search_report = match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(query_str) => {
+            let root = state.root.clone();
+            let lib = ws.library.clone();
+            let query_owned = query_str.to_string();
+            match tokio::task::spawn_blocking(move || {
+                search_library_in_data(&root, &lib, &query_owned, None, 50)
+            })
+            .await
+            {
+                Ok(rep) => Some(rep),
+                Err(_) => Some(search_library_in_data(
+                    &state.root,
+                    &ws.library,
+                    query_str,
+                    None,
+                    50,
+                )),
+            }
+        }
+        None => None,
+    };
     let (thm_query, thm_hits, thm_err) = if state.mode.is_read_only() {
         (None, Vec::new(), None)
     } else {
@@ -66,7 +83,7 @@ pub async fn library_index_handler(
             first_src,
             None,
             q.q.as_deref(),
-            &hits,
+            search_report.as_ref(),
             thm_query,
             &thm_hits,
             thm_err.as_deref(),
@@ -82,7 +99,7 @@ pub async fn library_index_handler(
         first_src,
         None,
         q.q.as_deref(),
-        &hits,
+        search_report.as_ref(),
         thm_query,
         &thm_hits,
         thm_err.as_deref(),
@@ -154,7 +171,7 @@ pub async fn library_source_handler(
             Some(&source),
             None,
             None,
-            &[],
+            None,
             None,
             &[],
             None,
@@ -170,7 +187,7 @@ pub async fn library_source_handler(
         Some(&source),
         None,
         None,
-        &[],
+        None,
         None,
         &[],
         None,
@@ -195,7 +212,7 @@ pub async fn library_excerpt_handler(
             Some(&source),
             Some(&excerpt),
             None,
-            &[],
+            None,
             None,
             &[],
             None,
@@ -211,7 +228,7 @@ pub async fn library_excerpt_handler(
         Some(&source),
         Some(&excerpt),
         None,
-        &[],
+        None,
         None,
         &[],
         None,
