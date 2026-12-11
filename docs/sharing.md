@@ -186,10 +186,10 @@ jobs:
       - uses: actions/checkout@v6
       - name: Install autocrank
         env:
-          AUTOCRANK_VERSION: v0.1.0
+          AUTOCRANK_VERSION: v0.1.1
           AUTOCRANK_INSTALL_DIR: ${{ runner.temp }}/autocrank-bin
         run: |
-          curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/v0.1.0/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/v0.1.1/install.sh | sh
           echo "$AUTOCRANK_INSTALL_DIR" >> "$GITHUB_PATH"
       - name: Verify DAG, links, and statement locks
         run: autocrank check
