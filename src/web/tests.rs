@@ -943,6 +943,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         crate::drivers::DriverConfig::Cli {
             cmd: vec!["autocrank-no-such-bin-xyz".into()],
             stdin_prompt: true,
+            model_family: None,
         },
     );
     let html_none = views::render_claim_workbench(
@@ -1027,6 +1028,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         crate::drivers::DriverConfig::Cli {
             cmd: vec!["sh".into()],
             stdin_prompt: true,
+            model_family: None,
         },
     );
     let html_some = views::render_claim_workbench(
@@ -4169,4 +4171,282 @@ provenance = "abstract_only"
     .unwrap();
     assert!(stats_html.contains("2 flagged"));
     assert!(!stats_html.contains("2 tainted"));
+}
+
+#[tokio::test]
+async fn settings_driver_persists_model_family_preserves_fields_and_invalidates_catalog() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+    // Seed a custom CLI driver with stdin_prompt = false so we can verify updates preserve it.
+    fs::write(
+        root.join("drivers.toml"),
+        "[drivers.my-proxy]\nkind = \"cli\"\ncmd = [\"sh\", \"-c\", \"echo ok\"]\nstdin_prompt = false\n",
+    )
+    .unwrap();
+
+    let canon = root.canonicalize().unwrap();
+    let state = Arc::new(AppState::new(
+        canon,
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(state.clone());
+    state.swarm.store_driver_catalog(Vec::new());
+    assert!(
+        state
+            .swarm
+            .cached_driver_catalog(std::time::Duration::from_secs(60))
+            .is_some()
+    );
+
+    let body = format!(
+        "csrf={}&thread=t1&scope=repo&op=upsert&name=my-proxy&kind=cli&cmd=sh+-c+true&model_family=deepseek",
+        state.csrf_token
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/driver")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    // Catalog cache was invalidated on upsert.
+    assert!(
+        state
+            .swarm
+            .cached_driver_catalog(std::time::Duration::from_secs(60))
+            .is_none()
+    );
+
+    // Driver config preserved stdin_prompt = false AND persisted model_family = "deepseek".
+    let loaded = crate::drivers::load_drivers(root).unwrap();
+    match &loaded.drivers["my-proxy"] {
+        crate::drivers::DriverConfig::Cli {
+            stdin_prompt,
+            model_family,
+            ..
+        } => {
+            assert!(!stdin_prompt, "same-kind update must preserve stdin_prompt");
+            assert_eq!(model_family.as_deref(), Some("deepseek"));
+        }
+        other => panic!("expected Cli driver, got {other:?}"),
+    }
+
+    // /settings renders the resolved family and exposes the model_family input.
+    let r_set = app
+        .oneshot(
+            Request::builder()
+                .uri("/settings?t=t1&section=local&scope=repo")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = String::from_utf8(
+        r_set
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("(deepseek)"));
+    assert!(html.contains(r#"name="model_family""#));
+}
+
+#[tokio::test]
+async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_controls() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+    fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nDirect multiplication by positive $n$.\n",
+    )
+    .unwrap();
+    let ws0 = Workspace::load(root).unwrap();
+    let h_cur = evaluate_workspace(&ws0)
+        .card("t1", "c1")
+        .unwrap()
+        .merkle_hash
+        .clone();
+    let t0 = chrono::Utc::now();
+
+    // 1. Old-hash OpenAI GAP + current-hash Anthropic PASS -> MUST report `single-family (anthropic)`,
+    // NEVER falsely claiming `cross-family` across hashes!
+    let mut ev = EvidenceFile::default();
+    ev.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Gap,
+        claim_hash: "old-hash-1".into(),
+        reviewer: "driver:codex-cli".into(),
+        driver: Some("codex-cli".into()),
+        model: Some("o3".into()),
+        model_family: Some("openai".into()),
+        effort: Some("high".into()),
+        notes: "Gaps: old gap.".into(),
+        recorded_at: t0,
+        check_file_hashes: BTreeMap::new(),
+    });
+    ev.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Pass,
+        claim_hash: h_cur.clone(),
+        reviewer: "driver:claude-code".into(),
+        driver: Some("claude-code".into()),
+        model: Some("claude-opus-4-6".into()),
+        model_family: Some("anthropic".into()),
+        effort: Some("high".into()),
+        notes: "Clean.".into(),
+        recorded_at: t0 + chrono::Duration::seconds(10),
+        check_file_hashes: BTreeMap::new(),
+    });
+    ws0.save_evidence("t1", "c1", &ev).unwrap();
+
+    let canon = root.canonicalize().unwrap();
+    let state = Arc::new(AppState::new(
+        canon,
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(state);
+
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html1 =
+        String::from_utf8(r1.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(html1.contains("2 blind audits (1 prior GAP/FAIL)"));
+    assert!(html1.contains("single-family (anthropic)"));
+    assert!(!html1.contains("cross-family"));
+
+    // 2. Add current-hash OpenAI PASS -> now renders `cross-family (anthropic, openai)`!
+    ev.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Pass,
+        claim_hash: h_cur.clone(),
+        reviewer: "driver:codex-cli".into(),
+        driver: Some("codex-cli".into()),
+        model: Some("o3".into()),
+        model_family: Some("openai".into()),
+        effort: Some("high".into()),
+        notes: "Confirmed.".into(),
+        recorded_at: t0 + chrono::Duration::seconds(20),
+        check_file_hashes: BTreeMap::new(),
+    });
+    ws0.save_evidence("t1", "c1", &ev).unwrap();
+
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html2 =
+        String::from_utf8(r2.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(html2.contains("3 blind audits (1 prior GAP/FAIL)"));
+    assert!(html2.contains("cross-family (anthropic, openai)"));
+
+    // 3. Two unknown custom drivers on current hash MUST render `family unknown`, NEVER `cross-family`!
+    let mut ev_unk = EvidenceFile::default();
+    ev_unk.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Pass,
+        claim_hash: h_cur.clone(),
+        reviewer: "driver:custom-a".into(),
+        driver: Some("custom-a".into()),
+        model: None,
+        model_family: None,
+        effort: None,
+        notes: "Ok A.".into(),
+        recorded_at: t0,
+        check_file_hashes: BTreeMap::new(),
+    });
+    ev_unk.record_referee_pass(RefereeRecord {
+        verdict: RefereeVerdict::Pass,
+        claim_hash: h_cur,
+        reviewer: "driver:custom-b".into(),
+        driver: Some("custom-b".into()),
+        model: None,
+        model_family: None,
+        effort: None,
+        notes: "Ok B.".into(),
+        recorded_at: t0 + chrono::Duration::seconds(5),
+        check_file_hashes: BTreeMap::new(),
+    });
+    ws0.save_evidence("t1", "c1", &ev_unk).unwrap();
+    let r3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html3 =
+        String::from_utf8(r3.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(html3.contains("family unknown"));
+    assert!(!html3.contains("cross-family"));
+
+    // 4. Swarm modal includes hidden-by-default second-opinion controls when frontier is non-empty
+    //    (write a local runnable `sh` driver so the test does not depend on ambient CLIs in CI/Nix sandboxes).
+    fs::write(
+        root.join("drivers.toml"),
+        "[drivers.stub]\nkind = \"cli\"\ncmd = [\"sh\"]\nstdin_prompt = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/cards/c2.md"),
+        "+++\ntitle = \"Open Frontier Claim\"\n+++\n\n## Statement\n\nFor all $k \\ge 1$, $k + 1 > k$.\n\n## Proof\n\nDraft proof pending referee.\n",
+    )
+    .unwrap();
+    let r_board = app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let board_html = String::from_utf8(
+        r_board
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(board_html.contains(r#"id="cb-swarm-so""#));
+    assert!(board_html.contains(r#"id="cb-swarm-so-extra""#));
 }

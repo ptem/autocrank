@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_MANUSCRIPT_CHAR_CAP: usize = 700_000;
 
+/// System prompt for standalone blind manuscript audits (replaces `REFEREE_SYSTEM_PROMPT`
+/// so manuscript reviewers emit `autocrank-manuscript-verdict`, never card `autocrank-verdict`).
+pub const MANUSCRIPT_SYSTEM_PROMPT: &str = "You are an independent, adversarial mathematics manuscript referee. Audit the standalone manuscript strictly from what is written; do not assume missing definitions, omitted hypotheses, or unverified citations. Emit a single ```autocrank-manuscript-verdict``` fenced block with VERDICT: PASS | NEEDS_REVISION | FAIL, MUST_FIX, IGNORABLE, and SUMMARY.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ManuscriptVerdict {
@@ -506,6 +510,7 @@ pub async fn verify_manuscript(
         effort: Some(effort),
         no_session_persistence: true,
         cook_worker: true,
+        system_prompt: Some(MANUSCRIPT_SYSTEM_PROMPT.into()),
     };
     let inv = invoke_driver_with_options(cfg, &prompt, &ws.root, &invoke_opts).await?;
     let parsed = parse_manuscript_verdict(&inv.text)?;

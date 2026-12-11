@@ -36,6 +36,12 @@ pub struct StartSwarmRequest {
     #[serde(default)]
     pub referee_effort: Option<String>,
     #[serde(default)]
+    pub second_opinion_driver: Option<String>,
+    #[serde(default)]
+    pub second_opinion_model: Option<String>,
+    #[serde(default)]
+    pub second_opinion_effort: Option<String>,
+    #[serde(default)]
     pub max_steps: Option<usize>,
     #[serde(default)]
     pub concurrency: Option<usize>,
@@ -101,15 +107,63 @@ pub async fn start_swarm_handler(
         .as_deref()
         .and_then(EffortLevel::parse)
         .unwrap_or(def_ref_effort);
+    let second_opinion_driver = req
+        .second_opinion_driver
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let second_opinion_model = req
+        .second_opinion_model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let second_opinion_effort = match req
+        .second_opinion_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match EffortLevel::parse(raw) {
+            Some(eff) => Some(eff),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("Invalid second_opinion_effort `{raw}` (expected low | medium | high | max).")
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    if second_opinion_driver.is_none()
+        && (second_opinion_model.is_some() || second_opinion_effort.is_some())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "second_opinion_model and second_opinion_effort require second_opinion_driver."
+            })),
+        )
+            .into_response();
+    }
 
     let cfg = SwarmConfig {
         targets: req.targets,
         dev_driver: req.dev_driver,
         referee_driver: req.referee_driver,
-        dev_model: req.dev_model.filter(|s| !s.trim().is_empty()),
-        referee_model: req.referee_model.filter(|s| !s.trim().is_empty()),
+        dev_model: req
+            .dev_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        referee_model: req
+            .referee_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         dev_effort,
         referee_effort,
+        second_opinion_driver,
+        second_opinion_model,
+        second_opinion_effort,
         max_steps_per_card: req.max_steps.unwrap_or(3).clamp(1, 12),
         step_timeout_secs: 600,
         concurrency: req.concurrency.unwrap_or(3).clamp(1, 4),

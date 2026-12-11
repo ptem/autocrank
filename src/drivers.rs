@@ -37,6 +37,27 @@ pub struct InvokeOptions {
     /// When `true`, export `AUTOCRANK_COOK_WORKER=1` into CLI child processes so worker-invoked
     /// `autocrank run-check` runs dry-run and `autocrank referee run/record` skip cleanly.
     pub cook_worker: bool,
+    /// Optional explicit system prompt overriding the role default (`REFEREE_SYSTEM_PROMPT` on
+    /// `DriverRole::Referee`, none on `Dev`/`Other`). Used by manuscript verification and future
+    /// specialized blind audits so they do not inherit card-referee verdict schema instructions.
+    pub system_prompt: Option<String>,
+}
+
+/// Resolve the effective system prompt for an invocation: explicit non-empty `opts.system_prompt`
+/// wins; otherwise `DriverRole::Referee` defaults to `REFEREE_SYSTEM_PROMPT` and `Dev`/`Other`
+/// receive `None`.
+pub fn effective_system_prompt(opts: &InvokeOptions) -> Option<&str> {
+    if let Some(ref sp) = opts.system_prompt {
+        let trimmed = sp.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if opts.role == DriverRole::Referee {
+        Some(REFEREE_SYSTEM_PROMPT)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -256,9 +277,18 @@ pub fn prepare_cli_invocation(
                         args.push(String::new());
                         policy_flags.push("setting_sources_empty".into());
                     }
-                    if !has_cli_flag(&args, "--system-prompt") {
+                    if !has_cli_flag(&args, "--system-prompt")
+                        && let Some(sp) = effective_system_prompt(opts)
+                    {
                         args.push("--system-prompt".into());
-                        args.push(REFEREE_SYSTEM_PROMPT.into());
+                        args.push(sp.into());
+                        if opts
+                            .system_prompt
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            policy_flags.push("custom_system_prompt".into());
+                        }
                     }
                     if !has_cli_flag(&args, "--output-format") {
                         args.push("--output-format".into());
@@ -299,6 +329,18 @@ pub fn prepare_cli_invocation(
                     }
                 }
                 DriverRole::Other => {}
+            }
+            if opts.role != DriverRole::Referee
+                && !has_cli_flag(&args, "--system-prompt")
+                && let Some(sp) = opts
+                    .system_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                args.push("--system-prompt".into());
+                args.push(sp.into());
+                policy_flags.push("custom_system_prompt".into());
             }
             if let Some(ref m) = opts.model
                 && !m.trim().is_empty()
@@ -428,6 +470,18 @@ pub fn prepare_cli_invocation(
                     }
                 }
                 DriverRole::Other => {}
+            }
+            if opts.role != DriverRole::Referee
+                && !has_cli_flag(&args, "--system-prompt")
+                && let Some(sp) = opts
+                    .system_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                args.push("--system-prompt".into());
+                args.push(sp.into());
+                policy_flags.push("custom_system_prompt".into());
             }
             if let Some(ref m) = opts.model
                 && !m.trim().is_empty()
@@ -704,6 +758,9 @@ pub enum DriverConfig {
         cmd: Vec<String>,
         #[serde(default = "default_true")]
         stdin_prompt: bool,
+        /// Optional explicit model family override (e.g. `"anthropic"`, `"openai"`, `"google"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_family: Option<String>,
     },
     /// OpenAI-compatible HTTP endpoint (`/v1/chat/completions`).
     /// Covers OpenAI API, Gemini OpenAI-compat API, OpenRouter, and local models (Ollama, llama-server, vLLM).
@@ -716,6 +773,9 @@ pub enum DriverConfig {
         api_key_env: Option<String>,
         #[serde(default)]
         max_tokens: Option<u32>,
+        /// Optional explicit model family override (e.g. `"anthropic"`, `"openai"`, `"google"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_family: Option<String>,
     },
     /// Official Anthropic Messages API (`/v1/messages`).
     Anthropic {
@@ -724,7 +784,197 @@ pub enum DriverConfig {
         api_key_env: String,
         #[serde(default = "default_anthropic_tokens")]
         max_tokens: u32,
+        /// Optional explicit model family override (defaults to `"anthropic"` when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_family: Option<String>,
     },
+}
+
+impl DriverConfig {
+    pub fn explicit_model_family(&self) -> Option<&str> {
+        let raw = match self {
+            Self::Cli { model_family, .. }
+            | Self::OpenAiCompat { model_family, .. }
+            | Self::Anthropic { model_family, .. } => model_family.as_deref(),
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
+fn normalize_family_override(raw: &str) -> Option<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() || norm == "unknown" || norm == "auto" {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+fn infer_family_from_model_id(raw_model: &str) -> Option<&'static str> {
+    let low = raw_model.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+
+    // 1. Explicit provider prefix (OpenRouter `vendor/model`, Bedrock `us.anthropic.claude-...`).
+    let (prefix_hint, bare) = if let Some((vendor, rest)) = low.split_once('/') {
+        let hint = match vendor {
+            "anthropic" => Some("anthropic"),
+            "openai" => Some("openai"),
+            "google" => Some("google"),
+            "deepseek" => Some("deepseek"),
+            "qwen" => Some("qwen"),
+            "meta" | "meta-llama" => Some("meta"),
+            "mistral" | "mistralai" => Some("mistral"),
+            "x-ai" | "xai" => Some("xai"),
+            "z-ai" | "zhipu" | "zhipuai" => Some("zhipu"),
+            "moonshot" | "moonshotai" => Some("moonshot"),
+            _ => None,
+        };
+        (hint, rest)
+    } else if low.contains(".anthropic.") || low.starts_with("anthropic.") {
+        (Some("anthropic"), low.as_str())
+    } else if low.contains(".openai.") || low.starts_with("openai.") {
+        (Some("openai"), low.as_str())
+    } else if low.contains(".google.") || low.starts_with("google.") {
+        (Some("google"), low.as_str())
+    } else {
+        (None, low.as_str())
+    };
+
+    // Strip Ollama `:tag` suffix before slug checks.
+    let slug = bare.split(':').next().unwrap_or(bare);
+
+    // 2. Model slug prefixes (token-boundary safe for `o1`/`o3`/`o4` so `olmo3`/`zero3` don't collide).
+    let slug_family = if slug == "opus"
+        || slug == "sonnet"
+        || slug == "haiku"
+        || slug.starts_with("claude")
+        || slug.starts_with("opus-")
+        || slug.starts_with("sonnet-")
+        || slug.starts_with("haiku-")
+    {
+        Some("anthropic")
+    } else if slug.starts_with("gpt")
+        || slug.starts_with("chatgpt")
+        || slug.starts_with("codex")
+        || matches!(slug, "o1" | "o3" | "o4")
+        || slug.starts_with("o1-")
+        || slug.starts_with("o1.")
+        || slug.starts_with("o3-")
+        || slug.starts_with("o3.")
+        || slug.starts_with("o4-")
+        || slug.starts_with("o4.")
+    {
+        Some("openai")
+    } else if slug.starts_with("gemini") || slug.starts_with("gemma") || slug.starts_with("palm") {
+        Some("google")
+    } else if slug.starts_with("deepseek") {
+        Some("deepseek")
+    } else if slug.starts_with("qwen") || slug.starts_with("qwq") {
+        Some("qwen")
+    } else if slug.starts_with("llama") || slug.starts_with("codellama") {
+        Some("meta")
+    } else if slug.starts_with("mistral")
+        || slug.starts_with("mixtral")
+        || slug.starts_with("codestral")
+        || slug.starts_with("devstral")
+        || slug.starts_with("ministral")
+        || slug.starts_with("magistral")
+        || slug.starts_with("pixtral")
+    {
+        Some("mistral")
+    } else if slug.starts_with("grok") {
+        Some("xai")
+    } else if slug.starts_with("glm") {
+        Some("zhipu")
+    } else if slug.starts_with("kimi") || slug.starts_with("moonshot") {
+        Some("moonshot")
+    } else {
+        None
+    };
+
+    slug_family.or(prefix_hint)
+}
+
+/// Infer the canonical underlying model family (e.g. `"anthropic"`, `"openai"`, `"google"`)
+/// for cross-family second-opinion audits. Returns `None` when the family cannot be determined
+/// honestly (e.g. unpinned multi-vendor `agy-cli` or unknown custom proxy), so two unknown
+/// drivers are never falsely counted as `cross-family`.
+pub fn infer_model_family(
+    model_id: Option<&str>,
+    driver_cfg: Option<&DriverConfig>,
+) -> Option<String> {
+    // 1. Explicit user override on DriverConfig always wins.
+    if let Some(explicit) = driver_cfg.and_then(DriverConfig::explicit_model_family) {
+        return normalize_family_override(explicit);
+    }
+
+    // 2. Runtime model_id, else driver-configured pinned model (`OpenAiCompat::model`,
+    // `Anthropic::model`, or `Cli` `--model`/`-m` flag).
+    let effective_model: Option<&str> =
+        model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| match driver_cfg? {
+                DriverConfig::OpenAiCompat { model, .. }
+                | DriverConfig::Anthropic { model, .. } => {
+                    let m = model.trim();
+                    if m.is_empty() { None } else { Some(m) }
+                }
+                DriverConfig::Cli { cmd, .. } => {
+                    cli_flag_value(cmd, "--model").or_else(|| cli_flag_value(cmd, "-m"))
+                }
+            });
+    if let Some(m) = effective_model
+        && let Some(fam) = infer_family_from_model_id(m)
+    {
+        return Some(fam.to_string());
+    }
+
+    // 3. Unambiguous driver fallback (never guess for multi-vendor `agy` or custom proxies).
+    match driver_cfg? {
+        DriverConfig::Anthropic { .. } => Some("anthropic".to_string()),
+        DriverConfig::Cli { cmd, .. } => {
+            let bin = cmd.first()?.as_str();
+            match detect_cli_family(bin) {
+                "claude" => Some("anthropic".to_string()),
+                "codex" => Some("openai".to_string()),
+                "gemini" => Some("google".to_string()),
+                _ => None,
+            }
+        }
+        DriverConfig::OpenAiCompat { base_url, .. } => {
+            let host = url::Url::parse(base_url)
+                .ok()?
+                .host_str()?
+                .to_ascii_lowercase();
+            match host.as_str() {
+                "api.openai.com" => Some("openai".to_string()),
+                "generativelanguage.googleapis.com" => Some("google".to_string()),
+                "api.anthropic.com" => Some("anthropic".to_string()),
+                "api.deepseek.com" => Some("deepseek".to_string()),
+                "api.x.ai" => Some("xai".to_string()),
+                "api.mistral.ai" => Some("mistral".to_string()),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Resolve model family for an existing `RefereeRecord` / `RefereeHistoryEntry`, preferring the
+/// persisted `model_family` field and falling back to `infer_model_family` on legacy receipts.
+pub fn resolve_record_model_family(
+    persisted: Option<&str>,
+    driver_name: Option<&str>,
+    model_id: Option<&str>,
+    drivers: &DriversFile,
+) -> Option<String> {
+    if let Some(f) = persisted.and_then(normalize_family_override) {
+        return Some(f);
+    }
+    let cfg = driver_name.and_then(|d| drivers.drivers.get(d));
+    infer_model_family(model_id, cfg)
 }
 
 fn default_true() -> bool {
@@ -751,6 +1001,7 @@ impl Default for DriversFile {
             DriverConfig::Cli {
                 cmd: vec!["claude".into(), "-p".into()],
                 stdin_prompt: true,
+                model_family: None,
             },
         );
         drivers.insert(
@@ -758,6 +1009,7 @@ impl Default for DriversFile {
             DriverConfig::Cli {
                 cmd: vec!["codex".into(), "exec".into(), "-".into()],
                 stdin_prompt: true,
+                model_family: None,
             },
         );
         drivers.insert(
@@ -771,6 +1023,7 @@ impl Default for DriversFile {
                     "stream-json".into(),
                 ],
                 stdin_prompt: true,
+                model_family: None,
             },
         );
         drivers.insert(
@@ -778,6 +1031,7 @@ impl Default for DriversFile {
             DriverConfig::Cli {
                 cmd: vec!["gemini".into(), "-p".into(), String::new()],
                 stdin_prompt: true,
+                model_family: None,
             },
         );
         drivers.insert(
@@ -787,6 +1041,7 @@ impl Default for DriversFile {
                 model: "gpt-4.1".into(),
                 api_key_env: Some("OPENAI_API_KEY".into()),
                 max_tokens: Some(4096),
+                model_family: None,
             },
         );
         drivers.insert(
@@ -796,6 +1051,7 @@ impl Default for DriversFile {
                 model: "gemini-2.5-pro".into(),
                 api_key_env: Some("GEMINI_API_KEY".into()),
                 max_tokens: Some(4096),
+                model_family: None,
             },
         );
         drivers.insert(
@@ -804,6 +1060,7 @@ impl Default for DriversFile {
                 model: "claude-sonnet-4-20250514".into(),
                 api_key_env: "ANTHROPIC_API_KEY".into(),
                 max_tokens: 4096,
+                model_family: None,
             },
         );
         drivers.insert(
@@ -813,6 +1070,7 @@ impl Default for DriversFile {
                 model: "qwen2.5:32b".into(),
                 api_key_env: None,
                 max_tokens: Some(4096),
+                model_family: None,
             },
         );
         Self { drivers }
@@ -1410,11 +1668,29 @@ pub async fn invoke_driver_with_options_streaming(
 ) -> Result<DriverInvocation> {
     let started = Instant::now();
     match driver {
-        DriverConfig::Cli { cmd, stdin_prompt } => {
+        DriverConfig::Cli {
+            cmd, stdin_prompt, ..
+        } => {
             let anthropic_key_set =
                 std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
-            let prep = prepare_cli_invocation(cmd, *stdin_prompt, opts, anthropic_key_set)?;
+            let mut prep = prepare_cli_invocation(cmd, *stdin_prompt, opts, anthropic_key_set)?;
             let family = detect_cli_family(&prep.bin);
+            // For non-`claude` CLIs (which lack a portable `--system-prompt` flag), prepend
+            // explicit `opts.system_prompt` to the prompt payload only when non-empty; keep
+            // default `None` byte-identical for contract tests and existing shims.
+            let effective_prompt_owned: Option<String> = if family != "claude" {
+                opts.system_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|sp| {
+                        prep.policy_flags.push("custom_system_prompt".into());
+                        format!("[System instructions]\n{sp}\n\n{prompt}")
+                    })
+            } else {
+                None
+            };
+            let effective_prompt: &str = effective_prompt_owned.as_deref().unwrap_or(prompt);
             // Isolate blind referees in an empty tempdir so tool-capable CLIs (`codex`, `gemini`,
             // `agy`, etc.) cannot read workspace `## Notes`, `routes.toml`, or `.evidence/`.
             // Declared before `child` so Rust drops `child` (`kill_on_drop`) before removing the dir.
@@ -1459,7 +1735,7 @@ pub async fn invoke_driver_with_options_streaming(
             if prep.stdin_prompt {
                 command.stdin(Stdio::piped());
             } else {
-                command.arg(prompt).stdin(Stdio::null());
+                command.arg(effective_prompt).stdin(Stdio::null());
             }
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -1472,11 +1748,11 @@ pub async fn invoke_driver_with_options_streaming(
                     let payload = if prep.stdin_stream_json {
                         let line = serde_json::json!({
                             "event": "user",
-                            "message": { "content": prompt }
+                            "message": { "content": effective_prompt }
                         });
                         format!("{line}\n").into_bytes()
                     } else {
-                        prompt.as_bytes().to_vec()
+                        effective_prompt.as_bytes().to_vec()
                     };
                     tokio::spawn(async move {
                         let res = stdin.write_all(&payload).await;
@@ -1630,6 +1906,7 @@ pub async fn invoke_driver_with_options_streaming(
             model,
             api_key_env,
             max_tokens,
+            ..
         } => {
             let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
             let client = reqwest::Client::new();
@@ -1641,11 +1918,16 @@ pub async fn invoke_driver_with_options_streaming(
                 req = req.bearer_auth(key);
             }
             let eff_model = opts.model.as_deref().unwrap_or(model).to_string();
+            let eff_sp = effective_system_prompt(opts);
+            let custom_sp = opts
+                .system_prompt
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
             let mut messages = Vec::new();
-            if opts.role == DriverRole::Referee {
+            if let Some(sp) = eff_sp {
                 messages.push(serde_json::json!({
                     "role": "system",
-                    "content": REFEREE_SYSTEM_PROMPT
+                    "content": sp
                 }));
             }
             messages.push(serde_json::json!({ "role": "user", "content": prompt }));
@@ -1714,7 +1996,9 @@ pub async fn invoke_driver_with_options_streaming(
                 harness: "api:openai_compat".into(),
                 wall_ms: started.elapsed().as_millis() as u64,
                 warnings: Vec::new(),
-                policy_flags: if opts.role == DriverRole::Referee {
+                policy_flags: if custom_sp {
+                    vec!["custom_system_prompt".into()]
+                } else if eff_sp.is_some() {
                     vec!["referee_system_prompt".into()]
                 } else {
                     Vec::new()
@@ -1725,6 +2009,7 @@ pub async fn invoke_driver_with_options_streaming(
             model,
             api_key_env,
             max_tokens,
+            ..
         } => {
             let key = std::env::var(api_key_env).with_context(|| {
                 format!("environment variable `{api_key_env}` not set for Anthropic driver")
@@ -1747,8 +2032,13 @@ pub async fn invoke_driver_with_options_streaming(
                     { "role": "user", "content": prompt }
                 ]
             });
-            if opts.role == DriverRole::Referee {
-                body["system"] = serde_json::json!(REFEREE_SYSTEM_PROMPT);
+            let eff_sp = effective_system_prompt(opts);
+            let custom_sp = opts
+                .system_prompt
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if let Some(sp) = eff_sp {
+                body["system"] = serde_json::json!(sp);
             }
             if let Some(budget) = thinking_budget {
                 body["thinking"] = serde_json::json!({
@@ -1794,7 +2084,9 @@ pub async fn invoke_driver_with_options_streaming(
                 harness: "api:anthropic".into(),
                 wall_ms: started.elapsed().as_millis() as u64,
                 warnings: Vec::new(),
-                policy_flags: if opts.role == DriverRole::Referee {
+                policy_flags: if custom_sp {
+                    vec!["custom_system_prompt".into()]
+                } else if eff_sp.is_some() {
                     vec!["referee_system_prompt".into()]
                 } else {
                     Vec::new()
@@ -2158,6 +2450,8 @@ pub struct DriverModelInfo {
     /// `"live" | "configured" | "preset" | "ledger"`
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tier_note: Option<String>,
     pub effort_baked: bool,
     pub ledger_runs: usize,
@@ -2175,7 +2469,11 @@ pub struct DriverModelInfo {
 pub struct DriverCatalogEntry {
     pub name: String,
     pub kind: String,
+    /// CLI harness family (`"claude"`, `"codex"`, `"agy"`, `"gemini"`, `"custom"`, `"openai_compat"`, `"anthropic"`).
     pub family: String,
+    /// Resolved underlying model family (e.g. `"anthropic"`, `"openai"`, `"google"`), or `None` when ambiguous.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
     pub runnable: bool,
     pub auth_ok: bool,
     pub auth_status: String,
@@ -2382,6 +2680,7 @@ pub async fn probe_driver_catalog(
                                                     id,
                                                     label,
                                                     source: "live".into(),
+                                                    model_family: None,
                                                     tier_note,
                                                     effort_baked: baked,
                                                     ledger_runs: 0,
@@ -2467,6 +2766,7 @@ pub async fn probe_driver_catalog(
                                         id: id.into(),
                                         label: label.into(),
                                         source: "preset".into(),
+                                        model_family: None,
                                         tier_note: Some(note.into()),
                                         effort_baked: false,
                                         ledger_runs: 0,
@@ -2493,6 +2793,7 @@ pub async fn probe_driver_catalog(
                                         id: id.into(),
                                         label: label.into(),
                                         source: "preset".into(),
+                                        model_family: None,
                                         tier_note: Some(note.into()),
                                         effort_baked: false,
                                         ledger_runs: 0,
@@ -2516,6 +2817,7 @@ pub async fn probe_driver_catalog(
                                         id: id.into(),
                                         label: label.into(),
                                         source: "preset".into(),
+                                        model_family: None,
                                         tier_note: Some(note.into()),
                                         effort_baked: false,
                                         ledger_runs: 0,
@@ -2539,6 +2841,7 @@ pub async fn probe_driver_catalog(
                                 id: cm.clone(),
                                 label: format!("{cm} (configured)"),
                                 source: "configured".into(),
+                                model_family: None,
                                 tier_note: Some("Pinned in drivers.toml".into()),
                                 effort_baked: family == "agy" && agy_model_has_baked_effort(cm),
                                 ledger_runs: 0,
@@ -2554,6 +2857,7 @@ pub async fn probe_driver_catalog(
                         name,
                         kind: "cli".into(),
                         family,
+                        model_family: None,
                         runnable,
                         auth_ok,
                         auth_status,
@@ -2585,6 +2889,7 @@ pub async fn probe_driver_catalog(
                         id: model.clone(),
                         label: format!("{model} (default)"),
                         source: "configured".into(),
+                        model_family: None,
                         tier_note: Some(if is_local {
                             "Local OpenAI-compat endpoint".into()
                         } else {
@@ -2616,6 +2921,7 @@ pub async fn probe_driver_catalog(
                                         id: id.into(),
                                         label: id.into(),
                                         source: "live".into(),
+                                        model_family: None,
                                         tier_note: Some("Loaded on local server".into()),
                                         effort_baked: false,
                                         ledger_runs: 0,
@@ -2637,6 +2943,7 @@ pub async fn probe_driver_catalog(
                         name,
                         kind: "openai_compat".into(),
                         family: "openai_compat".into(),
+                        model_family: None,
                         runnable,
                         auth_ok: runnable,
                         auth_status,
@@ -2660,6 +2967,7 @@ pub async fn probe_driver_catalog(
                         id: model.clone(),
                         label: format!("{model} (default)"),
                         source: "configured".into(),
+                        model_family: None,
                         tier_note: Some("Configured in drivers.toml".into()),
                         effort_baked: false,
                         ledger_runs: 0,
@@ -2678,6 +2986,7 @@ pub async fn probe_driver_catalog(
                                 id: id.into(),
                                 label: label.into(),
                                 source: "preset".into(),
+                                model_family: None,
                                 tier_note: Some(note.into()),
                                 effort_baked: false,
                                 ledger_runs: 0,
@@ -2692,6 +3001,7 @@ pub async fn probe_driver_catalog(
                         name,
                         kind: "anthropic".into(),
                         family: "anthropic".into(),
+                        model_family: None,
                         runnable,
                         auth_ok: runnable,
                         auth_status,
@@ -2722,6 +3032,7 @@ pub async fn probe_driver_catalog(
                         id: lm.clone(),
                         label: lm.clone(),
                         source: "ledger".into(),
+                        model_family: None,
                         tier_note: Some("Seen in local run ledger".into()),
                         effort_baked: entry.family == "agy" && agy_model_has_baked_effort(&lm),
                         ledger_runs: 0,
@@ -2733,8 +3044,12 @@ pub async fn probe_driver_catalog(
                 }
             }
 
-            // Enrich each model with matching ledger stats + active provider cooldowns
+            let drv_cfg_opt = drivers.drivers.get(&entry.name);
+            entry.model_family = infer_model_family(entry.default_model.as_deref(), drv_cfg_opt);
+
+            // Enrich each model with matching ledger stats, inferred model family, and cooldowns
             for m in &mut entry.models {
+                m.model_family = infer_model_family(Some(&m.id), drv_cfg_opt);
                 let mut total_runs = 0usize;
                 let mut total_ok = 0usize;
                 let mut total_wall = 0u64;
@@ -2810,12 +3125,14 @@ mod tests {
         let missing_cli = DriverConfig::Cli {
             cmd: vec!["autocrank-definitely-nonexistent-binary-xyz".into()],
             stdin_prompt: true,
+            model_family: None,
         };
         assert!(!is_driver_runnable(&missing_cli));
 
         let present_cli = DriverConfig::Cli {
             cmd: vec!["sh".into()],
             stdin_prompt: true,
+            model_family: None,
         };
         assert!(is_driver_runnable(&present_cli));
 
@@ -2823,6 +3140,7 @@ mod tests {
             model: "claude-sonnet-4-20250514".into(),
             api_key_env: "AUTOCRANK_DEFINITELY_UNSET_KEY_XYZ".into(),
             max_tokens: 4096,
+            model_family: None,
         };
         assert!(!is_driver_runnable(&missing_key));
 
@@ -2831,6 +3149,7 @@ mod tests {
             model: "local".into(),
             api_key_env: None,
             max_tokens: Some(1024),
+            model_family: None,
         };
         assert!(!is_driver_runnable(&dead_local));
     }
@@ -2847,6 +3166,7 @@ mod tests {
             effort: Some(EffortLevel::High),
             no_session_persistence: true,
             cook_worker: false,
+            system_prompt: None,
         };
         let prep_ref = prepare_cli_invocation(&cmd, true, &ref_opts, true).unwrap();
         assert_eq!(prep_ref.bin, "claude");
@@ -2896,6 +3216,7 @@ mod tests {
             effort: Some(EffortLevel::Medium),
             no_session_persistence: false,
             cook_worker: false,
+            system_prompt: None,
         };
         let prep_dev = prepare_cli_invocation(&cmd, true, &dev_opts, false).unwrap();
         assert!(prep_dev.args.contains(&"--strict-mcp-config".to_string()));
@@ -2952,6 +3273,7 @@ mod tests {
         let drv = DriverConfig::Cli {
             cmd: vec!["./bin/ref_cwd_probe.sh".into()],
             stdin_prompt: true,
+            model_family: None,
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
         let ref_opts = InvokeOptions {
@@ -2960,6 +3282,7 @@ mod tests {
             effort: None,
             no_session_persistence: true,
             cook_worker: true,
+            system_prompt: None,
         };
         let inv = rt
             .block_on(invoke_driver_with_options(
@@ -3017,6 +3340,7 @@ mod tests {
             effort: Some(EffortLevel::High),
             no_session_persistence: true,
             cook_worker: false,
+            system_prompt: None,
         };
         let prep_ref = prepare_cli_invocation(&legacy_cmd, true, &ref_opts, false).unwrap();
         assert_eq!(prep_ref.harness, "cli:agy");
@@ -3049,7 +3373,10 @@ mod tests {
 
         // Dev role gets --dangerously-skip-permissions for headless worktree edits/checks.
         let def = DriversFile::default();
-        let DriverConfig::Cli { cmd, stdin_prompt } = &def.drivers["agy-cli"] else {
+        let DriverConfig::Cli {
+            cmd, stdin_prompt, ..
+        } = &def.drivers["agy-cli"]
+        else {
             panic!("expected agy-cli to be Cli");
         };
         let dev_opts = InvokeOptions {
@@ -3058,6 +3385,7 @@ mod tests {
             effort: Some(EffortLevel::Medium),
             no_session_persistence: false,
             cook_worker: false,
+            system_prompt: None,
         };
         let prep_dev = prepare_cli_invocation(cmd, *stdin_prompt, &dev_opts, false).unwrap();
         assert!(prep_dev.stdin_stream_json);
@@ -3240,6 +3568,7 @@ mod tests {
             effort: Some(EffortLevel::High),
             no_session_persistence: false,
             cook_worker: true,
+            system_prompt: None,
         };
         let prep = prepare_cli_invocation(&cmd, true, &opts, false).unwrap();
         assert!(
@@ -3332,6 +3661,7 @@ mod tests {
             dev_driver_unattended_flag_description(&DriverConfig::Cli {
                 cmd: custom_perm_cmd,
                 stdin_prompt: true,
+                model_family: None,
             }),
             None
         );
@@ -3339,6 +3669,7 @@ mod tests {
             dev_driver_unattended_flag_description(&DriverConfig::Cli {
                 cmd: vec!["/bin/sh".into(), "worker.sh".into()],
                 stdin_prompt: true,
+                model_family: None,
             }),
             None
         );
@@ -3405,6 +3736,7 @@ mod tests {
             let drv = DriverConfig::Cli {
                 cmd: vec![stream_script.to_string_lossy().to_string()],
                 stdin_prompt: true,
+                model_family: None,
             };
             let opts = InvokeOptions {
                 role: DriverRole::Dev,
@@ -3412,6 +3744,7 @@ mod tests {
                 effort: None,
                 no_session_persistence: false,
                 cook_worker: true,
+                system_prompt: None,
             };
             let (tx, mut rx) = broadcast::channel::<String>(32);
             let inv = invoke_driver_with_options_streaming(
@@ -3456,6 +3789,7 @@ mod tests {
             let sleep_drv = DriverConfig::Cli {
                 cmd: vec![sleep_script.to_string_lossy().to_string()],
                 stdin_prompt: true,
+                model_family: None,
             };
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let started = Instant::now();
@@ -3564,6 +3898,7 @@ mod tests {
             effort: Some(EffortLevel::High),
             no_session_persistence: false,
             cook_worker: true,
+            system_prompt: None,
         };
         let prep = prepare_cli_invocation(&cmd, true, &baked_opts, false).unwrap();
         assert!(
@@ -3743,6 +4078,7 @@ mod tests {
         let claude_cfg = DriverConfig::Cli {
             cmd: vec![claude_ok.to_string_lossy().to_string(), "-p".into()],
             stdin_prompt: true,
+            model_family: None,
         };
         let ref_opts = InvokeOptions {
             role: DriverRole::Referee,
@@ -3750,6 +4086,7 @@ mod tests {
             effort: Some(EffortLevel::High),
             no_session_persistence: true,
             cook_worker: false,
+            system_prompt: None,
         };
         let claude_ref_inv = invoke_driver_with_options_streaming(
             &claude_cfg,
@@ -3772,6 +4109,7 @@ mod tests {
             effort: Some(EffortLevel::Medium),
             no_session_persistence: false,
             cook_worker: true,
+            system_prompt: None,
         };
         let claude_dev_inv = invoke_driver_with_options_streaming(
             &claude_cfg,
@@ -3807,6 +4145,7 @@ mod tests {
                 "stream-json".into(),
             ],
             stdin_prompt: true,
+            model_family: None,
         };
         let agy_ref_opts = InvokeOptions {
             role: DriverRole::Referee,
@@ -3814,6 +4153,7 @@ mod tests {
             effort: Some(EffortLevel::High),
             no_session_persistence: true,
             cook_worker: false,
+            system_prompt: None,
         };
         let agy_ref_inv = invoke_driver_with_options_streaming(
             &agy_cfg,
@@ -3835,6 +4175,7 @@ mod tests {
             effort: Some(EffortLevel::Medium),
             no_session_persistence: false,
             cook_worker: true,
+            system_prompt: None,
         };
         let agy_dev_inv = invoke_driver_with_options_streaming(
             &agy_cfg,
@@ -3870,6 +4211,7 @@ mod tests {
             &DriverConfig::Cli {
                 cmd: vec![agy_quota.to_string_lossy().to_string()],
                 stdin_prompt: true,
+                model_family: None,
             },
             "test",
             tmp.path(),
@@ -3890,6 +4232,7 @@ mod tests {
             &DriverConfig::Cli {
                 cmd: vec![claude_err.to_string_lossy().to_string(), "-p".into()],
                 stdin_prompt: true,
+                model_family: None,
             },
             "test",
             tmp.path(),
@@ -3918,6 +4261,7 @@ mod tests {
             &DriverConfig::Cli {
                 cmd: vec![agy_hang.to_string_lossy().to_string()],
                 stdin_prompt: true,
+                model_family: None,
             },
             "test",
             tmp.path(),
@@ -3983,7 +4327,10 @@ mod tests {
     }
 
     fn emitted_flags_for(cfg: &DriverConfig, role: DriverRole, model: &str) -> Vec<String> {
-        let DriverConfig::Cli { cmd, stdin_prompt } = cfg else {
+        let DriverConfig::Cli {
+            cmd, stdin_prompt, ..
+        } = cfg
+        else {
             panic!("expected Cli driver");
         };
         let opts = InvokeOptions {
@@ -3992,6 +4339,7 @@ mod tests {
             effort: Some(EffortLevel::Medium),
             no_session_persistence: role == DriverRole::Referee,
             cook_worker: role == DriverRole::Dev,
+            system_prompt: None,
         };
         let prep = prepare_cli_invocation(cmd, *stdin_prompt, &opts, false).unwrap();
         prep.args
@@ -4252,6 +4600,7 @@ mod tests {
                     effort: Some(EffortLevel::Low),
                     no_session_persistence: true,
                     cook_worker: false,
+                    system_prompt: None,
                 };
                 let ref_inv = invoke_driver_with_options_streaming(
                     cfg,
@@ -4286,6 +4635,7 @@ mod tests {
                     effort: Some(EffortLevel::Low),
                     no_session_persistence: false,
                     cook_worker: true,
+                    system_prompt: None,
                 };
                 let dev_inv = invoke_driver_with_options_streaming(
                     cfg,
@@ -4368,6 +4718,7 @@ mod tests {
                     effort: Some(EffortLevel::Low),
                     no_session_persistence: true,
                     cook_worker: false,
+                    system_prompt: None,
                 };
                 let ref_inv = invoke_driver_with_options_streaming(
                     cfg,
@@ -4410,6 +4761,7 @@ mod tests {
                     effort: Some(EffortLevel::Low),
                     no_session_persistence: false,
                     cook_worker: true,
+                    system_prompt: None,
                 };
                 let dev_inv = invoke_driver_with_options_streaming(
                     cfg,
@@ -4457,6 +4809,195 @@ mod tests {
         assert!(
             ran > 0,
             "no live CLI canary ran (neither `claude` nor `agy` was runnable/authenticated)"
+        );
+    }
+
+    #[test]
+    fn infer_model_family_handles_overrides_prefixes_aliases_boundaries_and_ambiguous_drivers() {
+        let def = DriversFile::default();
+        // Built-in single-family CLIs and OpenAI-compat endpoints
+        assert_eq!(
+            infer_model_family(None, def.drivers.get("claude-code")).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            infer_model_family(None, def.drivers.get("codex-cli")).as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            infer_model_family(None, def.drivers.get("gemini-cli")).as_deref(),
+            Some("google")
+        );
+        assert_eq!(
+            infer_model_family(None, def.drivers.get("gemini-api")).as_deref(),
+            Some("google")
+        );
+        assert_eq!(
+            infer_model_family(None, def.drivers.get("ollama-local")).as_deref(),
+            Some("qwen")
+        );
+        // Unpinned multi-vendor `agy-cli` MUST return None (never invent "agy")
+        assert_eq!(infer_model_family(None, def.drivers.get("agy-cli")), None);
+        // Pinned model on `agy-cli` resolves to its true underlying family
+        assert_eq!(
+            infer_model_family(Some("claude-sonnet-4-6"), def.drivers.get("agy-cli")).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            infer_model_family(Some("gemini-3.1-pro-high"), def.drivers.get("agy-cli")).as_deref(),
+            Some("google")
+        );
+
+        // Provider prefixes and Claude aliases
+        assert_eq!(
+            infer_model_family(Some("anthropic/claude-opus-4-6"), None).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            infer_model_family(Some("openai/o3-mini"), None).as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            infer_model_family(Some("x-ai/grok-4"), None).as_deref(),
+            Some("xai")
+        );
+        assert_eq!(
+            infer_model_family(Some("opus"), None).as_deref(),
+            Some("anthropic")
+        );
+
+        // Token-boundary guard on o1/o3/o4: olmo3, zero3, pro3, apollo1 must NOT match OpenAI!
+        for tricky in ["olmo3-7b", "zero3", "pro3-math", "apollo1-instruct"] {
+            assert_eq!(
+                infer_model_family(Some(tricky), None),
+                None,
+                "`{tricky}` must not falsely match OpenAI o1/o3/o4"
+            );
+        }
+        for valid_o in ["o1", "o3", "o3-mini", "o4-mini", "o3.2"] {
+            assert_eq!(
+                infer_model_family(Some(valid_o), None).as_deref(),
+                Some("openai")
+            );
+        }
+
+        // CLI pinned `--model` flag and explicit `model_family` override
+        let pinned_cli = DriverConfig::Cli {
+            cmd: vec!["agy".into(), "--model".into(), "claude-opus-4-6".into()],
+            stdin_prompt: true,
+            model_family: None,
+        };
+        assert_eq!(
+            infer_model_family(None, Some(&pinned_cli)).as_deref(),
+            Some("anthropic")
+        );
+        let overridden_cli = DriverConfig::Cli {
+            cmd: vec!["my-proxy".into()],
+            stdin_prompt: true,
+            model_family: Some("DeepSeek".into()),
+        };
+        assert_eq!(
+            infer_model_family(Some("gpt-5"), Some(&overridden_cli)).as_deref(),
+            Some("deepseek")
+        );
+        assert_eq!(
+            resolve_record_model_family(Some("google"), Some("claude-code"), None, &def).as_deref(),
+            Some("google")
+        );
+        assert_eq!(
+            resolve_record_model_family(None, Some("codex-cli"), None, &def).as_deref(),
+            Some("openai")
+        );
+    }
+
+    #[test]
+    fn invoke_options_system_prompt_overrides_referee_default_and_respects_dev_none() {
+        let claude_cmd = vec!["claude".into(), "-p".into()];
+        let ms_opts = InvokeOptions {
+            role: DriverRole::Referee,
+            system_prompt: Some(crate::manuscript::MANUSCRIPT_SYSTEM_PROMPT.into()),
+            ..Default::default()
+        };
+        let prep_ms = prepare_cli_invocation(&claude_cmd, true, &ms_opts, false).unwrap();
+        assert!(prep_ms.args.windows(2).any(|w| {
+            w[0] == "--system-prompt" && w[1].contains("autocrank-manuscript-verdict")
+        }));
+        assert!(
+            !prep_ms
+                .args
+                .iter()
+                .any(|a| a.contains("autocrank-verdict` block"))
+        );
+        assert!(
+            prep_ms
+                .policy_flags
+                .contains(&"custom_system_prompt".to_string())
+        );
+
+        // Dev with system_prompt: None must NOT pass --system-prompt
+        let dev_none = InvokeOptions {
+            role: DriverRole::Dev,
+            ..Default::default()
+        };
+        let prep_dev = prepare_cli_invocation(&claude_cmd, true, &dev_none, false).unwrap();
+        assert!(!prep_dev.args.contains(&"--system-prompt".to_string()));
+
+        // Non-claude CLI echoes stdin verbatim when system_prompt is None, and prepends
+        // `[System instructions]` ONLY when explicitly set.
+        let dir = tempfile::tempdir().unwrap();
+        let echo = dir.path().join("echo_stdin.sh");
+        fs::write(&echo, "#!/bin/sh\ncat\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&echo).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&echo, perms).unwrap();
+        }
+        let drv = DriverConfig::Cli {
+            cmd: vec![echo.to_string_lossy().to_string()],
+            stdin_prompt: true,
+            model_family: None,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let plain = rt
+            .block_on(invoke_driver_with_options_streaming(
+                &drv,
+                "BODY_ONLY",
+                dir.path(),
+                &InvokeOptions {
+                    role: DriverRole::Referee,
+                    ..Default::default()
+                },
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(plain.text, "BODY_ONLY");
+
+        let custom = rt
+            .block_on(invoke_driver_with_options_streaming(
+                &drv,
+                "BODY_ONLY",
+                dir.path(),
+                &InvokeOptions {
+                    role: DriverRole::Referee,
+                    system_prompt: Some("CUSTOM_SYS".into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            ))
+            .unwrap();
+        assert!(
+            custom
+                .text
+                .starts_with("[System instructions]\nCUSTOM_SYS\n\nBODY_ONLY")
+        );
+        assert!(
+            custom
+                .policy_flags
+                .contains(&"custom_system_prompt".to_string())
         );
     }
 }

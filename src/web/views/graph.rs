@@ -1353,6 +1353,8 @@ pub fn render_graph_page(
         }
         let def_ref = default_ref_driver.as_deref().unwrap_or("");
         let mut ref_opts_sw = String::new();
+        let mut so_opts_sw =
+            String::from(r#"<option value="" selected>Disabled (primary referee only)</option>"#);
         for (name, cfg) in &runnable {
             let sel = if *name == def_ref { " selected" } else { "" };
             let kind_lbl = match cfg {
@@ -1362,6 +1364,10 @@ pub fn render_graph_page(
             };
             ref_opts_sw.push_str(&format!(
                 r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
+                n = escape_html(name)
+            ));
+            so_opts_sw.push_str(&format!(
+                r#"<option value="{n}">{n} ({kind_lbl})</option>"#,
                 n = escape_html(name)
             ));
         }
@@ -1439,6 +1445,20 @@ pub fn render_graph_page(
       </label>
       <label class="settings-field">Concurrency (1&ndash;4)
         <input type="number" id="cb-swarm-conc" value="3" min="1" max="4" />
+      </label>
+    </div>
+    <label class="settings-field">Second opinion on retries (cards with prior GAP/FAIL)
+      <select id="cb-swarm-so">{so_opts_sw}</select>
+    </label>
+    <div id="cb-swarm-so-extra" class="cb-swarm-grid" hidden>
+      <div class="settings-field">
+        <label for="cb-swarm-so-model">Second-opinion model</label>
+        <select id="cb-swarm-so-model"><option value="">(driver default)</option></select>
+        <input type="text" id="cb-swarm-so-model-custom" placeholder="Exact model slug&hellip;" hidden />
+        <div id="cb-swarm-so-meta" class="cb-swarm-model-meta"></div>
+      </div>
+      <label class="settings-field">Second-opinion effort
+        <select id="cb-swarm-so-eff">{ref_eff_opts}</select>
       </label>
     </div>
     <label class="sync-opt small"><input type="checkbox" id="cb-swarm-autoland" checked /><span>Auto-land clean referee passes into main branch</span></label>
@@ -3187,6 +3207,12 @@ pub fn render_graph_page(
   var swarmRefMeta = document.getElementById("cb-swarm-ref-meta");
   var swarmDevEffSel = document.getElementById("cb-swarm-dev-eff");
   var swarmRefEffSel = document.getElementById("cb-swarm-ref-eff");
+  var swarmSoSel = document.getElementById("cb-swarm-so");
+  var swarmSoExtra = document.getElementById("cb-swarm-so-extra");
+  var swarmSoModelSel = document.getElementById("cb-swarm-so-model");
+  var swarmSoModelCustom = document.getElementById("cb-swarm-so-model-custom");
+  var swarmSoMeta = document.getElementById("cb-swarm-so-meta");
+  var swarmSoEffSel = document.getElementById("cb-swarm-so-eff");
   var swarmPreflightData = null;
   var swarmPreflightLoading = false;
   var swarmDrawer = document.getElementById("cb-swarm-drawer");
@@ -3444,12 +3470,39 @@ pub fn render_graph_page(
     return null;
   }}
 
+  function getSwarmRoleEls(role) {{
+    if (role === "dev") {{
+      return {{ label: "Dev", drvSel: swarmDevSel, modSel: swarmDevModelSel, customEl: swarmDevModelCustom, metaEl: swarmDevMeta, effSel: swarmDevEffSel }};
+    }}
+    if (role === "so") {{
+      return {{ label: "Second opinion", drvSel: swarmSoSel, modSel: swarmSoModelSel, customEl: swarmSoModelCustom, metaEl: swarmSoMeta, effSel: swarmSoEffSel }};
+    }}
+    return {{ label: "Referee", drvSel: swarmRefSel, modSel: swarmRefModelSel, customEl: swarmRefModelCustom, metaEl: swarmRefMeta, effSel: swarmRefEffSel }};
+  }}
+
+  function resolveSelectedModelFamily(role) {{
+    var els = getSwarmRoleEls(role);
+    if (!els.drvSel || !els.drvSel.value) return null;
+    var drv = findSwarmDriver(els.drvSel.value);
+    if (!drv) return null;
+    var selModelId = getSelectedModelValue(els.modSel, els.customEl);
+    var modelObj = findDriverModel(drv, selModelId);
+    if (modelObj && modelObj.model_family) return modelObj.model_family;
+    return drv.model_family || null;
+  }}
+
   function populateSwarmModelsForRole(role) {{
-    var drvSel = role === "dev" ? swarmDevSel : swarmRefSel;
-    var modSel = role === "dev" ? swarmDevModelSel : swarmRefModelSel;
-    var customEl = role === "dev" ? swarmDevModelCustom : swarmRefModelCustom;
+    var els = getSwarmRoleEls(role);
+    var drvSel = els.drvSel;
+    var modSel = els.modSel;
+    var customEl = els.customEl;
     if (!drvSel || !modSel) return;
     var drvName = drvSel.value;
+    if (!drvName) {{
+      modSel.innerHTML = '<option value="">(driver default)</option>';
+      if (customEl) {{ customEl.value = ""; customEl.hidden = true; }}
+      return;
+    }}
     var drv = findSwarmDriver(drvName);
     var prevVal = modSel.value;
     var savedVal = "";
@@ -3496,13 +3549,19 @@ pub fn render_graph_page(
   }}
 
   function renderRoleModelMeta(role) {{
-    var drvSel = role === "dev" ? swarmDevSel : swarmRefSel;
-    var modSel = role === "dev" ? swarmDevModelSel : swarmRefModelSel;
-    var customEl = role === "dev" ? swarmDevModelCustom : swarmRefModelCustom;
-    var metaEl = role === "dev" ? swarmDevMeta : swarmRefMeta;
-    var effSel = role === "dev" ? swarmDevEffSel : swarmRefEffSel;
+    var els = getSwarmRoleEls(role);
+    var drvSel = els.drvSel;
+    var modSel = els.modSel;
+    var customEl = els.customEl;
+    var metaEl = els.metaEl;
+    var effSel = els.effSel;
+    var roleLbl = els.label;
     if (!drvSel || !metaEl) return [];
 
+    if (!drvSel.value) {{
+      metaEl.innerHTML = "";
+      return [];
+    }}
     var drv = findSwarmDriver(drvSel.value);
     var selModelId = getSelectedModelValue(modSel, customEl);
     var modelObj = findDriverModel(drv, selModelId);
@@ -3513,13 +3572,14 @@ pub fn render_graph_page(
     var lines = [];
     var authTone = (!drv.runnable || !drv.auth_ok) ? "err" : "ok";
     lines.push({{ tone: authTone, text: drv.auth_status || (drv.runnable ? "Ready" : "Unavailable") }});
-    if (!drv.runnable) blockers.push((role === "dev" ? "Dev" : "Referee") + " driver `" + drv.name + "` is not runnable: " + drv.auth_status);
-    else if (!drv.auth_ok) blockers.push((role === "dev" ? "Dev" : "Referee") + " driver `" + drv.name + "` auth failed: " + drv.auth_status);
+    if (!drv.runnable) blockers.push(roleLbl + " driver `" + drv.name + "` is not runnable: " + drv.auth_status);
+    else if (!drv.auth_ok) blockers.push(roleLbl + " driver `" + drv.name + "` auth failed: " + drv.auth_status);
 
     if (drv.billing_note) lines.push({{ tone: "warn", text: drv.billing_note }});
 
     if (modelObj) {{
       var info = [];
+      if (modelObj.model_family) info.push("family: " + modelObj.model_family);
       if (modelObj.source) info.push(modelObj.source);
       if (modelObj.tier_note) info.push(modelObj.tier_note);
       if (info.length) lines.push({{ tone: "muted", text: info.join(" · ") }});
@@ -3531,11 +3591,11 @@ pub fn render_graph_page(
       }}
       if (modelObj.cooldown) {{
         lines.push({{ tone: "err", text: modelObj.cooldown }});
-        blockers.push((role === "dev" ? "Dev" : "Referee") + " model `" + modelObj.id + "`: " + modelObj.cooldown);
+        blockers.push(roleLbl + " model `" + modelObj.id + "`: " + modelObj.cooldown);
       }}
     }} else if (!selModelId && drv.default_cooldown) {{
       lines.push({{ tone: "err", text: "Default model: " + drv.default_cooldown }});
-      blockers.push((role === "dev" ? "Dev" : "Referee") + " driver `" + drv.name + "` default model: " + drv.default_cooldown);
+      blockers.push(roleLbl + " driver `" + drv.name + "` default model: " + drv.default_cooldown);
     }} else if (selModelId) {{
       lines.push({{ tone: "muted", text: "Custom slug: " + selModelId }});
     }}
@@ -3617,11 +3677,25 @@ pub fn render_graph_page(
       }}
     }}
 
+    var soActive = !!(swarmSoSel && swarmSoSel.value);
+    if (swarmSoExtra) swarmSoExtra.hidden = !soActive;
+
     var devBlockers = renderRoleModelMeta("dev");
     var refBlockers = renderRoleModelMeta("ref");
-    devBlockers.concat(refBlockers).forEach(function (msg) {{
+    var soBlockers = soActive ? renderRoleModelMeta("so") : [];
+    devBlockers.concat(refBlockers, soBlockers).forEach(function (msg) {{
       blockers.push({{ message: msg, fix_hint: "Pick another model/driver, or click Clear cooldowns after resolving." }});
     }});
+    if (soActive) {{
+      var refFam = resolveSelectedModelFamily("ref");
+      var soFam = resolveSelectedModelFamily("so");
+      if (refFam && soFam && refFam === soFam) {{
+        warnings.push({{
+          message: "Second opinion resolves to the same model family (" + soFam + ") as the primary referee.",
+          fix_hint: "Choose a different model family for independent cross-family retry verification."
+        }});
+      }}
+    }}
 
     if (swarmClearCdBtn) swarmClearCdBtn.hidden = !swarmPreflightData.has_cooldowns;
 
@@ -3701,6 +3775,7 @@ pub fn render_graph_page(
         swarmPreflightData = data;
         populateSwarmModelsForRole("dev");
         populateSwarmModelsForRole("ref");
+        populateSwarmModelsForRole("so");
         evaluateSwarmPreflightUI();
       }})
       .catch(function () {{
@@ -3812,6 +3887,25 @@ pub fn render_graph_page(
     }}
     if (swarmDevModelCustom) swarmDevModelCustom.addEventListener("input", evaluateSwarmPreflightUI);
     if (swarmRefModelCustom) swarmRefModelCustom.addEventListener("input", evaluateSwarmPreflightUI);
+    if (swarmSoSel) {{
+      swarmSoSel.addEventListener("change", function () {{
+        if (swarmSoModelSel) swarmSoModelSel.value = "";
+        populateSwarmModelsForRole("so");
+        evaluateSwarmPreflightUI();
+      }});
+    }}
+    if (swarmSoModelSel) {{
+      swarmSoModelSel.addEventListener("change", function () {{
+        if (swarmSoModelCustom) swarmSoModelCustom.hidden = (swarmSoModelSel.value !== "__custom__");
+        try {{
+          if (swarmSoSel && swarmSoSel.value && swarmSoModelSel.value !== "__custom__") {{
+            localStorage.setItem("autocrank_swarm_model:so:" + swarmSoSel.value, swarmSoModelSel.value);
+          }}
+        }} catch (e) {{}}
+        evaluateSwarmPreflightUI();
+      }});
+    }}
+    if (swarmSoModelCustom) swarmSoModelCustom.addEventListener("input", evaluateSwarmPreflightUI);
     if (swarmForm) {{
       swarmForm.addEventListener("change", function (ev) {{
         if (ev.target && ev.target.name === "swarm_target") evaluateSwarmPreflightUI();
@@ -3833,6 +3927,9 @@ pub fn render_graph_page(
       if (swarmLaunchBtn) {{ swarmLaunchBtn.disabled = true; swarmLaunchBtn.textContent = "Launching…"; }}
       var devModelVal = getSelectedModelValue(swarmDevModelSel, swarmDevModelCustom);
       var refModelVal = getSelectedModelValue(swarmRefModelSel, swarmRefModelCustom);
+      var soDrvVal = (swarmSoSel && swarmSoSel.value) ? swarmSoSel.value : null;
+      var soModelVal = soDrvVal ? getSelectedModelValue(swarmSoModelSel, swarmSoModelCustom) : null;
+      var soEffVal = (soDrvVal && swarmSoEffSel) ? swarmSoEffSel.value : null;
       var payload = {{
         targets: checked,
         dev_driver: swarmDevSel.value,
@@ -3841,6 +3938,9 @@ pub fn render_graph_page(
         referee_model: refModelVal,
         dev_effort: swarmDevEffSel.value,
         referee_effort: swarmRefEffSel.value,
+        second_opinion_driver: soDrvVal,
+        second_opinion_model: soModelVal,
+        second_opinion_effort: soEffVal,
         max_steps: parseInt(document.getElementById("cb-swarm-steps").value, 10) || 3,
         concurrency: parseInt(document.getElementById("cb-swarm-conc").value, 10) || 3,
         auto_land: !!document.getElementById("cb-swarm-autoland").checked,

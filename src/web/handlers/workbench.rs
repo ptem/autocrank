@@ -858,7 +858,7 @@ pub async fn run_referee_handler(
             cancel_rx: None,
             evidence_lock: Some(&state_bg.evidence_lock),
         };
-        let ref_res = execute_prepared_referee_pass(prepared, &exec_opts).await;
+        let ref_res = execute_prepared_referee_pass(&prepared, &exec_opts).await;
         drop(ref_tx);
         let _ = stream_pump.await;
         match ref_res {

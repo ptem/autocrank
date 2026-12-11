@@ -288,6 +288,16 @@ enum Commands {
         /// Reasoning effort for referee steps: low | medium | high | max
         #[arg(long)]
         referee_effort: Option<String>,
+        /// Optional independent second-opinion referee driver run automatically when primary
+        /// returns PASS on a card with prior GAP/FAIL attempts
+        #[arg(long)]
+        second_opinion_driver: Option<String>,
+        /// Optional model override for second-opinion referee steps
+        #[arg(long)]
+        second_opinion_model: Option<String>,
+        /// Reasoning effort for second-opinion referee steps: low | medium | high | max
+        #[arg(long)]
+        second_opinion_effort: Option<String>,
         /// Grant one-time workspace consent for unattended worker tool permissions (saved to .autocrank/local.toml)
         #[arg(long)]
         allow_unattended: bool,
@@ -1223,7 +1233,7 @@ async fn main() -> Result<()> {
                     evidence_lock: None,
                 };
                 let RefereeExecResult::Completed(out) =
-                    execute_prepared_referee_pass(prepared, &exec_opts).await?
+                    execute_prepared_referee_pass(&prepared, &exec_opts).await?
                 else {
                     unreachable!("CLI referee run has no cancellation channel");
                 };
@@ -1716,6 +1726,9 @@ async fn main() -> Result<()> {
             referee_model,
             dev_effort,
             referee_effort,
+            second_opinion_driver,
+            second_opinion_model,
+            second_opinion_effort,
             allow_unattended,
         } => {
             let root = resolve_root(cli.root)?;
@@ -1776,6 +1789,12 @@ async fn main() -> Result<()> {
                 })?,
                 None => eff.default_referee_effort,
             };
+            let so_eff = match second_opinion_effort.as_deref() {
+                Some(raw) => Some(EffortLevel::parse(raw).ok_or_else(|| {
+                    anyhow!("invalid `--second-opinion-effort` value `{raw}` (expected low | medium | high | max)")
+                })?),
+                None => None,
+            };
             let branch = run_cook(
                 &root,
                 CookOptions {
@@ -1789,6 +1808,9 @@ async fn main() -> Result<()> {
                     referee_model,
                     dev_effort: dev_eff,
                     referee_effort: ref_eff,
+                    second_opinion_driver,
+                    second_opinion_model,
+                    second_opinion_effort: so_eff,
                 },
                 None,
             )

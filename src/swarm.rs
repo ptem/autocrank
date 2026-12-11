@@ -41,6 +41,9 @@ pub struct SwarmConfig {
     pub referee_model: Option<String>,
     pub dev_effort: EffortLevel,
     pub referee_effort: EffortLevel,
+    pub second_opinion_driver: Option<String>,
+    pub second_opinion_model: Option<String>,
+    pub second_opinion_effort: Option<EffortLevel>,
     pub max_steps_per_card: usize,
     pub step_timeout_secs: u64,
     pub concurrency: usize,
@@ -1159,6 +1162,12 @@ impl SwarmManager {
         }
     }
 
+    pub fn invalidate_catalog(&self) {
+        if let Ok(mut guard) = self.catalog_cache.lock() {
+            *guard = None;
+        }
+    }
+
     pub fn record_provider_cooldown(
         &self,
         driver: &str,
@@ -1378,12 +1387,45 @@ impl SwarmManager {
                 cfg.referee_driver
             );
         }
+        let so_driver_norm = cfg
+            .second_opinion_driver
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let so_model_norm = cfg
+            .second_opinion_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if so_driver_norm.is_none()
+            && (so_model_norm.is_some() || cfg.second_opinion_effort.is_some())
+        {
+            bail!("Second-opinion model or effort requires selecting a second-opinion driver.");
+        }
+        let so_drv_opt: Option<(&str, &DriverConfig)> = if let Some(so_name) = so_driver_norm {
+            let so_drv = drivers
+                .drivers
+                .get(so_name)
+                .ok_or_else(|| anyhow!("Unknown second-opinion driver `{so_name}`"))?;
+            if !is_driver_runnable(so_drv) {
+                bail!(
+                    "Swarm second-opinion driver `{so_name}` is not runnable in this environment (binary missing from PATH, API key unset, or local endpoint unreachable)."
+                );
+            }
+            Some((so_name, so_drv))
+        } else {
+            None
+        };
         let anthropic_key_set =
             std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
-        for (role_lbl, drv_name, drv_cfg) in [
-            ("dev", &cfg.dev_driver, dev_drv),
-            ("referee", &cfg.referee_driver, ref_drv),
-        ] {
+        let mut auth_checks: Vec<(&str, &str, &DriverConfig)> = vec![
+            ("dev", cfg.dev_driver.as_str(), dev_drv),
+            ("referee", cfg.referee_driver.as_str(), ref_drv),
+        ];
+        if let Some((so_name, so_drv)) = so_drv_opt {
+            auth_checks.push(("second-opinion", so_name, so_drv));
+        }
+        for (role_lbl, drv_name, drv_cfg) in auth_checks {
             if let DriverConfig::Cli { cmd, .. } = drv_cfg
                 && let Some(bin) = cmd.first()
                 && !anthropic_key_set
@@ -1408,6 +1450,14 @@ impl SwarmManager {
                 "Referee driver `{}` ({}) is in provider cooldown: {cd}. Choose another model/driver or click Re-check after resolving.",
                 cfg.referee_driver,
                 cfg.referee_model.as_deref().unwrap_or("default model")
+            );
+        }
+        if let Some(so_name) = so_driver_norm
+            && let Some(cd) = self.matching_cooldown(so_name, so_model_norm)
+        {
+            bail!(
+                "Second-opinion driver `{so_name}` ({}) is in provider cooldown: {cd}. Choose another model/driver or click Re-check after resolving.",
+                so_model_norm.unwrap_or("default model")
             );
         }
 
@@ -1646,6 +1696,9 @@ impl SwarmManager {
                         referee_model: cfg_c.referee_model.clone(),
                         dev_effort: cfg_c.dev_effort,
                         referee_effort: cfg_c.referee_effort,
+                        second_opinion_driver: cfg_c.second_opinion_driver.clone(),
+                        second_opinion_model: cfg_c.second_opinion_model.clone(),
+                        second_opinion_effort: cfg_c.second_opinion_effort,
                     };
 
                     mgr_c.update_card(&run_id_c, &thread, &card, |c| {
@@ -1815,7 +1868,11 @@ impl SwarmManager {
                                 c.push_log(format!("[swarm] [error] {err_raw}"));
                             });
                             if classified.kind.is_provider_wide() {
-                                let (drv_name, drv_model) = if failed_during_referee {
+                                let (drv_name, drv_model): (&str, Option<&str>) = if let Some(dse) =
+                                    e.downcast_ref::<crate::cook::DriverStepError>()
+                                {
+                                    (dse.driver.as_str(), dse.model.as_deref())
+                                } else if failed_during_referee {
                                     (&cfg_c.referee_driver, cfg_c.referee_model.as_deref())
                                 } else {
                                     (&cfg_c.dev_driver, cfg_c.dev_model.as_deref())
@@ -2660,6 +2717,9 @@ EOF
                     referee_model: None,
                     dev_effort: EffortLevel::Low,
                     referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
                     max_steps_per_card: 2,
                     step_timeout_secs: 30,
                     concurrency: 2,
@@ -2802,6 +2862,9 @@ EOF
                     referee_model: None,
                     dev_effort: EffortLevel::Low,
                     referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
                     max_steps_per_card: 2,
                     step_timeout_secs: 30,
                     concurrency: 1,
@@ -3028,6 +3091,9 @@ EOF
                     referee_model: None,
                     dev_effort: EffortLevel::High,
                     referee_effort: EffortLevel::High,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
                     max_steps_per_card: 1,
                     step_timeout_secs: 60,
                     concurrency: 1,
@@ -3066,6 +3132,9 @@ EOF
                 referee_model: None,
                 dev_effort: EffortLevel::High,
                 referee_effort: EffortLevel::High,
+                second_opinion_driver: None,
+                second_opinion_model: None,
+                second_opinion_effort: None,
                 max_steps_per_card: 1,
                 step_timeout_secs: 60,
                 concurrency: 1,
@@ -3211,6 +3280,9 @@ EOF
                     referee_model: None,
                     dev_effort: EffortLevel::Low,
                     referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
                     max_steps_per_card: 1,
                     step_timeout_secs: 30,
                     concurrency: 1,
@@ -3246,6 +3318,9 @@ EOF
                     referee_model: None,
                     dev_effort: EffortLevel::Low,
                     referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
                     max_steps_per_card: 1,
                     step_timeout_secs: 30,
                     concurrency: 1,
@@ -3422,6 +3497,9 @@ EOF
                     referee_model: None,
                     dev_effort: EffortLevel::Medium,
                     referee_effort: EffortLevel::High,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
                     auto_land: true,
                 },
             )
@@ -3564,5 +3642,121 @@ EOF
             merged.referee.as_ref().unwrap().verdict,
             RefereeVerdict::Pass
         );
+    }
+
+    #[tokio::test]
+    async fn swarm_second_opinion_cooldown_attributes_to_second_opinion_not_primary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Target\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ gives $n^2 \\ge n$.\n",
+        )
+        .unwrap();
+        let ws0 = Workspace::load(root).unwrap();
+        let h0 = evaluate_workspace(&ws0)
+            .card("t1", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        let mut ev = EvidenceFile::default();
+        ev.record_referee_pass(RefereeRecord {
+            verdict: RefereeVerdict::Gap,
+            claim_hash: h0,
+            reviewer: "driver:mock-ref".into(),
+            driver: Some("mock-ref".into()),
+            model: None,
+            model_family: Some("anthropic".into()),
+            effort: None,
+            notes: "Gaps: prior gap.".into(),
+            recorded_at: Utc::now() - chrono::Duration::seconds(30),
+            check_file_hashes: BTreeMap::new(),
+        });
+        ws0.save_evidence("t1", "c1", &ev).unwrap();
+
+        let dev_sh = root.join("dev.sh");
+        let ref_sh = root.join("ref.sh");
+        let so_429 = root.join("so429.sh");
+        let write_exe = |p: &Path, body: &str| {
+            std::fs::write(p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(p, perms).unwrap();
+            }
+        };
+        write_exe(
+            &dev_sh,
+            "#!/bin/sh\ncat >/dev/null\nprintf '\\nFixed proof line.\\n' >> threads/t1/cards/c1.md\n",
+        );
+        write_exe(
+            &ref_sh,
+            "#!/bin/sh\ncat >/dev/null\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: N/A\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Clean.\\n'\n",
+        );
+        write_exe(
+            &so_429,
+            "#!/bin/sh\ncat >/dev/null\necho 'HTTP 429 rate limit exceeded: quota exhausted' >&2\nexit 1\n",
+        );
+        std::fs::write(
+            root.join("drivers.toml"),
+            format!(
+                "[drivers.mock-dev]\nkind = \"cli\"\ncmd = [\"{}\"]\n\n[drivers.mock-ref]\nkind = \"cli\"\ncmd = [\"{}\"]\n\n[drivers.mock-so]\nkind = \"cli\"\ncmd = [\"{}\"]\n",
+                dev_sh.display(),
+                ref_sh.display(),
+                so_429.display(),
+            ),
+        )
+        .unwrap();
+        git_init_commit(root).await;
+
+        let mgr = Arc::new(SwarmManager::new());
+        let lock = Arc::new(AsyncMutex::new(()));
+        let cfg = SwarmConfig {
+            targets: vec![SwarmTarget {
+                thread: "t1".into(),
+                card: "c1".into(),
+            }],
+            dev_driver: "mock-dev".into(),
+            referee_driver: "mock-ref".into(),
+            dev_model: None,
+            referee_model: None,
+            dev_effort: EffortLevel::High,
+            referee_effort: EffortLevel::High,
+            second_opinion_driver: Some("mock-so".into()),
+            second_opinion_model: None,
+            second_opinion_effort: None,
+            max_steps_per_card: 1,
+            step_timeout_secs: 30,
+            concurrency: 1,
+            auto_land: true,
+        };
+        mgr.start_wave(root.to_path_buf(), lock.clone(), cfg.clone())
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if let Some(s) = mgr.snapshot()
+                && !s.active
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            mgr.matching_cooldown("mock-so", None).is_some(),
+            "cooldown must be attributed to failing second-opinion driver `mock-so`"
+        );
+        assert!(
+            mgr.matching_cooldown("mock-ref", None).is_none(),
+            "primary referee `mock-ref` must NOT be cooled down when second opinion fails"
+        );
+        // Next launch with cooled-down `mock-so` must fail at preflight.
+        let err = mgr
+            .start_wave(root.to_path_buf(), lock, cfg)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Second-opinion driver `mock-so`"));
     }
 }

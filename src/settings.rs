@@ -723,6 +723,7 @@ pub fn remove_driver_in_scope(ws_root: &Path, scope: SettingsScope, name: &str) 
 pub struct DriverProbe {
     pub name: String,
     pub kind_label: &'static str,
+    pub model_family: Option<String>,
     pub target_summary: String,
     pub status_label: String,
     pub status_tone: &'static str,  // "success" | "warning" | "muted"
@@ -801,10 +802,12 @@ pub fn inspect_drivers(ws_root: &Path) -> Vec<DriverProbe> {
                     ("openai_compat", target, st, tone)
                 }
             };
+            let model_family = crate::drivers::infer_model_family(None, Some(&cfg));
             DriverProbe {
                 source_scope: scopes.get(&name).copied().unwrap_or("built-in"),
                 name,
                 kind_label,
+                model_family,
                 target_summary,
                 status_label,
                 status_tone,

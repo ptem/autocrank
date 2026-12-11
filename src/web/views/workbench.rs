@@ -10,6 +10,7 @@ use crate::merkle::{
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::workspace::{ThreadData, Workspace};
+use std::collections::BTreeSet;
 
 #[derive(serde::Serialize)]
 pub struct ClaimPanes {
@@ -997,6 +998,76 @@ pub fn render_claim_panes(
         ref_html.push_str(&format!(r#"<div class="small muted">{msg}</div>"#));
     }
 
+    if doc.frontmatter.kind == CardKind::Claim
+        && let Some(e) = ev
+    {
+        let hist = e.effective_referee_history();
+        let attempt_count = hist.len();
+        if attempt_count > 0 {
+            let prior_rejections = hist
+                .iter()
+                .filter(|h| matches!(h.verdict, RefereeVerdict::Gap | RefereeVerdict::Fail))
+                .count();
+            let attempts_lbl = if attempt_count == 1 {
+                "1 blind audit".to_string()
+            } else {
+                format!("{attempt_count} blind audits")
+            };
+            let rej_suffix = if prior_rejections > 0 {
+                format!(" ({prior_rejections} prior GAP/FAIL)")
+            } else {
+                String::new()
+            };
+            let fam_html = if st.referee_current
+                && e.referee
+                    .as_ref()
+                    .is_some_and(|r| r.verdict == RefereeVerdict::Pass && !r.is_precheck())
+            {
+                let mut families = BTreeSet::new();
+                for p in e.all_referee_passes() {
+                    if p.is_precheck()
+                        || p.verdict != RefereeVerdict::Pass
+                        || !st.matches_receipt_hash(&p.claim_hash)
+                    {
+                        continue;
+                    }
+                    if let Some(fam) = crate::drivers::resolve_record_model_family(
+                        p.model_family.as_deref(),
+                        p.driver.as_deref(),
+                        p.model.as_deref(),
+                        drivers,
+                    ) {
+                        families.insert(fam);
+                    }
+                }
+                let fam_list = families.iter().cloned().collect::<Vec<_>>().join(", ");
+                if families.len() >= 2 {
+                    format!(
+                        r#" &middot; <span class="rr-status-inline success"><span class="rr-dot success"></span>cross-family ({})</span>"#,
+                        escape_html(&fam_list)
+                    )
+                } else if families.len() == 1 {
+                    let tone = if prior_rejections > 0 {
+                        "warning"
+                    } else {
+                        "muted"
+                    };
+                    format!(
+                        r#" &middot; <span class="rr-status-inline {tone}">single-family ({})</span>"#,
+                        escape_html(&fam_list)
+                    )
+                } else {
+                    r#" &middot; <span class="muted">family unknown</span>"#.to_string()
+                }
+            } else {
+                String::new()
+            };
+            ref_html.push_str(&format!(
+                r#"<div class="rr-subform small muted">Audit history: {attempts_lbl}{rej_suffix}{fam_html}</div>"#
+            ));
+        }
+    }
+
     if let Some(hs) = ev.and_then(|e| e.human_signoff.as_ref()) {
         let hs_label = if st.human_current && st.referee_gap_waived {
             format!(
@@ -1074,9 +1145,24 @@ pub fn render_claim_panes(
                     .and_then(|r| r.driver.as_deref())
                     .or(effective_ref_driver.as_deref())
                     .unwrap_or("");
+                let last_fam = ref_rec.and_then(|r| {
+                    crate::drivers::resolve_record_model_family(
+                        r.model_family.as_deref(),
+                        r.driver.as_deref(),
+                        r.model.as_deref(),
+                        drivers,
+                    )
+                });
                 let preferred_alt = runnable_for_so
                     .iter()
-                    .find(|(n, _)| *n != last_drv)
+                    .find(|(n, cfg)| {
+                        *n != last_drv
+                            && last_fam.as_deref().is_some_and(|lf| {
+                                crate::drivers::infer_model_family(None, Some(cfg))
+                                    .is_some_and(|f| f != lf)
+                            })
+                    })
+                    .or_else(|| runnable_for_so.iter().find(|(n, _)| *n != last_drv))
                     .map(|(n, _)| *n)
                     .unwrap_or(last_drv);
                 let mut so_opts = String::new();

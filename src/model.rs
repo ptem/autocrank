@@ -1141,7 +1141,6 @@ impl EvidenceFile {
 
     /// True if any non-precheck blind referee pass in this card's audit history (including
     /// legacy `referee` / `referee_passes` when `referee_history` is empty) returned `GAP` or `FAIL`.
-    #[cfg(test)]
     pub fn has_prior_non_precheck_rejection(&self) -> bool {
         self.effective_referee_history()
             .iter()

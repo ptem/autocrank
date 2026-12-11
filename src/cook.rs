@@ -1,6 +1,6 @@
 use crate::drivers::{
-    DriverConfig, DriverRole, InvokeOptions, invoke_driver_with_options_streaming,
-    is_driver_runnable, load_drivers,
+    DriverConfig, DriverRole, InvokeOptions, infer_model_family,
+    invoke_driver_with_options_streaming, is_driver_runnable, load_drivers,
 };
 use crate::merkle::{
     compute_card_statement_hash, compute_next_frontier, current_check_file_hashes,
@@ -8,9 +8,9 @@ use crate::merkle::{
 };
 use crate::model::*;
 use crate::referee::{
-    PromptRole, RefereeExecOptions, RefereeExecResult, RefereePrep,
+    PreparedRefereePass, PromptRole, RefereeExecOptions, RefereeExecResult, RefereePrep,
     append_cook_worker_instructions, compose_prompt, execute_prepared_referee_pass,
-    prepare_referee_pass,
+    prepare_referee_pass_with_diff_base,
 };
 use crate::runners::run_bound_check;
 use crate::workspace::{ThreadData, Workspace};
@@ -391,6 +391,40 @@ pub struct CookOptions {
     pub referee_model: Option<String>,
     pub dev_effort: EffortLevel,
     pub referee_effort: EffortLevel,
+    /// Optional independent second-opinion referee driver run automatically when primary
+    /// returns `PASS` on a card with >=1 prior non-precheck `GAP`/`FAIL` in `referee_history`.
+    pub second_opinion_driver: Option<String>,
+    pub second_opinion_model: Option<String>,
+    pub second_opinion_effort: Option<EffortLevel>,
+}
+
+/// Typed wrapper tagging driver invocation failures with the exact `(driver, model)` that failed,
+/// so Swarm provider cooldowns never misattribute a second-opinion failure to the primary referee.
+#[derive(Debug)]
+pub struct DriverStepError {
+    pub driver: String,
+    pub model: Option<String>,
+    pub source: anyhow::Error,
+}
+
+impl std::fmt::Display for DriverStepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for DriverStepError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn wrap_driver_err(driver: &str, model: Option<&str>, source: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(DriverStepError {
+        driver: driver.to_string(),
+        model: model.map(|s| s.to_string()),
+        source,
+    })
 }
 
 fn emit(tx: &Option<broadcast::Sender<String>>, msg: String) {
@@ -1016,6 +1050,53 @@ pub async fn run_cook_with_hooks(
             opts.referee_driver
         );
     }
+    let second_opinion_driver_norm = opts
+        .second_opinion_driver
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let second_opinion_model_norm = opts
+        .second_opinion_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if second_opinion_driver_norm.is_none()
+        && (second_opinion_model_norm.is_some() || opts.second_opinion_effort.is_some())
+    {
+        bail!("second_opinion_model / second_opinion_effort requires second_opinion_driver");
+    }
+    let second_opinion: Option<(String, DriverConfig)> = if let Some(so_name) =
+        second_opinion_driver_norm
+    {
+        let so_drv = drivers
+            .drivers
+            .get(&so_name)
+            .ok_or_else(|| anyhow!("unknown second-opinion driver `{so_name}`"))?
+            .clone();
+        if !is_driver_runnable(&so_drv) {
+            bail!(
+                "second-opinion driver `{so_name}` is not runnable in this environment (binary missing from PATH, API key unset, or local server unreachable)"
+            );
+        }
+        let ref_fam = infer_model_family(opts.referee_model.as_deref(), Some(&ref_drv));
+        let so_fam = infer_model_family(second_opinion_model_norm.as_deref(), Some(&so_drv));
+        if let (Some(rf), Some(sf)) = (ref_fam.as_deref(), so_fam.as_deref())
+            && rf == sf
+        {
+            emit(
+                &log_tx,
+                format!(
+                    "[warn] second-opinion driver `{so_name}` resolves to the same model family (`{rf}`) as primary referee `{}`; a cross-family driver is recommended.",
+                    opts.referee_driver
+                ),
+            );
+        }
+        Some((so_name, so_drv))
+    } else {
+        None
+    };
 
     // Preflight unattended worker consent and bound check runners before spawning worktrees
     if let Ok(ws_pre) = Workspace::load(ws_root) {
@@ -1118,6 +1199,7 @@ pub async fn run_cook_with_hooks(
     let step_dur = Duration::from_secs(opts.step_timeout_secs.max(30));
     let loop_res: Result<CookOutcome> = async {
     let mut seen_rejected_states: HashSet<(String, String, String)> = HashSet::new();
+    let mut last_refereed_sha: BTreeMap<String, String> = BTreeMap::new();
     let mut final_phase = CookPhase::Stopped;
     let mut summary = String::new();
     let mut steps_run = 0usize;
@@ -1185,6 +1267,14 @@ pub async fn run_cook_with_hooks(
         };
 
         let cur_state = eval.states[&target_claim].state;
+        if !last_refereed_sha.contains_key(&target_claim)
+            && thread
+                .evidence
+                .get(&target_claim)
+                .is_some_and(|ev| !ev.effective_referee_history().is_empty())
+        {
+            last_refereed_sha.insert(target_claim.clone(), base_sha.clone());
+        }
         if opts.claim.is_some()
             && matches!(
                 cur_state,
@@ -1239,6 +1329,7 @@ pub async fn run_cook_with_hooks(
                 effort: Some(opts.dev_effort),
                 no_session_persistence: false,
                 cook_worker: true,
+                system_prompt: None,
             };
             let inv = match timeout(
                 step_dur,
@@ -1260,7 +1351,13 @@ pub async fn run_cook_with_hooks(
                     summary = "Cancelled".into();
                     break;
                 }
-                Ok(Err(e)) => return Err(e),
+                Ok(Err(e)) => {
+                    return Err(wrap_driver_err(
+                        &opts.dev_driver,
+                        opts.dev_model.as_deref(),
+                        e,
+                    ));
+                }
                 Err(_) => bail!("falsify step timed out"),
             };
             for w in &inv.warnings {
@@ -1421,6 +1518,7 @@ pub async fn run_cook_with_hooks(
                 effort: Some(opts.dev_effort),
                 no_session_persistence: false,
                 cook_worker: true,
+                system_prompt: None,
             };
             let inv = match timeout(
                 step_dur,
@@ -1442,7 +1540,13 @@ pub async fn run_cook_with_hooks(
                     summary = "Cancelled".into();
                     break;
                 }
-                Ok(Err(e)) => return Err(e),
+                Ok(Err(e)) => {
+                    return Err(wrap_driver_err(
+                        &opts.dev_driver,
+                        opts.dev_model.as_deref(),
+                        e,
+                    ));
+                }
                 Err(_) => bail!("develop step timed out"),
             };
             for w in &inv.warnings {
@@ -1589,12 +1693,13 @@ pub async fn run_cook_with_hooks(
             &ws_ref.threads[&opts.thread],
             &ws_ref.threads[&opts.thread].claims[&target_claim],
         );
-        let prepared_ref = match prepare_referee_pass(
+        let prepared_ref: PreparedRefereePass = match prepare_referee_pass_with_diff_base(
             &ws_ref,
             &opts.thread,
             &target_claim,
             false,
             None,
+            last_refereed_sha.get(&target_claim).map(String::as_str),
         )
         .await?
         {
@@ -1678,19 +1783,26 @@ pub async fn run_cook_with_hooks(
             cancel_rx: cancel_rx.clone(),
             evidence_lock: None,
         };
-        let out = match execute_prepared_referee_pass(prepared_ref, &exec_opts).await? {
-            RefereeExecResult::Completed(o) => o,
-            RefereeExecResult::Cancelled => {
+        let out = match execute_prepared_referee_pass(&prepared_ref, &exec_opts).await {
+            Ok(RefereeExecResult::Completed(o)) => o,
+            Ok(RefereeExecResult::Cancelled) => {
                 emit(&log_tx, "[cook] cancelled during referee step.".into());
                 final_phase = CookPhase::Stopped;
                 summary = "Cancelled".into();
                 break;
             }
+            Err(e) => {
+                return Err(wrap_driver_err(
+                    &opts.referee_driver,
+                    opts.referee_model.as_deref(),
+                    e,
+                ));
+            }
         };
         for w in &out.invocation.warnings {
             emit(&log_tx, format!("[warn] {w}"));
         }
-        let verdict = out.governing_verdict;
+        let mut verdict = out.governing_verdict;
         let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
         let _ = run_git(
             &wt_dir,
@@ -1701,6 +1813,9 @@ pub async fn run_cook_with_hooks(
             ],
         )
         .await;
+        if let Ok(head_after_ref) = run_git(&wt_dir, &["rev-parse", "HEAD"]).await {
+            last_refereed_sha.insert(target_claim.clone(), head_after_ref);
+        }
         if out.verdict != out.governing_verdict {
             emit(
                 &log_tx,
@@ -1716,18 +1831,126 @@ pub async fn run_cook_with_hooks(
             );
         }
 
+        let mut second_opinion_ran = false;
+        if verdict == RefereeVerdict::Pass
+            && let Some((so_name, so_drv)) = second_opinion.as_ref()
+        {
+            let needs_so = Workspace::load(&wt_dir)
+                .ok()
+                .map(|w| {
+                    w.load_evidence(&opts.thread, &target_claim)
+                        .has_prior_non_precheck_rejection()
+                })
+                .unwrap_or(false);
+            if needs_so {
+                if is_cancelled(&cancel_rx) {
+                    emit(
+                        &log_tx,
+                        "[cook] cancelled before second-opinion referee pass.".into(),
+                    );
+                    final_phase = CookPhase::Stopped;
+                    summary = "Cancelled".into();
+                    break;
+                }
+                second_opinion_ran = true;
+                let so_effort = opts.second_opinion_effort.unwrap_or(opts.referee_effort);
+                notify_phase(
+                    &phase_cb,
+                    CookPhase::Refereeing,
+                    step,
+                    &format!("Second opinion ({so_name})"),
+                );
+                emit(
+                    &log_tx,
+                    format!(
+                        "[cook] card `{target_claim}` had prior GAP/FAIL; invoking blind second opinion ({so_name}) on hash {} ...",
+                        prepared_ref.snapshot.short_hash
+                    ),
+                );
+                let so_exec_opts = RefereeExecOptions {
+                    ws_root: &wt_dir,
+                    ledger_root: ws_root,
+                    driver_name: so_name,
+                    driver: so_drv,
+                    model: second_opinion_model_norm.clone(),
+                    effort: so_effort,
+                    step_timeout: Some(step_dur),
+                    log_tx: log_tx.as_ref(),
+                    cancel_rx: cancel_rx.clone(),
+                    evidence_lock: None,
+                };
+                // Reuse the exact pre-primary blind `&prepared_ref` so the second opinion stays
+                // strictly blind to the primary PASS and still sees any `CHECK_MODIFIED` diff.
+                let so_out = match execute_prepared_referee_pass(&prepared_ref, &so_exec_opts).await
+                {
+                    Ok(RefereeExecResult::Completed(o)) => o,
+                    Ok(RefereeExecResult::Cancelled) => {
+                        emit(
+                            &log_tx,
+                            "[cook] cancelled during second-opinion referee step.".into(),
+                        );
+                        final_phase = CookPhase::Stopped;
+                        summary = "Cancelled".into();
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(wrap_driver_err(
+                            so_name,
+                            second_opinion_model_norm.as_deref(),
+                            e,
+                        ));
+                    }
+                };
+                for w in &so_out.invocation.warnings {
+                    emit(&log_tx, format!("[warn] {w}"));
+                }
+                verdict = so_out.governing_verdict;
+                let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
+                let _ = run_git(
+                    &wt_dir,
+                    &[
+                        "commit",
+                        "-m",
+                        &format!(
+                            "referee({}): second-opinion {verdict} on {target_claim}",
+                            opts.thread
+                        ),
+                    ],
+                )
+                .await;
+                if let Ok(head_after_so) = run_git(&wt_dir, &["rev-parse", "HEAD"]).await {
+                    last_refereed_sha.insert(target_claim.clone(), head_after_so);
+                }
+                emit(
+                    &log_tx,
+                    format!(
+                        "[cook] second-opinion verdict on `{target_claim}`: {} (governing={verdict})",
+                        so_out.verdict
+                    ),
+                );
+            }
+        }
+
         if verdict == RefereeVerdict::Fail {
             emit(
                 &log_tx,
                 format!("[cook] HALT: referee returned FAIL on `{target_claim}`."),
             );
             final_phase = CookPhase::Falsified;
-            summary = "Referee returned FAIL".into();
+            summary = if second_opinion_ran {
+                "Second-opinion referee returned FAIL".into()
+            } else {
+                "Referee returned FAIL".into()
+            };
             break;
         }
         if verdict == RefereeVerdict::Pass {
             final_phase = CookPhase::Passed;
-            summary = "Referee PASS".into();
+            summary = if second_opinion_ran {
+                "Referee PASS (second opinion confirmed)".into()
+            } else {
+                "Referee PASS".into()
+            };
             if opts.claim.is_some() {
                 emit(
                     &log_tx,
@@ -1739,7 +1962,11 @@ pub async fn run_cook_with_hooks(
             }
         } else {
             final_phase = CookPhase::Gap;
-            summary = "Referee GAP".into();
+            summary = if second_opinion_ran {
+                "Second-opinion referee GAP".into()
+            } else {
+                "Referee GAP".into()
+            };
         }
         let state_key = (
             target_claim.clone(),
@@ -2314,6 +2541,9 @@ mod tests {
                     referee_model: None,
                     dev_effort: EffortLevel::High,
                     referee_effort: EffortLevel::High,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
                 },
                 None,
                 None,
@@ -2337,6 +2567,9 @@ mod tests {
                     referee_model: None,
                     dev_effort: EffortLevel::High,
                     referee_effort: EffortLevel::High,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
                 },
                 None,
                 None,
@@ -2354,5 +2587,268 @@ mod tests {
             ref_calls, 1,
             "must NOT pay for a redundant referee pass on revisited state A"
         );
+    }
+
+    #[test]
+    fn cook_second_opinion_triggers_only_after_prior_rejection_and_attributes_errors() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+        std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+        let chk_sh = root.join("threads/t1/checks/c1.sh");
+        std::fs::write(&chk_sh, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&chk_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let card = root.join("threads/t1/cards/c1.md");
+        std::fs::write(
+            &card,
+            "+++\ntitle = \"Target\"\n[[checks]]\nid = \"sh1\"\nkind = \"falsification\"\npath = \"checks/c1.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ yields $n^2 \\ge n$ immediately.\n",
+        )
+        .unwrap();
+        let ws_init = Workspace::load(root).unwrap();
+        rt.block_on(run_bound_check(&ws_init, "t1", "c1", "sh1"))
+            .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let dev_fix = dir.path().join("dev_fix.sh");
+        let ref_pass = dir.path().join("ref_pass.sh");
+        let so_gap = dir.path().join("so_gap.sh");
+        let so_pass = dir.path().join("so_pass.sh");
+        let so_429 = dir.path().join("so_429.sh");
+        let so_called = dir.path().join("so_called.log");
+        let so_prompt_dump = dir.path().join("so_prompt.txt");
+
+        let write_exe = |p: &Path, body: &str| {
+            std::fs::write(p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(p, perms).unwrap();
+            }
+        };
+        write_exe(
+            &dev_fix,
+            "#!/bin/sh\ncat >/dev/null\nprintf '\\nRefined induction step for all n >= 1.\\n' >> threads/t1/cards/c1.md\n",
+        );
+        write_exe(
+            &ref_pass,
+            "#!/bin/sh\ncat >/dev/null\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Primary clean.\\n'\n",
+        );
+        write_exe(
+            &so_gap,
+            &format!(
+                "#!/bin/sh\ncat > \"{}\"\necho 1 >> \"{}\"\nprintf 'VERDICT: GAP\\nPROOF_AUDIT: GAP\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: Edge case missing.\\nSUMMARY: Second opinion caught gap.\\n'\n",
+                so_prompt_dump.display(),
+                so_called.display()
+            ),
+        );
+        write_exe(
+            &so_pass,
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\necho 1 >> \"{}\"\nprintf 'VERDICT: PASS\\nPROOF_AUDIT: PASS\\nCHECK_AUDIT: PASS\\nEXCERPT_COVERAGE: N/A\\nCRITICAL_ERRORS: none\\nGAPS: none\\nSUMMARY: Second opinion confirmed.\\n'\n",
+                so_called.display()
+            ),
+        );
+        write_exe(
+            &so_429,
+            "#!/bin/sh\ncat >/dev/null\necho 'HTTP 429 rate limit exceeded: quota exhausted' >&2\nexit 1\n",
+        );
+
+        std::fs::write(
+            root.join("drivers.toml"),
+            format!(
+                "[drivers.dev-fix]\nkind = \"cli\"\ncmd = [\"{}\"]\n\n[drivers.ref-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nmodel_family = \"anthropic\"\n\n[drivers.so-gap]\nkind = \"cli\"\ncmd = [\"{}\"]\nmodel_family = \"openai\"\n\n[drivers.so-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nmodel_family = \"openai\"\n\n[drivers.so-429]\nkind = \"cli\"\ncmd = [\"{}\"]\nmodel_family = \"openai\"\n",
+                dev_fix.display(),
+                ref_pass.display(),
+                so_gap.display(),
+                so_pass.display(),
+                so_429.display(),
+            ),
+        )
+        .unwrap();
+
+        // 1. Clean first-try card with zero prior GAP/FAIL -> skips second opinion completely.
+        let out_clean = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: Some("c1".into()),
+                    max_steps: 2,
+                    step_timeout_secs: 30,
+                    dev_driver: "dev-fix".into(),
+                    referee_driver: "ref-pass".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::High,
+                    referee_effort: EffortLevel::High,
+                    second_opinion_driver: Some("so-gap".into()),
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(out_clean.final_phase, CookPhase::Passed);
+        assert!(
+            !so_called.exists(),
+            "clean first-try PASS must NOT invoke second opinion"
+        );
+
+        // 2. Seed a legacy pre-history GAP receipt (referee_history = []) -> second opinion MUST
+        // trigger after primary PASS, receive a strictly blind prompt, and hold at CookPhase::Gap!
+        let ws0 = Workspace::load(root).unwrap();
+        let h0 = evaluate_workspace(&ws0)
+            .card("t1", "c1")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        let legacy_ev = EvidenceFile {
+            referee: Some(RefereeRecord {
+                verdict: RefereeVerdict::Gap,
+                claim_hash: h0,
+                reviewer: "driver:ref-pass".into(),
+                driver: Some("ref-pass".into()),
+                model: None,
+                model_family: Some("anthropic".into()),
+                effort: None,
+                notes: "Gaps: legacy gap.".into(),
+                recorded_at: Utc::now() - chrono::Duration::seconds(60),
+                check_file_hashes: BTreeMap::new(),
+            }),
+            ..Default::default()
+        };
+        ws0.save_evidence("t1", "c1", &legacy_ev).unwrap();
+        git(&["add", ".evidence/t1/c1.json"]);
+        git(&["commit", "-m", "seed legacy gap"]);
+
+        let out_gap = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: Some("c1".into()),
+                    max_steps: 1,
+                    step_timeout_secs: 30,
+                    dev_driver: "dev-fix".into(),
+                    referee_driver: "ref-pass".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::High,
+                    referee_effort: EffortLevel::High,
+                    second_opinion_driver: Some("so-gap".into()),
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(
+            out_gap.final_phase,
+            CookPhase::Gap,
+            "second opinion GAP must prevent Passed even at max_steps=1"
+        );
+        let dumped = std::fs::read_to_string(&so_prompt_dump).unwrap();
+        assert!(!dumped.contains("Refereed PASS"));
+        assert!(!dumped.contains("current derived state:"));
+        let wt_ev = Workspace::load(&out_gap.worktree)
+            .unwrap()
+            .load_evidence("t1", "c1");
+        assert_eq!(wt_ev.referee_passes.len(), 2);
+        assert_eq!(wt_ev.referee.as_ref().unwrap().verdict, RefereeVerdict::Gap);
+        assert_eq!(wt_ev.referee_history.len(), 3); // legacy GAP + primary PASS + SO GAP
+
+        // 3. Second opinion PASS confirms and commits both passes.
+        let out_ok = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: Some("c1".into()),
+                    max_steps: 1,
+                    step_timeout_secs: 30,
+                    dev_driver: "dev-fix".into(),
+                    referee_driver: "ref-pass".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::High,
+                    referee_effort: EffortLevel::High,
+                    second_opinion_driver: Some("so-pass".into()),
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(out_ok.final_phase, CookPhase::Passed);
+        let ok_ev = Workspace::load(&out_ok.worktree)
+            .unwrap()
+            .load_evidence("t1", "c1");
+        assert_eq!(ok_ev.referee_passes.len(), 2);
+
+        // 4. Provider error during second opinion wraps DriverStepError with `so-429` (not `ref-pass`).
+        let err = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: Some("c1".into()),
+                    max_steps: 1,
+                    step_timeout_secs: 30,
+                    dev_driver: "dev-fix".into(),
+                    referee_driver: "ref-pass".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::High,
+                    referee_effort: EffortLevel::High,
+                    second_opinion_driver: Some("so-429".into()),
+                    second_opinion_model: Some("gpt-5.4".into()),
+                    second_opinion_effort: None,
+                },
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap_err();
+        let dse = err
+            .downcast_ref::<DriverStepError>()
+            .expect("expected DriverStepError on second-opinion failure");
+        assert_eq!(dse.driver, "so-429");
+        assert_eq!(dse.model.as_deref(), Some("gpt-5.4"));
     }
 }

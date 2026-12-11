@@ -1,5 +1,6 @@
 use crate::drivers::{
-    DriverConfig, DriverInvocation, DriverRole, InvokeOptions, invoke_driver_with_options_streaming,
+    DriverConfig, DriverInvocation, DriverRole, InvokeOptions, infer_model_family,
+    invoke_driver_with_options_streaming,
 };
 use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
 use crate::merkle::{
@@ -7,16 +8,19 @@ use crate::merkle::{
 };
 use crate::model::*;
 use crate::prechecks::{PrecheckReport, run_referee_prechecks};
-use crate::workspace::{Workspace, safe_join};
+use crate::workspace::{ThreadData, Workspace, normalize_repo_rel_path, safe_join};
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
 const MAX_INLINED_CHECK_BYTES: usize = 20_480;
+const MAX_CHECK_DIFF_BYTES: usize = 8_192;
 const MAX_INLINED_PROOF_FILE_BYTES: usize = 32_768;
 
 pub const REFEREE_SYSTEM_PROMPT: &str = "You are a blind, adversarial mathematical referee auditing a single self-contained claim packet. Do NOT attempt to invoke tools, read files, or inspect external context—everything you need is inlined in the user prompt. Report only concrete mathematical errors, logical gaps, unverified or mismatched excerpts, and deficient check scripts, and end with the exact fenced `autocrank-verdict` block.";
@@ -87,12 +91,319 @@ fn format_numbered_source(raw: &str) -> String {
     out
 }
 
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+fn git_show_file_bytes(root: &Path, git_ref: &str, rel_path: &str) -> Option<Vec<u8>> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["show", &format!("{git_ref}:{rel_path}")])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DiffOp<'a> {
+    Eq(&'a str),
+    Del(&'a str),
+    Add(&'a str),
+}
+
+fn render_unified_diff(rel_path: &str, old_text: &str, new_text: &str, max_bytes: usize) -> String {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    let n = old_lines.len();
+    let m = new_lines.len();
+
+    let ops: Vec<DiffOp<'_>> = if n.saturating_mul(m) <= 250_000 {
+        let cols = m + 1;
+        let mut dp = vec![0u32; (n + 1) * cols];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * cols + j] = if old_lines[i] == new_lines[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let mut out = Vec::with_capacity(n + m);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n && j < m {
+            if old_lines[i] == new_lines[j] {
+                out.push(DiffOp::Eq(old_lines[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                out.push(DiffOp::Del(old_lines[i]));
+                i += 1;
+            } else {
+                out.push(DiffOp::Add(new_lines[j]));
+                j += 1;
+            }
+        }
+        while i < n {
+            out.push(DiffOp::Del(old_lines[i]));
+            i += 1;
+        }
+        while j < m {
+            out.push(DiffOp::Add(new_lines[j]));
+            j += 1;
+        }
+        out
+    } else {
+        // Large-file fallback: trim common prefix and suffix.
+        let mut pref = 0usize;
+        while pref < n && pref < m && old_lines[pref] == new_lines[pref] {
+            pref += 1;
+        }
+        let mut suff = 0usize;
+        while suff + pref < n
+            && suff + pref < m
+            && old_lines[n - 1 - suff] == new_lines[m - 1 - suff]
+        {
+            suff += 1;
+        }
+        let mut out = Vec::new();
+        for &l in &old_lines[..pref] {
+            out.push(DiffOp::Eq(l));
+        }
+        for &l in &old_lines[pref..n - suff] {
+            out.push(DiffOp::Del(l));
+        }
+        for &l in &new_lines[pref..m - suff] {
+            out.push(DiffOp::Add(l));
+        }
+        for &l in &old_lines[n - suff..] {
+            out.push(DiffOp::Eq(l));
+        }
+        out
+    };
+
+    // Group changes into unified hunks with 3 lines of context.
+    let context = 3usize;
+    let change_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, DiffOp::Eq(_))).then_some(idx))
+        .collect();
+    if change_indices.is_empty() {
+        return String::new();
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in change_indices {
+        let start = idx.saturating_sub(context);
+        let end = (idx + context + 1).min(ops.len());
+        if let Some(last) = ranges.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            ranges.push((start, end));
+        }
+    }
+
+    // Track 1-based line numbers before each op index.
+    let mut old_pos = Vec::with_capacity(ops.len() + 1);
+    let mut new_pos = Vec::with_capacity(ops.len() + 1);
+    let (mut o_ln, mut n_ln) = (1usize, 1usize);
+    for op in &ops {
+        old_pos.push(o_ln);
+        new_pos.push(n_ln);
+        match op {
+            DiffOp::Eq(_) => {
+                o_ln += 1;
+                n_ln += 1;
+            }
+            DiffOp::Del(_) => o_ln += 1,
+            DiffOp::Add(_) => n_ln += 1,
+        }
+    }
+    old_pos.push(o_ln);
+    new_pos.push(n_ln);
+
+    let mut out = format!("--- a/{rel_path}\n+++ b/{rel_path}\n");
+    for (start, end) in ranges {
+        let o_start = old_pos[start];
+        let o_len = old_pos[end] - o_start;
+        let n_start = new_pos[start];
+        let n_len = new_pos[end] - n_start;
+        out.push_str(&format!("@@ -{o_start},{o_len} +{n_start},{n_len} @@\n"));
+        for op in &ops[start..end] {
+            match op {
+                DiffOp::Eq(l) => {
+                    out.push(' ');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                DiffOp::Del(l) => {
+                    out.push('-');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                DiffOp::Add(l) => {
+                    out.push('+');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    if out.len() > max_bytes {
+        let mut cut = max_bytes;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(nl) = out[..cut].rfind('\n') {
+            cut = nl + 1;
+        }
+        out.truncate(cut);
+        out.push_str(&format!("... [diff truncated after {max_bytes} bytes]\n"));
+    }
+    out
+}
+
+/// Build a neutral, verdict-free `CHECK_MODIFIED` section for blind referees decoupled from
+/// `referee_current`: compares current bound check hashes against the latest non-precheck
+/// referee audit on a different `(claim_hash, check_file_hashes)` revision.
+fn render_check_modified_section(
+    ws: &Workspace,
+    thread: &ThreadData,
+    claim_id: &str,
+    st: &DerivedClaimState,
+    explicit_before_sha: Option<&str>,
+) -> Option<String> {
+    let claim = thread.claims.get(claim_id)?;
+    let ev = thread.evidence.get(claim_id)?;
+    let cur_hashes = current_check_file_hashes(thread, claim);
+    let is_current_rev = |h: &RefereeHistoryEntry| {
+        st.matches_receipt_hash(&h.claim_hash) && h.check_file_hashes == cur_hashes
+    };
+    let prior = ev
+        .effective_referee_history()
+        .into_iter()
+        .rev()
+        .find(|h| !h.is_precheck() && !is_current_rev(h))?;
+
+    // Avoid false alarms on legacy receipts recorded before `check_file_hashes` existed
+    // or when transitioning from 0 checks to 1+ checks.
+    if prior.check_file_hashes.is_empty() {
+        return None;
+    }
+
+    let mut modified: Vec<(&str, &str, &str)> = Vec::new();
+    let mut removed: Vec<(&str, &str)> = Vec::new();
+    for (id, prior_hash) in &prior.check_file_hashes {
+        match cur_hashes.get(id) {
+            Some(cur_hash) if cur_hash != prior_hash => {
+                modified.push((id.as_str(), prior_hash.as_str(), cur_hash.as_str()));
+            }
+            None => removed.push((id.as_str(), prior_hash.as_str())),
+            _ => {}
+        }
+    }
+    if modified.is_empty() && removed.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    out.push_str("## Check script changes since prior blind audit (CHECK_MODIFIED)\n\n");
+    out.push_str("Bound check scripts changed since the previous blind audit. Inspect whether assertions, test coverage, Lean targets, or axioms were weakened or made tautological.\n\n");
+
+    for (id, prior_hash) in &removed {
+        let short = &prior_hash[..8.min(prior_hash.len())];
+        out.push_str(&format!(
+            "- **Removed bound check `{id}`** (previous sha256 `{short}` is no longer declared on this card).\n"
+        ));
+    }
+    if !removed.is_empty() && !modified.is_empty() {
+        out.push('\n');
+    }
+
+    let mut candidate_refs: Vec<&str> = Vec::new();
+    for r in [explicit_before_sha, prior.git_sha.as_deref(), Some("HEAD")]
+        .into_iter()
+        .flatten()
+    {
+        if !r.is_empty() && !candidate_refs.contains(&r) {
+            candidate_refs.push(r);
+        }
+    }
+
+    for (id, prior_hash, cur_hash) in modified {
+        let p_short = &prior_hash[..8.min(prior_hash.len())];
+        let c_short = &cur_hash[..8.min(cur_hash.len())];
+        let spec = claim.frontmatter.checks.iter().find(|c| c.id == id);
+        let rel_path = spec.and_then(|s| normalize_repo_rel_path(&ws.root, &thread.dir, &s.path));
+        let cur_bytes = spec
+            .and_then(|s| safe_join(&thread.dir, &s.path).ok())
+            .and_then(|p| fs::read(p).ok());
+
+        let mut matched_old: Option<Vec<u8>> = None;
+        if let Some(ref rel) = rel_path {
+            for git_ref in &candidate_refs {
+                if let Some(old_bytes) = git_show_file_bytes(&ws.root, git_ref, rel)
+                    && sha256_bytes_hex(&old_bytes) == prior_hash
+                {
+                    matched_old = Some(old_bytes);
+                    break;
+                }
+            }
+        }
+
+        let display_path = rel_path
+            .as_deref()
+            .or_else(|| spec.map(|s| s.path.as_str()))
+            .unwrap_or("<unknown>");
+        if let (Some(old_b), Some(cur_b)) = (matched_old, cur_bytes) {
+            let old_txt = String::from_utf8_lossy(&old_b);
+            let cur_txt = String::from_utf8_lossy(&cur_b);
+            let diff = render_unified_diff(display_path, &old_txt, &cur_txt, MAX_CHECK_DIFF_BYTES);
+            if !diff.is_empty() {
+                out.push_str(&format!(
+                    "### Modified check `{id}` (`{display_path}`, `{p_short}` -> `{c_short}`)\n```diff\n{diff}```\n\n"
+                ));
+                continue;
+            }
+        }
+        out.push_str(&format!(
+            "- **Modified check `{id}`** (`{display_path}`): sha256 changed `{p_short}` -> `{c_short}` (prior revision unavailable at a hash-verified git commit; audit the full inlined check source carefully).\n\n"
+        ));
+    }
+
+    Some(out)
+}
+
 /// Compose a self-contained prompt packet for either HITL copy-paste or automated driver runs.
 pub fn compose_prompt(
     ws: &Workspace,
     thread_slug: &str,
     claim_id: Option<&str>,
     role: PromptRole,
+) -> Result<String> {
+    compose_prompt_inner(ws, thread_slug, claim_id, role, None)
+}
+
+fn compose_prompt_inner(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: Option<&str>,
+    role: PromptRole,
+    explicit_check_diff_base: Option<&str>,
 ) -> Result<String> {
     let thread = ws
         .threads
@@ -256,18 +567,36 @@ pub fn compose_prompt(
         } else {
             ""
         };
-        out.push_str(&format!(
-            "## Target card: `{}/{}` ({}, Merkle hash `{}` | current derived state: {}{lock_tag})\n\n",
-            thread.slug,
-            cid,
-            claim.frontmatter.kind.label(),
-            st.short_hash,
-            st.label
-        ));
+        if role == PromptRole::Referee {
+            // Keep blind referees unaware of prior pass/gap derived status so second opinions
+            // audit the mathematical packet strictly on its merits.
+            out.push_str(&format!(
+                "## Target card: `{}/{}` ({}, Merkle hash `{}`{lock_tag})\n\n",
+                thread.slug,
+                cid,
+                claim.frontmatter.kind.label(),
+                st.short_hash,
+            ));
+        } else {
+            out.push_str(&format!(
+                "## Target card: `{}/{}` ({}, Merkle hash `{}` | current derived state: {}{lock_tag})\n\n",
+                thread.slug,
+                cid,
+                claim.frontmatter.kind.label(),
+                st.short_hash,
+                st.label
+            ));
+        }
         if !st.taints.is_empty() {
             out.push_str(&format!("**Active flags:** {}\n\n", st.taints.join("; ")));
         }
-        if st.check_modified_since_referee {
+        if role == PromptRole::Referee {
+            if let Some(diff_sec) =
+                render_check_modified_section(ws, thread, cid, st, explicit_check_diff_base)
+            {
+                out.push_str(&diff_sec);
+            }
+        } else if st.check_modified_since_referee {
             out.push_str(
                 "**Warning:** A bound check script was modified since the last blind referee pass.\n\n",
             );
@@ -1339,6 +1668,18 @@ pub async fn prepare_referee_pass(
     skip_prechecks: bool,
     evidence_lock: Option<&tokio::sync::Mutex<()>>,
 ) -> Result<RefereePrep> {
+    prepare_referee_pass_with_diff_base(ws, thread, claim, skip_prechecks, evidence_lock, None)
+        .await
+}
+
+pub async fn prepare_referee_pass_with_diff_base(
+    ws: &Workspace,
+    thread: &str,
+    claim: &str,
+    skip_prechecks: bool,
+    evidence_lock: Option<&tokio::sync::Mutex<()>>,
+    explicit_check_diff_base: Option<&str>,
+) -> Result<RefereePrep> {
     let (snapshot, precheck) = snapshot_target(ws, thread, claim)?;
     if !skip_prechecks && precheck.has_blockers() {
         let notes = precheck.format_blocker_notes();
@@ -1363,7 +1704,13 @@ pub async fn prepare_referee_pass(
             recorded,
         });
     }
-    let prompt = compose_prompt(ws, thread, Some(claim), PromptRole::Referee)?;
+    let prompt = compose_prompt_inner(
+        ws,
+        thread,
+        Some(claim),
+        PromptRole::Referee,
+        explicit_check_diff_base,
+    )?;
     Ok(RefereePrep::Ready(PreparedRefereePass {
         snapshot,
         precheck,
@@ -1376,7 +1723,7 @@ pub async fn prepare_referee_pass(
 /// write local `.ledger/runs/` telemetry to `ledger_root`, reload the workspace under optional
 /// `evidence_lock`, and persist the Merkle-bound verdict receipt against the audited hash.
 pub async fn execute_prepared_referee_pass(
-    prepared: PreparedRefereePass,
+    prepared: &PreparedRefereePass,
     opts: &RefereeExecOptions<'_>,
 ) -> Result<RefereeExecResult> {
     let invoke_opts = InvokeOptions {
@@ -1385,6 +1732,7 @@ pub async fn execute_prepared_referee_pass(
         effort: Some(opts.effort),
         no_session_persistence: true,
         cook_worker: true,
+        system_prompt: None,
     };
     let invoke_fut = invoke_referee_with_retry_streaming(
         opts.driver,
@@ -1450,13 +1798,15 @@ pub async fn execute_prepared_referee_pass(
     );
     crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
 
+    let resolved_model = inv.model.clone().or_else(|| opts.model.clone());
+    let resolved_family = infer_model_family(resolved_model.as_deref(), Some(opts.driver));
     let rec = RefereeRecord {
         verdict,
         claim_hash: prepared.snapshot.claim_hash.clone(),
         reviewer: format!("driver:{}", opts.driver_name),
         driver: Some(opts.driver_name.to_string()),
-        model: inv.model.clone().or_else(|| opts.model.clone()),
-        model_family: None,
+        model: resolved_model,
+        model_family: resolved_family,
         effort: Some(opts.effort.as_str().to_string()),
         notes: notes.clone(),
         recorded_at: Utc::now(),
@@ -1477,7 +1827,7 @@ pub async fn execute_prepared_referee_pass(
         pass_count: recorded.pass_count,
         notes,
         invocation: inv,
-        snapshot: prepared.snapshot,
+        snapshot: prepared.snapshot.clone(),
         changed_during_run: recorded.changed_during_run,
         skipped_clobber: recorded.skipped_clobber,
     })))
@@ -1758,6 +2108,7 @@ mod tests {
         let drv = DriverConfig::Cli {
             cmd: vec![script.to_string_lossy().to_string()],
             stdin_prompt: true,
+            model_family: None,
         };
         let opts = InvokeOptions {
             role: DriverRole::Referee,
@@ -1765,6 +2116,7 @@ mod tests {
             effort: Some(EffortLevel::High),
             no_session_persistence: false,
             cook_worker: false,
+            system_prompt: None,
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
         let RefereeInvokeResult::Parsed {
@@ -1941,6 +2293,7 @@ mod tests {
         let drv = DriverConfig::Cli {
             cmd: vec![script.to_string_lossy().to_string()],
             stdin_prompt: true,
+            model_family: None,
         };
 
         let ws = Workspace::load(wt_dir.path()).unwrap();
@@ -1958,7 +2311,7 @@ mod tests {
         let lock = tokio::sync::Mutex::new(());
         let res = rt
             .block_on(execute_prepared_referee_pass(
-                prepared,
+                &prepared,
                 &RefereeExecOptions {
                     ws_root: wt_dir.path(),
                     ledger_root: ledger_dir.path(),
@@ -2051,10 +2404,11 @@ mod tests {
         let drv = DriverConfig::Cli {
             cmd: vec![script.to_string_lossy().to_string()],
             stdin_prompt: true,
+            model_family: None,
         };
         let RefereeExecResult::Completed(out) = rt
             .block_on(execute_prepared_referee_pass(
-                prepared,
+                &prepared,
                 &RefereeExecOptions {
                     ws_root: dir.path(),
                     ledger_root: dir.path(),
@@ -2111,6 +2465,7 @@ mod tests {
         let bad_drv = DriverConfig::Cli {
             cmd: vec![bad_script.to_string_lossy().to_string()],
             stdin_prompt: true,
+            model_family: None,
         };
         let ws = Workspace::load(dir.path()).unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2123,7 +2478,7 @@ mod tests {
         };
         let err = rt
             .block_on(execute_prepared_referee_pass(
-                prep1,
+                &prep1,
                 &RefereeExecOptions {
                     ws_root: dir.path(),
                     ledger_root: dir.path(),
@@ -2177,6 +2532,7 @@ mod tests {
         let cancel_drv = DriverConfig::Cli {
             cmd: vec![cancel_script.to_string_lossy().to_string()],
             stdin_prompt: true,
+            model_family: None,
         };
         let prep2 = match rt
             .block_on(prepare_referee_pass(&ws, "t1", "c1", false, None))
@@ -2199,7 +2555,7 @@ mod tests {
                 }
             });
             let exec_res = execute_prepared_referee_pass(
-                prep2,
+                &prep2,
                 &RefereeExecOptions {
                     ws_root: &dir_path,
                     ledger_root: &dir_path,
@@ -2326,5 +2682,112 @@ mod tests {
         );
         assert_eq!(ev.referee_history[1].claim_hash, sum_h2.claim_hash);
         assert_eq!(ev.referee_history[1].git_sha, None);
+    }
+
+    #[test]
+    fn blind_referee_prompt_omits_derived_state_and_shows_check_diffs_across_prechecks_and_edits() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        let chk_path = root.join("threads/t1/checks/c1.py");
+        let card_path = root.join("threads/t1/cards/c1.md");
+        fs::write(&chk_path, "for n in range(1, 50):\n    assert n * n >= n\n").unwrap();
+        fs::write(
+            &card_path,
+            "+++\ntitle = \"Bound\"\n[[checks]]\nid = \"py1\"\nkind = \"falsification\"\npath = \"./checks/c1.py\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ gives $n^2 \\ge n$.\n",
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "secret commit message that must not leak"]);
+
+        // 1. Initial audit records GAP on (H1, F1) with git_sha = HEAD.
+        let ws1 = Workspace::load(root).unwrap();
+        record_manual_referee_pass(
+            &ws1,
+            "t1",
+            "c1",
+            RefereeVerdict::Gap,
+            "driver:claude-code".into(),
+            "Gaps: explain why n > 0.".into(),
+        )
+        .unwrap();
+
+        // 2. Worker weakens check script (F1 -> F2) AND introduces a precheck blocker ("TODO") -> H2.
+        fs::write(&chk_path, "assert True\n").unwrap();
+        fs::write(
+            &card_path,
+            "+++\ntitle = \"Bound\"\n[[checks]]\nid = \"py1\"\nkind = \"falsification\"\npath = \"./checks/c1.py\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nTODO finish the proof for $n \\ge 1$ by multiplying by positive $n$.\n",
+        )
+        .unwrap();
+        git(&["add", "threads/t1/checks/c1.py", "threads/t1/cards/c1.md"]);
+        git(&["commit", "-m", "weakened check plus TODO"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let blocked = rt
+            .block_on(prepare_referee_pass(&ws2, "t1", "c1", false, None))
+            .unwrap();
+        assert!(matches!(blocked, RefereePrep::BlockedByPrecheck { .. }));
+
+        // 3. Worker removes TODO (H2 -> H3) keeping weakened F2.
+        fs::write(
+            &card_path,
+            "+++\ntitle = \"Bound\"\n[[checks]]\nid = \"py1\"\nkind = \"falsification\"\npath = \"./checks/c1.py\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1 > 0$, multiplying $n \\ge 1$ by $n$ yields $n^2 \\ge n$.\n",
+        )
+        .unwrap();
+        git(&["add", "threads/t1/cards/c1.md"]);
+        git(&["commit", "-m", "remove TODO"]);
+
+        let ws3 = Workspace::load(root).unwrap();
+        let prompt = compose_prompt(&ws3, "t1", Some("c1"), PromptRole::Referee).unwrap();
+        assert!(
+            !prompt.contains("current derived state:"),
+            "blind referee prompt must never leak prior derived state"
+        );
+        assert!(
+            prompt.contains("CHECK_MODIFIED"),
+            "precheck blocker must not launder away CHECK_MODIFIED diff: {prompt}"
+        );
+        assert!(prompt.contains("-for n in range(1, 50):"));
+        assert!(prompt.contains("+assert True"));
+        assert!(!prompt.contains("secret commit message"));
+        assert!(!prompt.contains("explain why n > 0"));
+
+        // 4. Even after primary referee passes (H3, F2), a second opinion on (H3, F2) STILL sees
+        // the CHECK_MODIFIED diff F1 -> F2 and zero leaked "Refereed PASS"!
+        record_manual_referee_pass(
+            &ws3,
+            "t1",
+            "c1",
+            RefereeVerdict::Pass,
+            "driver:claude-code".into(),
+            "Looks fine.".into(),
+        )
+        .unwrap();
+        let ws4 = Workspace::load(root).unwrap();
+        let prompt_so = compose_prompt(&ws4, "t1", Some("c1"), PromptRole::Referee).unwrap();
+        assert!(!prompt_so.contains("Refereed PASS"));
+        assert!(!prompt_so.contains("current derived state:"));
+        assert!(prompt_so.contains("CHECK_MODIFIED"));
+        assert!(prompt_so.contains("+assert True"));
     }
 }

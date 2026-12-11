@@ -124,6 +124,9 @@ pub async fn start_cook_handler(
         referee_model: None,
         dev_effort,
         referee_effort,
+        second_opinion_driver: None,
+        second_opinion_model: None,
+        second_opinion_effort: None,
     };
 
     let state_bg = state;

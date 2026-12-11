@@ -327,6 +327,8 @@ pub struct SaveDriverForm {
     pub model: String,
     #[serde(default)]
     pub api_key_env: String,
+    #[serde(default)]
+    pub model_family: String,
 }
 
 pub async fn save_driver_handler(
@@ -340,14 +342,17 @@ pub async fn save_driver_handler(
     let scope = SettingsScope::parse(&form.scope);
     if form.op == "remove" {
         return match remove_driver_in_scope(&state.root, scope, &form.name) {
-            Ok(true) => Redirect::to(&settings_redirect(
-                Some(&form.thread),
-                "local",
-                Some(scope.as_str()),
-                Some(&format!("Removed driver `{}`.", form.name.trim())),
-                None,
-            ))
-            .into_response(),
+            Ok(true) => {
+                state.swarm.invalidate_catalog();
+                Redirect::to(&settings_redirect(
+                    Some(&form.thread),
+                    "local",
+                    Some(scope.as_str()),
+                    Some(&format!("Removed driver `{}`.", form.name.trim())),
+                    None,
+                ))
+                .into_response()
+            }
             Ok(false) => Redirect::to(&settings_redirect(
                 Some(&form.thread),
                 "local",
@@ -383,12 +388,46 @@ pub async fn save_driver_handler(
         .into_response();
     }
 
+    let model_family_trimmed = form.model_family.trim().to_ascii_lowercase();
+    if !model_family_trimmed.is_empty()
+        && (model_family_trimmed.len() > 32
+            || !model_family_trimmed
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'))
+    {
+        return Redirect::to(&settings_redirect(
+            Some(&form.thread),
+            "local",
+            Some(scope.as_str()),
+            None,
+            Some("Model family must use lowercase letters, digits, `-`, or `_` (or leave blank for auto-detection)."),
+        ))
+        .into_response();
+    }
+    let model_family_opt = if model_family_trimmed.is_empty() || model_family_trimmed == "auto" {
+        None
+    } else {
+        Some(model_family_trimmed)
+    };
+
+    // Preserve existing `stdin_prompt` / `max_tokens` when updating an existing same-kind driver.
+    let existing_cfg = crate::drivers::load_drivers(&state.root)
+        .ok()
+        .and_then(|d| d.drivers.get(form.name.trim()).cloned());
+
     let cfg = match form.kind.trim() {
         "cli" => match parse_command_vec(&form.cmd) {
-            Ok(cmd) => DriverConfig::Cli {
-                cmd,
-                stdin_prompt: true,
-            },
+            Ok(cmd) => {
+                let stdin_prompt = match existing_cfg {
+                    Some(DriverConfig::Cli { stdin_prompt, .. }) => stdin_prompt,
+                    _ => true,
+                };
+                DriverConfig::Cli {
+                    cmd,
+                    stdin_prompt,
+                    model_family: model_family_opt,
+                }
+            }
             Err(e) => {
                 return Redirect::to(&settings_redirect(
                     Some(&form.thread),
@@ -417,10 +456,15 @@ pub async fn save_driver_handler(
             } else {
                 api_env_trimmed.to_string()
             };
+            let max_tokens = match existing_cfg {
+                Some(DriverConfig::Anthropic { max_tokens, .. }) => max_tokens,
+                _ => 4096,
+            };
             DriverConfig::Anthropic {
                 model: model.to_string(),
                 api_key_env: env_var,
-                max_tokens: 4096,
+                max_tokens,
+                model_family: model_family_opt,
             }
         }
         _ => {
@@ -436,6 +480,10 @@ pub async fn save_driver_handler(
                 ))
                 .into_response();
             }
+            let max_tokens = match existing_cfg {
+                Some(DriverConfig::OpenAiCompat { max_tokens, .. }) => max_tokens,
+                _ => Some(4096),
+            };
             DriverConfig::OpenAiCompat {
                 base_url: base_url.to_string(),
                 model: model.to_string(),
@@ -444,24 +492,28 @@ pub async fn save_driver_handler(
                 } else {
                     Some(api_env_trimmed.to_string())
                 },
-                max_tokens: Some(4096),
+                max_tokens,
+                model_family: model_family_opt,
             }
         }
     };
 
     match upsert_driver_in_scope(&state.root, scope, &form.name, cfg) {
-        Ok(path) => Redirect::to(&settings_redirect(
-            Some(&form.thread),
-            "local",
-            Some(scope.as_str()),
-            Some(&format!(
-                "Saved driver `{}` to {}.",
-                form.name.trim(),
-                path.display()
-            )),
-            None,
-        ))
-        .into_response(),
+        Ok(path) => {
+            state.swarm.invalidate_catalog();
+            Redirect::to(&settings_redirect(
+                Some(&form.thread),
+                "local",
+                Some(scope.as_str()),
+                Some(&format!(
+                    "Saved driver `{}` to {}.",
+                    form.name.trim(),
+                    path.display()
+                )),
+                None,
+            ))
+            .into_response()
+        }
         Err(e) => Redirect::to(&settings_redirect(
             Some(&form.thread),
             "local",

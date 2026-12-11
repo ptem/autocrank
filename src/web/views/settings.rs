@@ -662,16 +662,22 @@ pub fn render_settings_page(
                     } else {
                         format!(r#"<span class="small muted">{}</span>"#, d.source_scope)
                     };
+                    let fam_note = d
+                        .model_family
+                        .as_deref()
+                        .map(|f| format!(r#" <span class="small muted">({f})</span>"#, f = escape_html(f)))
+                        .unwrap_or_default();
                     format!(
                         r#"<div class="settings-list-row">
   <code>{n}</code>
-  <span class="muted"><code>{k}</code></span>
+  <span class="muted"><code>{k}</code>{fam_note}</span>
   <span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="{tgt}"><code>{tgt}</code></span>
   <span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>{st}</span>
   <span>{rm_btn}</span>
 </div>"#,
                         n = escape_html(&d.name),
                         k = d.kind_label,
+                        fam_note = fam_note,
                         tgt = escape_html(&d.target_summary),
                         tone = d.status_tone,
                         st = escape_html(&d.status_label),
@@ -839,6 +845,10 @@ pub fn render_settings_page(
           <input type="text" name="api_key_env" placeholder="OPENAI_API_KEY" />
         </label>
       </div>
+      <label class="settings-field">
+        <span>Model family (optional override)</span>
+        <input type="text" name="model_family" placeholder="auto (e.g. anthropic, openai, google, qwen)" />
+      </label>
       <div><button type="submit">Save driver</button></div>
     </form>
   </details>
