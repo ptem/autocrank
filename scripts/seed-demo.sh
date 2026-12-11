@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducibly seeds the rich 3-thread, 14-card `spectral-expansion` showcase & QA workspace
+# Reproducibly seeds the rich 3-thread `spectral-expansion` showcase & QA workspace
 # (default: /tmp/autocrank-demo) via `scripts/seed_showcase.py`.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

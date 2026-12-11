@@ -5,12 +5,13 @@ Default CLI usage (also invoked by `scripts/seed-demo.sh`):
     python3 ./scripts/seed_showcase.py [/tmp/autocrank-demo]
 
 Generates a mathematically coherent, multi-thread research workspace (`spectral-expansion`)
-covering every card kind (`definition`, `example`, `claim`), every epistemic state
+covering every card kind (`definition`, `example`, `claim`, `dead_end`), every epistemic state
 (`Verified (human)` + locked, `Refereed pass` cross-family, `SRC?` with `audited_excerpt`
 and `Statement fidelity check`, `STALE` with git history + Lean 4 & Python checks, `ABSTAIN`
-with a suspect source card, `GAP` with section-anchored quotes, `DRAFT` on Frontier),
-two real multi-page readable PDFs with 7 excerpts, two-tier conventions with
-`source_notation`, active/parked/dead-end routes, a `.tex` draft, and a 14-run ledger.
+with a suspect source card, `GAP` with section-anchored quotes, `DRAFT` on Frontier, and
+non-frontier cookable claims in both a mixed frontier/non-frontier thread and an empty-frontier
+thread), two real multi-page readable PDFs with 7 excerpts, two-tier conventions with
+`source_notation`, pruned dead-end cards, a `.tex` draft, and a 14-run ledger.
 """
 
 from __future__ import annotations
@@ -399,7 +400,7 @@ def _build_draft_note_pdf(path: Path) -> None:
 
 
 def seed_showcase(target: Path, ac_bin: Path) -> None:
-    """Seed the rich 3-thread, 14-card `spectral-expansion` showcase workspace."""
+    """Seed the rich 3-thread `spectral-expansion` showcase workspace."""
     if target.exists():
         shutil.rmtree(target)
 
@@ -1139,6 +1140,34 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         encoding="utf-8",
     )
 
+    (sg_cards / "cover-time-bound.md").write_text(
+        textwrap.dedent("""\
+            +++
+            title = "Logarithmic-factor cover time bound from Cayley diameter"
+            kind = "claim"
+            lifecycle = "active"
+            deps = ["diameter-bound", "cheeger-inequality"]
+            conventions = ["cayley_graph", "spectral_gap"]
+            sources = []
+            checks = []
+            +++
+
+            ## Statement
+
+            For a connected $d$-regular Cayley graph $G_p = \\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)$ with uniform spectral gap $\\lambda_1(\\cL_{G_p}) \\ge c > 0$ and diameter $\\mathrm{diam}(G_p) \\le C'(c) \\log p$, the expected cover time of the lazy random walk satisfies
+            $$t_{\\mathrm{cov}}(G_p) \\le C''(c) \\,|G_p| \\log |G_p|.$$
+
+            ## Proof
+
+            Draft outline: combine Matthews' upper bound $t_{\\mathrm{cov}}(G_p) \\le H_{|G_p|} \\max_{u,v} \\mathbb{E}_u[\\tau_v]$ with the commute-time effective-resistance estimate from `cheeger-inequality` and `diameter-bound`.
+
+            ## Notes
+
+            Non-frontier cookable target in `spectral-gap` (waiting on `diameter-bound`), demonstrating a thread with both frontier and non-frontier cookable claims.
+        """),
+        encoding="utf-8",
+    )
+
     # Write Thread 2 (character-sums) cards
     (cs_cards / "gauss-sum-def.md").write_text(
         textwrap.dedent("""\
@@ -1312,6 +1341,63 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
             ## Notes
 
             Downstream cross-thread target showing multi-thread blast radius on the Board.
+        """),
+        encoding="utf-8",
+    )
+
+    (rw_cards / "return-probability-decay.md").write_text(
+        textwrap.dedent("""\
+            +++
+            title = "Upper bound on lazy walk return probability on SL_2(F_p)"
+            kind = "claim"
+            lifecycle = "active"
+            deps = ["l2-to-l1-reduction", "spectral-gap/quasirandom-multiplicity"]
+            conventions = ["cayley_graph", "laplacian", "mixing_time"]
+            sources = []
+            checks = []
+            +++
+
+            ## Statement
+
+            For the lazy simple random walk $P = \\frac{1}{2}(I + T_{G_p})$ on $G_p = \\mathrm{Cay}(\\mathrm{SL}_2(\\mathbb{F}_p), S)$, every even step $2t \\ge 2$ satisfies
+            $$P^{2t}(e, e) - \\frac{1}{|G_p|} \\le (1 - \\lambda_1(\\cL_{G_p})/2)^{2t}$$
+            with every nontrivial eigenspace contributing multiplicity at least $(p - 1)/2$.
+
+            ## Proof
+
+            Draft outline: expand $P^{2t}(e, e) = \\frac{1}{|G_p|} \\mathrm{Tr}(P^{2t})$ in an eigenbasis of $\\cL_{G_p}$ and combine `l2-to-l1-reduction` with the Frobenius multiplicity lower bound from `spectral-gap/quasirandom-multiplicity`.
+
+            ## Notes
+
+            Non-frontier cookable claim in `random-walks` (upstream `spectral-gap/quasirandom-multiplicity` is open), demonstrating cooking in an empty-frontier thread.
+        """),
+        encoding="utf-8",
+    )
+
+    (rw_cards / "hitting-time-diameter-bound.md").write_text(
+        textwrap.dedent("""\
+            +++
+            title = "Expected hitting time bound from Cayley diameter"
+            kind = "claim"
+            lifecycle = "active"
+            deps = ["l2-to-l1-reduction", "spectral-gap/diameter-bound"]
+            conventions = ["cayley_graph", "laplacian", "mixing_time"]
+            sources = []
+            checks = []
+            +++
+
+            ## Statement
+
+            Under the logarithmic diameter bound $\\mathrm{diam}(G_p) \\le C' \\log p$, the maximal expected hitting time $H_{\\max}(G_p) = \\max_{u,v \\in G_p} \\mathbb{E}_u[\\tau_v]$ of the lazy walk satisfies
+            $$H_{\\max}(G_p) \\le C_1 \\,|G_p| \\log p.$$
+
+            ## Proof
+
+            Draft outline: combine the effective-resistance commute-time identity on $d$-regular vertex-transitive graphs with `spectral-gap/diameter-bound` and `l2-to-l1-reduction`.
+
+            ## Notes
+
+            Second non-frontier cookable claim in `random-walks` (upstream `spectral-gap/diameter-bound` is open), allowing parallel non-frontier cooking when the thread frontier is empty.
         """),
         encoding="utf-8",
     )
