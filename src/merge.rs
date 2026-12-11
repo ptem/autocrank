@@ -426,10 +426,14 @@ fn pick_human_signoff(
     if tc && !oc {
         return t.clone();
     }
-    if t.signed_at > o.signed_at {
-        t.clone()
-    } else {
-        o.clone()
+    match t
+        .signed_at
+        .cmp(&o.signed_at)
+        .then_with(|| t.signed_by.cmp(&o.signed_by))
+        .then_with(|| t.note.cmp(&o.note))
+    {
+        std::cmp::Ordering::Greater => t.clone(),
+        _ => o.clone(),
     }
 }
 
@@ -753,18 +757,7 @@ pub fn merge_manuscript_3way(
 }
 
 fn excerpt_receipt_eq(a: Option<&ExcerptVerifyReceipt>, b: Option<&ExcerptVerifyReceipt>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => {
-            x.source_id == y.source_id
-                && x.excerpt_slug == y.excerpt_slug
-                && x.body_hash == y.body_hash
-                && x.method == y.method
-                && x.verified_at == y.verified_at
-                && x.extra == y.extra
-        }
-        _ => false,
-    }
+    a == b
 }
 
 /// Hash-aware 3-way merger for `.evidence/_excerpts/<source>/<slug>.json`.
@@ -816,7 +809,12 @@ pub fn merge_excerpt_receipt_3way(
         } else {
             t.clone()
         }
-    } else if t.verified_at > o.verified_at {
+    } else if t
+        .verified_at
+        .cmp(&o.verified_at)
+        .then_with(|| t.signed_by.cmp(&o.signed_by))
+        == std::cmp::Ordering::Greater
+    {
         t.clone()
     } else {
         o.clone()
@@ -1304,5 +1302,89 @@ mod tests {
             panic!("expected added check_failure_history to survive remote file deletion");
         };
         assert_eq!(m_keep_file.check_failure_history.len(), 1);
+    }
+
+    #[test]
+    fn signed_by_merges_commutatively_on_human_signoff_and_excerpt_receipts() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let cur_files = BTreeMap::new();
+
+        let mk_hs = |who: Option<&str>, ts: chrono::DateTime<Utc>| EvidenceFile {
+            human_signoff: Some(HumanSignoff {
+                claim_hash: "H1".into(),
+                note: "checked".into(),
+                signed_at: ts,
+                signed_by: who.map(String::from),
+                had_override_warnings: Vec::new(),
+                waived_referee_gap_hash: None,
+            }),
+            ..Default::default()
+        };
+        // Tied timestamp: deterministic commutative tie-break by signed_by.
+        let hs_a = mk_hs(Some("Alice"), t0);
+        let hs_b = mk_hs(Some("Bob"), t0);
+        let MergeOutcome::Clean(m_ab) = merge_evidence_3way(
+            None,
+            Some(&hs_a),
+            Some(&hs_b),
+            Some("H1"),
+            None,
+            &cur_files,
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean signoff merge");
+        };
+        let MergeOutcome::Clean(m_ba) = merge_evidence_3way(
+            None,
+            Some(&hs_b),
+            Some(&hs_a),
+            Some("H1"),
+            None,
+            &cur_files,
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean commutative signoff merge");
+        };
+        assert_eq!(m_ab.human_signoff, m_ba.human_signoff);
+        assert_eq!(
+            m_ab.human_signoff.as_ref().unwrap().signed_by.as_deref(),
+            Some("Bob")
+        );
+
+        // ExcerptVerifyReceipt: changing signed_by is detected by excerpt_receipt_eq and merges commutatively.
+        let base_ex = ExcerptVerifyReceipt {
+            source_id: "s1".into(),
+            excerpt_slug: "thm1".into(),
+            body_hash: "B1".into(),
+            method: ExcerptVerifyMethod::HumanVerified,
+            verified_at: t0,
+            signed_by: None,
+            extra: BTreeMap::new(),
+        };
+        let mut ex_alice = base_ex.clone();
+        ex_alice.signed_by = Some("Alice".into());
+        let MergeOutcome::Clean(m_ex_one) =
+            merge_excerpt_receipt_3way(Some(&base_ex), Some(&base_ex), Some(&ex_alice), Some("B1"))
+        else {
+            panic!("expected clean excerpt merge");
+        };
+        assert_eq!(m_ex_one.signed_by.as_deref(), Some("Alice"));
+
+        let mut ex_bob = base_ex.clone();
+        ex_bob.signed_by = Some("Bob".into());
+        let MergeOutcome::Clean(m_ex_ab) =
+            merge_excerpt_receipt_3way(None, Some(&ex_alice), Some(&ex_bob), Some("B1"))
+        else {
+            panic!("expected clean excerpt tie merge");
+        };
+        let MergeOutcome::Clean(m_ex_ba) =
+            merge_excerpt_receipt_3way(None, Some(&ex_bob), Some(&ex_alice), Some("B1"))
+        else {
+            panic!("expected clean commutative excerpt tie merge");
+        };
+        assert_eq!(m_ex_ab, m_ex_ba);
+        assert_eq!(m_ex_ab.signed_by.as_deref(), Some("Bob"));
     }
 }

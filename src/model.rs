@@ -268,7 +268,7 @@ impl ExcerptVerifyMethod {
 /// Content-bound verification receipt stored in `.evidence/_excerpts/<source>/<slug>.json`.
 /// Any edit to `verbatim_body` changes `body_hash` and immediately invalidates verification.
 /// Unknown future fields are preserved in `extra` for forward-compatible mixed-version sync.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExcerptVerifyReceipt {
     pub source_id: String,
     pub excerpt_slug: String,
@@ -276,6 +276,8 @@ pub struct ExcerptVerifyReceipt {
     pub body_hash: String,
     pub method: ExcerptVerifyMethod,
     pub verified_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -907,6 +909,8 @@ pub struct HumanSignoff {
     pub claim_hash: String,
     pub note: String,
     pub signed_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by: Option<String>,
     #[serde(default)]
     pub had_override_warnings: Vec<String>,
     /// Optional SHA-256 fingerprint (`RefereeRecord::finding_hash`) of a specific

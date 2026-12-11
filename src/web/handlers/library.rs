@@ -387,12 +387,36 @@ pub async fn library_save_excerpt_handler(
     }
     if fm.status == ExcerptStatus::Verified {
         let (verbatim, _) = split_excerpt_body(&body);
-        let method = if auto_verified {
-            ExcerptVerifyMethod::OpenedTexExact
+        let (method, signed_by) = if auto_verified {
+            (ExcerptVerifyMethod::OpenedTexExact, None)
         } else {
-            ExcerptVerifyMethod::HumanVerified
+            let new_hash = crate::library::excerpt_body_hash(&verbatim);
+            let existing = crate::library::load_library(&state.root)
+                .excerpt_receipts
+                .get(&source)
+                .and_then(|m| m.get(&excerpt))
+                .cloned();
+            let signer = match existing {
+                Some(ref prev)
+                    if prev.method == ExcerptVerifyMethod::HumanVerified
+                        && prev.body_hash == new_hash =>
+                {
+                    prev.signed_by
+                        .clone()
+                        .or_else(|| crate::workspace::resolve_git_user_name(&state.root))
+                }
+                _ => crate::workspace::resolve_git_user_name(&state.root),
+            };
+            (ExcerptVerifyMethod::HumanVerified, signer)
         };
-        let _ = write_excerpt_verify_receipt(&state.root, &source, &excerpt, &verbatim, method);
+        let _ = write_excerpt_verify_receipt(
+            &state.root,
+            &source,
+            &excerpt,
+            &verbatim,
+            method,
+            signed_by,
+        );
     } else {
         remove_excerpt_verify_receipt(&state.root, &source, &excerpt);
     }

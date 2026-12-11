@@ -653,6 +653,34 @@ pub fn render_card_preview_drawer(
                 ctx_html.push_str(&format!(r#"<div class="{cls}">{}</div>"#, escape_html(msg)));
             }
         }
+        if doc.frontmatter.kind == CardKind::Claim
+            && st.human_current
+            && let Some(hs) = td
+                .evidence
+                .get(card_id)
+                .and_then(|e| e.human_signoff.as_ref())
+        {
+            let by_html = hs
+                .signed_by
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" by {}", escape_html(s.trim())))
+                .unwrap_or_default();
+            let waived_html = if st.referee_gap_waived {
+                " &middot; waived gap"
+            } else {
+                ""
+            };
+            let note_html = if hs.note.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", escape_html(hs.note.trim()))
+            };
+            ctx_html.push_str(&format!(
+                r#"<div class="small muted" style="margin-bottom:8px">Human sign-off: <code>{}</code>{by_html}{waived_html}{note_html}</div>"#,
+                escape_html(&st.short_hash)
+            ));
+        }
     }
 
     // Cited SRC excerpts
@@ -827,6 +855,31 @@ pub fn render_excerpt_preview_drawer(
         ctx_html.push_str(r#"<div class="ctx-line err" style="margin-bottom:8px">Flagged suspect — downstream frontier paused until human review.</div>"#);
     } else if ws.library.is_excerpt_receipt_stale(source_id, excerpt_slug) {
         ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Modified after PDF verification — re-verify against PDF.</div>"#);
+    } else if ws.library.is_excerpt_verified(source_id, excerpt_slug)
+        && let Some(rec) = ws
+            .library
+            .excerpt_receipts
+            .get(source_id)
+            .and_then(|m| m.get(excerpt_slug))
+    {
+        let date_s = rec.verified_at.format("%Y-%m-%d").to_string();
+        let line = match rec.method {
+            crate::model::ExcerptVerifyMethod::HumanVerified => {
+                let by_html = rec
+                    .signed_by
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(" by {}", escape_html(s.trim())))
+                    .unwrap_or_default();
+                format!("Verified (human){by_html} &middot; {date_s}")
+            }
+            crate::model::ExcerptVerifyMethod::OpenedTexExact => {
+                format!("Verified (opened TeX exact) &middot; {date_s}")
+            }
+        };
+        ctx_html.push_str(&format!(
+            r#"<div class="small muted" style="margin-bottom:8px">{line}</div>"#
+        ));
     }
 
     // Used by cards

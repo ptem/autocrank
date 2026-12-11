@@ -2511,12 +2511,7 @@ pub async fn validate_cook_branch_target(ws_root: &Path, branch: &str) -> Result
 }
 
 fn excerpt_receipt_eq(a: &ExcerptVerifyReceipt, b: &ExcerptVerifyReceipt) -> bool {
-    a.source_id == b.source_id
-        && a.excerpt_slug == b.excerpt_slug
-        && a.body_hash == b.body_hash
-        && a.method == b.method
-        && a.verified_at == b.verified_at
-        && a.extra == b.extra
+    a == b
 }
 
 fn human_only_statement_history(ev: &EvidenceFile) -> Vec<&StatementHistoryEntry> {
@@ -4200,6 +4195,7 @@ mod tests {
                 claim_hash: "deadbeef".into(),
                 note: "forged".into(),
                 signed_at: chrono::Utc::now(),
+                signed_by: None,
                 had_override_warnings: Vec::new(),
                 waived_referee_gap_hash: None,
             }),

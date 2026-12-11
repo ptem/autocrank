@@ -6332,3 +6332,174 @@ async fn workbench_check_failure_memory_empty_output_readonly_export_and_dead_en
         "fenced obstruction with unclosed `$` must not trigger KaTeX lint errors: {lint_issues:?}"
     );
 }
+
+#[tokio::test]
+async fn signed_by_attribution_renders_in_details_panels_only_and_handles_unset_gracefully() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    init_workspace(root, "attr-test", "t1", VerificationMode::Informal).unwrap();
+
+    // Configure repo-local git user.name so attribution is deterministic inside pure Nix sandboxes.
+    let git_sync = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_sync(&["init", "-b", "main"]);
+    git_sync(&["config", "user.name", "Ada Lovelace"]);
+    git_sync(&["config", "user.email", "ada@example.com"]);
+
+    // Register a paper source + excerpt and verify it as Ada.
+    let pdf_src = tmp.path().join("paper.pdf");
+    std::fs::write(&pdf_src, b"%PDF-1.4\n%%EOF\n").unwrap();
+    let (sid, _) = crate::library::add_local_pdf(
+        root,
+        &pdf_src,
+        Some("lovelace-1843"),
+        Some("Lovelace (1843)"),
+        false,
+    )
+    .await
+    .unwrap();
+    let (ex_slug, _) = crate::library::create_excerpt(
+        root,
+        &sid,
+        "Note G Theorem",
+        Some("p. 700"),
+        Some(700),
+        ExcerptStatus::Draft,
+    )
+    .unwrap();
+    crate::library::set_excerpt_status(root, &sid, &ex_slug, ExcerptStatus::Verified).unwrap();
+
+    // Automatic OpenedTexExact receipt must NEVER stamp signed_by!
+    let auto_rec = crate::library::write_excerpt_verify_receipt(
+        root,
+        &sid,
+        "auto-ex",
+        "Auto theorem.",
+        ExcerptVerifyMethod::OpenedTexExact,
+        Some("Ada Lovelace".into()),
+    )
+    .unwrap();
+    assert_eq!(auto_rec.signed_by, None);
+    crate::library::remove_excerpt_verify_receipt(root, &sid, "auto-ex");
+
+    // Create a claim citing the verified excerpt and sign it off via Workbench POST /verify.
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        format!(
+            "+++\ntitle = \"Bernoulli Claim\"\nsources = [\"{sid}#{ex_slug}\"]\n+++\n\n## Statement\n\n$B_n$ is rational.\n\n## Proof\n\nFollows from Note G.\n"
+        ),
+    )
+    .unwrap();
+
+    let csrf = "attr-csrf";
+    let st = Arc::new(AppState {
+        root: root.canonicalize().unwrap(),
+        mode: AccessMode::LocalEdit,
+        csrf_token: csrf.into(),
+        allowed_hosts: vec!["127.0.0.1:8765".into()],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st);
+
+    let verify_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/verify")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}&note=Checked+line+by+line")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_resp.status(), StatusCode::SEE_OTHER);
+
+    // Check persisted receipts.
+    let ws = Workspace::load(root).unwrap();
+    let ev = ws.load_evidence("t1", "c1");
+    assert_eq!(
+        ev.human_signoff.as_ref().unwrap().signed_by.as_deref(),
+        Some("Ada Lovelace")
+    );
+    let ex_rec = &ws.library.excerpt_receipts[&sid][&ex_slug];
+    assert_eq!(ex_rec.signed_by.as_deref(), Some("Ada Lovelace"));
+
+    let fetch = |uri: String| {
+        let app_c = app.clone();
+        async move {
+            let r = app_c
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header(header::HOST, "127.0.0.1:8765")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "uri={uri}");
+            String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+        }
+    };
+
+    // 1. Workbench right rail shows `by Ada Lovelace`.
+    let wb_html = fetch("/t/t1/c/c1".into()).await;
+    assert!(wb_html.contains("by Ada Lovelace"));
+
+    // 2. Board preview drawers show `by Ada Lovelace`, while Board page proper does NOT clutter card tiles!
+    let card_drawer = fetch("/t/t1/c/c1/preview-drawer".into()).await;
+    assert!(card_drawer.contains("Human sign-off:"));
+    assert!(card_drawer.contains("by Ada Lovelace"));
+    let ex_drawer = fetch(format!("/library/{sid}/e/{ex_slug}/preview-drawer")).await;
+    assert!(ex_drawer.contains("Verified (human) by Ada Lovelace"));
+    let board_html = fetch("/t/t1/graph".into()).await;
+    assert!(
+        !board_html.contains("Ada Lovelace"),
+        "Board proper must not display signed_by on card tiles"
+    );
+
+    // 3. Library excerpt header shows `by Ada Lovelace`.
+    let lib_html = fetch(format!("/library/{sid}/e/{ex_slug}")).await;
+    assert!(lib_html.contains("by Ada Lovelace"));
+
+    // 4. Audit dossier includes `verified (human: Ada Lovelace)`.
+    let eval = evaluate_workspace(&ws);
+    let report = crate::audit::build_audit_report(
+        &ws,
+        &eval,
+        &crate::drivers::DriversFile::default(),
+        Some("t1"),
+    )
+    .unwrap();
+    let md = crate::audit::render_audit_markdown(&report);
+    assert!(md.contains("verified (human: Ada Lovelace)"));
+
+    // 5. Clearing signed_by (simulating unset git user.name) renders cleanly without dangling `by `.
+    let mut ev_anon = ev.clone();
+    ev_anon.human_signoff.as_mut().unwrap().signed_by = None;
+    ws.save_evidence("t1", "c1", &ev_anon).unwrap();
+    let wb_anon = fetch("/t/t1/c/c1".into()).await;
+    assert!(!wb_anon.contains("Ada Lovelace"));
+    assert!(!wb_anon.contains("</code> by "));
+}

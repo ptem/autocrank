@@ -1340,13 +1340,24 @@ pub fn render_claim_panes(
     if doc.frontmatter.kind == CardKind::Claim
         && let Some(hs) = ev.and_then(|e| e.human_signoff.as_ref())
     {
+        let by_html = hs
+            .signed_by
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!(" by {}", escape_html(s.trim())))
+            .unwrap_or_default();
         let hs_label = if st.human_current && st.referee_gap_waived {
             format!(
-                "Signed on <code>{}</code> &middot; waived referee gap",
+                "Signed on <code>{}</code>{by_html} &middot; waived referee gap",
                 escape_html(&st.short_hash)
             )
         } else if st.human_current {
-            format!("Signed on <code>{}</code>", escape_html(&st.short_hash))
+            format!(
+                "Signed on <code>{}</code>{by_html}",
+                escape_html(&st.short_hash)
+            )
+        } else if !by_html.is_empty() {
+            format!("Invalidated by edit (prior sign-off{by_html})")
         } else {
             "Invalidated by edit".to_string()
         };

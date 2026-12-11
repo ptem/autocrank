@@ -234,6 +234,8 @@ pub struct WaivedGapItem {
     pub title: String,
     pub finding_hash_short: String,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1345,6 +1347,7 @@ pub fn build_audit_report(
                     title: doc.frontmatter.title.clone(),
                     finding_hash_short: fp_short,
                     note: hs.note.trim().to_string(),
+                    signed_by: hs.signed_by.clone(),
                 });
             }
 
@@ -1488,12 +1491,20 @@ pub fn build_audit_report(
                             .and_then(|m| m.get(&slug))
                         {
                             Some(rec) => match rec.method {
-                                ExcerptVerifyMethod::HumanVerified => "verified (human)",
-                                ExcerptVerifyMethod::OpenedTexExact => "verified (opened_tex)",
+                                ExcerptVerifyMethod::HumanVerified => {
+                                    match rec.signed_by.as_deref().filter(|s| !s.trim().is_empty())
+                                    {
+                                        Some(who) => format!("verified (human: {})", who.trim()),
+                                        None => "verified (human)".to_string(),
+                                    }
+                                }
+                                ExcerptVerifyMethod::OpenedTexExact => {
+                                    "verified (opened_tex)".to_string()
+                                }
                             },
-                            None => "verified (legacy)",
+                            None => "verified (legacy)".to_string(),
                         };
-                        (title, "verified".to_string(), prov.to_string())
+                        (title, "verified".to_string(), prov)
                     } else {
                         let lbl = ex.frontmatter.status.label().to_string();
                         (title, lbl.clone(), lbl)
@@ -1801,8 +1812,14 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
     if !rs.waived_gaps.is_empty() {
         out.push_str("\n### Human-waived GAPs\n");
         for wg in &rs.waived_gaps {
+            let by_s = wg
+                .signed_by
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" by {}", s.trim()))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- `{}` ({}) — waived finding `{}`: {}\n",
+                "- `{}` ({}) — waived finding `{}`{by_s}: {}\n",
                 wg.card, wg.title, wg.finding_hash_short, wg.note
             ));
         }

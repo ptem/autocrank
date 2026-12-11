@@ -1741,21 +1741,27 @@ async fn main() -> Result<()> {
                     warnings.join(", ")
                 );
             }
+            let signed_by = crate::workspace::resolve_git_user_name(&root);
             ev.human_signoff = Some(HumanSignoff {
                 claim_hash: st.merkle_hash.clone(),
                 note: note.trim().to_string(),
                 signed_at: Utc::now(),
+                signed_by: signed_by.clone(),
                 had_override_warnings: warnings,
                 waived_referee_gap_hash,
             });
             ws.save_evidence(&thread, &claim, &ev)?;
+            let by_suffix = signed_by
+                .as_deref()
+                .map(|s| format!(" by {s}"))
+                .unwrap_or_default();
             let waived_suffix = if waive_gap {
                 " (waived referee gap)"
             } else {
                 ""
             };
             println!(
-                "Recorded human sign-off on `{thread}/{claim}` (hash {}){waived_suffix}",
+                "Recorded human sign-off on `{thread}/{claim}` (hash {}){by_suffix}{waived_suffix}",
                 st.short_hash
             );
         }

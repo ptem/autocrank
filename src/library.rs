@@ -278,18 +278,25 @@ pub fn write_excerpt_verify_receipt(
     excerpt_slug: &str,
     verbatim_body: &str,
     method: ExcerptVerifyMethod,
+    signed_by: Option<String>,
 ) -> Result<ExcerptVerifyReceipt> {
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         bail!("invalid source or excerpt slug");
     }
     let dir = root.join(".evidence").join("_excerpts").join(source_id);
     fs::create_dir_all(&dir)?;
+    let attr = if method == ExcerptVerifyMethod::HumanVerified {
+        signed_by.filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
     let rec = ExcerptVerifyReceipt {
         source_id: source_id.to_string(),
         excerpt_slug: excerpt_slug.to_string(),
         body_hash: excerpt_body_hash(verbatim_body),
         method,
         verified_at: Utc::now(),
+        signed_by: attr,
         extra: BTreeMap::new(),
     };
     let path = dir.join(format!("{excerpt_slug}.json"));
@@ -332,6 +339,7 @@ pub fn backfill_excerpt_receipts(root: &Path) -> Result<usize> {
                     ex_slug,
                     &doc.verbatim_body,
                     ExcerptVerifyMethod::HumanVerified,
+                    None,
                 )?;
                 written += 1;
             }
@@ -1711,12 +1719,15 @@ pub fn create_excerpt_with_meta(
     fs::write(&path, content)?;
     if final_status == ExcerptStatus::Verified {
         let (verbatim, _) = split_excerpt_body(&text);
-        let method = if auto_verified {
-            ExcerptVerifyMethod::OpenedTexExact
+        let (method, signed_by) = if auto_verified {
+            (ExcerptVerifyMethod::OpenedTexExact, None)
         } else {
-            ExcerptVerifyMethod::HumanVerified
+            (
+                ExcerptVerifyMethod::HumanVerified,
+                crate::workspace::resolve_git_user_name(root),
+            )
         };
-        write_excerpt_verify_receipt(root, source_id, &slug, &verbatim, method)?;
+        write_excerpt_verify_receipt(root, source_id, &slug, &verbatim, method, signed_by)?;
     }
     Ok((slug, path))
 }
@@ -1818,12 +1829,14 @@ pub fn set_excerpt_status(
     fs::write(&p, updated)?;
     if status == ExcerptStatus::Verified {
         let (verbatim, _) = split_excerpt_body(&body);
+        let signer = crate::workspace::resolve_git_user_name(root);
         write_excerpt_verify_receipt(
             root,
             source_id,
             excerpt_slug,
             &verbatim,
             ExcerptVerifyMethod::HumanVerified,
+            signer,
         )?;
     } else {
         remove_excerpt_verify_receipt(root, source_id, excerpt_slug);
@@ -1852,6 +1865,7 @@ pub fn verify_all_source_excerpts(root: &Path, source_id: &str) -> Result<(usize
     let pre_eval = crate::workspace::Workspace::load(root)
         .ok()
         .map(|w| crate::merkle::evaluate_workspace(&w));
+    let signer = crate::workspace::resolve_git_user_name(root);
     let mut verified_count = 0usize;
     if let Some(ex_map) = lib.excerpts.get(source_id) {
         for ex_slug in ex_map.keys() {
@@ -1874,6 +1888,7 @@ pub fn verify_all_source_excerpts(root: &Path, source_id: &str) -> Result<(usize
                 ex_slug,
                 &verbatim,
                 ExcerptVerifyMethod::HumanVerified,
+                signer.clone(),
             )?;
             verified_count += 1;
         }

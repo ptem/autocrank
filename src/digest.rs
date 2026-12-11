@@ -204,6 +204,7 @@ mod tests {
                     claim_hash: good_hash,
                     note: "checked".into(),
                     signed_at: Utc::now(),
+                    signed_by: None,
                     had_override_warnings: Vec::new(),
                     waived_referee_gap_hash: None,
                 }),

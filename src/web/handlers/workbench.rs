@@ -1767,6 +1767,7 @@ pub async fn verify_claim_handler(
         claim_hash: st.merkle_hash.clone(),
         note: form.note.trim().to_string(),
         signed_at: Utc::now(),
+        signed_by: crate::workspace::resolve_git_user_name(&state.root),
         had_override_warnings: warnings,
         waived_referee_gap_hash,
     });

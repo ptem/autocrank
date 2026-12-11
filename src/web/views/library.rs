@@ -431,12 +431,36 @@ pub fn render_library_partial(
 
             let ex_glyph = excerpt_status_glyph(lib, sid, ex_slug, ex_doc);
             let ex_chip = render_status_chip(ex_glyph.tone, ex_glyph.header_code, false);
-            let method_title = lib
-                .excerpt_receipts
-                .get(sid)
-                .and_then(|m| m.get(ex_slug))
-                .map(|rec| format!(r#" title="Verification receipt: {}""#, rec.method.label()))
+            let ex_receipt = lib.excerpt_receipts.get(sid).and_then(|m| m.get(ex_slug));
+            let method_title = ex_receipt
+                .map(|rec| {
+                    let by = rec
+                        .signed_by
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| format!(" · by {}", escape_html(s.trim())))
+                        .unwrap_or_default();
+                    format!(
+                        r#" title="Verification receipt: {}{by}""#,
+                        rec.method.label()
+                    )
+                })
                 .unwrap_or_default();
+            let signed_by_meta = if !is_stale_rec {
+                ex_receipt
+                    .filter(|rec| rec.method == crate::model::ExcerptVerifyMethod::HumanVerified)
+                    .and_then(|rec| rec.signed_by.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| {
+                        format!(
+                            r#"<span class="meta-sep">|</span><span class="mono t-sub">by {}</span>"#,
+                            escape_html(s.trim())
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let suspect_note = if is_suspect {
                 r#"<span class="meta-sep">|</span><span class="mono t-err">pauses frontier</span>"#
             } else if is_stale_rec {
@@ -467,7 +491,7 @@ pub fn render_library_partial(
     <div class="lib-title-line">
       <h1>{title}</h1>
       <span{method_title}>{ex_chip}</span>
-      {pg_meta}{suspect_note}
+      {pg_meta}{signed_by_meta}{suspect_note}
     </div>
   </div>
   <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center;flex-shrink:0">{suspect_btn}{verify_btn}</div>

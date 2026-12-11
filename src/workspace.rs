@@ -1858,6 +1858,29 @@ pub fn git_head_if_file_clean(root: &Path, rel_path: &str) -> Option<String> {
     }
 }
 
+/// Resolve the local or global Git `user.name` for optional contributor attribution on human
+/// sign-offs and excerpt verification receipts. Returns `None` cleanly if Git is unavailable or
+/// `user.name` is unset/empty (never blocks sign-off).
+pub fn resolve_git_user_name(root: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["config", "--get", "user.name"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Returns `Some(HEAD_sha)` when `threads/<thread>/cards/<card_id>.md` is tracked in `HEAD`
 /// and every math-relevant path in its transitive dependency/excerpt/check cone (excluding
 /// `.evidence/` and `routes.toml`) has zero uncommitted or untracked changes.
