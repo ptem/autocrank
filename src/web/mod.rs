@@ -414,6 +414,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 post(ledger::save_convention_handler),
             )
             .route(
+                "/t/{thread}/conventions/delete",
+                post(ledger::delete_convention_handler),
+            )
+            .route(
+                "/t/{thread}/conventions/promote",
+                post(ledger::promote_convention_handler),
+            )
+            .route(
                 "/t/{thread}/c/{claim}/save",
                 post(workbench::save_claim_handler),
             )

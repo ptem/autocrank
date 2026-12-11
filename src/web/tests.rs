@@ -740,6 +740,8 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/t/t1/routes/add",
         "/t/t1/routes/update",
         "/t/t1/conventions/save",
+        "/t/t1/conventions/delete",
+        "/t/t1/conventions/promote",
         "/t/t1/c/c1/save",
         "/t/t1/c/c1/lifecycle",
         "/t/t1/c/c1/kind",
@@ -5493,4 +5495,221 @@ async fn board_cook_non_frontier_option_a_toolbar_scope_and_preflight() {
             "expected 400 for uncookable card {bad_card}"
         );
     }
+}
+
+#[tokio::test]
+async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_delete() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    crate::workspace::add_shared_convention(
+        dir.path(),
+        "laplacian",
+        "$\\mathcal{L}_G$",
+        "Normalized Laplacian",
+        Some(("\\cL".into(), "\\mathcal{L}".into())),
+        Some("$I - T_G$ in BG08".into()),
+    )
+    .unwrap();
+    crate::workspace::add_convention(
+        dir.path(),
+        "t1",
+        "laplacian",
+        "$\\mathcal{L}_G$",
+        "Thread-overridden lazy Laplacian",
+        None,
+        None,
+    )
+    .unwrap();
+    crate::workspace::add_convention(
+        dir.path(),
+        "t1",
+        "local_only",
+        "$\\varepsilon$",
+        "Unused local symbol",
+        None,
+        None,
+    )
+    .unwrap();
+    crate::workspace::update_claim_link(dir.path(), "t1", "c1", "conventions", "laplacian", true)
+        .unwrap();
+
+    let st = Arc::new(AppState {
+        root: dir.path().canonicalize().unwrap(),
+        mode: AccessMode::LocalEdit,
+        csrf_token: "tok".into(),
+        allowed_hosts: vec![],
+        evidence_lock: AsyncMutex::new(()),
+        sync_lock: Arc::new(AsyncMutex::new(())),
+        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+        active_referees: Mutex::new(HashMap::new()),
+        swarm: Arc::new(crate::swarm::SwarmManager::new()),
+        last_sync: Mutex::new(None),
+        last_probe: Mutex::new(None),
+    });
+    let app = build_router(st);
+
+    // 1. Ledger page renders the 2A shell, hides empty legacy sources, and includes shadowed override
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/ledger")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains(r#"id="conv-shell""#));
+    assert!(html.contains(r#"id="conv-ledger-data""#));
+    assert!(html.contains("Thread-overridden lazy Laplacian"));
+    assert!(html.contains("Normalized Laplacian"));
+    assert!(
+        !html.contains("conv-legacy-wrap"),
+        "empty threads/t1/sources.toml must remain hidden"
+    );
+
+    // 2. Deleting a referenced shared convention is rejected (400)
+    let r_ref_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/conventions/delete")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&scope=shared&key=laplacian"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Note: t1 overrides laplacian, so shared laplacian has 0 non-overridden card refs right now;
+    // first revert the thread override, THEN test rejecting deletion of referenced shared laplacian!
+    assert_eq!(r_ref_del.status(), StatusCode::SEE_OTHER);
+
+    // Re-add shared laplacian so we can test reverting a referenced thread override cleanly
+    crate::workspace::add_shared_convention(
+        dir.path(),
+        "laplacian",
+        "$\\mathcal{L}_G$",
+        "Normalized Laplacian",
+        None,
+        None,
+    )
+    .unwrap();
+
+    // 3. Reverting thread override while referenced succeeds (shared definition still resolves it)
+    let r_rev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/conventions/delete")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&scope=thread&key=laplacian"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rev.status(), StatusCode::SEE_OTHER);
+
+    // 4. Now deleting the referenced shared convention MUST fail with 400
+    let r_block = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/conventions/delete")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&scope=shared&key=laplacian"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_block.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Promoting `local_only` moves it to workspace-root conventions.toml
+    let r_prom = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/conventions/promote")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&key=local_only"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_prom.status(), StatusCode::SEE_OTHER);
+    let ws = Workspace::load(dir.path()).unwrap();
+    assert!(ws.conventions.symbols.contains_key("local_only"));
+    assert!(
+        !ws.threads["t1"]
+            .conventions
+            .symbols
+            .contains_key("local_only")
+    );
+
+    // 6. Deleting unused promoted shared convention succeeds
+    let r_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/conventions/delete")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&scope=shared&key=local_only"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_del.status(), StatusCode::SEE_OTHER);
+    let ws2 = Workspace::load(dir.path()).unwrap();
+    assert!(!ws2.conventions.symbols.contains_key("local_only"));
+
+    // 7. Non-empty legacy `threads/t1/sources.toml` renders the quiet disclosure
+    fs::write(
+        dir.path().join("threads/t1/sources.toml"),
+        "[sources.legacy-paper]\ncitation = \"Legacy Paper (1999)\"\nprovenance = \"local_pdf\"\nref_note = \"Thm 1\"\n",
+    )
+    .unwrap();
+    let resp_leg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/ledger")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html_leg = String::from_utf8(
+        resp_leg
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html_leg.contains("conv-legacy-wrap"));
+    assert!(html_leg.contains("Legacy Paper (1999)"));
 }

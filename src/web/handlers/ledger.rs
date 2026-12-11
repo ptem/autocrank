@@ -1,7 +1,10 @@
 use super::FlashQuery;
 use crate::web::views;
 use crate::web::{AppState, load_ws, percent_encode_query, require_thread, verify_mutation};
-use crate::workspace::{add_convention, add_shared_convention};
+use crate::workspace::{
+    add_convention, add_shared_convention, promote_convention, remove_convention,
+    remove_shared_convention,
+};
 use axum::{
     Form,
     extract::{Path as AxPath, Query, State},
@@ -100,6 +103,126 @@ pub async fn save_convention_handler(
     match res {
         Ok(()) => Redirect::to(&format!(
             "/t/{thread}/ledger?msg=Saved%20convention#{anchor}",
+        ))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DeleteConventionForm {
+    csrf: String,
+    #[serde(default)]
+    scope: String,
+    key: String,
+}
+
+pub async fn delete_convention_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<DeleteConventionForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let key = form.key.trim();
+    if key.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Convention key is required").into_response();
+    }
+    let ws = match load_ws(&state) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_thread(&ws, &thread) {
+        return resp;
+    }
+
+    let is_shared = form.scope.trim().eq_ignore_ascii_case("shared");
+    let is_reverting_override = !is_shared && ws.conventions.symbols.contains_key(key);
+
+    if !is_reverting_override {
+        let mut card_refs = 0usize;
+        if is_shared {
+            for otd in ws.threads.values() {
+                if otd.conventions.symbols.contains_key(key) {
+                    continue;
+                }
+                for oc in otd.claims.values() {
+                    if oc.frontmatter.conventions.iter().any(|k| k == key) {
+                        card_refs += 1;
+                    }
+                }
+            }
+        } else if let Some(td) = ws.threads.get(&thread) {
+            for oc in td.claims.values() {
+                if oc.frontmatter.conventions.iter().any(|k| k == key) {
+                    card_refs += 1;
+                }
+            }
+        }
+        let mut excerpt_refs = 0usize;
+        if is_shared {
+            for ex_map in ws.library.excerpts.values() {
+                for ex_doc in ex_map.values() {
+                    if ex_doc.frontmatter.conventions.iter().any(|k| k == key) {
+                        excerpt_refs += 1;
+                    }
+                }
+            }
+        }
+        if card_refs > 0 || excerpt_refs > 0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Cannot delete convention `{key}`: still referenced by {card_refs} card(s) and {excerpt_refs} excerpt(s)"
+                ),
+            )
+                .into_response();
+        }
+    }
+
+    let res = if is_shared {
+        remove_shared_convention(&state.root, key)
+    } else {
+        remove_convention(&state.root, &thread, key)
+    };
+    match res {
+        Ok(()) if is_reverting_override => Redirect::to(&format!(
+            "/t/{thread}/ledger?msg=Reverted%20override%20to%20shared#shared-conv-{}",
+            percent_encode_query(key)
+        ))
+        .into_response(),
+        Ok(()) => {
+            Redirect::to(&format!("/t/{thread}/ledger?msg=Removed%20convention")).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PromoteConventionForm {
+    csrf: String,
+    key: String,
+}
+
+pub async fn promote_convention_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<PromoteConventionForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let key = form.key.trim();
+    if key.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Convention key is required").into_response();
+    }
+    match promote_convention(&state.root, &thread, key) {
+        Ok(()) => Redirect::to(&format!(
+            "/t/{thread}/ledger?msg=Promoted%20convention%20to%20shared#shared-conv-{}",
+            percent_encode_query(key)
         ))
         .into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
