@@ -16,7 +16,7 @@ autocrank init my-research --theme balmer
 cd my-research
 ```
 
-Override the install folder with `AUTOCRANK_INSTALL_DIR=/usr/local/bin` or pin a release with `AUTOCRANK_VERSION=v0.1.1`. On Windows, run inside WSL2 (the Linux `musl` binary runs without extra system libraries).
+Override the install folder with `AUTOCRANK_INSTALL_DIR=/usr/local/bin` or pin a release with `AUTOCRANK_VERSION=v0.1.2`. On Windows, run inside WSL2 (the Linux `musl` binary runs without extra system libraries).
 
 When `nix` is not on `PATH` (or you pass `--no-nix`), `init` skips `flake.nix` and `.envrc`. Your workspace uses whatever `python3`, `elan`/`lean`, `sage`, `gp`, or `pdflatex` is already installed on your machine.
 

@@ -54,7 +54,7 @@
       packages = forAllSystems (system: pkgs: rec {
         autocrank = pkgs.rustPlatform.buildRustPackage {
           pname = "autocrank";
-          version = "0.1.1";
+          version = "0.1.2";
           src = self;
           cargoLock = {
             lockFile = ./Cargo.lock;
@@ -78,7 +78,7 @@
         '';
         clippy = pkgs.rustPlatform.buildRustPackage {
           pname = "autocrank-clippy";
-          version = "0.1.1";
+          version = "0.1.2";
           src = self;
           cargoLock = {
             lockFile = ./Cargo.lock;
