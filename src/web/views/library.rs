@@ -214,8 +214,10 @@ pub fn render_library_partial(
                             title = escape_html(&cdoc.frontmatter.title),
                         ));
                     }
-                    let audits_direct =
-                        cdoc.frontmatter
+                    let audits_direct = cdoc.frontmatter.lifecycle
+                        == crate::model::Lifecycle::Active
+                        && cdoc
+                            .frontmatter
                             .audited_excerpt
                             .as_deref()
                             .is_some_and(|raw| {
@@ -304,21 +306,47 @@ pub fn render_library_partial(
             };
 
             let rendered = render_markdown_in_workspace(&ex_doc.body, ws, &active_thread.slug);
+            let is_stub = ex_doc.verbatim_body.trim().is_empty()
+                || ex_doc
+                    .verbatim_body
+                    .to_ascii_lowercase()
+                    .contains("transcribe the exact theorem statement");
             let left_html = if mode.is_read_only() {
                 format!(
                     r#"<div class="ws-preview-col">{meta_strip}<div class="prose">{rendered}</div></div>"#
                 )
             } else {
+                let audit_btn = if audited_by_links.is_empty() && !is_stub {
+                    r#"<button type="submit" form="ex-audit-form" onclick="return !window.AUTOCRANK_DIRTY || confirm('Unsaved edits in the excerpt will not be included in the new audit card. Continue?')">Audit as claim</button>"#
+                } else {
+                    ""
+                };
+                let save_verify_btn = if !is_verified {
+                    r#"<button type="submit" name="verify" value="1">Save &amp; Verify</button>"#
+                } else {
+                    ""
+                };
+                let audit_form = if audited_by_links.is_empty() && !is_stub {
+                    format!(
+                        r#"<form id="ex-audit-form" method="post" action="/library/{sid_esc}/e/{ex_esc}/audit" hidden>
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="thread" class="js-active-thread" value="{tslug}" />
+</form>"#,
+                        tslug = escape_html(&active_thread.slug),
+                    )
+                } else {
+                    String::new()
+                };
                 format!(
                     r##"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/save" class="ws-editor-col" style="min-height:0">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
   {meta_strip}
   <div class="col-bar">
-    <span>Cite as <code>{sid_esc}#{ex_esc}</code></span>
-    <button type="submit" class="primary">Save</button>
+    <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Cite as <code>{sid_esc}#{ex_esc}</code></span>
+    <div class="ex-toolbar" style="display:flex;gap:6px;align-items:center;flex-shrink:0">{audit_btn}{save_verify_btn}<button type="submit" class="primary">Save</button></div>
   </div>
   <textarea name="raw_text" class="code-ed" style="min-height:240px" spellcheck="false"
-    hx-post="/t/{tslug}/api/preview-md"
+    hx-post="/t/{tslug}/api/preview-excerpt"
     hx-trigger="keyup changed delay:250ms"
     hx-target="#ex-preview"
     hx-swap="innerHTML">{raw}</textarea>
@@ -327,7 +355,7 @@ pub fn render_library_partial(
     <span class="small muted"><code>## Notes</code> unhashed &amp; hidden from referees</span>
   </div>
   <div id="ex-preview" class="ws-preview-col prose" style="flex:1;overflow-y:auto">{rendered}</div>
-</form>"##,
+</form>{audit_form}"##,
                     tslug = escape_html(&active_thread.slug),
                     raw = escape_html(&ex_doc.raw_text),
                 )
@@ -836,6 +864,7 @@ pub fn render_library_page(
   var filterBtns = Array.from(document.querySelectorAll("[data-lib-filter]"));
   var curFilter = "all";
   var OPEN_KEY = "autocrank_lib_open";
+  var FILTER_KEY = "autocrank_lib_filter";
   function readOpenMap() {
     try { return JSON.parse(sessionStorage.getItem(OPEN_KEY) || "{}") || {}; } catch (_) { return {}; }
   }
@@ -874,8 +903,11 @@ pub fn render_library_page(
       setGroupOpen(sid, !isOpen, true);
     });
   });
-  function applyLibFilter(f) {
+  function applyLibFilter(f, persist) {
     curFilter = f;
+    if (persist !== false) {
+      try { sessionStorage.setItem(FILTER_KEY, f); } catch (_) {}
+    }
     filterBtns.forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-lib-filter") === f);
     });
@@ -906,9 +938,23 @@ pub fn render_library_page(
   }
   filterBtns.forEach(function (b) {
     b.addEventListener("click", function () {
-      applyLibFilter(b.getAttribute("data-lib-filter") || "all");
+      applyLibFilter(b.getAttribute("data-lib-filter") || "all", true);
     });
   });
+  try {
+    var savedFilter = sessionStorage.getItem(FILTER_KEY);
+    if (savedFilter && savedFilter !== "all" && filterBtns.some(function (b) { return b.getAttribute("data-lib-filter") === savedFilter; })) {
+      applyLibFilter(savedFilter, false);
+      var activeCard = tree ? tree.querySelector(".lib-ex-card.active, .lib-src-card.active") : null;
+      var activeGroup = activeCard ? activeCard.closest("[data-lib-group]") : null;
+      var activeHidden = !!(activeCard && (activeCard.hidden || (activeGroup && activeGroup.hidden)));
+      var anyVisible = tree ? !!tree.querySelector("[data-lib-group]:not([hidden])") : true;
+      var justActed = /[?&]msg=/.test(location.search);
+      if (!anyVisible || (activeHidden && !justActed)) {
+        applyLibFilter("all", true);
+      }
+    }
+  } catch (_) {}
   window.autocrankSetLibActive = function (sid, ex) {
     if (!tree) return;
     tree.querySelectorAll(".lib-src-card.active, .lib-ex-card.active").forEach(function (el) {
@@ -929,6 +975,11 @@ pub fn render_library_page(
       });
     }
     if (target) {
+      var targetGroup = target.closest("[data-lib-group]");
+      if (target.hidden || (targetGroup && targetGroup.hidden)) {
+        applyLibFilter("all", true);
+        setGroupOpen(sid, true, false);
+      }
       target.classList.add("active");
       try { target.scrollIntoView({ block: "nearest" }); } catch (_) {}
     }

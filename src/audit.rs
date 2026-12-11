@@ -1129,7 +1129,8 @@ pub fn build_audit_report(
                         return true;
                     }
                     // Suppress duplicate noise when the upstream origin is an in-scope active
-                    // claim already reported under Open / blocked claims.
+                    // claim already reported under Open / blocked claims, or a direct inactive
+                    // dependency already reported at the loop above.
                     let in_scope_origin_claim = t.origin.as_deref().is_some_and(|orig| {
                         let (ot, oc) = parse_card_ref(&key.thread, orig);
                         let ok = CardKey::new(ot, oc);
@@ -1138,7 +1139,16 @@ pub fn build_audit_report(
                                 .card(ot, oc)
                                 .is_some_and(|d| d.frontmatter.kind == CardKind::Claim)
                     });
-                    !in_scope_origin_claim
+                    let direct_inactive_origin = t.origin.as_deref().is_some_and(|orig| {
+                        let (ot, oc) = parse_card_ref(&key.thread, orig);
+                        doc.frontmatter.deps.iter().any(|raw| {
+                            let (dt, dc) = parse_card_ref(&key.thread, raw);
+                            dt == ot && dc == oc
+                        }) && ws
+                            .card(ot, oc)
+                            .is_some_and(|d| d.frontmatter.lifecycle != Lifecycle::Active)
+                    });
+                    !in_scope_origin_claim && !direct_inactive_origin
                 })
                 .map(|t| sanitize_audit_text(&ws.root, &t.message))
                 .collect();

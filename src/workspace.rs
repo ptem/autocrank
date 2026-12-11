@@ -2554,6 +2554,8 @@ pub struct FromExcerptOutcome {
     pub conventions: Vec<String>,
     pub sources: Vec<String>,
     pub warnings: Vec<String>,
+    pub direct_citers: Vec<String>,
+    pub transitive_citers: Vec<String>,
     pub locked: bool,
 }
 
@@ -2562,6 +2564,7 @@ pub struct FromExcerptOutcome {
 /// deadlocks), seeds `## Statement` from `ex.verbatim_body`, copies root + transitive context
 /// `conventions` (warning on thread-local shadows), and links canonicalized prerequisite `context`
 /// excerpts (excluding the audited excerpt itself) in `sources`.
+#[allow(clippy::too_many_arguments)]
 pub fn create_card_from_excerpt(
     root: &Path,
     thread: &str,
@@ -2569,6 +2572,7 @@ pub fn create_card_from_excerpt(
     explicit_slug: Option<&str>,
     explicit_title: Option<&str>,
     lock: bool,
+    force: bool,
 ) -> Result<FromExcerptOutcome> {
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
@@ -2604,12 +2608,72 @@ pub fn create_card_from_excerpt(
 
     let canonical_ae = format!("{source_id}#{ex_slug}");
 
+    if !force {
+        let mut existing_audits = Vec::new();
+        for (ot_slug, otd) in &ws.threads {
+            for (oc_id, ocdoc) in &otd.claims {
+                if ocdoc.frontmatter.lifecycle != Lifecycle::Active {
+                    continue;
+                }
+                if ocdoc
+                    .frontmatter
+                    .audited_excerpt
+                    .as_deref()
+                    .is_some_and(|raw| {
+                        let (s, e) = crate::library::parse_source_ref(raw);
+                        s == source_id && e == Some(ex_slug)
+                    })
+                {
+                    existing_audits.push(format!("{ot_slug}/{oc_id}"));
+                }
+            }
+        }
+        if !existing_audits.is_empty() {
+            bail!(
+                "excerpt `{canonical_ae}` is already audited by active card(s): {} (pass `--force` to create an additional audit card)",
+                existing_audits.join(", ")
+            );
+        }
+    }
+
+    let mut warnings = Vec::new();
+    let is_verified = ws.library.is_excerpt_verified(source_id, ex_slug);
+    if !is_verified {
+        if lock {
+            warnings.push(format!(
+                "locking statement seeded from unverified (`{}`) excerpt `{canonical_ae}`; confirm the transcription against the source before relying on the lock",
+                ex_doc.frontmatter.status.label()
+            ));
+        } else {
+            warnings.push(format!(
+                "excerpt `{canonical_ae}` is currently `{}` (not yet human-verified against the source)",
+                ex_doc.frontmatter.status.label()
+            ));
+        }
+    }
+    if ex_doc.frontmatter.suspect {
+        warnings.push(format!(
+            "excerpt `{canonical_ae}` is flagged `suspect`; inspect its `## Notes` and confirm exact hypotheses before finalizing"
+        ));
+    }
+
     // Collect canonicalized direct prerequisite `context` excerpts (excluding the audited excerpt itself)
     let mut sources_set: BTreeSet<String> = BTreeSet::new();
     for raw_ctx in &ex_doc.frontmatter.context {
         let (csid, cex) = crate::library::resolve_excerpt_context_ref(source_id, raw_ctx);
         if csid == source_id && cex == ex_slug {
             continue;
+        }
+        if ws
+            .library
+            .excerpts
+            .get(csid)
+            .and_then(|m| m.get(cex))
+            .is_none()
+        {
+            warnings.push(format!(
+                "prerequisite context excerpt `{csid}#{cex}` referenced by `{canonical_ae}` does not exist in `library/excerpts/`"
+            ));
         }
         sources_set.insert(format!("{csid}#{cex}"));
     }
@@ -2640,7 +2704,6 @@ pub fn create_card_from_excerpt(
         }
     }
 
-    let mut warnings = Vec::new();
     for ck in &conv_set {
         let in_root = ws.conventions.symbols.contains_key(ck);
         let in_thread = td.conventions.symbols.contains_key(ck);
@@ -2648,12 +2711,106 @@ pub fn create_card_from_excerpt(
             warnings.push(format!(
                 "convention `{ck}` is shadowed in `threads/{thread}/conventions.toml`; verify notation matches `{canonical_ae}`"
             ));
+        } else if !in_root && in_thread {
+            warnings.push(format!(
+                "convention `{ck}` referenced by `{canonical_ae}` (or its context) is only defined in `threads/{thread}/conventions.toml`; library excerpts require workspace-root `conventions.toml`"
+            ));
         } else if !in_root && !in_thread {
             warnings.push(format!(
                 "convention `{ck}` referenced by `{canonical_ae}` (or its context) is not defined in `conventions.toml`"
             ));
         }
     }
+
+    // Discover active cards citing this excerpt directly or transitively via excerpt `context`
+    let mut direct_citers = Vec::new();
+    let mut transitive_citers = Vec::new();
+    for (ot_slug, otd) in &ws.threads {
+        for (oc_id, ocdoc) in &otd.claims {
+            if ocdoc.frontmatter.lifecycle != Lifecycle::Active {
+                continue;
+            }
+            let direct = ocdoc.frontmatter.sources.iter().any(|raw| {
+                let (s, e) = crate::library::parse_source_ref(raw);
+                s == source_id && e == Some(ex_slug)
+            });
+            if direct {
+                direct_citers.push(format!("{ot_slug}/{oc_id}"));
+                continue;
+            }
+            let mut seen_c: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut q_c: std::collections::VecDeque<(String, String)> =
+                std::collections::VecDeque::new();
+            for raw in &ocdoc.frontmatter.sources {
+                let (s, e_opt) = crate::library::parse_source_ref(raw);
+                if let Some(e) = e_opt
+                    && seen_c.insert((s.to_string(), e.to_string()))
+                {
+                    q_c.push_back((s.to_string(), e.to_string()));
+                }
+            }
+            let mut found_trans = false;
+            while let Some((cs, ce)) = q_c.pop_front() {
+                let Some(cex_doc) = ws.library.excerpts.get(&cs).and_then(|m| m.get(&ce)) else {
+                    continue;
+                };
+                for raw_ctx in &cex_doc.frontmatter.context {
+                    let (ns, ne) = crate::library::resolve_excerpt_context_ref(&cs, raw_ctx);
+                    if ns == source_id && ne == ex_slug {
+                        found_trans = true;
+                        break;
+                    }
+                    if seen_c.insert((ns.to_string(), ne.to_string())) {
+                        q_c.push_back((ns.to_string(), ne.to_string()));
+                    }
+                }
+                if found_trans {
+                    break;
+                }
+            }
+            if found_trans {
+                transitive_citers.push(format!("{ot_slug}/{oc_id}"));
+            }
+        }
+    }
+    // Also include active downstream cards depending via `deps` on any direct or context-chain citer.
+    let direct_set: BTreeSet<String> = direct_citers.into_iter().collect();
+    let mut trans_set: BTreeSet<String> = transitive_citers.into_iter().collect();
+    let mut rev_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (ot_slug, otd) in &ws.threads {
+        for (oc_id, ocdoc) in &otd.claims {
+            if ocdoc.frontmatter.lifecycle != Lifecycle::Active
+                || ocdoc.frontmatter.kind == CardKind::DeadEnd
+            {
+                continue;
+            }
+            let child_key = format!("{ot_slug}/{oc_id}");
+            for raw_dep in &ocdoc.frontmatter.deps {
+                let (dt, dc) = crate::merkle::parse_card_ref(ot_slug, raw_dep);
+                rev_deps
+                    .entry(format!("{dt}/{dc}"))
+                    .or_default()
+                    .push(child_key.clone());
+            }
+        }
+    }
+    let mut q_dep: std::collections::VecDeque<String> =
+        direct_set.iter().chain(trans_set.iter()).cloned().collect();
+    let mut seen_dep: BTreeSet<String> = q_dep.iter().cloned().collect();
+    while let Some(cur) = q_dep.pop_front() {
+        if let Some(children) = rev_deps.get(&cur) {
+            for ch in children {
+                if seen_dep.insert(ch.clone()) {
+                    if !direct_set.contains(ch) {
+                        trans_set.insert(ch.clone());
+                    }
+                    q_dep.push_back(ch.clone());
+                }
+            }
+        }
+    }
+    let direct_citers: Vec<String> = direct_set.into_iter().collect();
+    let transitive_citers: Vec<String> = trans_set.into_iter().collect();
 
     let title = explicit_title
         .map(str::trim)
@@ -2730,6 +2887,8 @@ pub fn create_card_from_excerpt(
         conventions,
         sources,
         warnings,
+        direct_citers,
+        transitive_citers,
         locked,
     })
 }
@@ -3216,12 +3375,32 @@ pub fn render_thread_context(
 
     out.push_str("\n## Active Cards\n");
     let mut open_questions: Vec<String> = Vec::new();
+    let mut seen_questions: BTreeSet<String> = BTreeSet::new();
     let mut active_count = 0usize;
+    let mut dead_end_cards: Vec<(&String, &ClaimDoc)> = Vec::new();
+    let mut cited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
     for (id, doc) in &td.claims {
         if doc.frontmatter.lifecycle != Lifecycle::Active {
             continue;
         }
+        let (_, _, notes_sec) = split_body_sections(&doc.body);
+        for q in extract_open_questions_from_markdown(&notes_sec) {
+            let line = format!("- `{id}`: {q}");
+            if seen_questions.insert(line.clone()) {
+                open_questions.push(line);
+            }
+        }
+        if doc.frontmatter.kind == CardKind::DeadEnd {
+            dead_end_cards.push((id, doc));
+            continue;
+        }
         active_count += 1;
+        for raw_src in &doc.frontmatter.sources {
+            let (sid, ex_opt) = crate::library::parse_source_ref(raw_src);
+            if let Some(ex) = ex_opt {
+                cited_excerpts.insert((sid.to_string(), ex.to_string()));
+            }
+        }
         let st = &eval.states[id];
         let kind_tag = doc
             .frontmatter
@@ -3245,27 +3424,70 @@ pub fn render_thread_context(
             "- {kind_tag}`{id}` [{} | {}] {}{lock_tag}{flags}\n",
             st.label, st.short_hash, doc.frontmatter.title
         ));
-        let (_, _, notes_sec) = split_body_sections(&doc.body);
-        for line in notes_sec.lines() {
-            let t = line.trim().trim_start_matches(['-', '*', ' ']);
-            if t.starts_with('?') || t.starts_with("[?]") {
-                open_questions.push(format!("- `{id}`: {t}"));
-            }
-        }
     }
     if active_count == 0 {
         out.push_str("- (none)\n");
     }
 
-    if !open_questions.is_empty() {
-        out.push_str("\n## Open Questions (from `## Notes`)\n");
-        for q in open_questions {
-            out.push_str(&format!("{q}\n"));
+    for n in &td.notes {
+        if n.is_tex {
+            continue;
+        }
+        for q in extract_open_questions_from_markdown(&n.raw_text) {
+            let line = format!("- `notes/{}`: {q}", n.slug);
+            if seen_questions.insert(line.clone()) {
+                open_questions.push(line);
+            }
+        }
+    }
+    for (sid, ex) in &cited_excerpts {
+        if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+            for q in extract_open_questions_from_markdown(&ex_doc.notes_section) {
+                let line = format!("- `{sid}#{ex}`: {q}");
+                if seen_questions.insert(line.clone()) {
+                    open_questions.push(line);
+                }
+            }
         }
     }
 
-    if !td.routes.routes.is_empty() {
+    if !open_questions.is_empty() {
+        out.push_str("\n## Open Questions (from notes & scratch)\n");
+        const MAX_QUESTIONS: usize = 40;
+        for q in open_questions.iter().take(MAX_QUESTIONS) {
+            out.push_str(&format!("{q}\n"));
+        }
+        if open_questions.len() > MAX_QUESTIONS {
+            out.push_str(&format!(
+                "- ... (+{} more)\n",
+                open_questions.len() - MAX_QUESTIONS
+            ));
+        }
+    }
+
+    if !dead_end_cards.is_empty() || !td.routes.routes.is_empty() {
         out.push_str("\n## Routes & Dead Ends\n");
+        for (id, doc) in &dead_end_cards {
+            let (approach, obstruction, _) = split_body_sections(&doc.body);
+            let summary = first_nonempty_compact_line(&obstruction, 160)
+                .or_else(|| first_nonempty_compact_line(&approach, 160));
+            out.push_str(&format!("- [DEAD] `{id}` {}", doc.frontmatter.title));
+            if !doc.frontmatter.targets.is_empty() {
+                out.push_str(&format!(
+                    " | targets: {}",
+                    doc.frontmatter.targets.join(", ")
+                ));
+            }
+            if let Some(obs) = summary {
+                out.push_str(&format!(" | obstruction: {obs}"));
+            }
+            if let Some(ref rv) = doc.frontmatter.revisit_when
+                && !rv.trim().is_empty()
+            {
+                out.push_str(&format!(" | revisit: {}", rv.trim()));
+            }
+            out.push('\n');
+        }
         for (rid, r) in &td.routes.routes {
             out.push_str(&format!("- `{rid}` [{}] {}", r.status.label(), r.title));
             if !r.obstacle.trim().is_empty() {
@@ -3305,26 +3527,125 @@ pub fn render_thread_context(
     if !td.notes.is_empty() {
         out.push_str("\n## Notes & Scratch\n");
         for n in &td.notes {
-            let headings: Vec<&str> = n
+            if n.is_tex {
+                out.push_str(&format!("- `notes/{}`\n", n.slug));
+                continue;
+            }
+            let all_headings: Vec<&str> = n
                 .raw_text
                 .lines()
                 .map(str::trim)
                 .filter(|l| l.starts_with("## ") || l.starts_with("# "))
-                .take(5)
                 .collect();
-            if headings.is_empty() {
+            if all_headings.is_empty() {
                 out.push_str(&format!("- `notes/{}`\n", n.slug));
             } else {
+                const MAX_HEADINGS: usize = 20;
+                let shown: Vec<&str> = all_headings.iter().copied().take(MAX_HEADINGS).collect();
+                let more = if all_headings.len() > MAX_HEADINGS {
+                    format!(" / ... (+{} more)", all_headings.len() - MAX_HEADINGS)
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "- `notes/{}` ({})\n",
+                    "- `notes/{}` ({}{more})\n",
                     n.slug,
-                    headings.join(" / ")
+                    shown.join(" / ")
                 ));
             }
         }
     }
 
     Ok(out)
+}
+
+fn first_nonempty_compact_line(text: &str, max_chars: usize) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut out = String::new();
+    for (idx, ch) in line.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
+/// Extract open questions from Markdown prose: line-start `? ...` / `[?] ...` / `[? ...]`
+/// and inline `[? ...]` spans outside fenced code blocks, inline code, and `$...$` math.
+pub fn extract_open_questions_from_markdown(md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    for raw_line in md.lines() {
+        let trimmed = raw_line.trim_start();
+        if let Some((fch, flen)) = fence {
+            let count = trimmed.bytes().take_while(|&b| b == fch).count();
+            if count >= flen && trimmed[count..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        } else if let Some(first) = trimmed.bytes().next()
+            && matches!(first, b'`' | b'~')
+        {
+            let count = trimmed.bytes().take_while(|&b| b == first).count();
+            if count >= 3 {
+                fence = Some((first, count));
+                continue;
+            }
+        }
+
+        let stripped = raw_line.trim().trim_start_matches(['-', '*', ' ']);
+        if stripped.starts_with("? ")
+            || stripped == "?"
+            || stripped.starts_with("[?]")
+            || stripped.starts_with("[? ")
+        {
+            out.push(stripped.to_string());
+            continue;
+        }
+
+        // Scan for inline `[? ...]` outside backticks and `$...$` math spans
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        let mut in_code = false;
+        let mut in_math = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'`' && !in_math {
+                in_code = !in_code;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && !in_code {
+                in_math = !in_math;
+                i += 1;
+                continue;
+            }
+            if !in_code
+                && !in_math
+                && b == b'['
+                && i + 2 < bytes.len()
+                && bytes[i + 1] == b'?'
+                && matches!(bytes[i + 2], b' ' | b']')
+                && let Some(rel_end) = raw_line[i + 2..].find(']')
+            {
+                let end = i + 2 + rel_end + 1;
+                let snippet = raw_line[i..end].trim();
+                if snippet.len() >= 3 {
+                    out.push(snippet.to_string());
+                }
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3804,14 +4125,17 @@ Actual notes section.
 
         // Unknown thread fails fast.
         assert!(
-            create_card_from_excerpt(root, "missing", "paper#ex-a", None, None, false).is_err()
+            create_card_from_excerpt(root, "missing", "paper#ex-a", None, None, false, false)
+                .is_err()
         );
         // Stub excerpt fails cleanly.
-        assert!(create_card_from_excerpt(root, "t1", "paper#stub", None, None, false).is_err());
+        assert!(
+            create_card_from_excerpt(root, "t1", "paper#stub", None, None, false, false).is_err()
+        );
 
         // Create card from ex-a with --lock.
         let created =
-            create_card_from_excerpt(root, "t1", "paper#ex-a", Some("audit-a"), None, true)
+            create_card_from_excerpt(root, "t1", "paper#ex-a", Some("audit-a"), None, true, false)
                 .unwrap();
         assert_eq!(created.slug, "audit-a");
         assert_eq!(created.audited_excerpt, "paper#ex-a");
@@ -3961,5 +4285,179 @@ Actual notes section.
         assert!(ctx.contains("### Upstream Cone (transitive)"));
         assert!(ctx.contains("- `mid-lem` [Untested, direct,"));
         assert!(ctx.contains("- `t2/root-def` [Definition, depth 2,"));
+    }
+
+    #[test]
+    fn context_extracts_open_questions_from_scratch_notes_excerpts_and_separates_dead_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "q-ctx", "t1", VerificationMode::Informal).unwrap();
+        let pdf = root.join("paper.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(crate::library::add_local_pdf(
+            root,
+            &pdf,
+            Some("Paper (2025)"),
+            Some("paper"),
+            false,
+        ))
+        .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/paper")).unwrap();
+        fs::write(
+            root.join("library/excerpts/paper/lem1.md"),
+            "+++\ntitle = \"Lemma 1\"\nstatus = \"verified\"\n+++\n\nStatement of Lemma 1.\n\n## Notes\n\nCheck [? does Lemma 1 need $p > 2$] in odd characteristic.\n`[? ignore inline code]` and $[? ignore math]$\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/notes/scratch.md"),
+            "# Scratch\n\n- ? Does the energy estimate hold at boundary $k = 0$?\nSome note [? verify constant $C$ in section 3].\n```md\n? Do not extract from fenced code\n[? also ignored]\n```\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Active Claim\"\nsources = [\"paper#lem1\"]\n+++\n\n## Statement\n\nMain bound.\n\n## Proof\n\nDirect.\n\n## Notes\n\n[?] Can we drop compactness?\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/dead-try.md"),
+            "+++\ntitle = \"Failed Cauchy Attempt\"\nkind = \"dead_end\"\ntargets = [\"c1\"]\nrevisit_when = \"if weight is positive\"\n+++\n\n## Attempt\n\nTried raw Cauchy-Schwarz.\n\n## Obstruction\n\nSign oscillates at $n = 3$.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ctx = render_thread_context(&ws, "t1", None).unwrap();
+
+        // Active cards section excludes dead-end; dead-end appears under Routes & Dead Ends with obstruction + revisit_when.
+        let active_sec = ctx
+            .split("## Active Cards")
+            .nth(1)
+            .unwrap()
+            .split("\n## ")
+            .next()
+            .unwrap();
+        assert!(active_sec.contains("`c1`"));
+        assert!(!active_sec.contains("`dead-try`"));
+        assert!(ctx.contains("## Routes & Dead Ends"));
+        assert!(ctx.contains("- [DEAD] `dead-try`"));
+        assert!(ctx.contains("targets: c1"));
+        assert!(ctx.contains("Sign oscillates at $n = 3$."));
+        assert!(ctx.contains("revisit: if weight is positive"));
+
+        // Open questions pull from card notes, scratch.md, and cited excerpt notes, skipping code/math/fences.
+        assert!(ctx.contains("notes/scratch"));
+        assert!(ctx.contains("energy estimate hold at boundary"));
+        assert!(ctx.contains("verify constant $C$ in section 3"));
+        assert!(ctx.contains("`paper#lem1`"));
+        assert!(ctx.contains("does Lemma 1 need $p > 2$"));
+        assert!(ctx.contains("Can we drop compactness?"));
+        assert!(!ctx.contains("Do not extract from fenced code"));
+        assert!(!ctx.contains("ignore inline code"));
+        assert!(!ctx.contains("ignore math"));
+    }
+
+    #[test]
+    fn from_excerpt_guards_duplicates_reports_citers_and_warns_on_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "fe-guard", "t1", VerificationMode::Informal).unwrap();
+        let pdf = root.join("paper.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(crate::library::add_local_pdf(
+            root,
+            &pdf,
+            Some("Paper (2025)"),
+            Some("paper"),
+            false,
+        ))
+        .unwrap();
+        // Thread-local-only convention (not in root conventions.toml)
+        fs::write(
+            root.join("threads/t1/conventions.toml"),
+            "[symbols.local_only]\nsymbol = '$L$'\ndefinition = 'Thread-local operator'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/paper")).unwrap();
+        fs::write(
+            root.join("library/excerpts/paper/target.md"),
+            "+++\ntitle = \"Target Lemma\"\nstatus = \"draft\"\nsuspect = true\ncontext = [\"missing-ctx\"]\nconventions = [\"local_only\"]\n+++\n\nFor all $x$, $L(x) \\ge 0$.\n",
+        )
+        .unwrap();
+        // Direct citer `c_direct` and transitive citer `c_trans -> c_direct`
+        fs::write(
+            root.join("threads/t1/cards/c-direct.md"),
+            "+++\ntitle = \"Direct Citer\"\nsources = [\"paper#target\"]\n+++\n\n## Statement\n\nUses target.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c-trans.md"),
+            "+++\ntitle = \"Transitive Citer\"\ndeps = [\"c-direct\"]\n+++\n\n## Statement\n\nUses direct.\n",
+        )
+        .unwrap();
+
+        let out = create_card_from_excerpt(
+            root,
+            "t1",
+            "paper#target",
+            Some("audit-target"),
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.direct_citers, vec!["t1/c-direct".to_string()]);
+        assert_eq!(out.transitive_citers, vec!["t1/c-trans".to_string()]);
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("unverified (`draft`)")),
+            "expected unverified warning: {:?}",
+            out.warnings
+        );
+        assert!(
+            out.warnings.iter().any(|w| w.contains("flagged `suspect`")),
+            "expected suspect warning: {:?}",
+            out.warnings
+        );
+        assert!(
+            out.warnings.iter().any(|w| w.contains("missing-ctx")),
+            "expected dangling context warning: {:?}",
+            out.warnings
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("local_only") && w.contains("only defined in")),
+            "expected thread-local-only convention warning: {:?}",
+            out.warnings
+        );
+
+        // Second call without `force` is blocked by duplicate guard.
+        let dup_err = create_card_from_excerpt(
+            root,
+            "t1",
+            "paper#target",
+            Some("audit-target-2"),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(dup_err.contains("already audited by active card"));
+
+        // With `force = true`, second audit card succeeds.
+        let forced = create_card_from_excerpt(
+            root,
+            "t1",
+            "paper#target",
+            Some("audit-target-2"),
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(forced.slug, "audit-target-2");
     }
 }

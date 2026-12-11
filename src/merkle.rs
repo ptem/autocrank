@@ -1053,7 +1053,21 @@ fn derive_card(
             );
             continue;
         }
-        if !up_clean_role {
+        if claim.frontmatter.lifecycle == Lifecycle::Active
+            && let Some(dep_doc) = ws.card(dep_t, dep_c)
+            && dep_doc.frontmatter.lifecycle != Lifecycle::Active
+        {
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    message: format!("upstream {dep_disp} ({})", dep_doc.frontmatter.lifecycle),
+                    direct: false,
+                    origin: Some(dk.to_string()),
+                    excerpt_ref: None,
+                },
+            );
+        } else if !up_clean_role {
             push_taint_entry(
                 &mut taint_entries,
                 TaintEntry {
@@ -1550,6 +1564,11 @@ pub fn compute_next_frontier(
             visiting.remove(key);
             return false;
         };
+        if doc.frontmatter.lifecycle != Lifecycle::Active {
+            visiting.remove(key);
+            memo.insert(key.clone(), false);
+            return false;
+        }
         let Some(st) = eval.card(&key.thread, &key.card) else {
             visiting.remove(key);
             return false;
@@ -1620,6 +1639,19 @@ pub fn compute_next_frontier(
                 } else {
                     None
                 }
+            });
+            let inactive_dep = doc.frontmatter.deps.iter().find_map(|raw| {
+                let (dt, dc) = parse_card_ref(t_slug, raw);
+                ws.card(dt, dc).and_then(|d| {
+                    (d.frontmatter.kind != CardKind::DeadEnd
+                        && d.frontmatter.lifecycle != Lifecycle::Active)
+                        .then(|| {
+                            (
+                                CardKey::new(dt, dc).display_for(t_slug),
+                                d.frontmatter.lifecycle,
+                            )
+                        })
+                })
             });
 
             if st.statement_lock_broken {
@@ -1704,6 +1736,24 @@ pub fn compute_next_frontier(
                     detail: format!("depends on DEAD card `{ddep}`"),
                     suggested_action: format!(
                         "replace or remove `{ddep}` from `deps` on `{t_slug}/{c_id}`"
+                    ),
+                });
+                continue;
+            }
+            if let Some((idep, ilc)) = inactive_dep {
+                items.push(FrontierItem {
+                    thread: t_slug.clone(),
+                    card: c_id.clone(),
+                    title: doc.frontmatter.title.clone(),
+                    kind: doc.frontmatter.kind,
+                    reason: FrontierReason::Broken,
+                    state: st.state,
+                    label: st.label.clone(),
+                    short_hash: st.short_hash.clone(),
+                    unblocks_count: count_downstream(&key),
+                    detail: format!("depends on {ilc} card `{idep}`"),
+                    suggested_action: format!(
+                        "re-activate `{idep}` or unlink it from `deps` on `{t_slug}/{c_id}`"
                     ),
                 });
                 continue;
@@ -1832,7 +1882,7 @@ pub fn compute_next_frontier(
                 EpistemicState::NeedsReferee => (
                     FrontierReason::NeedsReferee,
                     "checks passed; awaiting blind referee".into(),
-                    format!("run `autocrank referee prompt {t_slug} {c_id}` with a blind reviewer"),
+                    format!("run `autocrank prompt referee {t_slug} {c_id}` with a blind reviewer"),
                 ),
                 EpistemicState::Untested => (
                     FrontierReason::Untested,
@@ -2027,7 +2077,10 @@ pub fn compute_open_upstream_deps(
             }
             match eval.card(dt, dc) {
                 Some(up_st) => {
-                    if is_card_directly_unsettled(up_st) {
+                    let is_inactive = ws
+                        .card(dt, dc)
+                        .is_some_and(|d| d.frontmatter.lifecycle != Lifecycle::Active);
+                    if is_inactive || is_card_directly_unsettled(up_st) {
                         blockers.insert(dk.display_for(thread));
                     }
                     stack.push(dk);
@@ -3355,5 +3408,111 @@ mod tests {
             .merkle_hash
             .clone();
         assert_ne!(h_a1, h_a3);
+    }
+
+    #[test]
+    fn inactive_upstream_dep_taints_active_card_and_surfaces_in_next_frontier() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "inact-dag", "t1", VerificationMode::Informal).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/base.md"),
+            "+++\ntitle = \"Base Lemma\"\nlifecycle = \"parked\"\n+++\n\n## Statement\n\nBase statement.\n\n## Proof\n\nBase proof.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/top.md"),
+            "+++\ntitle = \"Top Claim\"\ndeps = [\"base\"]\n+++\n\n## Statement\n\nTop statement.\n\n## Proof\n\nBy base.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+        let chk_path = root.join("threads/t1/checks/s1.py");
+        fs::write(&chk_path, "assert True\n").unwrap();
+        fs::write(
+            root.join("threads/t1/cards/standalone.md"),
+            "+++\ntitle = \"Standalone Claim\"\n[[checks]]\nid = \"s1\"\nkind = \"falsification\"\npath = \"checks/s1.py\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $n+1 > n$.\n\n## Proof\n\nSubtract $n$ from both sides to get $1 > 0$.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let ev0 = evaluate_workspace(&ws0);
+        // Put `standalone` into `NeedsReferee` via a current passing check receipt.
+        let mut st_ev = EvidenceFile::default();
+        let st_h = ev0.card("t1", "standalone").unwrap().merkle_hash.clone();
+        let f_h = sha256_file(&chk_path).unwrap();
+        st_ev.checks.insert(
+            "s1".into(),
+            CheckReceipt {
+                check_id: "s1".into(),
+                kind: CheckKind::Falsification,
+                claim_hash: st_h,
+                file_hash: f_h,
+                passed: true,
+                exit_code: 0,
+                duration_ms: 1,
+                ran_at: Utc::now(),
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                lean_axioms: None,
+                lean_signature: None,
+                lean_import_hashes: BTreeMap::new(),
+            },
+        );
+        ws0.save_evidence("t1", "standalone", &st_ev).unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+
+        // Inactive upstream dep attaches non-direct Structural taint without polluting diagnostics.
+        assert!(
+            eval.diagnostics.is_empty(),
+            "inactive dep should not emit workspace diagnostics: {:?}",
+            eval.diagnostics
+        );
+        let st_top = eval.card("t1", "top").unwrap();
+        assert!(
+            st_top.taint_entries.iter().any(|t| {
+                t.category == TaintCategory::Structural
+                    && !t.direct
+                    && t.origin.as_deref() == Some("t1/base")
+                    && t.message.contains("parked")
+            }),
+            "expected Structural taint for parked upstream dep, got {:?}",
+            st_top.taint_entries
+        );
+        assert!(!st_top.is_clean_green);
+
+        // Open upstream deps treats parked dep as unsettled.
+        let open_up = compute_open_upstream_deps(&ws, &eval, "t1", "top");
+        assert!(
+            open_up.iter().any(|k| k == "base" || k == "t1/base"),
+            "expected parked upstream dep in open_upstream_deps: {open_up:?}"
+        );
+
+        // Frontier surfaces a Broken item for `top` (no silent deadlock) and fixes `prompt referee` hint.
+        let frontier = compute_next_frontier(&ws, &eval, Some("t1"));
+        let broken_top = frontier
+            .iter()
+            .find(|item| item.card == "top")
+            .expect("active card depending on parked dep must appear in next frontier");
+        assert_eq!(broken_top.reason, FrontierReason::Broken);
+        assert!(broken_top.detail.contains("parked"));
+
+        let standalone_item = frontier
+            .iter()
+            .find(|item| item.card == "standalone")
+            .expect("standalone claim should be in next frontier");
+        assert!(
+            standalone_item
+                .suggested_action
+                .contains("autocrank prompt referee"),
+            "expected `autocrank prompt referee` command hint, got: {}",
+            standalone_item.suggested_action
+        );
+        assert!(
+            !standalone_item
+                .suggested_action
+                .contains("autocrank referee prompt")
+        );
     }
 }

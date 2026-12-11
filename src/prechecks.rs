@@ -391,34 +391,61 @@ pub fn run_referee_prechecks(
         }
     }
 
-    // 6. Advisory: unverified, tampered, or suspect cited excerpts
+    // 6. Advisory: unverified, tampered, or suspect cited excerpts (direct + transitive `context`)
+    let mut seen_excerpts: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    if let Some(ref ae) = doc.frontmatter.audited_excerpt {
+        let (asid, aex_opt) = crate::library::parse_source_ref(ae);
+        if let Some(aex) = aex_opt {
+            seen_excerpts.insert((asid.to_string(), aex.to_string()));
+        }
+    }
+    let mut queue: std::collections::VecDeque<(String, String, bool)> =
+        std::collections::VecDeque::new();
     for raw_src in &doc.frontmatter.sources {
         let (src_id, ex_slug) = crate::library::parse_source_ref(raw_src);
         if let Some(ex_id) = ex_slug
-            && let Some(ex) = ws.library.excerpts.get(src_id).and_then(|m| m.get(ex_id))
+            && seen_excerpts.insert((src_id.to_string(), ex_id.to_string()))
         {
-            if ws.library.has_invalid_excerpt_receipt(src_id, ex_id) {
-                report.warnings.push(PrecheckFinding {
-                    code: "excerpt_receipt_invalid",
-                    message: format!(
-                        "Cited excerpt `{src_id}#{ex_id}` has an unreadable verification receipt under `.evidence/_excerpts/` (repair or re-verify against the source PDF)."
-                    ),
-                });
-            } else if ws.library.is_excerpt_receipt_stale(src_id, ex_id) {
-                report.warnings.push(PrecheckFinding {
-                    code: "excerpt_modified_after_verify",
-                    message: format!(
-                        "Cited excerpt `{src_id}#{ex_id}` was modified after verification (re-verify against the source PDF)."
-                    ),
-                });
-            } else if !ws.library.is_excerpt_verified(src_id, ex_id) {
-                report.warnings.push(PrecheckFinding {
-                    code: "unverified_excerpt",
-                    message: format!(
-                        "Cited excerpt `{src_id}#{ex_id}` has status `{}` (human verification required via interactive terminal or `autocrank serve`; agents must not self-verify).",
-                        ex.frontmatter.status.label()
-                    ),
-                });
+            queue.push_back((src_id.to_string(), ex_id.to_string(), true));
+        }
+    }
+    while let Some((src_id, ex_id, is_direct)) = queue.pop_front() {
+        let Some(ex) = ws.library.excerpts.get(&src_id).and_then(|m| m.get(&ex_id)) else {
+            continue;
+        };
+        let role_lbl = if is_direct {
+            "Cited excerpt"
+        } else {
+            "Prerequisite context excerpt"
+        };
+        if ws.library.has_invalid_excerpt_receipt(&src_id, &ex_id) {
+            report.warnings.push(PrecheckFinding {
+                code: "excerpt_receipt_invalid",
+                message: format!(
+                    "{role_lbl} `{src_id}#{ex_id}` has an unreadable verification receipt under `.evidence/_excerpts/` (repair or re-verify against the source PDF)."
+                ),
+            });
+        } else if ws.library.is_excerpt_receipt_stale(&src_id, &ex_id) {
+            report.warnings.push(PrecheckFinding {
+                code: "excerpt_modified_after_verify",
+                message: format!(
+                    "{role_lbl} `{src_id}#{ex_id}` was modified after verification (re-verify against the source PDF)."
+                ),
+            });
+        } else if !ws.library.is_excerpt_verified(&src_id, &ex_id) {
+            report.warnings.push(PrecheckFinding {
+                code: "unverified_excerpt",
+                message: format!(
+                    "{role_lbl} `{src_id}#{ex_id}` has status `{}` (human verification required via interactive terminal or `autocrank serve`; agents must not self-verify).",
+                    ex.frontmatter.status.label()
+                ),
+            });
+        }
+        for raw_ctx in &ex.frontmatter.context {
+            let (csid, cex) = crate::library::resolve_excerpt_context_ref(&src_id, raw_ctx);
+            if seen_excerpts.insert((csid.to_string(), cex.to_string())) {
+                queue.push_back((csid.to_string(), cex.to_string(), false));
             }
         }
     }
@@ -583,6 +610,109 @@ mod tests {
         assert!(
             !rep_pf.blockers.iter().any(|b| b.code == "todo_placeholder"),
             "commented TODO must not trigger todo_placeholder blocker"
+        );
+    }
+
+    #[test]
+    fn warns_on_transitive_unverified_context_without_self_warning_on_audited_cycle() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "ctx-precheck", "t1", VerificationMode::Informal).unwrap();
+        let pdf = root.join("paper.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(crate::library::add_local_pdf(
+            root,
+            &pdf,
+            Some("Paper (2024)"),
+            Some("paper"),
+            false,
+        ))
+        .unwrap();
+
+        // ex-top (verified) -> context ex-mid (verified) -> context ex-leaf (ocr_unverified)
+        crate::library::create_excerpt_with_body(
+            root,
+            "paper",
+            "Top Thm",
+            Some("3"),
+            Some(3),
+            ExcerptStatus::Verified,
+            Some("Top statement."),
+        )
+        .unwrap();
+        crate::library::create_excerpt_with_body(
+            root,
+            "paper",
+            "Mid Lem",
+            Some("2"),
+            Some(2),
+            ExcerptStatus::Verified,
+            Some("Mid statement."),
+        )
+        .unwrap();
+        crate::library::create_excerpt_with_body(
+            root,
+            "paper",
+            "Leaf Setup",
+            Some("1"),
+            Some(1),
+            ExcerptStatus::OcrUnverified,
+            Some("Leaf setup."),
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("library/excerpts/paper/top-thm.md"),
+            "+++\ntitle = \"Top Thm\"\npages = \"3\"\npage = 3\nstatus = \"verified\"\ncontext = [\"mid-lem\"]\n+++\n\nTop statement.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/excerpts/paper/mid-lem.md"),
+            "+++\ntitle = \"Mid Lem\"\npages = \"2\"\npage = 2\nstatus = \"verified\"\ncontext = [\"leaf-setup\"]\n+++\n\nMid statement.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Uses Top\"\nsources = [\"paper#top-thm\"]\n+++\n\n## Statement\n\nFollows from Top Thm.\n\n## Proof\n\nApply Top Thm directly with all hypotheses checked explicitly against the standing setup.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+        let rep = run_referee_prechecks(&ws, &ws.threads["t1"], &eval.threads["t1"], "c1");
+        assert!(
+            rep.warnings.iter().any(|w| {
+                w.code == "unverified_excerpt"
+                    && w.message.contains("Prerequisite context excerpt")
+                    && w.message.contains("paper#leaf-setup")
+            }),
+            "expected transitive unverified_excerpt warning for leaf-setup, got {:?}",
+            rep.warnings
+        );
+
+        // Cyclic context back to a card's own `audited_excerpt` must NOT trigger a self-warning.
+        fs::write(
+            root.join("library/excerpts/paper/leaf-setup.md"),
+            "+++\ntitle = \"Leaf Setup\"\npages = \"1\"\npage = 1\nstatus = \"ocr_unverified\"\ncontext = [\"mid-lem\"]\n+++\n\nLeaf setup.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/audit-leaf.md"),
+            "+++\ntitle = \"Audit Leaf\"\naudited_excerpt = \"paper#leaf-setup\"\nsources = [\"paper#mid-lem\"]\n+++\n\n## Statement\n\nLeaf setup.\n\n## Proof\n\nDirect verification of the leaf setup using all assumptions explicitly without circularity.\n",
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let eval2 = evaluate_workspace(&ws2);
+        let rep2 =
+            run_referee_prechecks(&ws2, &ws2.threads["t1"], &eval2.threads["t1"], "audit-leaf");
+        assert!(
+            !rep2
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("paper#leaf-setup")),
+            "audited_excerpt cycle must not self-warn on paper#leaf-setup: {:?}",
+            rep2.warnings
         );
     }
 }

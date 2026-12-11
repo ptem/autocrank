@@ -818,6 +818,8 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/library/book-1990/excerpts/new",
         "/library/book-1990/e/theorem-1/save",
         "/library/book-1990/e/theorem-1/verify",
+        "/library/book-1990/e/theorem-1/audit",
+        "/t/t1/api/preview-excerpt",
         "/t/t1/cards/new",
         "/t/t1/cards/new-dead-end",
         "/t/t1/notes/new",
@@ -5059,6 +5061,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
         Some("audit-thm-1"),
         None,
         false,
+        false,
     )
     .unwrap();
     assert_eq!(created.slug, "audit-thm-1");
@@ -5152,7 +5155,7 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
     )
     .unwrap();
     let ex_ref = format!("{sid}#{ex_slug}");
-    crate::workspace::create_card_from_excerpt(root, "t1", &ex_ref, Some("c1"), None, false)
+    crate::workspace::create_card_from_excerpt(root, "t1", &ex_ref, Some("c1"), None, false, false)
         .unwrap();
 
     // Persist a FidelityCheck entry so Workbench renders its persisted summary across reloads
@@ -6721,4 +6724,373 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
     assert!(!exp_html.contains("<form"));
     assert!(exp_html.contains("href=\"../../../../t/t1/c/def1/index.html\""));
     assert!(export_dir.join("t/t1/c/def1/index.html").is_file());
+}
+
+#[tokio::test]
+async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    init_workspace(root, "lib-ux", "t1", VerificationMode::Informal).unwrap();
+    crate::workspace::create_thread(
+        root,
+        "t2",
+        "Second Thread",
+        "Q2",
+        VerificationMode::Informal,
+    )
+    .unwrap();
+    let pct_encode = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    };
+
+    let pdf = root.join("paper.pdf");
+    std::fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+    crate::library::add_local_pdf(root, &pdf, Some("Paper (2025)"), Some("paper"), false)
+        .await
+        .unwrap();
+
+    // Create 3 excerpts:
+    // 1. ex-draft: draft verbatim body (for Save & Verify + Audit as claim + preview-excerpt)
+    // 2. ex-susp: verified + suspect (Workbench Premises must show error + suspect, never success!)
+    // 3. ex-mod: verified then edited on disk (stale receipt -> Workbench Premises must show warning + modified!)
+    // 4. ex-stub: empty stub excerpt (Library must NOT offer Audit as claim)
+    crate::library::create_excerpt_with_body(
+        root,
+        "paper",
+        "Draft Theorem",
+        Some("4"),
+        Some(4),
+        ExcerptStatus::Draft,
+        Some("For every $x \\in \\mathbb{R}$, $x^2 \\ge 0$."),
+    )
+    .unwrap();
+    crate::library::create_excerpt_with_body(
+        root,
+        "paper",
+        "Suspect Lemma",
+        Some("5"),
+        Some(5),
+        ExcerptStatus::Verified,
+        Some("Suspicious statement."),
+    )
+    .unwrap();
+    crate::library::set_excerpt_suspect(root, "paper", "suspect-lemma", true).unwrap();
+
+    crate::library::create_excerpt_with_body(
+        root,
+        "paper",
+        "Modified Prop",
+        Some("6"),
+        Some(6),
+        ExcerptStatus::Verified,
+        Some("Original verified text."),
+    )
+    .unwrap();
+    crate::library::set_excerpt_status(root, "paper", "modified-prop", ExcerptStatus::Verified)
+        .unwrap();
+    let mod_path = root.join("library/excerpts/paper/modified-prop.md");
+    let mod_raw = std::fs::read_to_string(&mod_path).unwrap();
+    std::fs::write(&mod_path, format!("{mod_raw}\nPost-verify edit.\n")).unwrap();
+
+    crate::library::create_excerpt(
+        root,
+        "paper",
+        "Empty Stub",
+        Some("7"),
+        Some(7),
+        ExcerptStatus::Draft,
+    )
+    .unwrap();
+
+    // Card citing both suspect-lemma and modified-prop.
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Uses Excerpts\"\nsources = [\"paper#suspect-lemma\", \"paper#modified-prop\"]\n+++\n\n## Statement\n\nFollows from cited excerpts.\n",
+    )
+    .unwrap();
+
+    let csrf = "test-csrf-token";
+    let app = build_router(Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        csrf.into(),
+        vec!["127.0.0.1:8765".into()],
+    )));
+
+    // 1. Workbench Premises renders accurate status dot + label for suspect and modified excerpts.
+    let wb_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wb_resp.status(), StatusCode::OK);
+    let wb_html = String::from_utf8(
+        wb_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        wb_html.contains(r#"<span class="rr-status-inline error"><span class="rr-dot error"></span>suspect</span>"#),
+        "expected error/suspect premise badge"
+    );
+    assert!(
+        wb_html.contains(r#"<span class="rr-status-inline warning"><span class="rr-dot warning"></span>modified</span>"#),
+        "expected warning/modified premise badge"
+    );
+
+    // 2. POST /t/t1/api/preview-excerpt strips TOML frontmatter and returns bare HTML.
+    let raw_ex =
+        "+++\ntitle = \"Draft Theorem\"\nstatus = \"draft\"\n+++\n\nHello **math** world.\n";
+    let form_body = format!("raw_text={}", pct_encode(raw_ex));
+    let prev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/api/preview-excerpt")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("x-autocrank-csrf", csrf)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prev_resp.status(), StatusCode::OK);
+    let prev_html = String::from_utf8(
+        prev_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prev_html.contains("<strong>math</strong>"));
+    assert!(!prev_html.contains("+++"));
+    assert!(!prev_html.contains("status ="));
+    assert!(!prev_html.contains(r#"<div class="prose">"#));
+
+    // 3. Library page shows Save & Verify + Audit as claim on draft-theorem, hides Audit as claim on empty-stub.
+    let lib_draft = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library/paper/e/draft-theorem")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let lib_draft_html = String::from_utf8(
+        lib_draft
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(lib_draft_html.contains("Save &amp; Verify"));
+    assert!(lib_draft_html.contains("Audit as claim"));
+    assert!(lib_draft_html.contains(r#"hx-post="/t/t1/api/preview-excerpt""#));
+    assert!(lib_draft_html.contains(r#"id="ex-audit-form""#));
+
+    let lib_stub = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library/paper/e/empty-stub")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let lib_stub_html = String::from_utf8(
+        lib_stub
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!lib_stub_html.contains("Audit as claim"));
+
+    // 4. Save & Verify updates frontmatter status = "verified", writes receipt, and redirects cleanly.
+    let save_body = format!(
+        "csrf={}&verify=1&raw_text={}",
+        pct_encode(csrf),
+        pct_encode(
+            "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"draft\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 \\ge 0$.\n"
+        )
+    );
+    let save_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/paper/e/draft-theorem/save")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(save_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        save_resp.headers().get(header::LOCATION).unwrap(),
+        "/library/paper/e/draft-theorem?msg=Saved%20%26%20verified"
+    );
+    let lib_after = crate::library::load_library(root);
+    assert!(lib_after.is_excerpt_verified("paper", "draft-theorem"));
+
+    // Saving a notes-only edit on an OpenedTexExact excerpt MUST preserve OpenedTexExact!
+    let (verbatim_now, _) =
+        crate::library::split_excerpt_body(&lib_after.excerpts["paper"]["draft-theorem"].body);
+    crate::library::write_excerpt_verify_receipt(
+        root,
+        "paper",
+        "draft-theorem",
+        &verbatim_now,
+        ExcerptVerifyMethod::OpenedTexExact,
+        None,
+    )
+    .unwrap();
+    let notes_save_body = format!(
+        "csrf={}&raw_text={}",
+        pct_encode(csrf),
+        pct_encode(
+            "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"verified\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 \\ge 0$.\n\n## Notes\n\nHelpful human remark.\n"
+        )
+    );
+    let notes_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/paper/e/draft-theorem/save")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(notes_save_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(notes_resp.status(), StatusCode::SEE_OTHER);
+    let lib_notes = crate::library::load_library(root);
+    assert_eq!(
+        lib_notes.excerpt_receipts["paper"]["draft-theorem"].method,
+        ExcerptVerifyMethod::OpenedTexExact
+    );
+
+    // 5. POST /library/paper/e/draft-theorem/audit creates audit card in requested thread `t2` and redirects with ?msg=.
+    let audit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/paper/e/draft-theorem/audit")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}&thread=t2")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_resp.status(), StatusCode::SEE_OTHER);
+    let loc1 = audit_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        loc1.starts_with("/t/t2/c/") && loc1.ends_with("?msg=Created%20audit%20card"),
+        "unexpected audit redirect: {loc1}"
+    );
+
+    // Repeating POST /audit redirects to the existing active audit card instead of duplicating.
+    let audit_resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/paper/e/draft-theorem/audit")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}&thread=t1")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_resp2.status(), StatusCode::SEE_OTHER);
+    let loc2 = audit_resp2
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        loc2.starts_with("/t/t2/c/") && loc2.ends_with("?msg=Already%20audited%20by%20this%20card"),
+        "unexpected duplicate audit redirect: {loc2}"
+    );
+
+    // Library excerpt page now hides `Audit as claim` and shows `Audited by (1)`.
+    let lib_audited = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library/paper/e/draft-theorem")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let lib_audited_html = String::from_utf8(
+        lib_audited
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!lib_audited_html.contains("Audit as claim"));
+    assert!(!lib_audited_html.contains("Save &amp; Verify"));
+    assert!(lib_audited_html.contains("Audited by (1)"));
 }

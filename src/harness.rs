@@ -163,8 +163,9 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    `Classical.choice`). Bound check script sources are inlined into blind referee prompts for audit.
 10. **Log dead ends and source typos:** whenever an approach stalls or a paper has a
     printed typo, record the concrete obstruction or counterexample as a `dead_end` card via
-    `autocrank new-card <thread> "<title>" --kind dead_end --target <claim>` (or morph a refuted claim via
-    `autocrank card set-kind <thread> <card> dead_end`) and note errata in the affected card's `## Notes`.
+    `autocrank new-card <thread> "<title>" --kind dead_end --target <claim>` (downgrading an existing
+    `claim` card via `autocrank card set-kind` is human-only; ask the user if you want to convert one)
+    and note errata in the affected card's `## Notes`.
 11. **Whole-manuscript seam check & team sync:** before sharing or submitting a `.tex`/`.typ` writeup, run
     `autocrank manuscript precheck <thread> notes/<paper>.tex` and
     `autocrank manuscript verify <thread> notes/<paper>.tex` to audit the standalone draft with zero
@@ -338,7 +339,7 @@ If the user just wants to cite the paper's theorems as background facts, use `/a
 6. **Log paper errata explicitly:**
    - If a formula in the printed paper has a typo or silent re-indexing, prove the discrepancy via counterexample or Lean witness,
      flag the `SRC` excerpt (`autocrank source suspect <slug> <ex>`), and document the exact page/line discrepancy in `## Notes`
-     and `routes.toml`.
+     and as a `dead_end` card (`autocrank new-card <thread> "<title>" --kind dead_end --target <claim>`).
 "#
 }
 
@@ -857,28 +858,117 @@ fn is_allowed_agent_set_kind_segment(seg: &str) -> bool {
         )
 }
 
+fn is_safe_git_segment(seg: &str) -> bool {
+    if seg.contains("$(")
+        || seg.contains('`')
+        || seg.contains("<(")
+        || seg.contains(">(")
+        || seg.contains('>')
+    {
+        return false;
+    }
+    let raw_tokens: Vec<&str> = seg.split_whitespace().collect();
+    let Some(first_raw) = raw_tokens.first().copied() else {
+        return false;
+    };
+    let first = first_raw.to_ascii_lowercase();
+    if first != "git" && !first.ends_with("/git") {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < raw_tokens.len() {
+        let raw_tok = raw_tokens[i];
+        let tok = raw_tok.to_ascii_lowercase();
+        if raw_tok == "-C" {
+            i += 2;
+            continue;
+        }
+        if raw_tok == "-c" || raw_tok.starts_with("-c") || tok.starts_with("--config") {
+            return false;
+        }
+        if tok == "--no-pager" || tok.starts_with("--git-dir=") || tok.starts_with("--work-tree=") {
+            i += 1;
+            continue;
+        }
+        if tok == "--git-dir" || tok == "--work-tree" {
+            i += 2;
+            continue;
+        }
+        if raw_tok.starts_with('-') {
+            return false;
+        }
+        return matches!(
+            tok.as_str(),
+            "status" | "diff" | "log" | "show" | "commit" | "branch" | "rev-parse" | "add" | "tag"
+        );
+    }
+    false
+}
+
+fn contains_word_verified(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let needle = b"verified";
+    let mut pos = 0usize;
+    while let Some(rel) = s[pos..].find("verified") {
+        let start = pos + rel;
+        let end = start + needle.len();
+        let prev_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let next_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if prev_ok && next_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
 fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
     let low = cmd.to_ascii_lowercase();
-    if low.contains("verify-excerpt") {
-        return Some(
-            "Blocked by autocrank hook: `autocrank source verify-excerpt` is human-only. Leave new excerpts as `draft` or `ocr_unverified` and pause for the repository owner to verify them against the source PDF.\n",
-        );
+    if low.contains(".evidence") {
+        let mutates = low.contains('>')
+            || low.contains("tee ")
+            || low.contains("rm ")
+            || low.contains("mv ")
+            || low.contains("cp ")
+            || low.contains("sed -i")
+            || low.contains("perl -i")
+            || low.contains("truncate ")
+            || low.contains("dd ")
+            || low.contains("python")
+            || low.contains("checkout ")
+            || low.contains("restore ");
+        if mutates {
+            return Some(
+                "Blocked by autocrank hook: never mutate `.evidence/` directly via shell commands. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n",
+            );
+        }
     }
-    if low.contains("autocrank") && low.contains("suspect") && low.contains("--clear") {
-        return Some(
-            "Blocked by autocrank hook: `autocrank source suspect --clear` is human-only. Leave suspect flags for the repository owner to clear in an interactive terminal or `autocrank serve`.\n",
-        );
-    }
-    if low.contains("lock-statement") && low.contains("--unlock") {
-        return Some(
-            "Blocked by autocrank hook: `autocrank lock-statement --unlock` is human-only. Ask the repository owner to unlock the statement in an interactive terminal or `autocrank serve`.\n",
-        );
-    }
+    let mut non_exempt = Vec::new();
     for seg in split_shell_segments(cmd) {
-        let seg_low = seg.to_ascii_lowercase();
-        let seg_tokens: Vec<&str> = seg_low.split_whitespace().collect();
-        if seg_tokens.first().copied() == Some("git") {
+        if is_safe_git_segment(seg) {
             continue;
+        }
+        non_exempt.push(seg);
+        let seg_low = seg.to_ascii_lowercase();
+        if seg_low.contains("verify-excerpt") {
+            return Some(
+                "Blocked by autocrank hook: `autocrank source verify-excerpt` is human-only. Leave new excerpts as `draft` or `ocr_unverified` and pause for the repository owner to verify them against the source PDF.\n",
+            );
+        }
+        if seg_low.contains("autocrank")
+            && seg_low.contains("suspect")
+            && seg_low.contains("--clear")
+        {
+            return Some(
+                "Blocked by autocrank hook: `autocrank source suspect --clear` is human-only. Leave suspect flags for the repository owner to clear in an interactive terminal or `autocrank serve`.\n",
+            );
+        }
+        if seg_low.contains("lock-statement") && seg_low.contains("--unlock") {
+            return Some(
+                "Blocked by autocrank hook: `autocrank lock-statement --unlock` is human-only. Ask the repository owner to unlock the statement in an interactive terminal or `autocrank serve`.\n",
+            );
         }
         if seg_low.contains("autocrank")
             && seg_low.contains("set-kind")
@@ -889,10 +979,17 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
             );
         }
         // Block `autocrank [--root <dir>] verify <thread> <claim>` (human-only sign-off), while allowing `manuscript verify`.
-        if let Some(ac_idx) = seg_tokens
-            .iter()
-            .position(|t| *t == "autocrank" || t.ends_with("/autocrank"))
-        {
+        let norm_seg: String = seg_low
+            .chars()
+            .map(|ch| match ch {
+                '\'' | '"' | '!' | '(' | ')' | '`' => ' ',
+                other => other,
+            })
+            .collect();
+        let seg_tokens: Vec<&str> = norm_seg.split_whitespace().collect();
+        if let Some(ac_idx) = seg_tokens.iter().position(|t| {
+            *t == "autocrank" || t.ends_with("/autocrank") || t.ends_with("=autocrank")
+        }) {
             let mut j = ac_idx + 1;
             while j < seg_tokens.len() {
                 if seg_tokens[j] == "--root" {
@@ -910,27 +1007,11 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
             }
         }
     }
-    if low.contains("library/excerpts") && low.contains("verified") {
+    let non_exempt_low = non_exempt.join("\n").to_ascii_lowercase();
+    if non_exempt_low.contains("library/excerpts") && contains_word_verified(&non_exempt_low) {
         return Some(
             "Blocked by autocrank hook: do not mark `library/excerpts/` entries as `verified` from a shell command. Excerpt verification is human-only.\n",
         );
-    }
-    if low.contains(".evidence") {
-        let mutates = low.contains('>')
-            || low.contains("tee ")
-            || low.contains("rm ")
-            || low.contains("mv ")
-            || low.contains("cp ")
-            || low.contains("sed -i")
-            || low.contains("perl -i")
-            || low.contains("truncate ")
-            || low.contains("dd ")
-            || low.contains("python");
-        if mutates {
-            return Some(
-                "Blocked by autocrank hook: never mutate `.evidence/` directly via shell commands. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n",
-            );
-        }
     }
     None
 }
@@ -1807,6 +1888,12 @@ mod tests {
             "K=def; autocrank card set-kind main c1 $K",
             "(autocrank card set-kind main c1 definition)",
             "autocrank --root /tmp/x verify main c1",
+            "cat <<'EOF' > library/excerpts/paper/thm1.md\n+++\nstatus = \"verified\"\n+++\nEOF",
+            "sed -i 's/draft/verified/' library/excerpts/paper/thm1.md",
+            "git rm .evidence/main/c1.json",
+            "git checkout -- .evidence/main/c1.json",
+            "git status $(autocrank source verify-excerpt paper thm1)",
+            "git -c alias.status='!autocrank verify main c1' status",
         ] {
             let payload = serde_json::json!({
                 "cwd": root,
@@ -1825,6 +1912,11 @@ mod tests {
             "direnv exec . autocrank card set-kind main ex-1 theorem",
             "autocrank manuscript verify main notes/paper.tex",
             "git commit -m \"Add autocrank card set-kind\"",
+            "rg ocr_unverified library/excerpts/",
+            "grep unverified library/excerpts/paper/thm1.md",
+            "git commit -m \"Add unverified excerpt\"",
+            "git -C /tmp/repo commit -m \"Docs: mention verify-excerpt and lock-statement --unlock\"",
+            "git log --grep \"verify-excerpt\"",
         ] {
             let payload = serde_json::json!({
                 "cwd": root,

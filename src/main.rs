@@ -733,6 +733,9 @@ enum ClaimAction {
         /// Lock the seeded `## Statement` immediately
         #[arg(long)]
         lock: bool,
+        /// Create an additional audit card even if another active card already audits this excerpt
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -1964,6 +1967,14 @@ async fn main() -> Result<()> {
                 claim,
                 lifecycle,
             } => {
+                if std::env::var(COOK_WORKER_ENV).ok().is_some_and(|v| {
+                    let t = v.trim();
+                    !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+                }) {
+                    bail!(
+                        "refusing to run `autocrank card set-lifecycle` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
+                    );
+                }
                 let root = resolve_root(cli.root)?;
                 let lc = Lifecycle::parse(&lifecycle).ok_or_else(|| {
                     anyhow!(
@@ -1971,6 +1982,32 @@ async fn main() -> Result<()> {
                     )
                 })?;
                 set_claim_lifecycle(&root, &thread, &claim, lc)?;
+                if lc != Lifecycle::Active
+                    && let Ok(ws) = Workspace::load(&root)
+                {
+                    let mut active_dependents = Vec::new();
+                    for (t_slug, td) in &ws.threads {
+                        for (c_id, cdoc) in &td.claims {
+                            if cdoc.frontmatter.lifecycle != Lifecycle::Active
+                                || cdoc.frontmatter.kind == CardKind::DeadEnd
+                            {
+                                continue;
+                            }
+                            if cdoc.frontmatter.deps.iter().any(|raw| {
+                                let (dt, dc) = crate::merkle::parse_card_ref(t_slug, raw);
+                                dt == thread && dc == claim
+                            }) {
+                                active_dependents.push(format!("{t_slug}/{c_id}"));
+                            }
+                        }
+                    }
+                    if !active_dependents.is_empty() {
+                        eprintln!(
+                            "[warn] `{thread}/{claim}` is now `{lc}`, but active card(s) still depend on it: {} (unlink or re-activate to keep `autocrank audit` clean)",
+                            active_dependents.join(", ")
+                        );
+                    }
+                }
                 println!("Updated `{thread}/{claim}` lifecycle -> {lc}");
             }
             ClaimAction::SetKind {
@@ -2032,6 +2069,7 @@ async fn main() -> Result<()> {
                 slug,
                 title,
                 lock,
+                force,
             } => {
                 if lock
                     && std::env::var(COOK_WORKER_ENV).ok().is_some_and(|v| {
@@ -2051,6 +2089,7 @@ async fn main() -> Result<()> {
                     slug.as_deref(),
                     title.as_deref(),
                     lock,
+                    force,
                 )?;
                 for w in &out.warnings {
                     eprintln!("[warn] {w}");
@@ -2069,6 +2108,34 @@ async fn main() -> Result<()> {
                 }
                 if out.locked {
                     println!("  statement locked in .evidence/{thread}/{}.json", out.slug);
+                }
+                if !out.direct_citers.is_empty() {
+                    println!(
+                        "  direct citers ({}): {}",
+                        out.direct_citers.len(),
+                        out.direct_citers.join(", ")
+                    );
+                    println!("  after this audit passes, rewire direct citers with:");
+                    for citer in &out.direct_citers {
+                        if let Some((ct, cc)) = citer.split_once('/') {
+                            let dep_ref = if ct == thread {
+                                out.slug.clone()
+                            } else {
+                                format!("{thread}/{}", out.slug)
+                            };
+                            println!(
+                                "    autocrank link {ct} {cc} --dep {dep_ref} && autocrank link {ct} {cc} --source {} --unlink",
+                                out.audited_excerpt
+                            );
+                        }
+                    }
+                }
+                if !out.transitive_citers.is_empty() {
+                    println!(
+                        "  transitive dependents ({}): {} (manual review needed)",
+                        out.transitive_citers.len(),
+                        out.transitive_citers.join(", ")
+                    );
                 }
             }
         },

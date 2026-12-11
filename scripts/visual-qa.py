@@ -967,11 +967,13 @@ def main() -> int:
                       const cleanVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
                       document.querySelector('[data-lib-filter="todo"]')?.click();
                       const todoVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
-                      document.querySelector('[data-lib-filter="susp"]')?.click();
+                      document.querySelector('[data-lib-filter="suspect"]')?.click();
                       const suspVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
                       document.querySelector('[data-lib-filter="all"]')?.click();
                       const restoredVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
-                      return { allCards, cleanVis, todoVis, suspVis, restoredVis };
+                      const previewPost = document.querySelector('textarea[name="raw_text"]')?.getAttribute('hx-post') || '';
+                      const previewText = document.getElementById('ex-preview')?.textContent || '';
+                      return { allCards, cleanVis, todoVis, suspVis, restoredVis, previewPost, hasRawFm: previewText.includes('+++') };
                     })()""",
                     "returnByValue": True,
                 },
@@ -982,6 +984,8 @@ def main() -> int:
                 or lib_res.get("todoVis", 0) < 1
                 or lib_res.get("suspVis", 0) < 1
                 or lib_res.get("restoredVis") != lib_res.get("allCards")
+                or not str(lib_res.get("previewPost", "")).endswith("/api/preview-excerpt")
+                or lib_res.get("hasRawFm", True)
             ):
                 failures.append(f"library-tree-filters: unexpected {lib_res!r}")
                 print(f"[FAIL] library-tree-filters               -> {lib_res!r}")

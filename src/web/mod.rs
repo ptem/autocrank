@@ -398,6 +398,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 "/library/{source}/e/{excerpt}/suspect",
                 post(library::library_suspect_excerpt_handler),
             )
+            .route(
+                "/library/{source}/e/{excerpt}/audit",
+                post(library::library_audit_excerpt_handler),
+            )
             .route("/t/{thread}/cards/new", post(workbench::new_claim_handler))
             .route(
                 "/t/{thread}/cards/new-dead-end",
@@ -469,6 +473,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route(
                 "/t/{thread}/api/preview-md",
                 post(workbench::preview_md_handler),
+            )
+            .route(
+                "/t/{thread}/api/preview-excerpt",
+                post(workbench::preview_excerpt_handler),
             )
             .route("/api/jobs/{job_id}/stream", get(jobs::stream_job_handler))
             .route(

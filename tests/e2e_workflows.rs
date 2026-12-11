@@ -2178,3 +2178,149 @@ fn e2e_blind_statement_fidelity_cli_and_audit_workflow() {
         "expected fidelity_check transition in audit JSON: {transitions:?}"
     );
 }
+
+#[test]
+fn e2e_lifecycle_guard_and_from_excerpt_citer_rewire_cli() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init",
+            "--name",
+            "cli-guards",
+            "--thread",
+            "main",
+            "--mode",
+            "informal",
+            "--no-nix",
+            "--no-git",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let pdf = root.join("paper.pdf");
+    fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+    let add_src = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            pdf.to_str().unwrap(),
+            "--id",
+            "paper",
+            "--citation",
+            "Paper (2025)",
+        ],
+    );
+    assert!(
+        add_src.status.success(),
+        "source add failed:\n{}",
+        String::from_utf8_lossy(&add_src.stderr)
+    );
+    fs::create_dir_all(root.join("library/excerpts/paper")).unwrap();
+    fs::write(
+        root.join("library/excerpts/paper/thm1.md"),
+        "+++\ntitle = \"Theorem 1\"\nstatus = \"draft\"\n+++\n\nFor all $x$, $x^2 \\ge 0$.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/main/cards/base.md"),
+        "+++\ntitle = \"Base\"\nsources = [\"paper#thm1\"]\n+++\n\n## Statement\n\nUses Theorem 1.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/main/cards/top.md"),
+        "+++\ntitle = \"Top\"\ndeps = [\"base\"]\n+++\n\n## Statement\n\nUses base.\n",
+    )
+    .unwrap();
+
+    // 1. AUTOCRANK_COOK_WORKER=1 blocks `card set-lifecycle`.
+    let blocked = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(["card", "set-lifecycle", "main", "base", "parked"])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("AUTOCRANK_COOK_WORKER"));
+
+    // 2. Normal `card set-lifecycle` succeeds and warns about active dependent `main/top`.
+    let parked = run_ac(root, &["card", "set-lifecycle", "main", "base", "parked"]);
+    assert!(parked.status.success());
+    let park_err = String::from_utf8_lossy(&parked.stderr);
+    assert!(
+        park_err.contains("[warn]") && park_err.contains("main/top"),
+        "expected active dependent warning on stderr, got:\n{park_err}"
+    );
+    // Restore `base` to active before testing `from-excerpt` citer printout.
+    assert!(
+        run_ac(root, &["card", "set-lifecycle", "main", "base", "active"])
+            .status
+            .success()
+    );
+
+    // 3. `card from-excerpt` reports direct + transitive citers and exact link rewire commands.
+    let fe1 = run_ac(
+        root,
+        &[
+            "card",
+            "from-excerpt",
+            "main",
+            "paper#thm1",
+            "--slug",
+            "audit-thm1",
+        ],
+    );
+    assert!(
+        fe1.status.success(),
+        "from-excerpt failed:\n{}",
+        String::from_utf8_lossy(&fe1.stderr)
+    );
+    let fe1_out = String::from_utf8_lossy(&fe1.stdout);
+    assert!(
+        fe1_out.contains("direct citers (1): main/base")
+            && fe1_out.contains("autocrank link main base --dep audit-thm1")
+            && fe1_out.contains("autocrank link main base --source paper#thm1 --unlink")
+            && fe1_out.contains("transitive dependents (1): main/top"),
+        "expected direct/transitive citer instructions:\n{fe1_out}"
+    );
+
+    // 4. Duplicate `card from-excerpt` fails without `--force`, succeeds with `--force`.
+    let fe_dup = run_ac(
+        root,
+        &[
+            "card",
+            "from-excerpt",
+            "main",
+            "paper#thm1",
+            "--slug",
+            "audit-thm1-second",
+        ],
+    );
+    assert!(!fe_dup.status.success());
+    assert!(String::from_utf8_lossy(&fe_dup.stderr).contains("already audited"));
+
+    let fe_force = run_ac(
+        root,
+        &[
+            "card",
+            "from-excerpt",
+            "main",
+            "paper#thm1",
+            "--slug",
+            "audit-thm1-second",
+            "--force",
+        ],
+    );
+    assert!(
+        fe_force.status.success(),
+        "from-excerpt --force failed:\n{}",
+        String::from_utf8_lossy(&fe_force.stderr)
+    );
+}

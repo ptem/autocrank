@@ -159,6 +159,12 @@ pub async fn detect_card_integrity_drift_between(
                     {
                         reasons.push("Statement text or card kind changed".into());
                     }
+                    if old_fm.lifecycle != now_fm.lifecycle {
+                        reasons.push(format!(
+                            "Card lifecycle changed (`{}` -> `{}`)",
+                            old_fm.lifecycle, now_fm.lifecycle
+                        ));
+                    }
                     if old_fm.conventions != now_fm.conventions {
                         reasons.push("Linked card conventions changed".into());
                     }
@@ -791,14 +797,23 @@ async fn verify_no_role_or_provenance_tampering(worktree: &Path, before_sha: &st
         if let (Ok((old_fm, _)), Ok((now_fm, _))) = (
             crate::workspace::split_frontmatter(&old_raw),
             crate::workspace::split_frontmatter(&now_raw),
-        ) && old_fm.kind != now_fm.kind
-        {
-            revert_rel_path(worktree, before_sha, &rel).await;
-            bail!(
-                "agent attempted to change card `{rel}` kind from `{}` to `{}` (reverted and halted)",
-                old_fm.kind.label(),
-                now_fm.kind.label()
-            );
+        ) {
+            if old_fm.kind != now_fm.kind {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!(
+                    "agent attempted to change card `{rel}` kind from `{}` to `{}` (reverted and halted)",
+                    old_fm.kind.label(),
+                    now_fm.kind.label()
+                );
+            }
+            if old_fm.lifecycle != now_fm.lifecycle {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!(
+                    "agent attempted to change card `{rel}` lifecycle from `{}` to `{}` (reverted and halted)",
+                    old_fm.lifecycle,
+                    now_fm.lifecycle
+                );
+            }
         }
     }
 
@@ -4457,6 +4472,101 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("Unauthorized removal of `check_failure_history`")),
             "expected history erasure to be caught: {f_erase:?}"
+        );
+    }
+
+    #[test]
+    fn cook_blocks_and_reverts_unauthorized_lifecycle_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "lc-guard", "t1", VerificationMode::Informal)
+            .unwrap();
+        let card_path = root.join("threads/t1/cards/c1.md");
+        std::fs::write(
+            &card_path,
+            "+++\ntitle = \"Active Claim\"\n+++\n\n## Statement\n\n$2 + 2 = 4$.\n\n## Proof\n\nArithmetic.\n",
+        )
+        .unwrap();
+
+        let git_sync = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_sync(&["init", "-b", "main"]);
+        git_sync(&["config", "user.name", "Test"]);
+        git_sync(&["config", "user.email", "test@example.com"]);
+        git_sync(&["add", "."]);
+        git_sync(&["commit", "-m", "base active card"]);
+
+        let base_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Worker attempts to park the card in place -> verify_no_role_or_provenance_tampering reverts and bails.
+        std::fs::write(
+            &card_path,
+            "+++\ntitle = \"Active Claim\"\nlifecycle = \"parked\"\n+++\n\n## Statement\n\n$2 + 2 = 4$.\n\n## Proof\n\nArithmetic.\n",
+        )
+        .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(verify_no_role_or_provenance_tampering(root, &base_sha))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("lifecycle") && err.contains("active") && err.contains("parked"),
+            "expected lifecycle tamper error, got: {err}"
+        );
+        let reverted = std::fs::read_to_string(&card_path).unwrap();
+        assert!(
+            !reverted.contains("lifecycle = \"parked\""),
+            "tampered lifecycle should have been reverted:\n{reverted}"
+        );
+
+        // Committed lifecycle mutation on a branch is also flagged by detect_card_integrity_drift_between.
+        git_sync(&["checkout", "-b", "cook/t1/park-branch"]);
+        std::fs::write(
+            &card_path,
+            "+++\ntitle = \"Active Claim\"\nlifecycle = \"abandoned\"\n+++\n\n## Statement\n\n$2 + 2 = 4$.\n\n## Proof\n\nArithmetic.\n",
+        )
+        .unwrap();
+        git_sync(&["add", "."]);
+        git_sync(&["commit", "-m", "abandon card"]);
+        let drift = rt
+            .block_on(detect_card_integrity_drift_between(
+                root,
+                "main",
+                "cook/t1/park-branch",
+                "t1",
+                "c1",
+            ))
+            .unwrap();
+        assert!(
+            drift
+                .reasons
+                .iter()
+                .any(|r| r.contains("Card lifecycle changed") && r.contains("abandoned")),
+            "expected lifecycle drift reason, got {:?}",
+            drift.reasons
         );
     }
 }

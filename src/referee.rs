@@ -1166,6 +1166,39 @@ fn compose_prompt_with_corpus(
             }
         }
 
+        if role != PromptRole::Referee
+            && role != PromptRole::Fidelity
+            && let Some(ref ae) = claim.frontmatter.audited_excerpt
+        {
+            let (ae_sid, ae_ex_opt) = parse_source_ref(ae);
+            if let Some(ae_ex) = ae_ex_opt
+                && let Some(ex_doc) = ws.library.excerpts.get(ae_sid).and_then(|m| m.get(ae_ex))
+            {
+                let cit = ws
+                    .library
+                    .index
+                    .sources
+                    .get(ae_sid)
+                    .map_or(ae_sid, |s| s.citation.as_str());
+                let susp = if ex_doc.frontmatter.suspect {
+                    ", SUSPECT"
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "### Audited excerpt provenance\n- `{ae}` ({}, {}{susp}): {cit}\n",
+                    ex_doc.frontmatter.title,
+                    ex_doc.frontmatter.status.label(),
+                ));
+                if !ex_doc.notes_section.trim().is_empty() {
+                    out.push_str("\n#### Excerpt notes (unhashed; hidden from blind referees)\n");
+                    out.push_str(ex_doc.notes_section.trim());
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+        }
+
         if !claim.frontmatter.sources.is_empty() {
             out.push_str("### Cited sources & excerpts\n");
             let mut excerpt_shared_convs: BTreeSet<String> = BTreeSet::new();
@@ -1750,7 +1783,7 @@ pub fn append_cook_worker_instructions(prompt: &mut String, thread: &str, claim:
          - **Do NOT run `autocrank referee run`, `autocrank referee record`, or `autocrank referee fidelity`, and do NOT spawn blind referee subagents.** \
          The harness automatically runs bound checks, persists `.evidence/`, runs prechecks, and launches a fresh blind referee right after you exit.\n\
          - **Never modify `.evidence/`.** You may test bound checks directly or via `autocrank run-check {thread} {claim}` (dry-run mode in worker turns; does not write `.evidence/`) and run `autocrank referee precheck {thread} {claim}`.\n\
-         - **Keep changes strictly in scope** (`threads/{thread}/cards/{claim}.md`, its `proof_file`, its bound checks under `threads/{thread}/checks/`, `threads/{thread}/routes.toml`, `conventions.toml`, or draft `library/excerpts/`). Do not leave temporary helper scripts (e.g. `rewrite.py`) in the repository.\n\
+         - **Keep changes strictly in scope** (`threads/{thread}/cards/{claim}.md`, its `proof_file`, its bound checks under `threads/{thread}/checks/`, `conventions.toml`, or draft `library/excerpts/`). Do not leave temporary helper scripts (e.g. `rewrite.py`) in the repository.\n\
          - **Exit immediately** once your edits and checks pass.\n",
         crate::drivers::COOK_WORKER_ENV,
     ));
@@ -5811,6 +5844,7 @@ mod tests {
             Some("audit-thm1"),
             None,
             false,
+            false,
         )
         .unwrap();
         // Add secret proof & notes to the card
@@ -6211,6 +6245,57 @@ mod tests {
                 && ref_prompt.contains("-def RealCond (n : Nat) : Prop := n > 5")
                 && ref_prompt.contains("+def RealCond (_ : Nat) : Prop := True"),
             "CHECK_MODIFIED missing hash-verified diff of imported Defs.lean:\n{ref_prompt}"
+        );
+    }
+
+    #[test]
+    fn audited_excerpt_notes_surface_in_dev_context_but_stay_hidden_from_blind_referee() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "ae-notes", "t1", VerificationMode::Informal).unwrap();
+        let pdf = root.join("paper.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(crate::library::add_local_pdf(
+            root,
+            &pdf,
+            Some("Paper (2025)"),
+            Some("paper"),
+            false,
+        ))
+        .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/paper")).unwrap();
+        fs::write(
+            root.join("library/excerpts/paper/thm1.md"),
+            "+++\ntitle = \"Theorem 1\"\nstatus = \"verified\"\nsuspect = true\n+++\n\nFor every $x > 0$, $x^2 > 0$.\n\n## Notes\n\nSECRET_EXCERPT_NOTE_DO_NOT_LEAK: check sign typo on page 4.\n",
+        )
+        .unwrap();
+        crate::workspace::create_card_from_excerpt(
+            root,
+            "t1",
+            "paper#thm1",
+            Some("audit-thm1"),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let dev_prompt =
+            compose_prompt(&ws, "t1", Some("audit-thm1"), PromptRole::Develop).unwrap();
+        assert!(
+            dev_prompt.contains("### Audited excerpt provenance")
+                && dev_prompt.contains("SECRET_EXCERPT_NOTE_DO_NOT_LEAK"),
+            "non-blind Develop prompt should include audited excerpt notes:\n{dev_prompt}"
+        );
+
+        let ref_prompt =
+            compose_prompt(&ws, "t1", Some("audit-thm1"), PromptRole::Referee).unwrap();
+        assert!(
+            !ref_prompt.contains("SECRET_EXCERPT_NOTE_DO_NOT_LEAK")
+                && !ref_prompt.contains("### Audited excerpt provenance"),
+            "blind Referee prompt must never leak audited excerpt notes:\n{ref_prompt}"
         );
     }
 }

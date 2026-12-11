@@ -322,7 +322,9 @@ const SOFT_NAV_SCRIPT: &str = r##"
         leftSlot.innerHTML = data.left_html || "";
         window.AUTOCRANK_DIRTY = false;
         if (data.title) document.title = data.title;
-
+        if (typeof window.autocrankSyncLibraryThread === "function") {
+          window.autocrankSyncLibraryThread();
+        }
         if (window.htmx && typeof window.htmx.process === "function") {
           window.htmx.process(headSlot);
           window.htmx.process(leftSlot);
@@ -1019,7 +1021,55 @@ pub fn page_shell(
         }}
       }}
     }});
+    window.autocrankSyncLibraryThread = function () {{
+      if (!document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return;
+      if (!/^\/library(\/|$)/.test(location.pathname)) return;
+      var saved = null;
+      try {{ saved = sessionStorage.getItem("autocrank_last_thread"); }} catch (_) {{}}
+      if (!saved) return;
+      var sel = document.querySelector('header.topbar select[aria-label="Select thread"]');
+      if (!sel) return;
+      var valid = Array.from(sel.options).some(function (o) {{ return o.value === saved; }});
+      if (!valid) return;
+      var enc = encodeURIComponent(saved);
+      sel.value = saved;
+      var brand = document.querySelector("header.topbar a.brand");
+      if (brand) brand.setAttribute("href", "/t/" + enc);
+      document.querySelectorAll("header.topbar nav.nav a").forEach(function (a) {{
+        var href = a.getAttribute("href") || "";
+        if (/^\/t\/[^\/]+$/.test(href)) a.setAttribute("href", "/t/" + enc);
+        else if (/^\/t\/[^\/]+\/graph$/.test(href)) a.setAttribute("href", "/t/" + enc + "/graph");
+        else if (/^\/t\/[^\/]+\/ledger$/.test(href)) a.setAttribute("href", "/t/" + enc + "/ledger");
+        else if (/^\/sync(\?|$)/.test(href)) a.setAttribute("href", "/sync?t=" + enc);
+      }});
+      document.querySelectorAll("header.topbar .topbar-right a").forEach(function (a) {{
+        var href = a.getAttribute("href") || "";
+        if (/^\/stats(\?|$)/.test(href)) a.setAttribute("href", "/stats?t=" + enc);
+        else if (/^\/settings(\?|$)/.test(href)) a.setAttribute("href", "/settings?t=" + enc);
+      }});
+      var swarmOpen = document.getElementById("swarm-strip-open");
+      if (swarmOpen) swarmOpen.setAttribute("href", "/t/" + enc + "/graph");
+      document.querySelectorAll("input.js-active-thread").forEach(function (inp) {{
+        inp.value = saved;
+      }});
+      document.querySelectorAll("textarea[hx-post]").forEach(function (ta) {{
+        var hp = ta.getAttribute("hx-post") || "";
+        var nextHp = "/t/" + enc + "/api/preview-excerpt";
+        if (/^\/t\/[^\/]+\/api\/preview-excerpt$/.test(hp) && hp !== nextHp) {{
+          ta.setAttribute("hx-post", nextHp);
+          if (window.htmx && typeof window.htmx.process === "function") window.htmx.process(ta);
+        }}
+      }});
+    }};
     document.addEventListener("DOMContentLoaded", function () {{
+      if (document.body && !document.body.hasAttribute("data-static-export") && location.protocol !== "file:") {{
+        var tm = location.pathname.match(/^\/t\/([^\/]+)/);
+        if (tm && tm[1]) {{
+          try {{ sessionStorage.setItem("autocrank_last_thread", decodeURIComponent(tm[1])); }} catch (_) {{}}
+        }} else {{
+          window.autocrankSyncLibraryThread();
+        }}
+      }}
       renderAutocrankMath(document.body);
       initRightRailTabs();
       initDragSashes();

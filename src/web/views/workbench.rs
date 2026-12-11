@@ -2225,10 +2225,23 @@ pub fn render_claim_panes(
         let (sid, ex_opt) = parse_source_ref(raw_ref);
         if let Some(ex) = ex_opt {
             if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                let bcls = if ex_doc.frontmatter.status == ExcerptStatus::Verified {
-                    "success"
+                let glyph = crate::graph::excerpt_status_glyph(&ws.library, sid, ex, ex_doc);
+                let bcls = match glyph.tone {
+                    "ok" => "success",
+                    "warn" => "warning",
+                    "err" => "error",
+                    _ => "muted",
+                };
+                let status_label = if ex_doc.frontmatter.suspect {
+                    "suspect"
+                } else if ws.library.is_excerpt_receipt_stale(sid, ex) {
+                    "modified"
+                } else if ws.library.has_invalid_excerpt_receipt(sid, ex) {
+                    "invalid receipt"
+                } else if ws.library.is_excerpt_verified(sid, ex) {
+                    "verified"
                 } else {
-                    "warning"
+                    ex_doc.frontmatter.status.label()
                 };
                 let ex_rendered = render_markdown_in_workspace(&ex_doc.body, ws, &td.slug);
                 let src_cit = ws
@@ -2263,7 +2276,7 @@ pub fn render_claim_panes(
                     s = escape_html(sid),
                     e = escape_html(ex),
                     t = escape_html(&ex_doc.frontmatter.title),
-                    st = ex_doc.frontmatter.status.label(),
+                    st = status_label,
                     cit = escape_html(src_cit),
                 ));
             } else {

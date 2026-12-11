@@ -1508,6 +1508,32 @@ pub async fn preview_md_handler(
     Html(html).into_response()
 }
 
+pub async fn preview_excerpt_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(thread): AxPath<String>,
+    Form(form): Form<PreviewForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, None) {
+        return e.into_response();
+    }
+    let ws = Workspace::load(&state.root).ok();
+    match crate::library::split_excerpt_frontmatter(&form.raw_text) {
+        Ok((_, body)) => {
+            let html = match ws.as_ref() {
+                Some(w) => render_markdown_in_workspace(&body, w, &thread),
+                None => render_markdown_with_math(&body),
+            };
+            Html(html).into_response()
+        }
+        Err(e) => Html(format!(
+            r#"<div class="alert error">Frontmatter parse error: {}</div>"#,
+            escape_html(&e.to_string())
+        ))
+        .into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct RunCheckForm {
     csrf: String,

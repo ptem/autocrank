@@ -260,6 +260,8 @@ pub async fn library_new_excerpt_handler(
 pub struct SaveExcerptForm {
     csrf: String,
     raw_text: String,
+    #[serde(default)]
+    verify: Option<String>,
 }
 
 pub async fn library_save_excerpt_handler(
@@ -293,9 +295,11 @@ pub async fn library_save_excerpt_handler(
         .join("excerpts")
         .join(&source)
         .join(format!("{excerpt}.md"));
-    let auto_verified = fm.status != ExcerptStatus::Verified
-        && excerpt_matches_source_tex(&state.root, &source, &body);
-    let to_write = if auto_verified {
+    let matches_tex = excerpt_matches_source_tex(&state.root, &source, &body);
+    let want_verify = form.verify.as_deref() == Some("1");
+    let auto_verified = fm.status != ExcerptStatus::Verified && matches_tex;
+    let need_rewrite_fm = auto_verified || (want_verify && fm.status != ExcerptStatus::Verified);
+    let to_write = if need_rewrite_fm {
         fm.status = ExcerptStatus::Verified;
         match toml::to_string_pretty(&fm) {
             Ok(fm_str) => format!("+++\n{fm_str}+++\n{body}"),
@@ -309,15 +313,19 @@ pub async fn library_save_excerpt_handler(
     }
     if fm.status == ExcerptStatus::Verified {
         let (verbatim, _) = split_excerpt_body(&body);
-        let (method, signed_by) = if auto_verified {
+        let new_hash = crate::library::excerpt_body_hash(&verbatim);
+        let existing = crate::library::load_library(&state.root)
+            .excerpt_receipts
+            .get(&source)
+            .and_then(|m| m.get(&excerpt))
+            .cloned();
+        let keep_opened_tex = matches_tex
+            || existing.as_ref().is_some_and(|prev| {
+                prev.method == ExcerptVerifyMethod::OpenedTexExact && prev.body_hash == new_hash
+            });
+        let (method, signed_by) = if keep_opened_tex {
             (ExcerptVerifyMethod::OpenedTexExact, None)
         } else {
-            let new_hash = crate::library::excerpt_body_hash(&verbatim);
-            let existing = crate::library::load_library(&state.root)
-                .excerpt_receipts
-                .get(&source)
-                .and_then(|m| m.get(&excerpt))
-                .cloned();
             let signer = match existing {
                 Some(ref prev)
                     if prev.method == ExcerptVerifyMethod::HumanVerified
@@ -348,7 +356,103 @@ pub async fn library_save_excerpt_handler(
         let post = evaluate_workspace(&ws_after);
         let _ = restamp_legacy_receipts(&ws_after, &pre, &post);
     }
-    Redirect::to(&format!("/library/{source}/e/{excerpt}?msg=Saved")).into_response()
+    let msg = if want_verify || auto_verified {
+        "Saved%20%26%20verified"
+    } else {
+        "Saved"
+    };
+    Redirect::to(&format!("/library/{source}/e/{excerpt}?msg={msg}")).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct AuditExcerptForm {
+    csrf: String,
+    #[serde(default)]
+    thread: Option<String>,
+}
+
+pub async fn library_audit_excerpt_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((source, excerpt)): AxPath<(String, String)>,
+    Form(form): Form<AuditExcerptForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
+        return (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response();
+    }
+    let ws = match load_ws(&state) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
+    if !ws
+        .library
+        .excerpts
+        .get(&source)
+        .is_some_and(|m| m.contains_key(&excerpt))
+    {
+        return (StatusCode::NOT_FOUND, "Excerpt not found").into_response();
+    }
+    let target_thread = form
+        .thread
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| is_valid_slug(t) && ws.threads.contains_key(*t))
+        .map(str::to_string)
+        .or_else(|| require_default_thread(&ws).ok().map(|td| td.slug.clone()));
+    let Some(target_thread) = target_thread else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "No threads exist yet; create a thread first",
+        )
+            .into_response();
+    };
+    let mut existing_active: Option<(String, String)> = None;
+    for (t_slug, td) in &ws.threads {
+        for (c_id, cdoc) in &td.claims {
+            if cdoc.frontmatter.lifecycle != crate::model::Lifecycle::Active {
+                continue;
+            }
+            let audits_this = cdoc
+                .frontmatter
+                .audited_excerpt
+                .as_deref()
+                .is_some_and(|raw| {
+                    let (s, e) = crate::library::parse_source_ref(raw);
+                    s == source && e == Some(excerpt.as_str())
+                });
+            if audits_this
+                && (existing_active.is_none() || t_slug.as_str() == target_thread.as_str())
+            {
+                existing_active = Some((t_slug.clone(), c_id.clone()));
+            }
+        }
+    }
+    if let Some((ot, oc)) = existing_active {
+        return Redirect::to(&format!(
+            "/t/{ot}/c/{oc}?msg=Already%20audited%20by%20this%20card"
+        ))
+        .into_response();
+    }
+    let ex_ref = format!("{source}#{excerpt}");
+    match crate::workspace::create_card_from_excerpt(
+        &state.root,
+        &target_thread,
+        &ex_ref,
+        None,
+        None,
+        false,
+        false,
+    ) {
+        Ok(out) => Redirect::to(&format!(
+            "/t/{target_thread}/c/{}?msg=Created%20audit%20card",
+            out.slug
+        ))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
