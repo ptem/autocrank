@@ -131,20 +131,8 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     );
     write_page(out_dir, "graph", &ws_graph_html, &mut stats)?;
 
-    let lib_index_html = render_library_page(
-        &ws,
-        active_thread,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &[],
-        None,
-        None,
-        mode,
-        "",
-    );
+    let lib_index_html =
+        render_library_page(&ws, active_thread, None, None, None, None, None, mode, "");
     write_page(out_dir, "library", &lib_index_html, &mut stats)?;
 
     for (sid, src) in &ws.library.index.sources {
@@ -154,9 +142,6 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             Some(sid.as_str()),
             None,
             None,
-            None,
-            None,
-            &[],
             None,
             None,
             mode,
@@ -172,9 +157,6 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                     Some(sid.as_str()),
                     Some(ex_slug.as_str()),
                     None,
-                    None,
-                    None,
-                    &[],
                     None,
                     None,
                     mode,

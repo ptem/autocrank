@@ -871,19 +871,6 @@ html[data-theme="balmer"] .settings-nav-link.active { border-bottom-color: var(-
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
-.lib-search-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-.lib-search-seg {
-  height: 24px;
-}
-.lib-search-seg button {
-  padding: 0 9px;
-  font-size: 11.5px;
-}
 .lib-tree-scroll {
   flex: 1 1 auto;
   min-height: 0;

@@ -41,10 +41,9 @@ use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
     add_arxiv_source, add_local_pdf, add_url_pdf, attach_local_pdf, backfill_excerpt_receipts,
     check_human_excerpt_verify_gate, check_human_only_gate, collect_pdf_files,
-    create_excerpt_with_meta, find_arxiv_theorems, hydrate_arxiv_source,
-    hydrate_local_pdfs_from_paths, hydrate_url_pdf, load_library, normalize_arxiv_id,
-    render_pdf_pages, search_library_detailed, set_excerpt_status, set_excerpt_suspect,
-    verify_all_source_excerpts,
+    create_excerpt_with_meta, hydrate_arxiv_source, hydrate_local_pdfs_from_paths, hydrate_url_pdf,
+    load_library, normalize_arxiv_id, render_pdf_pages, search_library_detailed,
+    set_excerpt_status, set_excerpt_suspect, verify_all_source_excerpts,
 };
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_in_thread,
@@ -572,14 +571,6 @@ enum SourceAction {
         source: Option<String>,
         #[arg(long, default_value_t = 25)]
         limit: usize,
-    },
-    /// Free, zero-auth live search for verbatim arXiv theorem statements (leansearch.net)
-    FindTheorem {
-        query: String,
-        #[arg(long, default_value_t = 5)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
     },
     /// Re-fetch missing arXiv/URL sources and optionally match local PDFs by SHA-256 from `--from <dir>`
     Fetch {
@@ -2734,41 +2725,6 @@ async fn main() -> Result<()> {
                             );
                         } else {
                             println!("\n{summary}.");
-                        }
-                    }
-                }
-            }
-            SourceAction::FindTheorem { query, limit, json } => {
-                let hits = find_arxiv_theorems(&query, limit).await?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&hits)?);
-                } else if hits.is_empty() {
-                    println!("No arXiv theorems found for `{query}`.");
-                } else {
-                    for (i, h) in hits.iter().enumerate() {
-                        println!(
-                            "{}. [arXiv:{}] {} — {}",
-                            i + 1,
-                            h.arxiv_id,
-                            if h.theorem_id.is_empty() {
-                                "Result"
-                            } else {
-                                &h.theorem_id
-                            },
-                            h.title
-                        );
-                        let compact = h.theorem.replace('\n', " ");
-                        let preview: String = compact.chars().take(280).collect();
-                        println!(
-                            "   {preview}{}",
-                            if compact.chars().count() > 280 {
-                                "..."
-                            } else {
-                                ""
-                            }
-                        );
-                        if !h.arxiv_id.is_empty() {
-                            println!("   -> import: autocrank source add {}", h.arxiv_id);
                         }
                     }
                 }

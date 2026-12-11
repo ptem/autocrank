@@ -64,7 +64,6 @@ Every command accepts a global `--root <path>` flag to target a workspace outsid
 | `autocrank source verify-excerpt <source> <excerpt>` | Human-only interactive TTY command (shows excerpt preview and prompts for confirmation; rejects non-TTY and agent shells) to mark an excerpt verified against the source PDF. |
 | `autocrank source suspect <source> <excerpt> [--clear]` | Flag a cited Library `SRC` excerpt as suspect (pauses downstream Frontier and Swarm), or human-only `--clear` to remove the suspect flag. |
 | `autocrank source search "<query>" [--source <slug>] [--limit 25]` | Search excerpts, unpacked arXiv `.tex`, and PDF page text caches offline, printing exact per-source hit counts and truncation notices (`+N more in <id>` / `M matches in <other> (not shown)`). |
-| `autocrank source find-theorem "<statement>" [--limit 5] [--json]` | Search verbatim arXiv theorem statements via `leansearch.net` (free, no API key). |
 | `autocrank source fetch [--from <dir>...] [--symlink]` | Re-download missing arXiv/URL sources, match missing local PDFs by SHA-256 from `--from` folders, and list any local PDFs still missing. |
 | `autocrank source attach <id> <file.pdf> [--symlink] [--force]` | Attach a local PDF to an existing source ID in `library/index.toml` (verifies SHA-256 unless `--force` is passed). |
 | `autocrank source list` | List all registered sources and excerpts. |

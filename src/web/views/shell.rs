@@ -133,7 +133,7 @@ const SOFT_NAV_SCRIPT: &str = r##"
         if (!document.getElementById("lib-pane")) return false;
         var p = url.pathname;
         if (p === "/library") return true;
-        if (p.indexOf("/library/pdf/") === 0 || p.indexOf("/library/preview-arxiv") === 0) {
+        if (p.indexOf("/library/pdf/") === 0) {
           return false;
         }
         return /^\/library\/[^/]+(?:\/e\/[^/]+)?$/.test(p);

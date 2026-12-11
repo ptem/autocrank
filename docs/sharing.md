@@ -245,7 +245,6 @@ autocrank serve --host 127.0.0.1 --port 8765 --read-only --allow-host math.examp
 
 What `--read-only` + server middleware enforce:
 
-- Every `POST` route, editor save handler, check runner, and Swarm/worker route is omitted at the Axum router boundary (not merely hidden in HTML).
-- Outbound lookup proxies are disabled (`/library/preview-arxiv` returns `403`; `/library?thm=...` skips `leansearch.net` and hides the form).
+- Every `POST` route, editor save handler, check runner, and Swarm/worker route is omitted at the Axum router boundary (not merely hidden in HTML), leaving no outbound network endpoints exposed.
 - Every request checks the `Host` header against the bound localhost addresses plus any `--allow-host` values (rejecting unknown hosts with `403`).
 - Every response sets strict headers: `Content-Security-Policy` (`default-src 'self'`, `frame-src 'self'`, `object-src 'self'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and `X-Frame-Options: SAMEORIGIN`.

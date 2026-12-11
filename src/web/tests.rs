@@ -1365,9 +1365,10 @@ async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_header
     )
     .unwrap();
     assert!(!lib_html.contains("leansearch.net"));
-    assert!(!lib_html.contains("Find arXiv theorems"));
+    assert!(!lib_html.contains("data-lib-search-mode"));
+    assert!(!lib_html.contains("arXiv theorem matches"));
 
-    // 3. Outbound preview-arxiv proxy route is explicitly blocked (403) in ReadOnly mode
+    // 3. Outbound theorem-search / preview-arxiv endpoints are removed entirely (no outbound proxy)
     let proxy_resp = app
         .clone()
         .oneshot(
@@ -1379,7 +1380,48 @@ async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_header
         )
         .await
         .unwrap();
-    assert_eq!(proxy_resp.status(), StatusCode::FORBIDDEN);
+    let proxy_html = String::from_utf8(
+        proxy_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!proxy_html.contains("arxiv.org/abs/2412.04241"));
+
+    // LocalEdit /library also exposes local-only search (zero theorem search UI or ?thm= proxy)
+    let local_app = build_router(Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    )));
+    let local_resp = local_app
+        .oneshot(
+            Request::builder()
+                .uri("/library?thm=cheeger")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(local_resp.status(), StatusCode::OK);
+    let local_lib_html = String::from_utf8(
+        local_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!local_lib_html.contains("leansearch.net"));
+    assert!(!local_lib_html.contains("data-lib-search-mode"));
+    assert!(!local_lib_html.contains("arXiv theorem matches"));
 
     // 4. /sync and /sync/run are omitted at the router boundary in ReadOnly mode
     let sync_get = app

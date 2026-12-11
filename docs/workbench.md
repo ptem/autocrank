@@ -70,7 +70,7 @@ Even at 56 cards and 72 dependencies across 5 interacting research threads, the 
 
 ## Library and side-by-side excerpt verifier
 
-Open the **Library** tab to add papers by arXiv ID or direct `https://...pdf` URL, run offline full-text search across excerpts, arXiv `.tex`, and PDF caches (with exact per-source hit counts and truncation notices), search arXiv theorem statements (via `leansearch.net`, disabled automatically in `--read-only` mode), inspect **Used by** and **Audited by** backlinks, or verify an excerpt side by side against its PDF page. Excerpt verification is human-only: agents leave newly created excerpts `draft` or `ocr_unverified` for you to confirm here or in an interactive terminal.
+Open the **Library** tab to add papers by arXiv ID or direct `https://...pdf` URL, run offline full-text search across excerpts, arXiv `.tex`, and PDF caches (with exact per-source hit counts and truncation notices), inspect **Used by** and **Audited by** backlinks, or verify an excerpt side by side against its PDF page. Excerpt verification is human-only: agents leave newly created excerpts `draft` or `ocr_unverified` for you to confirm here or in an interactive terminal.
 
 ![Library excerpt verifier showing a verified excerpt with Audited by backlinks and live KaTeX preview on the left and the source PDF open to page 10 on the right](./images/library-verifier.png)
 

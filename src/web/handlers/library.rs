@@ -1,10 +1,9 @@
 use crate::library::{
-    add_arxiv_source, add_url_pdf, create_excerpt, excerpt_matches_source_tex, fetch_arxiv_preview,
-    find_arxiv_theorems, normalize_arxiv_id, remove_excerpt_verify_receipt, search_library_in_data,
-    set_excerpt_status, set_excerpt_suspect, split_excerpt_body, split_excerpt_frontmatter,
-    verify_all_source_excerpts, write_excerpt_verify_receipt,
+    add_arxiv_source, add_url_pdf, create_excerpt, excerpt_matches_source_tex, normalize_arxiv_id,
+    remove_excerpt_verify_receipt, search_library_in_data, set_excerpt_status, set_excerpt_suspect,
+    split_excerpt_body, split_excerpt_frontmatter, verify_all_source_excerpts,
+    write_excerpt_verify_receipt,
 };
-use crate::markdown::{escape_html, render_markdown_with_math};
 use crate::merkle::{evaluate_workspace, restamp_legacy_receipts};
 use crate::model::{ExcerptStatus, ExcerptVerifyMethod};
 use crate::web::views;
@@ -26,7 +25,6 @@ use std::sync::Arc;
 #[derive(Deserialize, Default)]
 pub struct LibraryQuery {
     q: Option<String>,
-    thm: Option<String>,
     msg: Option<String>,
 }
 
@@ -59,18 +57,7 @@ pub async fn library_index_handler(
         }
         None => None,
     };
-    let (thm_query, thm_hits, thm_err) = if state.mode.is_read_only() {
-        (None, Vec::new(), None)
-    } else {
-        match q.thm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(tq) => match find_arxiv_theorems(tq, 8).await {
-                Ok(list) => (Some(tq), list, None),
-                Err(e) => (Some(tq), Vec::new(), Some(e.to_string())),
-            },
-            None => (None, Vec::new(), None),
-        }
-    };
-    let has_search = !q.q.as_deref().unwrap_or("").trim().is_empty() || thm_query.is_some();
+    let has_search = !q.q.as_deref().unwrap_or("").trim().is_empty();
     let first_src = if !has_search {
         ws.library.index.sources.keys().next().map(|s| s.as_str())
     } else {
@@ -84,9 +71,6 @@ pub async fn library_index_handler(
             None,
             q.q.as_deref(),
             search_report.as_ref(),
-            thm_query,
-            &thm_hits,
-            thm_err.as_deref(),
             q.msg.as_deref(),
             state.mode,
             &state.csrf_token,
@@ -100,60 +84,10 @@ pub async fn library_index_handler(
         None,
         q.q.as_deref(),
         search_report.as_ref(),
-        thm_query,
-        &thm_hits,
-        thm_err.as_deref(),
         q.msg.as_deref(),
         state.mode,
         &state.csrf_token,
     )))
-}
-
-#[derive(Deserialize)]
-pub struct PreviewArxivQuery {
-    id: String,
-}
-
-pub async fn library_preview_arxiv_handler(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<PreviewArxivQuery>,
-) -> Response {
-    if state.mode.is_read_only() {
-        return (
-            StatusCode::FORBIDDEN,
-            "Outbound arXiv preview is disabled in --read-only mode",
-        )
-            .into_response();
-    }
-    match fetch_arxiv_preview(&q.id).await {
-        Ok(p) => {
-            let authors = if p.authors.is_empty() {
-                "Unknown authors".to_string()
-            } else {
-                p.authors.join(", ")
-            };
-            let aid_esc = escape_html(&p.arxiv_id);
-            let abs_rendered = render_markdown_with_math(&p.summary);
-            Html(format!(
-                r#"<div class="excerpt-inline" style="margin-top:8px">
-  <div class="small muted" style="margin-bottom:6px"><strong>{authors}</strong>{date} &middot; <a href="https://arxiv.org/abs/{aid_esc}" target="_blank" rel="noopener">arXiv abs &nearr;</a> &middot; <a href="https://arxiv.org/pdf/{aid_esc}.pdf" target="_blank" rel="noopener">Open PDF &nearr;</a></div>
-  <div class="prose" style="font-size:13.5px">{abs_rendered}</div>
-</div>"#,
-                authors = escape_html(&authors),
-                date = if p.published.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", escape_html(&p.published))
-                },
-            ))
-            .into_response()
-        }
-        Err(e) => Html(format!(
-            r#"<div class="alert inline error" style="margin-top:8px">{}</div>"#,
-            escape_html(&e.to_string())
-        ))
-        .into_response(),
-    }
 }
 
 pub async fn library_source_handler(
@@ -172,9 +106,6 @@ pub async fn library_source_handler(
             None,
             None,
             None,
-            None,
-            &[],
-            None,
             q.msg.as_deref(),
             state.mode,
             &state.csrf_token,
@@ -187,9 +118,6 @@ pub async fn library_source_handler(
         Some(&source),
         None,
         None,
-        None,
-        None,
-        &[],
         None,
         q.msg.as_deref(),
         state.mode,
@@ -213,9 +141,6 @@ pub async fn library_excerpt_handler(
             Some(&excerpt),
             None,
             None,
-            None,
-            &[],
-            None,
             q.msg.as_deref(),
             state.mode,
             &state.csrf_token,
@@ -228,9 +153,6 @@ pub async fn library_excerpt_handler(
         Some(&source),
         Some(&excerpt),
         None,
-        None,
-        None,
-        &[],
         None,
         q.msg.as_deref(),
         state.mode,

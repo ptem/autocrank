@@ -1,7 +1,7 @@
 use super::shell::{AccessMode, page_shell, render_status_chip};
 use crate::graph::excerpt_status_glyph;
-use crate::library::{SearchReport, TheoremSearchHit, parse_source_ref};
-use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
+use crate::library::{SearchReport, parse_source_ref};
+use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::BTreeMap;
 
@@ -31,9 +31,6 @@ pub fn render_library_partial(
     selected_excerpt: Option<&str>,
     search_query: Option<&str>,
     search_report: Option<&SearchReport>,
-    thm_query: Option<&str>,
-    thm_hits: &[TheoremSearchHit],
-    thm_error: Option<&str>,
     flash: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
@@ -41,102 +38,9 @@ pub fn render_library_partial(
     let lib = &ws.library;
     let csrf_esc = escape_html(csrf_token);
     let q_val = search_query.unwrap_or("");
-    let thm_val = thm_query.unwrap_or("");
     let flash_html = flash
         .map(|m| format!(r#"<div class="alert success">{}</div>"#, escape_html(m)))
         .unwrap_or_default();
-
-    if !thm_val.trim().is_empty() {
-        let err_html = thm_error
-            .map(|e| {
-                format!(
-                    r#"<div class="alert error" style="margin-bottom:14px">{}</div>"#,
-                    escape_html(e)
-                )
-            })
-            .unwrap_or_default();
-        let mut cards = String::new();
-        for (idx, h) in thm_hits.iter().enumerate() {
-            let aid_esc = escape_html(&h.arxiv_id);
-            let existing_slug = lib.index.sources.iter().find_map(|(sid, s)| {
-                if s.arxiv_id.as_deref() == Some(h.arxiv_id.as_str()) {
-                    Some(sid.as_str())
-                } else {
-                    None
-                }
-            });
-            let preview_btn = if h.arxiv_id.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    r##"<button type="button" hx-get="/library/preview-arxiv?id={aid_esc}" hx-target="#thm-prev-{idx}" hx-swap="innerHTML">Preview</button>
-<a href="https://arxiv.org/pdf/{aid_esc}.pdf" target="_blank" rel="noopener" class="small" style="padding:4px 6px">PDF &nearr;</a>"##
-                )
-            };
-            let import_btn = if let Some(es) = existing_slug {
-                format!(
-                    r#"<a href="/library/{es}" class="badge success">In library &rarr;</a>"#,
-                    es = escape_html(es)
-                )
-            } else if mode.is_read_only() || h.arxiv_id.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    r#"<form method="post" action="/library/add-arxiv" style="display:inline">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="hidden" name="arxiv_id" value="{aid_esc}" />
-  <button type="submit">Import</button>
-</form>"#
-                )
-            };
-            let thm_rendered = render_markdown_with_math(&h.theorem);
-            cards.push_str(&format!(
-                r#"<div style="padding:14px 0;border-top:1px solid var(--border)">
-  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:6px">
-    <div style="min-width:0;flex:1">
-      <strong>{tid}</strong> &middot; <a href="https://arxiv.org/abs/{aid_esc}" target="_blank" rel="noopener"><code>arXiv:{aid_esc}</code></a>
-      <div class="small muted">{title}</div>
-    </div>
-    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">{preview_btn}{import_btn}</div>
-  </div>
-  <div class="prose" style="font-size:14.5px">{thm_rendered}</div>
-  <div id="thm-prev-{idx}"></div>
-</div>"#,
-                tid = escape_html(if h.theorem_id.is_empty() { "Result" } else { &h.theorem_id }),
-                title = escape_html(&h.title),
-            ));
-        }
-        if cards.is_empty() && thm_error.is_none() {
-            cards.push_str(
-                r#"<div class="muted" style="padding:20px 0">No matching arXiv theorems returned.</div>"#,
-            );
-        }
-        let left_html = format!(
-            r#"<div style="padding:20px 24px">
-  <div style="margin-bottom:12px">
-    <h1 style="font-size:18px;margin:0">arXiv theorem matches for <code>{tv}</code></h1>
-    <div class="small muted" style="margin-top:2px">Verbatim statements via free public <code>leansearch.net/thm/search</code> (no API key). Click <strong>Preview</strong> for abstract/authors or <strong>PDF &nearr;</strong> before importing into your local library.</div>
-  </div>
-  {err_html}
-  {cards}
-</div>"#,
-            tv = escape_html(thm_val)
-        );
-        return LibraryPartial {
-            title: format!("Library search: {thm_val} — autocrank"),
-            mode: "other",
-            active_source: None,
-            active_excerpt: None,
-            head_html: flash_html,
-            left_html,
-            pdf_source: None,
-            pdf_page: None,
-            pdf_iframe_url: None,
-            pdf_tab_url: None,
-            pdf_bar_title: String::new(),
-            pdf_empty_html: String::new(),
-        };
-    }
 
     if !q_val.trim().is_empty() {
         let search_hits = search_report.map_or(&[][..], |r| r.hits.as_slice());
@@ -693,9 +597,6 @@ pub fn render_library_page(
     selected_excerpt: Option<&str>,
     search_query: Option<&str>,
     search_report: Option<&SearchReport>,
-    thm_query: Option<&str>,
-    thm_hits: &[TheoremSearchHit],
-    thm_error: Option<&str>,
     flash: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
@@ -703,7 +604,6 @@ pub fn render_library_page(
     let lib = &ws.library;
     let csrf_esc = escape_html(csrf_token);
     let q_val = search_query.unwrap_or("");
-    let thm_val = thm_query.unwrap_or("");
 
     // Precompute reverse citation counts across active cards for every source & excerpt
     let mut ex_use_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -918,37 +818,14 @@ pub fn render_library_page(
     let search_box = if mode.is_static_export() {
         String::new()
     } else {
-        let is_arxiv = !thm_val.trim().is_empty() && !mode.is_read_only();
-        let active_name = if is_arxiv { "thm" } else { "q" };
-        let active_val = if is_arxiv { thm_val } else { q_val };
-        let active_ph = if is_arxiv {
-            "Search arXiv theorems (leansearch)..."
-        } else {
-            "Search excerpts, .tex, PDFs..."
-        };
-        let arxiv_btn = if mode.is_read_only() {
-            String::new()
-        } else {
-            format!(
-                r#"<button type="button" class="{cls}" data-lib-search-mode="arxiv">arXiv</button>"#,
-                cls = if is_arxiv { "active" } else { "" }
-            )
-        };
         format!(
             r#"<div class="lib-search-box">
-  <div class="lib-search-head">
-    <div class="seg lib-search-seg" aria-label="Library search mode">
-      <button type="button" class="{loc_cls}" data-lib-search-mode="local">Local</button>
-      {arxiv_btn}
-    </div>
-  </div>
-  <form method="get" action="/library" class="quick-add" style="margin-top:6px" id="lib-search-form">
-    <input type="text" id="lib-search-input" name="{active_name}" value="{av}" placeholder="{active_ph}" />
+  <form method="get" action="/library" class="quick-add" id="lib-search-form">
+    <input type="text" id="lib-search-input" name="q" value="{av}" placeholder="Search excerpts, .tex, PDFs..." />
     <button type="submit" class="ctrl-sm">Go</button>
   </form>
 </div>"#,
-            loc_cls = if is_arxiv { "" } else { "active" },
-            av = escape_html(active_val),
+            av = escape_html(q_val),
         )
     };
 
@@ -1032,26 +909,6 @@ pub fn render_library_page(
       applyLibFilter(b.getAttribute("data-lib-filter") || "all");
     });
   });
-  // Switch Local <-> arXiv search mode cleanly
-  var searchInp = document.getElementById("lib-search-input");
-  document.querySelectorAll("[data-lib-search-mode]").forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      var m = btn.getAttribute("data-lib-search-mode");
-      document.querySelectorAll("[data-lib-search-mode]").forEach(function (x) {
-        x.classList.toggle("active", x === btn);
-      });
-      if (searchInp) {
-        if (m === "arxiv") {
-          searchInp.name = "thm";
-          searchInp.placeholder = "Search arXiv theorems (leansearch)...";
-        } else {
-          searchInp.name = "q";
-          searchInp.placeholder = "Search excerpts, .tex, PDFs...";
-        }
-        searchInp.focus();
-      }
-    });
-  });
   window.autocrankSetLibActive = function (sid, ex) {
     if (!tree) return;
     tree.querySelectorAll(".lib-src-card.active, .lib-ex-card.active").forEach(function (el) {
@@ -1111,9 +968,6 @@ pub fn render_library_page(
         selected_excerpt,
         search_query,
         search_report,
-        thm_query,
-        thm_hits,
-        thm_error,
         flash,
         mode,
         csrf_token,

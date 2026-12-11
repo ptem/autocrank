@@ -333,10 +333,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/t/{thread}/pdf/{*path}", get(notes::pdf_handler))
         .route("/api/version", get(workspace_version_handler))
         .route("/library", get(library::library_index_handler))
-        .route(
-            "/library/preview-arxiv",
-            get(library::library_preview_arxiv_handler),
-        )
         .route("/library/{source}", get(library::library_source_handler))
         .route(
             "/library/{source}/preview-drawer",
