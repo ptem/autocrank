@@ -1292,13 +1292,13 @@ pub fn render_graph_page(
                 r##"<div id="cb-insp-ref-wrap" class="cb-insp-ref-wrap" hidden>
           <select id="cb-insp-driver" class="cb-insp-driver" aria-label="Referee driver">{ref_opts}</select>
           <button type="button" id="cb-insp-ref-btn">Run referee</button>
-          <a id="cb-insp-ref-live" class="cb-insp-live-link" href="#" hidden><span class="cb-ref-light is-on" aria-hidden="true"></span><span>Referee running &middot; Log</span></a>
+          <button type="button" id="cb-insp-ref-live" class="cb-insp-live-link" hidden><span class="cb-ref-light is-on" aria-hidden="true"></span><span class="cb-insp-live-lbl">Referee running &middot; Log</span></button>
         </div>"##
             )
         } else {
             r##"<div id="cb-insp-ref-wrap" class="cb-insp-ref-wrap" hidden>
           <button type="button" id="cb-insp-copy-prompt" title="No runnable CLI or API driver configured; copy blind referee prompt">Copy referee prompt</button>
-          <a id="cb-insp-ref-live" class="cb-insp-live-link" href="#" hidden><span class="cb-ref-light is-on" aria-hidden="true"></span><span>Referee running &middot; Log</span></a>
+          <button type="button" id="cb-insp-ref-live" class="cb-insp-live-link" hidden><span class="cb-ref-light is-on" aria-hidden="true"></span><span class="cb-insp-live-lbl">Referee running &middot; Log</span></button>
         </div>"##
                 .to_string()
         }
@@ -1618,6 +1618,23 @@ pub fn render_graph_page(
     <div id="cb-modal-body" class="cb-modal-body"></div>
   </dialog>"#
     };
+    let ref_log_modal_html = if live_ctx.is_some() {
+        r##"<dialog id="cb-ref-log-modal" class="cb-modal cb-ref-log-modal" aria-labelledby="cb-ref-log-title">
+    <div class="cb-modal-head">
+      <div class="cb-ref-log-head-main">
+        <h2 id="cb-ref-log-title">Referee log</h2>
+        <span id="cb-ref-log-status" class="small muted"></span>
+      </div>
+      <div class="cb-ref-log-head-actions">
+        <a id="cb-ref-log-open" class="btn ctrl-sm" href="#">Open card &rarr;</a>
+        <button type="button" id="cb-ref-log-close" class="cb-modal-close" aria-label="Close">&times;</button>
+      </div>
+    </div>
+    <pre id="cb-ref-log-pre" class="log-out cb-ref-log-pre"></pre>
+  </dialog>"##
+    } else {
+        ""
+    };
 
     let empty_hint = if layout.card_count == 0 {
         r#"<div class="cb-empty">No active cards in this view yet. Add a card from the Workbench or CLI (<code>autocrank new-card</code>).</div>"#
@@ -1734,6 +1751,7 @@ pub fn render_graph_page(
     {preview_drawer_html}
   </div>
   {signoff_modal_html}
+  {ref_log_modal_html}
   {swarm_modal_html}
 </div>
 <script>
@@ -1771,13 +1789,21 @@ pub fn render_graph_page(
   var modalTitle = document.getElementById("cb-modal-title");
   var modalBody = document.getElementById("cb-modal-body");
   var modalClose = document.getElementById("cb-modal-close");
+  var refLogModal = document.getElementById("cb-ref-log-modal");
+  var refLogTitle = document.getElementById("cb-ref-log-title");
+  var refLogStatus = document.getElementById("cb-ref-log-status");
+  var refLogOpen = document.getElementById("cb-ref-log-open");
+  var refLogClose = document.getElementById("cb-ref-log-close");
+  var refLogPre = document.getElementById("cb-ref-log-pre");
+  var refLogEs = null;
+  var refLogJobId = null;
   if (!vp || !stage) return;
 
   var scale = 1, tx = 0, ty = 0;
   var showSources = false;
   var frontierOnly = false;
   var frontierPeek = false;
-  var modalMutated = false;
+  var boardReloadPending = false;
   var pinnedId = null;
   var hoveredId = null;
   var previewOpen = false;
@@ -1805,6 +1831,38 @@ pub fn render_graph_page(
         previewOpen: previewOpen
       }}));
     }} catch (e) {{}}
+  }}
+
+  function isSwarmLogVisible() {{
+    return !!(typeof swarmLogPane !== "undefined" && swarmLogPane && !swarmLogPane.hidden && !(typeof swarmDrawer !== "undefined" && swarmDrawer && swarmDrawer.hidden));
+  }}
+
+  function hasBlockingOverlay() {{
+    return !!(
+      (signoffModal && signoffModal.open)
+      || (typeof swarmModal !== "undefined" && swarmModal && swarmModal.open)
+      || (refLogModal && refLogModal.open)
+      || isSwarmLogVisible()
+    );
+  }}
+
+  function flushPendingBoardReload() {{
+    if (boardReloadPending && !hasBlockingOverlay()) {{
+      boardReloadPending = false;
+      saveRestoreState();
+      window.location.reload();
+    }}
+  }}
+
+  function scheduleOrRunBoardReload() {{
+    if (!hasBlockingOverlay()) {{
+      boardReloadPending = false;
+      saveRestoreState();
+      window.location.reload();
+      return true;
+    }}
+    boardReloadPending = true;
+    return false;
   }}
 
   var nodeEls = [];
@@ -2473,19 +2531,41 @@ pub fn render_graph_page(
     }}
 
     if (!inspRefWrap || !DATA.liveRef) return;
-    if (!info || !info.canReferee || !info.cardKey || (signoffPrimary && !runningRefs[info.cardKey])) {{
+    var swCard = null;
+    if (info && info.cardKey && typeof swarmRun !== "undefined" && swarmRun && swarmRun.cards) {{
+      for (var si = 0; si < swarmRun.cards.length; si++) {{
+        if (swarmRun.cards[si].key === info.cardKey && isSwarmPhaseActive(swarmRun.cards[si].phase)) {{
+          swCard = swarmRun.cards[si];
+          break;
+        }}
+      }}
+    }}
+    var jid = (info && info.cardKey) ? runningRefs[info.cardKey] : null;
+    if (!info || !info.canReferee || !info.cardKey || (signoffPrimary && !jid && !swCard)) {{
       inspRefWrap.hidden = true;
       return;
     }}
     inspRefWrap.hidden = false;
-    var jid = runningRefs[info.cardKey];
-    if (jid) {{
+    var liveLbl = inspRefLive ? inspRefLive.querySelector(".cb-insp-live-lbl") : null;
+    if (swCard) {{
       if (inspDriver) inspDriver.hidden = true;
       if (inspRefBtn) inspRefBtn.hidden = true;
       if (inspCopyPrompt) inspCopyPrompt.hidden = true;
       if (inspRefLive) {{
         inspRefLive.hidden = false;
-        inspRefLive.setAttribute("href", "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "?job=" + encodeURIComponent(jid));
+        inspRefLive.setAttribute("data-swarm-key", swCard.key);
+        inspRefLive.removeAttribute("data-job-id");
+        if (liveLbl) liveLbl.textContent = "Swarm running · Log";
+      }}
+    }} else if (jid) {{
+      if (inspDriver) inspDriver.hidden = true;
+      if (inspRefBtn) inspRefBtn.hidden = true;
+      if (inspCopyPrompt) inspCopyPrompt.hidden = true;
+      if (inspRefLive) {{
+        inspRefLive.hidden = false;
+        inspRefLive.setAttribute("data-job-id", jid);
+        inspRefLive.removeAttribute("data-swarm-key");
+        if (liveLbl) liveLbl.textContent = "Referee running · Log";
       }}
     }} else {{
       if (inspDriver) inspDriver.hidden = false;
@@ -2505,7 +2585,11 @@ pub fn render_graph_page(
         }}
       }}
       if (inspCopyPrompt) inspCopyPrompt.hidden = false;
-      if (inspRefLive) inspRefLive.hidden = true;
+      if (inspRefLive) {{
+        inspRefLive.hidden = true;
+        inspRefLive.removeAttribute("data-job-id");
+        inspRefLive.removeAttribute("data-swarm-key");
+      }}
     }}
   }}
 
@@ -2606,12 +2690,7 @@ pub fn render_graph_page(
         runningRefs = Object.assign(Object.create(null), next);
         runningDetails = Object.assign(Object.create(null), data.details || {{}});
         if (finishedAny) {{
-          if (!(signoffModal && signoffModal.open) && !(swarmModal && swarmModal.open)) {{
-            saveRestoreState();
-            window.location.reload();
-            return;
-          }}
-          if (signoffModal && signoffModal.open) modalMutated = true;
+          if (scheduleOrRunBoardReload()) return;
         }}
         syncRefLights();
       }})
@@ -2787,6 +2866,11 @@ pub fn render_graph_page(
         inspTitle.setAttribute("href", href);
         inspOpen.setAttribute("href", href);
         inspOpen.textContent = info.kind === "card" ? "Open card →" : "Open source →";
+        inspOpen.hidden = false;
+      }} else {{
+        inspTitle.removeAttribute("href");
+        inspOpen.removeAttribute("href");
+        inspOpen.hidden = true;
       }}
       syncInspActions(info);
     }} else if (frontierOnly) {{
@@ -2817,7 +2901,6 @@ pub fn render_graph_page(
 
   function openSignoffModal(url, heading) {{
     if (!signoffModal || !modalBody) return;
-    modalMutated = false;
     if (modalTitle) modalTitle.textContent = heading || "Human sign-off";
     modalBody.innerHTML = '<div class="cb-modal-empty small muted">Loading sign-off items…</div>';
     if (typeof signoffModal.showModal === "function") signoffModal.showModal();
@@ -2845,11 +2928,7 @@ pub fn render_graph_page(
       if (ev.target === signoffModal) closeSignoffModal();
     }});
     signoffModal.addEventListener("close", function () {{
-      if (modalMutated) {{
-        modalMutated = false;
-        saveRestoreState();
-        window.location.reload();
-      }}
+      flushPendingBoardReload();
     }});
     if (modalBody) {{
       modalBody.addEventListener("click", function (ev) {{
@@ -2876,7 +2955,7 @@ pub fn render_graph_page(
           }})
             .then(function (r) {{ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }})
             .then(function () {{
-              modalMutated = true;
+              boardReloadPending = true;
               vBtn.disabled = false;
               var row = vBtn.closest(".cb-modal-row");
               if (wasVerified) {{
@@ -2925,7 +3004,7 @@ pub fn render_graph_page(
           }})
             .then(function (r) {{ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }})
             .then(function () {{
-              modalMutated = true;
+              boardReloadPending = true;
               cBtn.textContent = "Cleared ✓";
               var row = cBtn.closest(".cb-modal-row");
               if (row) {{
@@ -3033,6 +3112,96 @@ pub fn render_graph_page(
         }});
     }});
   }}
+  function closeRefLogStream() {{
+    if (refLogEs) {{
+      try {{ refLogEs.close(); }} catch (_) {{}}
+      refLogEs = null;
+    }}
+  }}
+
+  function openRefLogModal(info, jid) {{
+    if (!refLogModal || !refLogPre || !jid) return;
+    var same = refLogModal.open && refLogJobId === jid && refLogEs;
+    refLogJobId = jid;
+    var det = (info && info.cardKey) ? runningDetails[info.cardKey] : null;
+    if (refLogTitle) refLogTitle.textContent = "Referee log: " + ((info && info.title) || (info && info.cardKey) || jid);
+    if (refLogOpen && info && info.thread && info.slug) {{
+      refLogOpen.setAttribute("href", "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug));
+    }}
+    if (!refLogModal.open) {{
+      refLogModal.showModal();
+    }}
+    if (!same) {{
+      closeRefLogStream();
+      refLogPre.textContent = "";
+      if (refLogStatus) {{
+        var prefix = (det && det.label) ? (det.label + " · ") : "";
+        refLogStatus.textContent = prefix + "Running…";
+      }}
+      refLogEs = new EventSource("/api/jobs/" + encodeURIComponent(jid) + "/stream");
+      refLogEs.onmessage = function (ev) {{
+        var atBottom = (refLogPre.scrollHeight - refLogPre.scrollTop - refLogPre.clientHeight) < 36;
+        refLogPre.textContent += ev.data + "\n";
+        if (atBottom) refLogPre.scrollTop = refLogPre.scrollHeight;
+        if (ev.data.indexOf("[done]") === 0) {{
+          if (refLogStatus) refLogStatus.textContent = "Finished";
+          boardReloadPending = true;
+          closeRefLogStream();
+        }} else if (ev.data.indexOf("[error]") === 0) {{
+          if (refLogStatus) refLogStatus.textContent = "Failed";
+          boardReloadPending = true;
+          closeRefLogStream();
+        }}
+      }};
+      refLogEs.onerror = function () {{
+        closeRefLogStream();
+        if (refLogStatus && refLogStatus.textContent.indexOf("Running") !== -1) {{
+          refLogStatus.textContent = "Stream closed";
+        }}
+      }};
+    }}
+  }}
+
+  function closeRefLogModal() {{
+    if (refLogModal && refLogModal.open) refLogModal.close();
+  }}
+
+  if (refLogModal) {{
+    if (refLogClose) refLogClose.addEventListener("click", closeRefLogModal);
+    refLogModal.addEventListener("click", function (ev) {{
+      if (ev.target === refLogModal) closeRefLogModal();
+    }});
+    refLogModal.addEventListener("close", function () {{
+      closeRefLogStream();
+      refLogJobId = null;
+      flushPendingBoardReload();
+    }});
+  }}
+
+  if (inspRefLive) {{
+    inspRefLive.addEventListener("click", function () {{
+      var activeId = pinnedId || hoveredId;
+      var info = activeId ? DATA.nodes[activeId] : null;
+      var swKey = inspRefLive.getAttribute("data-swarm-key");
+      if (swKey && typeof swarmRun !== "undefined" && swarmRun && swarmRun.cards) {{
+        var swCard = null;
+        for (var si = 0; si < swarmRun.cards.length; si++) {{
+          if (swarmRun.cards[si].key === swKey) {{ swCard = swarmRun.cards[si]; break; }}
+        }}
+        if (swCard) {{
+          if (activeId) pinnedId = activeId;
+          openSwarmLog(swCard);
+          renderSwarmState(swarmRun);
+          return;
+        }}
+      }}
+      var jid = inspRefLive.getAttribute("data-job-id") || (info && info.cardKey ? runningRefs[info.cardKey] : null);
+      if (!jid) return;
+      if (activeId) pinnedId = activeId;
+      openRefLogModal(info, jid);
+    }});
+  }}
+
   if (inspCopyPrompt) {{
     inspCopyPrompt.addEventListener("click", function () {{
       var activeId = pinnedId || hoveredId;
@@ -3121,6 +3290,7 @@ pub fn render_graph_page(
   document.addEventListener("keydown", function (ev) {{
     if (signoffModal && signoffModal.open) return;
     if (swarmModal && swarmModal.open) return;
+    if (refLogModal && refLogModal.open) return;
     if (ev.target && /INPUT|TEXTAREA|SELECT/.test(ev.target.tagName)) return;
     if (ev.key === "Shift" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {{
       if (!showSources) vp.setAttribute("data-peek-sources", "1");
@@ -3378,6 +3548,7 @@ pub fn render_graph_page(
     if (!swarmDrawer) return;
     if (!run || !run.cards || !run.cards.length) {{
       swarmDrawer.hidden = true;
+      if (swarmLogPane) swarmLogPane.hidden = true;
       if (swarmBarIcon) swarmBarIcon.hidden = true;
       if (swarmBtn) {{
         swarmBtn.disabled = false;
@@ -3480,11 +3651,7 @@ pub fn render_graph_page(
         swarmWasActive = !!(next && next.active);
         renderSwarmState(next);
         if (justFinished && next.cards && next.cards.some(function (c) {{ return c.phase === "landed"; }})) {{
-          if (!(signoffModal && signoffModal.open) && !(swarmModal && swarmModal.open)) {{
-            saveRestoreState();
-            window.location.reload();
-            return;
-          }}
+          if (scheduleOrRunBoardReload()) return;
         }}
       }})
       .catch(function () {{}})
@@ -3844,6 +4011,9 @@ pub fn render_graph_page(
     swarmModal.addEventListener("click", function (ev) {{
       if (ev.target === swarmModal) swarmModal.close();
     }});
+    swarmModal.addEventListener("close", function () {{
+      flushPendingBoardReload();
+    }});
     if (swarmRecheckBtn) {{
       swarmRecheckBtn.addEventListener("click", function () {{ loadSwarmPreflight(true); }});
     }}
@@ -4031,12 +4201,14 @@ pub fn render_graph_page(
       if (swarmLogPane) swarmLogPane.hidden = true;
     }}
     renderSwarmState(next);
+    if (!next) flushPendingBoardReload();
   }};
   if (swarmLogClose && swarmLogPane) {{
     swarmLogClose.addEventListener("click", function () {{
       swarmLogPane.hidden = true;
       closeSwarmStream();
       renderSwarmState(swarmRun);
+      flushPendingBoardReload();
     }});
   }}
   if (swarmLandBtn) {{

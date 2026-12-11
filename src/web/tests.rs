@@ -1786,9 +1786,37 @@ async fn board_live_referee_links_and_workbench_frontier_filter() {
     assert!(board_html.contains("is-ref-running"));
     assert!(board_html.contains("cb-ref-light"));
     assert!(board_html.contains(r#"id="cb-insp-ref-wrap""#));
+    assert!(board_html.contains(r#"<button type="button" id="cb-insp-ref-live""#));
+    assert!(board_html.contains(r#"<dialog id="cb-ref-log-modal""#));
     assert!(board_html.contains(r#"<a id="cb-insp-title" class="cb-insp-title""#));
     assert!(board_html.contains(r#""liveRef":true"#));
     assert!(board_html.contains("Click card to inspect"));
+
+    // Opening the Workbench for a card with an active referee auto-attaches the live log stream
+    let r_wb_live = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/leaf")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wb_live.status(), StatusCode::OK);
+    let wb_live_html = String::from_utf8(
+        r_wb_live
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(wb_live_html.contains(r#"id="job-live-log""#));
+    assert!(wb_live_html.contains("/api/jobs/ref-active-1/stream"));
 
     // Duplicate async POST while active returns existing job id without spawning a second run
     let r_dup = app
@@ -5068,4 +5096,103 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
         std::fs::read_to_string(out_dir.path().join("t/t1/c/c1/index.html")).unwrap();
     assert!(!exported_card.contains("/fidelity-prompt"));
     assert!(exported_card.contains("Statement fidelity:"));
+}
+
+#[tokio::test]
+async fn dom_hidden_rule_cook_xss_escape_and_notes_sse_refresh() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "test", "t1", VerificationMode::Informal).unwrap();
+    std::fs::write(
+        root.join("threads/t1/notes/draft.tex"),
+        "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+    )
+    .unwrap();
+
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
+    let app = build_router(Arc::clone(&st));
+
+    // 1. Global [hidden] rule is present in /assets/app.css
+    let r_css = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/app.css")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_css.status(), StatusCode::OK);
+    let css = String::from_utf8(
+        r_css
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(css.contains("[hidden] { display: none !important; }"));
+
+    // 2. Cook page escapes ?job= query parameter and updates #cook-stream-status on [done]/[error]
+    let r_cook = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/runs?job=%3Cscript%3Ealert(1)%3C%2Fscript%3E")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cook.status(), StatusCode::OK);
+    let cook_html = String::from_utf8(
+        r_cook
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(cook_html.contains(r#"id="cook-stream-status""#));
+    assert!(!cook_html.contains("<script>alert(1)</script>"));
+    assert!(cook_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    // 3. Notes live job stream preserves ?file=draft.tex on its Refresh link without ?job=
+    let r_notes = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/notes?file=draft.tex&job=manuscript-42")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_notes.status(), StatusCode::OK);
+    let notes_html = String::from_utf8(
+        r_notes
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(notes_html.contains(r#"id="note-job-status""#));
+    assert!(notes_html.contains(r#"id="note-job-refresh""#));
+    assert!(notes_html.contains(r#"href="/t/t1/notes?file=draft.tex""#));
 }

@@ -39,27 +39,57 @@ pub fn render_notes_workbench(
         .map(|m| format!(r#"<div class="alert success">{}</div>"#, escape_html(m)))
         .unwrap_or_default();
 
+    let note_refresh_href = match active_slug {
+        Some(f) => format!(
+            "/t/{slug}/notes?file={}",
+            crate::web::percent_encode_query(f)
+        ),
+        None => format!("/t/{slug}/notes"),
+    };
     let job_stream_html = active_job
         .map(|jid| {
             format!(
                 r#"<div class="rail-block">
-  <h2>Live job output</h2>
+  <div class="rr-head-row">
+    <h2>Live job output</h2>
+    <span style="display:inline-flex;align-items:center;gap:8px">
+      <span id="note-job-status" class="small muted">Running…</span>
+      <a id="note-job-refresh" class="btn ctrl-sm" href="{refresh_href}" hidden>Refresh</a>
+    </span>
+  </div>
   <pre id="note-job-log" class="log-out" style="max-height:220px;border:1px solid var(--border);border-radius:4px">Streaming...</pre>
   <script>
     (function () {{
       var pre = document.getElementById("note-job-log");
-      pre.textContent = "";
+      var st = document.getElementById("note-job-status");
+      var refBtn = document.getElementById("note-job-refresh");
+      var firstMsg = true;
       var es = new EventSource("/api/jobs/{jid}/stream");
       es.onmessage = function (e) {{
+        if (firstMsg) {{ pre.textContent = ""; firstMsg = false; }}
         pre.textContent += e.data + "\n";
         pre.scrollTop = pre.scrollHeight;
-        if (e.data.indexOf("[done]") === 0) {{ es.close(); }}
+        if (e.data.indexOf("[done]") === 0) {{
+          if (st) st.textContent = "Finished";
+          if (refBtn) refBtn.hidden = false;
+          es.close();
+        }} else if (e.data.indexOf("[error]") === 0) {{
+          if (st) st.textContent = "Failed";
+          if (refBtn) refBtn.hidden = false;
+          es.close();
+        }}
       }};
-      es.onerror = function () {{ es.close(); }};
+      es.onerror = function () {{
+        es.close();
+        if (firstMsg) pre.textContent = "Stream unavailable or expired.\n";
+        if (st && st.textContent === "Running…") st.textContent = "Stream closed";
+        if (refBtn) refBtn.hidden = false;
+      }};
     }})();
   </script>
 </div>"#,
-                jid = escape_html(jid)
+                jid = escape_html(jid),
+                refresh_href = escape_html(&note_refresh_href),
             )
         })
         .unwrap_or_default();

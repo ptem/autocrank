@@ -355,7 +355,20 @@ pub async fn workbench_handler(
     }
     let ws_eval = evaluate_workspace(&ws);
     let drivers = load_drivers(&state.root).unwrap_or_default();
-    if is_partial_request(&headers) && q.job.is_none() {
+    let active_job_id = q.job.clone().or_else(|| {
+        if state.mode.is_read_only() {
+            None
+        } else {
+            let key = format!("{thread}/{claim}");
+            state
+                .active_referees
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .map(|j| j.job_id.clone())
+        }
+    });
+    if is_partial_request(&headers) && active_job_id.is_none() {
         let panes = views::render_claim_panes(
             &ws,
             td,
@@ -380,7 +393,7 @@ pub async fn workbench_handler(
         q.inactive.is_some(),
         q.msg.as_deref(),
         q.err.as_deref(),
-        q.job.as_deref(),
+        active_job_id.as_deref(),
         state.mode,
         &state.csrf_token,
     );

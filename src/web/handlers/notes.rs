@@ -257,17 +257,17 @@ pub async fn verify_manuscript_handler(
                                 format!("Summary: {}", rec.summary.trim()),
                             );
                         }
+                        append_job_line(
+                            &state_bg,
+                            &jid_bg,
+                            "[done] Reload page to see updated receipt.".into(),
+                        );
                     }
                     Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
                 }
             }
             Err(e) => append_job_line(&state_bg, &jid_bg, format!("[error] {e}")),
         }
-        append_job_line(
-            &state_bg,
-            &jid_bg,
-            "[done] Reload page to see updated receipt.".into(),
-        );
     });
 
     let f_enc = percent_encode_query(&form.file);

@@ -244,6 +244,7 @@ const SOFT_NAV_SCRIPT: &str = r##"
         wbCenter.innerHTML = data.center_html || "";
         wbRight.innerHTML = data.right_html || "";
         window.AUTOCRANK_DIRTY = false;
+        window.__autocrankPendingReload = false;
         if (data.title) document.title = data.title;
 
         if (window.htmx && typeof window.htmx.process === "function") {
@@ -900,6 +901,7 @@ pub fn page_shell(
     }}
     function reloadPreservingScroll() {{
       try {{
+        if (typeof window.autocrankBoardSaveRestore === "function") window.autocrankBoardSaveRestore();
         var p = document.querySelector(".ws-preview-col");
         var r = document.querySelector(".rr-body") || document.querySelector(".right-rail");
         sessionStorage.setItem("autocrank_scroll", JSON.stringify({{
@@ -1033,15 +1035,25 @@ pub fn page_shell(
       if ({live_sync_enabled} && typeof fetch === "function" && location.protocol !== "file:" && !location.search.includes("job=")) {{
         var lastFp = null;
         var pollTimer = null;
-        var pendingReloadAfterDialog = false;
+        window.__autocrankPendingReload = false;
+        function isSwarmLogOpen() {{
+          var sp = document.getElementById("cb-swarm-log-pane");
+          var sd = document.getElementById("cb-swarm-drawer");
+          return !!(sp && !sp.hidden && !(sd && sd.hidden));
+        }}
+        function hasActiveJobLog() {{
+          if (!document.getElementById("job-live-log")) return false;
+          var es = window.__autocrankJobES;
+          return !!(es && es.readyState !== 2);
+        }}
         function checkWorkspaceVersion() {{
           if (document.visibilityState === "hidden") return;
           var openDialogNow = document.querySelector("dialog[open]");
-          if (pendingReloadAfterDialog && !openDialogNow) {{
+          if (window.__autocrankPendingReload && !openDialogNow && !isSwarmLogOpen() && !document.getElementById("job-live-log")) {{
             var typingNow = document.activeElement && document.activeElement.tagName === "TEXTAREA";
             var openPopNow = document.querySelector("details.pop-wrap[open]");
             if (!window.AUTOCRANK_DIRTY && !typingNow && !openPopNow) {{
-              pendingReloadAfterDialog = false;
+              window.__autocrankPendingReload = false;
               if (pollTimer) clearInterval(pollTimer);
               reloadPreservingScroll();
               return;
@@ -1057,8 +1069,13 @@ pub fn page_shell(
                 var typing = document.activeElement && document.activeElement.tagName === "TEXTAREA";
                 var openPop = document.querySelector("details.pop-wrap[open]");
                 var openDialog = document.querySelector("dialog[open]");
-                if (openDialog) {{
-                  pendingReloadAfterDialog = true;
+                if (hasActiveJobLog()) {{
+                  return;
+                }} else if (document.getElementById("job-live-log")) {{
+                  var jb = document.getElementById("sync-banner");
+                  if (jb) jb.classList.add("visible");
+                }} else if (openDialog || isSwarmLogOpen()) {{
+                  window.__autocrankPendingReload = true;
                 }} else if (window.AUTOCRANK_DIRTY || typing || openPop) {{
                   var b = document.getElementById("sync-banner");
                   if (b) b.classList.add("visible");

@@ -71,10 +71,13 @@ pub fn render_claim_panes(
     let job_stream_html = if let Some(jid) = active_job_id {
         let jid_esc = escape_html(jid);
         format!(
-            r#"<div style="border-bottom:1px solid var(--border);background:var(--surface)">
+            r#"<div style="flex:0 0 auto;border-bottom:1px solid var(--border);background:var(--surface)">
   <div class="col-bar">
     <span>Live job stream (<code>{jid_esc}</code>)</span>
-    <span id="job-live-status">Running...</span>
+    <span style="display:inline-flex;align-items:center;gap:10px">
+      <span id="job-live-status">Running...</span>
+      <a id="job-live-refresh" class="btn ctrl-sm" href="/t/{slug}/c/{cid}" hidden>Refresh card</a>
+    </span>
   </div>
   <pre id="job-live-log" class="log-out" style="min-height:80px;max-height:220px"></pre>
 </div>
@@ -82,21 +85,33 @@ pub fn render_claim_panes(
   (function () {{
     var pre = document.getElementById("job-live-log");
     var st = document.getElementById("job-live-status");
+    var refBtn = document.getElementById("job-live-refresh");
+    var openedAt = Date.now();
     var es = new EventSource("/api/jobs/{jid_esc}/stream");
     window.__autocrankJobES = es;
     es.onmessage = function (e) {{
       pre.textContent += e.data + "\n";
       pre.scrollTop = pre.scrollHeight;
       if (e.data.indexOf("[done]") === 0) {{
-        st.textContent = "Finished — refreshing...";
         es.close();
-        setTimeout(function () {{ window.location = "/t/{slug}/c/{cid}"; }}, 500);
+        if (refBtn) refBtn.hidden = false;
+        if (Date.now() - openedAt >= 300) {{
+          st.textContent = "Finished — refreshing...";
+          setTimeout(function () {{ window.location = "/t/{slug}/c/{cid}"; }}, 1200);
+        }} else {{
+          st.textContent = "Finished";
+        }}
       }} else if (e.data.indexOf("[error]") === 0) {{
         st.textContent = "Failed";
+        if (refBtn) refBtn.hidden = false;
         es.close();
       }}
     }};
-    es.onerror = function () {{ es.close(); }};
+    es.onerror = function () {{
+      es.close();
+      if (st && st.textContent === "Running...") st.textContent = "Stream closed";
+      if (refBtn) refBtn.hidden = false;
+    }};
   }})();
 </script>"#
         )

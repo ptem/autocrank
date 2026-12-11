@@ -146,12 +146,23 @@ pub fn render_runs_page(
             r#"<script>
   (function () {{
     var pre = document.getElementById("cook-stream-log");
+    var st = document.getElementById("cook-stream-status");
     var es = new EventSource("/api/jobs/{jid}/stream");
     es.onmessage = function (e) {{
       pre.textContent += e.data + "\n";
       pre.scrollTop = pre.scrollHeight;
+      if (e.data.indexOf("[done]") === 0) {{
+        if (st) st.textContent = "Finished";
+        es.close();
+      }} else if (e.data.indexOf("[error]") === 0) {{
+        if (st) st.textContent = "Failed";
+        es.close();
+      }}
     }};
-    es.onerror = function () {{ es.close(); }};
+    es.onerror = function () {{
+      es.close();
+      if (st && st.textContent.indexOf("Streaming") === 0) st.textContent = "Stream closed";
+    }};
   }})();
 </script>"#,
             jid = escape_html(jid)
@@ -168,7 +179,7 @@ pub fn render_runs_page(
   </div>
   <div class="cook-grid">
     <div class="pane">
-      <div class="pane-head"><span>Runner stream (SSE)</span><span class="muted">{job_status}</span></div>
+      <div class="pane-head"><span>Runner stream (SSE)</span><span id="cook-stream-status" class="muted">{job_status}</span></div>
       <pre id="cook-stream-log" class="log-out" style="min-height:360px">{initial_msg}</pre>
     </div>
     <div class="pane">
@@ -180,7 +191,10 @@ pub fn render_runs_page(
   </div>
   {stream_js}
 </div></div>"#,
-        job_status = active_job_id.map_or_else(|| "Idle".into(), |j| format!("Streaming {j}")),
+        job_status = active_job_id.map_or_else(
+            || "Idle".into(),
+            |j| format!("Streaming {}", escape_html(j))
+        ),
         initial_msg = if active_job_id.is_some() {
             "Connecting to live job stream...\n"
         } else {
