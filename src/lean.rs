@@ -2196,4 +2196,141 @@ end Spectral
             ]
         );
     }
+
+    #[test]
+    fn lakefile_lean_src_dirs_and_local_require_resolve_imports() {
+        let lakefile_lean = concat!(
+            "import Lake\n",
+            "open Lake DSL\n",
+            "-- srcDir := \"line_comment_dir\"\n",
+            "/- srcDir := \"block_comment_dir\" -/\n",
+            "package «my_pkg» where\n",
+            "  srcDir := \"formal\"\n",
+            "lean_lib «MyProj» where\n",
+            "  srcDir := \"lib\"\n",
+            "require mathlib from git \"https://github.com/leanprover-community/mathlib4.git\"\n",
+            "require shared_pkg from \"../../shared_pkg\"\n",
+            "require escaped from \"../../../outside_pkg\"\n",
+        );
+        let parsed = parse_lakefile_src_dirs_from_texts(None, Some(lakefile_lean));
+        assert!(parsed.contains(&PathBuf::from("formal")));
+        assert!(parsed.contains(&PathBuf::from("formal/lib")));
+        assert!(parsed.contains(&PathBuf::from("lib")));
+        assert!(parsed.contains(&PathBuf::from("../../shared_pkg")));
+        assert!(!parsed.contains(&PathBuf::from("line_comment_dir")));
+        assert!(!parsed.contains(&PathBuf::from("block_comment_dir")));
+        assert!(
+            !parsed
+                .iter()
+                .any(|p| p.to_string_lossy().contains("github.com")),
+            "git require URL must not be treated as a local path: {parsed:?}"
+        );
+
+        let outer = tempfile::tempdir().unwrap();
+        let ws_root = outer.path().join("ws");
+        let outside = outer.path().join("outside_pkg");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("Escaped.lean"), "def esc := 1\n").unwrap();
+
+        init_workspace(&ws_root, "lake-lean-ws", "t1", VerificationMode::Formal).unwrap();
+        let tdir = ws_root.join("threads/t1");
+        fs::write(tdir.join("lakefile.lean"), lakefile_lean).unwrap();
+
+        fs::create_dir_all(ws_root.join("shared_pkg/src/SharedPkg")).unwrap();
+        fs::write(
+            ws_root.join("shared_pkg/lakefile.lean"),
+            "package shared_pkg where\n  srcDir := \"src\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("shared_pkg/src/SharedPkg/Dep.lean"),
+            "def shared_dep : Nat := 11\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(tdir.join("formal/lib/MyProj")).unwrap();
+        fs::write(
+            tdir.join("formal/lib/MyProj/Helper.lean"),
+            "import SharedPkg.Dep\ndef local_helper : Nat := shared_dep\n",
+        )
+        .unwrap();
+        fs::write(
+            tdir.join("formal/lib/MyProj/Main.lean"),
+            "import MyProj.Helper\nimport Escaped\ntheorem main_ok : True := trivial\n",
+        )
+        .unwrap();
+
+        let closure = resolve_local_lean_imports(
+            &ws_root,
+            &tdir,
+            &tdir.join("formal/lib/MyProj/Main.lean"),
+            Some("MyProj.Main"),
+        );
+        assert!(
+            closure
+                .imports
+                .contains_key("threads/t1/formal/lib/MyProj/Helper.lean"),
+            "lakefile.lean nested formal/lib srcDir import missing: {:?}",
+            closure.imports
+        );
+        assert!(
+            closure
+                .imports
+                .contains_key("shared_pkg/src/SharedPkg/Dep.lean"),
+            "lakefile.lean local require srcDir import missing: {:?}",
+            closure.imports
+        );
+        assert!(
+            !closure.imports.keys().any(|k| k.contains("Escaped")),
+            "lakefile.lean local require outside ws_root must be rejected: {:?}",
+            closure.imports
+        );
+    }
+
+    #[test]
+    fn is_valid_lean_decl_name_matrix_accepts_unicode_guillemets_and_rejects_malformed() {
+        let valid = [
+            "Foo",
+            "Foo.Bar",
+            "SpectralGap.cheeger_lower_bound",
+            "λ₁",
+            "L₂.bound'",
+            "Foo.dec!",
+            "Foo.is_ok?",
+            "«a b».c",
+            "«with.dot».x",
+            "  Foo.Bar  ",
+        ];
+        for name in valid {
+            assert!(
+                is_valid_lean_decl_name(name),
+                "expected valid Lean decl name: {name:?}"
+            );
+        }
+
+        let invalid = [
+            "",
+            "   ",
+            ".Foo",
+            "Foo.",
+            "Foo..Bar",
+            "«unclosed",
+            "Foo.«unclosed",
+            "Foo Bar",
+            "Foo:Bar",
+            "Foo(x)",
+            "Foo[0]",
+            "Foo{u}",
+            "Foo\"bar",
+            "Foo\nBar",
+            "Foo\tBar",
+            "Foo\x00Bar",
+        ];
+        for name in invalid {
+            assert!(
+                !is_valid_lean_decl_name(name),
+                "expected invalid Lean decl name to be rejected: {name:?}"
+            );
+        }
+    }
 }

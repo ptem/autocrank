@@ -2690,4 +2690,130 @@ Compute over $\LateHelper$ directly.
             delayed.preamble_macros
         );
     }
+
+    #[test]
+    fn proof_file_error_variants_and_merkle_sentinels_cover_all_failure_modes() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        fs::write(
+            dir.path().join("notes/paper.tex"),
+            concat!(
+                "\\begin{theorem}\\label{thm:dup}\nFirst.\n\\end{theorem}\n",
+                "\\begin{theorem}\\label{thm:dup}\nSecond.\n\\end{theorem}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("notes/paper.typ"),
+            "#theorem[First.] <thm:dup>\n#theorem[Second.] <thm:dup>\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("notes/notes.md"), "# Heading\nBody.\n").unwrap();
+
+        let empty_err = resolve_proof_file(dir.path(), "   ").unwrap_err();
+        assert!(matches!(empty_err, ProofFileError::InvalidPath(_)));
+        assert_eq!(empty_err.merkle_sentinel(), "MISSING_FILE");
+
+        let trav_err = resolve_proof_file(dir.path(), "../outside.tex").unwrap_err();
+        assert!(matches!(trav_err, ProofFileError::InvalidPath(_)));
+        assert_eq!(trav_err.merkle_sentinel(), "MISSING_FILE");
+
+        let empty_tex_frag = resolve_proof_file(dir.path(), "notes/paper.tex#").unwrap_err();
+        assert!(matches!(empty_tex_frag, ProofFileError::InvalidPath(_)));
+        assert_eq!(empty_tex_frag.merkle_sentinel(), "MISSING_FILE");
+
+        let empty_typ_frag = resolve_proof_file(dir.path(), "notes/paper.typ#<>").unwrap_err();
+        assert!(matches!(empty_typ_frag, ProofFileError::InvalidPath(_)));
+        assert_eq!(empty_typ_frag.merkle_sentinel(), "MISSING_FILE");
+
+        let missing_file = resolve_proof_file(dir.path(), "notes/nope.tex").unwrap_err();
+        assert!(matches!(missing_file, ProofFileError::MissingFile(_)));
+        assert_eq!(missing_file.merkle_sentinel(), "MISSING_FILE");
+
+        let missing_tex_lbl =
+            resolve_proof_file(dir.path(), "notes/paper.tex#thm:absent").unwrap_err();
+        assert!(matches!(
+            missing_tex_lbl,
+            ProofFileError::MissingLabel { ref label, .. } if label == "thm:absent"
+        ));
+        assert_eq!(missing_tex_lbl.merkle_sentinel(), "MISSING_LABEL");
+
+        let missing_typ_lbl =
+            resolve_proof_file(dir.path(), "notes/paper.typ#thm:absent").unwrap_err();
+        assert!(matches!(
+            missing_typ_lbl,
+            ProofFileError::MissingLabel { ref label, .. } if label == "thm:absent"
+        ));
+        assert_eq!(missing_typ_lbl.merkle_sentinel(), "MISSING_LABEL");
+
+        let ambig_tex = resolve_proof_file(dir.path(), "notes/paper.tex#thm:dup").unwrap_err();
+        assert!(matches!(
+            ambig_tex,
+            ProofFileError::AmbiguousLabel { count: 2, .. }
+        ));
+        assert_eq!(ambig_tex.merkle_sentinel(), "AMBIGUOUS_LABEL");
+
+        let ambig_typ = resolve_proof_file(dir.path(), "notes/paper.typ#thm:dup").unwrap_err();
+        assert!(matches!(
+            ambig_typ,
+            ProofFileError::AmbiguousLabel { count: 2, .. }
+        ));
+        assert_eq!(ambig_typ.merkle_sentinel(), "AMBIGUOUS_LABEL");
+
+        let unsup = resolve_proof_file(dir.path(), "notes/notes.md#sec:intro").unwrap_err();
+        assert!(matches!(
+            unsup,
+            ProofFileError::UnsupportedFragmentFormat { ref label, .. } if label == "sec:intro"
+        ));
+        assert_eq!(unsup.merkle_sentinel(), "UNSUPPORTED_FRAGMENT");
+    }
+
+    #[test]
+    fn cyclic_tex_and_typst_includes_terminate_without_infinite_recursion() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+
+        // Cyclic TeX: a.tex -> b.tex -> a.tex
+        fs::write(
+            dir.path().join("notes/a.tex"),
+            concat!(
+                "\\documentclass{article}\n",
+                "\\input{b}\n",
+                "\\begin{document}\n",
+                "\\begin{theorem}\\label{thm:cyc}\n",
+                "Bound uses $\\CycMacro$.\n",
+                "\\end{theorem}\n",
+                "\\end{document}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("notes/b.tex"),
+            "\\input{a}\n\\newcommand{\\CycMacro}{\\lambda_1}\n",
+        )
+        .unwrap();
+        let tex_res = resolve_proof_file(dir.path(), "notes/a.tex#thm:cyc").unwrap();
+        assert!(tex_res.preamble_macros.contains("\\CycMacro"));
+        assert_eq!(tex_res.included_paths.len(), 1);
+        assert!(tex_res.included_paths[0].ends_with("notes/b.tex"));
+
+        // Cyclic Typst: a.typ -> b.typ -> a.typ
+        fs::write(
+            dir.path().join("notes/a.typ"),
+            concat!(
+                "#import \"b.typ\": *\n",
+                "#theorem[Bound uses #CycVal.] <thm:cyc>\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("notes/b.typ"),
+            "#import \"a.typ\": *\n#let CycVal = $c_0$\n",
+        )
+        .unwrap();
+        let typ_res = resolve_proof_file(dir.path(), "notes/a.typ#thm:cyc").unwrap();
+        assert!(typ_res.preamble_macros.contains("#let CycVal"));
+        assert_eq!(typ_res.included_paths.len(), 1);
+        assert!(typ_res.included_paths[0].ends_with("notes/b.typ"));
+    }
 }
