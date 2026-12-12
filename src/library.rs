@@ -28,9 +28,40 @@ impl LibraryData {
             .contains(&(source_id.to_string(), excerpt_slug.to_string()))
     }
 
+    /// True iff frontmatter says `status = "verified"` and no `.evidence/_excerpts/` receipt
+    /// exists on disk (neither valid nor corrupt). Treated as unverified (fail closed).
+    pub fn has_missing_excerpt_receipt(&self, source_id: &str, excerpt_slug: &str) -> bool {
+        let Some(ex) = self
+            .excerpts
+            .get(source_id)
+            .and_then(|m| m.get(excerpt_slug))
+        else {
+            return false;
+        };
+        ex.frontmatter.status == ExcerptStatus::Verified
+            && !self.has_invalid_excerpt_receipt(source_id, excerpt_slug)
+            && !self
+                .excerpt_receipts
+                .get(source_id)
+                .is_some_and(|m| m.contains_key(excerpt_slug))
+    }
+
+    /// Count excerpts whose frontmatter says `status = "verified"` without an `.evidence/_excerpts/` receipt.
+    pub fn unreceipted_verified_count(&self) -> usize {
+        let mut n = 0usize;
+        for (src_id, ex_map) in &self.excerpts {
+            for ex_slug in ex_map.keys() {
+                if self.has_missing_excerpt_receipt(src_id, ex_slug) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// True iff `source_id#excerpt_slug` is effectively verified:
-    /// `frontmatter.status == Verified`, its `.evidence/_excerpts/` receipt is not corrupt, AND
-    /// (if a receipt exists) its `body_hash` still matches `sha256(canonicalize_text(&doc.verbatim_body))`.
+    /// `frontmatter.status == Verified`, an active `.evidence/_excerpts/` receipt exists and
+    /// parses cleanly, AND its `body_hash` still matches `sha256(canonicalize_text(&doc.verbatim_body))`.
     pub fn is_excerpt_verified(&self, source_id: &str, excerpt_slug: &str) -> bool {
         let Some(ex) = self
             .excerpts
@@ -45,14 +76,10 @@ impl LibraryData {
         if self.has_invalid_excerpt_receipt(source_id, excerpt_slug) {
             return false;
         }
-        if let Some(rec) = self
-            .excerpt_receipts
+        self.excerpt_receipts
             .get(source_id)
             .and_then(|m| m.get(excerpt_slug))
-        {
-            return rec.body_hash == excerpt_body_hash(&ex.verbatim_body);
-        }
-        true
+            .is_some_and(|rec| rec.body_hash == excerpt_body_hash(&ex.verbatim_body))
     }
 
     /// Return the next unverified, non-suspect `(source_id, excerpt_slug)` in deterministic sorted
@@ -327,9 +354,8 @@ pub fn write_excerpt_verify_receipt(
         extra: BTreeMap::new(),
     };
     let path = dir.join(format!("{excerpt_slug}.json"));
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(&rec)? + "\n")?;
-    fs::rename(&tmp, &path)?;
+    let data = serde_json::to_string_pretty(&rec)? + "\n";
+    crate::workspace::atomic_write_bytes(&path, data.as_bytes())?;
     Ok(rec)
 }
 
@@ -376,17 +402,9 @@ pub fn backfill_excerpt_receipts(root: &Path) -> Result<usize> {
 }
 
 pub fn save_library_index(root: &Path, index: &LibraryIndex) -> Result<()> {
-    let lib_dir = root.join("library");
-    fs::create_dir_all(&lib_dir)?;
-    let p = lib_dir.join("index.toml");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = lib_dir.join(format!("index.toml.{}.{nanos}.tmp", std::process::id()));
-    fs::write(&tmp, toml::to_string_pretty(index)?)?;
-    fs::rename(&tmp, &p)?;
-    Ok(())
+    let p = root.join("library").join("index.toml");
+    let data = toml::to_string_pretty(index)?;
+    crate::workspace::atomic_write_bytes(&p, data.as_bytes())
 }
 
 const MAX_BIBTEX_FETCH_BYTES: usize = 512 * 1024;
@@ -700,9 +718,17 @@ pub fn parse_mathlib_ref(input: &str) -> Option<(Option<String>, String)> {
 /// Parse an `http://` or `https://` URL into lowercase `(host, path)` without substring spoofing.
 fn parse_http_host_and_path(raw: &str) -> Option<(String, String)> {
     let t = raw.trim();
-    let rest = if t.len() >= 8 && t[..8].eq_ignore_ascii_case("https://") {
+    let rest = if t
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+    {
         &t[8..]
-    } else if t.len() >= 7 && t[..7].eq_ignore_ascii_case("http://") {
+    } else if t
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+    {
         &t[7..]
     } else {
         return None;
@@ -5291,5 +5317,16 @@ mod tests {
                     .notes_section
                     .contains("confirmed char 0 standing assumption")
         );
+    }
+
+    #[test]
+    fn parse_http_host_and_path_handles_idn_utf8_without_panicking() {
+        let parsed = parse_http_host_and_path("http://ümlaut.de/paper.pdf").unwrap();
+        assert_eq!(parsed.0, "ümlaut.de");
+        assert_eq!(parsed.1, "/paper.pdf");
+        let parsed_https = parse_http_host_and_path("HTTPS://Ä.example/path").unwrap();
+        assert_eq!(parsed_https.0, "Ä.example".to_ascii_lowercase());
+        assert_eq!(parsed_https.1, "/path");
+        assert!(parse_http_host_and_path("ftp://ümlaut.de").is_none());
     }
 }

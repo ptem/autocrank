@@ -4,6 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -18,6 +19,7 @@ pub struct ThreadData {
     pub routes: RoutesFile,
     pub claims: BTreeMap<String, ClaimDoc>,
     pub evidence: BTreeMap<String, EvidenceFile>,
+    pub invalid_evidence: BTreeMap<String, String>,
     pub notes: Vec<NoteDoc>,
     pub parse_errors: Vec<String>,
 }
@@ -51,6 +53,24 @@ pub struct Workspace {
     pub threads: BTreeMap<String, ThreadData>,
     pub library: LibraryData,
     pub parse_errors: Vec<String>,
+}
+
+/// Atomically write `bytes` to `path` via a unique same-directory `NamedTempFile` and rename.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        anyhow!(
+            "cannot atomically write path without parent: {}",
+            path.display()
+        )
+    })?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temp file in {}", parent.display()))?;
+    tmp.write_all(bytes)
+        .with_context(|| format!("write temp file for {}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| anyhow!("persist {}: {}", path.display(), e.error))?;
+    Ok(())
 }
 
 /// Strictly confine a relative path inside `base` (blocks `..`, root paths, and symlink escapes).
@@ -516,6 +536,7 @@ impl Workspace {
 
         // Load CLI-owned evidence files
         let mut evidence = BTreeMap::new();
+        let mut invalid_evidence = BTreeMap::new();
         let ev_dir = root.join(".evidence").join(slug);
         if ev_dir.is_dir() {
             for entry in fs::read_dir(&ev_dir)?.filter_map(|e| e.ok()) {
@@ -541,7 +562,9 @@ impl Workspace {
                         evidence.insert(id, ev);
                     }
                     Err(e) => {
-                        parse_errors.push(format!(".evidence/{slug}/{id}.json: {e}"));
+                        let msg = e.to_string();
+                        parse_errors.push(format!(".evidence/{slug}/{id}.json: {msg}"));
+                        invalid_evidence.insert(id, msg);
                     }
                 }
             }
@@ -584,6 +607,7 @@ impl Workspace {
             routes,
             claims,
             evidence,
+            invalid_evidence,
             notes,
             parse_errors,
         })
@@ -596,6 +620,42 @@ impl Workspace {
             .join(format!("{claim}.json"))
     }
 
+    /// Strictly read `.evidence/<thread>/<claim>.json`, failing closed on I/O or JSON parse errors.
+    pub fn load_evidence_strict(&self, thread: &str, claim: &str) -> Result<Option<EvidenceFile>> {
+        read_evidence_strict(&self.root, thread, claim)
+    }
+
+    /// Strict atomic read-modify-write for `.evidence/<thread>/<claim>.json`.
+    /// Fails closed if an existing evidence file is unreadable or corrupt, preventing silent wipes.
+    pub fn update_evidence_strict<R>(
+        &self,
+        thread: &str,
+        claim: &str,
+        f: impl FnOnce(&mut EvidenceFile) -> Result<R>,
+    ) -> Result<R> {
+        self.update_evidence_strict_if_changed(thread, claim, |ev| Ok((true, f(ev)?)))
+    }
+
+    /// Strict atomic read-modify-write that skips writing when the closure reports `changed == false`.
+    pub fn update_evidence_strict_if_changed<R>(
+        &self,
+        thread: &str,
+        claim: &str,
+        f: impl FnOnce(&mut EvidenceFile) -> Result<(bool, R)>,
+    ) -> Result<R> {
+        let mut ev = self
+            .load_evidence_strict(thread, claim)?
+            .unwrap_or_default();
+        let (changed, res) = f(&mut ev)?;
+        if changed {
+            let p = self.evidence_path(thread, claim);
+            let data = serde_json::to_string_pretty(&ev)? + "\n";
+            atomic_write_bytes(&p, data.as_bytes())?;
+        }
+        Ok(res)
+    }
+
+    #[cfg(test)]
     pub fn load_evidence(&self, thread: &str, claim: &str) -> EvidenceFile {
         let p = self.evidence_path(thread, claim);
         if p.is_file()
@@ -607,16 +667,11 @@ impl Workspace {
         EvidenceFile::default()
     }
 
+    #[cfg(test)]
     pub fn save_evidence(&self, thread: &str, claim: &str, ev: &EvidenceFile) -> Result<()> {
         let p = self.evidence_path(thread, claim);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = p.with_extension("json.tmp");
-        let data = serde_json::to_string_pretty(ev)?;
-        fs::write(&tmp, data + "\n")?;
-        fs::rename(&tmp, &p)?;
-        Ok(())
+        let data = serde_json::to_string_pretty(ev)? + "\n";
+        atomic_write_bytes(&p, data.as_bytes())
     }
 
     pub fn resolve_runner(&self, thread: &ThreadData, key: &str) -> Option<Vec<String>> {
@@ -1779,18 +1834,12 @@ fn load_routes_file(path: &Path) -> Result<RoutesFile> {
 }
 
 fn save_routes_file(path: &Path, rf: &RoutesFile) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
     let body = format!(
         "# Thread route board & dead-end log (outside the claim Merkle hash).\n\
          # status: active | parked | dead_end | succeeded\n\n{}",
         toml::to_string_pretty(rf)?
     );
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    atomic_write_bytes(path, body.as_bytes())
 }
 
 /// Add a new route or dead-end entry to `threads/<thread>/routes.toml`. Returns the assigned slug.
@@ -2265,49 +2314,48 @@ pub fn lock_card_statement(
         .claims
         .get(card_id)
         .ok_or_else(|| anyhow!("unknown card `{thread}/{card_id}`"))?;
-    let mut ev = ws.load_evidence(thread, card_id);
     let cur_sh =
         crate::merkle::compute_card_statement_hash(doc.frontmatter.kind, &doc.statement_section);
     let card_rel = format!("threads/{thread}/cards/{card_id}.md");
-    if unlock {
-        let Some(old_sh) = ev.locked_statement_hash.take() else {
-            return Ok(None);
-        };
-        let git_sha = git_head_if_file_clean(&ws.root, &card_rel);
-        ev.append_statement_history(StatementHistoryEntry {
-            from_statement_hash: Some(old_sh),
-            to_statement_hash: cur_sh,
-            recorded_at: Utc::now(),
-            action: StatementAction::Unlock,
-            reason: None,
-            fidelity: None,
-            git_sha,
-        });
-        ws.save_evidence(thread, card_id, &ev)?;
-        Ok(None)
-    } else {
-        if ev.locked_statement_hash.as_deref() == Some(cur_sh.as_str()) {
-            return Ok(Some(cur_sh));
-        }
-        let old_sh = ev.locked_statement_hash.replace(cur_sh.clone());
-        let action = if old_sh.is_some() {
-            StatementAction::Relock
+    ws.update_evidence_strict_if_changed(thread, card_id, |ev| {
+        if unlock {
+            let Some(old_sh) = ev.locked_statement_hash.take() else {
+                return Ok((false, None));
+            };
+            let git_sha = git_head_if_file_clean(&ws.root, &card_rel);
+            ev.append_statement_history(StatementHistoryEntry {
+                from_statement_hash: Some(old_sh),
+                to_statement_hash: cur_sh,
+                recorded_at: Utc::now(),
+                action: StatementAction::Unlock,
+                reason: None,
+                fidelity: None,
+                git_sha,
+            });
+            Ok((true, None))
         } else {
-            StatementAction::Lock
-        };
-        let git_sha = git_head_if_file_clean(&ws.root, &card_rel);
-        ev.append_statement_history(StatementHistoryEntry {
-            from_statement_hash: old_sh,
-            to_statement_hash: cur_sh.clone(),
-            recorded_at: Utc::now(),
-            action,
-            reason: None,
-            fidelity: None,
-            git_sha,
-        });
-        ws.save_evidence(thread, card_id, &ev)?;
-        Ok(Some(cur_sh))
-    }
+            if ev.locked_statement_hash.as_deref() == Some(cur_sh.as_str()) {
+                return Ok((false, Some(cur_sh)));
+            }
+            let old_sh = ev.locked_statement_hash.replace(cur_sh.clone());
+            let action = if old_sh.is_some() {
+                StatementAction::Relock
+            } else {
+                StatementAction::Lock
+            };
+            let git_sha = git_head_if_file_clean(&ws.root, &card_rel);
+            ev.append_statement_history(StatementHistoryEntry {
+                from_statement_hash: old_sh,
+                to_statement_hash: cur_sh.clone(),
+                recorded_at: Utc::now(),
+                action,
+                reason: None,
+                fidelity: None,
+                git_sha,
+            });
+            Ok((true, Some(cur_sh)))
+        }
+    })
 }
 
 /// Strictly read and parse `.evidence/<thread>/<card_id>.json` if it exists on disk, failing
@@ -3624,8 +3672,12 @@ pub fn render_thread_context(
                 let (sid, ex_opt) = crate::library::parse_source_ref(raw_ref);
                 if let Some(ex) = ex_opt {
                     if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                        let status_tag = if ws.library.is_excerpt_receipt_stale(sid, ex) {
+                        let status_tag = if ws.library.has_invalid_excerpt_receipt(sid, ex) {
+                            "invalid_receipt"
+                        } else if ws.library.is_excerpt_receipt_stale(sid, ex) {
                             "modified_after_verify"
+                        } else if ws.library.has_missing_excerpt_receipt(sid, ex) {
+                            "missing_receipt"
                         } else {
                             ed.frontmatter.status.label()
                         };
@@ -4149,8 +4201,12 @@ pub fn build_excerpt_context_prompt(
     }
     let ver_lbl = if ws.library.is_excerpt_verified(source_id, ex_slug) {
         "verified"
+    } else if ws.library.has_invalid_excerpt_receipt(source_id, ex_slug) {
+        "invalid verification receipt"
     } else if ws.library.is_excerpt_receipt_stale(source_id, ex_slug) {
         "modified after verification"
+    } else if ws.library.has_missing_excerpt_receipt(source_id, ex_slug) {
+        "missing verification receipt"
     } else {
         ex_doc.frontmatter.status.label()
     };
@@ -4792,6 +4848,24 @@ Actual notes section.
             "+++\nsource = \"paper\"\ntitle = \"Main Theorem A\"\nstatus = \"verified\"\nsuspect = true\nsuspect_note = \"Check edge case\"\ncontext = [\"paper#ex-b\", \"paper#ex-a\"]\nconventions = [\"g-group\"]\n+++\n\n## Subheading inside excerpt\n\nFor every $G$, statement A holds.\n\n```md\n## Keep fenced heading\n```\n\n## Notes\n\nExcerpt notes should stay in excerpt.\n",
         )
         .unwrap();
+        crate::library::write_excerpt_verify_receipt(
+            root,
+            "paper",
+            "ex-b",
+            "Every $K$-space has a basis.\n",
+            ExcerptVerifyMethod::HumanVerified,
+            None,
+        )
+        .unwrap();
+        crate::library::write_excerpt_verify_receipt(
+            root,
+            "paper",
+            "ex-a",
+            "## Subheading inside excerpt\n\nFor every $G$, statement A holds.\n\n```md\n## Keep fenced heading\n```\n",
+            ExcerptVerifyMethod::HumanVerified,
+            None,
+        )
+        .unwrap();
 
         // Unknown thread fails fast.
         assert!(
@@ -4938,6 +5012,7 @@ Actual notes section.
                 lean_axioms: Some(vec!["propext".into()]),
                 lean_signature: Some("theorem top : True".into()),
                 lean_import_hashes: BTreeMap::new(),
+                spec_hash: None,
             },
         );
         ws0.save_evidence("t1", "top-thm", &ev).unwrap();

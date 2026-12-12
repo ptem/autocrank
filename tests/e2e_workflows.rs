@@ -7,6 +7,7 @@
     reason = "integration test helpers and end-to-end scenarios"
 )]
 
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -228,22 +229,69 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
         String::from_utf8_lossy(&verify_ex_agent.stderr)
     );
 
-    // Owner marks the excerpt verified (via interactive UI/TTY); migrate-hashes backfills `.evidence/_excerpts/` receipt.
+    // Flipping frontmatter to `status = "verified"` without a receipt MUST NOT clear taint,
+    // and non-TTY / agent `migrate-hashes` must refuse to backfill unreceipted verified excerpts.
     let ex_raw = fs::read_to_string(&ex_path).unwrap();
     fs::write(
         &ex_path,
         ex_raw.replace("status = \"ocr_unverified\"", "status = \"verified\""),
     )
     .unwrap();
-    let mig = run_ac(root, &["migrate-hashes"]);
+    let st_unreceipted = run_ac(root, &["status"]);
+    let st_unreceipted_out = String::from_utf8_lossy(&st_unreceipted.stdout);
     assert!(
-        mig.status.success(),
-        "migrate-hashes failed: {}",
-        String::from_utf8_lossy(&mig.stderr)
+        st_unreceipted_out.contains("missing receipt: book-scan#theorem-1"),
+        "unreceipted status=verified excerpt must fail closed with missing-receipt taint, got:\n{st_unreceipted_out}"
+    );
+    let mig_non_tty = run_ac(root, &["migrate-hashes"]);
+    assert!(
+        !mig_non_tty.status.success(),
+        "non-TTY migrate-hashes must refuse to backfill unreceipted verified excerpts"
     );
     assert!(
-        root.join(".evidence/_excerpts/book-scan/theorem-1.json")
-            .is_file()
+        String::from_utf8_lossy(&mig_non_tty.stderr).contains("interactive terminal"),
+        "expected TTY rejection on migrate-hashes, got: {}",
+        String::from_utf8_lossy(&mig_non_tty.stderr)
+    );
+    let mig_agent = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(["migrate-hashes"])
+        .env("CLAUDECODE", "1")
+        .output()
+        .expect("run migrate-hashes with CLAUDECODE=1");
+    assert!(!mig_agent.status.success());
+    assert!(
+        String::from_utf8_lossy(&mig_agent.stderr).contains("CLAUDECODE"),
+        "expected agent env rejection on migrate-hashes, got: {}",
+        String::from_utf8_lossy(&mig_agent.stderr)
+    );
+    assert!(
+        !root
+            .join(".evidence/_excerpts/book-scan/theorem-1.json")
+            .exists(),
+        "rejected migrate-hashes must not write an excerpt receipt"
+    );
+
+    // Simulate owner's interactive human verification receipt in `.evidence/_excerpts/`.
+    let canonical_body =
+        "Every finite connected regular graph satisfies $\\lambda_1 \\ge h(G)^2 / 2$.";
+    let body_hash = format!("{:x}", Sha256::digest(canonical_body.as_bytes()));
+    let receipt_path = root.join(".evidence/_excerpts/book-scan/theorem-1.json");
+    fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+    fs::write(
+        &receipt_path,
+        format!(
+            "{{\n  \"source_id\": \"book-scan\",\n  \"excerpt_slug\": \"theorem-1\",\n  \"body_hash\": \"{body_hash}\",\n  \"method\": \"human_verified\",\n  \"verified_at\": \"2026-01-01T00:00:00Z\",\n  \"signed_by\": \"Owner\"\n}}\n"
+        ),
+    )
+    .unwrap();
+    // With 0 unreceipted verified excerpts remaining, migrate-hashes runs cleanly for card-hash migration.
+    let mig_ok = run_ac(root, &["migrate-hashes"]);
+    assert!(
+        mig_ok.status.success(),
+        "migrate-hashes with no unreceipted excerpts failed: {}",
+        String::from_utf8_lossy(&mig_ok.stderr)
     );
 
     let st_clean = run_ac(root, &["status"]);

@@ -20,7 +20,7 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         mode: AccessMode::LocalEdit,
         csrf_token: "secret-token-123".into(),
         allowed_hosts: vec!["127.0.0.1:8765".into()],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -58,7 +58,7 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         mode: AccessMode::ReadOnly,
         csrf_token: String::new(),
         allowed_hosts: vec![],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -237,7 +237,7 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
         mode: AccessMode::LocalEdit,
         csrf_token: "tok".into(),
         allowed_hosts: vec!["127.0.0.1:8765".into()],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -345,7 +345,7 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
         mode: AccessMode::LocalEdit,
         csrf_token: "tok".into(),
         allowed_hosts: vec!["127.0.0.1:8765".into()],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -595,7 +595,7 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
         mode: AccessMode::LocalEdit,
         csrf_token: "tok".into(),
         allowed_hosts: vec!["127.0.0.1:8765".into()],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -751,7 +751,7 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         mode: AccessMode::ReadOnly,
         csrf_token: String::new(),
         allowed_hosts: vec![],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -890,7 +890,7 @@ async fn claim_diff_and_workspace_fingerprint_detect_edits() {
         mode: AccessMode::ReadOnly,
         csrf_token: String::new(),
         allowed_hosts: vec![],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -973,7 +973,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         mode: AccessMode::LocalEdit,
         csrf_token: "tok".into(),
         allowed_hosts: vec![],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -1169,7 +1169,7 @@ async fn browser_conventions_editor_and_claim_lifecycle_handlers() {
         mode: AccessMode::LocalEdit,
         csrf_token: "tok".into(),
         allowed_hosts: vec![],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -1294,7 +1294,7 @@ async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_header
         mode: AccessMode::ReadOnly,
         csrf_token: String::new(),
         allowed_hosts: vec!["127.0.0.1:8765".into(), "math.example.com".into()],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -1564,7 +1564,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
         mode: AccessMode::LocalEdit,
         csrf_token: "tok".into(),
         allowed_hosts: vec![],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -4164,6 +4164,30 @@ async fn unattended_worker_consent_gates_swarm_cook_and_persists_in_repo_setting
         "expected exact permission flag in Swarm 400 error: {sw_txt}"
     );
 
+    // 2b. Invalid POST /api/swarm/start with `allow_unattended: true` must NOT persist consent!
+    let r_bad_consent = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/start")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/json")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::from(
+                    r#"{"targets":[],"dev_driver":"claude-code","referee_driver":"claude-code","allow_unattended":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_consent.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        crate::settings::load_repo_settings(&canon).allow_unattended_workers,
+        None,
+        "failed swarm start must not persist unattended worker consent"
+    );
+
     // 3. Retired POST /t/t1/cook returns 404 Not Found
     let r_cook = app
         .clone()
@@ -5736,7 +5760,7 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
         mode: AccessMode::LocalEdit,
         csrf_token: "tok".into(),
         allowed_hosts: vec![],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -6284,7 +6308,7 @@ async fn workbench_check_failure_memory_empty_output_readonly_export_and_dead_en
             mode,
             csrf_token: csrf.into(),
             allowed_hosts: vec!["127.0.0.1:8765".into()],
-            evidence_lock: AsyncMutex::new(()),
+            evidence_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             active_referees: Mutex::new(HashMap::new()),
@@ -6530,7 +6554,7 @@ async fn signed_by_attribution_renders_in_details_panels_only_and_handles_unset_
         mode: AccessMode::LocalEdit,
         csrf_token: csrf.into(),
         allowed_hosts: vec!["127.0.0.1:8765".into()],
-        evidence_lock: AsyncMutex::new(()),
+        evidence_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
         jobs: Mutex::new((VecDeque::new(), HashMap::new())),
         active_referees: Mutex::new(HashMap::new()),
@@ -6695,7 +6719,7 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
             mode,
             csrf_token: "lean-csrf".into(),
             allowed_hosts: vec!["127.0.0.1:8765".into()],
-            evidence_lock: AsyncMutex::new(()),
+            evidence_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             active_referees: Mutex::new(HashMap::new()),
@@ -6771,6 +6795,7 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
             lean_axioms: Some(vec![]),
             lean_signature: Some("@Demo.main_thm : True".into()),
             lean_import_hashes: imps0,
+            spec_hash: None,
         },
     );
     ws0.save_evidence("t1", "c1", &ev).unwrap();
@@ -7080,7 +7105,7 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
                 .header(header::HOST, "127.0.0.1:8765")
                 .header(header::ORIGIN, "http://127.0.0.1:8765")
                 .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(notes_save_body))
+                .body(Body::from(notes_save_body.clone()))
                 .unwrap(),
         )
         .await
@@ -7090,6 +7115,90 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
     assert_eq!(
         lib_notes.excerpt_receipts["paper"]["draft-theorem"].method,
         ExcerptVerifyMethod::OpenedTexExact
+    );
+    assert!(lib_notes.is_excerpt_verified("paper", "draft-theorem"));
+
+    // Plain `Save` (without verify=1) that modifies verbatim_body MUST NOT silently mint a fresh
+    // HumanVerified receipt; the existing receipt stays stale (`MOD`) until explicit Save & Verify.
+    let tamper_save_body = format!(
+        "csrf={}&raw_text={}",
+        pct_encode(csrf),
+        pct_encode(
+            "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"verified\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 > 0$.\n\n## Notes\n\nHelpful human remark.\n"
+        )
+    );
+    let tamper_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/paper/e/draft-theorem/save")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(tamper_save_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tamper_resp.status(), StatusCode::SEE_OTHER);
+    let lib_tampered = crate::library::load_library(root);
+    assert!(
+        lib_tampered.is_excerpt_receipt_stale("paper", "draft-theorem"),
+        "plain Save editing verbatim_body must leave receipt stale (MOD)"
+    );
+    assert!(
+        !lib_tampered.is_excerpt_verified("paper", "draft-theorem"),
+        "plain Save editing verbatim_body must not self-certify as verified"
+    );
+    assert_eq!(
+        lib_tampered.excerpt_receipts["paper"]["draft-theorem"].method,
+        ExcerptVerifyMethod::OpenedTexExact
+    );
+
+    // Deleting the receipt and hitting plain `Save` with `status = "verified"` MUST NOT forge a receipt.
+    crate::library::remove_excerpt_verify_receipt(root, "paper", "draft-theorem");
+    let forge_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/paper/e/draft-theorem/save")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(notes_save_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forge_resp.status(), StatusCode::SEE_OTHER);
+    let lib_forged = crate::library::load_library(root);
+    assert!(lib_forged.has_missing_excerpt_receipt("paper", "draft-theorem"));
+    assert!(!lib_forged.is_excerpt_verified("paper", "draft-theorem"));
+
+    // Explicit `Save & Verify` restores a fresh HumanVerified receipt cleanly.
+    let reverify_body = format!("{notes_save_body}&verify=1");
+    let reverify_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/paper/e/draft-theorem/save")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(reverify_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reverify_resp.status(), StatusCode::SEE_OTHER);
+    let lib_reverified = crate::library::load_library(root);
+    assert!(lib_reverified.is_excerpt_verified("paper", "draft-theorem"));
+    assert_eq!(
+        lib_reverified.excerpt_receipts["paper"]["draft-theorem"].method,
+        ExcerptVerifyMethod::HumanVerified
     );
 
     // 5. POST /library/paper/e/draft-theorem/audit creates audit card in requested thread `t2` and redirects with ?msg=.
@@ -7188,7 +7297,7 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
             mode,
             csrf_token: csrf.into(),
             allowed_hosts: vec!["127.0.0.1:8765".into()],
-            evidence_lock: AsyncMutex::new(()),
+            evidence_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             active_referees: Mutex::new(HashMap::new()),
@@ -7504,7 +7613,7 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
             mode,
             csrf_token: csrf.into(),
             allowed_hosts: vec!["127.0.0.1:8765".into()],
-            evidence_lock: AsyncMutex::new(()),
+            evidence_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             active_referees: Mutex::new(HashMap::new()),
@@ -8338,4 +8447,111 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
     let exp_ledger =
         std::fs::read_to_string(exp_dir.path().join("t/t2/ledger/index.html")).unwrap();
     assert!(!exp_ledger.contains("?t=t2"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_check_does_not_hold_evidence_lock_across_subprocess() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "ev-lock", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Slow Check Claim", CardKind::Claim).unwrap();
+
+    let started_flag = root.join("check_started");
+    let release_flag = root.join("check_release");
+    let script_path = root.join("threads/t1/checks/slow.sh");
+    fs::create_dir_all(script_path.parent().unwrap()).unwrap();
+    fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\necho ok\n",
+            started_flag.display(),
+            release_flag.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).unwrap();
+
+    let card_path = root.join("threads/t1/cards/c1.md");
+    let raw = fs::read_to_string(&card_path).unwrap();
+    let (mut fm, body) = crate::workspace::split_frontmatter(&raw).unwrap();
+    fm.checks.push(crate::model::CheckSpec {
+        id: "slow".into(),
+        kind: crate::model::CheckKind::Sanity,
+        runner: Some("sh".into()),
+        path: "checks/slow.sh".into(),
+        description: String::new(),
+        target: None,
+        module: None,
+        fresh_checker: false,
+    });
+    fs::write(
+        &card_path,
+        format!("+++\n{}+++\n{body}", toml::to_string_pretty(&fm).unwrap()),
+    )
+    .unwrap();
+
+    let mut proj_cfg: crate::model::ProjectConfig =
+        toml::from_str(&fs::read_to_string(root.join("project.toml")).unwrap()).unwrap();
+    proj_cfg.runners.insert("sh".into(), vec!["sh".into()]);
+    crate::settings::save_project_config(root, &proj_cfg).unwrap();
+
+    let state = Arc::new(AppState::new(
+        root.to_path_buf(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(Arc::clone(&state));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/t/t1/c/c1/run-check")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok&check_id=slow"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    // Wait until the check subprocess is actively running.
+    for _ in 0..100 {
+        if started_flag.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(started_flag.exists(), "slow check subprocess did not start");
+
+    // While the check subprocess is executing, `evidence_lock` MUST remain free!
+    assert!(
+        state.evidence_lock.try_lock().is_ok(),
+        "evidence_lock must not be held across bound check subprocess execution"
+    );
+
+    // Release the subprocess and confirm the check receipt persists cleanly.
+    fs::write(&release_flag, "go").unwrap();
+    for _ in 0..100 {
+        if Workspace::load(root)
+            .ok()
+            .and_then(|w| w.load_evidence_strict("t1", "c1").ok().flatten())
+            .is_some_and(|ev| ev.checks.contains_key("slow"))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let ev = Workspace::load(root)
+        .unwrap()
+        .load_evidence_strict("t1", "c1")
+        .unwrap()
+        .unwrap();
+    assert!(ev.checks["slow"].passed);
 }

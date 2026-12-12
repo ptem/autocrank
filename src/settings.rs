@@ -438,6 +438,21 @@ pub fn load_local_settings_file(path: &Path) -> LocalSettingsFile {
     toml::from_str(&raw).unwrap_or_default()
 }
 
+/// Strictly read and parse a local settings TOML file, returning `Default` only when absent
+/// and failing closed on I/O or TOML parse errors so mutators never wipe malformed configs.
+pub fn load_local_settings_file_strict(path: &Path) -> Result<LocalSettingsFile> {
+    if !path.exists() {
+        return Ok(LocalSettingsFile::default());
+    }
+    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    toml::from_str(&raw).with_context(|| {
+        format!(
+            "parse {} (refusing to overwrite malformed settings file)",
+            path.display()
+        )
+    })
+}
+
 pub fn load_global_settings() -> LocalSettingsFile {
     user_settings_path()
         .map(|p| load_local_settings_file(&p))
@@ -617,9 +632,9 @@ pub fn save_local_settings(
 }
 
 /// Persists `allow_unattended_workers = true` in gitignored `<repo>/.autocrank/local.toml`,
-/// preserving any existing repository-local overrides.
+/// preserving any existing repository-local overrides and failing closed on malformed TOML.
 pub fn grant_repo_unattended_workers(ws_root: &Path) -> Result<PathBuf> {
-    let mut cfg = load_repo_settings(ws_root);
+    let mut cfg = load_local_settings_file_strict(&repo_settings_path(ws_root))?;
     cfg.allow_unattended_workers = Some(true);
     save_local_settings(ws_root, SettingsScope::Repo, &cfg)
 }
@@ -631,18 +646,17 @@ pub fn save_local_settings_to_path(path: &Path, cfg: &LocalSettingsFile) -> Resu
         }
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
     let body = toml::to_string_pretty(cfg).context("serialize settings.toml")?;
-    fs::write(path, body).with_context(|| format!("write {}", path.display()))?;
+    crate::workspace::atomic_write_bytes(path, body.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 
 pub fn save_project_config(ws_root: &Path, cfg: &ProjectConfig) -> Result<()> {
     let path = ws_root.join("project.toml");
     let body = toml::to_string_pretty(cfg).context("serialize project.toml")?;
-    fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+    crate::workspace::atomic_write_bytes(&path, body.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 
@@ -655,7 +669,8 @@ pub fn save_thread_config(ws_root: &Path, slug: &str, cfg: &ThreadConfig) -> Res
         bail!("thread `{slug}` does not exist");
     }
     let body = toml::to_string_pretty(cfg).context("serialize thread.toml")?;
-    fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+    crate::workspace::atomic_write_bytes(&path, body.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 
@@ -1162,5 +1177,12 @@ mod tests {
         assert_eq!(loaded.theme.as_deref(), Some("balmer"));
         let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
         assert!(exclude.lines().any(|l| l.trim() == ".autocrank/"));
+
+        // Corrupt `.autocrank/local.toml` must fail closed without overwriting existing bytes.
+        let local_path = repo_settings_path(root);
+        let bad_toml = "theme = \"balmer\"\n[broken_toml\n";
+        fs::write(&local_path, bad_toml).unwrap();
+        assert!(grant_repo_unattended_workers(root).is_err());
+        assert_eq!(fs::read_to_string(&local_path).unwrap(), bad_toml);
     }
 }

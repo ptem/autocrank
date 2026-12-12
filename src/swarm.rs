@@ -1458,7 +1458,9 @@ impl SwarmManager {
         self: &Arc<Self>,
         ws_root: PathBuf,
         sync_lock: Arc<AsyncMutex<()>>,
+        evidence_lock: Arc<AsyncMutex<()>>,
         cfg: SwarmConfig,
+        grant_unattended_consent: bool,
     ) -> Result<SwarmRunSnapshot> {
         if cfg.targets.is_empty() {
             bail!("Select at least one card to cook.");
@@ -1568,13 +1570,18 @@ impl SwarmManager {
 
         // Load workspace, verify unattended worker consent, and validate frontier targets
         let ws = Workspace::load(&ws_root)?;
+        let mut persist_unattended_consent = false;
         if let Some(flag_desc) = crate::drivers::dev_driver_unattended_flag_description(dev_drv) {
             let eff = crate::settings::load_effective_settings(&ws);
             if !eff.allow_unattended_workers {
-                bail!(
-                    "Unattended worker permissions are not enabled for this workspace (driver `{}` requires `{flag_desc}` inside isolated worktrees). Check the consent box in the Cook modal or enable it in Settings.",
-                    cfg.dev_driver
-                );
+                if grant_unattended_consent {
+                    persist_unattended_consent = true;
+                } else {
+                    bail!(
+                        "Unattended worker permissions are not enabled for this workspace (driver `{}` requires `{flag_desc}` inside isolated worktrees). Check the consent box in the Cook modal or enable it in Settings.",
+                        cfg.dev_driver
+                    );
+                }
             }
         }
         let ws_eval = evaluate_workspace(&ws);
@@ -1716,6 +1723,12 @@ impl SwarmManager {
                     );
                 }
             }
+            // Persist unattended worker consent ONLY after every validation, preflight, and
+            // active-run check has succeeded.
+            if persist_unattended_consent {
+                crate::settings::grant_repo_unattended_workers(&ws_root)
+                    .context("failed saving worker consent")?;
+            }
             let cards = dedup_targets
                 .iter()
                 .map(|(th, c, title, open_up)| {
@@ -1773,6 +1786,7 @@ impl SwarmManager {
                 let mgr_c = Arc::clone(&mgr);
                 let sem_c = Arc::clone(&sem);
                 let sync_c = Arc::clone(&sync_lock);
+                let ev_c = Arc::clone(&evidence_lock);
                 let ws_root_c = ws_root.clone();
                 let run_id_c = run_id_bg.clone();
                 let cancel_rx_c = cancel_rx.clone();
@@ -1962,7 +1976,10 @@ impl SwarmManager {
                                         }
                                     });
                                     if cfg_c.auto_land && !cancelled_now {
-                                        let _guard = sync_c.lock().await;
+                                        // Fixed lock order (`sync_lock` -> `evidence_lock`) matches
+                                        // `land_card` and serializes `.evidence/` writes with Workbench.
+                                        let _sync_guard = sync_c.lock().await;
+                                        let _ev_guard = ev_c.lock().await;
                                         match land_branch_into_workspace(
                                             &ws_root_c,
                                             &outcome.branch,
@@ -2438,17 +2455,20 @@ impl SwarmManager {
                         let fid_for_accept = matched_fid
                             .filter(|f| Some(f.from_statement_hash.as_str()) == pre_sh.as_deref())
                             .map(|f| f.verdict.clone());
-                        let mut ev = ws_post.load_evidence(thread, card);
-                        ev.append_statement_history(StatementHistoryEntry {
-                            from_statement_hash: pre_sh,
-                            to_statement_hash: post_sh,
-                            recorded_at: Utc::now(),
-                            action: StatementAction::AcceptedRevision,
-                            reason: Some(format!("Swarm branch `{branch}` landed after review")),
-                            fidelity: fid_for_accept,
-                            git_sha: landed_sha,
-                        });
-                        ws_post.save_evidence(thread, card, &ev)?;
+                        ws_post.update_evidence_strict(thread, card, |ev| {
+                            ev.append_statement_history(StatementHistoryEntry {
+                                from_statement_hash: pre_sh,
+                                to_statement_hash: post_sh,
+                                recorded_at: Utc::now(),
+                                action: StatementAction::AcceptedRevision,
+                                reason: Some(format!(
+                                    "Swarm branch `{branch}` landed after review"
+                                )),
+                                fidelity: fid_for_accept,
+                                git_sha: landed_sha,
+                            });
+                            Ok(())
+                        })?;
                         let ev_rel = format!(".evidence/{thread}/{card}.json");
                         let _ = run_git_raw(ws_root, &["add", "--", &ev_rel]).await;
                         let commit_msg =
@@ -2471,20 +2491,21 @@ impl SwarmManager {
                             .filter(|o| o.success())
                             .map(|o| o.stdout.trim().to_string())
                             .filter(|s| !s.is_empty());
-                        let mut ev = ws_post.load_evidence(thread, card);
-                        ev.append_statement_history(StatementHistoryEntry {
-                            from_statement_hash: Some(fid.from_statement_hash.clone()),
-                            to_statement_hash: post_sh,
-                            recorded_at: Utc::now(),
-                            action: StatementAction::FidelityCheck,
-                            reason: Some(format!(
-                                "[swarm branch `{branch}` via {}] {}",
-                                fid.driver, fid.summary
-                            )),
-                            fidelity: Some(fid.verdict.clone()),
-                            git_sha: landed_sha,
-                        });
-                        ws_post.save_evidence(thread, card, &ev)?;
+                        ws_post.update_evidence_strict(thread, card, |ev| {
+                            ev.append_statement_history(StatementHistoryEntry {
+                                from_statement_hash: Some(fid.from_statement_hash.clone()),
+                                to_statement_hash: post_sh,
+                                recorded_at: Utc::now(),
+                                action: StatementAction::FidelityCheck,
+                                reason: Some(format!(
+                                    "[swarm branch `{branch}` via {}] {}",
+                                    fid.driver, fid.summary
+                                )),
+                                fidelity: Some(fid.verdict.clone()),
+                                git_sha: landed_sha,
+                            });
+                            Ok(())
+                        })?;
                         let ev_rel = format!(".evidence/{thread}/{card}.json");
                         let _ = run_git_raw(ws_root, &["add", "--", &ev_rel]).await;
                         let commit_msg =
@@ -3291,10 +3312,12 @@ EOF
 
         let mgr = Arc::new(SwarmManager::new());
         let sync_lock = Arc::new(AsyncMutex::new(()));
+        let ev_lock = Arc::new(AsyncMutex::new(()));
         let snap = mgr
             .start_wave(
                 root.to_path_buf(),
                 Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
                 SwarmConfig {
                     targets: vec![
                         SwarmTarget {
@@ -3320,6 +3343,7 @@ EOF
                     concurrency: 2,
                     auto_land: true,
                 },
+                false,
             )
             .await
             .unwrap();
@@ -3442,10 +3466,12 @@ EOF
 
         let mgr = Arc::new(SwarmManager::new());
         let sync_lock = Arc::new(AsyncMutex::new(()));
+        let ev_lock = Arc::new(AsyncMutex::new(()));
         let snap = mgr
             .start_wave(
                 root.to_path_buf(),
                 Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
                 SwarmConfig {
                     targets: vec![SwarmTarget {
                         thread: "t1".into(),
@@ -3465,6 +3491,7 @@ EOF
                     concurrency: 1,
                     auto_land: true,
                 },
+                false,
             )
             .await
             .unwrap();
@@ -3675,12 +3702,14 @@ EOF
 
         let mgr = Arc::new(SwarmManager::new());
         let sync_lock = Arc::new(AsyncMutex::new(()));
+        let ev_lock = Arc::new(AsyncMutex::new(()));
 
         // 1. Missing runner blocks start_wave immediately (zero worktrees created, zero driver calls)
         let blocked = mgr
             .start_wave(
                 root.to_path_buf(),
                 Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
                 SwarmConfig {
                     targets: vec![SwarmTarget {
                         thread: "t1".into(),
@@ -3700,6 +3729,7 @@ EOF
                     concurrency: 1,
                     auto_land: true,
                 },
+                false,
             )
             .await;
         let err_msg = blocked.unwrap_err().to_string();
@@ -3716,6 +3746,7 @@ EOF
         mgr.start_wave(
             root.to_path_buf(),
             Arc::clone(&sync_lock),
+            Arc::clone(&ev_lock),
             SwarmConfig {
                 targets: vec![
                     SwarmTarget {
@@ -3741,6 +3772,7 @@ EOF
                 concurrency: 1,
                 auto_land: true,
             },
+            false,
         )
         .await
         .unwrap();
@@ -3866,10 +3898,12 @@ EOF
                 .any(|b| b.code == "git_uncommitted_targets")
         );
 
+        let ev_lock = Arc::new(AsyncMutex::new(()));
         let err_target = mgr
             .start_wave(
                 root.to_path_buf(),
                 Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
                 SwarmConfig {
                     targets: vec![SwarmTarget {
                         thread: "t1".into(),
@@ -3889,6 +3923,7 @@ EOF
                     concurrency: 1,
                     auto_land: false,
                 },
+                false,
             )
             .await
             .unwrap_err()
@@ -3908,6 +3943,7 @@ EOF
             .start_wave(
                 root.to_path_buf(),
                 Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
                 SwarmConfig {
                     targets: vec![SwarmTarget {
                         thread: "t1".into(),
@@ -3927,6 +3963,7 @@ EOF
                     concurrency: 1,
                     auto_land: true,
                 },
+                false,
             )
             .await
             .unwrap_err()
@@ -4080,10 +4117,12 @@ EOF
 
         let mgr = Arc::new(SwarmManager::new());
         let sync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let ev_lock = Arc::new(tokio::sync::Mutex::new(()));
         let snap = mgr
             .start_wave(
                 root.to_path_buf(),
                 Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
                 SwarmConfig {
                     targets: vec![SwarmTarget {
                         thread: "t1".into(),
@@ -4103,6 +4142,7 @@ EOF
                     second_opinion_effort: None,
                     auto_land: true,
                 },
+                false,
             )
             .await
             .unwrap();
@@ -4184,6 +4224,7 @@ EOF
             lean_axioms: None,
             lean_signature: None,
             lean_import_hashes: BTreeMap::new(),
+            spec_hash: None,
         };
         let mut base_ev = EvidenceFile::default();
         base_ev.checks.insert("a_chk".into(), mk_chk("a_chk"));
@@ -4337,9 +4378,16 @@ EOF
             concurrency: 1,
             auto_land: true,
         };
-        mgr.start_wave(root.to_path_buf(), Arc::clone(&lock), cfg.clone())
-            .await
-            .unwrap();
+        let ev_lock = Arc::new(tokio::sync::Mutex::new(()));
+        mgr.start_wave(
+            root.to_path_buf(),
+            Arc::clone(&lock),
+            Arc::clone(&ev_lock),
+            cfg.clone(),
+            false,
+        )
+        .await
+        .unwrap();
         for _ in 0..100 {
             if let Some(s) = mgr.snapshot()
                 && !s.active
@@ -4358,7 +4406,7 @@ EOF
         );
         // Next launch with cooled-down `mock-so` must fail at preflight.
         let err = mgr
-            .start_wave(root.to_path_buf(), lock, cfg)
+            .start_wave(root.to_path_buf(), lock, ev_lock, cfg, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Second-opinion driver `mock-so`"));

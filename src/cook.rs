@@ -2304,11 +2304,8 @@ pub async fn run_cook_with_hooks(
         {
             let needs_so = Workspace::load(&wt_dir)
                 .ok()
-                .map(|w| {
-                    w.load_evidence(&step_thread, &target_claim)
-                        .has_prior_non_precheck_rejection()
-                })
-                .unwrap_or(false);
+                .and_then(|w| w.load_evidence_strict(&step_thread, &target_claim).ok().flatten())
+                .is_some_and(|ev| ev.has_prior_non_precheck_rejection());
             if needs_so {
                 if is_cancelled(&cancel_rx) {
                     emit(
@@ -2413,7 +2410,8 @@ pub async fn run_cook_with_hooks(
         if verdict == RefereeVerdict::Abstain {
             let reason = Workspace::load(&wt_dir)
                 .ok()
-                .and_then(|w| w.load_evidence(&step_thread, &target_claim).referee)
+                .and_then(|w| w.load_evidence_strict(&step_thread, &target_claim).ok().flatten())
+                .and_then(|ev| ev.referee)
                 .and_then(|r| r.lead_finding(160));
             let prefix = if second_opinion_ran {
                 "Second-opinion referee abstained"
@@ -3327,20 +3325,21 @@ pub async fn merge_cook_branch(
                     &doc_post.statement_section,
                 );
                 if post_sh != pre_sh {
-                    let mut ev = ws_post.load_evidence(&th, &cid);
-                    ev.append_statement_history(StatementHistoryEntry {
-                        from_statement_hash: Some(pre_sh),
-                        to_statement_hash: post_sh,
-                        recorded_at: chrono::Utc::now(),
-                        action: StatementAction::AcceptedRevision,
-                        reason: Some(format!(
-                            "Branch `{}` merged via `autocrank cook merge --accept-drift`",
-                            insp.info.branch
-                        )),
-                        fidelity: None,
-                        git_sha: landed_sha.clone(),
-                    });
-                    ws_post.save_evidence(&th, &cid, &ev)?;
+                    ws_post.update_evidence_strict(&th, &cid, |ev| {
+                        ev.append_statement_history(StatementHistoryEntry {
+                            from_statement_hash: Some(pre_sh),
+                            to_statement_hash: post_sh,
+                            recorded_at: chrono::Utc::now(),
+                            action: StatementAction::AcceptedRevision,
+                            reason: Some(format!(
+                                "Branch `{}` merged via `autocrank cook merge --accept-drift`",
+                                insp.info.branch
+                            )),
+                            fidelity: None,
+                            git_sha: landed_sha.clone(),
+                        });
+                        Ok(())
+                    })?;
                     updated_ev_paths.push(format!(".evidence/{th}/{cid}.json"));
                     accepted_revisions.push((th, cid));
                 }
@@ -4582,6 +4581,7 @@ mod tests {
             lean_axioms: None,
             lean_signature: None,
             lean_import_hashes: BTreeMap::new(),
+            spec_hash: None,
         };
 
         // Base commit has a legacy failing receipt (checks["cx"].passed = false, empty history).
@@ -5083,6 +5083,7 @@ mod tests {
                     lean_axioms: None,
                     lean_signature: None,
                     lean_import_hashes: BTreeMap::new(),
+                    spec_hash: None,
                 },
             );
             ws0.save_evidence(

@@ -9,7 +9,7 @@ use crate::referee::{
     execute_prepared_referee_pass, is_read_only_safe_git_ref, parse_referee_output,
     prepare_fidelity_pass, prepare_referee_pass, record_manual_referee_pass,
 };
-use crate::runners::run_bound_check;
+use crate::runners::run_bound_check_with_lock;
 use crate::web::views;
 use crate::web::{
     ActiveJobInfo, AppState, append_job_line, html_partial_vary, is_partial_request,
@@ -1650,7 +1650,6 @@ pub async fn run_check_handler(
     let claim_bg = claim.clone();
     let check_bg = form.check_id;
     tokio::spawn(async move {
-        let _guard = state_bg.evidence_lock.lock().await;
         let ws = match Workspace::load(&state_bg.root) {
             Ok(w) => w,
             Err(e) => {
@@ -1662,7 +1661,15 @@ pub async fn run_check_handler(
                 return;
             }
         };
-        match run_bound_check(&ws, &thread_bg, &claim_bg, &check_bg).await {
+        match run_bound_check_with_lock(
+            &ws,
+            &thread_bg,
+            &claim_bg,
+            &check_bg,
+            Some(&state_bg.evidence_lock),
+        )
+        .await
+        {
             Ok(rec) => {
                 append_job_line(
                     &state_bg,
@@ -1799,12 +1806,15 @@ pub async fn verify_claim_handler(
     let Some(st) = eval.states.get(&claim) else {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     };
-    let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
+    let ev_existing = ws
+        .load_evidence_strict(&thread, &claim)
+        .map_err(|e| (StatusCode::CONFLICT, e.to_string()).into_response())?
+        .unwrap_or_default();
     let waive_gap = form
         .waive_gap
         .as_deref()
         .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-    let cur_ref = ev
+    let cur_ref = ev_existing
         .referee
         .as_ref()
         .filter(|r| st.matches_receipt_hash(&r.claim_hash));
@@ -1870,16 +1880,18 @@ pub async fn verify_claim_handler(
         )
             .into_response());
     }
-    ev.human_signoff = Some(HumanSignoff {
-        claim_hash: st.merkle_hash.clone(),
-        note: form.note.trim().to_string(),
-        signed_at: Utc::now(),
-        signed_by: crate::workspace::resolve_git_user_name(&state.root),
-        had_override_warnings: warnings,
-        waived_referee_gap_hash,
-    });
-    ws.save_evidence(&thread, &claim, &ev)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    ws.update_evidence_strict(&thread, &claim, |ev| {
+        ev.human_signoff = Some(HumanSignoff {
+            claim_hash: st.merkle_hash.clone(),
+            note: form.note.trim().to_string(),
+            signed_at: Utc::now(),
+            signed_by: crate::workspace::resolve_git_user_name(&state.root),
+            had_override_warnings: warnings,
+            waived_referee_gap_hash,
+        });
+        Ok(())
+    })
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
     let msg = if waive_gap {
         "Human%20sign-off%20recorded%20(referee%20gap%20waived)"
     } else {

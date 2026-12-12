@@ -1565,6 +1565,12 @@ pub fn build_audit_report(
                             "modified_after_verify".to_string(),
                             "modified_after_verify".to_string(),
                         )
+                    } else if ws.library.has_missing_excerpt_receipt(&sid, &slug) {
+                        (
+                            title,
+                            "missing_receipt".to_string(),
+                            "missing_receipt".to_string(),
+                        )
                     } else if ws.library.is_excerpt_verified(&sid, &slug) {
                         let prov = match ws
                             .library
@@ -1584,7 +1590,7 @@ pub fn build_audit_report(
                                     "verified (opened_tex)".to_string()
                                 }
                             },
-                            None => "verified (legacy)".to_string(),
+                            None => "missing_receipt".to_string(),
                         };
                         (title, "verified".to_string(), prov)
                     } else {
@@ -2449,6 +2455,7 @@ mod tests {
                 lean_axioms: Some(vec!["propext".into(), "sorryAx".into()]),
                 lean_signature: None,
                 lean_import_hashes: BTreeMap::new(),
+                spec_hash: None,
             },
             CardKind::Example,
             Some("OLD_STMT".into()),

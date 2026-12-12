@@ -11,7 +11,7 @@ use crate::model::*;
 use crate::prechecks::{PrecheckReport, run_referee_prechecks};
 use crate::workspace::{
     ThreadData, Workspace, demote_h2_outside_fences, normalize_repo_rel_path, parse_claim_file,
-    read_evidence_strict, safe_join,
+    safe_join,
 };
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
@@ -1284,12 +1284,16 @@ fn compose_prompt_with_corpus(
                         for ck in &cur_ex.frontmatter.conventions {
                             excerpt_shared_convs.insert(ck.clone());
                         }
-                        let status_tag = if ws.library.is_excerpt_receipt_stale(&cur_sid, &cur_slug)
-                        {
-                            "modified_after_verify"
-                        } else {
-                            cur_ex.frontmatter.status.label()
-                        };
+                        let status_tag =
+                            if ws.library.has_invalid_excerpt_receipt(&cur_sid, &cur_slug) {
+                                "invalid_receipt"
+                            } else if ws.library.is_excerpt_receipt_stale(&cur_sid, &cur_slug) {
+                                "modified_after_verify"
+                            } else if ws.library.has_missing_excerpt_receipt(&cur_sid, &cur_slug) {
+                                "missing_receipt"
+                            } else {
+                                cur_ex.frontmatter.status.label()
+                            };
                         let suspect_tag = if cur_ex.frontmatter.suspect {
                             " [SUSPECT — DO NOT TRUST]"
                         } else {
@@ -2086,24 +2090,152 @@ pub async fn invoke_referee_with_retry_streaming(
 fn is_empty_finding_field(lines: &[String]) -> bool {
     let joined = lines
         .iter()
-        .map(|s| {
-            s.trim()
-                .trim_start_matches('-')
-                .trim_start_matches('*')
-                .trim()
-        })
+        .map(|s| s.trim().trim_start_matches(['-', '*', '•']).trim())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
     let norm = joined
         .trim()
-        .trim_matches(|c: char| matches!(c, '`' | '*' | '_' | '.' | ',' | ';'))
+        .trim_matches(|c: char| {
+            matches!(c, '`' | '*' | '_' | '.' | ',' | ';' | '(' | ')' | '[' | ']')
+        })
         .to_ascii_lowercase();
     norm.is_empty()
         || matches!(
             norm.as_str(),
             "none" | "n/a" | "na" | "nil" | "null" | "[]" | "0" | "no" | "none found"
         )
+}
+
+/// Extract the body of the LAST line-anchored fenced block matching `` ```<tag> `` (or longer
+/// backtick fences), tracking nested fenced code blocks (` ```lang ... ``` `) so inner snippets
+/// do not truncate the verdict block early. Falls back to `text` when no matching fence exists.
+pub(crate) fn extract_last_fenced_verdict_block<'a>(text: &'a str, tag: &str) -> &'a str {
+    let mut last_open: Option<(usize, usize)> = None; // (body_start_byte, open_backtick_len)
+    let mut offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let line_end = offset + raw_line.len();
+        let trimmed = raw_line.trim();
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= 3 {
+            let info = trimmed[ticks..].trim();
+            if info.eq_ignore_ascii_case(tag) {
+                last_open = Some((line_end, ticks));
+            }
+        }
+        offset = line_end;
+    }
+
+    let Some((body_start, open_len)) = last_open else {
+        return text;
+    };
+    if body_start >= text.len() {
+        return "";
+    }
+
+    let mut inner_fence: Option<usize> = None;
+    let mut scan_off = body_start;
+    for raw_line in text[body_start..].split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= 3 {
+            let after_ticks = trimmed[ticks..].trim();
+            if let Some(inner_len) = inner_fence {
+                if after_ticks.is_empty() && ticks >= inner_len {
+                    inner_fence = None;
+                }
+            } else if after_ticks.is_empty() && ticks >= open_len {
+                return text[body_start..scan_off].trim();
+            } else if !after_ticks.is_empty() {
+                inner_fence = Some(ticks);
+            }
+        }
+        scan_off += raw_line.len();
+    }
+
+    text[body_start..].trim()
+}
+
+/// Parse a potentially Markdown-formatted `KEY: value` header line (such as `**CRITICAL_ERRORS:**`,
+/// `- **GAPS**:`, or `### MUST FIX:`), returning the normalized ASCII-uppercase underscore key and
+/// trimmed remainder after the colon.
+pub(crate) fn parse_verdict_field_header(line: &str) -> Option<(String, &str)> {
+    let mut s = line.trim();
+    loop {
+        let before = s;
+        if s.starts_with('#') {
+            s = s.trim_start_matches('#').trim_start();
+        }
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("• "))
+            .or_else(|| s.strip_prefix("* "))
+        {
+            s = rest.trim_start();
+        }
+        if s == before {
+            break;
+        }
+    }
+    let (raw_key, mut raw_rest) = s.split_once(':')?;
+    let rk_trim = raw_key.trim();
+    for marker in ["**", "__", "`", "*", "_"] {
+        if rk_trim.starts_with(marker)
+            && !rk_trim[marker.len()..].ends_with(marker)
+            && let Some(after) = raw_rest.strip_prefix(marker)
+        {
+            raw_rest = after;
+            break;
+        }
+    }
+    let cleaned = rk_trim
+        .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | '#' | '[' | ']'))
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut norm = String::with_capacity(cleaned.len());
+    let mut prev_sep = false;
+    for ch in cleaned.chars() {
+        if ch.is_ascii_alphanumeric() {
+            norm.push(ch.to_ascii_uppercase());
+            prev_sep = false;
+        } else if matches!(ch, '_' | '-' | ' ' | '\t') {
+            if !prev_sep && !norm.is_empty() {
+                norm.push('_');
+                prev_sep = true;
+            }
+        } else {
+            return None;
+        }
+    }
+    while norm.ends_with('_') {
+        norm.pop();
+    }
+    if norm.is_empty() {
+        return None;
+    }
+    Some((norm, raw_rest.trim()))
+}
+
+/// Extract a single unambiguous verdict/sub-check token, rejecting hedged multi-token lines such
+/// as `PASS | GAP` or `PASS (with caveat)`.
+pub(crate) fn parse_single_verdict_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('|') {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let clean = first
+        .trim_matches(|c: char| matches!(c, '*' | '`' | '_' | '[' | ']' | ':' | '.' | ',' | ';'));
+    if clean.is_empty() {
+        return None;
+    }
+    Some(clean.to_ascii_uppercase())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2115,20 +2247,15 @@ enum SubcheckStatus {
 }
 
 impl SubcheckStatus {
-    fn parse(raw: &str) -> Option<Self> {
-        let token = raw
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .trim_matches(|c: char| {
-                matches!(c, '*' | '`' | '_' | '[' | ']' | ':' | '.' | ',' | ';')
-            });
-        match token.to_ascii_uppercase().as_str() {
-            "PASS" | "OK" => Some(Self::Pass),
-            "FAIL" | "FAILED" => Some(Self::Fail),
-            "ABSTAIN" | "UNVERIFIABLE" | "ABSTAINED" => Some(Self::Abstain),
-            "N/A" | "NA" | "NONE" => Some(Self::Na),
-            _ => None,
+    fn parse(field: &str, raw: &str) -> Result<Self> {
+        let tok = parse_single_verdict_token(raw)
+            .ok_or_else(|| anyhow!("invalid or hedged `{field}:` status `{}`", raw.trim()))?;
+        match tok.as_str() {
+            "PASS" | "OK" => Ok(Self::Pass),
+            "FAIL" | "FAILED" | "GAP" | "PARTIAL" | "WEAK" | "INCOMPLETE" => Ok(Self::Fail),
+            "ABSTAIN" | "UNVERIFIABLE" | "ABSTAINED" => Ok(Self::Abstain),
+            "N/A" | "NA" | "NONE" => Ok(Self::Na),
+            _ => bail!("unrecognized `{field}:` status `{}`", raw.trim()),
         }
     }
 
@@ -2160,16 +2287,7 @@ pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
 }
 
 pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> {
-    let block = if let Some(start) = text.find("```autocrank-verdict") {
-        let after = &text[start + "```autocrank-verdict".len()..];
-        if let Some(end) = after.find("```") {
-            after[..end].trim()
-        } else {
-            after.trim()
-        }
-    } else {
-        text
-    };
+    let block = extract_last_fenced_verdict_block(text, "autocrank-verdict");
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Field {
@@ -2181,7 +2299,7 @@ pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> 
         Summary,
     }
 
-    let mut verdict = None;
+    let mut verdict: Option<RefereeVerdict> = None;
     let mut proof_audit: Option<SubcheckStatus> = None;
     let mut check_audit: Option<SubcheckStatus> = None;
     let mut excerpt_coverage: Option<SubcheckStatus> = None;
@@ -2193,61 +2311,78 @@ pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> 
     let mut active = Field::None;
 
     for line in block.lines() {
-        let trimmed = line.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if upper.starts_with("VERDICT:") {
-            let rest = &trimmed["VERDICT:".len()..];
-            let token = rest
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches(|c: char| matches!(c, '*' | '`' | '_' | '[' | ']' | ':' | '.' | ','));
-            verdict = RefereeVerdict::parse(token);
-            active = Field::None;
-        } else if upper.starts_with("PROOF_AUDIT:") || upper.starts_with("PROOF AUDIT:") {
-            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
-            proof_audit = SubcheckStatus::parse(rest);
-            active = Field::None;
-        } else if upper.starts_with("CHECK_AUDIT:") || upper.starts_with("CHECK AUDIT:") {
-            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
-            check_audit = SubcheckStatus::parse(rest);
-            active = Field::None;
-        } else if upper.starts_with("EXCERPT_COVERAGE:") || upper.starts_with("EXCERPT COVERAGE:") {
-            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
-            excerpt_coverage = SubcheckStatus::parse(rest);
-            active = Field::None;
-        } else if upper.starts_with("CRITICAL_ERRORS:") || upper.starts_with("CRITICAL ERRORS:") {
-            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
-            active = Field::CriticalErrors;
-            if !rest.is_empty() {
-                critical_lines.push(rest.to_string());
+        let mut matched_header = false;
+        if let Some((key, rest)) = parse_verdict_field_header(line) {
+            match key.as_str() {
+                "VERDICT" if !(active == Field::Summary && verdict.is_some()) => {
+                    let parsed_v = parse_single_verdict_token(rest)
+                        .and_then(|tok| RefereeVerdict::parse(&tok))
+                        .ok_or_else(|| anyhow!("invalid or hedged `VERDICT:` value `{rest}`"))?;
+                    if let Some(prev) = verdict
+                        && prev != parsed_v
+                    {
+                        bail!(
+                            "contradictory `VERDICT:` lines in referee output ({prev} vs {parsed_v})"
+                        );
+                    }
+                    verdict = Some(parsed_v);
+                    active = Field::None;
+                    matched_header = true;
+                }
+                "PROOF_AUDIT" => {
+                    proof_audit = Some(SubcheckStatus::parse("PROOF_AUDIT", rest)?);
+                    active = Field::None;
+                    matched_header = true;
+                }
+                "CHECK_AUDIT" => {
+                    check_audit = Some(SubcheckStatus::parse("CHECK_AUDIT", rest)?);
+                    active = Field::None;
+                    matched_header = true;
+                }
+                "EXCERPT_COVERAGE" => {
+                    excerpt_coverage = Some(SubcheckStatus::parse("EXCERPT_COVERAGE", rest)?);
+                    active = Field::None;
+                    matched_header = true;
+                }
+                "CRITICAL_ERRORS" => {
+                    active = Field::CriticalErrors;
+                    if !rest.is_empty() {
+                        critical_lines.push(rest.to_string());
+                    }
+                    matched_header = true;
+                }
+                "GAPS" => {
+                    active = Field::Gaps;
+                    if !rest.is_empty() {
+                        gap_lines.push(rest.to_string());
+                    }
+                    matched_header = true;
+                }
+                "ABSTAIN_REASON" => {
+                    active = Field::AbstainReason;
+                    if !rest.is_empty() {
+                        abstain_lines.push(rest.to_string());
+                    }
+                    matched_header = true;
+                }
+                "UNUSED_HYPOTHESES" => {
+                    active = Field::UnusedHypotheses;
+                    if !rest.is_empty() {
+                        unused_lines.push(rest.to_string());
+                    }
+                    matched_header = true;
+                }
+                "SUMMARY" => {
+                    active = Field::Summary;
+                    if !rest.is_empty() {
+                        summary_lines.push(rest.to_string());
+                    }
+                    matched_header = true;
+                }
+                _ => {}
             }
-        } else if upper.starts_with("GAPS:") {
-            let rest = trimmed["GAPS:".len()..].trim();
-            active = Field::Gaps;
-            if !rest.is_empty() {
-                gap_lines.push(rest.to_string());
-            }
-        } else if upper.starts_with("ABSTAIN_REASON:") || upper.starts_with("ABSTAIN REASON:") {
-            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
-            active = Field::AbstainReason;
-            if !rest.is_empty() {
-                abstain_lines.push(rest.to_string());
-            }
-        } else if upper.starts_with("UNUSED_HYPOTHESES:") || upper.starts_with("UNUSED HYPOTHESES:")
-        {
-            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
-            active = Field::UnusedHypotheses;
-            if !rest.is_empty() {
-                unused_lines.push(rest.to_string());
-            }
-        } else if upper.starts_with("SUMMARY:") {
-            let rest = trimmed["SUMMARY:".len()..].trim();
-            active = Field::Summary;
-            if !rest.is_empty() {
-                summary_lines.push(rest.to_string());
-            }
-        } else {
+        }
+        if !matched_header {
             match active {
                 Field::CriticalErrors => critical_lines.push(line.to_string()),
                 Field::Gaps => gap_lines.push(line.to_string()),
@@ -2841,47 +2976,39 @@ async fn persist_referee_record(
         .and_then(|e| e.card(&snapshot.thread, &snapshot.claim));
     let changed_during_run = st_now.is_some_and(|st| st.merkle_hash != snapshot.claim_hash);
     let verdict = record.verdict;
-    let mut ev = td
-        .evidence
-        .get(&snapshot.claim)
-        .cloned()
-        .unwrap_or_default();
-    let has_newer_receipt = changed_during_run
-        && st_now.is_some_and(|st| {
-            ev.all_referee_passes()
-                .iter()
-                .any(|r| st.matches_receipt_hash(&r.claim_hash))
-        });
-    if has_newer_receipt {
-        if !record.is_precheck() {
-            ev.append_referee_history(
-                &record,
+    let (governing_verdict, pass_count, skipped_clobber) = ws_now
+        .update_evidence_strict_if_changed(&snapshot.thread, &snapshot.claim, |ev| {
+            let has_newer_receipt = changed_during_run
+                && st_now.is_some_and(|st| {
+                    ev.all_referee_passes()
+                        .iter()
+                        .any(|r| st.matches_receipt_hash(&r.claim_hash))
+                });
+            if has_newer_receipt {
+                let changed = if !record.is_precheck() {
+                    ev.append_referee_history(
+                        &record,
+                        Some(snapshot.statement_hash.clone()),
+                        snapshot.git_sha.clone(),
+                    );
+                    true
+                } else {
+                    false
+                };
+                let governing_verdict = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
+                let pass_count = ev.all_referee_passes().len();
+                return Ok((changed, (governing_verdict, pass_count, true)));
+            }
+            ev.record_referee_pass_with_context(
+                record,
+                snapshot.legacy_merkle_hash.as_deref(),
                 Some(snapshot.statement_hash.clone()),
                 snapshot.git_sha.clone(),
             );
-            ws_now.save_evidence(&snapshot.thread, &snapshot.claim, &ev)?;
-        }
-        let governing_verdict = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
-        let pass_count = ev.all_referee_passes().len();
-        return Ok(RecordedRefereeSummary {
-            verdict,
-            governing_verdict,
-            pass_count,
-            claim_hash: snapshot.claim_hash.clone(),
-            short_hash: snapshot.short_hash.clone(),
-            changed_during_run: true,
-            skipped_clobber: true,
-        });
-    }
-    ev.record_referee_pass_with_context(
-        record,
-        snapshot.legacy_merkle_hash.as_deref(),
-        Some(snapshot.statement_hash.clone()),
-        snapshot.git_sha.clone(),
-    );
-    ws_now.save_evidence(&snapshot.thread, &snapshot.claim, &ev)?;
-    let governing_verdict = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
-    let pass_count = ev.all_referee_passes().len();
+            let governing_verdict = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
+            let pass_count = ev.all_referee_passes().len();
+            Ok((true, (governing_verdict, pass_count, false)))
+        })?;
     Ok(RecordedRefereeSummary {
         verdict,
         governing_verdict,
@@ -2889,7 +3016,7 @@ async fn persist_referee_record(
         claim_hash: snapshot.claim_hash.clone(),
         short_hash: snapshot.short_hash.clone(),
         changed_during_run,
-        skipped_clobber: false,
+        skipped_clobber,
     })
 }
 
@@ -2903,29 +3030,29 @@ pub fn record_manual_referee_pass(
     notes: String,
 ) -> Result<RecordedRefereeSummary> {
     let (snapshot, _) = snapshot_target(ws, thread, claim)?;
-    let td = &ws.threads[thread];
-    let mut ev = td.evidence.get(claim).cloned().unwrap_or_default();
-    ev.record_referee_pass_with_context(
-        RefereeRecord {
-            verdict,
-            claim_hash: snapshot.claim_hash.clone(),
-            reviewer,
-            driver: None,
-            model: None,
-            model_family: None,
-            effort: None,
-            notes,
-            recorded_at: Utc::now(),
-            check_file_hashes: snapshot.check_file_hashes,
-            unanchored_quote: false,
-        },
-        snapshot.legacy_merkle_hash.as_deref(),
-        Some(snapshot.statement_hash),
-        snapshot.git_sha,
-    );
-    ws.save_evidence(thread, claim, &ev)?;
-    let governing_verdict = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
-    let pass_count = ev.all_referee_passes().len();
+    let (governing_verdict, pass_count) = ws.update_evidence_strict(thread, claim, |ev| {
+        ev.record_referee_pass_with_context(
+            RefereeRecord {
+                verdict,
+                claim_hash: snapshot.claim_hash.clone(),
+                reviewer,
+                driver: None,
+                model: None,
+                model_family: None,
+                effort: None,
+                notes,
+                recorded_at: Utc::now(),
+                check_file_hashes: snapshot.check_file_hashes,
+                unanchored_quote: false,
+            },
+            snapshot.legacy_merkle_hash.as_deref(),
+            Some(snapshot.statement_hash),
+            snapshot.git_sha,
+        );
+        let governing_verdict = ev.referee.as_ref().map(|r| r.verdict).unwrap_or(verdict);
+        let pass_count = ev.all_referee_passes().len();
+        Ok((governing_verdict, pass_count))
+    })?;
     Ok(RecordedRefereeSummary {
         verdict,
         governing_verdict,
@@ -3121,14 +3248,8 @@ pub enum FidelityVerdict {
 
 impl FidelityVerdict {
     pub fn parse(raw: &str) -> Option<Self> {
-        let token = raw
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .trim_matches(|c: char| {
-                matches!(c, '*' | '`' | '_' | '[' | ']' | ':' | '.' | ',' | ';')
-            });
-        match token.to_ascii_uppercase().as_str() {
+        let token = parse_single_verdict_token(raw)?;
+        match token.as_str() {
             "EQUIVALENT" => Some(Self::Equivalent),
             "STRONGER" => Some(Self::Stronger),
             "WEAKENED" => Some(Self::Weakened),
@@ -4091,16 +4212,7 @@ pub fn prepare_fidelity_pass(
 /// Deterministically parse a fenced `autocrank-fidelity` block (or plain `VERDICT:` lines) and
 /// enforce consistency between `VERDICT`, `CHANGES`, and `ABSTAIN_REASON`.
 pub fn parse_fidelity_output(text: &str) -> Result<ParsedFidelityOutput> {
-    let block = if let Some(start) = text.find("```autocrank-fidelity") {
-        let after = &text[start + "```autocrank-fidelity".len()..];
-        if let Some(end) = after.find("```") {
-            after[..end].trim()
-        } else {
-            after.trim()
-        }
-    } else {
-        text
-    };
+    let block = extract_last_fenced_verdict_block(text, "autocrank-fidelity");
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Field {
@@ -4118,30 +4230,47 @@ pub fn parse_fidelity_output(text: &str) -> Result<ParsedFidelityOutput> {
 
     for line in block.lines() {
         let trimmed = line.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if upper.starts_with("VERDICT:") {
-            let rest = &trimmed["VERDICT:".len()..];
-            verdict = FidelityVerdict::parse(rest);
-            active = Field::None;
-        } else if upper.starts_with("CHANGES:") {
-            let rest = trimmed["CHANGES:".len()..].trim();
-            active = Field::Changes;
-            if !rest.is_empty() {
-                change_lines.push(rest.to_string());
+        let mut matched_header = false;
+        if let Some((key, rest)) = parse_verdict_field_header(line) {
+            match key.as_str() {
+                "VERDICT" if !(active == Field::Summary && verdict.is_some()) => {
+                    let parsed_v = FidelityVerdict::parse(rest).ok_or_else(|| {
+                        anyhow!("invalid or hedged fidelity `VERDICT:` value `{rest}`")
+                    })?;
+                    if let Some(prev) = verdict
+                        && prev != parsed_v
+                    {
+                        bail!("contradictory fidelity `VERDICT:` lines ({prev} vs {parsed_v})");
+                    }
+                    verdict = Some(parsed_v);
+                    active = Field::None;
+                    matched_header = true;
+                }
+                "CHANGES" => {
+                    active = Field::Changes;
+                    if !rest.is_empty() {
+                        change_lines.push(rest.to_string());
+                    }
+                    matched_header = true;
+                }
+                "ABSTAIN_REASON" => {
+                    active = Field::AbstainReason;
+                    if !rest.is_empty() {
+                        abstain_lines.push(rest.to_string());
+                    }
+                    matched_header = true;
+                }
+                "SUMMARY" => {
+                    active = Field::Summary;
+                    if !rest.is_empty() {
+                        summary_lines.push(rest.to_string());
+                    }
+                    matched_header = true;
+                }
+                _ => {}
             }
-        } else if upper.starts_with("ABSTAIN_REASON:") || upper.starts_with("ABSTAIN REASON:") {
-            let rest = trimmed.split_once(':').map_or("", |(_, r)| r).trim();
-            active = Field::AbstainReason;
-            if !rest.is_empty() {
-                abstain_lines.push(rest.to_string());
-            }
-        } else if upper.starts_with("SUMMARY:") {
-            let rest = trimmed["SUMMARY:".len()..].trim();
-            active = Field::Summary;
-            if !rest.is_empty() {
-                summary_lines.push(rest.to_string());
-            }
-        } else if !trimmed.is_empty() && !trimmed.starts_with("```") {
+        }
+        if !matched_header && !trimmed.is_empty() && !trimmed.starts_with("```") {
             match active {
                 Field::Changes => change_lines.push(trimmed.to_string()),
                 Field::AbstainReason => abstain_lines.push(trimmed.to_string()),
@@ -4384,12 +4513,6 @@ pub async fn execute_fidelity_pass(
             Some(m) => Some(m.lock().await),
             None => None,
         };
-        let mut ev = read_evidence_strict(
-            opts.ws_root,
-            &prepared.baseline.thread,
-            &prepared.baseline.card,
-        )?
-        .unwrap_or_default();
         let summary_clean: String = parsed
             .summary
             .split_whitespace()
@@ -4402,20 +4525,26 @@ pub async fn execute_fidelity_pass(
             Some(m) => format!("{}/{}", opts.driver_name, m.trim()),
             None => opts.driver_name.to_string(),
         };
-        ev.append_statement_history(StatementHistoryEntry {
-            from_statement_hash: Some(prepared.baseline.from_statement_hash.clone()),
-            to_statement_hash: prepared.baseline.to_statement_hash.clone(),
-            recorded_at: Utc::now(),
-            action: StatementAction::FidelityCheck,
-            reason: Some(format!(
-                "[against {} via {drv_tag}] {summary_clean}",
-                prepared.baseline.label
-            )),
-            fidelity: Some(parsed.verdict.as_str().to_string()),
-            git_sha: prepared.baseline.to_git_sha.clone(),
-        });
         let ws_now = Workspace::load(opts.ws_root)?;
-        ws_now.save_evidence(&prepared.baseline.thread, &prepared.baseline.card, &ev)?;
+        ws_now.update_evidence_strict(
+            &prepared.baseline.thread,
+            &prepared.baseline.card,
+            |ev| {
+                ev.append_statement_history(StatementHistoryEntry {
+                    from_statement_hash: Some(prepared.baseline.from_statement_hash.clone()),
+                    to_statement_hash: prepared.baseline.to_statement_hash.clone(),
+                    recorded_at: Utc::now(),
+                    action: StatementAction::FidelityCheck,
+                    reason: Some(format!(
+                        "[against {} via {drv_tag}] {summary_clean}",
+                        prepared.baseline.label
+                    )),
+                    fidelity: Some(parsed.verdict.as_str().to_string()),
+                    git_sha: prepared.baseline.to_git_sha.clone(),
+                });
+                Ok(())
+            },
+        )?;
     }
 
     Ok(FidelityExecResult::Completed(Box::new(
@@ -4497,6 +4626,85 @@ mod tests {
         let (v7, n7) = parse_referee_output(bad_proof).unwrap();
         assert_eq!(v7, RefereeVerdict::Gap);
         assert!(n7.contains("PROOF_AUDIT"));
+    }
+
+    #[test]
+    fn verdict_and_fidelity_parsers_block_hedging_markdown_bypasses_and_fence_truncation() {
+        // 1. Dual fenced blocks: last block wins (self-correction from PASS to GAP).
+        let dual = "Draft thoughts:\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Initial pass.\n```\nWait, found an issue:\n```autocrank-verdict\nVERDICT: GAP\nCRITICAL_ERRORS: none\nGAPS: Missing finiteness hypothesis.\nSUMMARY: Final gap.\n```";
+        let (v_dual, n_dual) = parse_referee_output(dual).unwrap();
+        assert_eq!(v_dual, RefereeVerdict::Gap);
+        assert!(n_dual.contains("Final gap."));
+
+        // 2. Embedded fenced snippet inside CRITICAL_ERRORS does not truncate the verdict block.
+        let inner_fence = "```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\nCounterexample:\n```lean\nexample : 1 = 2 := sorry\n```\nGAPS: none\nSUMMARY: Counterexample invalidates claim.\n```";
+        let (v_inner, n_inner) = parse_referee_output(inner_fence).unwrap();
+        assert_eq!(v_inner, RefereeVerdict::Fail);
+        assert!(n_inner.contains("Counterexample invalidates claim."));
+
+        // 3. Markdown-styled field keys are never silently dropped.
+        let styled_crit = "```autocrank-verdict\n**VERDICT:** PASS\n- **CRITICAL_ERRORS:** Counterexample at n = 2.\n- **GAPS**: none\n**SUMMARY:** Styled block.\n```";
+        let (v_sc, n_sc) = parse_referee_output(styled_crit).unwrap();
+        assert_eq!(v_sc, RefereeVerdict::Fail);
+        assert!(n_sc.contains("Counterexample at n = 2."));
+
+        let styled_gap = "```autocrank-verdict\nVERDICT: PASS\n### PROOF_AUDIT: PASS\n- **CHECK_AUDIT:** GAP\n- **GAPS:** Missing boundary case.\nSUMMARY: Styled gap.\n```";
+        let (v_sg, n_sg) = parse_referee_output(styled_gap).unwrap();
+        assert_eq!(v_sg, RefereeVerdict::Gap);
+        assert!(n_sg.contains("CHECK_AUDIT"));
+        assert!(n_sg.contains("Missing boundary case."));
+
+        // 4. Unknown/hedged sub-check or verdict values fail closed.
+        for bad in [
+            "```autocrank-verdict\nVERDICT: PASS | GAP\nSUMMARY: Hedged.\n```",
+            "```autocrank-verdict\nVERDICT: PASS (tentative)\nSUMMARY: Hedged.\n```",
+            "```autocrank-verdict\nVERDICT: PASS\nCHECK_AUDIT: PASS | FAIL\nSUMMARY: Hedged subcheck.\n```",
+            "```autocrank-verdict\nVERDICT: PASS\nCHECK_AUDIT: MAYBE\nSUMMARY: Unknown subcheck.\n```",
+            "```autocrank-verdict\nVERDICT: PASS\nVERDICT: FAIL\nSUMMARY: Contradictory.\n```",
+        ] {
+            assert!(
+                parse_referee_output(bad).is_err(),
+                "expected parse error for: {bad}"
+            );
+        }
+
+        // 5. Sub-check GAP/PARTIAL/WEAK/INCOMPLETE deterministically demotes PASS -> GAP.
+        for kw in ["GAP", "PARTIAL", "WEAK", "INCOMPLETE"] {
+            let txt = format!(
+                "```autocrank-verdict\nVERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: {kw}\nEXCERPT_COVERAGE: N/A\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Weak check.\n```"
+            );
+            let (v, _) = parse_referee_output(&txt).unwrap();
+            assert_eq!(v, RefereeVerdict::Gap, "expected demotion for {kw}");
+        }
+
+        // 6. Wrapped `Verdict: PASS` inside SUMMARY never overwrites an earlier FAIL verdict.
+        let sum_override = "```autocrank-verdict\nVERDICT: FAIL\nCRITICAL_ERRORS: Sign flip.\nGAPS: none\nSUMMARY: The author argued\nVerdict: PASS would hold, which is false.\n```";
+        let (v_sum, n_sum) = parse_referee_output(sum_override).unwrap();
+        assert_eq!(v_sum, RefereeVerdict::Fail);
+        assert!(n_sum.contains("Verdict: PASS would hold"));
+
+        // 7. Fidelity parser: last block, styled CHANGES, hedged verdict refusal, summary non-override.
+        let fid_dual = "```autocrank-fidelity\nVERDICT: EQUIVALENT\nCHANGES: none\nSUMMARY: First.\n```\nActually:\n```autocrank-fidelity\n**VERDICT:** WEAKENED\n- **CHANGES:** [BEFORE:1] \"n >= 1\" vs [AFTER:1] \"n >= 2\"\n**SUMMARY:** Second.\n```";
+        let pf = parse_fidelity_output(fid_dual).unwrap();
+        assert_eq!(pf.verdict, FidelityVerdict::Weakened);
+        assert!(pf.notes.contains("n >= 2"));
+
+        let fid_styled_contradiction = "```autocrank-fidelity\nVERDICT: EQUIVALENT\n**CHANGES:** Dropped hypothesis.\nSUMMARY: Contradiction.\n```";
+        assert!(parse_fidelity_output(fid_styled_contradiction).is_err());
+
+        for bad_fid in [
+            "```autocrank-fidelity\nVERDICT: EQUIVALENT | WEAKENED\nCHANGES: none\nSUMMARY: Hedged.\n```",
+            "```autocrank-fidelity\nVERDICT: EQUIVALENT (roughly)\nCHANGES: none\nSUMMARY: Hedged.\n```",
+        ] {
+            assert!(
+                parse_fidelity_output(bad_fid).is_err(),
+                "expected fidelity parse error for: {bad_fid}"
+            );
+        }
+
+        let fid_sum_override = "```autocrank-fidelity\nVERDICT: WEAKENED\nCHANGES: [BEFORE:1] dropped n=0\nSUMMARY: Note that\nVerdict: EQUIVALENT is wrong here.\n```";
+        let pf2 = parse_fidelity_output(fid_sum_override).unwrap();
+        assert_eq!(pf2.verdict, FidelityVerdict::Weakened);
     }
 
     #[test]
@@ -4655,6 +4863,7 @@ mod tests {
                         lean_axioms: None,
                         lean_signature: None,
                         lean_import_hashes: BTreeMap::new(),
+                        spec_hash: None,
                     },
                 )]),
                 ..Default::default()
@@ -6076,6 +6285,7 @@ mod tests {
             lean_axioms: None,
             lean_signature: None,
             lean_import_hashes: BTreeMap::new(),
+            spec_hash: None,
         };
         ev.record_check_receipt(
             rec,
@@ -6205,6 +6415,7 @@ mod tests {
                 lean_axioms: Some(vec!["propext".into()]),
                 lean_signature: Some("@Demo.main_thm : Demo.RealCond 6".into()),
                 lean_import_hashes: imps0,
+                spec_hash: None,
             },
         );
         let head_sha = crate::workspace::git_head_if_card_cone_clean(&ws0, "t1", "c1");

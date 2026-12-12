@@ -1980,17 +1980,31 @@ async fn verify_git_prereqs(root: &Path) -> Result<(String, String)> {
 /// Execute `autocrank sync`: safe fetch-first, allowlist auto-commit, structured 3-way TOML/evidence
 /// merging, structural gate with scoped `--allow-broken-lock`, push (with 1 race retry), read-only
 /// source hydration, and a mathematician's changelog.
+pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
+    run_sync_with_lock(root, opts, None).await
+}
+
+/// Like `run_sync`, acquiring `evidence_lock` strictly around local working-tree, merge, and
+/// `.evidence/` mutation phases (never across network `git fetch`, `git push`, or source downloads).
 #[expect(
     clippy::too_many_lines,
     reason = "legacy monolith; split incrementally"
 )]
-pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
+pub async fn run_sync_with_lock(
+    root: &Path,
+    opts: &SyncOptions,
+    evidence_lock: Option<&tokio::sync::Mutex<()>>,
+) -> Result<SyncOutcome> {
     let (branch, _) = verify_git_prereqs(root).await?;
     let mut auto_resolved: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
     // Case 1: Resuming an in-progress merge conflict (`MERGE_HEAD` exists).
     if root.join(".git/MERGE_HEAD").is_file() {
+        let ev_guard = match evidence_lock {
+            Some(m) => Some(m.lock().await),
+            None => None,
+        };
         let saved = load_sync_state(root);
         let unmerged = unmerged_paths_with_stages(root).await?;
         let mut still_conflicted = Vec::new();
@@ -2192,6 +2206,7 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
         };
         run_git_ok(root, &["commit", "-m", &merge_msg], None).await?;
         clear_sync_state(root);
+        drop(ev_guard);
 
         let mut pushed = false;
         if !opts.pull_only {
@@ -2246,6 +2261,10 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
     };
 
     // 2c. Preflight structural check on current working tree BEFORE auto-committing.
+    let ev_guard_pre = match evidence_lock {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let (hard_errs, local_broken_override_cards) =
         check_structural_gate(root, &remote_broken, opts.allow_broken_lock);
     if !hard_errs.is_empty() {
@@ -2289,6 +2308,7 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
     if head_sha(root).await.is_none() {
         bail!("repository has no commits yet and no workspace changes to commit");
     }
+    drop(ev_guard_pre);
 
     // 2e. Merge remote updates + push (retry once on push race).
     let mut pushed = false;
@@ -2319,6 +2339,10 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
             merge_targets.push(format!("origin/{default_branch}"));
         }
 
+        let ev_guard_merge = match evidence_lock {
+            Some(m) => Some(m.lock().await),
+            None => None,
+        };
         for target_ref in &merge_targets {
             let (created_merge_head, conflicts) =
                 merge_target_ref(root, target_ref, &mut auto_resolved).await?;
@@ -2395,6 +2419,7 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
                 run_git_ok(root, &["commit", "-m", &merge_msg], None).await?;
             }
         }
+        drop(ev_guard_merge);
 
         if opts.pull_only {
             break;
@@ -2999,6 +3024,7 @@ mod tests {
                     lean_axioms: None,
                     lean_signature: None,
                     lean_import_hashes: BTreeMap::new(),
+                    spec_hash: None,
                 },
             );
             ws_a0.save_evidence("main", "c1", &base_ev).unwrap();

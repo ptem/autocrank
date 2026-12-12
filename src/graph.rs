@@ -241,11 +241,18 @@ pub fn excerpt_status_glyph(
             header_code: "SUSP",
             human_verified: false,
         }
-    } else if lib.is_excerpt_receipt_stale(sid, ex) {
+    } else if lib.has_invalid_excerpt_receipt(sid, ex) || lib.is_excerpt_receipt_stale(sid, ex) {
         CardStatusGlyph {
             tone: "warn",
             quiet_code: "MOD",
             header_code: "MOD",
+            human_verified: false,
+        }
+    } else if lib.has_missing_excerpt_receipt(sid, ex) {
+        CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "UNV",
+            header_code: "UNV",
             human_verified: false,
         }
     } else if lib.is_excerpt_verified(sid, ex) {
@@ -1804,6 +1811,7 @@ mod tests {
                 lean_axioms: None,
                 lean_signature: None,
                 lean_import_hashes: BTreeMap::new(),
+                spec_hash: None,
             },
         );
         let (foot_left, _, left_err, _) = card_slot_telemetry(td, doc, st, Some(&ev), 0, 0);

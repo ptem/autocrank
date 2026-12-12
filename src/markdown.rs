@@ -331,7 +331,7 @@ fn find_auto_render_close(
         if stop_at_blank_line && bytes[r] == b'\n' && r + 1 < n && bytes[r + 1] == b'\n' {
             return None;
         }
-        if brace_depth <= 0 && r + rlen <= n && &src[r..r + rlen] == right {
+        if brace_depth <= 0 && src[r..].starts_with(right) {
             if stop_at_blank_line {
                 let prev_ws = r > inner_start && bytes[r - 1].is_ascii_whitespace();
                 let next_digit = r + rlen < n && bytes[r + rlen].is_ascii_digit();
@@ -1169,13 +1169,15 @@ fn lint_math_slice(
                 if k < n && bytes[k] == b'*' {
                     k += 1;
                 }
-                if k < n {
-                    let delim = bytes[k];
-                    k += 1;
-                    while k < n && bytes[k] != delim {
-                        k += 1;
+                if let Some(delim) = expr[k..].chars().next() {
+                    k += delim.len_utf8();
+                    while let Some(ch) = expr[k..].chars().next() {
+                        k += ch.len_utf8();
+                        if ch == delim {
+                            break;
+                        }
                     }
-                    i = (k + 1).min(n);
+                    i = k;
                 } else {
                     i = k;
                 }
@@ -1704,6 +1706,25 @@ $$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
             cw.iter()
                 .any(|w| w.code == "unclosed_math_delimiter" && w.line == 9),
             "expected line 9 for unclosed $$, got {cw:?}"
+        );
+    }
+
+    #[test]
+    fn unicode_math_and_non_ascii_verb_never_panic() {
+        let md = "Inline $α$, display $$x ∈ X$$, arrow $$A → B$$, and \\(\\verb§αβ§ + x\\).";
+        let html = render_markdown_with_math(md);
+        assert!(html.contains("$α$"));
+        assert!(html.contains("$$x ∈ X$$"));
+        assert!(html.contains("$$A → B$$"));
+        let warnings = lint_katex_markdown(md);
+        assert!(
+            warnings.is_empty(),
+            "unexpected KaTeX warnings: {warnings:?}"
+        );
+        let verb_warnings = lint_katex_math_expr("\\verb§α+β§ + x", false, 1);
+        assert!(
+            verb_warnings.is_empty(),
+            "unexpected \\verb warnings: {verb_warnings:?}"
         );
     }
 }

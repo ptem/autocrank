@@ -68,7 +68,7 @@ pub struct AppState {
     pub csrf_token: String,
     pub allowed_hosts: Vec<String>,
     /// Serializes writes to `.evidence/` across concurrent async checks and web actions.
-    pub evidence_lock: AsyncMutex<()>,
+    pub evidence_lock: Arc<AsyncMutex<()>>,
     /// Serializes Git sync and Swarm landing operations independently from `.evidence/` check runs.
     pub sync_lock: Arc<AsyncMutex<()>>,
     pub jobs: Mutex<JobStore>,
@@ -92,7 +92,7 @@ impl AppState {
             mode,
             csrf_token,
             allowed_hosts,
-            evidence_lock: AsyncMutex::new(()),
+            evidence_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
             jobs: Mutex::new((VecDeque::new(), HashMap::new())),
             active_referees: Mutex::new(HashMap::new()),

@@ -863,8 +863,12 @@ pub fn render_claim_panes(
                     r = escape_html(&ex_ref)
                 )
             } else {
-                let kind_lbl = if ws.library.is_excerpt_receipt_stale(sid, ex) {
+                let kind_lbl = if ws.library.has_invalid_excerpt_receipt(sid, ex) {
+                    "Invalid excerpt receipt"
+                } else if ws.library.is_excerpt_receipt_stale(sid, ex) {
                     "Modified excerpt"
+                } else if ws.library.has_missing_excerpt_receipt(sid, ex) {
+                    "Unreceipted excerpt"
                 } else if ws
                     .library
                     .excerpts
@@ -2365,6 +2369,8 @@ pub fn render_claim_panes(
                     "modified"
                 } else if ws.library.has_invalid_excerpt_receipt(sid, ex) {
                     "invalid receipt"
+                } else if ws.library.has_missing_excerpt_receipt(sid, ex) {
+                    "missing receipt"
                 } else if ws.library.is_excerpt_verified(sid, ex) {
                     "verified"
                 } else {

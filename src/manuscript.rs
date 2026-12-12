@@ -1,8 +1,11 @@
 use crate::drivers::{
     DriverInvocation, DriverRole, InvokeOptions, invoke_driver_with_options, load_drivers,
 };
-use crate::merkle::sha256_file;
+use crate::merkle::sha256_bytes;
 use crate::model::EffortLevel;
+use crate::referee::{
+    extract_last_fenced_verdict_block, parse_single_verdict_token, parse_verdict_field_header,
+};
 use crate::workspace::{Workspace, safe_join, slugify};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -88,14 +91,33 @@ pub fn manuscript_char_budget() -> usize {
 }
 
 /// Extract `\begin{document}...\end{document}` body for LaTeX files so the preamble
-/// is not mis-parsed as mathematical prose; falls back to full content for Typst or fragments.
+/// is not mis-parsed as mathematical prose; ignores `%`-commented markers and stops at the
+/// first uncommented `\end{document}` (matching TeX semantics). Falls back to full content
+/// for Typst or fragments.
 pub fn extract_document_body(raw: &str) -> &str {
-    if let Some(start) = raw.find("\\begin{document}") {
-        let after = &raw[start + "\\begin{document}".len()..];
-        if let Some(end) = after.rfind("\\end{document}") {
-            return &after[..end];
+    let mut body_start: Option<usize> = None;
+    let mut offset = 0usize;
+    for raw_line in raw.split_inclusive('\n') {
+        let code = strip_tex_comment(raw_line);
+        if body_start.is_none() {
+            if let Some(pos) = code.find("\\begin{document}") {
+                let start = offset + pos + "\\begin{document}".len();
+                if let Some(end_rel) =
+                    code[pos + "\\begin{document}".len()..].find("\\end{document}")
+                {
+                    return &raw[start..start + end_rel];
+                }
+                body_start = Some(start);
+            }
+        } else if let Some(start) = body_start
+            && let Some(pos) = code.find("\\end{document}")
+        {
+            return &raw[start..offset + pos];
         }
-        return after;
+        offset += raw_line.len();
+    }
+    if let Some(start) = body_start {
+        return &raw[start..];
     }
     raw
 }
@@ -104,8 +126,13 @@ fn strip_tex_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     for i in 0..bytes.len() {
         if bytes[i] == b'%' {
-            let escaped = i > 0 && bytes[i - 1] == b'\\';
-            if !escaped {
+            let mut bs = 0usize;
+            let mut j = i;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                bs += 1;
+                j -= 1;
+            }
+            if bs.is_multiple_of(2) {
                 return &line[..i];
             }
         }
@@ -311,11 +338,21 @@ pub fn compose_manuscript_prompt(rel_path: &str, body: &str) -> String {
 }
 
 fn is_none_like(s: &str) -> bool {
-    let t = s
+    let mut cur = s.trim();
+    if let Some(rest) = cur
+        .strip_prefix("- ")
+        .or_else(|| cur.strip_prefix("* "))
+        .or_else(|| cur.strip_prefix("• "))
+    {
+        cur = rest.trim();
+    } else {
+        cur = cur.trim_start_matches(['-', '•']).trim();
+    }
+    let t = cur
+        .trim_matches(|c: char| {
+            matches!(c, '*' | '_' | '`' | '(' | ')' | '[' | ']' | '.' | ',' | ';')
+        })
         .trim()
-        .trim_start_matches(['-', '*', '•'])
-        .trim()
-        .trim_end_matches('.')
         .to_ascii_lowercase();
     t.is_empty()
         || matches!(
@@ -325,15 +362,7 @@ fn is_none_like(s: &str) -> bool {
 }
 
 fn extract_verdict_block(raw: &str) -> &str {
-    let tag = "```autocrank-manuscript-verdict";
-    if let Some(start) = raw.rfind(tag) {
-        let after = &raw[start + tag.len()..];
-        if let Some(end) = after.find("```") {
-            return &after[..end];
-        }
-        return after;
-    }
-    raw
+    extract_last_fenced_verdict_block(raw, "autocrank-manuscript-verdict")
 }
 
 /// Parse the whole-manuscript referee verdict and enforce deterministic consistency:
@@ -355,49 +384,55 @@ pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
 
     for line in block.lines() {
         let t = line.trim();
-        let upper = t.to_ascii_uppercase();
-        if upper.starts_with("VERDICT:") {
-            let val = t["VERDICT:".len()..]
-                .trim()
-                .trim_matches(|c: char| c == '*' || c == '`' || c == '_')
-                .to_ascii_uppercase();
-            verdict = if val.starts_with("PASS") {
-                Some(ManuscriptVerdict::Pass)
-            } else if val.starts_with("NEEDS_REVISION")
-                || val.starts_with("NEEDS-REVISION")
-                || val.starts_with("GAP")
-            {
-                Some(ManuscriptVerdict::NeedsRevision)
-            } else if val.starts_with("FAIL") || val.starts_with("WRONG") {
-                Some(ManuscriptVerdict::Fail)
-            } else {
-                None
-            };
-            section = Section::None;
-            continue;
-        }
-        if upper.starts_with("MUST_FIX:") || upper.starts_with("MUST-FIX:") {
-            let rest = t.split_once(':').map_or("", |x| x.1).trim();
-            if !is_none_like(rest) {
-                must_fix.push(rest.trim_start_matches(['-', '*', '•']).trim().to_string());
+        let mut matched_header = false;
+        if let Some((key, rest)) = parse_verdict_field_header(line) {
+            match key.as_str() {
+                "VERDICT" if !(section == Section::Summary && verdict.is_some()) => {
+                    let tok = parse_single_verdict_token(rest).ok_or_else(|| {
+                        anyhow!("invalid or hedged manuscript `VERDICT:` value `{rest}`")
+                    })?;
+                    let parsed_v = match tok.as_str() {
+                        "PASS" => ManuscriptVerdict::Pass,
+                        "NEEDS_REVISION" | "NEEDS-REVISION" | "GAP" => {
+                            ManuscriptVerdict::NeedsRevision
+                        }
+                        "FAIL" | "WRONG" => ManuscriptVerdict::Fail,
+                        _ => bail!("unrecognized manuscript `VERDICT:` value `{rest}`"),
+                    };
+                    if let Some(prev) = verdict
+                        && prev != parsed_v
+                    {
+                        bail!("contradictory manuscript `VERDICT:` lines ({prev} vs {parsed_v})");
+                    }
+                    verdict = Some(parsed_v);
+                    section = Section::None;
+                    matched_header = true;
+                }
+                "MUST_FIX" => {
+                    if !is_none_like(rest) {
+                        must_fix.push(rest.trim_start_matches(['-', '*', '•']).trim().to_string());
+                    }
+                    section = Section::MustFix;
+                    matched_header = true;
+                }
+                "IGNORABLE" => {
+                    if !is_none_like(rest) {
+                        ignorable.push(rest.trim_start_matches(['-', '*', '•']).trim().to_string());
+                    }
+                    section = Section::Ignorable;
+                    matched_header = true;
+                }
+                "SUMMARY" => {
+                    if !rest.is_empty() {
+                        summary_lines.push(rest.to_string());
+                    }
+                    section = Section::Summary;
+                    matched_header = true;
+                }
+                _ => {}
             }
-            section = Section::MustFix;
-            continue;
         }
-        if upper.starts_with("IGNORABLE:") {
-            let rest = t["IGNORABLE:".len()..].trim();
-            if !is_none_like(rest) {
-                ignorable.push(rest.trim_start_matches(['-', '*', '•']).trim().to_string());
-            }
-            section = Section::Ignorable;
-            continue;
-        }
-        if upper.starts_with("SUMMARY:") {
-            let rest = t["SUMMARY:".len()..].trim();
-            if !rest.is_empty() {
-                summary_lines.push(rest.to_string());
-            }
-            section = Section::Summary;
+        if matched_header {
             continue;
         }
 
@@ -417,7 +452,16 @@ pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
                     summary_lines.push(t.to_string());
                 }
             }
-            Section::None => {}
+            Section::None => {
+                if verdict == Some(ManuscriptVerdict::Pass)
+                    && !t.is_empty()
+                    && !t.starts_with("```")
+                {
+                    bail!(
+                        "unrecognized content after `VERDICT: PASS` before a known section header: `{t}`"
+                    );
+                }
+            }
         }
     }
 
@@ -480,10 +524,8 @@ pub fn save_manuscript_receipt(
     receipt: &ManuscriptVerifyReceipt,
 ) -> Result<PathBuf> {
     let p = manuscript_receipt_path(root, thread_slug, rel_path);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&p, serde_json::to_string_pretty(receipt)?)?;
+    let data = serde_json::to_string_pretty(receipt)? + "\n";
+    crate::workspace::atomic_write_bytes(&p, data.as_bytes())?;
     Ok(p)
 }
 
@@ -502,6 +544,39 @@ pub async fn verify_manuscript(
     ManuscriptVerifyReceipt,
     Option<DriverInvocation>,
 )> {
+    verify_manuscript_with_lock(
+        ws,
+        thread_slug,
+        rel_path,
+        driver_name,
+        model_override,
+        effort,
+        skip_prechecks,
+        None,
+    )
+    .await
+}
+
+/// Like `verify_manuscript`, acquiring `evidence_lock` ONLY around `save_manuscript_receipt`
+/// so long LLM manuscript audits never block concurrent `.evidence/` writers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal lock-aware wrapper around verify_manuscript"
+)]
+pub async fn verify_manuscript_with_lock(
+    ws: &Workspace,
+    thread_slug: &str,
+    rel_path: &str,
+    driver_name: &str,
+    model_override: Option<&str>,
+    effort: EffortLevel,
+    skip_prechecks: bool,
+    evidence_lock: Option<&tokio::sync::Mutex<()>>,
+) -> Result<(
+    ManuscriptPrecheckReport,
+    ManuscriptVerifyReceipt,
+    Option<DriverInvocation>,
+)> {
     let td = ws
         .threads
         .get(thread_slug)
@@ -512,7 +587,7 @@ pub async fn verify_manuscript(
     }
     let raw = fs::read_to_string(&abs)
         .with_context(|| format!("failed reading manuscript {}", abs.display()))?;
-    let file_hash = sha256_file(&abs).unwrap_or_default();
+    let file_hash = sha256_bytes(raw.as_bytes());
     let pre = run_manuscript_prechecks_in_thread(&raw, Some(td));
 
     if !skip_prechecks && pre.has_blockers() {
@@ -534,6 +609,10 @@ pub async fn verify_manuscript(
                 .collect(),
             summary: "Deterministic manuscript pre-checks blocked LLM referee invocation.".into(),
             verified_at: Utc::now(),
+        };
+        let _ev_guard = match evidence_lock {
+            Some(m) => Some(m.lock().await),
+            None => None,
         };
         save_manuscript_receipt(&ws.root, thread_slug, rel_path, &receipt)?;
         return Ok((pre, receipt, None));
@@ -585,6 +664,10 @@ pub async fn verify_manuscript(
         ignorable,
         summary: parsed.summary,
         verified_at: Utc::now(),
+    };
+    let _ev_guard = match evidence_lock {
+        Some(m) => Some(m.lock().await),
+        None => None,
     };
     save_manuscript_receipt(&ws.root, thread_slug, rel_path, &receipt)?;
     Ok((pre, receipt, Some(inv)))
@@ -651,5 +734,65 @@ SUMMARY: Self-contained and logically sound.
         assert!(parsed2.must_fix.is_empty());
         assert_eq!(parsed2.ignorable.len(), 1);
         assert!(parsed2.demoted_reason.is_none());
+    }
+
+    #[test]
+    fn manuscript_verdict_hardening_handles_markdown_hedging_inner_fences_and_comments() {
+        // 1. Markdown-styled MUST_FIX headers still demote PASS -> NEEDS_REVISION.
+        for header in [
+            "**MUST_FIX:**",
+            "### MUST_FIX:",
+            "- **MUST FIX**:",
+            "**MUST-FIX**:",
+        ] {
+            let raw = format!(
+                "```autocrank-manuscript-verdict\n**VERDICT:** PASS\n{header}\n- Missing compactness assumption.\n**IGNORABLE:** none\n**SUMMARY:** Styled.\n```"
+            );
+            let parsed = parse_manuscript_verdict(&raw).unwrap();
+            assert_eq!(
+                parsed.verdict,
+                ManuscriptVerdict::NeedsRevision,
+                "expected demotion for header {header}"
+            );
+            assert_eq!(parsed.must_fix, vec!["Missing compactness assumption."]);
+        }
+
+        // 2. Styled `- **none**` and `(none)` are recognized as empty and NOT false-demoted.
+        let clean_styled = "```autocrank-manuscript-verdict\nVERDICT: **PASS**\nMUST_FIX:\n- **none**\nIGNORABLE:\n- (none)\nSUMMARY: Clean styled none.\n```";
+        let parsed_clean = parse_manuscript_verdict(clean_styled).unwrap();
+        assert_eq!(parsed_clean.verdict, ManuscriptVerdict::Pass);
+        assert!(parsed_clean.must_fix.is_empty());
+        assert!(parsed_clean.ignorable.is_empty());
+
+        // 3. Hedged / prefix-spoofed verdicts and unrecognized post-PASS headers fail closed.
+        for bad in [
+            "```autocrank-manuscript-verdict\nVERDICT: PASS_WITH_REVISIONS\nMUST_FIX: none\nSUMMARY: Bad.\n```",
+            "```autocrank-manuscript-verdict\nVERDICT: PASS | NEEDS_REVISION | FAIL\nMUST_FIX: none\nSUMMARY: Echo.\n```",
+            "```autocrank-manuscript-verdict\nVERDICT: PASS (minor fixes)\nMUST_FIX: none\nSUMMARY: Hedged.\n```",
+            "```autocrank-manuscript-verdict\nVERDICT: PASS\nCRITICAL_ISSUES:\n- Unrecognized section.\nSUMMARY: Sneaky.\n```",
+        ] {
+            assert!(
+                parse_manuscript_verdict(bad).is_err(),
+                "expected parse error for: {bad}"
+            );
+        }
+
+        // 4. Inner fenced LaTeX snippet inside MUST_FIX and 4-backtick outer fence do not truncate.
+        let nested = "````autocrank-manuscript-verdict\nVERDICT: PASS\nMUST_FIX:\nFix equation:\n```tex\n\\alpha + \\beta = 0\n```\nIGNORABLE: none\nSUMMARY: Nested snippet preserved.\n````";
+        let parsed_nested = parse_manuscript_verdict(nested).unwrap();
+        assert_eq!(parsed_nested.verdict, ManuscriptVerdict::NeedsRevision);
+        assert!(parsed_nested.summary.contains("Nested snippet preserved."));
+
+        // 5. Wrapped `Verdict: PASS` inside SUMMARY does not overwrite FAIL.
+        let sum_override = "```autocrank-manuscript-verdict\nVERDICT: FAIL\nMUST_FIX:\n- Counterexample in Prop 3.\nIGNORABLE: none\nSUMMARY: Earlier draft claimed\nVerdict: PASS, which is refuted.\n```";
+        let parsed_sum = parse_manuscript_verdict(sum_override).unwrap();
+        assert_eq!(parsed_sum.verdict, ManuscriptVerdict::Fail);
+
+        // 6. extract_document_body ignores `%`-commented markers and post-\end{document} scratch notes.
+        let tex = "% \\begin{document}\n\\documentclass{article}\n\\begin{document}\nReal theorem body. \\\\\\% \\end{document}\n\\end{document}\nScratch TODO notes after end.\n\\end{document}\n";
+        let body = extract_document_body(tex);
+        assert!(body.contains("Real theorem body."));
+        assert!(!body.contains("\\documentclass"));
+        assert!(!body.contains("Scratch TODO notes"));
     }
 }

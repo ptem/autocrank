@@ -733,6 +733,7 @@ pub async fn library_new_excerpt_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    let _ev_guard = state.evidence_lock.lock().await;
     let lib = crate::library::load_library(&state.root);
     let src_entry = lib.index.sources.get(&source);
     let raw_loc = if !form.locator.trim().is_empty() {
@@ -787,6 +788,7 @@ pub async fn library_save_excerpt_handler(
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
         return (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response();
     }
+    let _ev_guard = state.evidence_lock.lock().await;
     let (mut fm, body) = match split_excerpt_frontmatter(&form.raw_text) {
         Ok(v) => v,
         Err(e) => {
@@ -830,13 +832,18 @@ pub async fn library_save_excerpt_handler(
             .get(&source)
             .and_then(|m| m.get(&excerpt))
             .cloned();
-        let keep_opened_tex = matches_tex
-            || existing.as_ref().is_some_and(|prev| {
-                prev.method == ExcerptVerifyMethod::OpenedTexExact && prev.body_hash == new_hash
-            });
-        let (method, signed_by) = if keep_opened_tex {
-            (ExcerptVerifyMethod::OpenedTexExact, None)
-        } else {
+        if matches_tex {
+            if let Err(e) = write_excerpt_verify_receipt(
+                &state.root,
+                &source,
+                &excerpt,
+                &verbatim,
+                ExcerptVerifyMethod::OpenedTexExact,
+                None,
+            ) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+        } else if want_verify {
             let signer = match existing {
                 Some(ref prev)
                     if prev.method == ExcerptVerifyMethod::HumanVerified
@@ -848,16 +855,22 @@ pub async fn library_save_excerpt_handler(
                 }
                 _ => crate::workspace::resolve_git_user_name(&state.root),
             };
-            (ExcerptVerifyMethod::HumanVerified, signer)
-        };
-        let _ = write_excerpt_verify_receipt(
-            &state.root,
-            &source,
-            &excerpt,
-            &verbatim,
-            method,
-            signed_by,
-        );
+            if let Err(e) = write_excerpt_verify_receipt(
+                &state.root,
+                &source,
+                &excerpt,
+                &verbatim,
+                ExcerptVerifyMethod::HumanVerified,
+                signer,
+            ) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+        }
+        // Plain `Save` without `want_verify` and without an exact OpenedTex match intentionally
+        // leaves `.evidence/_excerpts/` untouched: `## Notes`-only edits preserve the existing
+        // receipt (`OpenedTexExact` or original `HumanVerified` attribution), while edits to
+        // `verbatim_body` or forged `status = "verified"` frontmatter surface cleanly as `MOD`
+        // or missing-receipt until explicitly re-verified.
     } else {
         remove_excerpt_verify_receipt(&state.root, &source, &excerpt);
     }
@@ -1096,6 +1109,7 @@ pub async fn library_verify_excerpt_handler(
         .get(axum::http::header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.contains("application/json"));
+    let _ev_guard = state.evidence_lock.lock().await;
     match set_excerpt_status(&state.root, &source, &excerpt, target_status) {
         Ok(_) if wants_json => axum::Json(serde_json::json!({
             "ok": true,
@@ -1158,6 +1172,7 @@ pub async fn library_verify_all_excerpts_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    let _ev_guard = state.evidence_lock.lock().await;
     match verify_all_source_excerpts(&state.root, &source) {
         Ok((n_ex, _)) => {
             let dest = append_thread_param(

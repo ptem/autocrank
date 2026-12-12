@@ -222,7 +222,7 @@ pub fn render_notes_workbench(
                 .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
     }) {
         let rel_path = format!("notes/{}", note.slug);
-        let cur_hash = sha256_file(&td.dir.join(&rel_path)).unwrap_or_default();
+        let cur_hash = sha256_file(&td.dir.join(&rel_path));
         let pre = run_manuscript_prechecks_in_thread(&note.raw_text, Some(td));
         let mut status_html = String::new();
         if pre.has_blockers() {
@@ -252,7 +252,9 @@ pub fn render_notes_workbench(
         }
 
         if let Some(rec) = load_manuscript_receipt(&ws.root, &td.slug, &rel_path) {
-            let fresh = rec.file_hash == cur_hash;
+            let fresh = cur_hash
+                .as_deref()
+                .is_some_and(|h| !h.is_empty() && rec.file_hash == h);
             let bcls = if !fresh {
                 "warning"
             } else {

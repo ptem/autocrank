@@ -472,9 +472,35 @@ fn hash_excerpt_extras(
     }
 }
 
-/// True iff a check receipt matches BOTH the card's current mathematical Merkle hash
-/// (canonical or read-time `legacy_merkle_hash`) and the current on-disk hash of the check
-/// script (including transitive local Lean imports for `formal_proof` checks).
+/// Validate that a stored `CheckReceipt` matches the declared `CheckSpec` metadata (`kind`,
+/// `spec_hash` when present) and, for passing `formal_proof` checks, carries standard Lean axioms.
+pub fn is_check_receipt_valid_for_spec(spec: &CheckSpec, rec: &CheckReceipt) -> bool {
+    if rec.kind != spec.kind {
+        return false;
+    }
+    if let Some(ref sh) = rec.spec_hash
+        && sh != &spec.spec_hash()
+    {
+        return false;
+    }
+    if spec.kind == CheckKind::FormalProof && rec.passed {
+        let Some(ref axioms) = rec.lean_axioms else {
+            return false;
+        };
+        if !axioms
+            .iter()
+            .all(|a| matches!(a.as_str(), "propext" | "Classical.choice" | "Quot.sound"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// True iff a check receipt matches the card's current mathematical Merkle hash
+/// (canonical or read-time `legacy_merkle_hash`), the current on-disk hash of the check
+/// script (including transitive local Lean imports for `formal_proof` checks), and the
+/// declared `CheckSpec` metadata and Lean axiom invariants.
 pub fn is_check_receipt_current_for_state(
     thread: &ThreadData,
     spec: &CheckSpec,
@@ -482,6 +508,9 @@ pub fn is_check_receipt_current_for_state(
     st: &DerivedClaimState,
 ) -> bool {
     if !st.matches_receipt_hash(&rec.claim_hash) {
+        return false;
+    }
+    if !is_check_receipt_valid_for_spec(spec, rec) {
         return false;
     }
     let cur_file = crate::lean::compute_check_file_hash(&thread.ws_root, &thread.dir, spec);
@@ -516,47 +545,50 @@ pub fn restamp_legacy_receipts(
             let Some(ref old_legacy) = pre_st.legacy_merkle_hash else {
                 continue;
             };
-            let Some(ev) = td.evidence.get(c_id) else {
+            let Some(_ev) = td.evidence.get(c_id) else {
                 continue;
             };
-            let mut next_ev = ev.clone();
-            let mut changed = false;
             let canon = &post_st.merkle_hash;
+            let did_update = ws.update_evidence_strict_if_changed(t_slug, c_id, |next_ev| {
+                let mut changed = false;
 
-            for rec in next_ev.checks.values_mut() {
-                if &rec.claim_hash == old_legacy {
-                    rec.claim_hash = canon.clone();
-                    changed = true;
+                for rec in next_ev.checks.values_mut() {
+                    if &rec.claim_hash == old_legacy {
+                        rec.claim_hash = canon.clone();
+                        changed = true;
+                    }
                 }
-            }
-            let old_ref_finding_hash = next_ev.referee.as_ref().map(|r| r.finding_hash());
-            if let Some(ref mut r) = next_ev.referee
-                && &r.claim_hash == old_legacy
-            {
-                r.claim_hash = canon.clone();
-                changed = true;
-            }
-            for p in &mut next_ev.referee_passes {
-                if &p.claim_hash == old_legacy {
-                    p.claim_hash = canon.clone();
-                    changed = true;
-                }
-            }
-            let new_ref_finding_hash = next_ev.referee.as_ref().map(|r| r.finding_hash());
-            if let Some(ref mut h) = next_ev.human_signoff
-                && &h.claim_hash == old_legacy
-            {
-                h.claim_hash = canon.clone();
-                if let (Some(old_fh), Some(new_fh)) = (&old_ref_finding_hash, &new_ref_finding_hash)
-                    && h.waived_referee_gap_hash.as_deref() == Some(old_fh.as_str())
+                let old_ref_finding_hash = next_ev.referee.as_ref().map(|r| r.finding_hash());
+                if let Some(ref mut r) = next_ev.referee
+                    && &r.claim_hash == old_legacy
                 {
-                    h.waived_referee_gap_hash = Some(new_fh.clone());
+                    r.claim_hash = canon.clone();
+                    changed = true;
                 }
-                changed = true;
-            }
+                for p in &mut next_ev.referee_passes {
+                    if &p.claim_hash == old_legacy {
+                        p.claim_hash = canon.clone();
+                        changed = true;
+                    }
+                }
+                let new_ref_finding_hash = next_ev.referee.as_ref().map(|r| r.finding_hash());
+                if let Some(ref mut h) = next_ev.human_signoff
+                    && &h.claim_hash == old_legacy
+                {
+                    h.claim_hash = canon.clone();
+                    if let (Some(old_fh), Some(new_fh)) =
+                        (&old_ref_finding_hash, &new_ref_finding_hash)
+                        && h.waived_referee_gap_hash.as_deref() == Some(old_fh.as_str())
+                    {
+                        h.waived_referee_gap_hash = Some(new_fh.clone());
+                    }
+                    changed = true;
+                }
 
-            if changed {
-                ws.save_evidence(t_slug, c_id, &next_ev)?;
+                Ok((changed, changed))
+            })?;
+
+            if did_update {
                 updated_cards += 1;
             }
         }
@@ -626,6 +658,20 @@ fn collect_excerpt_taints(
             TaintEntry {
                 category: TaintCategory::HumanSignoff,
                 message: format!("modified after verify: {sid}#{ex_slug}"),
+                direct: true,
+                origin: None,
+                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+            },
+        );
+    } else if ws.library.has_missing_excerpt_receipt(sid, ex_slug) {
+        diagnostics.push(format!(
+            "library excerpt `{sid}#{ex_slug}` is marked verified without a receipt in `.evidence/_excerpts/` (re-verify or run `autocrank migrate-hashes` in an interactive terminal)"
+        ));
+        push_taint_entry(
+            taint_entries,
+            TaintEntry {
+                category: TaintCategory::HumanSignoff,
+                message: format!("missing receipt: {sid}#{ex_slug}"),
                 direct: true,
                 origin: None,
                 excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
@@ -713,6 +759,13 @@ fn flagged_reason_and_tone(
         .any(|t| t.category == TaintCategory::SuspectSource)
     {
         return ("suspect source", BadgeTone::Error);
+    }
+    if taint_entries.iter().any(|t| {
+        t.category == TaintCategory::Structural
+            && t.direct
+            && t.message.starts_with("corrupt evidence receipt:")
+    }) {
+        return ("corrupt receipt", BadgeTone::Error);
     }
     if taint_entries.iter().any(|t| {
         t.category == TaintCategory::Structural
@@ -839,6 +892,23 @@ fn derive_card(
             TaintEntry {
                 category: TaintCategory::Structural,
                 message: "statement lock broken".into(),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            },
+        );
+    }
+
+    if let Some(ev_err) = thread.invalid_evidence.get(&key.card) {
+        diagnostics.push(format!(
+            "corrupt evidence receipt `.evidence/{}/{}.json`: {ev_err}",
+            key.thread, key.card
+        ));
+        push_taint_entry(
+            &mut taint_entries,
+            TaintEntry {
+                category: TaintCategory::Structural,
+                message: format!("corrupt evidence receipt: {ev_err}"),
                 direct: true,
                 origin: None,
                 excerpt_ref: None,
@@ -1142,10 +1212,34 @@ fn derive_card(
     let mut has_failed_check = false;
 
     let cur_check_hashes = current_check_file_hashes(thread, claim);
+    let mut seen_check_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut duplicate_check_ids: BTreeSet<&str> = BTreeSet::new();
+    for ch in &claim.frontmatter.checks {
+        if !seen_check_ids.insert(ch.id.as_str()) {
+            duplicate_check_ids.insert(ch.id.as_str());
+        }
+    }
+    for dup_id in &duplicate_check_ids {
+        diagnostics.push(format!("duplicate check id `{dup_id}`"));
+        push_taint_entry(
+            &mut taint_entries,
+            TaintEntry {
+                category: TaintCategory::Structural,
+                message: format!("duplicate check id `{dup_id}`"),
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            },
+        );
+    }
     if let Some(ev) = ev {
         for ch in &claim.frontmatter.checks {
+            if duplicate_check_ids.contains(ch.id.as_str()) {
+                continue;
+            }
             if let Some(rec) = ev.checks.get(&ch.id)
                 && matches_receipt(&rec.claim_hash)
+                && is_check_receipt_valid_for_spec(ch, rec)
                 && cur_check_hashes
                     .get(&ch.id)
                     .filter(|h| h.as_str() != "MISSING_FILE")
@@ -1290,8 +1384,6 @@ fn derive_card(
                 || (referee_current && referee.is_some_and(|r| r.verdict == RefereeVerdict::Fail))
             {
                 EpistemicState::Falsified
-            } else if human_stale || referee_stale {
-                EpistemicState::Stale
             } else if human_current {
                 EpistemicState::HumanVerified
             } else if has_passed_formal
@@ -1308,6 +1400,8 @@ fn derive_card(
             } else if referee_current && referee.is_some_and(|r| r.verdict == RefereeVerdict::Pass)
             {
                 EpistemicState::RefereedPass
+            } else if human_stale || referee_stale {
+                EpistemicState::Stale
             } else if has_passed_falsification || has_passed_formal {
                 EpistemicState::NeedsReferee
             } else {
@@ -1400,6 +1494,14 @@ fn derive_card(
             }
         }
     };
+
+    if thread.invalid_evidence.contains_key(&key.card) {
+        tone = BadgeTone::Error;
+        is_clean_green = false;
+        if !label.contains("corrupt receipt") {
+            label = format!("{label} (corrupt receipt)");
+        }
+    }
 
     if statement_lock_broken
         && !matches!(
@@ -2148,6 +2250,15 @@ pub fn check_card_cookable(
             doc.frontmatter.kind
         ));
     }
+    if ws
+        .threads
+        .get(thread)
+        .is_some_and(|td| td.invalid_evidence.contains_key(card))
+    {
+        return Err(format!(
+            "Card `{thread}/{card}` has a corrupt `.evidence/` receipt; repair or inspect it before cooking"
+        ));
+    }
     if st.statement_lock_broken {
         return Err(format!(
             "Card `{thread}/{card}` has a broken statement lock; revert or unlock before cooking"
@@ -2615,6 +2726,7 @@ mod tests {
                         lean_axioms: None,
                         lean_signature: None,
                         lean_import_hashes: BTreeMap::new(),
+                        spec_hash: None,
                     },
                 )]),
                 referee: Some(RefereeRecord {
@@ -3079,6 +3191,7 @@ mod tests {
                 lean_axioms: Some(vec![]),
                 lean_signature: Some("fake : True".into()),
                 lean_import_hashes: BTreeMap::new(),
+                spec_hash: None,
             },
         );
         ws1.save_evidence(
@@ -3683,6 +3796,7 @@ mod tests {
                 lean_axioms: None,
                 lean_signature: None,
                 lean_import_hashes: BTreeMap::new(),
+                spec_hash: None,
             },
         );
         ws0.save_evidence("t1", "standalone", &st_ev).unwrap();
@@ -4131,5 +4245,370 @@ mod tests {
             (3, 7, true),
             "parked citer with receipt must count in source_citation_blast_radius"
         );
+    }
+
+    #[test]
+    fn corrupt_evidence_fails_closed_in_evaluation_cookability_and_strict_writes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "corrupt-ev", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+
+        let ev_path = root.join(".evidence/t1/c1.json");
+        fs::create_dir_all(ev_path.parent().unwrap()).unwrap();
+        let bad_bytes = "{ \"locked_statement_hash\": CORRUPT_JSON ";
+        fs::write(&ev_path, bad_bytes).unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        assert!(ws.threads["t1"].invalid_evidence.contains_key("c1"));
+
+        let eval = evaluate_workspace(&ws);
+        let st = eval.card("t1", "c1").unwrap();
+        assert!(!st.is_clean_green);
+        assert_eq!(st.tone, BadgeTone::Error);
+        assert!(
+            st.label.contains("corrupt receipt"),
+            "expected corrupt receipt badge, got `{}`",
+            st.label
+        );
+        assert!(
+            st.taints
+                .iter()
+                .any(|t| t.starts_with("corrupt evidence receipt:")),
+            "expected corrupt evidence taint, got {:?}",
+            st.taints
+        );
+        assert!(check_card_cookable(&ws, &eval, "t1", "c1").is_err());
+
+        // Strict write paths must refuse to overwrite corrupt JSON on disk.
+        assert!(crate::workspace::lock_card_statement(&ws, "t1", "c1", false).is_err());
+        assert!(
+            crate::referee::record_manual_referee_pass(
+                &ws,
+                "t1",
+                "c1",
+                RefereeVerdict::Pass,
+                "manual".into(),
+                "ok".into(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(&ev_path).unwrap(),
+            bad_bytes,
+            "corrupt evidence bytes must remain untouched on disk"
+        );
+    }
+
+    #[test]
+    fn current_receipts_take_precedence_over_stale_records() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "stale-prec", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let h_cur = eval0.card("t1", "c1").unwrap().merkle_hash.clone();
+        let h_old = "0000000000000000000000000000000000000000000000000000000000000000".to_string();
+
+        let mk_ref = |verdict: RefereeVerdict, hash: &str| RefereeRecord {
+            verdict,
+            claim_hash: hash.into(),
+            reviewer: "ref".into(),
+            driver: Some("d".into()),
+            model: None,
+            model_family: None,
+            effort: None,
+            recorded_at: Utc::now(),
+            notes: "note".into(),
+            check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
+        };
+        let mk_human = |hash: &str| HumanSignoff {
+            claim_hash: hash.into(),
+            note: "checked".into(),
+            signed_at: Utc::now(),
+            signed_by: None,
+            had_override_warnings: Vec::new(),
+            waived_referee_gap_hash: None,
+        };
+
+        // 1. Stale human_signoff + current referee PASS -> RefereedPass (human_stale stays true)
+        ws0.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                human_signoff: Some(mk_human(&h_old)),
+                referee: Some(mk_ref(RefereeVerdict::Pass, &h_cur)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ws1 = Workspace::load(root).unwrap();
+        let eval1 = evaluate_workspace(&ws1);
+        let st1 = eval1.card("t1", "c1").unwrap();
+        assert_eq!(st1.state, EpistemicState::RefereedPass);
+        assert!(st1.human_stale);
+
+        // 2. Stale human_signoff + current referee GAP -> RefereeGap
+        ws0.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                human_signoff: Some(mk_human(&h_old)),
+                referee: Some(mk_ref(RefereeVerdict::Gap, &h_cur)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let st2 = evaluate_workspace(&ws2).card("t1", "c1").unwrap().clone();
+        assert_eq!(st2.state, EpistemicState::RefereeGap);
+
+        // 3. Stale human_signoff + current referee ABSTAIN -> RefereeAbstain
+        ws0.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                human_signoff: Some(mk_human(&h_old)),
+                referee: Some(mk_ref(RefereeVerdict::Abstain, &h_cur)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ws3 = Workspace::load(root).unwrap();
+        let st3 = evaluate_workspace(&ws3).card("t1", "c1").unwrap().clone();
+        assert_eq!(st3.state, EpistemicState::RefereeAbstain);
+
+        // 4. Stale referee + current human_signoff -> HumanVerified
+        ws0.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                human_signoff: Some(mk_human(&h_cur)),
+                referee: Some(mk_ref(RefereeVerdict::Pass, &h_old)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ws4 = Workspace::load(root).unwrap();
+        let st4 = evaluate_workspace(&ws4).card("t1", "c1").unwrap().clone();
+        assert_eq!(st4.state, EpistemicState::HumanVerified);
+        assert!(st4.referee_stale);
+
+        // 5. Stale human_signoff + passing check only (no current referee) -> Stale
+        let mut checks = BTreeMap::new();
+        checks.insert(
+            "chk".into(),
+            CheckReceipt {
+                check_id: "chk".into(),
+                kind: CheckKind::Falsification,
+                claim_hash: h_cur.clone(),
+                file_hash: "f".into(),
+                passed: true,
+                exit_code: 0,
+                duration_ms: 1,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                lean_axioms: None,
+                lean_signature: None,
+                ran_at: Utc::now(),
+                lean_import_hashes: BTreeMap::new(),
+                spec_hash: None,
+            },
+        );
+        ws0.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                human_signoff: Some(mk_human(&h_old)),
+                checks,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ws5 = Workspace::load(root).unwrap();
+        let st5 = evaluate_workspace(&ws5).card("t1", "c1").unwrap().clone();
+        assert_eq!(st5.state, EpistemicState::Stale);
+    }
+
+    #[test]
+    fn check_receipt_validation_blocks_kind_forgery_spec_drift_and_duplicate_ids() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "chk-bind", "t1", VerificationMode::Formal).unwrap();
+        fs::create_dir_all(root.join("threads/t1/formal")).unwrap();
+        fs::write(
+            root.join("threads/t1/formal/Thm.lean"),
+            "theorem Thm.main : True := trivial\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            r#"+++
+title = "Formal Claim"
+
+[[checks]]
+id = "lean_thm"
+kind = "formal_proof"
+path = "formal/Thm.lean"
+target = "Thm.main"
++++
+
+## Statement
+
+True holds.
+
+## Proof
+
+Formal.
+"#,
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let h0 = eval0.card("t1", "c1").unwrap().merkle_hash.clone();
+        let spec0 = ws0.threads["t1"].claims["c1"].frontmatter.checks[0].clone();
+        let fhash =
+            crate::lean::compute_check_file_hash(root, &ws0.threads["t1"].dir, &spec0).unwrap();
+
+        // 1. A passing Sanity receipt sharing check_id/file_hash MUST NOT forge FormalProved!
+        let mut checks = BTreeMap::new();
+        checks.insert(
+            "lean_thm".into(),
+            CheckReceipt {
+                check_id: "lean_thm".into(),
+                kind: CheckKind::Sanity,
+                claim_hash: h0.clone(),
+                file_hash: fhash.clone(),
+                passed: true,
+                exit_code: 0,
+                duration_ms: 1,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                lean_axioms: None,
+                lean_signature: None,
+                ran_at: Utc::now(),
+                lean_import_hashes: BTreeMap::new(),
+                spec_hash: None,
+            },
+        );
+        ws0.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                checks,
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Pass,
+                    claim_hash: h0.clone(),
+                    reviewer: "ref".into(),
+                    driver: Some("d".into()),
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    recorded_at: Utc::now(),
+                    notes: "ok".into(),
+                    check_file_hashes: BTreeMap::new(),
+                    unanchored_quote: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ws1 = Workspace::load(root).unwrap();
+        let st1 = evaluate_workspace(&ws1).card("t1", "c1").unwrap().clone();
+        assert!(!st1.has_passed_formal);
+        assert_ne!(st1.state, EpistemicState::FormalProved);
+
+        // 2. A FormalProof receipt with matching spec_hash + standard axioms passes; changing target stales it!
+        let mut checks_ok = BTreeMap::new();
+        checks_ok.insert(
+            "lean_thm".into(),
+            CheckReceipt {
+                check_id: "lean_thm".into(),
+                kind: CheckKind::FormalProof,
+                claim_hash: h0.clone(),
+                file_hash: fhash,
+                passed: true,
+                exit_code: 0,
+                duration_ms: 1,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                lean_axioms: Some(vec!["propext".into()]),
+                lean_signature: Some("@Thm.main : True".into()),
+                ran_at: Utc::now(),
+                lean_import_hashes: BTreeMap::new(),
+                spec_hash: Some(spec0.spec_hash()),
+            },
+        );
+        ws0.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                checks: checks_ok,
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Pass,
+                    claim_hash: h0,
+                    reviewer: "ref".into(),
+                    driver: Some("d".into()),
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    recorded_at: Utc::now(),
+                    notes: "ok".into(),
+                    check_file_hashes: BTreeMap::new(),
+                    unanchored_quote: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let st2 = evaluate_workspace(&ws2).card("t1", "c1").unwrap().clone();
+        assert!(st2.has_passed_formal);
+        assert_eq!(st2.state, EpistemicState::FormalProved);
+
+        // Changing `fresh_checker = true` changes `spec_hash` and stales the receipt.
+        let mut modified_spec = spec0.clone();
+        modified_spec.fresh_checker = true;
+        assert!(!is_check_receipt_valid_for_spec(
+            &modified_spec,
+            &ws2.threads["t1"].evidence["c1"].checks["lean_thm"]
+        ));
+
+        // 3. Duplicate check IDs taint the card and never credit passing formal_proof.
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            r#"+++
+title = "Formal Claim"
+
+[[checks]]
+id = "lean_thm"
+kind = "formal_proof"
+path = "formal/Thm.lean"
+target = "Thm.main"
+
+[[checks]]
+id = "lean_thm"
+kind = "sanity"
+path = "formal/Thm.lean"
++++
+
+## Statement
+
+True holds.
+
+## Proof
+
+Formal.
+"#,
+        )
+        .unwrap();
+        let ws3 = Workspace::load(root).unwrap();
+        let st3 = evaluate_workspace(&ws3).card("t1", "c1").unwrap().clone();
+        assert!(!st3.is_clean_green);
+        assert!(!st3.has_passed_formal);
+        assert!(st3.taints.iter().any(|t| t.contains("duplicate check id")));
     }
 }

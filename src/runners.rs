@@ -47,10 +47,25 @@ fn is_lake_binary(bin: &str) -> bool {
         .is_some_and(|n| n == "lake" || n == "lake.exe")
 }
 
-/// Verify that a Lake `module` name (e.g. `Kott5.Lemma8`) matches the tail path of `check_path`
-/// (e.g. `.../Kott5/Lemma8.lean`) so a card cannot bind `path = "formal/Clean.lean"` while checking
-/// an unrelated `module = "Evil"`.
-fn module_matches_check_path(module: &str, check_path: &Path) -> bool {
+/// Extract `(exec_bin, prefix_args_ending_with_lake)` when `cmd_parts` invokes `lake` directly
+/// (`["lake", "env", "lean"]`) or through a shell wrapper (`nix develop --command lake ...`,
+/// `direnv exec . lake ...`, `elan run stable lake ...`).
+fn split_lake_command_prefix(cmd_parts: &[String]) -> Option<(&str, Vec<&str>)> {
+    let lake_idx = cmd_parts.iter().position(|p| is_lake_binary(p))?;
+    let bin = cmd_parts.first()?.as_str();
+    let prefix_args: Vec<&str> = cmd_parts[1..=lake_idx].iter().map(String::as_str).collect();
+    Some((bin, prefix_args))
+}
+
+/// Verify that a Lake `module` name (e.g. `Kott5.Lemma8`) maps directly to `check_path`
+/// under the Lake project's configured source roots (when a lakefile exists) or `workdir`,
+/// so a card cannot bind `path = "formal/Clean.lean"` while compiling an unrelated `module`.
+fn module_matches_check_path(
+    ws_root: &Path,
+    thread_dir: &Path,
+    module: &str,
+    check_path: &Path,
+) -> bool {
     let mod_segs: Vec<&str> = module.split('.').collect();
     if mod_segs.is_empty() {
         return false;
@@ -75,7 +90,31 @@ fn module_matches_check_path(module: &str, check_path: &Path) -> bool {
             return false;
         }
     }
-    true
+
+    let mut mod_rel = PathBuf::new();
+    for (i, seg) in mod_segs.iter().enumerate() {
+        if i + 1 == mod_segs.len() {
+            mod_rel.push(format!("{seg}.lean"));
+        } else {
+            mod_rel.push(seg);
+        }
+    }
+    let Ok(check_canon) = check_path.canonicalize() else {
+        return false;
+    };
+    let workdir = resolve_lean_workdir(ws_root, thread_dir, check_path);
+    let has_lakefile =
+        workdir.join("lakefile.toml").is_file() || workdir.join("lakefile.lean").is_file();
+    if has_lakefile {
+        let roots = crate::lean::lake_source_roots_for_workdir(ws_root, &workdir);
+        roots
+            .iter()
+            .any(|r| r.join(&mod_rel).canonicalize().ok().as_ref() == Some(&check_canon))
+    } else {
+        workdir
+            .canonicalize()
+            .is_ok_and(|w| check_canon.starts_with(&w))
+    }
 }
 
 fn strip_toml_comments(src: &str) -> String {
@@ -281,12 +320,13 @@ fn slice_lean_sentinel_regions<'a>(
 }
 
 /// Parse Lean 4 `#print axioms <Target>` output for the specific `target` declaration
-/// and verify every axiom is standard. Scans from the bottom and requires the line to start with
-/// `'<target>'` so earlier output or forged substrings cannot shadow a `sorryAx` on `target`.
+/// and verify every axiom is standard. Scans from the bottom and accumulates wrapped multi-line
+/// `[a, b, ...]` lists until the closing `]`, failing closed on truncated or empty lists.
 pub fn parse_and_validate_lean_axioms(stdout: &str, target: &str) -> Result<(Vec<String>, bool)> {
     let quoted_target = format!("'{target}'");
-    for line in stdout.lines().rev() {
-        let trimmed = line.trim();
+    let lines: Vec<&str> = stdout.lines().collect();
+    for idx in (0..lines.len()).rev() {
+        let trimmed = lines[idx].trim();
         let Some(after_target) = trimmed.strip_prefix(&quoted_target) else {
             continue;
         };
@@ -295,12 +335,32 @@ pub fn parse_and_validate_lean_axioms(stdout: &str, target: &str) -> Result<(Vec
             return Ok((vec![], true));
         }
         if let Some(rest) = rest_trimmed.strip_prefix("depends on axioms:") {
-            let inner = rest.trim().trim_start_matches('[').trim_end_matches(']');
+            let mut buf = rest.trim().to_string();
+            let mut next_idx = idx + 1;
+            while !buf.contains(']') && next_idx < lines.len() {
+                let cont = lines[next_idx].trim();
+                if cont.is_empty() {
+                    break;
+                }
+                buf.push(' ');
+                buf.push_str(cont);
+                next_idx += 1;
+            }
+            let Some(open) = buf.find('[') else {
+                bail!("malformed `#print axioms` output for `{target}`: missing opening `[`");
+            };
+            let Some(close_rel) = buf[open + 1..].find(']') else {
+                bail!("truncated `#print axioms` output for `{target}`: missing closing `]`");
+            };
+            let inner = &buf[open + 1..open + 1 + close_rel];
             let axioms: Vec<String> = inner
                 .split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            if axioms.is_empty() {
+                bail!("empty axiom list in `#print axioms` output for `{target}`");
+            }
             let valid = axioms
                 .iter()
                 .all(|a| ALLOWED_LEAN_AXIOMS.contains(&a.as_str()));
@@ -369,11 +429,18 @@ pub async fn execute_bound_check(
         .claims
         .get(claim_id)
         .ok_or_else(|| anyhow!("unknown claim `{thread_slug}/{claim_id}`"))?;
-    let spec = claim
+    let matching_specs: Vec<&CheckSpec> = claim
         .frontmatter
         .checks
         .iter()
-        .find(|c| c.id == check_id)
+        .filter(|c| c.id == check_id)
+        .collect();
+    if matching_specs.len() > 1 {
+        bail!("duplicate check id `{check_id}` declared on `{thread_slug}/{claim_id}`");
+    }
+    let spec = matching_specs
+        .first()
+        .copied()
         .ok_or_else(|| anyhow!("unknown check `{check_id}` on `{thread_slug}/{claim_id}`"))?;
 
     let eval = evaluate_workspace(ws);
@@ -437,6 +504,7 @@ pub async fn execute_bound_check(
         lean_axioms,
         lean_signature: lean_sig,
         lean_import_hashes,
+        spec_hash: Some(spec.spec_hash()),
     })
 }
 
@@ -446,6 +514,18 @@ pub async fn run_bound_check(
     thread_slug: &str,
     claim_id: &str,
     check_id: &str,
+) -> Result<CheckReceipt> {
+    run_bound_check_with_lock(ws, thread_slug, claim_id, check_id, None).await
+}
+
+/// Like `run_bound_check`, acquiring `evidence_lock` ONLY around the fast `.evidence/`
+/// read-modify-write so unbounded Python/Lean/Sage subprocesses never starve concurrent writers.
+pub async fn run_bound_check_with_lock(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: &str,
+    check_id: &str,
+    evidence_lock: Option<&tokio::sync::Mutex<()>>,
 ) -> Result<CheckReceipt> {
     let (card_kind, statement_hash) = ws
         .threads
@@ -469,11 +549,16 @@ pub async fn run_bound_check(
         None
     };
 
-    // Re-read fresh evidence from disk so running multiple bound checks on the same claim
-    // sequentially on one Workspace handle never clobbers earlier check receipts.
-    let mut ev = ws.load_evidence(thread_slug, claim_id);
-    ev.record_check_receipt(receipt.clone(), card_kind, statement_hash, git_sha);
-    ws.save_evidence(thread_slug, claim_id, &ev)?;
+    let _ev_guard = match evidence_lock {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
+    // Strictly re-read fresh evidence from disk so running multiple bound checks on the same claim
+    // sequentially on one Workspace handle never clobbers earlier check receipts or corrupt JSON.
+    ws.update_evidence_strict(thread_slug, claim_id, |ev| {
+        ev.record_check_receipt(receipt.clone(), card_kind, statement_hash, git_sha);
+        Ok(())
+    })?;
     Ok(receipt)
 }
 
@@ -497,13 +582,13 @@ async fn run_lean_formal_check(
     validate_lean_ident(target, "target")?;
     if let Some(ref module) = spec.module {
         validate_lean_ident(module, "module")?;
-        if !module_matches_check_path(module, check_path) {
+        if !module_matches_check_path(&ws.root, &thread.dir, module, check_path) {
             return Ok((
                 false,
                 6,
                 String::new(),
                 format!(
-                    "[autocrank] formal_proof check `{}` has `module = \"{module}\"` which does not match bound `path = \"{}\"` (expected path ending in `{}.lean`)",
+                    "[autocrank] formal_proof check `{}` has `module = \"{module}\"` which does not match bound `path = \"{}\"` under Lake source roots (expected `{}.lean`)",
                     spec.id,
                     spec.path,
                     module.replace('.', "/")
@@ -549,29 +634,48 @@ async fn run_lean_formal_check(
         "#eval _root_.IO.println \"{sig_sentinel}\"\n#check @{target}\n#eval _root_.IO.println \"{ax_sentinel}\"\n#print axioms {target}\n"
     );
 
-    // Build verification snippet. When `module` is set in a Lake project, run `<lake> build <module>`
+    // Build verification snippet. When `module` is set in a Lake project, run `<prefix> lake build <module>`
     // first so `lake env lean --stdin` never imports a stale `.olean` from disk.
+    let lake_prefix = split_lake_command_prefix(&cmd_parts);
     let snippet = if let Some(ref module) = spec.module {
-        if is_lake_binary(bin) {
-            let build_out = Command::new(bin)
-                .args(["build", module])
-                .current_dir(&workdir)
-                .output()
-                .await
-                .with_context(|| format!("failed to run `{bin} build {module}`"))?;
-            if !build_out.status.success() {
-                return Ok((
-                    false,
-                    build_out.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&build_out.stdout).to_string(),
-                    format!(
-                        "[autocrank] `{bin} build {module}` failed:\n{}",
-                        String::from_utf8_lossy(&build_out.stderr)
-                    ),
-                    None,
-                    None,
-                ));
-            }
+        let Some((lake_bin, ref lake_prefix_args)) = lake_prefix else {
+            return Ok((
+                false,
+                6,
+                String::new(),
+                format!(
+                    "[autocrank] formal_proof check `{}` specifies `module = \"{module}\"`, which requires a `lake` runner (directly or via `nix`/`direnv`/`elan`), got `{}`",
+                    spec.id,
+                    cmd_parts.join(" ")
+                ),
+                None,
+                None,
+            ));
+        };
+        let build_out = Command::new(lake_bin)
+            .args(lake_prefix_args)
+            .args(["build", module])
+            .current_dir(&workdir)
+            .output()
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to run `{lake_bin} {} build {module}`",
+                    lake_prefix_args.join(" ")
+                )
+            })?;
+        if !build_out.status.success() {
+            return Ok((
+                false,
+                build_out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&build_out.stdout).to_string(),
+                format!(
+                    "[autocrank] `lake build {module}` failed:\n{}",
+                    String::from_utf8_lossy(&build_out.stderr)
+                ),
+                None,
+                None,
+            ));
         }
         format!("import {module}\n{trailer}")
     } else {
@@ -589,10 +693,18 @@ async fn run_lean_formal_check(
         .spawn()
         .with_context(|| format!("failed to spawn Lean runner `{bin}`"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(snippet.as_bytes()).await?;
-    }
-    let output = child.wait_with_output().await?;
+    // Write stdin concurrently while draining stdout/stderr so >64 KiB standalone Lean files
+    // cannot pipe-deadlock and early child exits still surface stderr instead of `BrokenPipe`.
+    let stdin_opt = child.stdin.take();
+    let snippet_bytes = snippet.into_bytes();
+    let write_fut = async move {
+        if let Some(mut stdin) = stdin_opt {
+            let _ = stdin.write_all(&snippet_bytes).await;
+            let _ = stdin.shutdown().await;
+        }
+    };
+    let (_, wait_res) = tokio::join!(write_fut, child.wait_with_output());
+    let output = wait_res?;
     let code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -651,8 +763,10 @@ async fn run_lean_formal_check(
                 sig,
             ));
         };
-        let (lc_bin, lc_args): (&str, Vec<&str>) = if is_lake_binary(bin) {
-            (bin, vec!["env", "leanchecker", "--fresh", module.as_str()])
+        let (lc_bin, lc_args): (&str, Vec<&str>) = if let Some((lb, ref pref)) = lake_prefix {
+            let mut a = pref.clone();
+            a.extend(["env", "leanchecker", "--fresh", module.as_str()]);
+            (lb, a)
         } else {
             ("leanchecker", vec!["--fresh", module.as_str()])
         };
@@ -871,15 +985,72 @@ mod tests {
         assert!(validate_lean_ident("Main..Sub", "module").is_err());
         assert!(validate_lean_ident("1Bad", "target").is_err());
 
-        // 2. Module-to-path consistency rejects decoupled path vs module
+        // 2. Module-to-path consistency rejects decoupled path vs module (including decoy paths outside lakefile srcDir)
+        let mod_dir = tempfile::tempdir().unwrap();
+        let mod_root = mod_dir.path();
+        let mod_thread = mod_root.join("threads/t1");
+        std::fs::create_dir_all(mod_thread.join("formal/src/Kott5")).unwrap();
+        std::fs::create_dir_all(mod_thread.join("formal/decoy/Kott5")).unwrap();
+        std::fs::write(
+            mod_thread.join("formal/lakefile.toml"),
+            "name = \"proj\"\nsrcDir = \"src\"\n[[lean_lib]]\nname = \"Kott5\"\n",
+        )
+        .unwrap();
+        let real_mod = mod_thread.join("formal/src/Kott5/Lemma8.lean");
+        let decoy_mod = mod_thread.join("formal/decoy/Kott5/Lemma8.lean");
+        let clean_mod = mod_thread.join("formal/src/Clean.lean");
+        std::fs::write(&real_mod, "theorem x : True := trivial\n").unwrap();
+        std::fs::write(&decoy_mod, "theorem x : True := trivial\n").unwrap();
+        std::fs::write(&clean_mod, "theorem x : True := trivial\n").unwrap();
+
         assert!(module_matches_check_path(
+            mod_root,
+            &mod_thread,
             "Kott5.Lemma8",
-            Path::new("threads/t1/formal/Kott5/Lemma8.lean")
+            &real_mod,
         ));
+        assert!(
+            !module_matches_check_path(mod_root, &mod_thread, "Kott5.Lemma8", &decoy_mod),
+            "decoy path outside lakefile srcDir must not match Lake module"
+        );
         assert!(!module_matches_check_path(
+            mod_root,
+            &mod_thread,
             "Evil",
-            Path::new("threads/t1/formal/Clean.lean")
+            &clean_mod,
         ));
+
+        // 2b. Wrapped lake runner detection + multiline #print axioms parsing
+        let nix_cmd: Vec<String> = ["nix", "develop", "--command", "lake", "env", "lean"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (lb, pref) = split_lake_command_prefix(&nix_cmd).unwrap();
+        assert_eq!(lb, "nix");
+        assert_eq!(pref, vec!["develop", "--command", "lake"]);
+        let bare_lean: Vec<String> = vec!["lean".into()];
+        assert!(split_lake_command_prefix(&bare_lean).is_none());
+
+        let wrapped_sorry = "'VeryLongNamespace.Submodule.my_theorem_with_very_long_name' depends on axioms:\n  [propext,\n   sorryAx,\n   Classical.choice]\n";
+        let (axs_s, ok_s) = parse_and_validate_lean_axioms(
+            wrapped_sorry,
+            "VeryLongNamespace.Submodule.my_theorem_with_very_long_name",
+        )
+        .unwrap();
+        assert!(!ok_s, "multiline sorryAx must fail validation");
+        assert!(axs_s.contains(&"sorryAx".to_string()));
+
+        let wrapped_ok = "'VeryLongNamespace.Submodule.clean_thm' depends on axioms:\n  [propext,\n   Classical.choice,\n   Quot.sound]\n";
+        let (axs_ok, ok_ok) =
+            parse_and_validate_lean_axioms(wrapped_ok, "VeryLongNamespace.Submodule.clean_thm")
+                .unwrap();
+        assert!(ok_ok);
+        assert_eq!(axs_ok.len(), 3);
+
+        let truncated = "'Foo.bar' depends on axioms: [propext,\n";
+        assert!(parse_and_validate_lean_axioms(truncated, "Foo.bar").is_err());
+        let empty_list = "'Foo.bar' depends on axioms: []\n";
+        assert!(parse_and_validate_lean_axioms(empty_list, "Foo.bar").is_err());
 
         // 3. Dual sentinels defeat forged `#check` signature AND forged `#print axioms`
         let dir = tempfile::tempdir().unwrap();

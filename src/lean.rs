@@ -349,8 +349,32 @@ pub fn parse_lean_imports(src: &str) -> Vec<String> {
     out
 }
 
-/// Resolve the Lake project working directory for a `.lean` check (matching `runners.rs`).
+/// Resolve the Lake project working directory for a `.lean` check (matching `runners.rs`),
+/// walking ancestors from `check_path.parent()` up to `ws_root` so nested `formal/lakefile.toml`
+/// projects are detected alongside thread-root and workspace-root Lake projects.
 pub fn resolve_lean_workdir(ws_root: &Path, thread_dir: &Path, check_path: &Path) -> PathBuf {
+    let ws_canon = ws_root.canonicalize().ok();
+    let mut cur = check_path.parent().map(Path::to_path_buf);
+    while let Some(dir) = cur {
+        let within_ws = match (&ws_canon, dir.canonicalize().ok()) {
+            (Some(w), Some(d)) => d.starts_with(w),
+            _ => dir.starts_with(ws_root),
+        };
+        if !within_ws {
+            break;
+        }
+        if dir.join("lakefile.lean").is_file() || dir.join("lakefile.toml").is_file() {
+            return dir;
+        }
+        if ws_canon
+            .as_ref()
+            .is_some_and(|w| dir.canonicalize().ok().as_ref() == Some(w))
+            || dir == ws_root
+        {
+            break;
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
     if thread_dir.join("lakefile.lean").is_file() || thread_dir.join("lakefile.toml").is_file() {
         thread_dir.to_path_buf()
     } else if ws_root.join("lakefile.lean").is_file() || ws_root.join("lakefile.toml").is_file() {
@@ -457,6 +481,34 @@ fn module_derived_root(check_path: &Path, module: Option<&str>) -> Option<PathBu
         cur = cur.parent()?;
     }
     Some(cur.to_path_buf())
+}
+
+/// Canonicalized Lake source roots configured by `lakefile.toml` / `lakefile.lean` (plus `workdir`)
+/// confined inside `ws_root`, without `module_derived_root` fallback.
+pub(crate) fn lake_source_roots_for_workdir(ws_root: &Path, workdir: &Path) -> Vec<PathBuf> {
+    let Ok(ws_canon) = ws_root.canonicalize() else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let toml_txt = fs::read_to_string(workdir.join("lakefile.toml")).ok();
+    let lean_txt = fs::read_to_string(workdir.join("lakefile.lean")).ok();
+    for rel in parse_lakefile_src_dirs_from_texts(toml_txt.as_deref(), lean_txt.as_deref()) {
+        candidates.push(workdir.join(rel));
+    }
+    candidates.push(workdir.to_path_buf());
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for cand in candidates {
+        if let Ok(c) = cand.canonicalize()
+            && c.is_dir()
+            && c.starts_with(&ws_canon)
+            && seen.insert(c.clone())
+        {
+            roots.push(c);
+        }
+    }
+    roots
 }
 
 fn resolve_lean_source_roots(

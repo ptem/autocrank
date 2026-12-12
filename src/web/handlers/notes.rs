@@ -1,5 +1,5 @@
 use crate::drivers::load_drivers;
-use crate::manuscript::verify_manuscript;
+use crate::manuscript::verify_manuscript_with_lock;
 use crate::markdown::escape_html;
 use crate::merkle::evaluate_workspace;
 use crate::runners::compile_pdf;
@@ -206,7 +206,6 @@ pub async fn verify_manuscript_handler(
     let jid_bg = job_id.clone();
 
     tokio::spawn(async move {
-        let _guard = state_bg.evidence_lock.lock().await;
         append_job_line(
             &state_bg,
             &jid_bg,
@@ -217,7 +216,7 @@ pub async fn verify_manuscript_handler(
         match Workspace::load(&state_bg.root) {
             Ok(ws) => {
                 let eff = crate::settings::load_effective_settings(&ws);
-                match verify_manuscript(
+                match verify_manuscript_with_lock(
                     &ws,
                     &thread_bg,
                     &rel_bg,
@@ -225,6 +224,7 @@ pub async fn verify_manuscript_handler(
                     None,
                     eff.default_referee_effort,
                     false,
+                    Some(&state_bg.evidence_lock),
                 )
                 .await
                 {

@@ -62,43 +62,13 @@ pub async fn start_swarm_handler(
         return e.into_response();
     }
 
-    let (def_dev_effort, def_ref_effort, mut allow_unattended_workers) =
-        match crate::workspace::Workspace::load(&state.root) {
-            Ok(ws) => {
-                let eff = crate::settings::load_effective_settings(&ws);
-                (
-                    eff.default_dev_effort,
-                    eff.default_referee_effort,
-                    eff.allow_unattended_workers,
-                )
-            }
-            Err(_) => (EffortLevel::High, EffortLevel::High, false),
-        };
-    if !allow_unattended_workers && req.allow_unattended {
-        if let Err(e) = crate::settings::grant_repo_unattended_workers(&state.root) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(
-                    serde_json::json!({ "error": format!("failed saving worker consent: {e:#}") }),
-                ),
-            )
-                .into_response();
+    let (def_dev_effort, def_ref_effort) = match crate::workspace::Workspace::load(&state.root) {
+        Ok(ws) => {
+            let eff = crate::settings::load_effective_settings(&ws);
+            (eff.default_dev_effort, eff.default_referee_effort)
         }
-        allow_unattended_workers = true;
-    }
-    if !allow_unattended_workers
-        && let Ok(drivers_cfg) = load_drivers(&state.root)
-        && let Some(dev_cfg) = drivers_cfg.drivers.get(&req.dev_driver)
-        && let Some(flag_desc) = crate::drivers::dev_driver_unattended_flag_description(dev_cfg)
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": format!("Unattended worker permissions have not been granted for this workspace (`{flag_desc}`). Check the consent box in the Cook dialog or enable it in Settings.")
-            })),
-        )
-            .into_response();
-    }
+        Err(_) => (EffortLevel::High, EffortLevel::High),
+    };
     let dev_effort = req
         .dev_effort
         .as_deref()
@@ -174,7 +144,13 @@ pub async fn start_swarm_handler(
 
     match state
         .swarm
-        .start_wave(state.root.clone(), Arc::clone(&state.sync_lock), cfg)
+        .start_wave(
+            state.root.clone(),
+            Arc::clone(&state.sync_lock),
+            Arc::clone(&state.evidence_lock),
+            cfg,
+            req.allow_unattended,
+        )
         .await
     {
         Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),

@@ -411,19 +411,25 @@ pub(crate) fn mask_tex_comments(src: &str) -> String {
                 if j < len && bytes[j] == b'*' {
                     j += 1;
                 }
-                if j < len && !bytes[j].is_ascii_alphabetic() && bytes[j] != b'\n' {
-                    let delim = bytes[j];
-                    let body_start = j + 1;
-                    let mut k = body_start;
-                    while k < len && bytes[k] != delim && bytes[k] != b'\n' {
-                        out[k] = b' ';
-                        k += 1;
+                if let Some(delim) = src[j..].chars().next()
+                    && !delim.is_ascii_alphabetic()
+                    && delim != '\n'
+                {
+                    let body_start = j + delim.len_utf8();
+                    let mut end_idx = len;
+                    for (rel, ch) in src[body_start..].char_indices() {
+                        let abs = body_start + rel;
+                        if ch == delim {
+                            end_idx = abs + ch.len_utf8();
+                            break;
+                        }
+                        if ch == '\n' {
+                            end_idx = abs;
+                            break;
+                        }
+                        out[abs..abs + ch.len_utf8()].fill(b' ');
                     }
-                    i = if k < len && bytes[k] == delim {
-                        k + 1
-                    } else {
-                        k
-                    };
+                    i = end_idx;
                     continue;
                 }
             }
@@ -1201,6 +1207,11 @@ fn extract_tex_fragment(
             .find(|e| e.name == "document")
             .and_then(|e| masked[..e.end].rfind("\\end{document}"))
             .unwrap_or(src.len());
+        let bound_end = if label_start < doc_end {
+            doc_end
+        } else {
+            src.len()
+        };
         if let Some(sec) = sections
             .iter()
             .rev()
@@ -1211,17 +1222,16 @@ fn extract_tex_fragment(
                 .iter()
                 .find(|s| s.start > sec.end && s.level <= sec.level)
                 .map(|s| s.start)
-                .unwrap_or(doc_end);
+                .unwrap_or(bound_end);
+            let limit = next_sec_start.min(bound_end).max(sec.end);
             let appendix_pos = if sec.level <= 2 {
-                masked[sec.end..next_sec_start.min(doc_end)]
+                masked[sec.end..limit]
                     .find("\\appendix")
                     .map(|rel| sec.end + rel)
             } else {
                 None
             };
-            let end = next_sec_start
-                .min(doc_end)
-                .min(appendix_pos.unwrap_or(doc_end));
+            let end = limit.min(appendix_pos.unwrap_or(limit)).max(sec.start);
             (sec.start, end, None)
         } else {
             // Standalone labeled block bounded by blank lines / section / `\end{document}`
@@ -1229,11 +1239,12 @@ fn extract_tex_fragment(
                 .rfind("\n\n")
                 .map(|p| p + 2)
                 .unwrap_or(0);
-            let para_end = masked[label_end..doc_end]
+            let search_end = bound_end.max(label_end);
+            let para_end = masked[label_end..search_end]
                 .find("\n\n")
                 .map(|rel| label_end + rel)
-                .unwrap_or(doc_end);
-            (para_start, para_end, None)
+                .unwrap_or(search_end);
+            (para_start, para_end.max(para_start), None)
         }
     };
 
@@ -2083,5 +2094,34 @@ Unrelated body using #unused.
         assert_eq!(res.fragment, None);
         assert_eq!(res.path_str, "notes/draft#1.tex");
         assert_eq!(res.target_body, "Literal file body");
+    }
+
+    #[test]
+    fn non_ascii_verb_delimiter_and_post_end_document_labels_never_panic() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        let tex = r"\documentclass{article}
+\begin{document}
+\begin{theorem}\label{thm:verb}
+Using \verb§\label{thm:verb} αβ§ does not duplicate labels or panic.
+\end{theorem}
+\end{document}
+
+\section{Parked}\label{sec:after}
+Scratch notes after end document.
+
+Standalone trailing note\label{note:after}
+";
+        fs::write(dir.path().join("notes/unicode_verb.tex"), tex).unwrap();
+
+        let v = resolve_proof_file(dir.path(), "notes/unicode_verb.tex#thm:verb").unwrap();
+        assert!(v.target_body.contains("\\verb§\\label{thm:verb} αβ§"));
+
+        let sec_after = resolve_proof_file(dir.path(), "notes/unicode_verb.tex#sec:after").unwrap();
+        assert!(sec_after.target_body.contains("Parked"));
+
+        let note_after =
+            resolve_proof_file(dir.path(), "notes/unicode_verb.tex#note:after").unwrap();
+        assert!(note_after.target_body.contains("Standalone trailing note"));
     }
 }

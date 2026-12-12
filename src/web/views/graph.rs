@@ -874,8 +874,18 @@ pub fn render_excerpt_preview_drawer(
     let mut ctx_html = String::new();
     if ex_doc.frontmatter.suspect {
         ctx_html.push_str(r#"<div class="ctx-line err" style="margin-bottom:8px">Flagged suspect — downstream frontier paused until human review.</div>"#);
+    } else if ws
+        .library
+        .has_invalid_excerpt_receipt(source_id, excerpt_slug)
+    {
+        ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Verification receipt is unreadable — re-verify against source.</div>"#);
     } else if ws.library.is_excerpt_receipt_stale(source_id, excerpt_slug) {
         ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Modified after PDF verification — re-verify against PDF.</div>"#);
+    } else if ws
+        .library
+        .has_missing_excerpt_receipt(source_id, excerpt_slug)
+    {
+        ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Marked verified without a receipt in .evidence/_excerpts/ — re-verify in Library or run autocrank migrate-hashes interactively.</div>"#);
     } else if ws.library.is_excerpt_verified(source_id, excerpt_slug)
         && let Some(rec) = ws
             .library

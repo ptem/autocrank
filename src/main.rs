@@ -1069,11 +1069,26 @@ async fn main() -> Result<()> {
             }
         }
         Commands::MigrateHashes => {
+            if crate::cook::is_cook_worker_env() {
+                bail!("`autocrank migrate-hashes` cannot run inside an autonomous cook worker");
+            }
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
+            let unreceipted = ws.library.unreceipted_verified_count();
+            if unreceipted > 0 {
+                check_human_only_gate(
+                    "migrate-hashes (excerpt receipt backfill)",
+                    std::io::stdin().is_terminal(),
+                    |k| std::env::var(k).ok(),
+                )?;
+            }
             let eval = evaluate_workspace(&ws);
             let n = merkle::restamp_legacy_receipts(&ws, &eval, &eval)?;
-            let n_ex = backfill_excerpt_receipts(&root)?;
+            let n_ex = if unreceipted > 0 {
+                backfill_excerpt_receipts(&root)?
+            } else {
+                0
+            };
             println!(
                 "Re-stamped legacy receipts on {n} card(s) and backfilled {n_ex} excerpt verification receipt(s)."
             );
@@ -1100,7 +1115,9 @@ async fn main() -> Result<()> {
                     doc.frontmatter.kind,
                     &doc.statement_section,
                 );
-                let existing = ws.load_evidence(&thread, &card).locked_statement_hash;
+                let existing = ws
+                    .load_evidence_strict(&thread, &card)?
+                    .and_then(|ev| ev.locked_statement_hash);
                 if existing.as_deref().is_some_and(|old| old != cur_sh) {
                     check_human_only_gate(
                         "lock-statement (re-lock modified statement)",
@@ -1477,13 +1494,14 @@ async fn main() -> Result<()> {
                 let prev_failing = if cook_worker {
                     None
                 } else {
-                    ws.load_evidence(&thread, &claim)
-                        .checks
-                        .get(&cid)
-                        .filter(|p| {
-                            !p.passed && !is_dead_end_cx_witness(doc.frontmatter.kind, p.kind)
-                        })
-                        .cloned()
+                    ws.load_evidence_strict(&thread, &claim)?.and_then(|ev| {
+                        ev.checks
+                            .get(&cid)
+                            .filter(|p| {
+                                !p.passed && !is_dead_end_cx_witness(doc.frontmatter.kind, p.kind)
+                            })
+                            .cloned()
+                    })
                 };
                 let rec = if cook_worker {
                     execute_bound_check(&ws, &thread, &claim, &cid).await?
@@ -1860,8 +1878,10 @@ async fn main() -> Result<()> {
                 .states
                 .get(&claim)
                 .ok_or_else(|| anyhow!("unknown claim `{thread}/{claim}`"))?;
-            let mut ev = td.evidence.get(&claim).cloned().unwrap_or_default();
-            let cur_ref = ev
+            let ev_existing = ws
+                .load_evidence_strict(&thread, &claim)?
+                .unwrap_or_default();
+            let cur_ref = ev_existing
                 .referee
                 .as_ref()
                 .filter(|r| st.matches_receipt_hash(&r.claim_hash));
@@ -1915,15 +1935,17 @@ async fn main() -> Result<()> {
                 );
             }
             let signed_by = crate::workspace::resolve_git_user_name(&root);
-            ev.human_signoff = Some(HumanSignoff {
-                claim_hash: st.merkle_hash.clone(),
-                note: note.trim().to_string(),
-                signed_at: Utc::now(),
-                signed_by: signed_by.clone(),
-                had_override_warnings: warnings,
-                waived_referee_gap_hash,
-            });
-            ws.save_evidence(&thread, &claim, &ev)?;
+            ws.update_evidence_strict(&thread, &claim, |ev| {
+                ev.human_signoff = Some(HumanSignoff {
+                    claim_hash: st.merkle_hash.clone(),
+                    note: note.trim().to_string(),
+                    signed_at: Utc::now(),
+                    signed_by: signed_by.clone(),
+                    had_override_warnings: warnings,
+                    waived_referee_gap_hash,
+                });
+                Ok(())
+            })?;
             let by_suffix = signed_by
                 .as_deref()
                 .map(|s| format!(" by {s}"))
@@ -2688,10 +2710,45 @@ async fn main() -> Result<()> {
                 let ref_d = referee_driver
                     .or(eff.default_referee_driver)
                     .unwrap_or_else(|| "claude-code".into());
+                let dev_eff = match dev_effort.as_deref() {
+                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
+                        anyhow!(
+                            "invalid `--dev-effort` value `{raw}` (expected low | medium | high | max)"
+                        )
+                    })?,
+                    None => eff.default_dev_effort,
+                };
+                let ref_eff = match referee_effort.as_deref() {
+                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
+                        anyhow!(
+                            "invalid `--referee-effort` value `{raw}` (expected low | medium | high | max)"
+                        )
+                    })?,
+                    None => eff.default_referee_effort,
+                };
+                let so_eff = match second_opinion_effort.as_deref() {
+                    Some(raw) => Some(EffortLevel::parse(raw).ok_or_else(|| {
+                        anyhow!(
+                            "invalid `--second-opinion-effort` value `{raw}` (expected low | medium | high | max)"
+                        )
+                    })?),
+                    None => None,
+                };
                 let drivers = load_drivers(&root)?;
-                if let Some(dev_cfg) = drivers.drivers.get(&dev)
-                    && let Some(flag_desc) =
-                        crate::drivers::dev_driver_unattended_flag_description(dev_cfg)
+                let dev_cfg = drivers
+                    .drivers
+                    .get(&dev)
+                    .ok_or_else(|| anyhow!("unknown dev driver `{dev}`"))?;
+                if !drivers.drivers.contains_key(&ref_d) {
+                    bail!("unknown referee driver `{ref_d}`");
+                }
+                if let Some(ref so_name) = second_opinion_driver
+                    && !drivers.drivers.contains_key(so_name)
+                {
+                    bail!("unknown second-opinion driver `{so_name}`");
+                }
+                if let Some(flag_desc) =
+                    crate::drivers::dev_driver_unattended_flag_description(dev_cfg)
                     && !eff.allow_unattended_workers
                 {
                     if allow_unattended {
@@ -2723,30 +2780,6 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
-                let dev_eff = match dev_effort.as_deref() {
-                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!(
-                            "invalid `--dev-effort` value `{raw}` (expected low | medium | high | max)"
-                        )
-                    })?,
-                    None => eff.default_dev_effort,
-                };
-                let ref_eff = match referee_effort.as_deref() {
-                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!(
-                            "invalid `--referee-effort` value `{raw}` (expected low | medium | high | max)"
-                        )
-                    })?,
-                    None => eff.default_referee_effort,
-                };
-                let so_eff = match second_opinion_effort.as_deref() {
-                    Some(raw) => Some(EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!(
-                            "invalid `--second-opinion-effort` value `{raw}` (expected low | medium | high | max)"
-                        )
-                    })?),
-                    None => None,
-                };
                 let branch = run_cook(
                     &root,
                     CookOptions {
@@ -3755,13 +3788,15 @@ async fn main() -> Result<()> {
                         .get(&thread)
                         .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
                     let abs = crate::workspace::safe_join(&td.dir, &path)?;
-                    let cur_hash = sha256_file(&abs).unwrap_or_default();
+                    let cur_hash = sha256_file(&abs);
                     match load_manuscript_receipt(&root, &thread, &path) {
                         None => println!(
                             "No manuscript verification receipt recorded for `{thread}/{path}`."
                         ),
                         Some(rec) => {
-                            let fresh = rec.file_hash == cur_hash;
+                            let fresh = cur_hash
+                                .as_deref()
+                                .is_some_and(|h| !h.is_empty() && rec.file_hash == h);
                             println!(
                                 "Manuscript `{thread}/{path}`: {} ({}) by {} at {}",
                                 rec.verdict,

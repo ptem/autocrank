@@ -433,6 +433,13 @@ pub fn run_referee_prechecks(
                     "{role_lbl} `{src_id}#{ex_id}` was modified after verification (re-verify against the source PDF)."
                 ),
             });
+        } else if ws.library.has_missing_excerpt_receipt(&src_id, &ex_id) {
+            report.warnings.push(PrecheckFinding {
+                code: "excerpt_receipt_missing",
+                message: format!(
+                    "{role_lbl} `{src_id}#{ex_id}` is marked verified without a receipt under `.evidence/_excerpts/` (re-verify against the source PDF or run `autocrank migrate-hashes` in an interactive terminal)."
+                ),
+            });
         } else if !ws.library.is_excerpt_verified(&src_id, &ex_id) {
             report.warnings.push(PrecheckFinding {
                 code: "unverified_excerpt",

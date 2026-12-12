@@ -868,6 +868,7 @@ mod tests {
             lean_axioms: None,
             lean_signature: None,
             lean_import_hashes: BTreeMap::new(),
+            spec_hash: None,
         }
     }
 

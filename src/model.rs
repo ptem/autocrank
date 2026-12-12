@@ -778,6 +778,27 @@ pub struct CheckSpec {
     pub description: String,
 }
 
+impl CheckSpec {
+    /// Content hash of the verification-significant fields of a `[[checks]]` declaration
+    /// (`kind`, `path`, `runner`, `target`, `module`, `fresh_checker`; excludes `description`).
+    pub fn spec_hash(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"autocrank-check-spec-v1\0");
+        h.update(self.kind.label().as_bytes());
+        h.update(b"\0");
+        h.update(self.path.as_bytes());
+        h.update(b"\0");
+        h.update(self.runner.as_deref().unwrap_or("").as_bytes());
+        h.update(b"\0");
+        h.update(self.target.as_deref().unwrap_or("").as_bytes());
+        h.update(b"\0");
+        h.update(self.module.as_deref().unwrap_or("").as_bytes());
+        h.update(b"\0");
+        h.update(if self.fresh_checker { b"1" } else { b"0" });
+        hex::encode(h.finalize())
+    }
+}
+
 /// Unhashed human steering priority for Frontier ordering (`high`, `normal`, `low`).
 /// Excluded from `merkle_hash`, `statement_hash`, and blind referee prompts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -964,6 +985,10 @@ pub struct CheckReceipt {
     /// `file_hash` during `formal_proof` runs (empty for standalone `.lean` files and non-Lean checks).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lean_import_hashes: BTreeMap<String, String>,
+    /// SHA-256 of the verification-significant `CheckSpec` fields (`kind`, `path`, `runner`,
+    /// `target`, `module`, `fresh_checker`) at execution time so metadata edits stale receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2314,6 +2339,7 @@ mod tests {
             lean_axioms: None,
             lean_signature: None,
             lean_import_hashes: BTreeMap::new(),
+            spec_hash: None,
         };
 
         // 1. Legacy failing receipt (no check_failure_history yet) is backfilled when overwritten by PASS.

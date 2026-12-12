@@ -1131,6 +1131,11 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
                     "Blocked by autocrank hook: `autocrank verify` (human sign-off) is human-only. Run `autocrank referee run` for blind auditing and leave human sign-off to the repository owner.\n",
                 );
             }
+            if seg_tokens.get(j).copied() == Some("migrate-hashes") {
+                return Some(
+                    "Blocked by autocrank hook: `autocrank migrate-hashes` can backfill human-only excerpt verification receipts. Run it in an interactive terminal as the repository owner.\n",
+                );
+            }
         }
     }
     let non_exempt_low = non_exempt.join("\n").to_ascii_lowercase();
@@ -1919,6 +1924,15 @@ mod tests {
         .to_string();
         assert_eq!(
             evaluate_hook(EditHookEvent::ClaudePreBash, &bash_card_verify, root).exit_code,
+            2
+        );
+        let bash_migrate_hashes = serde_json::json!({
+            "cwd": root,
+            "tool_input": { "command": "autocrank migrate-hashes" }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePreBash, &bash_migrate_hashes, root).exit_code,
             2
         );
         let bash_ms_verify = serde_json::json!({
