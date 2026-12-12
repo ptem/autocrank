@@ -1180,7 +1180,7 @@ pub fn build_dag_layout(
                 let mut bl = Vec::new();
                 if suspect {
                     suspect_source_count += 1;
-                    bl.push("Flagged as suspect — pauses downstream Frontier/Swarm".into());
+                    bl.push("Flagged as suspect — pauses downstream Frontier/Cook".into());
                 }
                 if tampered {
                     let target_lbl = if has_pdf { "PDF" } else { "source" };

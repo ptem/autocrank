@@ -94,7 +94,7 @@ pub async fn start_swarm_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unattended worker permissions have not been granted for this workspace (`{flag_desc}`). Check the consent box in the Swarm dialog or enable it in Settings.")
+                "error": format!("Unattended worker permissions have not been granted for this workspace (`{flag_desc}`). Check the consent box in the Cook dialog or enable it in Settings.")
             })),
         )
             .into_response();

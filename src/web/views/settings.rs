@@ -744,7 +744,7 @@ pub fn render_settings_page(
         <div class="settings-radio-group">{ref_effort_radios}</div>
       </div>
       <div class="settings-field">
-        <span>Unattended Cook / Swarm worker permissions</span>
+        <span>Unattended Cook worker permissions</span>
         <div class="settings-radio-group">{unattended_radios}</div>
         <span class="small muted">Allows headless Dev workers in isolated git worktrees to pass non-interactive permission flags (<code>claude</code>/<code>agy --dangerously-skip-permissions</code> &middot; <code>codex --sandbox workspace-write</code> &middot; <code>gemini --approval-mode yolo</code>). Stored locally only &mdash; never committed to <code>project.toml</code>.</span>
       </div>

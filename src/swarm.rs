@@ -777,8 +777,7 @@ pub async fn inspect_git_preflight(
     let Some(git_dir) = resolve_git_dir(&ws.root).await else {
         blockers.push(PreflightIssue {
             code: "missing_git_repo".into(),
-            message: "This workspace is not a Git repository (Swarm/Cook require Git worktrees)."
-                .into(),
+            message: "This workspace is not a Git repository (Cook requires Git worktrees).".into(),
             fix_hint: Some(
                 "Run `git init -b main && git add -A && git commit -m init` in the workspace root."
                     .into(),
@@ -809,7 +808,7 @@ pub async fn inspect_git_preflight(
             code: "git_operation_in_progress".into(),
             message: format!("A Git {op} is currently in progress in this workspace."),
             fix_hint: Some(format!(
-                "Finish or abort the active {op} (or open the Sync tab) before launching Swarm or committing."
+                "Finish or abort the active {op} (or open the Sync tab) before cooking or committing."
             )),
             cards: Vec::new(),
         });
@@ -1458,7 +1457,7 @@ impl SwarmManager {
         cfg: SwarmConfig,
     ) -> Result<SwarmRunSnapshot> {
         if cfg.targets.is_empty() {
-            bail!("Select at least one frontier card to swarm.");
+            bail!("Select at least one card to cook.");
         }
 
         // Validate drivers, auth, and active provider cooldowns BEFORE touching git/worktrees
@@ -1469,13 +1468,13 @@ impl SwarmManager {
             .ok_or_else(|| anyhow!("Unknown dev driver `{}`", cfg.dev_driver))?;
         if !matches!(dev_drv, DriverConfig::Cli { .. }) {
             bail!(
-                "Swarm dev driver `{}` must be a runnable CLI driver",
+                "Cook dev driver `{}` must be a runnable CLI driver",
                 cfg.dev_driver
             );
         }
         if !is_driver_runnable(dev_drv) {
             bail!(
-                "Swarm dev driver `{}` is not runnable in this environment (binary missing from PATH or credentials unset).",
+                "Cook dev driver `{}` is not runnable in this environment (binary missing from PATH or credentials unset).",
                 cfg.dev_driver
             );
         }
@@ -1485,7 +1484,7 @@ impl SwarmManager {
             .ok_or_else(|| anyhow!("Unknown referee driver `{}`", cfg.referee_driver))?;
         if !is_driver_runnable(ref_drv) {
             bail!(
-                "Swarm referee driver `{}` is not runnable in this environment (binary missing from PATH, API key unset, or local endpoint unreachable).",
+                "Cook referee driver `{}` is not runnable in this environment (binary missing from PATH, API key unset, or local endpoint unreachable).",
                 cfg.referee_driver
             );
         }
@@ -1511,7 +1510,7 @@ impl SwarmManager {
                 .ok_or_else(|| anyhow!("Unknown second-opinion driver `{so_name}`"))?;
             if !is_driver_runnable(so_drv) {
                 bail!(
-                    "Swarm second-opinion driver `{so_name}` is not runnable in this environment (binary missing from PATH, API key unset, or local endpoint unreachable)."
+                    "Cook second-opinion driver `{so_name}` is not runnable in this environment (binary missing from PATH, API key unset, or local endpoint unreachable)."
                 );
             }
             Some((so_name, so_drv))
@@ -1535,7 +1534,7 @@ impl SwarmManager {
                 && !st.logged_in
             {
                 bail!(
-                    "Swarm {role_lbl} driver `{drv_name}` is not logged in (`claude auth status` reports loggedIn=false and ANTHROPIC_API_KEY is unset). Run `claude auth login` or choose another driver."
+                    "Cook {role_lbl} driver `{drv_name}` is not logged in (`claude auth status` reports loggedIn=false and ANTHROPIC_API_KEY is unset). Run `claude auth login` or choose another driver."
                 );
             }
         }
@@ -1569,7 +1568,7 @@ impl SwarmManager {
             let eff = crate::settings::load_effective_settings(&ws);
             if !eff.allow_unattended_workers {
                 bail!(
-                    "Unattended worker permissions are not enabled for this workspace (driver `{}` requires `{flag_desc}` inside isolated worktrees). Check the consent box in the Swarm modal or enable it in Settings.",
+                    "Unattended worker permissions are not enabled for this workspace (driver `{}` requires `{flag_desc}` inside isolated worktrees). Check the consent box in the Cook modal or enable it in Settings.",
                     cfg.dev_driver
                 );
             }

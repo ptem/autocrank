@@ -98,6 +98,270 @@ pub(super) fn inline_wordmark_svg() -> String {
     without_defs.replacen("<svg ", r#"<svg class="brand-logo" "#, 1)
 }
 
+fn render_cooking_pan_svg(extra_cls: &str, clip_id: &str) -> String {
+    let cls = if extra_cls.is_empty() {
+        "swarm-icon cook-pan-svg".to_string()
+    } else {
+        format!("swarm-icon cook-pan-svg {extra_cls}")
+    };
+    format!(
+        r##"<svg class="{cls}" data-cook-pan="1" viewBox="0 0 100 92" aria-hidden="true"><defs><clipPath id="{clip_id}" clipPathUnits="userSpaceOnUse"><path d="M-80 -120 L180 -120 L180 67 L65 67 A27.5 5.4 0 0 1 10 67 L-80 67 Z"/></clipPath></defs><line class="pan-burner" data-pan-burner="1" x1="23.7" y1="86.4" x2="51.3" y2="86.4" stroke-width="3.0" stroke-linecap="round" opacity="0.52"/><g data-pan-rig="1"><g class="pan-back"><path class="pan-body" fill-rule="evenodd" d="M62.5 67.6 C66 67.2 69 65.8 73 64.2 L92.2 56.8 C95.2 55.6 97.4 57.5 96.7 60.1 C96.1 62.3 93.9 63.1 91.5 63.8 L72.5 69.8 C68.5 71 65.5 72.4 62.0 73.2 Z M93.35 59.8 A1.65 1.65 0 1 0 90.05 59.8 A1.65 1.65 0 1 0 93.35 59.8 Z"/><ellipse class="pan-cavity" cx="37.5" cy="67" rx="27.5" ry="5.4"/><path class="pan-back-rim" d="M10.6 67 A26.9 5.2 0 0 1 64.4 67" fill="none" stroke-width="1.2"/></g><g clip-path="url(#{clip_id})"><g data-pan-local="1"><g data-pan-slot="0" transform="translate(23.4,64.4) scale(0.96) rotate(-7)"><path class="glyph-accent glyph-thin" d="M-5.6 -7.4 L-5.6 7.4 M-2.2 -7.4 L-2.2 7.4 M-5.6 -7.4 L1.4 -7.4 C4.8 -7.4 6.4 -5.5 6.4 -3.1 C6.4 -0.7 4.8 1.2 1.4 1.2 L-2.2 1.2 M-5.6 7.4 L-2.2 7.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g><g data-pan-slot="1" transform="translate(37.5,65.2) scale(0.96) rotate(4)"><path class="glyph-ink" d="M-3.4 -6.4 C-1.0 -8.0 4.6 -7.6 5.2 -1.8 C5.6 3.4 3.2 7.4 -0.8 7.4 C-4.2 7.4 -5.8 5.0 -5.4 2.0 C-5.0 -0.8 -2.0 -2.2 1.0 -1.8 C3.4 -1.4 4.8 0.2 5.0 1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g><g data-pan-slot="2" transform="translate(51.6,64.4) scale(0.96) rotate(7)"><path class="glyph-accent" d="M-6.6 -4.6 C-5.2 -7.4 -2.8 -7.2 -1.4 -3.6 L1.4 3.6 C2.8 7.2 5.2 7.4 6.6 4.6 M5.2 -7.0 L-5.2 7.0" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g></g><g data-pan-world="1"></g></g><g class="pan-front"><path class="pan-body" d="M10 67 C11.4 76.4 16.1 81.8 22.2 81.8 L52.8 81.8 C58.9 81.8 63.6 76.4 65 67 A27.5 5.4 0 0 1 10 67 Z"/><path class="pan-front-lip" d="M10.6 67 A26.9 5.2 0 0 0 64.4 67" fill="none" stroke-width="1.35" stroke-linecap="round"/></g></g></svg>"##,
+    )
+}
+
+const COOK_PAN_SCRIPT: &str = r##"
+    (function () {
+      var SPEED = 1.25;
+      var G = 460;
+      var cfg = { cx: 37.5, cy: 67.0, restYOffset: 2.2, rx: 15.2, rz: 1.5, pivotX: 89.5, pivotY: 60, glyphScale: 0.96 };
+      var LANES = [-14.2, 0.0, 14.2];
+      var PEAK_BANDS = [28, 37, 45];
+      var DECK = [
+        '<path class="glyph-accent glyph-thin" d="M-5.6 -7.4 L-5.6 7.4 M-2.2 -7.4 L-2.2 7.4 M-5.6 -7.4 L1.4 -7.4 C4.8 -7.4 6.4 -5.5 6.4 -3.1 C6.4 -0.7 4.8 1.2 1.4 1.2 L-2.2 1.2 M-5.6 7.4 L-2.2 7.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+        '<path class="glyph-ink" d="M-3.4 -6.4 C-1.0 -8.0 4.6 -7.6 5.2 -1.8 C5.6 3.4 3.2 7.4 -0.8 7.4 C-4.2 7.4 -5.8 5.0 -5.4 2.0 C-5.0 -0.8 -2.0 -2.2 1.0 -1.8 C3.4 -1.4 4.8 0.2 5.0 1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+        '<path class="glyph-accent" d="M-6.6 -4.6 C-5.2 -7.4 -2.8 -7.2 -1.4 -3.6 L1.4 3.6 C2.8 7.2 5.2 7.4 6.6 4.6 M5.2 -7.0 L-5.2 7.0" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+        '<path class="glyph-ink" d="M0 -7.2 L7.0 6.6 L-7.0 6.6 Z" fill="none" stroke-linejoin="round"/>',
+        '<path class="glyph-accent" d="M-0.4 -7.4 C3.8 -8.0 6.8 -4.4 6.2 0.8 C5.6 5.6 2.0 7.8 -1.8 7.4 C-5.4 7.0 -7.0 3.6 -6.2 -1.0 C-5.4 -5.4 -2.2 -7.6 1.2 -7.4 C3.2 -7.2 3.8 -5.4 1.8 -3.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+        '<circle class="glyph-ink glyph-thin" r="6.5" fill="none"/><path class="glyph-ink glyph-thin" d="M-4.3 -4.3 L4.3 4.3 M4.3 -4.3 L-4.3 4.3" fill="none" stroke-linecap="round"/>',
+        '<path class="glyph-accent" d="M-5.4 -7.0 L5.4 7.0 M4.8 -7.2 L4.8 -3.4 C4.8 -1.6 3.0 -0.8 1.2 -0.6 M-1.2 0.8 C-3.4 1.6 -4.8 3.2 -4.8 5.2 L-4.8 7.2 L-1.8 7.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+        '<path class="glyph-ink" d="M-6.6 7.0 L-3.0 7.0 L-3.0 5.0 C-5.4 3.3 -6.4 0.7 -6.0 -2.2 C-5.4 -5.6 -2.8 -7.4 0 -7.4 C2.8 -7.4 5.4 -5.6 6.0 -2.2 C6.4 0.7 5.4 3.3 3.0 5.0 L3.0 7.0 L6.6 7.0" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+        '<path class="glyph-accent" d="M-5.8 -4.6 C-4.2 -7.4 1.4 -7.4 6.6 -6.8 M1.2 -6.8 L-2.0 5.2 C-2.8 7.4 -5.0 7.8 -6.4 6.4 M-1.2 0.2 L4.2 -0.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+        '<circle class="glyph-ink glyph-thin" r="6.5" fill="none"/><path class="glyph-ink glyph-thin" d="M0 -6.3 L0 6.3 M-6.3 0 L6.3 0" fill="none" stroke-linecap="round"/>',
+        '<path class="glyph-accent" d="M6.2 -4.8 L6.2 -7.4 L-6.2 -7.4 L0.8 0 L-6.2 7.4 L6.2 7.4 L6.2 4.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+        '<path class="glyph-ink" d="M-4.4 -4.6 C-7.2 -4.6 -7.2 0.2 -4.4 0.2 L6.6 0.2 M3.0 -3.4 L6.8 0.2 L3.0 3.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+        '<path class="glyph-accent" d="M0 0 C2.5 -5.0 7.8 -5.0 7.8 0 C7.8 5.0 2.5 5.0 0 0 C-2.5 -5.0 -7.8 -5.0 -7.8 0 C-7.8 5.0 -2.5 5.0 0 0 Z" fill="none" stroke-linejoin="round"/>',
+        '<path class="glyph-ink" d="M-6.8 6.6 L6.8 6.6 M-3.6 6.6 L-3.6 -6.2 M3.6 6.6 L3.6 -6.2 M-5.4 -6.2 L-3.6 -6.2 M3.6 -6.2 L5.4 -6.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+      ];
+
+      function rand(a, b) { return a + Math.random() * (b - a); }
+      function normalizeAngle(deg) { return (((deg % 360) + 540) % 360) - 180; }
+      function shuffled(arr) {
+        var out = arr.slice();
+        for (var i = out.length - 1; i > 0; i--) {
+          var j = Math.floor(Math.random() * (i + 1));
+          var t = out[i]; out[i] = out[j]; out[j] = t;
+        }
+        return out;
+      }
+
+      var activeDeck = [0, 1, 2], nextCursor = 3, nextSlot = 0, tossCount = 0, pendingSwap = -1;
+      var items = [0, 1, 2].map(function (idx) {
+        var r = [-7, 4, 7][idx];
+        return { idx: idx, x: LANES[idx], y: 0, z: idx % 2 === 0 ? -0.7 : 0.7, vx: 0, vy: 0, vz: 0, rot: r, targetRot: r, spin: 0, flying: false, squash: 0, duck: 0 };
+      });
+      var panY = 0, panV = 0, clock = 0.9, stage = 0, heatPulse = 0;
+      var rafId = null, lastTs = 0;
+
+      function params() { return { dy: panY * 0.42, angle: panY * 1.45 }; }
+      function localToWorld(lx, ly, p) {
+        var rad = p.angle * Math.PI / 180, c = Math.cos(rad), s = Math.sin(rad);
+        var dx = lx - cfg.pivotX, dy0 = ly - cfg.pivotY;
+        return { x: cfg.pivotX + dx * c - dy0 * s, y: cfg.pivotY + dx * s + dy0 * c - p.dy };
+      }
+
+      function getMountedPans() {
+        var nodes = document.querySelectorAll('svg[data-cook-pan="1"]');
+        var out = [];
+        for (var i = 0; i < nodes.length; i++) {
+          var svg = nodes[i];
+          var rig = svg.querySelector('[data-pan-rig="1"]');
+          var loc = svg.querySelector('[data-pan-local="1"]');
+          var wrd = svg.querySelector('[data-pan-world="1"]');
+          var brn = svg.querySelector('[data-pan-burner="1"]');
+          if (!rig || !loc || !wrd || !brn) continue;
+          var s0 = svg.querySelector('[data-pan-slot="0"]');
+          var s1 = svg.querySelector('[data-pan-slot="1"]');
+          var s2 = svg.querySelector('[data-pan-slot="2"]');
+          if (!s0 || !s1 || !s2) continue;
+          var host = svg.closest(".swarm-strip");
+          var churning = !!(host && !host.hidden && host.classList.contains("is-churning") && !svg.closest("[hidden]"));
+          out.push({ svg: svg, rig: rig, loc: loc, wrd: wrd, brn: brn, slots: [s0, s1, s2], churning: churning });
+        }
+        return out;
+      }
+
+      function syncGlyphMarkup(pans) {
+        for (var i = 0; i < pans.length; i++) {
+          for (var s = 0; s < 3; s++) {
+            var slotEl = pans[i].slots[s];
+            var want = String(activeDeck[s]);
+            if (slotEl.getAttribute("data-deck-idx") !== want) {
+              slotEl.innerHTML = DECK[activeDeck[s]];
+              slotEl.setAttribute("data-deck-idx", want);
+            }
+          }
+        }
+      }
+
+      function resetToRest() {
+        panY = 0; panV = 0; clock = 0.9; stage = 0; heatPulse = 0; pendingSwap = -1;
+        var rots = [-7, 4, 7];
+        for (var i = 0; i < 3; i++) {
+          var f = items[i];
+          f.x = LANES[i]; f.y = 0; f.z = i % 2 === 0 ? -0.7 : 0.7;
+          f.vx = f.vy = f.vz = f.spin = 0;
+          f.rot = rots[i]; f.targetRot = rots[i];
+          f.flying = false; f.squash = 0; f.duck = 0;
+        }
+      }
+
+      function beginWindup() {
+        panV -= 52; stage = 1; heatPulse = 1;
+        if ((tossCount + 1) % 2 === 0) { pendingSwap = nextSlot; nextSlot = (nextSlot + 1) % 3; }
+        else { pendingSwap = -1; }
+      }
+
+      function toss() {
+        tossCount++;
+        if (pendingSwap >= 0) {
+          var cand = nextCursor % DECK.length, guard = 0;
+          while (activeDeck.indexOf(cand) !== -1 && guard++ < DECK.length) cand = (cand + 1) % DECK.length;
+          nextCursor = (cand + 1) % DECK.length;
+          activeDeck[pendingSwap] = cand;
+          items[pendingSwap].duck = 0;
+          pendingSwap = -1;
+        }
+        var p = params(), targetLanes = shuffled(LANES), targetPeaks = shuffled(PEAK_BANDS);
+        for (var i = 0; i < items.length; i++) {
+          var f = items[i];
+          if (f.flying) continue;
+          var restBaseY = cfg.cy + f.z * 0.55 - cfg.restYOffset;
+          var wp = localToWorld(cfg.cx + f.x, restBaseY, p);
+          var startX = wp.x - cfg.cx, startY = Math.max(0, restBaseY - wp.y);
+          var peak = targetPeaks[i] + rand(-1.5, 1.5);
+          var landX = targetLanes[i] + rand(-0.9, 0.9), landZ = rand(-cfg.rz, cfg.rz);
+          f.x = startX; f.y = startY;
+          f.vy = Math.sqrt(2 * G * Math.max(12, peak - startY * 0.45));
+          var air = (f.vy + Math.sqrt(f.vy * f.vy + 2 * G * startY)) / G;
+          f.vx = (landX - f.x) / air; f.vz = (landZ - f.z) / air;
+          f.rot = normalizeAngle(f.rot + p.angle);
+          f.targetRot = rand(-9, 9);
+          var turns = (Math.random() < 0.78 ? 1 : 2) * (f.x < 1 ? 1 : -1);
+          f.spin = (turns * 360 + f.targetRot - f.rot) / air;
+          f.flying = true;
+        }
+      }
+
+      function step(dt) {
+        clock += dt;
+        heatPulse = Math.max(0, heatPulse - dt * 1.5);
+        if (stage === 0 && clock > 1.55) beginWindup();
+        if (stage === 1 && clock > 1.67) { panV += 158; stage = 2; }
+        if (stage === 2 && clock > 1.72) { toss(); stage = 0; clock = 0; }
+        panV += (-320 * panY - 20 * panV) * dt;
+        panY += panV * dt;
+
+        for (var idx = 0; idx < items.length; idx++) {
+          var f = items[idx];
+          f.squash *= Math.max(0, 1 - 10 * dt);
+          if (idx === pendingSwap && (stage === 1 || stage === 2)) f.duck = Math.min(1, f.duck + dt * 9.5);
+          else f.duck = Math.max(0, f.duck - dt * 10);
+
+          if (!f.flying) {
+            f.rot += (f.targetRot - f.rot) * Math.min(1, dt * 8);
+            if (Math.random() < 0.5 * dt && stage === 0) {
+              var p = params(), restBaseY = cfg.cy + f.z * 0.55 - cfg.restYOffset;
+              var wp = localToWorld(cfg.cx + f.x, restBaseY, p);
+              f.x = wp.x - cfg.cx; f.y = Math.max(0, restBaseY - wp.y);
+              f.rot = normalizeAngle(f.rot + p.angle);
+              f.vy = rand(34, 50);
+              var hopAir = (f.vy + Math.sqrt(f.vy * f.vy + 2 * G * f.y)) / G;
+              f.targetRot = rand(-9, 9);
+              f.spin = (f.targetRot - f.rot) / hopAir;
+              f.flying = true;
+            }
+            continue;
+          }
+          f.vy -= G * dt; f.x += f.vx * dt; f.y += f.vy * dt; f.z += f.vz * dt; f.rot += f.spin * dt;
+          if (f.y > 0) continue;
+          f.y = 0; f.squash = Math.min(1, -f.vy / 165);
+          if (f.vy < -95) {
+            f.vy *= -0.25; f.vx *= 0.35; f.vz *= 0.35;
+            f.rot = normalizeAngle(f.rot); f.spin = (f.targetRot - f.rot) * 4;
+          } else {
+            f.vx = f.vy = f.vz = f.spin = 0; f.rot = normalizeAngle(f.rot); f.flying = false;
+            f.x = Math.max(-cfg.rx, Math.min(cfg.rx, f.x));
+            f.z = Math.max(-cfg.rz, Math.min(cfg.rz, f.z));
+          }
+        }
+      }
+
+      function drawPans(pans) {
+        syncGlyphMarkup(pans);
+        var p = params();
+        var panTf = "translate(0," + (-p.dy).toFixed(2) + ") rotate(" + p.angle.toFixed(2) + " " + cfg.pivotX + " " + cfg.pivotY + ")";
+        var invTf = "rotate(" + (-p.angle).toFixed(2) + " " + cfg.pivotX + " " + cfg.pivotY + ") translate(0," + p.dy.toFixed(2) + ")";
+        var brnOp = (0.45 + heatPulse * 0.53).toFixed(2);
+        var sorted = items.slice().sort(function (a, b) { return (a.z + a.y * 0.08) - (b.z + b.y * 0.08); });
+
+        for (var k = 0; k < pans.length; k++) {
+          var pan = pans[k];
+          pan.rig.setAttribute("transform", panTf);
+          pan.wrd.setAttribute("transform", invTf);
+          pan.brn.setAttribute("opacity", pan.churning ? brnOp : "0.55");
+          for (var j = 0; j < sorted.length; j++) {
+            var f = sorted[j];
+            var g = pan.slots[f.idx];
+            var target = f.flying ? pan.wrd : pan.loc;
+            if (g.parentNode !== target) target.appendChild(g);
+            else target.appendChild(g);
+            var lift = f.flying ? f.y : 0;
+            var near = 1 / (1 - (f.z * 0.014 + Math.max(0, lift) * 0.002));
+            var sx = cfg.cx + f.x * near;
+            var sy = cfg.cy + f.z * 0.55 - cfg.restYOffset - lift + f.duck * 4.8;
+            var ds = (1 - f.duck * 0.2) * cfg.glyphScale;
+            g.setAttribute("transform",
+              "translate(" + sx.toFixed(2) + "," + sy.toFixed(2) + ") " +
+              "scale(" + ((1 + 0.22 * f.squash) * near * ds).toFixed(3) + "," + ((1 - 0.25 * f.squash) * near * ds).toFixed(3) + ") " +
+              "rotate(" + f.rot.toFixed(1) + ")"
+            );
+            g.setAttribute("opacity", (1 - f.duck * 0.85).toFixed(2));
+          }
+        }
+      }
+
+      function tick(now) {
+        var pans = getMountedPans();
+        var anyChurning = false;
+        for (var i = 0; i < pans.length; i++) {
+          if (pans[i].churning) { anyChurning = true; break; }
+        }
+        if (!anyChurning || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) {
+          rafId = null;
+          resetToRest();
+          drawPans(pans);
+          return;
+        }
+        if (!document.hidden) {
+          var dt = Math.min((now - lastTs) / 1000, 1 / 30) * SPEED;
+          step(dt / 2); step(dt / 2);
+          drawPans(pans);
+        }
+        lastTs = now;
+        rafId = requestAnimationFrame(tick);
+      }
+
+      window.autocrankSyncCookingPans = function () {
+        var pans = getMountedPans();
+        var anyChurning = false;
+        for (var i = 0; i < pans.length; i++) {
+          if (pans[i].churning) { anyChurning = true; break; }
+        }
+        if (!anyChurning || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) {
+          if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+          resetToRest();
+          drawPans(pans);
+          return;
+        }
+        drawPans(pans);
+        if (rafId === null) {
+          lastTs = performance.now();
+          rafId = requestAnimationFrame(tick);
+        }
+      };
+    })();
+"##;
+
 const SOFT_NAV_SCRIPT: &str = r##"
     (function () {
       var navSeq = 0;
@@ -1398,6 +1662,14 @@ pub fn page_shell(
           }}
         }});
       }}
+      var stripLogs = document.getElementById("swarm-strip-logs");
+      if (stripLogs) {{
+        stripLogs.addEventListener("click", function () {{
+          if (typeof window.autocrankBoardToggleLogs === "function") {{
+            window.autocrankBoardToggleLogs();
+          }}
+        }});
+      }}
       var stripCancel = document.getElementById("swarm-strip-cancel");
       if (stripCancel) {{
         stripCancel.addEventListener("click", function () {{
@@ -1741,7 +2013,7 @@ pub fn page_shell(
         return {{
           tone: "live",
           churning: true,
-          title: isSingle ? ("Cooking " + singleCard) : "Swarming frontier",
+          title: isSingle ? ("Cooking " + singleCard) : "Cooking frontier",
           meta: liveParts.join(" · ")
         }};
       }}
@@ -1755,7 +2027,7 @@ pub fn page_shell(
         return {{
           tone: "success",
           churning: false,
-          title: isSingle ? ("Cook complete · " + singleCard) : "Swarm complete",
+          title: isSingle ? ("Cook complete · " + singleCard) : "Cook complete",
           meta: okMeta
         }};
       }}
@@ -1773,20 +2045,20 @@ pub fn page_shell(
         return {{
           tone: "error",
           churning: false,
-          title: isSingle ? ("Cook failed · " + singleCard) : "Swarm failed",
+          title: isSingle ? ("Cook failed · " + singleCard) : "Cook failed",
           meta: summary.join(" · ")
         }};
       }}
       if (reviewCt > 0 || gapCt > 0 || abstainedCt > 0 || conflictCt > 0) {{
         var warnTitle = reviewCt > 0
-          ? (isSingle ? ("Cook finished · review required") : "Swarm finished · review required")
-          : (isSingle ? ("Cook finished · needs attention") : "Swarm finished · needs attention");
+          ? "Cook finished · review required"
+          : "Cook finished · needs attention";
         return {{ tone: "warning", churning: false, title: warnTitle, meta: summary.join(" · ") }};
       }}
       return {{
         tone: "muted",
         churning: false,
-        title: isSingle ? ("Cook cancelled · " + singleCard) : "Swarm cancelled",
+        title: isSingle ? ("Cook cancelled · " + singleCard) : "Cook cancelled",
         meta: okCt + "/" + cards.length + " completed"
       }};
     }};
@@ -1798,6 +2070,7 @@ pub fn page_shell(
       if (!info) {{
         strip.hidden = true;
         strip.className = "swarm-strip";
+        if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
         return;
       }}
       strip.className = "swarm-strip tone-" + info.tone + (info.churning ? " is-churning" : "");
@@ -1809,15 +2082,27 @@ pub fn page_shell(
       var onBoard = !!document.getElementById("cb-swarm-drawer");
       var cancelBtn = document.getElementById("swarm-strip-cancel");
       var openBtn = document.getElementById("swarm-strip-open");
+      var logsBtn = document.getElementById("swarm-strip-logs");
       var refreshBtn = document.getElementById("swarm-strip-refresh");
       var dismissBtn = document.getElementById("swarm-strip-dismiss");
       if (cancelBtn) cancelBtn.hidden = !info.churning;
       if (openBtn) openBtn.hidden = onBoard;
+      if (logsBtn) {{
+        logsBtn.hidden = !onBoard;
+        var logsOpen = onBoard && typeof window.autocrankBoardIsLogsOpen === "function" && window.autocrankBoardIsLogsOpen();
+        logsBtn.textContent = logsOpen ? "Hide logs" : "Open logs";
+        logsBtn.setAttribute("aria-expanded", logsOpen ? "true" : "false");
+      }}
       if (refreshBtn) refreshBtn.hidden = info.churning || !onBoard || info.tone === "muted";
       if (dismissBtn) dismissBtn.hidden = info.churning;
       strip.hidden = false;
+      if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
     }};
-    document.addEventListener("htmx:afterSwap", function (e) {{ renderAutocrankMath(e.detail && e.detail.target); }});
+    document.addEventListener("htmx:afterSwap", function (e) {{
+      renderAutocrankMath(e.detail && e.detail.target);
+      if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
+    }});
+    {cook_pan_script}
     {soft_nav_script}
   </script>
 </head>
@@ -1854,6 +2139,7 @@ pub fn page_shell(
 </html>"#,
         title = escape_html(title),
         macros_json = macros_json,
+        cook_pan_script = COOK_PAN_SCRIPT,
         soft_nav_script = SOFT_NAV_SCRIPT,
         hx_headers = hx_headers,
         static_attr = if mode.is_static_export() {
@@ -1892,8 +2178,10 @@ pub fn page_shell(
         swarm_strip = if mode.is_read_only() {
             String::new()
         } else {
+            let pan_svg = render_cooking_pan_svg("swarm-strip-icon", "cook-pan-clip-strip");
             format!(
-                r##"<div id="swarm-strip" class="swarm-strip" role="status" aria-live="polite" hidden><div class="swarm-strip-left"><svg class="swarm-icon swarm-strip-icon" viewBox="0 0 128 128" aria-hidden="true"><defs><mask id="m-swarm-strip" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128"><rect width="128" height="128" fill="#FFFFFF"/><circle cx="65.5" cy="65.5" r="3.4" fill="#000000"/><circle cx="83.0" cy="48.0" r="2.8" fill="#000000"/></mask></defs><g class="swarm-rotor"><path class="accent-stroke" d="M 67.28 110.89 A 47 47 0 1 1 109.60 75.37" fill="none" stroke-width="8.6" stroke-linecap="round"/><path class="accent-fill accent-stroke" d="M 106.8 87.2 L 120.2 74.2 L 101.6 69.6 Z" stroke-width="2" stroke-linejoin="round"/></g><g mask="url(#m-swarm-strip)"><rect class="ink sc0" x="41.0" y="41.0" width="14" height="14" rx="3.2"/><rect class="ink sc1" x="58.5" y="41.0" width="14" height="14" rx="3.2"/><rect class="ink sc1" x="41.0" y="58.5" width="14" height="14" rx="3.2"/><rect class="ink sc2" x="58.5" y="58.5" width="14" height="14" rx="3.2"/><rect class="ink sc3" x="41.0" y="76.0" width="14" height="14" rx="3.2"/><rect class="accent-fill sc2" x="76.0" y="41.0" width="14" height="14" rx="3.2"/></g></svg><span id="swarm-strip-title" class="swarm-strip-title"></span><span id="swarm-strip-meta" class="swarm-strip-meta tabular"></span></div><div class="swarm-strip-actions"><a id="swarm-strip-open" class="btn swarm-strip-btn" href="/t/{slug_esc}/graph" hidden>Open board</a><button type="button" id="swarm-strip-cancel" class="btn-danger swarm-strip-btn" hidden>Cancel</button><button type="button" id="swarm-strip-refresh" class="btn swarm-strip-btn" hidden>Refresh board</button><button type="button" id="swarm-strip-dismiss" class="btn swarm-strip-btn" hidden>Dismiss</button></div></div>"##,
+                r##"<div id="swarm-strip" class="swarm-strip" role="status" aria-live="polite" hidden><div class="swarm-strip-left">{pan_svg}<span id="swarm-strip-title" class="swarm-strip-title"></span><span id="swarm-strip-meta" class="swarm-strip-meta tabular"></span></div><div class="swarm-strip-actions"><a id="swarm-strip-open" class="btn swarm-strip-btn" href="/t/{slug_esc}/graph" hidden>Open board</a><button type="button" id="swarm-strip-logs" class="btn swarm-strip-btn" aria-expanded="false" hidden>Open logs</button><button type="button" id="swarm-strip-cancel" class="btn-danger swarm-strip-btn" hidden>Cancel</button><button type="button" id="swarm-strip-refresh" class="btn swarm-strip-btn" hidden>Refresh board</button><button type="button" id="swarm-strip-dismiss" class="btn swarm-strip-btn" hidden>Dismiss</button></div></div>"##,
+                pan_svg = pan_svg,
                 slug_esc = slug_esc,
             )
         },

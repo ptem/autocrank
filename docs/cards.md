@@ -81,13 +81,13 @@ Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|de
 | `○ DRAFT` | `DRAFT` | Muted | Top rule | Untested `CLAIM` with no current check or referee pass. | Write proof, run checks, and run blind referee. |
 | `○ UNCK` | `UNCK` | Muted | Top rule | `EX` card whose bound checks have not run on the current hash. | Run checks (`run-check`). |
 | `● GAP` | `GAP` | Red | **4-sided red** | Blind referee returned `GAP` (missing step or justification), an unwaived gap remains on a signed-off card, or pre-check blocked the proof. | Fix the proof and re-run referee, or explicitly waive via `verify --waive-gap`. |
-| `● ABST` | `ABST` | Amber | Top rule | Blind referee returned `ABSTAIN` (with concrete `ABSTAIN_REASON:`) because verification is impossible from the self-contained packet alone. Halts `cook` and holds Swarm branches for human review. | Add the missing definition or computation and re-run referee, or sign off with an explicit non-empty override `--note` (cannot use `--waive-gap`). |
+| `● ABST` | `ABST` | Amber | Top rule | Blind referee returned `ABSTAIN` (with concrete `ABSTAIN_REASON:`) because verification is impossible from the self-contained packet alone. Halts `cook` and holds worktree branches for human review. | Add the missing definition or computation and re-run referee, or sign off with an explicit non-empty override `--note` (cannot use `--waive-gap`). |
 | `● LINK` | `LINK` | Red | **4-sided red** | Direct broken reference on this card (missing `dep`, missing `#excerpt`, missing source, or undefined convention). | Fix the broken slug or add the missing target. |
 | `● FAIL` | `FAIL` | Red | **4-sided red** | Blind referee returned `FAIL` or a bound check exited non-zero. **Never waivable.** | Fix the error, re-run checks, and obtain a clean referee pass. |
 | `● LOCK!` | `LOCK!` | Red | **4-sided red** | Statement or `kind` changed while statement-locked. | Revert the edit or run `lock-statement --unlock`. |
 | `● SUSP` | `SUSP` | Red | **4-sided red** | Card (or an ancestor) cites a `SUSP` suspect Library card. | Human clears the suspect flag or card removes the citation. |
 | `● CYCLE` | `CYCLE` | Red | **4-sided red** | Dependency cycle in `deps`. | Break the cycle in frontmatter `deps`. |
-| `◌ REF` / `COOK` | Live | Blue | Animated top sweep | Active background referee, `cook`, or `swarm` job running on this card. | Updates automatically when the run finishes. |
+| `◌ REF` / `COOK` | Live | Blue | Animated top sweep | Active background referee or `cook` job running on this card. | Updates automatically when the run finishes. |
 
 **Multi-pass aggregation and history:** When a card receives multiple referee passes on the same Merkle hash (for example via **Get second opinion**), `autocrank` keeps every pass and uses the strictest verdict under `FAIL > GAP > ABSTAIN > PASS`. A later `PASS` on the same unchanged text never erases an earlier `GAP`, `ABSTAIN`, or `FAIL`. Receipts in `.evidence/` also retain append-only `referee_history` and `statement_history` logs (merged commutatively on `autocrank sync`) for the `autocrank audit` hand-off dossier.
 
@@ -159,7 +159,7 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 | `● DRAFT` | `DRAFT` | Amber | Left rule | Newly added excerpt not yet verified against the PDF. | Marks citing cards `SRC?` (`sgn`, non-blocking). **Agents stay unblocked.** |
 | `● OCR` | `OCR` | Amber | Left rule | Transcribed from rendered PDF page images (`ocr_unverified`), awaiting human check. | Marks citing cards `SRC?` (`sgn`, non-blocking). **Agents stay unblocked.** |
 | `● MOD` | `MOD` | Amber | Left rule | Marked `verified` earlier, but the verbatim body changed after its `.evidence/_excerpts/` receipt was written. | Treated as unverified (`SRC?` / `sgn`) until re-verified by a human. |
-| `● SUSP` | `SUSP` | Red | **4-sided red** | Flagged suspect (`suspect = true`) because the published result or transcription may contain a mathematical error. | **Hard blocker.** Always shown on the Board (even with `Sources` off) and **pauses downstream Frontier and Swarm** until a human clears the flag. |
+| `● SUSP` | `SUSP` | Red | **4-sided red** | Flagged suspect (`suspect = true`) because the published result or transcription may contain a mathematical error. | **Hard blocker.** Always shown on the Board (even with `Sources` off) and **pauses downstream Frontier and Cook** until a human clears the flag. |
 
 ---
 
@@ -169,10 +169,10 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 
 ### Two queues: Agent Frontier vs Human Sign-off
 
-1. **Agent Frontier (`autocrank next`, `cook`, `swarm`):**
+1. **Agent Frontier (`autocrank next`, `cook`, Board Cook):**
    - Pulls active `CLAIM` Thread cards with structural work (`DRAFT`, `STALE`, `UNREF`, `GAP`, `FAIL`, `LOCK!`, failed checks) whose upstream dependencies have no structural blockers and no `SUSP` suspect Library cards.
    - **Ignores passive human source sign-off (`SRC?` / `sgn`).** If a lemma passed its checks and blind referee while citing an `OCR` or `DRAFT` Library card, agents treat it as ready upstream context and keep proving downstream claims.
-   - **Stops at `SUSP` suspect sources.** If an agent or human flags a cited Library card as suspect, every downstream Thread card pauses and stays out of `next` and `swarm` until a human clears the flag or the dependency changes.
+   - **Stops at `SUSP` suspect sources.** If an agent or human flags a cited Library card as suspect, every downstream Thread card pauses and stays out of `next` and Cook until a human clears the flag or the dependency changes.
 
 2. **Human Sign-off Queue (**Sign-off (`V`)** on Board, Workbench `Sign-off` filter, and Library `Todo` / `Susp` filters):**
    - Lists root Library cards that need human review, ordered with `SUSP` suspect sources first and then by downstream blast radius.
@@ -186,13 +186,13 @@ Unhashed reminder: double-check degree shift at $p = 5$ against page 5 before si
 | --- | --- | --- | --- | --- |
 | Create or edit Thread cards (`CLAIM`, `DEF`, `EX`) | `new-card`, file edit, Workbench | Allowed | Allowed | Statements locked via `lock-statement` fail check (`LOCK!`) if edited. |
 | Run checks (`python`, `sage`, `gp`, `lean`) | `run-check`, Workbench **Run** | Allowed | Allowed | CLI writes `.evidence/` receipt bound to claim hash + script hash. |
-| Run blind referee audit | `referee run`, Board **Run referee**, `cook`, `swarm` | Allowed (must run in fresh zero-history process) | Allowed | Built-in CLI referees run locked down; never self-referee in the authoring chat. |
-| Run opt-in statement fidelity check | `referee fidelity`, Workbench **Statement fidelity check**, Swarm **Check statement fidelity** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Runs blind (`DriverRole::Referee`, proofs/notes stripped) and logs `StatementAction::FidelityCheck` without altering `EpistemicState`. |
+| Run blind referee audit | `referee run`, Board **Run referee**, `cook` | Allowed (must run in fresh zero-history process) | Allowed | Built-in CLI referees run locked down; never self-referee in the authoring chat. |
+| Run opt-in statement fidelity check | `referee fidelity`, Workbench **Statement fidelity check**, Cook **Check statement fidelity** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Runs blind (`DriverRole::Referee`, proofs/notes stripped) and logs `StatementAction::FidelityCheck` without altering `EpistemicState`. |
 | Convert card kind (`definition`/`example` to `claim`) | `card set-kind <t> <c> claim`, Workbench **Kind** | Allowed interactively (blocked in `AUTOCRANK_COOK_WORKER`) | Allowed | Refuses locked cards; preserves heading suffixes and `## Notes`. |
 | **Convert card kind (`claim` to `definition`/`example`)** | `card set-kind <t> <c> definition\|example [--force]`, Workbench **Kind** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, fail-closed `claude-pre-bash` allowlist, and `--force` proof-preservation guard. |
-| Run automated build loops | `next`, `cook`, `swarm` | Allowed | Allowed | Respects structural blockers, `SUSP` pauses, and worktree tamper guards. |
+| Run automated build loops | `next`, `cook`, Board **Cook** | Allowed | Allowed | Respects structural blockers, `SUSP` pauses, and worktree tamper guards. |
 | Add Library papers and `draft`/`ocr_unverified` `SRC` cards | `source add`, `source add-excerpt` | Allowed | Allowed | Auto-verifies only on exact `OpenedTex` theorem environment match. |
-| Flag a Library `SRC` card as suspect | `source suspect <source> <slug>`, Library **Flag as suspect** | Allowed (recommended when an error is spotted) | Allowed | Sets `suspect = true` and pauses downstream Frontier/Swarm. |
+| Flag a Library `SRC` card as suspect | `source suspect <source> <slug>`, Library **Flag as suspect** | Allowed (recommended when an error is spotted) | Allowed | Sets `suspect = true` and pauses downstream Frontier/Cook. |
 | **Verify a Library `SRC` card against PDF** | `source verify-excerpt`, Library **Verify excerpt against PDF**, Sign-off **Mark verified** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, hooks, `cook` guard, and `.evidence/_excerpts/` hash receipt. |
 | **Clear a `SUSP` suspect flag** | `source suspect --clear`, Library / Sign-off **Clear suspect** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, hooks, and `cook` guard. |
 | **Human card sign-off / waive a `GAP`** | `verify [--waive-gap]`, Workbench **Verify (human sign-off)** | **Blocked** | **Human-only** | Interactive TTY / browser gate, agent-env check, and hooks. `FAIL` is never waivable. |

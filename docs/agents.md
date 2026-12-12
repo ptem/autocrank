@@ -115,7 +115,7 @@ Both hook configs call the compiled `autocrank hook` subcommand directly (no `jq
 - **Claude Code (`PostToolUse` on `Edit|Write|MultiEdit`):** `autocrank hook claude-post-edit` runs `autocrank check` whenever an edit touches `threads/`, `library/`, `conventions.toml`, or `project.toml`. Structural errors exit `2` on stderr; scoped KaTeX syntax lint issues (on `.md` cards/notes and `conventions.toml`) and newly stale receipts on directly affected cards emit non-blocking `PostToolUse` `additionalContext` JSON with exit `0`.
 - **Antigravity (`PostToolUse` on file edit/write tools):** `autocrank hook agy-post-edit` preserves native tool errors untouched (returns `{}` immediately if the incoming payload contains an `"error"`), returns `{}` when clean, or returns `overwriteResult` with exact diagnostics if `.evidence/` was edited, `autocrank check` fails, or scoped KaTeX/stale advisory warnings apply.
 
-**What hooks and human-only checks do (and don't do):** A coding agent on your machine runs with your account's file permissions. Hooks and human-only CLI checks stop an eager agent from signing off proofs, unlocking statements, or marking excerpts verified by accident — they are guardrails, not a security sandbox. Still glance at `.evidence/` and `library/excerpts/` changes in `git diff` or `autocrank sync` before committing or merging. In unattended `cook` and `swarm` runs, `autocrank` checks the worktree after every worker step and reverts any changes to `.evidence/`, card-kind downgrades, forged `verified` excerpts, or unrelated tracked files automatically.
+**What hooks and human-only checks do (and don't do):** A coding agent on your machine runs with your account's file permissions. Hooks and human-only CLI checks stop an eager agent from signing off proofs, unlocking statements, or marking excerpts verified by accident — they are guardrails, not a security sandbox. Still glance at `.evidence/` and `library/excerpts/` changes in `git diff` or `autocrank sync` before committing or merging. In unattended `cook` runs, `autocrank` checks the worktree after every worker step and reverts any changes to `.evidence/`, card-kind downgrades, forged `verified` excerpts, or unrelated tracked files automatically.
 
 ---
 
@@ -183,7 +183,7 @@ model = "qwen2.5:32b"
 max_tokens = 4096
 ```
 
-Unattended `cook` and Board **Swarm** run inside isolated git worktrees under `.autocrank-worktrees/`, enforce a per-step timeout, use the pre-packed scoped `fix` prompt on `RefereeGap` and `Falsified`, run bound checks plus a locked-down fresh-context referee after every step (with optional cross-family `--second-opinion-driver` verification when a card passes after prior `GAP`/`FAIL` attempts), halt immediately on `ABSTAIN` or `A -> B -> A` oscillation, block `.evidence/`, `sources.toml`, and excerpt tampering, revert unrelated tracked edits, and pause Swarm auto-landing in **Review** (`ReviewRequired`) whenever a worker alters a card's statement, kind, conventions, sources, excerpts, bound checks, or helper files (offering an opt-in **Check statement fidelity** button right beside **Land branch** / **Discard branch**):
+Unattended CLI `cook` and Board **Cook** run inside isolated git worktrees under `.autocrank-worktrees/`, enforce a per-step timeout, use the pre-packed scoped `fix` prompt on `RefereeGap` and `Falsified`, run bound checks plus a locked-down fresh-context referee after every step (with optional cross-family `--second-opinion-driver` verification when a card passes after prior `GAP`/`FAIL` attempts), halt immediately on `ABSTAIN` or `A -> B -> A` oscillation, block `.evidence/`, `sources.toml`, and excerpt tampering, revert unrelated tracked edits, and pause auto-landing in **Review** (`ReviewRequired`) whenever a worker alters a card's statement, kind, conventions, sources, excerpts, bound checks, or helper files (offering an opt-in **Check statement fidelity** button right beside **Land branch** / **Discard branch**):
 
 ```bash
 autocrank cook --thread main --max-steps 4 \
@@ -205,8 +205,8 @@ Different `autocrank` operations need very different levels of CLI access:
 | Operation | Needs file writes or shell? | Opt-in required? | What `autocrank` passes |
 | --- | --- | --- | --- |
 | **Interactive chat** (`next`, `context`, `run-check`, `link`, etc.) | Handled by your own CLI session | No | Nothing — your normal interactive CLI permissions apply. |
-| **Blind referee** (`referee run`, Board **Run referee**, `cook`/`swarm` referee step) | **No** (read-only audit) | No | `claude`: `-p --tools "" --strict-mcp-config --disable-slash-commands --setting-sources "" --output-format json --no-session-persistence` + `DISABLE_PROMPT_CACHING=1`<br>`codex`: `--sandbox read-only`<br>`agy`: `--input-format stream-json --output-format stream-json --disable-slash-commands`<br>`gemini`: `--output-format json` |
-| **Unattended Dev worker** (`autocrank cook`, Board **Swarm** dev/fix step) | **Yes** (edits cards/checks and runs verification scripts headless) | **Yes** (local opt-in; off by default) | See table below. |
+| **Blind referee** (`referee run`, Board **Run referee**, `cook` referee step) | **No** (read-only audit) | No | `claude`: `-p --tools "" --strict-mcp-config --disable-slash-commands --setting-sources "" --output-format json --no-session-persistence` + `DISABLE_PROMPT_CACHING=1`<br>`codex`: `--sandbox read-only`<br>`agy`: `--input-format stream-json --output-format stream-json --disable-slash-commands`<br>`gemini`: `--output-format json` |
+| **Unattended Dev worker** (`autocrank cook`, Board **Cook** dev/fix step) | **Yes** (edits cards/checks and runs verification scripts headless) | **Yes** (local opt-in; off by default) | See table below. |
 
 Headless Dev workers have no interactive terminal to answer approval prompts — without an explicit permission flag, non-interactive CLIs either deny `Edit`/`Write`/`Bash` or stay read-only. When you opt in for a workspace, `autocrank` injects the permission flag for the chosen built-in CLI:
 
@@ -219,11 +219,11 @@ Headless Dev workers have no interactive terminal to answer approval prompts —
 
 #### Your options for managing permissions
 
-1. **Per-workspace first-time opt-in (default):** Unattended Dev permissions start **off** (`allow_unattended_workers = false`). The first time you run Swarm or Cook in a repository, `autocrank` shows the exact flag for the selected driver and asks you to opt in:
-   - **Web UI (Board Swarm / Cook modal):** check the inline consent box; submitting saves `allow_unattended_workers = true` to gitignored `.autocrank/local.toml`.
+1. **Per-workspace first-time opt-in (default):** Unattended Dev permissions start **off** (`allow_unattended_workers = false`). The first time you run Cook in a repository, `autocrank` shows the exact flag for the selected driver and asks you to opt in:
+   - **Web UI (Board Cook modal):** check the inline consent box; submitting saves `allow_unattended_workers = true` to gitignored `.autocrank/local.toml`.
    - **CLI (`autocrank cook`):** answer `[y/N]` once on an interactive terminal, or pass `--allow-unattended` once in non-interactive shells.
    - Consent is **never** read from committed `project.toml`, so cloning someone else's repository cannot pre-enable unattended shell execution on your machine.
-2. **Global opt-in or per-repo revoke in `/settings`:** Open `/settings?section=local` and use **Unattended Cook / Swarm worker permissions**:
+2. **Global opt-in or per-repo revoke in `/settings`:** Open `/settings?section=local` and use **Unattended Cook worker permissions**:
    - Under **Global (`~/.config`)** (`~/.config/autocrank/settings.toml`), switch to **Allow automatically** if you want all workspaces on this machine opted in.
    - Under **This repo (`.autocrank`)** (`.autocrank/local.toml`), allow a single repo or set **Require opt-in** to override a global opt-in and block unattended workers for an untrusted repo.
 3. **Narrower custom permissions in `drivers.toml`:** If you do not want `--dangerously-skip-permissions` or `--approval-mode yolo`, configure your own permission flags in `~/.config/autocrank/drivers.toml` or gitignored repo `drivers.toml`. When `autocrank` sees an explicit permission flag on a driver (`--permission-mode`, `--allowedTools`/`--allowed-tools`, `--mode`, `--sandbox`/`-s`, `--approval-mode`, `--yolo`/`-y`), it leaves your flags intact, does **not** inject its default flag, and does not prompt for the default override:

@@ -3483,6 +3483,7 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     assert!(board_html.contains(r#"id="cb-swarm-btn""#));
     assert!(board_html.contains(r#"id="cb-swarm-modal""#));
     assert!(board_html.contains(r#"id="cb-swarm-preflight""#));
+    assert!(board_html.contains(r#"data-cook-pan="1""#));
     assert!(board_html.contains(r#"id="cb-swarm-dev-model""#));
     assert!(board_html.contains(r#"id="cb-swarm-ref-model""#));
     assert!(board_html.contains(r#"id="cb-swarm-commit-ws""#));
@@ -5576,7 +5577,7 @@ async fn board_cook_non_frontier_option_a_toolbar_scope_and_preflight() {
         "top nav must not link to retired /runs"
     );
 
-    // 2. Workspace /graph includes t2/ext-leaf as frontier (Swarm (1)) + non-frontier claims
+    // 2. Workspace /graph includes t2/ext-leaf as frontier (Cook (1)) + non-frontier claims
     let r_all = app
         .clone()
         .oneshot(
@@ -5599,7 +5600,7 @@ async fn board_cook_non_frontier_option_a_toolbar_scope_and_preflight() {
             .to_vec(),
     )
     .unwrap();
-    assert!(html_all.contains(r#"id="cb-swarm-btn" class="primary" data-toolbar-mode="frontier" data-idle-label="Swarm (1)""#));
+    assert!(html_all.contains(r#"id="cb-swarm-btn" class="primary" data-toolbar-mode="frontier" data-idle-label="Cook (1)""#));
     assert!(html_all.contains(r#"value="t2/ext-leaf""#));
 
     // 3. /api/swarm/preflight includes non-frontier `t1/top-nf` in `target_dirty_by_card`
