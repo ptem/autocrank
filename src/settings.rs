@@ -952,22 +952,24 @@ pub struct ToolProbe {
     pub detail: String,
 }
 
+pub const ENV_TOOL_SPECS: &[(&str, &str)] = &[
+    ("python3", "add \"python\" to flake.nix"),
+    ("lean", "add \"lean4\" to flake.nix"),
+    ("lake", "included with lean4"),
+    ("leanchecker", "included with lean4"),
+    ("sage", "add \"sage\" to flake.nix"),
+    ("gp", "add \"pari\" to flake.nix"),
+    ("pdftotext", "bundled by mkResearchShell (poppler)"),
+    ("pdftoppm", "bundled by mkResearchShell (poppler)"),
+    ("pdflatex", "add \"tex\" to flake.nix"),
+    ("typst", "add \"typst\" to flake.nix"),
+    ("git", "required for Sync & Cook"),
+    ("nix", "optional reproducible research shell"),
+    ("direnv", "optional auto-activating dev shell"),
+];
+
 pub fn inspect_env_tools() -> Vec<ToolProbe> {
-    let specs: &[(&'static str, &'static str)] = &[
-        ("python3", "add \"python\" to flake.nix"),
-        ("lean", "add \"lean4\" to flake.nix"),
-        ("lake", "included with lean4"),
-        ("sage", "add \"sage\" to flake.nix"),
-        ("gp", "add \"pari\" to flake.nix"),
-        ("pdftotext", "bundled by mkResearchShell (poppler)"),
-        ("pdftoppm", "bundled by mkResearchShell (poppler)"),
-        ("pdflatex", "add \"tex\" to flake.nix"),
-        ("typst", "add \"typst\" to flake.nix"),
-        ("git", "required for Sync & Cook"),
-        ("nix", "optional reproducible research shell"),
-        ("direnv", "optional auto-activating dev shell"),
-    ];
-    specs
+    ENV_TOOL_SPECS
         .iter()
         .map(|(bin, hint)| match find_executable(bin) {
             Some(p) => ToolProbe {

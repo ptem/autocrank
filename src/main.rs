@@ -1,5 +1,6 @@
 mod audit;
 mod bibtex;
+mod cli;
 mod cook;
 mod digest;
 mod drivers;
@@ -33,51 +34,35 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
+use crate::cli::{
+    parse_effort_flag, parse_optional_effort_flag, resolve_driver_name, resolve_for_card_arg,
+    resolve_root,
+};
 use crate::cook::{
     CookOptions, format_cook_diff_report, inspect_cook_branch, merge_cook_branch, run_cook,
 };
 use crate::digest::render_digest;
-use crate::drivers::{
-    COOK_WORKER_ENV, CliFamily, DriverConfig, detect_cli_family, is_cook_worker_env, load_drivers,
-    load_drivers_optional_ws, probe_driver_catalog_optional_ws,
-};
+use crate::drivers::{COOK_WORKER_ENV, is_cook_worker_env, load_drivers};
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
-use crate::library::{
-    CreateExcerptOpts, EditSourceOpts, ManualSourceOpts, PdfAddOptions, add_arxiv_source,
-    add_doi_source, add_grouped_reference_excerpt, add_local_pdf_with_options,
-    add_reference_source, add_url_pdf_with_options, attach_local_pdf, attach_transcript,
-    backfill_excerpt_receipts, check_human_excerpt_verify_gate, check_human_only_gate,
-    collect_pdf_files, create_excerpt_with_meta, edit_library_source,
-    hydrate_local_pdfs_from_paths, hydrate_remote_sources, import_bibtex_str, load_library,
-    normalize_arxiv_id, normalize_doi, parse_grouped_ref_target, render_pdf_pages,
-    search_library_detailed, set_excerpt_status, set_excerpt_suspect_with_reason,
-    verify_all_source_excerpts,
-};
+use crate::library::{backfill_excerpt_receipts, check_human_only_gate};
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_for_path,
     verify_manuscript,
 };
 use crate::merkle::{
     CardKey, compute_next_frontier_for, compute_signoff_queue_for, evaluate_workspace, sha256_file,
-    source_citation_blast_radius,
 };
 use crate::model::*;
-use crate::prechecks::run_referee_prechecks;
-use crate::referee::{
-    FidelityExecOptions, FidelityExecResult, FidelityTarget, ManualRefereeSubchecks, PromptRole,
-    RefereeExecOptions, RefereeExecResult, RefereePrep, compose_fidelity_prompt, compose_prompt,
-    execute_fidelity_pass, execute_prepared_referee_pass, parse_referee_output_detailed,
-    prepare_fidelity_pass, prepare_referee_pass, record_manual_referee_pass_with_subchecks,
-};
+use crate::referee::{FidelityTarget, PromptRole, compose_fidelity_prompt, compose_prompt};
 use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
     DeadEndCardSpec, FromExcerptOptions, InitOptions, Workspace, add_convention, add_route,
     add_shared_convention, create_card_from_excerpt, create_card_from_title, create_dead_end_card,
-    create_thread, detect_default_drivers, find_executable, init_workspace_with_options,
-    is_valid_slug, lock_card_statement, migrate_routes, parse_claim_file, render_thread_context,
-    set_card_kind, set_claim_lifecycle, set_claim_priority, slugify, unique_slug_in,
-    update_claim_link, update_route,
+    create_thread, find_executable, init_workspace_with_options, is_valid_slug,
+    lock_card_statement, migrate_routes, parse_claim_file, render_thread_context, set_card_kind,
+    set_claim_lifecycle, set_claim_priority, slugify, unique_slug_in, update_claim_link,
+    update_route,
 };
 
 #[derive(Parser)]
@@ -546,7 +531,7 @@ enum CookAction {
 }
 
 #[derive(Subcommand)]
-enum SourceAction {
+pub(crate) enum SourceAction {
     /// Add one or more arXiv IDs/URLs, DOIs, `.bib` files, Stacks/Kerodon/Mathlib refs, PDF URLs, local PDFs, or manual references
     Add {
         /// Optional targets: arXiv ID/URL, DOI, `.bib` file, `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, PDF URL, local PDF, or folder
@@ -868,7 +853,7 @@ enum ClaimAction {
 }
 
 #[derive(Subcommand)]
-enum RefereeAction {
+pub(crate) enum RefereeAction {
     /// Run zero-token deterministic pre-checks (vacuous stubs, handwaves, unlinked conventions)
     Precheck { thread: String, claim: String },
     /// Record a verdict manually or parse a fenced `autocrank-verdict` block from stdin
@@ -1064,13 +1049,6 @@ fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
     }
 }
 
-fn resolve_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    match explicit {
-        Some(p) => Ok(p),
-        None => Workspace::find_root(&std::env::current_dir()?),
-    }
-}
-
 fn validate_thread_filter(ws: &Workspace, thread: Option<&str>) -> Result<()> {
     if let Some(tf) = thread
         && !ws.threads.contains_key(tf)
@@ -1078,31 +1056,6 @@ fn validate_thread_filter(ws: &Workspace, thread: Option<&str>) -> Result<()> {
         bail!("unknown thread `{tf}`");
     }
     Ok(())
-}
-
-fn apply_source_metadata_overrides(
-    root: &std::path::Path,
-    slug: &str,
-    url: Option<&str>,
-    identifier: Option<&str>,
-    note: Option<&str>,
-) -> Result<Option<crate::model::LibrarySource>> {
-    if url.is_none() && identifier.is_none() && note.is_none() {
-        return Ok(None);
-    }
-    let (updated, _) = edit_library_source(
-        root,
-        slug,
-        &EditSourceOpts {
-            citation: None,
-            kind: None,
-            doi: None,
-            url,
-            identifier,
-            ref_note: note,
-        },
-    )?;
-    Ok(Some(updated))
 }
 
 #[tokio::main]
@@ -1355,46 +1308,9 @@ async fn main() -> Result<()> {
             {
                 bail!("unknown thread `{tf}`");
             }
-            let for_target: Option<CardKey> = if let Some(ref raw) = for_card {
-                let raw_t = raw.trim();
-                if let Some((t_part, c_part)) = raw_t.split_once('/') {
-                    let Some(td) = ws.threads.get(t_part) else {
-                        bail!("unknown thread `{t_part}` in `--for {raw_t}`");
-                    };
-                    if !td.claims.contains_key(c_part) {
-                        bail!("unknown card `{t_part}/{c_part}`");
-                    }
-                    Some(CardKey::new(t_part, c_part))
-                } else if let Some(ref tf) = thread {
-                    let td = &ws.threads[tf];
-                    if !td.claims.contains_key(raw_t) {
-                        bail!("unknown card `{tf}/{raw_t}`");
-                    }
-                    Some(CardKey::new(tf, raw_t))
-                } else {
-                    let matches: Vec<CardKey> = ws
-                        .threads
-                        .iter()
-                        .filter(|(_, td)| td.claims.contains_key(raw_t))
-                        .map(|(t_slug, _)| CardKey::new(t_slug, raw_t))
-                        .collect();
-                    match matches.as_slice() {
-                        [only] => Some(only.clone()),
-                        [] => bail!("unknown card `{raw_t}`"),
-                        many => {
-                            let list: Vec<String> = many
-                                .iter()
-                                .map(|k| format!("{}/{}", k.thread, k.card))
-                                .collect();
-                            bail!(
-                                "ambiguous card `{raw_t}` (matches: {}); specify `<thread>/{raw_t}`",
-                                list.join(", ")
-                            );
-                        }
-                    }
-                }
-            } else {
-                None
+            let for_target: Option<CardKey> = match for_card.as_deref() {
+                Some(raw) => Some(resolve_for_card_arg(&ws, thread.as_deref(), raw, false)?),
+                None => None,
             };
             let ws_eval = evaluate_workspace(&ws);
             let frontier =
@@ -1796,311 +1712,9 @@ async fn main() -> Result<()> {
             let (pdf, _) = compile_pdf(&ws, &thread, &source).await?;
             println!("Compiled PDF: {}", pdf.display());
         }
-        Commands::Referee { action } => match action {
-            RefereeAction::Precheck { thread, claim } => {
-                let root = resolve_root(cli.root)?;
-                let ws = Workspace::load(&root)?;
-                let td = ws
-                    .threads
-                    .get(&thread)
-                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                let ws_eval = evaluate_workspace(&ws);
-                let eval = &ws_eval.threads[&thread];
-                let rep = run_referee_prechecks(&ws, td, eval, &claim);
-                for b in &rep.blockers {
-                    eprintln!("[BLOCKER:{}] {}", b.code, b.message);
-                }
-                for w in &rep.warnings {
-                    println!("[WARN:{}] {}", w.code, w.message);
-                }
-                if rep.has_blockers() {
-                    bail!(
-                        "referee pre-check failed with {} blocker(s)",
-                        rep.blockers.len()
-                    );
-                }
-                println!(
-                    "OK: referee pre-check passed for `{thread}/{claim}` ({} warning(s)).",
-                    rep.warnings.len()
-                );
-            }
-            RefereeAction::Record {
-                thread,
-                claim,
-                verdict,
-                reviewer,
-                notes,
-            } => {
-                if is_cook_worker_env() {
-                    println!(
-                        "[autocrank] skipped `referee record` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not record referee verdicts or touch `.evidence/`; exit now so the harness runs bound checks and a fresh blind referee."
-                    );
-                    return Ok(());
-                }
-                let root = resolve_root(cli.root)?;
-                let ws = Workspace::load(&root)?;
-                let td = ws
-                    .threads
-                    .get(&thread)
-                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                if !td.claims.contains_key(&claim) {
-                    bail!("unknown card `{thread}/{claim}`");
-                }
-                let raw_notes = match notes {
-                    Some(n) => n,
-                    None if std::io::stdin().is_terminal() => {
-                        if verdict.is_some() {
-                            String::new()
-                        } else {
-                            bail!(
-                                "no referee output on stdin (interactive terminal); pipe a fenced `autocrank-verdict` block on stdin or pass `--verdict <PASS|GAP|FAIL|ABSTAIN> --notes \"...\"`"
-                            );
-                        }
-                    }
-                    None => {
-                        let mut buf = String::new();
-                        std::io::stdin().read_to_string(&mut buf)?;
-                        buf
-                    }
-                };
-                let (v, parsed_notes, proof_audit, check_audit, excerpt_coverage) = match verdict {
-                    Some(vs) => {
-                        let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
-                            anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL | ABSTAIN)")
-                        })?;
-                        let trimmed = raw_notes.trim().to_string();
-                        if parsed_v == RefereeVerdict::Abstain && trimmed.is_empty() {
-                            bail!(
-                                "`--verdict ABSTAIN` requires a concrete non-empty reason in `--notes` or stdin"
-                            );
-                        }
-                        (parsed_v, trimmed, None, None, None)
-                    }
-                    None => {
-                        let p = parse_referee_output_detailed(&raw_notes)?;
-                        (
-                            p.verdict,
-                            p.notes,
-                            p.proof_audit,
-                            p.check_audit,
-                            p.excerpt_coverage,
-                        )
-                    }
-                };
-                let rec = record_manual_referee_pass_with_subchecks(
-                    &ws,
-                    &thread,
-                    &claim,
-                    v,
-                    reviewer,
-                    parsed_notes,
-                    ManualRefereeSubchecks {
-                        proof_audit,
-                        check_audit,
-                        excerpt_coverage,
-                    },
-                )?;
-                let pass_note = if rec.pass_count > 1 {
-                    format!(
-                        " (governing={} across {} passes)",
-                        rec.governing_verdict, rec.pass_count
-                    )
-                } else {
-                    String::new()
-                };
-                println!(
-                    "Recorded referee verdict `{v}` for `{thread}/{claim}` on hash {}{pass_note}",
-                    rec.short_hash
-                );
-            }
-            RefereeAction::Run {
-                thread,
-                claim,
-                driver,
-                model,
-                effort,
-                skip_prechecks,
-            } => {
-                if is_cook_worker_env() {
-                    println!(
-                        "[autocrank] skipped `referee run` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not run nested referees or spawn referee subagents; exit now so the harness runs bound checks and a fresh blind referee."
-                    );
-                    return Ok(());
-                }
-                let root = resolve_root(cli.root)?;
-                let ws = Workspace::load(&root)?;
-                let eff = crate::settings::load_effective_settings(&ws);
-                let eff_level = match effort.as_deref() {
-                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!(
-                            "invalid `--effort` value `{raw}` (expected low | medium | high | max)"
-                        )
-                    })?,
-                    None => eff.default_referee_effort,
-                };
-                let prepared = match prepare_referee_pass(
-                    &ws,
-                    &thread,
-                    &claim,
-                    skip_prechecks,
-                    None,
-                )
-                .await?
-                {
-                    RefereePrep::BlockedByPrecheck {
-                        snapshot,
-                        precheck,
-                        notes,
-                        ..
-                    } => {
-                        for w in &precheck.warnings {
-                            eprintln!("[precheck:warn:{}] {}", w.code, w.message);
-                        }
-                        println!(
-                            "Pre-check blocked LLM referee on `{thread}/{claim}` (hash {}); recorded GAP:\n{notes}",
-                            snapshot.short_hash
-                        );
-                        return Ok(());
-                    }
-                    RefereePrep::Ready(p) => {
-                        for w in &p.precheck.warnings {
-                            eprintln!("[precheck:warn:{}] {}", w.code, w.message);
-                        }
-                        p
-                    }
-                };
-
-                let driver_name = driver
-                    .or(eff.default_referee_driver)
-                    .unwrap_or_else(|| "claude-code".into());
-                let drivers = load_drivers(&root)?;
-                let drv = drivers
-                    .drivers
-                    .get(&driver_name)
-                    .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
-
-                let exec_opts = RefereeExecOptions {
-                    ws_root: &root,
-                    ledger_root: &root,
-                    driver_name: &driver_name,
-                    driver: drv,
-                    model,
-                    effort: eff_level,
-                    step_timeout: Some(std::time::Duration::from_secs(900)),
-                    log_tx: None,
-                    cancel_rx: None,
-                    evidence_lock: None,
-                };
-                let RefereeExecResult::Completed(out) =
-                    execute_prepared_referee_pass(&prepared, &exec_opts).await?
-                else {
-                    unreachable!("CLI referee run has no cancellation channel");
-                };
-                for w in &out.invocation.warnings {
-                    eprintln!("[warn] {w}");
-                }
-                if out.skipped_clobber {
-                    eprintln!(
-                        "[warn] card changed to a newer revision with existing referee receipt(s) while pass ran on {}; preserved newer receipt(s) in .evidence/",
-                        out.snapshot.short_hash
-                    );
-                } else if out.changed_during_run {
-                    eprintln!(
-                        "[warn] card changed while referee ran; recorded {} against audited hash {} (now Stale)",
-                        out.verdict, out.snapshot.short_hash
-                    );
-                }
-                let pass_note = if out.pass_count > 1 {
-                    format!(
-                        " | governing={} ({} passes)",
-                        out.governing_verdict, out.pass_count
-                    )
-                } else {
-                    String::new()
-                };
-                let model_tag = out
-                    .invocation
-                    .model
-                    .as_deref()
-                    .map(|m| format!(", model={m}"))
-                    .unwrap_or_default();
-                println!(
-                    "Referee ({driver_name}, {}, effort={eff_level}{model_tag}, {}ms) verdict: {} on {}{pass_note}\n{}",
-                    out.invocation.harness,
-                    out.invocation.wall_ms,
-                    out.verdict,
-                    out.snapshot.short_hash,
-                    out.notes
-                );
-            }
-            RefereeAction::Fidelity {
-                thread,
-                claim,
-                against,
-                against_excerpt,
-                driver,
-                model,
-                effort,
-            } => {
-                let root = resolve_root(cli.root)?;
-                let ws = Workspace::load(&root)?;
-                let target = if against_excerpt {
-                    FidelityTarget::Excerpt
-                } else if let Some(r) = against {
-                    FidelityTarget::GitRef(r)
-                } else {
-                    FidelityTarget::Auto
-                };
-                let prepared = prepare_fidelity_pass(&ws, &thread, &claim, &target, 50)?;
-
-                let eff = crate::settings::load_effective_settings(&ws);
-                let driver_name = driver
-                    .or(eff.default_referee_driver)
-                    .unwrap_or_else(|| "claude-code".into());
-                let eff_level = match effort.as_deref() {
-                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!(
-                            "invalid `--effort` value `{raw}` (expected low | medium | high | max)"
-                        )
-                    })?,
-                    None => eff.default_referee_effort,
-                };
-                let drivers = load_drivers(&root)?;
-                let drv = drivers
-                    .drivers
-                    .get(&driver_name)
-                    .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
-                let exec_opts = FidelityExecOptions {
-                    ws_root: &root,
-                    ledger_root: &root,
-                    driver_name: &driver_name,
-                    driver: drv,
-                    model,
-                    effort: eff_level,
-                    step_timeout: None,
-                    log_tx: None,
-                    cancel_rx: None,
-                    evidence_lock: None,
-                    persist_evidence: true,
-                };
-                let FidelityExecResult::Completed(out) =
-                    execute_fidelity_pass(&prepared, &exec_opts).await?
-                else {
-                    bail!("fidelity check cancelled");
-                };
-                for w in &out.invocation.warnings {
-                    eprintln!("[warn] {w}");
-                }
-                let from_short = &out.baseline.from_statement_hash
-                    [..7.min(out.baseline.from_statement_hash.len())];
-                let to_short =
-                    &out.baseline.to_statement_hash[..7.min(out.baseline.to_statement_hash.len())];
-                println!(
-                    "Statement fidelity `{}` recorded on `{thread}/{claim}` (baseline `{}`, {from_short} -> {to_short}) [effort={eff_level}, {}ms]\n{}",
-                    out.verdict, out.baseline.label, out.invocation.wall_ms, out.notes
-                );
-            }
-        },
+        Commands::Referee { action } => {
+            cli::referee::run_referee_command(cli.root, action).await?;
+        }
         Commands::Verify {
             thread,
             claim,
@@ -2336,22 +1950,7 @@ async fn main() -> Result<()> {
                 if lc != Lifecycle::Active
                     && let Ok(ws) = Workspace::load(&root)
                 {
-                    let mut active_dependents = Vec::new();
-                    for (t_slug, td) in &ws.threads {
-                        for (c_id, cdoc) in &td.claims {
-                            if cdoc.frontmatter.lifecycle != Lifecycle::Active
-                                || cdoc.frontmatter.kind == CardKind::DeadEnd
-                            {
-                                continue;
-                            }
-                            if cdoc.frontmatter.deps.iter().any(|raw| {
-                                let (dt, dc) = crate::merkle::parse_card_ref(t_slug, raw);
-                                dt == thread && dc == claim
-                            }) {
-                                active_dependents.push(format!("{t_slug}/{c_id}"));
-                            }
-                        }
-                    }
+                    let active_dependents = crate::graph::direct_card_uses(&ws, &thread, &claim);
                     if !active_dependents.is_empty() {
                         eprintln!(
                             "[warn] `{thread}/{claim}` is now `{lc}`, but active card(s) still depend on it: {} (unlink or re-activate to keep `autocrank audit` clean)",
@@ -2411,6 +2010,18 @@ async fn main() -> Result<()> {
                         "Updated `{thread}/{claim}` kind: {} -> {}",
                         out.old_kind, out.new_kind
                     );
+                    if out.new_kind == CardKind::DeadEnd
+                        && let Ok(ws) = Workspace::load(&root)
+                    {
+                        let active_dependents =
+                            crate::graph::direct_card_uses(&ws, &thread, &claim);
+                        if !active_dependents.is_empty() {
+                            eprintln!(
+                                "[warn] `{thread}/{claim}` is now `dead_end`, but active card(s) still depend on it: {} (unlink them to clear broken-dependency taint)",
+                                active_dependents.join(", ")
+                            );
+                        }
+                    }
                 } else {
                     println!(
                         "`{thread}/{claim}` is already `kind = \"{}\"` (no change).",
@@ -2495,245 +2106,7 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Doctor { probe } => {
-            println!("== autocrank doctor ==");
-            println!("\nSubscription CLIs & local models:");
-            for (bin, drv) in [
-                ("claude", "claude-code"),
-                ("codex", "codex-cli"),
-                ("agy", "agy-cli"),
-                ("gemini", "gemini-cli"),
-                ("ollama", "ollama-local"),
-            ] {
-                match find_executable(bin) {
-                    Some(p) => println!("  [ok]      {bin:<12} ({drv}) -> {}", p.display()),
-                    None => println!("  [missing] {bin:<12} ({drv})"),
-                }
-            }
-            println!("\nAPI keys (optional):");
-            for (env_k, drv) in [
-                ("ANTHROPIC_API_KEY", "anthropic-api"),
-                ("OPENAI_API_KEY", "openai-api"),
-                ("GEMINI_API_KEY", "gemini-api"),
-            ] {
-                let present = std::env::var(env_k).is_ok_and(|v| !v.trim().is_empty());
-                println!(
-                    "  [{}] {env_k:<18} ({drv})",
-                    if present { "set    " } else { "unset  " }
-                );
-            }
-            println!("\nMath, PDF, & VCS tools:");
-            let mut missing_tools: std::collections::BTreeSet<&str> =
-                std::collections::BTreeSet::new();
-            for bin in [
-                "git",
-                "pdftotext",
-                "pdftoppm",
-                "python3",
-                "sage",
-                "gp",
-                "lean",
-                "lake",
-                "leanchecker",
-                "pdflatex",
-                "typst",
-            ] {
-                match find_executable(bin) {
-                    Some(p) => println!("  [ok]      {bin:<12} -> {}", p.display()),
-                    None => {
-                        println!("  [missing] {bin:<12}");
-                        missing_tools.insert(bin);
-                    }
-                }
-            }
-            let (rec_dev, rec_ref) = detect_default_drivers();
-            println!("\nRecommended drivers on this machine: dev=`{rec_dev}`, referee=`{rec_ref}`");
-
-            let mut has_nix_flake = false;
-            let resolved_root = resolve_root(cli.root.clone()).ok();
-            if let Some(ref root) = resolved_root
-                && let Ok(ws) = Workspace::load(root)
-            {
-                println!("\nWorkspace `{}` ({}):", ws.config.name, root.display());
-                match load_drivers(root) {
-                    Err(e) => println!("  [error]   drivers config failed to load: {e}"),
-                    Ok(drivers) => {
-                        let eff = crate::settings::load_effective_settings(&ws);
-                        for (role, drv_opt) in [
-                            ("default_dev_driver", eff.default_dev_driver.as_deref()),
-                            (
-                                "default_referee_driver",
-                                eff.default_referee_driver.as_deref(),
-                            ),
-                        ] {
-                            let Some(name) = drv_opt else {
-                                println!("  [warn]    {role} is unset");
-                                continue;
-                            };
-                            match drivers.drivers.get(name) {
-                                None => println!(
-                                    "  [error]   {role} = `{name}` not found in drivers.toml"
-                                ),
-                                Some(DriverConfig::Cli { cmd, .. }) => {
-                                    let bin = cmd.first().map_or("", |s| s.as_str());
-                                    if find_executable(bin).is_some()
-                                        || std::path::Path::new(bin).is_file()
-                                    {
-                                        println!(
-                                            "  [ok]      {role} = `{name}` (CLI `{bin}` found)"
-                                        );
-                                        if detect_cli_family(bin) == CliFamily::Claude
-                                            && std::env::var("ANTHROPIC_API_KEY")
-                                                .is_ok_and(|v| !v.trim().is_empty())
-                                        {
-                                            println!(
-                                                "  [warn]    ANTHROPIC_API_KEY is set in this shell — `{bin}` will bill API credits instead of Claude Pro/Max subscription OAuth"
-                                            );
-                                        }
-                                    } else {
-                                        println!(
-                                            "  [warn]    {role} = `{name}` requires CLI `{bin}`, which is not in PATH"
-                                        );
-                                    }
-                                }
-                                Some(DriverConfig::Anthropic { api_key_env, .. }) => {
-                                    let set = std::env::var(api_key_env)
-                                        .is_ok_and(|v| !v.trim().is_empty());
-                                    if set {
-                                        println!(
-                                            "  [ok]      {role} = `{name}` ({api_key_env} set)"
-                                        );
-                                    } else if rec_ref != name {
-                                        println!(
-                                            "  [warn]    {role} = `{name}` needs `{api_key_env}` (unset; consider setting `{rec_ref}` in project.toml)"
-                                        );
-                                    } else {
-                                        println!(
-                                            "  [warn]    {role} = `{name}` needs `{api_key_env}` (unset; export it or install a subscription CLI like claude/codex/gemini)"
-                                        );
-                                    }
-                                }
-                                Some(DriverConfig::OpenAiCompat {
-                                    api_key_env,
-                                    base_url,
-                                    ..
-                                }) => match api_key_env {
-                                    Some(env_k) => {
-                                        let set = std::env::var(env_k)
-                                            .is_ok_and(|v| !v.trim().is_empty());
-                                        if set {
-                                            println!("  [ok]      {role} = `{name}` ({env_k} set)");
-                                        } else {
-                                            println!(
-                                                "  [warn]    {role} = `{name}` needs `{env_k}` (unset; consider `{rec_ref}`)"
-                                            );
-                                        }
-                                    }
-                                    None => println!(
-                                        "  [ok]      {role} = `{name}` (local endpoint {base_url})"
-                                    ),
-                                },
-                            }
-                        }
-                    }
-                }
-                if root.join("flake.nix").is_file() && find_executable("nix").is_some() {
-                    has_nix_flake = true;
-                    let missing_runners: Vec<String> = ws
-                        .config
-                        .runners
-                        .values()
-                        .filter_map(|cmd| cmd.first())
-                        .filter(|bin| {
-                            !bin.is_empty()
-                                && find_executable(bin).is_none()
-                                && !std::path::Path::new(bin).is_file()
-                        })
-                        .cloned()
-                        .collect();
-                    if !missing_runners.is_empty() {
-                        if find_executable("direnv").is_some() {
-                            println!(
-                                "  [hint]    flake.nix present and runner(s) missing from PATH ({}) — run `direnv allow` (then `direnv exec . autocrank ...`) or `nix develop --command autocrank ...`",
-                                missing_runners.join(", ")
-                            );
-                        } else {
-                            println!(
-                                "  [hint]    flake.nix present and runner(s) missing from PATH ({}) — enter `nix develop` or run `nix develop --command autocrank ...`",
-                                missing_runners.join(", ")
-                            );
-                        }
-                    }
-                }
-            }
-            if probe {
-                if let Some(ref root) = resolved_root {
-                    for w in crate::drivers::tracked_local_config_warnings(root) {
-                        println!("  [warn]    {w}");
-                    }
-                }
-                println!("\nLive driver probes (zero generation tokens):");
-                let drivers = load_drivers_optional_ws(resolved_root.as_deref())?;
-                let catalog = probe_driver_catalog_optional_ws(
-                    resolved_root.as_deref(),
-                    &drivers,
-                    &std::collections::BTreeMap::new(),
-                )
-                .await;
-                let mut skipped: Vec<String> = Vec::new();
-                for entry in &catalog {
-                    if !entry.runnable {
-                        skipped.push(entry.name.clone());
-                        continue;
-                    }
-                    let tag = if entry.auth_ok {
-                        "[ok]     "
-                    } else {
-                        "[auth]   "
-                    };
-                    let live_count = entry.models.iter().filter(|m| m.source == "live").count();
-                    let mut extras = Vec::new();
-                    if let Some(ref dm) = entry.default_model
-                        && !dm.trim().is_empty()
-                    {
-                        extras.push(format!("default: {dm}"));
-                    }
-                    if live_count > 0 && !entry.auth_status.contains("live model") {
-                        extras.push(format!(
-                            "{live_count} live {}",
-                            if live_count == 1 { "model" } else { "models" }
-                        ));
-                    }
-                    let extra_str = if extras.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", extras.join(", "))
-                    };
-                    println!(
-                        "  {tag} {:<16} {}{extra_str}",
-                        entry.name, entry.auth_status
-                    );
-                    if let Some(ref note) = entry.billing_note {
-                        println!("            note: {note}");
-                    }
-                }
-                if !skipped.is_empty() {
-                    println!(
-                        "  [skipped] not installed or API key unset: {}",
-                        skipped.join(", ")
-                    );
-                }
-            }
-            let install_hints = format_doctor_install_hints(
-                &missing_tools,
-                cfg!(target_os = "macos"),
-                has_nix_flake,
-            );
-            if !install_hints.is_empty() {
-                println!("\nInstall hints (only install the tools your project needs):");
-                for hint in install_hints {
-                    println!("  {hint}");
-                }
-            }
+            cli::doctor::run_doctor_command(cli.root, probe).await?;
         }
         Commands::Digest { thread } => {
             let root = resolve_root(cli.root)?;
@@ -2798,49 +2171,11 @@ async fn main() -> Result<()> {
             } else {
                 let root = resolve_root(cli.root)?;
                 let ws = Workspace::load(&root)?;
-                let resolved_for: Option<CardKey> = if let Some(ref raw_for) = for_card {
-                    let raw_t = raw_for.trim();
-                    if let Some((t_part, c_part)) = raw_t.split_once('/') {
-                        if let Some(ref explicit_t) = thread
-                            && explicit_t != t_part
-                        {
-                            bail!(
-                                "conflicting `--thread {explicit_t}` and `--for {t_part}/{c_part}` (omit `--thread` or pass `--thread {t_part}`)"
-                            );
-                        }
-                        if ws.card(t_part, c_part).is_none() {
-                            bail!("unknown card `{t_part}/{c_part}`");
-                        }
-                        Some(CardKey::new(t_part, c_part))
-                    } else if let Some(ref t_slug) = thread {
-                        if ws.card(t_slug, raw_t).is_none() {
-                            bail!("unknown card `{t_slug}/{raw_t}`");
-                        }
-                        Some(CardKey::new(t_slug, raw_t))
-                    } else {
-                        let matches: Vec<CardKey> = ws
-                            .threads
-                            .iter()
-                            .filter(|(_, td)| td.claims.contains_key(raw_t))
-                            .map(|(t_slug, _)| CardKey::new(t_slug, raw_t))
-                            .collect();
-                        match matches.as_slice() {
-                            [only] => Some(only.clone()),
-                            [] => bail!("unknown card `{raw_t}`"),
-                            many => {
-                                let list: Vec<String> = many
-                                    .iter()
-                                    .map(|k| format!("{}/{}", k.thread, k.card))
-                                    .collect();
-                                bail!(
-                                    "ambiguous card `{raw_t}` (matches: {}); specify `<thread>/{raw_t}`",
-                                    list.join(", ")
-                                );
-                            }
-                        }
+                let resolved_for: Option<CardKey> = match for_card.as_deref() {
+                    Some(raw_for) => {
+                        Some(resolve_for_card_arg(&ws, thread.as_deref(), raw_for, true)?)
                     }
-                } else {
-                    None
+                    None => None,
                 };
                 let thread = match resolved_for.as_ref() {
                     Some(tk) => tk.thread.clone(),
@@ -2851,36 +2186,22 @@ async fn main() -> Result<()> {
                     })?,
                 };
                 let eff = crate::settings::load_effective_settings(&ws);
-                let dev = dev_driver
-                    .or(eff.default_dev_driver)
-                    .unwrap_or_else(|| "claude-code".into());
-                let ref_d = referee_driver
-                    .or(eff.default_referee_driver)
-                    .unwrap_or_else(|| "claude-code".into());
-                let dev_eff = match dev_effort.as_deref() {
-                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!(
-                            "invalid `--dev-effort` value `{raw}` (expected low | medium | high | max)"
-                        )
-                    })?,
-                    None => eff.default_dev_effort,
-                };
-                let ref_eff = match referee_effort.as_deref() {
-                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!(
-                            "invalid `--referee-effort` value `{raw}` (expected low | medium | high | max)"
-                        )
-                    })?,
-                    None => eff.default_referee_effort,
-                };
-                let so_eff = match second_opinion_effort.as_deref() {
-                    Some(raw) => Some(EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!(
-                            "invalid `--second-opinion-effort` value `{raw}` (expected low | medium | high | max)"
-                        )
-                    })?),
-                    None => None,
-                };
+                let dev = resolve_driver_name(dev_driver, eff.default_dev_driver);
+                let ref_d = resolve_driver_name(referee_driver, eff.default_referee_driver);
+                let dev_eff = parse_effort_flag(
+                    "--dev-effort",
+                    dev_effort.as_deref(),
+                    eff.default_dev_effort,
+                )?;
+                let ref_eff = parse_effort_flag(
+                    "--referee-effort",
+                    referee_effort.as_deref(),
+                    eff.default_referee_effort,
+                )?;
+                let so_eff = parse_optional_effort_flag(
+                    "--second-opinion-effort",
+                    second_opinion_effort.as_deref(),
+                )?;
                 let drivers = load_drivers(&root)?;
                 let dev_cfg = drivers
                     .drivers
@@ -2951,736 +2272,9 @@ async fn main() -> Result<()> {
                 println!("Cook finished on branch `{branch}`");
             }
         }
-        Commands::Source { action } => match action {
-            SourceAction::Add {
-                targets,
-                id,
-                kind,
-                citation,
-                title,
-                doi,
-                url,
-                identifier,
-                note,
-                transcript,
-                symlink,
-                scanned,
-                unrefereed,
-            } => {
-                let root = resolve_root(cli.root)?;
-                let parsed_kind = match kind.as_deref() {
-                    Some(raw) => Some(SourceKind::parse(raw).ok_or_else(|| {
-                        anyhow!(
-                            "unknown source kind `{raw}` (expected book, paper, notes, formal, reference, pdf, or arxiv)"
-                        )
-                    })?),
-                    None => None,
-                };
-                if targets.is_empty() {
-                    if let Some(ref cit) = citation {
-                        let (slug, entry) = add_reference_source(
-                            &root,
-                            &ManualSourceOpts {
-                                id: id.as_deref(),
-                                kind: parsed_kind.unwrap_or(SourceKind::Reference),
-                                citation: cit,
-                                doi: doi.as_deref(),
-                                url: url.as_deref(),
-                                identifier: identifier.as_deref(),
-                                ref_note: note.as_deref(),
-                                bibtex: None,
-                                unrefereed,
-                                transcript: transcript.as_deref(),
-                            },
-                        )?;
-                        println!(
-                            "Added reference `{slug}` [{}, {}] — {}",
-                            entry.effective_kind().label(),
-                            entry.provenance.label(),
-                            entry.citation
-                        );
-                    } else if let Some(ref raw_doi) = doi {
-                        let (slug, mut entry) = add_doi_source(
-                            &root,
-                            raw_doi,
-                            id.as_deref(),
-                            None,
-                            parsed_kind,
-                            unrefereed,
-                        )
-                        .await?;
-                        if let Some(updated) = apply_source_metadata_overrides(
-                            &root,
-                            &slug,
-                            url.as_deref(),
-                            identifier.as_deref(),
-                            note.as_deref(),
-                        )? {
-                            entry = updated;
-                        }
-                        if let Some(ref tr) = transcript {
-                            attach_transcript(&root, &slug, tr)?;
-                        }
-                        println!(
-                            "Added DOI source `{slug}` [{}, {}] — {}",
-                            entry.effective_kind().label(),
-                            entry.provenance.label(),
-                            entry.citation
-                        );
-                    } else {
-                        bail!(
-                            "provide one or more targets (arXiv ID, DOI, `.bib`, `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, PDF path/URL) or pass `--citation \"...\"` / `--doi \"...\"`"
-                        );
-                    }
-                } else {
-                    let has_dir = targets.iter().any(|t| PathBuf::from(t).is_dir());
-                    if (targets.len() > 1 || has_dir)
-                        && (id.is_some() || citation.is_some() || transcript.is_some())
-                    {
-                        bail!(
-                            "`--id`, `--citation`, and `--transcript` can only be used when adding a single source (not multiple targets or a directory)"
-                        );
-                    }
-                    for target in targets {
-                        let local_path = PathBuf::from(&target);
-                        if local_path.exists() {
-                            if local_path.is_dir() {
-                                let pdfs = collect_pdf_files(std::slice::from_ref(&local_path));
-                                if pdfs.is_empty() {
-                                    println!("No .pdf files found under {}", local_path.display());
-                                    continue;
-                                }
-                                let mut existing_shas: std::collections::BTreeMap<String, String> =
-                                    load_library(&root)
-                                        .index
-                                        .sources
-                                        .into_iter()
-                                        .filter_map(|(s, src)| src.sha256.map(|h| (h, s)))
-                                        .collect();
-                                for f in pdfs {
-                                    if let Ok(bytes) = std::fs::read(&f) {
-                                        let sha = crate::merkle::sha256_bytes(&bytes);
-                                        if let Some(existing_slug) = existing_shas.get(&sha) {
-                                            println!(
-                                                "Skipped {} (already registered as `{existing_slug}`)",
-                                                f.display()
-                                            );
-                                            continue;
-                                        }
-                                        let (slug, entry) = add_local_pdf_with_options(
-                                            &root,
-                                            &f,
-                                            &PdfAddOptions {
-                                                kind: parsed_kind,
-                                                use_symlink: symlink,
-                                                scanned,
-                                                unrefereed,
-                                                ..Default::default()
-                                            },
-                                        )
-                                        .await?;
-                                        existing_shas.insert(sha, slug.clone());
-                                        println!(
-                                            "Added local PDF `{slug}` [{}] — {}",
-                                            entry.provenance.label(),
-                                            entry.citation
-                                        );
-                                    }
-                                }
-                            } else if local_path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("bib"))
-                            {
-                                let raw_bib = std::fs::read_to_string(&local_path)?;
-                                if transcript.is_some()
-                                    && crate::bibtex::parse_bibtex(&raw_bib)
-                                        .is_ok_and(|entries| entries.len() > 1)
-                                {
-                                    bail!(
-                                        "`--transcript` can only be used with a single-entry `.bib` file (attach transcripts individually via `autocrank source attach-transcript <id> <file>`)"
-                                    );
-                                }
-                                let rep = import_bibtex_str(
-                                    &root,
-                                    &raw_bib,
-                                    id.as_deref(),
-                                    citation.as_deref(),
-                                    parsed_kind,
-                                    unrefereed,
-                                )?;
-                                for (slug, entry) in &rep.added {
-                                    if let Some(ref tr) = transcript {
-                                        attach_transcript(&root, slug, tr)?;
-                                    }
-                                    println!(
-                                        "Added BibTeX source `{slug}` [{}, {}] — {}",
-                                        entry.effective_kind().label(),
-                                        entry.provenance.label(),
-                                        entry.citation
-                                    );
-                                }
-                                for (key, reason) in &rep.skipped {
-                                    println!("Skipped `{key}` ({reason})");
-                                }
-                            } else {
-                                let (slug, entry) = add_local_pdf_with_options(
-                                    &root,
-                                    &local_path,
-                                    &PdfAddOptions {
-                                        citation: citation.as_deref(),
-                                        explicit_id: id.as_deref(),
-                                        kind: parsed_kind,
-                                        doi: doi.as_deref(),
-                                        url: url.as_deref(),
-                                        identifier: identifier.as_deref(),
-                                        ref_note: note.as_deref(),
-                                        use_symlink: symlink,
-                                        scanned,
-                                        unrefereed,
-                                        transcript: transcript.as_deref(),
-                                    },
-                                )
-                                .await?;
-                                println!(
-                                    "Added local PDF `{slug}` [{}] — {}",
-                                    entry.provenance.label(),
-                                    entry.citation
-                                );
-                            }
-                        } else if let Some(arxiv_id) = normalize_arxiv_id(&target) {
-                            let (slug, mut entry) =
-                                add_arxiv_source(&root, &arxiv_id, id.as_deref()).await?;
-                            let arxiv_doi = normalize_doi(&target)
-                                .or_else(|| doi.as_deref().and_then(normalize_doi));
-                            if arxiv_doi.is_some()
-                                || citation.is_some()
-                                || parsed_kind.is_some()
-                                || unrefereed
-                            {
-                                let mut idx = crate::library::load_library_index_strict(&root)?;
-                                if let Some(saved) = idx.sources.get_mut(&slug) {
-                                    if let Some(d) = arxiv_doi {
-                                        saved.doi = Some(d);
-                                    }
-                                    if let Some(ref cit) = citation {
-                                        saved.citation = cit.trim().to_string();
-                                    }
-                                    if let Some(k) = parsed_kind {
-                                        saved.kind = Some(k);
-                                    }
-                                    if unrefereed {
-                                        saved.provenance = SourceProvenance::UnrefereedPreprint;
-                                    }
-                                    entry = saved.clone();
-                                    crate::library::save_library_index(&root, &idx)?;
-                                }
-                            }
-                            if let Some(updated) = apply_source_metadata_overrides(
-                                &root,
-                                &slug,
-                                url.as_deref(),
-                                identifier.as_deref(),
-                                note.as_deref(),
-                            )? {
-                                entry = updated;
-                            }
-                            if let Some(ref tr) = transcript {
-                                attach_transcript(&root, &slug, tr)?;
-                            }
-                            println!(
-                                "Added arXiv source `{slug}` [{}] — {}",
-                                entry.provenance.label(),
-                                entry.citation
-                            );
-                        } else if let Some((grouped, label, loc)) =
-                            parse_grouped_ref_target(&target)
-                        {
-                            let mut out = add_grouped_reference_excerpt(
-                                &root,
-                                &grouped,
-                                id.as_deref(),
-                                title.as_deref(),
-                                citation.as_deref(),
-                            )?;
-                            if let Some(updated) = apply_source_metadata_overrides(
-                                &root,
-                                &out.source_id,
-                                url.as_deref(),
-                                identifier.as_deref(),
-                                note.as_deref(),
-                            )? {
-                                out.source = updated;
-                            }
-                            if let Some(ex) = out.excerpt_slug {
-                                let verb = if out.reused_excerpt {
-                                    "Reused"
-                                } else {
-                                    "Added"
-                                };
-                                println!("{verb} {label} excerpt `{}#{ex}` ({loc})", out.source_id);
-                            } else {
-                                println!(
-                                    "Added {label} source `{}` [{}] — {}",
-                                    out.source_id,
-                                    out.source.provenance.label(),
-                                    out.source.citation
-                                );
-                            }
-                        } else if normalize_doi(&target).is_some() {
-                            let (slug, mut entry) = add_doi_source(
-                                &root,
-                                &target,
-                                id.as_deref(),
-                                citation.as_deref(),
-                                parsed_kind,
-                                unrefereed,
-                            )
-                            .await?;
-                            if let Some(updated) = apply_source_metadata_overrides(
-                                &root,
-                                &slug,
-                                url.as_deref(),
-                                identifier.as_deref(),
-                                note.as_deref(),
-                            )? {
-                                entry = updated;
-                            }
-                            if let Some(ref tr) = transcript {
-                                attach_transcript(&root, &slug, tr)?;
-                            }
-                            println!(
-                                "Added DOI source `{slug}` [{}, {}] — {}",
-                                entry.effective_kind().label(),
-                                entry.provenance.label(),
-                                entry.citation
-                            );
-                        } else if target.trim().starts_with("https://")
-                            || target.trim().starts_with("http://")
-                        {
-                            let (slug, entry) = add_url_pdf_with_options(
-                                &root,
-                                &target,
-                                &PdfAddOptions {
-                                    citation: citation.as_deref(),
-                                    explicit_id: id.as_deref(),
-                                    kind: parsed_kind,
-                                    doi: doi.as_deref(),
-                                    identifier: identifier.as_deref(),
-                                    ref_note: note.as_deref(),
-                                    scanned,
-                                    unrefereed,
-                                    ..Default::default()
-                                },
-                            )
-                            .await?;
-                            if let Some(ref tr) = transcript {
-                                attach_transcript(&root, &slug, tr)?;
-                            }
-                            println!(
-                                "Added URL PDF `{slug}` [{}] — {}",
-                                entry.provenance.label(),
-                                entry.citation
-                            );
-                        } else {
-                            let (slug, entry) = add_local_pdf_with_options(
-                                &root,
-                                &local_path,
-                                &PdfAddOptions {
-                                    citation: citation.as_deref(),
-                                    explicit_id: id.as_deref(),
-                                    kind: parsed_kind,
-                                    doi: doi.as_deref(),
-                                    url: url.as_deref(),
-                                    identifier: identifier.as_deref(),
-                                    ref_note: note.as_deref(),
-                                    use_symlink: symlink,
-                                    scanned,
-                                    unrefereed,
-                                    transcript: transcript.as_deref(),
-                                },
-                            )
-                            .await?;
-                            println!(
-                                "Added local PDF `{slug}` [{}] — {}",
-                                entry.provenance.label(),
-                                entry.citation
-                            );
-                        }
-                    }
-                }
-            }
-            SourceAction::RenderPage {
-                source,
-                pages,
-                out,
-                dpi,
-            } => {
-                let root = resolve_root(cli.root)?;
-                let files = render_pdf_pages(&root, &source, &pages, out.as_deref(), dpi).await?;
-                if files.is_empty() {
-                    println!("No pages rendered for `{source}` ({pages}).");
-                } else {
-                    for f in files {
-                        println!("{}", f.display());
-                    }
-                }
-            }
-            SourceAction::AddExcerpt {
-                source,
-                title,
-                pages,
-                page,
-                locator,
-                ocr,
-                body,
-                stdin,
-                context,
-                conventions,
-            } => {
-                let root = resolve_root(cli.root)?;
-                let st = if ocr {
-                    ExcerptStatus::OcrUnverified
-                } else {
-                    ExcerptStatus::Draft
-                };
-                let content_body = if stdin {
-                    let mut buf = String::new();
-                    std::io::stdin().read_to_string(&mut buf)?;
-                    Some(buf)
-                } else {
-                    body
-                };
-                let (slug, path) = create_excerpt_with_meta(
-                    &root,
-                    &source,
-                    &title,
-                    CreateExcerptOpts {
-                        pages: pages.as_deref(),
-                        page_start: page,
-                        locator: locator.as_deref(),
-                        initial_status: st,
-                        body: content_body.as_deref(),
-                        context: &context,
-                        conventions: &conventions,
-                    },
-                )?;
-                println!("Created excerpt `{source}#{slug}` at {}", path.display());
-            }
-            SourceAction::VerifyExcerpt {
-                source,
-                excerpt,
-                all,
-            } => {
-                check_human_excerpt_verify_gate(std::io::stdin().is_terminal(), |k| {
-                    std::env::var(k).ok()
-                })?;
-                let root = resolve_root(cli.root)?;
-                let lib = load_library(&root);
-                let verify_target = if lib
-                    .index
-                    .sources
-                    .get(&source)
-                    .is_some_and(|s| s.expects_pdf_blob())
-                {
-                    "source PDF"
-                } else {
-                    "source"
-                };
-                if all {
-                    let ex_map = lib
-                        .excerpts
-                        .get(&source)
-                        .ok_or_else(|| anyhow!("no excerpts found for source `{source}`"))?;
-                    let pending: Vec<(&String, &ExcerptDoc)> = ex_map
-                        .iter()
-                        .filter(|(slug, _)| !lib.is_excerpt_verified(&source, slug))
-                        .collect();
-                    if pending.is_empty() {
-                        println!("All excerpts on `{source}` are already verified.");
-                    } else {
-                        println!("Unverified excerpts on `{source}` ({}):", pending.len());
-                        for (slug, d) in &pending {
-                            println!(
-                                "  - `{source}#{slug}` [{}] — {} ({})",
-                                d.frontmatter.status.label(),
-                                d.frontmatter.title,
-                                d.frontmatter
-                                    .display_locator()
-                                    .unwrap_or_else(|| "location unspecified".to_string())
-                            );
-                        }
-                        print!(
-                            "Confirm you visually checked these {} excerpt(s) against the {verify_target} [y/N]: ",
-                            pending.len()
-                        );
-                        std::io::stdout().flush()?;
-                        let mut answer = String::new();
-                        std::io::stdin().read_line(&mut answer)?;
-                        let ans = answer.trim().to_ascii_lowercase();
-                        if !matches!(ans.as_str(), "y" | "yes" | "verify") {
-                            bail!("Aborted: no excerpts on `{source}` were marked verified.");
-                        }
-                        let (n_ex, n_restamp) = verify_all_source_excerpts(&root, &source)?;
-                        println!(
-                            "Verified {n_ex} excerpt(s) on `{source}` (re-stamped {n_restamp} legacy card receipt(s), zero staling)."
-                        );
-                    }
-                } else {
-                    let excerpt = excerpt.ok_or_else(|| {
-                        anyhow!("provide an `<EXCERPT>` slug or pass `--all` to verify all draft excerpts on `{source}`")
-                    })?;
-                    let ex = lib
-                        .excerpts
-                        .get(&source)
-                        .and_then(|m| m.get(&excerpt))
-                        .ok_or_else(|| anyhow!("unknown excerpt `{source}#{excerpt}`"))?;
-                    println!(
-                        "Excerpt: `{source}#{excerpt}` — {} (status: {}, {})",
-                        ex.frontmatter.title,
-                        ex.frontmatter.status.label(),
-                        ex.frontmatter
-                            .display_locator()
-                            .unwrap_or_else(|| "location unspecified".to_string())
-                    );
-                    let preview: String = ex.body.trim().chars().take(600).collect();
-                    println!("---\n{preview}\n---");
-                    print!(
-                        "Confirm you visually checked this excerpt against the {verify_target} [y/N]: "
-                    );
-                    std::io::stdout().flush()?;
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer)?;
-                    let ans = answer.trim().to_ascii_lowercase();
-                    if !matches!(ans.as_str(), "y" | "yes" | "verify") {
-                        bail!("Aborted: excerpt `{source}#{excerpt}` was NOT marked verified.");
-                    }
-                    set_excerpt_status(&root, &source, &excerpt, ExcerptStatus::Verified)?;
-                    println!("Verified excerpt `{source}#{excerpt}`");
-                }
-            }
-            SourceAction::Suspect {
-                source,
-                excerpt,
-                clear,
-                reason,
-            } => {
-                if clear {
-                    check_human_only_gate(
-                        "source suspect --clear",
-                        std::io::stdin().is_terminal(),
-                        |k| std::env::var(k).ok(),
-                    )?;
-                }
-                let root = resolve_root(cli.root)?;
-                set_excerpt_suspect_with_reason(
-                    &root,
-                    &source,
-                    &excerpt,
-                    !clear,
-                    reason.as_deref(),
-                )?;
-                let note_suffix = if reason.as_deref().is_some_and(|r| !r.trim().is_empty()) {
-                    " (reason appended to ## Notes)"
-                } else {
-                    ""
-                };
-                if clear {
-                    println!("Cleared suspect flag on excerpt `{source}#{excerpt}`{note_suffix}");
-                } else {
-                    println!(
-                        "Flagged excerpt `{source}#{excerpt}` as suspect (downstream Frontier/Swarm paused){note_suffix}"
-                    );
-                }
-            }
-            SourceAction::Search {
-                query,
-                source,
-                limit,
-            } => {
-                let root = resolve_root(cli.root)?;
-                if let Some(ref sf) = source {
-                    let lib = load_library(&root);
-                    if !lib.index.sources.contains_key(sf) {
-                        bail!("unknown source `{sf}`");
-                    }
-                }
-                let report = search_library_detailed(&root, &query, source.as_deref(), limit);
-                if report.total_matches == 0 {
-                    println!("No matches for `{query}`.");
-                } else {
-                    for h in &report.hits {
-                        println!(
-                            "[{}] {} ({})  {}",
-                            h.tier, h.source_id, h.location, h.snippet
-                        );
-                    }
-                    if let Some(summary) = report.format_summary() {
-                        if report.hits.len() < report.total_matches {
-                            println!(
-                                "\n{summary}. Pass `--limit <N>` or `--source <id>` to see more."
-                            );
-                        } else {
-                            println!("\n{summary}.");
-                        }
-                    }
-                }
-            }
-            SourceAction::Fetch { from, symlink } => {
-                let root = resolve_root(cli.root)?;
-                let mut fetched = 0usize;
-                if !from.is_empty() {
-                    let matched = hydrate_local_pdfs_from_paths(&root, &from, symlink).await?;
-                    for (slug, path) in matched {
-                        println!("Attached `{slug}` (SHA-256 match) <- {}", path.display());
-                        fetched += 1;
-                    }
-                }
-                let rep = hydrate_remote_sources(&root).await;
-                for (slug, origin) in &rep.hydrated {
-                    println!("Fetched `{slug}` ({origin})");
-                    fetched += 1;
-                }
-                for w in &rep.warnings {
-                    eprintln!("[warn] {w}");
-                }
-                let failed = rep.failed_count;
-                let still_missing = rep.missing_local_pdfs;
-                if !still_missing.is_empty() {
-                    println!("\nMissing local-only PDF(s) (not downloadable automatically):");
-                    for (slug, cit, sha) in &still_missing {
-                        let sha_short = sha.as_deref().map_or("unknown", |h| &h[..12.min(h.len())]);
-                        println!("  - `{slug}` (sha256 {sha_short}) — {cit}");
-                    }
-                    println!(
-                        "Run `autocrank source fetch --from <dir>` (matches by SHA-256 regardless of filename) or `autocrank source attach <id> <file.pdf>`."
-                    );
-                }
-                println!(
-                    "Done ({fetched} source(s) fetched/attached, {failed} download failure(s), {} local PDF(s) still missing).",
-                    still_missing.len()
-                );
-                if failed > 0 {
-                    bail!("{failed} source download(s) failed");
-                }
-            }
-            SourceAction::Attach {
-                id,
-                path,
-                symlink,
-                force,
-                scanned,
-            } => {
-                let root = resolve_root(cli.root)?;
-                let (updated, hash_matched) =
-                    attach_local_pdf(&root, &id, &path, symlink, force, scanned).await?;
-                let note = if hash_matched {
-                    "SHA-256 verified"
-                } else {
-                    "SHA-256 updated via --force"
-                };
-                println!(
-                    "Attached `{id}` [{}, {note}] <- {}",
-                    updated.provenance.label(),
-                    path.display()
-                );
-            }
-            SourceAction::AttachTranscript { id, path } => {
-                let root = resolve_root(cli.root)?;
-                let dest = attach_transcript(&root, &id, &path)?;
-                println!("Attached transcript for `{id}` at {}", dest.display());
-            }
-            SourceAction::Edit {
-                id,
-                citation,
-                kind,
-                doi,
-                url,
-                identifier,
-                note,
-                force,
-            } => {
-                if citation.is_none()
-                    && kind.is_none()
-                    && doi.is_none()
-                    && url.is_none()
-                    && identifier.is_none()
-                    && note.is_none()
-                {
-                    bail!(
-                        "no metadata fields specified; pass at least one of --citation, --kind, --doi, --url, --identifier, --note"
-                    );
-                }
-                let parsed_kind = match kind.as_deref() {
-                    Some(raw_k) => Some(SourceKind::parse(raw_k).ok_or_else(|| {
-                        anyhow!(
-                            "invalid source kind `{raw_k}` (expected book | paper | notes | formal | reference | pdf | arxiv)"
-                        )
-                    })?),
-                    None => None,
-                };
-                let root = resolve_root(cli.root)?;
-                let mut blast_note: Option<(usize, usize)> = None;
-                if let Some(ref new_cit) = citation {
-                    let lib = load_library(&root);
-                    if let Some(existing) = lib.index.sources.get(&id)
-                        && crate::merkle::canonicalize_text(&existing.citation)
-                            != crate::merkle::canonicalize_text(new_cit.trim())
-                        && let Ok(ws) = Workspace::load(&root)
-                    {
-                        let (direct, total, has_receipts) = source_citation_blast_radius(&ws, &id);
-                        if has_receipts && !force {
-                            bail!(
-                                "editing `citation` on `{id}` changes Merkle hashes for {total} card(s) ({direct} direct) with existing receipts; re-run with `--force` to confirm"
-                            );
-                        }
-                        if total > 0 {
-                            blast_note = Some((direct, total));
-                        }
-                    }
-                }
-                let (updated, citation_changed) = edit_library_source(
-                    &root,
-                    &id,
-                    &EditSourceOpts {
-                        citation: citation.as_deref(),
-                        kind: parsed_kind,
-                        doi: doi.as_deref(),
-                        url: url.as_deref(),
-                        identifier: identifier.as_deref(),
-                        ref_note: note.as_deref(),
-                    },
-                )?;
-                println!(
-                    "Updated `{id}` [{}] — {}",
-                    updated.provenance.label(),
-                    updated.citation
-                );
-                if citation_changed && let Some((direct, total)) = blast_note {
-                    eprintln!(
-                        "[note] `citation` changed on `{id}`; {total} citing card(s) ({direct} direct) will recompute Merkle hashes."
-                    );
-                }
-            }
-            SourceAction::List => {
-                let root = resolve_root(cli.root)?;
-                let lib = load_library(&root);
-                if lib.index.sources.is_empty() {
-                    println!("Library is empty. Run `autocrank source add <arxiv-id|pdf>`.");
-                } else {
-                    for (slug, src) in &lib.index.sources {
-                        let ex_count = lib.excerpts.get(slug).map_or(0, |m| m.len());
-                        println!(
-                            "  {:<26} {:<20} ({} excerpt(s))  {}",
-                            slug,
-                            src.provenance.label(),
-                            ex_count,
-                            src.citation
-                        );
-                    }
-                }
-            }
-        },
+        Commands::Source { action } => {
+            cli::source::run_source_command(cli.root, action).await?;
+        }
         Commands::Route { action } => match action {
             RouteAction::List { thread } => {
                 let root = resolve_root(cli.root)?;
@@ -3762,145 +2356,137 @@ async fn main() -> Result<()> {
                 println!("Updated route `{thread}/{route_id}` -> [{}]", st.label());
             }
         },
-        Commands::Manuscript { action } => {
-            match action {
-                ManuscriptAction::Precheck { thread, path } => {
-                    let root = resolve_root(cli.root)?;
-                    let ws = Workspace::load(&root)?;
-                    let td = ws
-                        .threads
-                        .get(&thread)
-                        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                    let abs = crate::workspace::safe_join(&td.dir, &path)?;
-                    let raw = std::fs::read_to_string(&abs)?;
-                    let pre = run_manuscript_prechecks_for_path(&raw, &path, Some(td));
-                    for b in &pre.blockers {
-                        println!("[BLOCKER:{}] {}", b.code, b.message);
-                    }
-                    for w in &pre.warnings {
-                        println!("[WARN:{}] {}", w.code, w.message);
-                    }
-                    if pre.has_blockers() {
-                        bail!(
-                            "manuscript pre-check failed with {} blocker(s)",
-                            pre.blockers.len()
-                        );
-                    }
-                    println!(
-                        "OK: manuscript pre-checks passed ({} chars / {} budget, {} warning(s)).",
-                        pre.body_chars,
-                        pre.char_budget,
-                        pre.warnings.len()
+        Commands::Manuscript { action } => match action {
+            ManuscriptAction::Precheck { thread, path } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                let abs = crate::workspace::safe_join(&td.dir, &path)?;
+                let raw = std::fs::read_to_string(&abs)?;
+                let pre = run_manuscript_prechecks_for_path(&raw, &path, Some(td));
+                for b in &pre.blockers {
+                    println!("[BLOCKER:{}] {}", b.code, b.message);
+                }
+                for w in &pre.warnings {
+                    println!("[WARN:{}] {}", w.code, w.message);
+                }
+                if pre.has_blockers() {
+                    bail!(
+                        "manuscript pre-check failed with {} blocker(s)",
+                        pre.blockers.len()
                     );
                 }
-                ManuscriptAction::Verify {
-                    thread,
-                    path,
-                    driver,
-                    model,
-                    effort,
+                println!(
+                    "OK: manuscript pre-checks passed ({} chars / {} budget, {} warning(s)).",
+                    pre.body_chars,
+                    pre.char_budget,
+                    pre.warnings.len()
+                );
+            }
+            ManuscriptAction::Verify {
+                thread,
+                path,
+                driver,
+                model,
+                effort,
+                skip_prechecks,
+            } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let eff = crate::settings::load_effective_settings(&ws);
+                let drv = resolve_driver_name(driver, eff.default_referee_driver);
+                let eff_level =
+                    parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
+                let (pre, receipt, inv) = verify_manuscript(
+                    &ws,
+                    &thread,
+                    &path,
+                    &drv,
+                    model.as_deref(),
+                    eff_level,
                     skip_prechecks,
-                } => {
-                    let root = resolve_root(cli.root)?;
-                    let ws = Workspace::load(&root)?;
-                    let eff = crate::settings::load_effective_settings(&ws);
-                    let drv = driver
-                        .or(eff.default_referee_driver)
-                        .unwrap_or_else(|| "claude-code".into());
-                    let eff_level = match effort.as_deref() {
-                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!("invalid `--effort` value `{raw}` (expected low | medium | high | max)")
-                    })?,
-                    None => eff.default_referee_effort,
-                };
-                    let (pre, receipt, inv) = verify_manuscript(
-                        &ws,
-                        &thread,
-                        &path,
-                        &drv,
-                        model.as_deref(),
-                        eff_level,
-                        skip_prechecks,
-                    )
-                    .await?;
-                    if let Some(ref inv) = inv {
-                        for w in &inv.warnings {
-                            eprintln!("[warn] {w}");
-                        }
-                    }
-                    println!(
-                        "Manuscript `{thread}/{path}` (sha {}) -> {} [{}]",
-                        &receipt.file_hash[..7.min(receipt.file_hash.len())],
-                        receipt.verdict,
-                        receipt.reviewer
-                    );
-                    if !pre.warnings.is_empty() {
-                        println!("Pre-check warnings: {}", pre.warnings.len());
-                    }
-                    if !receipt.must_fix.is_empty() {
-                        println!("MUST_FIX:");
-                        for m in &receipt.must_fix {
-                            println!("  - {m}");
-                        }
-                    }
-                    if !receipt.ignorable.is_empty() {
-                        println!("IGNORABLE (non-blocking):");
-                        for ig in &receipt.ignorable {
-                            println!("  - {ig}");
-                        }
-                    }
-                    if !receipt.summary.trim().is_empty() {
-                        println!("Summary:\n{}", receipt.summary.trim());
-                    }
-                    if receipt.verdict != ManuscriptVerdict::Pass {
-                        bail!("manuscript verification did not pass ({})", receipt.verdict);
+                )
+                .await?;
+                if let Some(ref inv) = inv {
+                    for w in &inv.warnings {
+                        eprintln!("[warn] {w}");
                     }
                 }
-                ManuscriptAction::Status { thread, path } => {
-                    let root = resolve_root(cli.root)?;
-                    let ws = Workspace::load(&root)?;
-                    let td = ws
-                        .threads
-                        .get(&thread)
-                        .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-                    let abs = crate::workspace::safe_join(&td.dir, &path)?;
-                    let cur_hash = sha256_file(&abs);
-                    match load_manuscript_receipt(&root, &thread, &path) {
-                        None => println!(
-                            "No manuscript verification receipt recorded for `{thread}/{path}`."
-                        ),
-                        Some(rec) => {
-                            let fresh = cur_hash
-                                .as_deref()
-                                .is_some_and(|h| !h.is_empty() && rec.file_hash == h);
-                            println!(
-                                "Manuscript `{thread}/{path}`: {} ({}) by {} at {}",
-                                rec.verdict,
-                                if fresh {
-                                    "current"
-                                } else {
-                                    "STALE - edited since verify"
-                                },
-                                rec.reviewer,
-                                rec.verified_at.format("%Y-%m-%d %H:%M UTC")
-                            );
-                            if !rec.must_fix.is_empty() {
-                                println!("MUST_FIX ({}):", rec.must_fix.len());
-                                for m in &rec.must_fix {
-                                    println!("  - {m}");
-                                }
+                println!(
+                    "Manuscript `{thread}/{path}` (sha {}) -> {} [{}]",
+                    &receipt.file_hash[..7.min(receipt.file_hash.len())],
+                    receipt.verdict,
+                    receipt.reviewer
+                );
+                if !pre.warnings.is_empty() {
+                    println!("Pre-check warnings: {}", pre.warnings.len());
+                }
+                if !receipt.must_fix.is_empty() {
+                    println!("MUST_FIX:");
+                    for m in &receipt.must_fix {
+                        println!("  - {m}");
+                    }
+                }
+                if !receipt.ignorable.is_empty() {
+                    println!("IGNORABLE (non-blocking):");
+                    for ig in &receipt.ignorable {
+                        println!("  - {ig}");
+                    }
+                }
+                if !receipt.summary.trim().is_empty() {
+                    println!("Summary:\n{}", receipt.summary.trim());
+                }
+                if receipt.verdict != ManuscriptVerdict::Pass {
+                    bail!("manuscript verification did not pass ({})", receipt.verdict);
+                }
+            }
+            ManuscriptAction::Status { thread, path } => {
+                let root = resolve_root(cli.root)?;
+                let ws = Workspace::load(&root)?;
+                let td = ws
+                    .threads
+                    .get(&thread)
+                    .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+                let abs = crate::workspace::safe_join(&td.dir, &path)?;
+                let cur_hash = sha256_file(&abs);
+                match load_manuscript_receipt(&root, &thread, &path) {
+                    None => println!(
+                        "No manuscript verification receipt recorded for `{thread}/{path}`."
+                    ),
+                    Some(rec) => {
+                        let fresh = cur_hash
+                            .as_deref()
+                            .is_some_and(|h| !h.is_empty() && rec.file_hash == h);
+                        println!(
+                            "Manuscript `{thread}/{path}`: {} ({}) by {} at {}",
+                            rec.verdict,
+                            if fresh {
+                                "current"
+                            } else {
+                                "STALE - edited since verify"
+                            },
+                            rec.reviewer,
+                            rec.verified_at.format("%Y-%m-%d %H:%M UTC")
+                        );
+                        if !rec.must_fix.is_empty() {
+                            println!("MUST_FIX ({}):", rec.must_fix.len());
+                            for m in &rec.must_fix {
+                                println!("  - {m}");
                             }
-                            if !rec.ignorable.is_empty() {
-                                println!("IGNORABLE ({}):", rec.ignorable.len());
-                                for ig in &rec.ignorable {
-                                    println!("  - {ig}");
-                                }
+                        }
+                        if !rec.ignorable.is_empty() {
+                            println!("IGNORABLE ({}):", rec.ignorable.len());
+                            for ig in &rec.ignorable {
+                                println!("  - {ig}");
                             }
                         }
                     }
                 }
             }
-        }
+        },
         Commands::Serve {
             host,
             port,
@@ -3925,191 +2511,20 @@ async fn main() -> Result<()> {
             no_pull_main,
             no_fetch_sources,
         } => {
-            let root = resolve_root(cli.root)?;
-            if status {
-                let st = sync::get_sync_status(&root).await;
-                if !st.is_git_repo {
-                    println!("Not a Git repository.");
-                    return Ok(());
-                }
-                println!(
-                    "Branch: {} (default: {}, origin: {})",
-                    st.branch.as_deref().unwrap_or("(detached)"),
-                    st.default_branch.as_deref().unwrap_or("unknown"),
-                    st.origin_display.as_deref().unwrap_or("missing")
-                );
-                if st.has_remote_branch {
-                    println!(
-                        "Upstream (cached): {} ahead, {} behind",
-                        st.ahead_count, st.behind_count
-                    );
-                }
-                if !st.overlap_paths.is_empty() {
-                    println!(
-                        "Potential conflict overlap: {}",
-                        st.overlap_paths.join(", ")
-                    );
-                }
-                if st.in_merge_conflict {
-                    println!("Sync status: PAUSED ({} conflict(s))", st.conflicts.len());
-                    for c in &st.conflicts {
-                        println!("  [CONFLICT] {} — {}", c.path, c.reason);
-                    }
-                    println!(
-                        "Resolve via `autocrank sync --resolve <path> --keep mine|theirs` (or edit/ask your agent), then run `autocrank sync` (or `autocrank sync --abort`)."
-                    );
-                } else {
-                    println!(
-                        "Local workspace changes ready to sync: {}",
-                        st.dirty_paths.len()
-                    );
-                    for p in st.dirty_paths.iter().take(15) {
-                        println!("  ~ {p}");
-                    }
-                    if st.dirty_paths.len() > 15 {
-                        println!("  ... (+{} more)", st.dirty_paths.len() - 15);
-                    }
-                }
-                if !st.skipped_paths.is_empty() {
-                    println!("Skipped (not auto-staged): {}", st.skipped_paths.len());
-                    for (p, why) in st.skipped_paths.iter().take(10) {
-                        println!("  - {p} ({why})");
-                    }
-                }
-                return Ok(());
-            }
-            if abort {
-                let msg = sync::abort_sync(&root).await?;
-                println!("{msg}");
-                return Ok(());
-            }
-            if let Some(ref rel_path) = resolve {
-                let side_str = keep.as_deref().ok_or_else(|| {
-                    anyhow!("`--resolve <path>` requires `--keep mine` or `--keep theirs`")
-                })?;
-                let side = match side_str.trim().to_ascii_lowercase().as_str() {
-                    "mine" | "ours" => sync::ConflictSide::Mine,
-                    "theirs" | "remote" => sync::ConflictSide::Theirs,
-                    other => {
-                        bail!("invalid `--keep` value `{other}` (expected `mine` or `theirs`)")
-                    }
-                };
-                let msg = sync::resolve_sync_conflict(&root, rel_path, side).await?;
-                println!("{msg}");
-                println!("Run `autocrank sync` once all conflicts are resolved to complete sync.");
-                return Ok(());
-            }
-
-            let opts = sync::SyncOptions {
-                allow_broken_lock,
-                pull_default_into_branch: !no_pull_main,
-                pull_only,
-                skip_source_fetch: no_fetch_sources,
-            };
-            match sync::run_sync(&root, &opts).await? {
-                sync::SyncOutcome::Synced {
-                    branch,
-                    committed_message,
-                    pushed,
-                    auto_resolved,
-                    skipped_files,
-                    warnings,
-                    changelog,
-                } => {
-                    println!(
-                        "Synced branch `{branch}` ({}).",
-                        if pushed {
-                            "pushed to origin"
-                        } else {
-                            "local merge only"
-                        }
-                    );
-                    if let Some(msg) = committed_message {
-                        println!("  Committed: {}", msg.lines().next().unwrap_or(&msg));
-                    }
-                    if !auto_resolved.is_empty() {
-                        println!("  Auto-merged: {}", auto_resolved.join(", "));
-                    }
-                    for w in &warnings {
-                        println!("  [warn] {w}");
-                    }
-                    if !skipped_files.is_empty() {
-                        println!("  Skipped (not auto-staged):");
-                        for (p, why) in skipped_files.iter().take(8) {
-                            println!("    - {p} ({why})");
-                        }
-                    }
-                    if changelog.is_empty() {
-                        println!("  Incoming changes: up to date.");
-                    } else {
-                        println!("  Incoming math changelog:");
-                        for c in &changelog.added_cards {
-                            println!("    + card {c}");
-                        }
-                        for c in &changelog.removed_cards {
-                            println!("    - card {c}");
-                        }
-                        for c in &changelog.newly_stale {
-                            println!("    ! STALE {c}");
-                        }
-                        for c in &changelog.state_changes {
-                            println!("    ~ {c}");
-                        }
-                        for c in &changelog.added_conventions {
-                            println!("    + convention {c}");
-                        }
-                        for s in &changelog.added_sources {
-                            println!("    + source {s}");
-                        }
-                        for s in &changelog.hydrated_sources {
-                            println!("    [fetched] {s}");
-                        }
-                        for w in &changelog.hydrate_warnings {
-                            println!("    [warn] {w}");
-                        }
-                        if !changelog.missing_local_pdfs.is_empty() {
-                            println!(
-                                "    Missing local PDF(s) (run `autocrank source fetch --from <dir>`):"
-                            );
-                            for m in &changelog.missing_local_pdfs {
-                                println!("      - {m}");
-                            }
-                        }
-                    }
-                }
-                sync::SyncOutcome::Conflicts {
-                    branch,
-                    auto_resolved,
-                    conflicts,
-                    skipped_files,
-                } => {
-                    println!(
-                        "Sync paused on `{branch}`: {} conflict(s) need resolution (nothing was pushed).",
-                        conflicts.len()
-                    );
-                    if !auto_resolved.is_empty() {
-                        println!("  Auto-merged cleanly: {}", auto_resolved.join(", "));
-                    }
-                    for c in &conflicts {
-                        println!("  [CONFLICT] {} — {}", c.path, c.reason);
-                    }
-                    if !skipped_files.is_empty() {
-                        println!(
-                            "  Skipped (not auto-staged): {} file(s)",
-                            skipped_files.len()
-                        );
-                    }
-                    println!("\nNext steps:");
-                    println!(
-                        "  1. Resolve each file (edit in browser/editor, ask Claude/Codex to combine them, or run:"
-                    );
-                    println!("       autocrank sync --resolve <path> --keep mine|theirs");
-                    println!(
-                        "  2. Run `autocrank sync` again to finish and push (or `autocrank sync --abort` to cancel)."
-                    );
-                    bail!("sync paused due to {} conflict(s)", conflicts.len());
-                }
-            }
+            cli::sync::run_sync_command(
+                cli.root,
+                cli::sync::SyncCliArgs {
+                    status,
+                    abort,
+                    resolve,
+                    keep,
+                    allow_broken_lock,
+                    pull_only,
+                    no_pull_main,
+                    no_fetch_sources,
+                },
+            )
+            .await?;
         }
         Commands::Export { out, include_pdfs } => {
             let root = resolve_root(cli.root)?;
@@ -4206,80 +2621,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn format_doctor_install_hints(
-    missing: &std::collections::BTreeSet<&str>,
-    is_macos: bool,
-    has_nix_flake: bool,
-) -> Vec<String> {
-    if missing.is_empty() {
-        return Vec::new();
-    }
-    if has_nix_flake {
-        return vec![
-            "Nix flake detected: add optional tools to `tools = [ ... ]` in `flake.nix`, then run `direnv allow` or `nix develop`."
-                .to_string(),
-        ];
-    }
-    let mut hints = Vec::new();
-    if missing.contains("git") {
-        hints.push(if is_macos {
-            "Git (required):             xcode-select --install   # or: brew install git".into()
-        } else {
-            "Git (required):             sudo apt install git".into()
-        });
-    }
-    if missing.contains("pdftotext") || missing.contains("pdftoppm") {
-        hints.push(if is_macos {
-            "PDF search/render (rec.):   brew install poppler".into()
-        } else {
-            "PDF search/render (rec.):   sudo apt install poppler-utils   # dnf: poppler-utils | pacman: poppler".into()
-        });
-    }
-    if missing.contains("python3") {
-        hints.push(if is_macos {
-            "Python checks (optional):   brew install python".into()
-        } else {
-            "Python checks (optional):   sudo apt install python3".into()
-        });
-    }
-    if missing.contains("lean") || missing.contains("lake") || missing.contains("leanchecker") {
-        hints.push(if is_macos {
-            "Lean 4 (optional):          brew install elan-init   # or: curl https://elan.lean-lang.org/elan-init.sh -sSf | sh".into()
-        } else {
-            "Lean 4 (optional):          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh".into()
-        });
-    }
-    if missing.contains("gp") {
-        hints.push(if is_macos {
-            "PARI/GP (optional):         brew install pari".into()
-        } else {
-            "PARI/GP (optional):         sudo apt install pari-gp".into()
-        });
-    }
-    if missing.contains("sage") {
-        hints.push(if is_macos {
-            "SageMath (optional):        brew install --cask sage".into()
-        } else {
-            "SageMath (optional):        conda create -n sage -c conda-forge sage   # (not in Ubuntu 24.04 apt; or use Nix)".into()
-        });
-    }
-    if missing.contains("pdflatex") {
-        hints.push(if is_macos {
-            "LaTeX PDFs (optional):      brew install --cask basictex".into()
-        } else {
-            "LaTeX PDFs (optional):      sudo apt install texlive-latex-base".into()
-        });
-    }
-    if missing.contains("typst") {
-        hints.push(if is_macos {
-            "Typst PDFs (optional):      brew install typst".into()
-        } else {
-            "Typst PDFs (optional):      snap install typst   # or: cargo install --locked typst-cli".into()
-        });
-    }
-    hints
-}
-
 fn resolve_prompt_args(
     role_flag: Option<String>,
     args: &[String],
@@ -4311,7 +2652,7 @@ fn resolve_prompt_args(
 
 #[cfg(test)]
 mod doctor_tests {
-    use super::format_doctor_install_hints;
+    use super::cli::doctor::format_doctor_install_hints;
     use std::collections::BTreeSet;
 
     #[test]

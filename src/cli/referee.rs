@@ -1,0 +1,306 @@
+use crate::RefereeAction;
+use crate::cli::{parse_effort_flag, resolve_driver_name, resolve_root};
+use crate::drivers::{COOK_WORKER_ENV, is_cook_worker_env, load_drivers};
+use crate::merkle::evaluate_workspace;
+use crate::model::RefereeVerdict;
+use crate::prechecks::run_referee_prechecks;
+use crate::referee::{
+    FidelityExecOptions, FidelityExecResult, FidelityTarget, ManualRefereeSubchecks,
+    RefereeExecOptions, RefereeExecResult, RefereePrep, execute_fidelity_pass,
+    execute_prepared_referee_pass, parse_referee_output_detailed, prepare_fidelity_pass,
+    prepare_referee_pass, record_manual_referee_pass_with_subchecks,
+};
+use crate::workspace::Workspace;
+use anyhow::{Result, anyhow, bail};
+use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
+
+pub(crate) async fn run_referee_command(
+    cli_root: Option<PathBuf>,
+    action: RefereeAction,
+) -> Result<()> {
+    match action {
+        RefereeAction::Precheck { thread, claim } => {
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let td = ws
+                .threads
+                .get(&thread)
+                .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+            let ws_eval = evaluate_workspace(&ws);
+            let eval = &ws_eval.threads[&thread];
+            let rep = run_referee_prechecks(&ws, td, eval, &claim);
+            for b in &rep.blockers {
+                eprintln!("[BLOCKER:{}] {}", b.code, b.message);
+            }
+            for w in &rep.warnings {
+                println!("[WARN:{}] {}", w.code, w.message);
+            }
+            if rep.has_blockers() {
+                bail!(
+                    "referee pre-check failed with {} blocker(s)",
+                    rep.blockers.len()
+                );
+            }
+            println!(
+                "OK: referee pre-check passed for `{thread}/{claim}` ({} warning(s)).",
+                rep.warnings.len()
+            );
+        }
+        RefereeAction::Record {
+            thread,
+            claim,
+            verdict,
+            reviewer,
+            notes,
+        } => {
+            if is_cook_worker_env() {
+                println!(
+                    "[autocrank] skipped `referee record` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not record referee verdicts or touch `.evidence/`; exit now so the harness runs bound checks and a fresh blind referee."
+                );
+                return Ok(());
+            }
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let td = ws
+                .threads
+                .get(&thread)
+                .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
+            if !td.claims.contains_key(&claim) {
+                bail!("unknown card `{thread}/{claim}`");
+            }
+            let raw_notes = match notes {
+                Some(n) => n,
+                None if std::io::stdin().is_terminal() => {
+                    if verdict.is_some() {
+                        String::new()
+                    } else {
+                        bail!(
+                            "no referee output on stdin (interactive terminal); pipe a fenced `autocrank-verdict` block on stdin or pass `--verdict <PASS|GAP|FAIL|ABSTAIN> --notes \"...\"`"
+                        );
+                    }
+                }
+                None => {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                }
+            };
+            let (v, parsed_notes, proof_audit, check_audit, excerpt_coverage) = match verdict {
+                Some(vs) => {
+                    let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
+                        anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL | ABSTAIN)")
+                    })?;
+                    let trimmed = raw_notes.trim().to_string();
+                    if parsed_v == RefereeVerdict::Abstain && trimmed.is_empty() {
+                        bail!(
+                            "`--verdict ABSTAIN` requires a concrete non-empty reason in `--notes` or stdin"
+                        );
+                    }
+                    (parsed_v, trimmed, None, None, None)
+                }
+                None => {
+                    let p = parse_referee_output_detailed(&raw_notes)?;
+                    (
+                        p.verdict,
+                        p.notes,
+                        p.proof_audit,
+                        p.check_audit,
+                        p.excerpt_coverage,
+                    )
+                }
+            };
+            let rec = record_manual_referee_pass_with_subchecks(
+                &ws,
+                &thread,
+                &claim,
+                v,
+                reviewer,
+                parsed_notes,
+                ManualRefereeSubchecks {
+                    proof_audit,
+                    check_audit,
+                    excerpt_coverage,
+                },
+            )?;
+            let pass_note = if rec.pass_count > 1 {
+                format!(
+                    " (governing={} across {} passes)",
+                    rec.governing_verdict, rec.pass_count
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "Recorded referee verdict `{v}` for `{thread}/{claim}` on hash {}{pass_note}",
+                rec.short_hash
+            );
+        }
+        RefereeAction::Run {
+            thread,
+            claim,
+            driver,
+            model,
+            effort,
+            skip_prechecks,
+        } => {
+            if is_cook_worker_env() {
+                println!(
+                    "[autocrank] skipped `referee run` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not run nested referees or spawn referee subagents; exit now so the harness runs bound checks and a fresh blind referee."
+                );
+                return Ok(());
+            }
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let eff = crate::settings::load_effective_settings(&ws);
+            let eff_level =
+                parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
+            let prepared = match prepare_referee_pass(&ws, &thread, &claim, skip_prechecks, None)
+                .await?
+            {
+                RefereePrep::BlockedByPrecheck {
+                    snapshot,
+                    precheck,
+                    notes,
+                    ..
+                } => {
+                    for w in &precheck.warnings {
+                        eprintln!("[precheck:warn:{}] {}", w.code, w.message);
+                    }
+                    println!(
+                        "Pre-check blocked LLM referee on `{thread}/{claim}` (hash {}); recorded GAP:\n{notes}",
+                        snapshot.short_hash
+                    );
+                    return Ok(());
+                }
+                RefereePrep::Ready(p) => {
+                    for w in &p.precheck.warnings {
+                        eprintln!("[precheck:warn:{}] {}", w.code, w.message);
+                    }
+                    p
+                }
+            };
+
+            let driver_name = resolve_driver_name(driver, eff.default_referee_driver);
+            let drivers = load_drivers(&root)?;
+            let drv = drivers
+                .drivers
+                .get(&driver_name)
+                .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
+
+            let exec_opts = RefereeExecOptions {
+                ws_root: &root,
+                ledger_root: &root,
+                driver_name: &driver_name,
+                driver: drv,
+                model,
+                effort: eff_level,
+                step_timeout: Some(std::time::Duration::from_secs(900)),
+                log_tx: None,
+                cancel_rx: None,
+                evidence_lock: None,
+            };
+            let RefereeExecResult::Completed(out) =
+                execute_prepared_referee_pass(&prepared, &exec_opts).await?
+            else {
+                unreachable!("CLI referee run has no cancellation channel");
+            };
+            for w in &out.invocation.warnings {
+                eprintln!("[warn] {w}");
+            }
+            if out.skipped_clobber {
+                eprintln!(
+                    "[warn] card changed to a newer revision with existing referee receipt(s) while pass ran on {}; preserved newer receipt(s) in .evidence/",
+                    out.snapshot.short_hash
+                );
+            } else if out.changed_during_run {
+                eprintln!(
+                    "[warn] card changed while referee ran; recorded {} against audited hash {} (now Stale)",
+                    out.verdict, out.snapshot.short_hash
+                );
+            }
+            let pass_note = if out.pass_count > 1 {
+                format!(
+                    " | governing={} ({} passes)",
+                    out.governing_verdict, out.pass_count
+                )
+            } else {
+                String::new()
+            };
+            let model_tag = out
+                .invocation
+                .model
+                .as_deref()
+                .map(|m| format!(", model={m}"))
+                .unwrap_or_default();
+            println!(
+                "Referee ({driver_name}, {}, effort={eff_level}{model_tag}, {}ms) verdict: {} on {}{pass_note}\n{}",
+                out.invocation.harness,
+                out.invocation.wall_ms,
+                out.verdict,
+                out.snapshot.short_hash,
+                out.notes
+            );
+        }
+        RefereeAction::Fidelity {
+            thread,
+            claim,
+            against,
+            against_excerpt,
+            driver,
+            model,
+            effort,
+        } => {
+            let root = resolve_root(cli_root)?;
+            let ws = Workspace::load(&root)?;
+            let target = if against_excerpt {
+                FidelityTarget::Excerpt
+            } else if let Some(r) = against {
+                FidelityTarget::GitRef(r)
+            } else {
+                FidelityTarget::Auto
+            };
+            let prepared = prepare_fidelity_pass(&ws, &thread, &claim, &target, 50)?;
+
+            let eff = crate::settings::load_effective_settings(&ws);
+            let driver_name = resolve_driver_name(driver, eff.default_referee_driver);
+            let eff_level =
+                parse_effort_flag("--effort", effort.as_deref(), eff.default_referee_effort)?;
+            let drivers = load_drivers(&root)?;
+            let drv = drivers
+                .drivers
+                .get(&driver_name)
+                .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
+            let exec_opts = FidelityExecOptions {
+                ws_root: &root,
+                ledger_root: &root,
+                driver_name: &driver_name,
+                driver: drv,
+                model,
+                effort: eff_level,
+                step_timeout: None,
+                log_tx: None,
+                cancel_rx: None,
+                evidence_lock: None,
+                persist_evidence: true,
+            };
+            let FidelityExecResult::Completed(out) =
+                execute_fidelity_pass(&prepared, &exec_opts).await?
+            else {
+                bail!("fidelity check cancelled");
+            };
+            for w in &out.invocation.warnings {
+                eprintln!("[warn] {w}");
+            }
+            let from_short =
+                &out.baseline.from_statement_hash[..7.min(out.baseline.from_statement_hash.len())];
+            let to_short =
+                &out.baseline.to_statement_hash[..7.min(out.baseline.to_statement_hash.len())];
+            println!(
+                "Statement fidelity `{}` recorded on `{thread}/{claim}` (baseline `{}`, {from_short} -> {to_short}) [effort={eff_level}, {}ms]\n{}",
+                out.verdict, out.baseline.label, out.invocation.wall_ms, out.notes
+            );
+        }
+    }
+    Ok(())
+}

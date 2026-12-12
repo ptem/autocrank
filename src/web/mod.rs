@@ -296,18 +296,15 @@ fn verify_mutation_json(
 /// Single-source table of every LocalEdit-only route mounted by `build_router`.
 /// Drives both the live Axum router and the automated ReadOnly / CSRF security sweeps in `tests`.
 fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>)> {
-    use handlers::{jobs, ledger, library, notes, settings, stats, swarm, sync, workbench};
+    use handlers::{
+        jobs, ledger, library, notes, settings, stats, swarm, sync, workbench, workbench_jobs,
+    };
 
     vec![
         (
             "/threads/new",
             Method::POST,
             post(workbench::new_thread_handler),
-        ),
-        (
-            "/library/add-arxiv",
-            Method::POST,
-            post(library::library_add_arxiv_handler),
         ),
         (
             "/library/add-source",
@@ -412,27 +409,27 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
         (
             "/t/{thread}/c/{claim}/run-check",
             Method::POST,
-            post(workbench::run_check_handler),
+            post(workbench_jobs::run_check_handler),
         ),
         (
             "/t/{thread}/c/{claim}/run-referee",
             Method::POST,
-            post(workbench::run_referee_handler),
+            post(workbench_jobs::run_referee_handler),
         ),
         (
             "/t/{thread}/c/{claim}/run-fidelity",
             Method::POST,
-            post(workbench::run_fidelity_handler),
+            post(workbench_jobs::run_fidelity_handler),
         ),
         (
             "/t/{thread}/c/{claim}/referee",
             Method::POST,
-            post(workbench::record_referee_handler),
+            post(workbench_jobs::record_referee_handler),
         ),
         (
             "/t/{thread}/c/{claim}/verify",
             Method::POST,
-            post(workbench::verify_claim_handler),
+            post(workbench_jobs::verify_claim_handler),
         ),
         (
             "/t/{thread}/notes/save",
@@ -472,7 +469,7 @@ fn local_edit_routes() -> Vec<(&'static str, Method, MethodRouter<Arc<AppState>>
         (
             "/api/referee-status",
             Method::GET,
-            get(workbench::referee_status_handler),
+            get(workbench_jobs::referee_status_handler),
         ),
         (
             "/api/swarm/start",

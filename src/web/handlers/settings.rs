@@ -52,6 +52,29 @@ fn settings_redirect(
     format!("/settings?{}", params.join("&"))
 }
 
+fn settings_redirect_resp(
+    thread: Option<&str>,
+    section: &str,
+    scope: Option<&str>,
+    msg: Option<&str>,
+    err: Option<&str>,
+) -> Response {
+    Redirect::to(&settings_redirect(thread, section, scope, msg, err)).into_response()
+}
+
+fn parse_tristate_bool(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
 pub async fn settings_page_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SettingsQuery>,
@@ -164,33 +187,18 @@ pub async fn save_local_settings_handler(
             raw => match raw.parse::<u64>() {
                 Ok(n) if n <= 86_400 => Some(n),
                 _ => {
-                    return Redirect::to(&settings_redirect(
+                    return settings_redirect_resp(
                         Some(&form.thread),
                         "local",
                         Some(scope.as_str()),
                         None,
                         Some("Invalid sync auto-check interval."),
-                    ))
-                    .into_response();
+                    );
                 }
             },
         };
-        let default_dev_driver = {
-            let v = form.default_dev_driver.trim();
-            if v.is_empty() {
-                None
-            } else {
-                Some(v.to_string())
-            }
-        };
-        let default_referee_driver = {
-            let v = form.default_referee_driver.trim();
-            if v.is_empty() {
-                None
-            } else {
-                Some(v.to_string())
-            }
-        };
+        let default_dev_driver = non_empty_trimmed(&form.default_dev_driver);
+        let default_referee_driver = non_empty_trimmed(&form.default_referee_driver);
         let default_dev_effort = match form.default_dev_effort.trim() {
             "" | "inherit" => None,
             raw => EffortLevel::parse(raw),
@@ -254,14 +262,13 @@ pub async fn save_local_settings_handler(
         ) {
             Ok(v) => v,
             Err(msg) => {
-                return Redirect::to(&settings_redirect(
+                return settings_redirect_resp(
                     Some(&form.thread),
                     "local",
                     Some(scope.as_str()),
                     None,
                     Some(&msg),
-                ))
-                .into_response();
+                );
             }
         };
         let custom_theme_light = match parse_palette(
@@ -274,14 +281,13 @@ pub async fn save_local_settings_handler(
         ) {
             Ok(v) => v,
             Err(msg) => {
-                return Redirect::to(&settings_redirect(
+                return settings_redirect_resp(
                     Some(&form.thread),
                     "local",
                     Some(scope.as_str()),
                     None,
                     Some(&msg),
-                ))
-                .into_response();
+                );
             }
         };
         let color_scheme = match form.color_scheme.trim() {
@@ -296,30 +302,10 @@ pub async fn save_local_settings_handler(
             "" | "inherit" => None,
             raw => PreviewWidth::parse(raw),
         };
-        let show_full_model_slugs = match form.show_full_model_slugs.trim() {
-            "" | "inherit" => None,
-            "1" | "true" => Some(true),
-            "0" | "false" => Some(false),
-            _ => None,
-        };
-        let board_group_sources = match form.board_group_sources.trim() {
-            "" | "inherit" => None,
-            "1" | "true" => Some(true),
-            "0" | "false" => Some(false),
-            _ => None,
-        };
-        let board_preview_default_open = match form.board_preview_default_open.trim() {
-            "" | "inherit" => None,
-            "1" | "true" => Some(true),
-            "0" | "false" => Some(false),
-            _ => None,
-        };
-        let allow_unattended_workers = match form.allow_unattended_workers.trim() {
-            "" | "inherit" => None,
-            "1" | "true" => Some(true),
-            "0" | "false" => Some(false),
-            _ => None,
-        };
+        let show_full_model_slugs = parse_tristate_bool(&form.show_full_model_slugs);
+        let board_group_sources = parse_tristate_bool(&form.board_group_sources);
+        let board_preview_default_open = parse_tristate_bool(&form.board_preview_default_open);
+        let allow_unattended_workers = parse_tristate_bool(&form.allow_unattended_workers);
         LocalSettingsFile {
             sync_auto_check_secs,
             default_dev_driver,
@@ -349,23 +335,21 @@ pub async fn save_local_settings_handler(
             } else {
                 format!("Saved preferences to {}.", path.display())
             };
-            Redirect::to(&settings_redirect(
+            settings_redirect_resp(
                 Some(&form.thread),
                 "local",
                 Some(scope.as_str()),
                 Some(&msg),
                 None,
-            ))
-            .into_response()
+            )
         }
-        Err(e) => Redirect::to(&settings_redirect(
+        Err(e) => settings_redirect_resp(
             Some(&form.thread),
             "local",
             Some(scope.as_str()),
             None,
             Some(&format!("Failed to save preferences: {e}")),
-        ))
-        .into_response(),
+        ),
     }
 }
 
@@ -406,31 +390,28 @@ pub async fn save_driver_handler(
         return match remove_driver_in_scope(&state.root, scope, &form.name) {
             Ok(true) => {
                 state.swarm.invalidate_catalog();
-                Redirect::to(&settings_redirect(
+                settings_redirect_resp(
                     Some(&form.thread),
                     "local",
                     Some(scope.as_str()),
                     Some(&format!("Removed driver `{}`.", form.name.trim())),
                     None,
-                ))
-                .into_response()
+                )
             }
-            Ok(false) => Redirect::to(&settings_redirect(
+            Ok(false) => settings_redirect_resp(
                 Some(&form.thread),
                 "local",
                 Some(scope.as_str()),
                 None,
                 Some("Driver not defined in this scope."),
-            ))
-            .into_response(),
-            Err(e) => Redirect::to(&settings_redirect(
+            ),
+            Err(e) => settings_redirect_resp(
                 Some(&form.thread),
                 "local",
                 Some(scope.as_str()),
                 None,
                 Some(&format!("Failed to remove driver: {e}")),
-            ))
-            .into_response(),
+            ),
         };
     }
 
@@ -440,14 +421,15 @@ pub async fn save_driver_handler(
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
-        return Redirect::to(&settings_redirect(
+        return settings_redirect_resp(
             Some(&form.thread),
             "local",
             Some(scope.as_str()),
             None,
-            Some("API key env var must be an environment variable name (e.g. OPENAI_API_KEY), never a raw secret."),
-        ))
-        .into_response();
+            Some(
+                "API key env var must be an environment variable name (e.g. OPENAI_API_KEY), never a raw secret.",
+            ),
+        );
     }
 
     let model_family_trimmed = form.model_family.trim().to_ascii_lowercase();
@@ -457,14 +439,15 @@ pub async fn save_driver_handler(
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'))
     {
-        return Redirect::to(&settings_redirect(
+        return settings_redirect_resp(
             Some(&form.thread),
             "local",
             Some(scope.as_str()),
             None,
-            Some("Model family must use lowercase letters, digits, `-`, or `_` (or leave blank for auto-detection)."),
-        ))
-        .into_response();
+            Some(
+                "Model family must use lowercase letters, digits, `-`, or `_` (or leave blank for auto-detection).",
+            ),
+        );
     }
     let model_family_opt = if model_family_trimmed.is_empty() || model_family_trimmed == "auto" {
         None
@@ -491,27 +474,25 @@ pub async fn save_driver_handler(
                 }
             }
             Err(e) => {
-                return Redirect::to(&settings_redirect(
+                return settings_redirect_resp(
                     Some(&form.thread),
                     "local",
                     Some(scope.as_str()),
                     None,
                     Some(&format!("Invalid CLI command: {e}")),
-                ))
-                .into_response();
+                );
             }
         },
         "anthropic" => {
             let model = form.model.trim();
             if model.is_empty() {
-                return Redirect::to(&settings_redirect(
+                return settings_redirect_resp(
                     Some(&form.thread),
                     "local",
                     Some(scope.as_str()),
                     None,
                     Some("Anthropic driver requires a model name."),
-                ))
-                .into_response();
+                );
             }
             let env_var = if api_env_trimmed.is_empty() {
                 "ANTHROPIC_API_KEY".to_string()
@@ -533,14 +514,13 @@ pub async fn save_driver_handler(
             let base_url = form.base_url.trim();
             let model = form.model.trim();
             if base_url.is_empty() || model.is_empty() {
-                return Redirect::to(&settings_redirect(
+                return settings_redirect_resp(
                     Some(&form.thread),
                     "local",
                     Some(scope.as_str()),
                     None,
                     Some("OpenAI-compatible driver requires both Base URL and Model."),
-                ))
-                .into_response();
+                );
             }
             let max_tokens = match existing_cfg {
                 Some(DriverConfig::OpenAiCompat { max_tokens, .. }) => max_tokens,
@@ -563,7 +543,7 @@ pub async fn save_driver_handler(
     match upsert_driver_in_scope(&state.root, scope, &form.name, cfg) {
         Ok(path) => {
             state.swarm.invalidate_catalog();
-            Redirect::to(&settings_redirect(
+            settings_redirect_resp(
                 Some(&form.thread),
                 "local",
                 Some(scope.as_str()),
@@ -573,17 +553,15 @@ pub async fn save_driver_handler(
                     path.display()
                 )),
                 None,
-            ))
-            .into_response()
+            )
         }
-        Err(e) => Redirect::to(&settings_redirect(
+        Err(e) => settings_redirect_resp(
             Some(&form.thread),
             "local",
             Some(scope.as_str()),
             None,
             Some(&format!("Failed to save driver: {e}")),
-        ))
-        .into_response(),
+        ),
     }
 }
 
@@ -623,14 +601,13 @@ pub async fn save_workspace_settings_handler(
     };
     let name = form.name.trim();
     if name.is_empty() {
-        return Redirect::to(&settings_redirect(
+        return settings_redirect_resp(
             Some(&form.thread),
             "workspace",
             None,
             None,
             Some("Project name cannot be empty."),
-        ))
-        .into_response();
+        );
     }
     let pdf_compiler = if form.pdf_compiler.trim().is_empty() {
         None
@@ -638,14 +615,13 @@ pub async fn save_workspace_settings_handler(
         match parse_command_vec(&form.pdf_compiler) {
             Ok(v) => Some(v),
             Err(e) => {
-                return Redirect::to(&settings_redirect(
+                return settings_redirect_resp(
                     Some(&form.thread),
                     "workspace",
                     None,
                     None,
                     Some(&format!("Invalid PDF compiler command: {e}")),
-                ))
-                .into_response();
+                );
             }
         }
     };
@@ -654,43 +630,27 @@ pub async fn save_workspace_settings_handler(
     cfg.name = name.to_string();
     cfg.description = form.description.trim().to_string();
     cfg.theme = normalize_theme(Some(&form.theme)).filter(|t| t == "balmer");
-    cfg.default_dev_driver = {
-        let v = form.default_dev_driver.trim();
-        if v.is_empty() {
-            None
-        } else {
-            Some(v.to_string())
-        }
-    };
-    cfg.default_referee_driver = {
-        let v = form.default_referee_driver.trim();
-        if v.is_empty() {
-            None
-        } else {
-            Some(v.to_string())
-        }
-    };
+    cfg.default_dev_driver = non_empty_trimmed(&form.default_dev_driver);
+    cfg.default_referee_driver = non_empty_trimmed(&form.default_referee_driver);
     cfg.default_dev_effort = EffortLevel::parse(&form.default_dev_effort);
     cfg.default_referee_effort = EffortLevel::parse(&form.default_referee_effort);
     cfg.pdf_compiler = pdf_compiler;
 
     match save_project_config(&state.root, &cfg) {
-        Ok(()) => Redirect::to(&settings_redirect(
+        Ok(()) => settings_redirect_resp(
             Some(&form.thread),
             "workspace",
             None,
             Some("Saved project.toml."),
             None,
-        ))
-        .into_response(),
-        Err(e) => Redirect::to(&settings_redirect(
+        ),
+        Err(e) => settings_redirect_resp(
             Some(&form.thread),
             "workspace",
             None,
             None,
             Some(&format!("Failed to write project.toml: {e}")),
-        ))
-        .into_response(),
+        ),
     }
 }
 
@@ -720,14 +680,13 @@ pub async fn save_runner_handler(
     };
     let ext = form.ext.trim().trim_start_matches('.').to_ascii_lowercase();
     if ext.is_empty() || !ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Redirect::to(&settings_redirect(
+        return settings_redirect_resp(
             Some(&form.thread),
             "workspace",
             None,
             None,
             Some("Runner extension must be alphanumeric (e.g. py, lean, jl)."),
-        ))
-        .into_response();
+        );
     }
     let mut cfg = ws.config.clone();
     if form.op == "remove" {
@@ -736,14 +695,13 @@ pub async fn save_runner_handler(
         let cmd = match parse_command_vec(&form.cmd) {
             Ok(v) => v,
             Err(e) => {
-                return Redirect::to(&settings_redirect(
+                return settings_redirect_resp(
                     Some(&form.thread),
                     "workspace",
                     None,
                     None,
                     Some(&format!("Invalid runner command: {e}")),
-                ))
-                .into_response();
+                );
             }
         };
         cfg.runners.insert(ext.clone(), cmd);
@@ -756,23 +714,15 @@ pub async fn save_runner_handler(
             } else {
                 format!("Saved `.{ext}` runner in project.toml.")
             };
-            Redirect::to(&settings_redirect(
-                Some(&form.thread),
-                "workspace",
-                None,
-                Some(&msg),
-                None,
-            ))
-            .into_response()
+            settings_redirect_resp(Some(&form.thread), "workspace", None, Some(&msg), None)
         }
-        Err(e) => Redirect::to(&settings_redirect(
+        Err(e) => settings_redirect_resp(
             Some(&form.thread),
             "workspace",
             None,
             None,
             Some(&format!("Failed to update runners: {e}")),
-        ))
-        .into_response(),
+        ),
     }
 }
 
@@ -804,24 +754,22 @@ pub async fn save_thread_settings_handler(
     };
     let title = form.title.trim();
     if title.is_empty() {
-        return Redirect::to(&settings_redirect(
+        return settings_redirect_resp(
             Some(&td.slug),
             "thread",
             None,
             None,
             Some("Thread title cannot be empty."),
-        ))
-        .into_response();
+        );
     }
     let Some(mode) = VerificationMode::parse(&form.mode) else {
-        return Redirect::to(&settings_redirect(
+        return settings_redirect_resp(
             Some(&td.slug),
             "thread",
             None,
             None,
             Some("Invalid verification mode."),
-        ))
-        .into_response();
+        );
     };
     let mut cfg = td.config.clone();
     cfg.title = title.to_string();
@@ -829,21 +777,19 @@ pub async fn save_thread_settings_handler(
     cfg.mode = mode;
 
     match save_thread_config(&state.root, &td.slug, &cfg) {
-        Ok(()) => Redirect::to(&settings_redirect(
+        Ok(()) => settings_redirect_resp(
             Some(&td.slug),
             "thread",
             None,
             Some(&format!("Saved threads/{}/thread.toml.", td.slug)),
             None,
-        ))
-        .into_response(),
-        Err(e) => Redirect::to(&settings_redirect(
+        ),
+        Err(e) => settings_redirect_resp(
             Some(&td.slug),
             "thread",
             None,
             None,
             Some(&format!("Failed to save thread.toml: {e}")),
-        ))
-        .into_response(),
+        ),
     }
 }

@@ -155,7 +155,6 @@ fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, String) {
     let json = "application/json";
     match pattern {
         "/threads/new" => (form, format!("csrf={csrf}&title=T&mode=hybrid")),
-        "/library/add-arxiv" => (form, format!("csrf={csrf}&arxiv_id=2401.00001")),
         "/library/add-source"
         | "/library/{source}/edit"
         | "/library/{source}/excerpts/verify-all"
@@ -1149,7 +1148,7 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
     // 2. Every LocalEdit route (GET and POST) from the single-source table is unregistered in ReadOnly
     let specs = local_edit_route_specs();
     assert!(
-        specs.len() >= 58,
+        specs.len() >= 57,
         "expected full LocalEdit route table (got {} entries)",
         specs.len()
     );
@@ -9897,7 +9896,7 @@ async fn all_local_edit_post_routes_enforce_csrf_origin_referer_and_host_headers
         .collect();
     assert_eq!(
         post_specs.len(),
-        50,
+        49,
         "update sample_post_payload when adding or removing LocalEdit POST routes"
     );
 
@@ -10251,26 +10250,13 @@ async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
     );
     assert!(root.join("threads/t1/notes/paper.pdf").is_file());
 
-    // 7. POST /t/t1/c/c1/run-fidelity (invalid mode -> inline error redirect) and /library/add-arxiv (empty -> error redirect)
+    // 7. POST /t/t1/c/c1/run-fidelity (invalid mode -> inline error redirect)
     let bad_fid = app
         .post_form("/t/t1/c/c1/run-fidelity", "csrf=test-csrf&mode=bogus-mode")
         .await;
     assert_eq!(bad_fid.status(), StatusCode::SEE_OTHER);
     assert!(
         bad_fid
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .contains("err=")
-    );
-
-    let empty_arxiv = app
-        .post_form("/library/add-arxiv", "csrf=test-csrf&arxiv_id=")
-        .await;
-    assert_eq!(empty_arxiv.status(), StatusCode::SEE_OTHER);
-    assert!(
-        empty_arxiv
             .headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok())

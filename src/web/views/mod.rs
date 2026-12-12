@@ -20,4 +20,4 @@ pub use settings::render_settings_page;
 pub use shell::{AccessMode, PageChrome};
 pub use stats::render_stats_page;
 pub use sync::{SyncConflictView, SyncWebReport, render_sync_page};
-pub use workbench::{render_claim_panes, render_claim_workbench};
+pub use workbench::{render_claim_diff_fragment, render_claim_panes, render_claim_workbench};

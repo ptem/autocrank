@@ -449,23 +449,6 @@ async fn handle_quick_source_target(
     )
 }
 
-#[derive(Deserialize)]
-pub struct AddArxivForm {
-    csrf: String,
-    arxiv_id: String,
-}
-
-pub async fn library_add_arxiv_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Form(form): Form<AddArxivForm>,
-) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
-    }
-    handle_quick_source_target(&state.root, &form.arxiv_id, None).await
-}
-
 #[derive(Deserialize, Default)]
 pub struct AddSourceForm {
     csrf: String,
