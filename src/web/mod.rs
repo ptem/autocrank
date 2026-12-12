@@ -346,6 +346,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/library/{source}/e/{excerpt}/preview-drawer",
             get(library::excerpt_preview_drawer_handler),
         )
+        .route(
+            "/library/{source}/e/{excerpt}/context-prompt",
+            get(library::library_excerpt_context_prompt_handler),
+        )
         .route("/library/pdf/{source}", get(library::library_pdf_handler))
         .route("/favicon.svg", get(assets::serve_favicon_svg))
         .route("/apple-touch-icon.png", get(assets::serve_apple_touch_icon))

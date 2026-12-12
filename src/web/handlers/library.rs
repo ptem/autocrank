@@ -28,8 +28,35 @@ use std::sync::Arc;
 #[derive(Deserialize, Default)]
 pub struct LibraryQuery {
     q: Option<String>,
+    t: Option<String>,
     msg: Option<String>,
     err: Option<String>,
+}
+
+fn resolve_library_thread<'a>(
+    ws: &'a crate::workspace::Workspace,
+    t: Option<&str>,
+) -> Result<&'a crate::workspace::ThreadData, Response> {
+    if let Some(slug) = t.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(td) = ws.threads.get(slug)
+    {
+        return Ok(td);
+    }
+    require_default_thread(ws)
+}
+
+fn append_thread_param(url: &str, t: Option<&str>, root: &std::path::Path) -> String {
+    let Some(slug) = t
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_valid_slug(s))
+    else {
+        return url.to_string();
+    };
+    if !root.join("threads").join(slug).is_dir() {
+        return url.to_string();
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}t={}", encode_query_val(slug))
 }
 
 fn encode_query_val(s: &str) -> String {
@@ -55,7 +82,7 @@ pub async fn library_index_handler(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
-    let td = require_default_thread(&ws)?;
+    let td = resolve_library_thread(&ws, q.t.as_deref())?;
     let search_report = match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(query_str) => {
             let root = state.root.clone();
@@ -120,7 +147,7 @@ pub async fn library_source_handler(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
-    let td = require_default_thread(&ws)?;
+    let td = resolve_library_thread(&ws, q.t.as_deref())?;
     if is_partial_request(&headers) {
         let partial = views::render_library_partial(
             &ws,
@@ -157,7 +184,7 @@ pub async fn library_excerpt_handler(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
-    let td = require_default_thread(&ws)?;
+    let td = resolve_library_thread(&ws, q.t.as_deref())?;
     if is_partial_request(&headers) {
         let partial = views::render_library_partial(
             &ws,
@@ -185,6 +212,29 @@ pub async fn library_excerpt_handler(
         state.mode,
         &state.csrf_token,
     )))
+}
+
+pub async fn library_excerpt_context_prompt_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath((source, excerpt)): AxPath<(String, String)>,
+) -> Result<Response, Response> {
+    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
+    }
+    let ws = load_ws(&state)?;
+    let Some(prompt) = crate::workspace::build_excerpt_context_prompt(&ws, &source, &excerpt)
+    else {
+        return Err((StatusCode::NOT_FOUND, "Excerpt not found").into_response());
+    };
+    Ok((
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        prompt,
+    )
+        .into_response())
 }
 
 pub async fn library_pdf_handler(
@@ -551,6 +601,8 @@ pub struct SaveExcerptForm {
     raw_text: String,
     #[serde(default)]
     verify: Option<String>,
+    #[serde(default)]
+    t: Option<String>,
 }
 
 pub async fn library_save_excerpt_handler(
@@ -650,7 +702,12 @@ pub async fn library_save_excerpt_handler(
     } else {
         "Saved"
     };
-    Redirect::to(&format!("/library/{source}/e/{excerpt}?msg={msg}")).into_response()
+    let dest = append_thread_param(
+        &format!("/library/{source}/e/{excerpt}?msg={msg}"),
+        form.t.as_deref(),
+        &state.root,
+    );
+    Redirect::to(&dest).into_response()
 }
 
 #[derive(Deserialize)]
@@ -748,6 +805,8 @@ pub async fn library_audit_excerpt_handler(
 pub struct SetExcerptSuspectForm {
     csrf: String,
     suspect: String,
+    #[serde(default)]
+    t: Option<String>,
 }
 
 pub async fn library_suspect_excerpt_handler(
@@ -791,7 +850,12 @@ pub async fn library_suspect_excerpt_handler(
             } else {
                 "Suspect%20flag%20cleared"
             };
-            Redirect::to(&format!("/library/{source}/e/{excerpt}?msg={msg}")).into_response()
+            let dest = append_thread_param(
+                &format!("/library/{source}/e/{excerpt}?msg={msg}"),
+                form.t.as_deref(),
+                &state.root,
+            );
+            Redirect::to(&dest).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
@@ -807,6 +871,10 @@ pub struct VerifyExcerptForm {
     csrf: String,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    advance: Option<String>,
+    #[serde(default)]
+    t: Option<String>,
 }
 
 pub async fn library_verify_excerpt_handler(
@@ -845,12 +913,38 @@ pub async fn library_verify_excerpt_handler(
         }))
         .into_response(),
         Ok(_) => {
+            let want_advance =
+                target_status == ExcerptStatus::Verified && form.advance.as_deref() == Some("1");
+            if want_advance {
+                let lib_after = crate::library::load_library(&state.root);
+                if let Some((next_sid, next_ex)) =
+                    lib_after.next_unverified_excerpt(&source, &excerpt)
+                {
+                    let dest = append_thread_param(
+                        &format!("/library/{next_sid}/e/{next_ex}?msg=Excerpt%20verified"),
+                        form.t.as_deref(),
+                        &state.root,
+                    );
+                    return Redirect::to(&dest).into_response();
+                }
+                let dest = append_thread_param(
+                    &format!("/library/{source}/e/{excerpt}?msg=All%20excerpts%20verified"),
+                    form.t.as_deref(),
+                    &state.root,
+                );
+                return Redirect::to(&dest).into_response();
+            }
             let msg = if target_status == ExcerptStatus::Verified {
                 "Excerpt%20verified"
             } else {
                 "Excerpt%20verification%20reverted"
             };
-            Redirect::to(&format!("/library/{source}/e/{excerpt}?msg={msg}")).into_response()
+            let dest = append_thread_param(
+                &format!("/library/{source}/e/{excerpt}?msg={msg}"),
+                form.t.as_deref(),
+                &state.root,
+            );
+            Redirect::to(&dest).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }

@@ -552,6 +552,11 @@ pub fn page_shell(
             scls = if active_tab == "sync" { "active" } else { "" },
         )
     };
+    let lib_href = if mode.is_static_export() {
+        "/library".to_string()
+    } else {
+        format!("/library?t={slug_esc}")
+    };
 
     let ro_strip = match mode {
         AccessMode::StaticExport { .. } => {
@@ -1035,15 +1040,32 @@ pub fn page_shell(
     window.autocrankSyncLibraryThread = function () {{
       if (!document.body || document.body.hasAttribute("data-static-export") || location.protocol === "file:") return;
       if (!/^\/library(\/|$)/.test(location.pathname)) return;
-      var saved = null;
-      try {{ saved = sessionStorage.getItem("autocrank_last_thread"); }} catch (_) {{}}
-      if (!saved) return;
       var sel = document.querySelector('header.topbar select[aria-label="Select thread"]');
       if (!sel) return;
-      var valid = Array.from(sel.options).some(function (o) {{ return o.value === saved; }});
+      var urlT = null;
+      try {{ urlT = new URLSearchParams(location.search || "").get("t"); }} catch (_) {{}}
+      var saved = null;
+      try {{ saved = sessionStorage.getItem("autocrank_last_thread"); }} catch (_) {{}}
+      var target = (!window.__autocrankLibUrlSynced && urlT) ? urlT : (saved || urlT);
+      window.__autocrankLibUrlSynced = true;
+      if (!target) return;
+      var valid = Array.from(sel.options).some(function (o) {{ return o.value === target; }});
       if (!valid) return;
-      var enc = encodeURIComponent(saved);
-      sel.value = saved;
+      try {{ sessionStorage.setItem("autocrank_last_thread", target); }} catch (_) {{}}
+      var enc = encodeURIComponent(target);
+      sel.value = target;
+      if (urlT && urlT !== target && window.history && typeof window.history.replaceState === "function") {{
+        try {{
+          var u = new URL(location.href);
+          u.searchParams.set("t", target);
+          window.history.replaceState(window.history.state, "", u.pathname + u.search + u.hash);
+        }} catch (_) {{}}
+      }}
+      var selOpt = sel.options[sel.selectedIndex];
+      var modeEl = document.querySelector("header.topbar .topbar-meta > span:first-child");
+      if (selOpt && modeEl && selOpt.getAttribute("data-mode")) {{
+        modeEl.textContent = selOpt.getAttribute("data-mode");
+      }}
       var brand = document.querySelector("header.topbar a.brand");
       if (brand) brand.setAttribute("href", "/t/" + enc);
       document.querySelectorAll("header.topbar nav.nav a").forEach(function (a) {{
@@ -1051,6 +1073,7 @@ pub fn page_shell(
         if (/^\/t\/[^\/]+$/.test(href)) a.setAttribute("href", "/t/" + enc);
         else if (/^\/t\/[^\/]+\/graph$/.test(href)) a.setAttribute("href", "/t/" + enc + "/graph");
         else if (/^\/t\/[^\/]+\/ledger$/.test(href)) a.setAttribute("href", "/t/" + enc + "/ledger");
+        else if (/^\/library(\?|$)/.test(href)) a.setAttribute("href", "/library?t=" + enc);
         else if (/^\/sync(\?|$)/.test(href)) a.setAttribute("href", "/sync?t=" + enc);
       }});
       document.querySelectorAll("header.topbar .topbar-right a").forEach(function (a) {{
@@ -1061,7 +1084,7 @@ pub fn page_shell(
       var swarmOpen = document.getElementById("swarm-strip-open");
       if (swarmOpen) swarmOpen.setAttribute("href", "/t/" + enc + "/graph");
       document.querySelectorAll("input.js-active-thread").forEach(function (inp) {{
-        inp.value = saved;
+        inp.value = target;
       }});
       document.querySelectorAll("textarea[hx-post]").forEach(function (ta) {{
         var hp = ta.getAttribute("hx-post") || "";
@@ -1665,7 +1688,7 @@ pub fn page_shell(
           <a href="/t/{slug_esc}" class="{wb_cls}">Workbench</a>
           <a href="/t/{slug_esc}/graph" class="{gr_cls}">Board</a>
           <a href="/t/{slug_esc}/ledger" class="{led_cls}">Conventions</a>
-          <a href="/library" class="{lib_cls}">Library</a>
+          <a href="{lib_href}" class="{lib_cls}">Library</a>
           {sync_nav}
         </nav>
       </div>

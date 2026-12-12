@@ -55,6 +55,28 @@ impl LibraryData {
         true
     }
 
+    /// Return the next unverified `(source_id, excerpt_slug)` in deterministic sorted order after
+    /// `(cur_sid, cur_ex)`, wrapping around from the top and never returning `(cur_sid, cur_ex)`.
+    pub fn next_unverified_excerpt(&self, cur_sid: &str, cur_ex: &str) -> Option<(String, String)> {
+        let mut first_before: Option<(String, String)> = None;
+        let cur_key = (cur_sid, cur_ex);
+        for (sid, ex_map) in &self.excerpts {
+            for ex_slug in ex_map.keys() {
+                let key = (sid.as_str(), ex_slug.as_str());
+                if key == cur_key || self.is_excerpt_verified(sid, ex_slug) {
+                    continue;
+                }
+                if key > cur_key {
+                    return Some((sid.clone(), ex_slug.clone()));
+                }
+                if first_before.is_none() {
+                    first_before = Some((sid.clone(), ex_slug.clone()));
+                }
+            }
+        }
+        first_before
+    }
+
     /// True iff frontmatter says `status = "verified"` but the `.evidence/_excerpts/` receipt
     /// hash does not match the current `verbatim_body` (post-verification edit / tamper).
     pub fn is_excerpt_receipt_stale(&self, source_id: &str, excerpt_slug: &str) -> bool {

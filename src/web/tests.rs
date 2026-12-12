@@ -7373,3 +7373,216 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
     assert!(exp_hart.contains("lib-transcript-body"));
     assert!(!exp_hart.contains("Source PDF blob was omitted"));
 }
+
+#[tokio::test]
+async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "lib-wf", "t1", VerificationMode::Informal).unwrap();
+    crate::workspace::create_thread(root, "t2", "Second Thread", "", VerificationMode::Informal)
+        .unwrap();
+    crate::workspace::add_shared_convention(
+        root,
+        "ring_a",
+        "A",
+        "Noetherian commutative ring",
+        None,
+        Some("Hartshorne II.5".into()),
+    )
+    .unwrap();
+    crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("paper"),
+            kind: crate::model::SourceKind::Book,
+            citation: "R. Hartshorne, Algebraic Geometry (1977)",
+            doi: Some("10.1007/978-1-4757-3849-0"),
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("library/excerpts/paper")).unwrap();
+    std::fs::write(
+        root.join("library/excerpts/paper/ex-a.md"),
+        "+++\ntitle = \"First Lemma\"\nlocator = \"§II.5, p. 110\"\nconventions = [\"ring_a\"]\nstatus = \"draft\"\n+++\n\nStatement of first lemma.\n\n## Notes\n\nCheck [? verify boundary case].\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("library/excerpts/paper/ex-b.md"),
+        "+++\ntitle = \"Second Lemma\"\nlocator = \"§II.5, p. 112\"\nstatus = \"draft\"\n+++\n\nStatement of second lemma.\n",
+    )
+    .unwrap();
+
+    let csrf = "csrf-wf-4";
+    let mk_router = |mode: AccessMode| {
+        let st = Arc::new(AppState {
+            root: root.canonicalize().unwrap(),
+            mode,
+            csrf_token: csrf.into(),
+            allowed_hosts: vec!["127.0.0.1:8765".into()],
+            evidence_lock: AsyncMutex::new(()),
+            sync_lock: Arc::new(AsyncMutex::new(())),
+            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
+            active_referees: Mutex::new(HashMap::new()),
+            swarm: Arc::new(crate::swarm::SwarmManager::new()),
+            last_sync: Mutex::new(None),
+            last_probe: Mutex::new(None),
+        });
+        build_router(st)
+    };
+    let app = mk_router(AccessMode::LocalEdit);
+    let ro_app = mk_router(AccessMode::ReadOnly);
+
+    let get_resp = |router: axum::Router, uri: &str| {
+        let uri = uri.to_string();
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header(header::HOST, "127.0.0.1:8765")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let ctype = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = String::from_utf8(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            (status, ctype, body)
+        }
+    };
+
+    // 1. Server-side `?t=t2` sets active thread on Library, renders Copy excerpt + Verify & next
+    let (st_a, _, html_a) = get_resp(app.clone(), "/library/paper/e/ex-a?t=t2").await;
+    assert_eq!(st_a, StatusCode::OK);
+    assert!(html_a.contains(r#"value="t2" data-mode="informal" selected"#));
+    assert!(html_a.contains(r#"name="thread" class="js-active-thread" value="t2""#));
+    assert!(html_a.contains("Copy excerpt"));
+    assert!(html_a.contains("/library/paper/e/ex-a/context-prompt"));
+    assert!(html_a.contains("Verify &amp; next"));
+
+    // 2. Read-only mode exposes Copy excerpt + context-prompt endpoint; StaticExport omits Copy excerpt
+    let (st_ro, _, html_ro) = get_resp(ro_app.clone(), "/library/paper/e/ex-a?t=t2").await;
+    assert_eq!(st_ro, StatusCode::OK);
+    assert!(html_ro.contains("Copy excerpt"));
+    assert!(!html_ro.contains("Verify &amp; next"));
+
+    let (st_cp, ct_cp, body_cp) = get_resp(ro_app, "/library/paper/e/ex-a/context-prompt").await;
+    assert_eq!(st_cp, StatusCode::OK);
+    assert!(ct_cp.starts_with("text/plain"));
+    assert!(body_cp.contains("Statement of first lemma."));
+    assert!(body_cp.contains("Hartshorne II.5"));
+    assert!(body_cp.contains("verify boundary case"));
+
+    let export_dir = tempdir().unwrap();
+    crate::export::export_static_site(root, export_dir.path(), false).unwrap();
+    let exp_a =
+        std::fs::read_to_string(export_dir.path().join("library/paper/e/ex-a/index.html")).unwrap();
+    assert!(!exp_a.contains("Copy excerpt"));
+    assert!(!exp_a.contains("/context-prompt"));
+
+    // 3. `Verify & next` verifies ex-a and jumps straight to ex-b while preserving `?t=t2`
+    let v1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/paper/e/ex-a/verify")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}&advance=1&t=t2")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v1.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        v1.headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/library/paper/e/ex-b?msg=Excerpt%20verified&t=t2"
+    );
+
+    // Now on ex-b (last unverified excerpt), Verify & next is omitted (only single Verify excerpt shown)
+    let (_, _, html_b) = get_resp(app.clone(), "/library/paper/e/ex-b?t=t2").await;
+    assert!(html_b.contains("Verify excerpt"));
+    assert!(!html_b.contains("Verify &amp; next"));
+
+    // Verifying ex-b with advance=1 reports All excerpts verified and keeps `&t=t2`
+    let v2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/paper/e/ex-b/verify")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}&advance=1&t=t2")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v2.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        v2.headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/library/paper/e/ex-b?msg=All%20excerpts%20verified&t=t2"
+    );
+
+    // 4. Audit as claim in `t2` carries excerpt notes into the new card's `## Notes`
+    let aud = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/paper/e/ex-a/audit")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::ORIGIN, "http://127.0.0.1:8765")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}&thread=t2")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(aud.status(), StatusCode::SEE_OTHER);
+    let loc = aud
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        loc.starts_with("/t/t2/c/ex-a"),
+        "unexpected audit redirect: {loc}"
+    );
+    let created_card = std::fs::read_to_string(root.join("threads/t2/cards/ex-a.md")).unwrap();
+    assert!(created_card.contains("### Notes from excerpt"));
+    assert!(created_card.contains("verify boundary case"));
+}

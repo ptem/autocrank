@@ -2860,13 +2860,38 @@ pub fn create_card_from_excerpt(
         .display_locator()
         .map(|loc| format!(" ({loc})"))
         .unwrap_or_default();
+    let mut notes_body = format!(
+        "Auditing ingested excerpt `{canonical_ae}`{pages_note} (`library/excerpts/{source_id}/{ex_slug}.md`)."
+    );
+    let raw_ex_notes = ex_doc.notes_section.trim();
+    if !raw_ex_notes.is_empty() {
+        let safe_ex_notes = demote_h2_outside_fences(raw_ex_notes);
+        notes_body.push_str(&format!("\n\n### Notes from excerpt\n\n{safe_ex_notes}"));
+    }
+    if !direct_citers.is_empty() {
+        notes_body.push_str("\n\n### Direct citers to rewire after audit\n");
+        for citer in &direct_citers {
+            if let Some((ct, cc)) = citer.split_once('/') {
+                let dep_ref = if ct == thread {
+                    slug.clone()
+                } else {
+                    format!("{thread}/{slug}")
+                };
+                notes_body.push_str(&format!(
+                    "\n- `{citer}`: `autocrank link {ct} {cc} --dep {dep_ref} && autocrank link {ct} {cc} --source {canonical_ae} --unlink`"
+                ));
+            } else {
+                notes_body.push_str(&format!("\n- `{citer}`"));
+            }
+        }
+    }
+    notes_body.push_str("\n\nEdits under `## Notes` do not invalidate the Merkle hash.\n");
     let body = format!(
         "\n## Statement\n\n{seeded_stmt}\n\n\
          ## Proof\n\n\
          Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
          ## Notes\n\n\
-         Auditing ingested excerpt `{canonical_ae}`{pages_note} (`library/excerpts/{source_id}/{ex_slug}.md`).\n\
-         Edits under `## Notes` do not invalidate the Merkle hash.\n"
+         {notes_body}"
     );
     let content = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
     fs::write(&card_path, content)?;
@@ -3351,6 +3376,39 @@ pub fn render_thread_context(
             }
         }
 
+        let mut card_cited_sources: BTreeSet<String> = BTreeSet::new();
+        for raw_ref in &doc.frontmatter.sources {
+            let (sid, _) = crate::library::parse_source_ref(raw_ref);
+            card_cited_sources.insert(sid.to_string());
+        }
+        if let Some(ae) = doc.frontmatter.audited_excerpt.as_deref() {
+            let (sid, _) = crate::library::parse_source_ref(ae);
+            card_cited_sources.insert(sid.to_string());
+        }
+        let mut tr_doubts: Vec<String> = Vec::new();
+        let mut seen_tr_doubts: BTreeSet<String> = BTreeSet::new();
+        for sid in &card_cited_sources {
+            if let Some(src) = ws.library.index.sources.get(sid)
+                && let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src)
+            {
+                for q in extract_open_questions_from_markdown(&tr_txt) {
+                    let line = format!("- `transcript:{sid}`: {q}");
+                    if seen_tr_doubts.insert(line.clone()) {
+                        tr_doubts.push(line);
+                    }
+                }
+            }
+        }
+        if !tr_doubts.is_empty() {
+            out.push_str("\n### Open Transcript Doubts\n");
+            for line in tr_doubts.iter().take(20) {
+                out.push_str(&format!("{line}\n"));
+            }
+            if tr_doubts.len() > 20 {
+                out.push_str(&format!("- ... (+{} more)\n", tr_doubts.len() - 20));
+            }
+        }
+
         return Ok(out);
     }
 
@@ -3377,6 +3435,7 @@ pub fn render_thread_context(
     let mut active_count = 0usize;
     let mut dead_end_cards: Vec<(&String, &ClaimDoc)> = Vec::new();
     let mut cited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut thread_cited_sources: BTreeSet<String> = BTreeSet::new();
     for (id, doc) in &td.claims {
         if doc.frontmatter.lifecycle != Lifecycle::Active {
             continue;
@@ -3395,6 +3454,14 @@ pub fn render_thread_context(
         active_count += 1;
         for raw_src in &doc.frontmatter.sources {
             let (sid, ex_opt) = crate::library::parse_source_ref(raw_src);
+            thread_cited_sources.insert(sid.to_string());
+            if let Some(ex) = ex_opt {
+                cited_excerpts.insert((sid.to_string(), ex.to_string()));
+            }
+        }
+        if let Some(ae) = doc.frontmatter.audited_excerpt.as_deref() {
+            let (sid, ex_opt) = crate::library::parse_source_ref(ae);
+            thread_cited_sources.insert(sid.to_string());
             if let Some(ex) = ex_opt {
                 cited_excerpts.insert((sid.to_string(), ex.to_string()));
             }
@@ -3442,6 +3509,37 @@ pub fn render_thread_context(
         if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
             for q in extract_open_questions_from_markdown(&ex_doc.notes_section) {
                 let line = format!("- `{sid}#{ex}`: {q}");
+                if seen_questions.insert(line.clone()) {
+                    open_questions.push(line);
+                }
+            }
+        }
+    }
+    // Surface open `[? ...]` doubts from tracked `library/transcripts/` for sources cited in
+    // this thread, plus freshly ingested sources not yet cited by any active card in the workspace.
+    let mut workspace_cited_sources: BTreeSet<String> = BTreeSet::new();
+    for otd in ws.threads.values() {
+        for ocdoc in otd.claims.values() {
+            if ocdoc.frontmatter.lifecycle != Lifecycle::Active {
+                continue;
+            }
+            for raw_src in &ocdoc.frontmatter.sources {
+                let (sid, _) = crate::library::parse_source_ref(raw_src);
+                workspace_cited_sources.insert(sid.to_string());
+            }
+            if let Some(ae) = ocdoc.frontmatter.audited_excerpt.as_deref() {
+                let (sid, _) = crate::library::parse_source_ref(ae);
+                workspace_cited_sources.insert(sid.to_string());
+            }
+        }
+    }
+    for (sid, src) in &ws.library.index.sources {
+        if !thread_cited_sources.contains(sid) && workspace_cited_sources.contains(sid) {
+            continue;
+        }
+        if let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src) {
+            for q in extract_open_questions_from_markdown(&tr_txt) {
+                let line = format!("- `transcript:{sid}`: {q}");
                 if seen_questions.insert(line.clone()) {
                     open_questions.push(line);
                 }
@@ -3566,6 +3664,168 @@ fn first_nonempty_compact_line(text: &str, max_chars: usize) -> Option<String> {
             break;
         }
         out.push(ch);
+    }
+    Some(out)
+}
+
+/// Safely read a tracked Markdown transcript under `library/transcripts/` (symlink-contained, <= 5 MB)
+/// so open `[? ...]` doubts from handwritten or lecture transcripts surface in `autocrank context`.
+fn read_tracked_transcript_for_questions(
+    root: &Path,
+    sid: &str,
+    src: &crate::model::LibrarySource,
+) -> Option<String> {
+    const MAX_TRANSCRIPT_BYTES: u64 = 5 * 1024 * 1024;
+    let lib_dir = root.join("library");
+    let tr_dir = lib_dir.join("transcripts");
+    if !tr_dir.is_dir() {
+        return None;
+    }
+    let tr_dir_can = tr_dir.canonicalize().ok()?;
+    let default_rel = format!("transcripts/{sid}.md");
+    let rel = src.transcript.as_deref().unwrap_or(&default_rel);
+    let p = safe_join(&lib_dir, rel).ok()?;
+    if !p.is_file() {
+        return None;
+    }
+    let p_can = p.canonicalize().ok()?;
+    if !p_can.starts_with(&tr_dir_can) {
+        return None;
+    }
+    let meta = fs::metadata(&p_can).ok()?;
+    if meta.len() > MAX_TRANSCRIPT_BYTES {
+        return None;
+    }
+    fs::read_to_string(&p_can).ok()
+}
+
+/// Build a self-contained plain-Markdown excerpt packet for web-chatbot copy/paste:
+/// source metadata, exact verbatim statement, transitive prerequisite `context` excerpts,
+/// referenced root `conventions` (with `source_notation`), and unhashed `## Notes`.
+pub fn build_excerpt_context_prompt(
+    ws: &Workspace,
+    source_id: &str,
+    ex_slug: &str,
+) -> Option<String> {
+    let ex_doc = ws.library.excerpts.get(source_id)?.get(ex_slug)?;
+    let src = ws.library.index.sources.get(source_id);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Excerpt: {} (`{source_id}#{ex_slug}`)\n",
+        ex_doc.frontmatter.title
+    ));
+    if let Some(s) = src {
+        out.push_str(&format!(
+            "Source: {} [{} · {}]\n",
+            s.citation,
+            s.effective_kind().label(),
+            s.provenance.label()
+        ));
+        if let Some(loc) = ex_doc.frontmatter.display_locator() {
+            out.push_str(&format!("Locator: {loc}\n"));
+        }
+        if let Some(u) = crate::library::excerpt_canonical_url(s, &ex_doc.frontmatter) {
+            out.push_str(&format!("Link: {u}\n"));
+        }
+        if let Some(ref ident) = s.identifier
+            && !ident.trim().is_empty()
+        {
+            out.push_str(&format!("Identifier: {}\n", ident.trim()));
+        }
+    } else if let Some(loc) = ex_doc.frontmatter.display_locator() {
+        out.push_str(&format!("Locator: {loc}\n"));
+    }
+    let ver_lbl = if ws.library.is_excerpt_verified(source_id, ex_slug) {
+        "verified"
+    } else if ws.library.is_excerpt_receipt_stale(source_id, ex_slug) {
+        "modified after verification"
+    } else {
+        ex_doc.frontmatter.status.label()
+    };
+    let susp = if ex_doc.frontmatter.suspect {
+        " · SUSPECT"
+    } else {
+        ""
+    };
+    out.push_str(&format!("Status: {ver_lbl}{susp}\n"));
+
+    out.push_str("\n## Statement\n\n");
+    out.push_str(ex_doc.verbatim_body.trim());
+    out.push('\n');
+
+    // Collect transitive prerequisite context excerpts + shared conventions (cycle-safe)
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::new();
+    let mut prereqs: Vec<(String, String)> = Vec::new();
+    let mut conv_keys: BTreeSet<String> = ex_doc.frontmatter.conventions.iter().cloned().collect();
+    visited.insert((source_id.to_string(), ex_slug.to_string()));
+    for raw_ctx in &ex_doc.frontmatter.context {
+        let (csid, cex) = crate::library::resolve_excerpt_context_ref(source_id, raw_ctx);
+        let key = (csid.to_string(), cex.to_string());
+        if visited.insert(key.clone()) {
+            queue.push_back(key);
+        }
+    }
+    while let Some((csid, cex)) = queue.pop_front() {
+        prereqs.push((csid.clone(), cex.clone()));
+        if let Some(cdoc) = ws.library.excerpts.get(&csid).and_then(|m| m.get(&cex)) {
+            for ck in &cdoc.frontmatter.conventions {
+                conv_keys.insert(ck.clone());
+            }
+            for raw_next in &cdoc.frontmatter.context {
+                let (nsid, nex) = crate::library::resolve_excerpt_context_ref(&csid, raw_next);
+                let nkey = (nsid.to_string(), nex.to_string());
+                if visited.insert(nkey.clone()) {
+                    queue.push_back(nkey);
+                }
+            }
+        }
+    }
+
+    if !prereqs.is_empty() {
+        out.push_str("\n## Prerequisite Context Excerpts\n");
+        for (csid, cex) in &prereqs {
+            if let Some(cdoc) = ws.library.excerpts.get(csid).and_then(|m| m.get(cex)) {
+                let loc = cdoc
+                    .frontmatter
+                    .display_locator()
+                    .map(|l| format!(" ({l})"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "\n### `{csid}#{cex}` — {}{loc}\n\n{}\n",
+                    cdoc.frontmatter.title,
+                    cdoc.verbatim_body.trim()
+                ));
+            } else {
+                out.push_str(&format!("\n### `{csid}#{cex}` [MISSING]\n"));
+            }
+        }
+    }
+
+    if !conv_keys.is_empty() {
+        out.push_str("\n## Shared Conventions\n");
+        for ck in &conv_keys {
+            if let Some(cv) = ws.conventions.symbols.get(ck) {
+                let src_not = cv
+                    .source_notation
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(" [source: {}]", s.trim()))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- `{ck}` ({}): {}{src_not}\n",
+                    cv.symbol, cv.definition
+                ));
+            } else {
+                out.push_str(&format!("- `{ck}` [UNDEFINED IN ROOT conventions.toml]\n"));
+            }
+        }
+    }
+
+    if !ex_doc.notes_section.trim().is_empty() {
+        out.push_str("\n## Notes (unhashed)\n\n");
+        out.push_str(ex_doc.notes_section.trim());
+        out.push('\n');
     }
     Some(out)
 }
@@ -4162,10 +4422,14 @@ Actual notes section.
         );
 
         let card_raw = fs::read_to_string(&created.path).unwrap();
+        let (_, card_body) = split_frontmatter(&card_raw).unwrap();
+        let (card_stmt, card_proof, card_notes) = split_body_sections(&card_body);
         assert!(card_raw.contains("audited_excerpt = \"paper#ex-a\""));
-        assert!(card_raw.contains("### Subheading inside excerpt"));
-        assert!(card_raw.contains("```md\n## Keep fenced heading\n```"));
-        assert!(!card_raw.contains("Excerpt notes should stay in excerpt."));
+        assert!(card_stmt.contains("### Subheading inside excerpt"));
+        assert!(card_stmt.contains("```md\n## Keep fenced heading\n```"));
+        assert!(!card_stmt.contains("Excerpt notes should stay in excerpt."));
+        assert!(!card_proof.contains("Excerpt notes should stay in excerpt."));
+        assert!(card_notes.contains("Excerpt notes should stay in excerpt."));
 
         // Linking a card's own audited_excerpt in sources is rejected.
         let link_err = update_claim_link(root, "t1", "audit-a", "sources", "paper#ex-a", true)
@@ -4457,5 +4721,150 @@ Actual notes section.
         )
         .unwrap();
         assert_eq!(forced.slug, "audit-target-2");
+    }
+
+    #[test]
+    fn from_excerpt_carries_demoted_notes_and_citers_and_context_indexes_transcript_doubts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "wf-gaps", "t1", VerificationMode::Informal).unwrap();
+        create_thread(root, "t2", "Second Thread", "", VerificationMode::Informal).unwrap();
+
+        // Shared convention with source_notation
+        add_shared_convention(
+            root,
+            "sheaf_f",
+            "\\mathcal{F}",
+            "Coherent sheaf on X",
+            None,
+            Some("Serre FAC §2".into()),
+        )
+        .unwrap();
+
+        // Add two sources with tracked transcripts: one cited in t1, one uncited (Stage 1 triage)
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("lec01"),
+                kind: crate::model::SourceKind::Notes,
+                citation: "Course Lecture 01 (2025)",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("triage02"),
+                kind: crate::model::SourceKind::Notes,
+                citation: "Unattached Seminar Talk (2025)",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        let tr1 = root.join("lec01_raw.md");
+        fs::write(
+            &tr1,
+            "=== PAGE 4 ===\nProof uses [? lec01 p. 4: is glyph \\xi or \\zeta?] on compact base.\n",
+        )
+        .unwrap();
+        crate::library::attach_transcript(root, "lec01", &tr1).unwrap();
+        let tr2 = root.join("triage02_raw.md");
+        fs::write(
+            &tr2,
+            "=== SLIDE 2 ===\n- ? Does the bound depend on characteristic $p$?\n",
+        )
+        .unwrap();
+        crate::library::attach_transcript(root, "triage02", &tr2).unwrap();
+
+        // Excerpt with prerequisite context + embedded `##` subheading inside `## Notes`
+        fs::create_dir_all(root.join("library/excerpts/lec01")).unwrap();
+        fs::write(
+            root.join("library/excerpts/lec01/setup.md"),
+            "+++\ntitle = \"Standing Setup\"\nlocator = \"Page 1\"\nconventions = [\"sheaf_f\"]\n+++\n\nAssume $X$ is Noetherian.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/excerpts/lec01/vanish.md"),
+            "+++\ntitle = \"Vanishing Lemma\"\nlocator = \"Page 4\"\ncontext = [\"setup\"]\n+++\n\nFor affine $X$, $H^1(X, \\mathcal{F}) = 0$.\n\n## Notes\n\nCheck [? lec01 p. 4: verify finiteness assumption].\n\n### Extra Subheading\n\nStill an unhashed note.\n",
+        )
+        .unwrap();
+
+        // Direct citer in t1
+        fs::write(
+            root.join("threads/t1/cards/c-uses.md"),
+            "+++\ntitle = \"Direct Citer\"\nsources = [\"lec01#vanish\"]\n+++\n\n## Statement\n\nUses vanishing.\n\n## Proof\n\nApply vanishing.\n",
+        )
+        .unwrap();
+
+        // 1. `create_card_from_excerpt` carries demoted excerpt notes + direct citers strictly inside unhashed `## Notes`
+        let out = create_card_from_excerpt(
+            root,
+            "t1",
+            "lec01#vanish",
+            Some("audit-vanish"),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let card_raw = fs::read_to_string(&out.path).unwrap();
+        let (_, body) = crate::workspace::split_frontmatter(&card_raw).unwrap();
+        let (stmt_s, proof_s, notes_s) = split_body_sections(&body);
+        assert!(
+            !stmt_s.contains("Extra Subheading") && !proof_s.contains("Extra Subheading"),
+            "demoted excerpt notes must never leak into hashed Statement/Proof:\nstmt={stmt_s}\nproof={proof_s}"
+        );
+        assert!(
+            notes_s.contains("### Notes from excerpt")
+                && notes_s.contains("### Extra Subheading")
+                && notes_s.contains("verify finiteness assumption")
+                && notes_s.contains("### Direct citers to rewire after audit")
+                && notes_s.contains("autocrank link t1 c-uses --dep audit-vanish"),
+            "expected carried notes and direct citers inside ## Notes:\n{notes_s}"
+        );
+
+        // 2. `autocrank context` surfaces transcript doubts:
+        //    - t1 sees cited `lec01` + uncited Stage-1 `triage02`
+        //    - t2 (which does NOT cite `lec01`) sees uncited `triage02` but NOT t1-only `lec01`
+        //    - card context for `c-uses` surfaces `### Open Transcript Doubts` for `lec01`
+        let ws = Workspace::load(root).unwrap();
+        let ctx_t1 = render_thread_context(&ws, "t1", None).unwrap();
+        assert!(ctx_t1.contains("transcript:lec01") && ctx_t1.contains("is glyph"));
+        assert!(ctx_t1.contains("transcript:triage02") && ctx_t1.contains("characteristic"));
+
+        let ctx_t2 = render_thread_context(&ws, "t2", None).unwrap();
+        assert!(ctx_t2.contains("transcript:triage02"));
+        assert!(
+            !ctx_t2.contains("transcript:lec01"),
+            "t1-cited transcript should not leak into unrelated thread t2:\n{ctx_t2}"
+        );
+
+        let ctx_card = render_thread_context(&ws, "t1", Some("c-uses")).unwrap();
+        assert!(ctx_card.contains("### Open Transcript Doubts"));
+        assert!(ctx_card.contains("transcript:lec01"));
+
+        // 3. `build_excerpt_context_prompt` builds a complete chatbot snippet
+        let prompt = build_excerpt_context_prompt(&ws, "lec01", "vanish").unwrap();
+        assert!(prompt.contains("# Excerpt: Vanishing Lemma (`lec01#vanish`)"));
+        assert!(prompt.contains("Locator: Page 4"));
+        assert!(prompt.contains("## Prerequisite Context Excerpts"));
+        assert!(prompt.contains("Standing Setup"));
+        assert!(prompt.contains("## Shared Conventions"));
+        assert!(prompt.contains("Serre FAC §2"));
+        assert!(prompt.contains("## Notes (unhashed)"));
+        assert!(prompt.contains("verify finiteness assumption"));
     }
 }

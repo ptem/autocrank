@@ -375,17 +375,46 @@ pub fn render_library_partial(
             let is_verified = lib.is_excerpt_verified(sid, ex_slug);
             let is_stale_rec = lib.is_excerpt_receipt_stale(sid, ex_slug);
             let is_suspect = ex_doc.frontmatter.suspect;
+            let default_thread_slug = ws
+                .threads
+                .keys()
+                .next()
+                .map(String::as_str)
+                .unwrap_or(active_thread.slug.as_str());
+            let hidden_t_val = if active_thread.slug != default_thread_slug {
+                escape_html(&active_thread.slug)
+            } else {
+                String::new()
+            };
+            let copy_btn = if mode.is_static_export() {
+                String::new()
+            } else {
+                format!(
+                    r#"<button type="button" onclick="copyRefereePrompt(this, '/library/{sid_esc}/e/{ex_esc}/context-prompt', 'Copied excerpt')">Copy excerpt</button>"#
+                )
+            };
             let verify_label = if has_pdf_on_disk {
                 "Verify excerpt against PDF"
             } else {
                 "Verify excerpt"
             };
+            let has_next_todo = !is_verified && lib.next_unverified_excerpt(sid, ex_slug).is_some();
             let verify_btn = if mode.is_read_only() || is_verified {
                 String::new()
+            } else if has_next_todo {
+                format!(
+                    r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline-flex;gap:8px;align-items:center">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
+  <button type="submit">{verify_label}</button>
+  <button type="submit" name="advance" value="1" class="primary">Verify &amp; next</button>
+</form>"#
+                )
             } else {
                 format!(
                     r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
   <button type="submit" class="primary">{verify_label}</button>
 </form>"#
                 )
@@ -401,6 +430,7 @@ pub fn render_library_partial(
                 format!(
                     r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/suspect" style="display:inline">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
   <input type="hidden" name="suspect" value="{next_val}" />
   <button type="submit" class="{btn_cls}">{btn_lbl}</button>
 </form>"#
@@ -549,6 +579,7 @@ pub fn render_library_partial(
                 format!(
                     r##"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/save" class="ws-editor-col" style="min-height:0">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
   {meta_strip}
   <div class="col-bar">
     <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Cite as <code>{sid_esc}#{ex_esc}</code></span>
@@ -643,7 +674,7 @@ pub fn render_library_partial(
       {pg_meta}{signed_by_meta}{suspect_note}
     </div>
   </div>
-  <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center;flex-shrink:0">{suspect_btn}{verify_btn}</div>
+  <div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center;flex-shrink:0">{copy_btn}{suspect_btn}{verify_btn}</div>
 </div>
 {flash_html}"#,
                 tone = ex_glyph.tone,
