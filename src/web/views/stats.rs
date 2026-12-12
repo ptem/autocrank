@@ -823,6 +823,11 @@ pub fn render_stats_page(
     } else {
         ""
     };
+    let gap_sub = if ws_stats.referee_abstain > 0 {
+        format!("open · {} abstained", ws_stats.referee_abstain)
+    } else {
+        "open on current hash".to_string()
+    };
     let falsified_count = ws_stats.falsified;
     let falsified_tone = if falsified_count > 0 { "error" } else { "" };
     let queue_count = ws_stats.stale + ws_stats.untested + ws_stats.needs_referee;
@@ -928,7 +933,7 @@ pub fn render_stats_page(
           <div class="stats-kpi">
             <div class="stats-kpi-lbl">Referee gaps</div>
             <div class="stats-kpi-val tabular {gap_tone}">{ref_gap}</div>
-            <div class="stats-kpi-sub">open on current hash</div>
+            <div class="stats-kpi-sub">{gap_sub}</div>
           </div>
           <div class="stats-kpi">
             <div class="stats-kpi-lbl">Falsified</div>

@@ -2368,6 +2368,10 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
 
     for sync_ws in (alex_cl, sasha_cl, alex_cf, sasha_cf):
         _run([str(ac_bin), "--root", str(sync_ws), "check"])
+    # Refresh FETCH_HEAD on the two local repos so opening `/sync` does not race
+    # an immediate background auto-check `location.reload()` against CDP clicks.
+    for local_ws in (alex_cl, alex_cf):
+        _run(["git", "-C", str(local_ws), "fetch", "-q", "origin"])
 
     return alex_cl, alex_cf
 

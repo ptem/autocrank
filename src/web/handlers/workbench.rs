@@ -14,9 +14,9 @@ use crate::web::{
     snapshot_active_referees, verify_mutation, wants_html,
 };
 use crate::workspace::{
-    DeadEndCardSpec, Workspace, create_card_with_seed, create_dead_end_card, create_thread,
-    is_valid_slug, lock_card_statement, set_card_kind, set_claim_lifecycle, set_claim_priority,
-    slugify, split_frontmatter, unique_slug_in, update_claim_link,
+    CardLinkField, DeadEndCardSpec, Workspace, create_card_with_seed, create_dead_end_card,
+    create_thread, is_valid_slug, lock_card_statement, set_card_kind, set_claim_lifecycle,
+    set_claim_priority, slugify, split_frontmatter, unique_slug_in, update_claim_link,
 };
 use axum::{
     Form,
@@ -1106,9 +1106,23 @@ pub async fn update_claim_links_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    let (field, value) = match form.packed.as_deref().and_then(|p| p.split_once(':')) {
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+    }
+    let (field_raw, value) = match form.packed.as_deref().and_then(|p| p.split_once(':')) {
         Some((f, v)) => (f, v),
         None => (form.field.as_str(), form.value.as_str()),
+    };
+    let field = match CardLinkField::parse(field_raw) {
+        Ok(f) => f,
+        Err(e) => {
+            return form_error_response(
+                &headers,
+                &format!("/t/{thread}/c/{claim}"),
+                StatusCode::BAD_REQUEST,
+                e.to_string(),
+            );
+        }
     };
     let add = form.op != "remove";
     match update_claim_link(&state.root, &thread, &claim, field, value, add) {

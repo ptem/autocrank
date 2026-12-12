@@ -703,7 +703,7 @@ pub async fn prepare_referee_pass_with_diff_base(
         let rec = RefereeRecord {
             verdict: RefereeVerdict::Gap,
             claim_hash: snapshot.claim_hash.clone(),
-            reviewer: "precheck:deterministic".into(),
+            reviewer: crate::model::PRECHECK_REVIEWER_ID.into(),
             driver: None,
             model: None,
             model_family: None,

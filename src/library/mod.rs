@@ -3796,6 +3796,59 @@ mod tests {
                 "hydrate_url_pdf must reject {bad} at SSRF guard, got: {hyd_err}"
             );
         }
+
+        // `persist_url_pdf_bytes` (used by `add_url_pdf_with_options`) preserves `opts.url` and
+        // attaches `opts.transcript`, while filtering unsafe URL schemes.
+        let tr_src = dir.path().join("lecture_notes.md");
+        fs::write(&tr_src, "# Page 1\nMain theorem statement.\n").unwrap();
+        let mut idx = load_library_index_strict(root).unwrap();
+        let persisted = ingest::persist_url_pdf_bytes(
+            root,
+            &mut idx,
+            "url-paper",
+            "paper",
+            "https://example.org/paper.pdf",
+            b"%PDF-1.4\n%%EOF\n",
+            &PdfAddOptions {
+                citation: Some("Author (2025), Online Paper"),
+                url: Some("https://example.org/landing"),
+                transcript: Some(&tr_src),
+                scanned: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            persisted.url.as_deref(),
+            Some("https://example.org/landing")
+        );
+        assert_eq!(
+            persisted.pdf_url.as_deref(),
+            Some("https://example.org/paper.pdf")
+        );
+        assert_eq!(
+            persisted.transcript.as_deref(),
+            Some("transcripts/url-paper.md")
+        );
+        assert!(root.join("library/transcripts/url-paper.md").is_file());
+        let mut idx2 = load_library_index_strict(root).unwrap();
+        let unsafe_url_entry = ingest::persist_url_pdf_bytes(
+            root,
+            &mut idx2,
+            "url-paper-2",
+            "paper2",
+            "https://example.org/paper2.pdf",
+            b"%PDF-1.4\n%%EOF\n",
+            &PdfAddOptions {
+                url: Some("javascript:alert(1)"),
+                scanned: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unsafe_url_entry.url, None);
     }
 
     #[tokio::test]

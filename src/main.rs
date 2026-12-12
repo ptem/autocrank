@@ -57,12 +57,12 @@ use crate::referee::{FidelityTarget, PromptRole, compose_fidelity_prompt, compos
 use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
-    DeadEndCardSpec, FromExcerptOptions, InitOptions, Workspace, add_convention, add_route,
-    add_shared_convention, create_card_from_excerpt, create_card_from_title, create_dead_end_card,
-    create_thread, find_executable, init_workspace_with_options, is_valid_slug,
-    lock_card_statement, migrate_routes, parse_claim_file, render_thread_context, set_card_kind,
-    set_claim_lifecycle, set_claim_priority, slugify, unique_slug_in, update_claim_link,
-    update_route,
+    CardLinkField, DeadEndCardSpec, FromExcerptOptions, InitOptions, Workspace, add_convention,
+    add_route, add_shared_convention, create_card_from_excerpt, create_card_from_title,
+    create_dead_end_card, create_thread, find_executable, init_workspace_with_options,
+    is_valid_slug, lock_card_statement, migrate_routes, parse_claim_file, render_thread_context,
+    set_card_kind, set_claim_lifecycle, set_claim_priority, slugify, unique_slug_in,
+    update_claim_link, update_route,
 };
 
 #[derive(Parser)]
@@ -1210,7 +1210,7 @@ async fn main() -> Result<()> {
                 let res =
                     create_card_from_title(&root, &thread, &title, parsed_kind, slug.as_deref())?;
                 for d in deps {
-                    update_claim_link(&root, &thread, &res.0, "deps", &d, true)?;
+                    update_claim_link(&root, &thread, &res.0, CardLinkField::Deps, &d, true)?;
                 }
                 res
             };
@@ -1796,31 +1796,33 @@ async fn main() -> Result<()> {
             let add = !unlink;
             let mut ops = 0usize;
             for d in deps {
-                update_claim_link(&root, &thread, &claim, "deps", &d, add)?;
+                update_claim_link(&root, &thread, &claim, CardLinkField::Deps, &d, add)?;
                 ops += 1;
             }
             for t in targets {
-                update_claim_link(&root, &thread, &claim, "targets", &t, add)?;
+                update_claim_link(&root, &thread, &claim, CardLinkField::Targets, &t, add)?;
                 ops += 1;
             }
             for s in sources {
-                update_claim_link(&root, &thread, &claim, "sources", &s, add)?;
+                update_claim_link(&root, &thread, &claim, CardLinkField::Sources, &s, add)?;
                 ops += 1;
             }
             for c in conventions {
-                update_claim_link(&root, &thread, &claim, "conventions", &c, add)?;
+                update_claim_link(&root, &thread, &claim, CardLinkField::Conventions, &c, add)?;
                 ops += 1;
             }
             if let Some(lf) = lean_file {
-                update_claim_link(&root, &thread, &claim, "lean_file", &lf, add)?;
+                update_claim_link(&root, &thread, &claim, CardLinkField::LeanFile, &lf, add)?;
                 ops += 1;
             }
             for ld in lean_decls {
-                update_claim_link(&root, &thread, &claim, "lean_decls", &ld, add)?;
+                update_claim_link(&root, &thread, &claim, CardLinkField::LeanDecls, &ld, add)?;
                 ops += 1;
             }
             if ops == 0 {
-                bail!("pass at least one of --dep, --target, --source, or --conv");
+                bail!(
+                    "pass at least one of --dep, --target, --source, --conv, --lean-file, or --lean-decl"
+                );
             }
             println!(
                 "{} {ops} premise link(s) on `{thread}/{claim}`",

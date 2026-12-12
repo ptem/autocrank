@@ -792,6 +792,34 @@ $$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
             );
         }
         assert!(lint_katex_math_expr("\\verb|$a^b^c$| + x", false, 1).is_empty());
+        assert!(
+            lint_katex_math_expr(r"x^\href{https://example.com/a_b_c}{hi}", false, 1).is_empty(),
+            "URL arg of \\href in script must not trigger double_subscript"
+        );
+        assert!(
+            lint_katex_math_expr(r"x^\textcolor{dark_red_1}{a_1}", false, 1).is_empty(),
+            "color arg of \\textcolor in script must not trigger double_subscript"
+        );
+        assert!(
+            lint_katex_math_expr(r"x^\colorbox{light_yellow_1}{a_b_c}", false, 1).is_empty(),
+            "color and text args of \\colorbox in script must not trigger math warnings"
+        );
+        assert!(
+            lint_katex_math_expr(r"x^\href{https://example.com/a_b_c}{bad $y_1_2$}", false, 1)
+                .iter()
+                .any(|w| w.code == "double_subscript"),
+            "nested math inside \\href label in script must still be linted"
+        );
+        assert!(
+            lint_katex_math_expr(r"x^\textcolor{red}{y_1_2}", false, 1)
+                .iter()
+                .any(|w| w.code == "double_subscript"),
+            "math arg of \\textcolor in script must still be linted"
+        );
+        let literal_sentinel_html =
+            render_markdown_with_math("Keep AUTOCRANKMATHSLOT0END and $x^2$ intact.");
+        assert!(literal_sentinel_html.contains("AUTOCRANKMATHSLOT0END"));
+        assert!(literal_sentinel_html.contains("$x^2$"));
         for unclosed in ["\\[x + 1", "\\(x + 1", "foo $\\alpha + x^2"] {
             let ws = lint_katex_markdown(unclosed);
             assert!(

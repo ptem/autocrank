@@ -226,4 +226,37 @@ mod tests {
         let exclude = fs::read_to_string(main_repo.join(".git/info/exclude")).unwrap();
         assert!(exclude.lines().any(|l| l.trim() == ".autocrank/"));
     }
+
+    #[test]
+    fn ensure_git_info_exclude_entry_handles_concurrent_writers_without_truncation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::write(repo.join(".git/info/exclude"), "# existing\n*.tmp").unwrap();
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let r = repo.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10 {
+                        let pat = if i % 2 == 0 {
+                            ".ledger/"
+                        } else {
+                            ".autocrank/"
+                        };
+                        ensure_git_info_exclude_entry(&r, pat);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        let lines: Vec<&str> = exclude.lines().map(str::trim).collect();
+        assert!(lines.contains(&"*.tmp"));
+        assert_eq!(lines.iter().filter(|&&l| l == ".ledger/").count(), 1);
+        assert_eq!(lines.iter().filter(|&&l| l == ".autocrank/").count(), 1);
+    }
 }

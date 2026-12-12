@@ -1084,7 +1084,7 @@ fn render_center_pane(
       <span class="meta-sep">|</span>
       <span class="mono t-mute">{tele_left_esc}{head_tele_right}</span>
       <span class="meta-sep">|</span>
-      <span class="mono t-sub"><code class="copy-slug" title="Click to copy {slug}/{cid}" data-copy-ref="{slug}/{cid}">{slug}/{cid}</code> &middot; <code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
+      <span class="mono t-sub"><button type="button" class="copy-slug" title="Click to copy {slug}/{cid}" data-copy-ref="{slug}/{cid}">{slug}/{cid}</button> &middot; <code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
       {head_flag_meta}{head_lock_meta}
     </div>
   </div>
@@ -2732,7 +2732,7 @@ fn render_pruned_approaches(ctx: &ClaimPaneCtx<'_>) -> String {
     } else {
         format!(
             r#"<details class="rr-subform rr-dead-add">
-  <summary class="small"><a>+ Log dead end</a></summary>
+  <summary class="small"><span class="link-like">+ Log dead end</span></summary>
   <form method="post" action="/t/{slug}/cards/new-dead-end" class="form-stack" style="margin-top:6px">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
     <input type="hidden" name="source_card" value="{cid}" />
@@ -2967,7 +2967,7 @@ fn render_premise_link_picker(ctx: &ClaimPaneCtx<'_>) -> String {
     format!(
         r#"<div class="rr-section">
   <details>
-    <summary class="small"><a>+ Link premise or source</a></summary>
+    <summary class="small"><span class="link-like">+ Link premise or source</span></summary>
     <form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="op" value="add" />
@@ -3076,7 +3076,7 @@ fn render_notation_tab(ctx: &ClaimPaneCtx<'_>) -> (String, String) {
             format!(
                 r#"<div class="rr-section">
   <details>
-    <summary class="small"><a>+ Link convention</a></summary>
+    <summary class="small"><span class="link-like">+ Link convention</span></summary>
     <form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="op" value="add" />
@@ -3326,14 +3326,14 @@ pub fn render_claim_workbench(
             ));
         }
         let empty_center = format!(
-            r#"<section class="center-pane" style="padding:36px 28px">
+            r#"<main class="center-pane" style="padding:36px 28px">
   {empty_flash}
   <div class="prose" style="margin:0 auto">
     <h1 style="margin:0 0 8px">{title}</h1>
     <p class="muted">{q}</p>
     <p>No active cards in this thread yet. Add a card from the left rail or run <code>autocrank new-card {slug} "Your card title"</code>.</p>
   </div>
-</section>
+</main>
 <aside class="right-rail rr-pad">
   <div class="rail-block">
     <h2>Thread info</h2>
@@ -3361,7 +3361,7 @@ pub fn render_claim_workbench(
     );
     let slug_esc = escape_html(&td.slug);
     let body_inner = format!(
-        r#"<div class="shell-3col" data-wb-thread="{slug_esc}">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div><section class="center-pane" id="wb-center">{center}</section><div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div><aside class="right-rail" id="wb-right">{right}</aside></div>"#,
+        r#"<div class="shell-3col" data-wb-thread="{slug_esc}">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div><main class="center-pane" id="wb-center">{center}</main><div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize audit sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div><aside class="right-rail" id="wb-right">{right}</aside></div>"#,
         center = panes.center_html,
         right = panes.right_html,
     );

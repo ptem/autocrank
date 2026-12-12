@@ -541,17 +541,16 @@ async fn run_source_add(root: &Path, args: SourceAddArgs) -> Result<()> {
                     explicit_id: args.id.as_deref(),
                     kind: parsed_kind,
                     doi: args.doi.as_deref(),
+                    url: args.url.as_deref(),
                     identifier: args.identifier.as_deref(),
                     ref_note: args.note.as_deref(),
+                    transcript: args.transcript.as_deref(),
                     scanned: args.scanned,
                     unrefereed: args.unrefereed,
                     ..Default::default()
                 },
             )
             .await?;
-            if let Some(ref tr) = args.transcript {
-                attach_transcript(root, &slug, tr)?;
-            }
             println!(
                 "Added URL PDF `{slug}` [{}] — {}",
                 entry.provenance.label(),

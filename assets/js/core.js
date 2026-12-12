@@ -128,7 +128,6 @@ function applyRailState(side, hidden, persist) {
   var sash = shell.querySelector('.sash[data-sash="' + side + '"]');
   if (sash) {
     sash.classList.toggle("is-collapsed", !!hidden);
-    sash.setAttribute("aria-expanded", hidden ? "false" : "true");
   }
   if (persist) {
     try { localStorage.setItem("autocrank_hide_" + side, hidden ? "1" : "0"); } catch (_) {}
@@ -279,6 +278,7 @@ function toggleRail(side) {
   var isLib = side === "lib";
   var shell = document.querySelector(isLib ? ".shell-lib" : ".shell-3col");
   if (!shell) return;
+  if (!shell.querySelector('.sash[data-sash="' + side + '"]')) return;
   var attr = side === "right" ? "data-hide-right" : "data-hide-left";
   var nextHidden = !shell.hasAttribute(attr);
   applyRailState(side, nextHidden, window.innerWidth > 1200 || isLib);

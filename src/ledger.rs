@@ -1726,4 +1726,80 @@ mod tests {
         assert_eq!(format_duration_ms(125_000), "2m 5s");
         assert_eq!(format_duration_ms(3_720_000), "1h 2m");
     }
+
+    #[test]
+    fn stats_excludes_dead_ends_from_active_claims_while_preserving_ledger_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "dead-stats", "t1", VerificationMode::Hybrid)
+            .unwrap();
+        crate::workspace::create_card(root, "t1", "base-lem", "Base Lemma", CardKind::Claim)
+            .unwrap();
+        crate::workspace::create_card(root, "t1", "main-thm", "Main Theorem", CardKind::Claim)
+            .unwrap();
+        crate::workspace::create_dead_end_card(
+            root,
+            "t1",
+            crate::workspace::DeadEndCardSpec {
+                title: "Branching Naive Bound",
+                approach: "Direct bound.",
+                obstruction: "Fails at n=2.",
+                targets: vec!["main-thm".into()],
+                explicit_slug: Some("dead-branch"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::workspace::create_dead_end_card(
+            root,
+            "t1",
+            crate::workspace::DeadEndCardSpec {
+                title: "Thread-Wide Dead Idea",
+                approach: "Global Fourier.",
+                obstruction: "Non-abelian.",
+                explicit_slug: Some("dead-global"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_run_ledger_entry(
+            root,
+            &RunLedgerEntry {
+                schema_version: LEDGER_SCHEMA_VERSION,
+                run_id: "run-dead-1".into(),
+                recorded_at: chrono::Utc::now(),
+                task_type: "referee".into(),
+                role: "referee".into(),
+                thread: "t1".into(),
+                card: Some("dead-branch".into()),
+                claim_hash_before: None,
+                claim_hash_after: None,
+                driver: "mock".into(),
+                model: Some("mock-m".into()),
+                effort: None,
+                harness: "mock".into(),
+                wall_ms: 420,
+                raw_outcome: "FAIL".into(),
+                policy_flags: vec![],
+                requests: vec![TokenUsage {
+                    input_tokens: 1000,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 0,
+                    output_tokens: 250,
+                }],
+            },
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = crate::merkle::evaluate_workspace(&ws);
+        let entries = load_run_ledger(root, Some("t1"));
+        let stats = WorkspaceProgressStats::compute(&ws, &eval, Some("t1"), &entries);
+        assert_eq!(stats.claims, 2);
+        assert_eq!(stats.active_cards, 2);
+        assert_eq!(stats.dead_ends, 2);
+        let summary = summarize_ledger(&entries);
+        assert_eq!(summary.total_runs, 1);
+        assert_eq!(summary.total_input_tokens, 1000);
+    }
 }

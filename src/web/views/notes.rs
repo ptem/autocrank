@@ -411,7 +411,7 @@ pub fn render_notes_workbench(
         r#"<div class="shell-3col">
   {left_rail}
   <div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>
-  <section class="center-pane">
+  <main class="center-pane">
     <div class="center-head">
       <div class="center-head-row">
         <h1>{title_esc}</h1>
@@ -425,7 +425,7 @@ pub fn render_notes_workbench(
     </div>
     {flash_html}
     <div class="center-body">{center_main}</div>
-  </section>
+  </main>
   <div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize notes sidebar" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div>
   <aside class="right-rail rr-pad">
     {job_stream_html}

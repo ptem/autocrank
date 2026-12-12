@@ -999,16 +999,32 @@ pub async fn add_url_pdf_with_options(
         );
     }
 
-    let sha = sha256_bytes(&bytes);
+    let entry = persist_url_pdf_bytes(root, &mut index, &slug, stem, trimmed, &bytes, opts).await?;
+    Ok((slug, entry))
+}
+
+pub(super) async fn persist_url_pdf_bytes(
+    root: &Path,
+    index: &mut LibraryIndex,
+    slug: &str,
+    stem: &str,
+    pdf_url: &str,
+    bytes: &[u8],
+    opts: &PdfAddOptions<'_>,
+) -> Result<LibrarySource> {
+    let lib_dir = root.join("library");
+    let blobs_dir = lib_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let sha = sha256_bytes(bytes);
     let pdf_rel = format!("blobs/{slug}.pdf");
     let dest = safe_join_strict_child(&blobs_dir, &format!("{slug}.pdf"))?;
-    crate::workspace::atomic_write_bytes(&dest, &bytes)?;
+    crate::workspace::atomic_write_bytes(&dest, bytes)?;
 
     let text_cache = if opts.scanned {
-        remove_local_text_cache(&lib_dir, &slug);
+        remove_local_text_cache(&lib_dir, slug);
         None
     } else {
-        try_extract_pdf_pages(&lib_dir, &slug, &dest).await
+        try_extract_pdf_pages(&lib_dir, slug, &dest).await
     };
     let provenance = if opts.unrefereed {
         SourceProvenance::UnrefereedPreprint
@@ -1025,14 +1041,19 @@ pub async fn add_url_pdf_with_options(
         "Direct PDF downloaded (unindexed/scanned); transcribe excerpts visually via `source render-page`.".to_string()
     };
 
-    let entry = LibrarySource {
+    let clean_url = opts
+        .url
+        .map(str::trim)
+        .filter(|u| crate::model::is_safe_http_url(u))
+        .map(str::to_string);
+    let mut entry = LibrarySource {
         citation: opts.citation.unwrap_or(stem).to_string(),
         provenance,
         kind: Some(opts.kind.unwrap_or(SourceKind::Pdf)),
         arxiv_id: None,
         doi: opts.doi.and_then(normalize_doi),
-        url: None,
-        pdf_url: Some(trimmed.to_string()),
+        url: clean_url,
+        pdf_url: Some(pdf_url.to_string()),
         identifier: opts
             .identifier
             .map(str::trim)
@@ -1052,9 +1073,15 @@ pub async fn add_url_pdf_with_options(
         sha256: Some(sha),
     };
 
-    index.sources.insert(slug.clone(), entry.clone());
-    save_library_index(root, &index)?;
-    Ok((slug, entry))
+    index.sources.insert(slug.to_string(), entry.clone());
+    save_library_index(root, index)?;
+    if let Some(tr_path) = opts.transcript {
+        let _ = attach_transcript(root, slug, tr_path)?;
+        if let Some(refreshed) = load_library_index_strict(root)?.sources.get(slug).cloned() {
+            entry = refreshed;
+        }
+    }
+    Ok(entry)
 }
 
 /// Collect `.pdf` files from a mix of files and directories in deterministic sorted order.

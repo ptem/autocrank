@@ -1,0 +1,322 @@
+use super::*;
+use crate::merkle::evaluate_workspace;
+use crate::model::*;
+use crate::web::views::PageChrome;
+use crate::workspace::{create_card, init_workspace};
+use axum::body::Body;
+use axum::http::Request;
+use http_body_util::BodyExt;
+use std::collections::BTreeMap;
+use tempfile::tempdir;
+use tower::ServiceExt;
+
+pub(super) struct TestApp {
+    pub(super) state: Arc<AppState>,
+    pub(super) router: Router,
+    pub(super) host: String,
+}
+
+impl TestApp {
+    pub(super) fn new(
+        root: &std::path::Path,
+        mode: AccessMode,
+        csrf: &str,
+        allowed_hosts: Vec<String>,
+    ) -> Self {
+        let host = allowed_hosts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1:8765".into());
+        let state = Arc::new(AppState::new(
+            root.canonicalize().unwrap(),
+            mode,
+            csrf.into(),
+            allowed_hosts,
+        ));
+        let router = build_router(Arc::clone(&state));
+        Self {
+            state,
+            router,
+            host,
+        }
+    }
+
+    pub(super) fn local_edit(root: &std::path::Path) -> Self {
+        Self::new(
+            root,
+            AccessMode::LocalEdit,
+            "test-csrf",
+            vec!["127.0.0.1:8765".into()],
+        )
+    }
+
+    pub(super) fn read_only(root: &std::path::Path) -> Self {
+        Self::new(
+            root,
+            AccessMode::ReadOnly,
+            "",
+            vec!["127.0.0.1:8765".into()],
+        )
+    }
+
+    pub(super) async fn body_text(resp: Response) -> String {
+        String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
+    pub(super) async fn get(&self, uri: &str) -> Response {
+        self.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header(header::HOST, &self.host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    pub(super) async fn get_status(&self, uri: &str) -> StatusCode {
+        self.get(uri).await.status()
+    }
+
+    pub(super) async fn get_ok(&self, uri: &str) -> String {
+        let resp = self.get(uri).await;
+        assert_eq!(resp.status(), StatusCode::OK, "GET {uri} must return 200");
+        Self::body_text(resp).await
+    }
+
+    pub(super) async fn post_form(&self, uri: &str, body: &str) -> Response {
+        self.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, &self.host)
+                    .header(header::ORIGIN, format!("http://{}", self.host))
+                    .header("x-autocrank-csrf", &self.state.csrf_token)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    pub(super) async fn post_json(&self, uri: &str, body: &str) -> Response {
+        self.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, &self.host)
+                    .header(header::ORIGIN, format!("http://{}", self.host))
+                    .header(header::ACCEPT, "application/json")
+                    .header("x-autocrank-csrf", &self.state.csrf_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+}
+
+pub(super) fn materialize_route_path(pattern: &str) -> String {
+    let uri = pattern
+        .replace("{thread}", "t1")
+        .replace("{claim}", "c1")
+        .replace("{source}", "book-1990")
+        .replace("{excerpt}", "theorem-1")
+        .replace("{id}", "s1")
+        .replace("{card}", "c1")
+        .replace("{job_id}", "j1");
+    assert!(
+        !uri.contains('{'),
+        "unsubstituted path parameter in route pattern `{pattern}` -> `{uri}`"
+    );
+    uri
+}
+
+pub(super) fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, String) {
+    let form = "application/x-www-form-urlencoded";
+    let json = "application/json";
+    match pattern {
+        "/threads/new" => (form, format!("csrf={csrf}&title=T&mode=hybrid")),
+        "/library/add-source"
+        | "/library/{source}/edit"
+        | "/library/{source}/excerpts/verify-all"
+        | "/library/{source}/e/{excerpt}/verify"
+        | "/library/{source}/e/{excerpt}/audit"
+        | "/t/{thread}/c/{claim}/lock-statement"
+        | "/t/{thread}/c/{claim}/run-fidelity"
+        | "/t/{thread}/c/{claim}/verify"
+        | "/sync/check"
+        | "/sync/run"
+        | "/sync/abort"
+        | "/settings/local" => (form, format!("csrf={csrf}")),
+        "/library/{source}/excerpts/new"
+        | "/t/{thread}/cards/new"
+        | "/t/{thread}/cards/new-dead-end" => (form, format!("csrf={csrf}&title=T")),
+        "/library/{source}/e/{excerpt}/save" | "/t/{thread}/c/{claim}/save" => {
+            (form, format!("csrf={csrf}&expected_sha256=x&raw_text=x"))
+        }
+        "/library/{source}/e/{excerpt}/suspect" => (form, format!("csrf={csrf}&suspect=1")),
+        "/t/{thread}/notes/new" => (form, format!("csrf={csrf}&name=x.md")),
+        "/t/{thread}/conventions/save" => {
+            (form, format!("csrf={csrf}&key=k&symbol=s&definition=d"))
+        }
+        "/t/{thread}/conventions/delete" | "/t/{thread}/conventions/promote" => {
+            (form, format!("csrf={csrf}&key=k"))
+        }
+        "/t/{thread}/c/{claim}/lifecycle" => (form, format!("csrf={csrf}&lifecycle=active")),
+        "/t/{thread}/c/{claim}/priority" => (form, format!("csrf={csrf}&priority=high")),
+        "/t/{thread}/c/{claim}/kind" => (form, format!("csrf={csrf}&kind=claim")),
+        "/t/{thread}/c/{claim}/links" => (form, format!("csrf={csrf}&op=add")),
+        "/t/{thread}/c/{claim}/run-check" => (form, format!("csrf={csrf}&check_id=c1")),
+        "/t/{thread}/c/{claim}/run-referee" => (form, format!("csrf={csrf}&driver=claude")),
+        "/t/{thread}/c/{claim}/referee" => {
+            (form, format!("csrf={csrf}&verdict=PASS&reviewer=r&notes=n"))
+        }
+        "/t/{thread}/notes/save" => (
+            form,
+            format!("csrf={csrf}&file=scratch.md&expected_sha256=x&raw_text=x"),
+        ),
+        "/t/{thread}/manuscript/verify" => {
+            (form, format!("csrf={csrf}&file=paper.tex&driver=claude"))
+        }
+        "/t/{thread}/compile-pdf" => (form, "source=notes/paper.tex".into()),
+        "/t/{thread}/api/preview"
+        | "/t/{thread}/api/preview-md"
+        | "/t/{thread}/api/preview-excerpt" => (form, "raw_text=hi".into()),
+        "/api/swarm/start" => (
+            json,
+            r#"{"targets":[],"dev_driver":"claude","referee_driver":"claude"}"#.into(),
+        ),
+        "/api/swarm/cooldowns/clear"
+        | "/api/swarm/commit-workspace"
+        | "/api/swarm/dismiss"
+        | "/api/swarm/{id}/cancel"
+        | "/api/swarm/{id}/land/{thread}/{card}"
+        | "/api/swarm/{id}/fidelity/{thread}/{card}"
+        | "/api/swarm/{id}/discard/{thread}/{card}" => (json, "{}".into()),
+        "/sync/resolve" => (form, format!("csrf={csrf}&path=x&side=mine")),
+        "/settings/driver" => (form, format!("csrf={csrf}&name=claude")),
+        "/settings/workspace" => (form, format!("csrf={csrf}&name=demo")),
+        "/settings/runner" => (form, format!("csrf={csrf}&ext=py")),
+        "/settings/thread" => (form, format!("csrf={csrf}&thread=t1&title=T&mode=hybrid")),
+        other => panic!("Add sample_post_payload entry for new LocalEdit POST route `{other}`"),
+    }
+}
+
+impl TestApp {
+    pub(super) fn local_edit_with_csrf(root: &std::path::Path, csrf: &str) -> Self {
+        Self::new(
+            root,
+            AccessMode::LocalEdit,
+            csrf,
+            vec!["127.0.0.1:8765".into()],
+        )
+    }
+
+    pub(super) async fn get_json(&self, uri: &str) -> serde_json::Value {
+        let txt = self.get_ok(uri).await;
+        serde_json::from_str(&txt)
+            .unwrap_or_else(|e| panic!("GET {uri} invalid JSON: {e}\nbody={txt}"))
+    }
+
+    pub(super) async fn post_form_with_csrf(
+        &self,
+        uri: &str,
+        body: &str,
+        csrf: Option<&str>,
+    ) -> Response {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::HOST, &self.host)
+            .header(header::ORIGIN, format!("http://{}", self.host))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(tok) = csrf {
+            req = req.header("x-autocrank-csrf", tok);
+        }
+        self.router
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    pub(super) async fn post_form_json(&self, uri: &str, body: &str) -> Response {
+        self.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, &self.host)
+                    .header(header::ORIGIN, format!("http://{}", self.host))
+                    .header(header::ACCEPT, "application/json")
+                    .header("x-autocrank-csrf", &self.state.csrf_token)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+}
+
+pub(super) fn git_init_and_commit(root: &std::path::Path) {
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test User"],
+        &["add", "-A"],
+        &["commit", "-m", "init"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+pub(super) async fn wait_for_file(path: &std::path::Path, timeout: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if path.is_file() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+mod board;
+mod library;
+mod notes_sync;
+mod security;
+mod settings_stats;
+mod workbench;

@@ -130,7 +130,9 @@ binary_is_stale() {
   if [[ "$ROOT/Cargo.toml" -nt "$BIN" || "$ROOT/Cargo.lock" -nt "$BIN" ]]; then
     return 0
   fi
-  if [[ -n "$(find "$ROOT/src" "$ROOT/assets" -type f -newer "$BIN" -print -quit 2>/dev/null)" ]]; then
+  local newer
+  newer="$(find "$ROOT/src" "$ROOT/assets" -type f -newer "$BIN" -print -quit)"
+  if [[ -n "$newer" ]]; then
     return 0
   fi
   return 1
@@ -146,21 +148,40 @@ ensure_binary() {
   fi
 }
 
-PID_FILE="/tmp/autocrank-dev-${PORT}.pid"
-LOG_FILE="/tmp/autocrank-dev-${PORT}.log"
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" ]]; then
+  STATE_DIR="${XDG_RUNTIME_DIR}/autocrank-dev"
+  mkdir -p "$STATE_DIR"
+else
+  STATE_DIR="/tmp/autocrank-dev-${UID}"
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
+fi
+PID_FILE="${STATE_DIR}/port-${PORT}.pid"
+LOG_FILE="${STATE_DIR}/port-${PORT}.log"
 
 stop_managed_pid() {
   if [[ -f "$PID_FILE" ]]; then
     local old_pid
     old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
     if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
-      echo "==> Stopping previous dev server (pid $old_pid on port $PORT)..."
-      kill "$old_pid" 2>/dev/null || true
-      for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "$old_pid" 2>/dev/null || break
-        sleep 0.1
-      done
-      kill -9 "$old_pid" 2>/dev/null || true
+      local old_args
+      old_args="$(ps -p "$old_pid" -o args= 2>/dev/null || true)"
+      case "$old_args" in
+        *autocrank*|*watchexec*)
+          echo "==> Stopping previous dev server (pid $old_pid on port $PORT)..."
+          kill "$old_pid" 2>/dev/null || true
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$old_pid" 2>/dev/null || break
+            sleep 0.1
+          done
+          if kill -0 "$old_pid" 2>/dev/null; then
+            kill -9 "$old_pid" 2>/dev/null || true
+          fi
+          ;;
+        *)
+          echo "==> Ignoring stale PID $old_pid in $PID_FILE (not autocrank/watchexec)" >&2
+          ;;
+      esac
     fi
     rm -f "$PID_FILE"
   fi
@@ -231,6 +252,7 @@ case "$MODE" in
     echo "==> Watching $BIN -> serving $WORKSPACE on http://$HOST:$PORT"
     echo "    (Updates automatically whenever ./scripts/check.sh or cargo build finishes.)"
     if command -v watchexec >/dev/null 2>&1; then
+      echo "$$" > "$PID_FILE"
       exec watchexec \
         --shell=none \
         --restart \
@@ -253,6 +275,7 @@ case "$MODE" in
       exit 1
     fi
     echo "==> Watching src/ and assets/ -> rebuilding & serving $WORKSPACE on http://$HOST:$PORT"
+    echo "$$" > "$PID_FILE"
     exec watchexec \
       --shell=none \
       --restart \

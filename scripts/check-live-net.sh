@@ -5,5 +5,6 @@ set -euo pipefail
 # Verifies external free arXiv Atom API endpoint (export.arxiv.org) still responds cleanly.
 
 echo "==> [1/1] Live arXiv Atom API metadata reachability"
-curl -fsS -m 15 "https://export.arxiv.org/api/query?id_list=1406.2030" | grep -q "<entry>"
+xml="$(curl -fsS -m 15 "https://export.arxiv.org/api/query?id_list=1406.2030")"
+grep -q "<entry>" <<< "$xml"
 echo "OK: export.arxiv.org returned valid Atom XML."

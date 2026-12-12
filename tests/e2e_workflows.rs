@@ -94,15 +94,13 @@ fn run_git(dir: &Path, args: &[&str]) {
     let _ = git_stdout(dir, args);
 }
 
+#[cfg(unix)]
 fn write_exec_script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
 }
 
 struct ChildGuard(Child);
@@ -124,6 +122,7 @@ fn http_request(addr: &str, raw_req: &str) -> String {
     buf
 }
 
+#[cfg(unix)]
 #[test]
 fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
     let dir = tempdir().unwrap();
@@ -483,6 +482,7 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
     assert!(root.join(".ledger/runs").is_dir());
 }
 
+#[cfg(unix)]
 #[test]
 fn e2e_manuscript_precheck_verify_and_staleness_workflow() {
     let dir = tempdir().unwrap();
@@ -612,6 +612,7 @@ fn e2e_manuscript_precheck_verify_and_staleness_workflow() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn e2e_cook_worktree_lifecycle_and_evidence_tamper_guard() {
     let dir = tempdir().unwrap();
@@ -1024,6 +1025,7 @@ fn e2e_agent_cli_context_link_convention_lifecycle_excerpt_and_doctor() {
     assert!(doc_txt.contains("Workspace `cli-e2e`"));
 }
 
+#[cfg(unix)]
 #[test]
 fn e2e_cook_stagnation_circuit_breaker_stops_early() {
     let dir = tempdir().unwrap();
@@ -1313,6 +1315,7 @@ fn e2e_cards_shared_conventions_cross_thread_lock_and_next_frontier() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     let dir = tempdir().unwrap();
@@ -1797,6 +1800,7 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn e2e_audit_dossier_markdown_json_and_strict_gates() {
     let dir = tempdir().unwrap();
@@ -2209,6 +2213,7 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn e2e_blind_statement_fidelity_cli_and_audit_workflow() {
     let dir = tempdir().unwrap();
@@ -3004,5 +3009,261 @@ fn e2e_cli_unknown_filters_dedup_check_errors_bib_transcript_and_fetch_exit() {
     assert!(
         !chk_zero.status.success(),
         "0-thread workspace with broken library/index.toml must fail check"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_cli_export_digest_harness_source_compile_sync_and_cook_merge() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("ws");
+    let bare = tmp.path().join("origin.git");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&bare).unwrap();
+
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+
+    let init = ac_raw_cmd(&root)
+        .args([
+            "init",
+            "--name",
+            "cli-smoke",
+            "--thread",
+            "main",
+            "--mode",
+            "informal",
+            "--no-nix",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init failed:\n{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    fs::write(
+        root.join("threads/main/cards/c1.md"),
+        "+++\ntitle = \"Smoke Lemma\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying by $n > 0$ gives $n^2 \\ge n$.\n",
+    )
+    .unwrap();
+
+    // Wire local bare origin and push initial main commit.
+    run_git(&root, &["config", "user.name", "autocrank-test"]);
+    run_git(&root, &["config", "user.email", "test@autocrank.local"]);
+    run_git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "-m", "initial workspace"]);
+    run_git(&root, &["push", "-u", "origin", "main"]);
+
+    // 1. `export --out` produces a valid static offline bundle.
+    let export_dir = tmp.path().join("site");
+    let exp = run_ac(&root, &["export", "--out", export_dir.to_str().unwrap()]);
+    assert!(
+        exp.status.success(),
+        "export failed:\n{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&exp.stdout).contains("Exported static bundle"),
+        "unexpected export output: {}",
+        String::from_utf8_lossy(&exp.stdout)
+    );
+    assert!(export_dir.join("index.html").is_file());
+    assert!(export_dir.join("t/main/c/c1/index.html").is_file());
+
+    // 2. `digest` renders workspace/thread Markdown summary.
+    let dig = run_ac(&root, &["digest", "--thread", "main"]);
+    assert!(
+        dig.status.success(),
+        "digest failed:\n{}",
+        String::from_utf8_lossy(&dig.stderr)
+    );
+    let dig_txt = String::from_utf8_lossy(&dig.stdout);
+    assert!(
+        dig_txt.contains("Smoke Lemma"),
+        "expected card title in digest:\n{dig_txt}"
+    );
+
+    // 3. `setup-harness --force` scaffolds agent instructions, skills, and hooks.
+    let harness = run_ac(&root, &["setup-harness", "--force"]);
+    assert!(
+        harness.status.success(),
+        "setup-harness failed:\n{}",
+        String::from_utf8_lossy(&harness.stderr)
+    );
+    assert!(root.join("AGENTS.md").is_file());
+    assert!(root.join(".claude/settings.json").is_file());
+    assert!(root.join(".agents/hooks.json").is_file());
+
+    // 4. `hook claude-pre-edit` & `hook claude-pre-bash` enforce `.evidence/` guard.
+    let run_hook = |event: &str, payload: &str| {
+        let mut child = ac_cmd(&root)
+            .args(["hook", event])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let pre_edit_block = run_hook(
+        "claude-pre-edit",
+        &serde_json::json!({
+            "cwd": root.display().to_string(),
+            "tool_input": { "file_path": root.join(".evidence/main/c1.json").display().to_string() }
+        })
+        .to_string(),
+    );
+    assert_eq!(pre_edit_block.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&pre_edit_block.stderr).contains(".evidence/"));
+
+    let pre_edit_ok = run_hook(
+        "claude-pre-edit",
+        &serde_json::json!({
+            "cwd": root.display().to_string(),
+            "tool_input": { "file_path": root.join("threads/main/cards/c1.md").display().to_string() }
+        })
+        .to_string(),
+    );
+    assert!(pre_edit_ok.status.success());
+
+    let pre_bash_block = run_hook(
+        "claude-pre-bash",
+        &serde_json::json!({
+            "tool_input": { "command": "rm -rf .evidence" }
+        })
+        .to_string(),
+    );
+    assert_eq!(pre_bash_block.status.code(), Some(2));
+
+    // 5. `source list` + `source attach` bind a local PDF blob to a registered reference.
+    assert!(
+        run_ac(
+            &root,
+            &[
+                "source",
+                "add",
+                "--id",
+                "ref1",
+                "--kind",
+                "paper",
+                "--citation",
+                "Reference One (2025)",
+            ],
+        )
+        .status
+        .success()
+    );
+    let src_list = run_ac(&root, &["source", "list"]);
+    assert!(src_list.status.success());
+    assert!(String::from_utf8_lossy(&src_list.stdout).contains("ref1"));
+
+    let local_pdf = tmp.path().join("ref1.pdf");
+    fs::write(&local_pdf, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n").unwrap();
+    let attach = run_ac(
+        &root,
+        &["source", "attach", "ref1", local_pdf.to_str().unwrap()],
+    );
+    assert!(
+        attach.status.success(),
+        "source attach failed:\n{}",
+        String::from_utf8_lossy(&attach.stderr)
+    );
+    assert!(String::from_utf8_lossy(&attach.stdout).contains("Attached `ref1`"));
+    assert!(root.join("library/blobs/ref1.pdf").is_file());
+
+    // 6. `compile-pdf` runs the configured PDF compiler and verifies output PDF creation.
+    let stub_pdf_compiler = tmp.path().join("stub-pdflatex.sh");
+    write_exec_script(
+        &stub_pdf_compiler,
+        "#!/bin/sh\nset -e\nout=\"$(basename \"$1\" .tex).pdf\"\nprintf '%%PDF-1.4\\n%%%%EOF\\n' > \"$out\"\n",
+    );
+    let thread_toml_path = root.join("threads/main/thread.toml");
+    let mut thread_toml = fs::read_to_string(&thread_toml_path).unwrap();
+    thread_toml.push_str(&format!(
+        "\npdf_compiler = [\"{}\"]\n",
+        stub_pdf_compiler.display()
+    ));
+    fs::write(&thread_toml_path, thread_toml).unwrap();
+    fs::create_dir_all(root.join("threads/main/notes")).unwrap();
+    fs::write(
+        root.join("threads/main/notes/draft.tex"),
+        "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n",
+    )
+    .unwrap();
+    let compiled = run_ac(&root, &["compile-pdf", "main", "notes/draft.tex"]);
+    assert!(
+        compiled.status.success(),
+        "compile-pdf failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&compiled.stdout),
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    assert!(root.join("threads/main/notes/draft.pdf").is_file());
+
+    // 7. `sync --status` and `sync --no-fetch-sources` sync cleanly against the bare origin.
+    let sync_status = run_ac(&root, &["sync", "--status"]);
+    assert!(sync_status.status.success());
+    assert!(String::from_utf8_lossy(&sync_status.stdout).contains("Branch: main"));
+
+    let sync_run = run_ac(&root, &["sync", "--no-fetch-sources"]);
+    assert!(
+        sync_run.status.success(),
+        "sync failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&sync_run.stdout),
+        String::from_utf8_lossy(&sync_run.stderr)
+    );
+    let local_head = git_stdout(&root, &["rev-parse", "HEAD"]);
+    let remote_head = git_stdout(&bare, &["rev-parse", "refs/heads/main"]);
+    assert_eq!(local_head.trim(), remote_head.trim());
+
+    // 8. `cook diff --stat` and `cook merge` inspect and land a cooked branch cleanly.
+    run_git(&root, &["checkout", "-b", "cook/main/smoke"]);
+    fs::write(
+        root.join("threads/main/cards/c1.md"),
+        "+++\ntitle = \"Smoke Lemma\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying by $n > 0$ gives $n^2 \\ge n$. QED from cook branch.\n",
+    )
+    .unwrap();
+    run_git(&root, &["add", "threads/main/cards/c1.md"]);
+    run_git(&root, &["commit", "-m", "cook proof refinement"]);
+    run_git(&root, &["checkout", "main"]);
+
+    let cook_diff = run_ac(&root, &["cook", "diff", "cook/main/smoke", "--stat"]);
+    assert!(
+        cook_diff.status.success(),
+        "cook diff failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cook_diff.stdout),
+        String::from_utf8_lossy(&cook_diff.stderr)
+    );
+    let diff_out = String::from_utf8_lossy(&cook_diff.stdout);
+    assert!(
+        diff_out.contains("main/c1"),
+        "expected touched card in cook diff output:\n{diff_out}"
+    );
+
+    let cook_merge = run_ac(&root, &["cook", "merge", "cook/main/smoke"]);
+    assert!(
+        cook_merge.status.success(),
+        "cook merge failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cook_merge.stdout),
+        String::from_utf8_lossy(&cook_merge.stderr)
+    );
+    let merged_card = fs::read_to_string(root.join("threads/main/cards/c1.md")).unwrap();
+    assert!(merged_card.contains("QED from cook branch."));
+    let branch_gone = Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/cook/main/smoke"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        !branch_gone.status.success(),
+        "cook merge should delete the merged cook branch by default"
     );
 }

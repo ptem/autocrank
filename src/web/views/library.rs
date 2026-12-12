@@ -1526,7 +1526,7 @@ pub fn render_library_page(
         })
         .unwrap_or_default();
     let main_html = format!(
-        r#"<section class="center-pane" id="lib-pane" data-lib-mode="{lib_mode}">
+        r#"<main class="center-pane" id="lib-pane" data-lib-mode="{lib_mode}">
   <div id="lib-head-slot">{head_html}</div>
   <div class="center-body lib-body-grid" id="lib-body">
     <div id="lib-left-slot">{left_html}</div>
@@ -1539,7 +1539,7 @@ pub fn render_library_page(
       <div id="lib-pdf-empty"{pdf_empty_hidden}>{empty_html}</div>
     </div>
   </div>
-</section>"#,
+</main>"#,
         lib_mode = partial.mode,
         head_html = partial.head_html,
         left_html = partial.left_html,

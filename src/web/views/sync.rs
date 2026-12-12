@@ -557,6 +557,7 @@ fn render_sync_bands(
 
 fn render_sync_conflicts_body(
     br: &str,
+    is_feature_branch: bool,
     conflict_views: &[SyncConflictView],
     last_report: Option<&SyncWebReport>,
     suppress_duplicate_pause_report: bool,
@@ -657,6 +658,11 @@ fn render_sync_conflicts_body(
                 "theirs",
                 "(deleted in collaborator branch)",
             );
+            let theirs_head = if is_feature_branch {
+                "Theirs (incoming)".to_string()
+            } else {
+                format!("Theirs (origin/{br})")
+            };
             format!(
                 r#"<div class="sync-diff-split">
   <div class="sync-diff-col">
@@ -664,7 +670,7 @@ fn render_sync_conflicts_body(
     <div class="sync-diff-code">{ours_html}</div>
   </div>
   <div class="sync-diff-col">
-    <div class="sync-diff-col-head small muted">Theirs (origin/{br})</div>
+    <div class="sync-diff-col-head small muted">{theirs_head}</div>
     <div class="sync-diff-code">{theirs_html}</div>
   </div>
 </div>"#
@@ -1005,7 +1011,7 @@ fn render_sync_fallback_shell(
           <a href="/">Workbench</a>
           <a href="/graph">Board</a>
           <a href="/library">Library</a>
-          <a href="/sync" class="active sync-nav-link">Sync{sync_dot}</a>
+          <a href="/sync" class="active sync-nav-link" aria-current="page">Sync{sync_dot}</a>
         </nav>
       </div>
       <div class="topbar-right small muted tabular">
@@ -1087,8 +1093,10 @@ git push -u origin main</pre>
 </div>"#
             .to_string()
     } else if status.in_merge_conflict {
+        let is_feature_branch = status.branch.as_deref() != status.default_branch.as_deref();
         render_sync_conflicts_body(
             &br,
+            is_feature_branch,
             conflict_views,
             last_report,
             suppress_duplicate_pause_report,

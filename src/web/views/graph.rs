@@ -460,11 +460,15 @@ fn render_signoff_queue_modal(
                 .unwrap_or_else(|| "Referee abstained; human verification required.".into());
             rows.push(format!(
                 r#"<div class="cb-modal-row">
-  <div class="cb-modal-row-main">
-    <span class="badge warning">ABSTAIN</span>
-    <span class="small">{reason_txt}</span>
+  <div class="cb-modal-row-head">
+    <div class="cb-modal-row-title-wrap">
+      <span class="badge warning">ABSTAIN</span>
+      <span class="cb-modal-row-title">{reason_txt}</span>
+    </div>
+    <div class="cb-modal-row-actions">
+      <a href="/t/{t}/c/{c}" class="btn-link small">Inspect &amp; sign off</a>
+    </div>
   </div>
-  <a href="/t/{t}/c/{c}" class="btn-link small">Inspect &amp; sign off</a>
 </div>"#,
                 t = escape_html(&item.thread),
                 c = escape_html(&item.card),
@@ -1911,7 +1915,7 @@ fn render_board_footer_and_modals(
     let drawer_sash_html = if mode.is_static_export() {
         ""
     } else {
-        r#"<div id="cb-drawer-sash" class="cb-drawer-sash" title="Drag up to resize preview &middot; double-click to toggle"></div>"#
+        r#"<div id="cb-drawer-sash" class="cb-drawer-sash" role="separator" aria-orientation="horizontal" aria-label="Resize preview drawer" title="Drag up to resize preview &middot; double-click to toggle"></div>"#
     };
     let preview_drawer_html = if mode.is_static_export() {
         ""
@@ -2371,8 +2375,15 @@ pub fn render_graph_page(
     } else {
         "\n<script src=\"/assets/js/board-swarm.js\" defer></script>"
     };
+    let title = if is_workspace {
+        format!("Crank Board — {} (all threads)", ws.config.name)
+    } else {
+        format!("Crank Board — {}", active_thread.slug)
+    };
+    let title_esc = escape_html(&title);
     let body_inner = format!(
-        r##"<div class="cb-shell">
+        r##"<main class="cb-shell">
+  <h1 class="sr-only">{title_esc}</h1>
 {toolbar_html}
   <div id="cb-viewport" class="cb-viewport" data-show-sources="0" data-peek-sources="0" data-show-dead="0">
     {empty_hint}
@@ -2406,15 +2417,10 @@ pub fn render_graph_page(
 {hud_html}
   </div>
 {footer_and_modals_html}
-</div>
+</main>
 <script type="application/json" id="cb-board-data">{payload_json}</script>
 <script src="/assets/js/board.js" defer></script>{board_swarm_tag}"##,
     );
 
-    let title = if is_workspace {
-        format!("Crank Board — {} (all threads)", ws.config.name)
-    } else {
-        format!("Crank Board — {}", active_thread.slug)
-    };
     page_shell(ws, active_thread, "graph", &title, chrome, &body_inner)
 }

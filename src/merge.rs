@@ -1957,7 +1957,7 @@ mod tests {
             referee: Some(mk_ref(
                 "H1",
                 RefereeVerdict::Gap,
-                "precheck:deterministic",
+                crate::model::PRECHECK_REVIEWER_ID,
                 t1,
             )),
             ..Default::default()

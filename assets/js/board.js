@@ -858,32 +858,14 @@
       if (bottomTab === "logs" && swDrawer && !swDrawer.hidden) return swDrawer;
       return previewDrawer;
     }
-    drawerSash.addEventListener("mousedown", function (ev) {
-      if (ev.button !== 0) return;
-      ev.preventDefault();
-      dDrag = true;
-      dStartY = ev.clientY;
-      var pane = activeBottomPane();
-      dStartH = previewOpen ? pane.getBoundingClientRect().height : 0;
-      drawerSash.classList.add("is-active");
-      document.body.style.cursor = "row-resize";
-      document.body.style.userSelect = "none";
-      if (!previewOpen) {
-        setPreviewOpen(true);
-      }
-    });
-    window.addEventListener("mousemove", function (ev) {
-      if (!dDrag) return;
-      var maxH = Math.max(180, Math.min(620, window.innerHeight - 200));
-      var nextH = Math.max(60, Math.min(maxH, dStartH + (dStartY - ev.clientY)));
-      previewH = Math.round(nextH);
-      previewDrawer.style.height = previewH + "px";
-      var swDrawer = swarmApi ? swarmApi.getDrawer() : null;
-      if (swDrawer) swDrawer.style.height = previewH + "px";
-    });
-    window.addEventListener("mouseup", function () {
+    var dPointerId = null;
+    function finishDrawerDrag() {
       if (!dDrag) return;
       dDrag = false;
+      if (dPointerId !== null && typeof drawerSash.releasePointerCapture === "function") {
+        try { drawerSash.releasePointerCapture(dPointerId); } catch (_) {}
+      }
+      dPointerId = null;
       drawerSash.classList.remove("is-active");
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
@@ -898,7 +880,36 @@
         setPreviewOpen(true);
         try { localStorage.setItem("autocrank_board_preview_h", String(previewH)); } catch (e) {}
       }
+    }
+    drawerSash.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      dDrag = true;
+      dPointerId = ev.pointerId;
+      dStartY = ev.clientY;
+      var pane = activeBottomPane();
+      dStartH = previewOpen ? pane.getBoundingClientRect().height : 0;
+      if (typeof drawerSash.setPointerCapture === "function") {
+        try { drawerSash.setPointerCapture(ev.pointerId); } catch (_) {}
+      }
+      drawerSash.classList.add("is-active");
+      document.body.style.cursor = "row-resize";
+      document.body.style.userSelect = "none";
+      if (!previewOpen) {
+        setPreviewOpen(true);
+      }
     });
+    drawerSash.addEventListener("pointermove", function (ev) {
+      if (!dDrag) return;
+      var maxH = Math.max(180, Math.min(620, window.innerHeight - 200));
+      var nextH = Math.max(60, Math.min(maxH, dStartH + (dStartY - ev.clientY)));
+      previewH = Math.round(nextH);
+      previewDrawer.style.height = previewH + "px";
+      var swDrawer = swarmApi ? swarmApi.getDrawer() : null;
+      if (swDrawer) swDrawer.style.height = previewH + "px";
+    });
+    drawerSash.addEventListener("pointerup", finishDrawerDrag);
+    drawerSash.addEventListener("pointercancel", finishDrawerDrag);
     drawerSash.addEventListener("dblclick", function () {
       setPreviewOpen(!previewOpen);
     });

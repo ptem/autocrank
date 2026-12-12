@@ -113,7 +113,9 @@ pub(super) fn inline_wordmark_svg() -> String {
     } else {
         raw.to_string()
     };
-    without_defs.replacen("<svg ", r#"<svg class="brand-logo" "#, 1)
+    without_defs
+        .replacen(r#" role="img" aria-label="autocrank""#, "", 1)
+        .replacen("<svg ", r#"<svg class="brand-logo" aria-hidden="true" "#, 1)
 }
 
 fn render_cooking_pan_svg(extra_cls: &str, clip_id: &str) -> String {
@@ -201,8 +203,13 @@ pub fn page_shell(
             crate::sync::SyncNavIndicator::Clean => String::new(),
         };
         format!(
-            r#"<a href="/sync?t={slug_esc}" class="{scls} sync-nav-link">Sync{sync_dot}</a>"#,
+            r#"<a href="/sync?t={slug_esc}" class="{scls} sync-nav-link"{scur}>Sync{sync_dot}</a>"#,
             scls = if active_tab == "sync" { "active" } else { "" },
+            scur = if active_tab == "sync" {
+                r#" aria-current="page""#
+            } else {
+                ""
+            },
         )
     };
     let lib_href = if mode.is_static_export() {
@@ -268,8 +275,13 @@ pub fn page_shell(
         String::new()
     } else {
         let st_cls = if active_tab == "stats" { "active" } else { "" };
+        let st_cur = if active_tab == "stats" {
+            r#" aria-current="page""#
+        } else {
+            ""
+        };
         format!(
-            r#"<a href="/stats?t={slug_esc}" class="settings-nav-link {st_cls}" title="Stats" aria-label="Stats"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg><span class="settings-nav-label">Stats</span></a>"#
+            r#"<a href="/stats?t={slug_esc}" class="settings-nav-link {st_cls}"{st_cur} title="Stats" aria-label="Stats"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg><span class="settings-nav-label">Stats</span></a>"#
         )
     };
     let settings_nav = if mode.is_read_only() {
@@ -280,8 +292,13 @@ pub fn page_shell(
         } else {
             ""
         };
+        let set_cur = if active_tab == "settings" {
+            r#" aria-current="page""#
+        } else {
+            ""
+        };
         format!(
-            r#"<a href="/settings?t={slug_esc}" class="settings-nav-link {set_cls}" title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg><span class="settings-nav-label">Settings</span></a>"#
+            r#"<a href="/settings?t={slug_esc}" class="settings-nav-link {set_cls}"{set_cur} title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg><span class="settings-nav-label">Settings</span></a>"#
         )
     };
 
@@ -317,10 +334,10 @@ pub fn page_shell(
         </select>
         {new_thread_pop}
         <nav class="nav" aria-label="Main navigation">
-          <a href="/t/{slug_esc}" class="{wb_cls}">Workbench</a>
-          <a href="/t/{slug_esc}/graph" class="{gr_cls}">Board</a>
-          <a href="/t/{slug_esc}/ledger" class="{led_cls}">Conventions</a>
-          <a href="{lib_href}" class="{lib_cls}">Library</a>
+          <a href="/t/{slug_esc}" class="{wb_cls}"{wb_cur}>Workbench</a>
+          <a href="/t/{slug_esc}/graph" class="{gr_cls}"{gr_cur}>Board</a>
+          <a href="/t/{slug_esc}/ledger" class="{led_cls}"{led_cur}>Conventions</a>
+          <a href="{lib_href}" class="{lib_cls}"{lib_cur}>Library</a>
           {sync_nav}
         </nav>
       </div>
@@ -356,10 +373,30 @@ pub fn page_shell(
         } else {
             ""
         },
+        wb_cur = if active_tab == "workbench" {
+            r#" aria-current="page""#
+        } else {
+            ""
+        },
         gr_cls = if active_tab == "graph" { "active" } else { "" },
+        gr_cur = if active_tab == "graph" {
+            r#" aria-current="page""#
+        } else {
+            ""
+        },
         led_cls = if active_tab == "ledger" { "active" } else { "" },
+        led_cur = if active_tab == "ledger" {
+            r#" aria-current="page""#
+        } else {
+            ""
+        },
         lib_cls = if active_tab == "library" {
             "active"
+        } else {
+            ""
+        },
+        lib_cur = if active_tab == "library" {
+            r#" aria-current="page""#
         } else {
             ""
         },

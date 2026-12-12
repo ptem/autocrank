@@ -2,7 +2,7 @@
 
 ## Local verification loop
 
-1. **Tight iteration:** `./scripts/check.sh --fast [test_filter]` (uses `mold` inside the Nix devShell and updates `target/debug/autocrank`).
+1. **Tight iteration:** `./scripts/check.sh --fast [test_filter]` (uses `mold` inside the Nix devShell; runs unit tests only and does not update `target/debug/autocrank`).
 2. **Full offline CI (before committing):** `./scripts/check.sh` (`fmt` + `clippy --all-targets -D warnings` + unit/HTML/security invariants + E2E tests).
 3. **Visual and geometry QA (after UI, CSS, or template changes):**
    `nix develop .#qa -c python3 ./scripts/visual-qa.py --fast --views <views>` checks `1728x1080` dark first against the rich `spectral-expansion` showcase (`scripts/seed-demo.sh` / `scripts/seed_showcase.py`); drop `--fast` for full multi-viewport/theme coverage before pushing wide UI changes.

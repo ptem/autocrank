@@ -1105,13 +1105,50 @@ pub fn create_note(root: &Path, thread: &str, name: &str) -> Result<(String, Pat
     Ok((fname, path))
 }
 
-/// Safely add or remove an entry in a card's frontmatter array (`deps`, `sources`, or `conventions`)
-/// while preserving the card markdown body verbatim. Supports cross-thread `deps = ["other-thread/card"]`.
+/// Typed card frontmatter link field accepted by `update_claim_link`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardLinkField {
+    Deps,
+    Targets,
+    Sources,
+    Conventions,
+    LeanFile,
+    LeanDecls,
+}
+
+impl CardLinkField {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "deps" => Ok(Self::Deps),
+            "targets" => Ok(Self::Targets),
+            "sources" => Ok(Self::Sources),
+            "conventions" => Ok(Self::Conventions),
+            "lean_file" => Ok(Self::LeanFile),
+            "lean_decls" => Ok(Self::LeanDecls),
+            other => bail!("unsupported link field `{other}`"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deps => "deps",
+            Self::Targets => "targets",
+            Self::Sources => "sources",
+            Self::Conventions => "conventions",
+            Self::LeanFile => "lean_file",
+            Self::LeanDecls => "lean_decls",
+        }
+    }
+}
+
+/// Safely add or remove an entry in a card's frontmatter link field (`deps`, `targets`, `sources`,
+/// `conventions`, `lean_file`, or `lean_decls`) while preserving the card markdown body verbatim.
+/// Supports cross-thread `deps = ["other-thread/card"]`.
 pub fn update_claim_link(
     root: &Path,
     thread: &str,
     claim: &str,
-    field: &str,
+    field: CardLinkField,
     value: &str,
     add: bool,
 ) -> Result<()> {
@@ -1129,7 +1166,7 @@ pub fn update_claim_link(
         .join(format!("{claim}.md"));
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let (mut fm, body) = split_frontmatter(&raw)?;
-    if field == "lean_file" {
+    if field == CardLinkField::LeanFile {
         if add {
             let thread_dir = root.join("threads").join(thread);
             safe_join(&thread_dir, val)?;
@@ -1142,13 +1179,13 @@ pub fn update_claim_link(
         return Ok(());
     }
     let (list, norm_val) = match field {
-        "deps" | "targets" => {
-            if add && field == "targets" && fm.kind != CardKind::DeadEnd {
+        CardLinkField::Deps | CardLinkField::Targets => {
+            if add && field == CardLinkField::Targets && fm.kind != CardKind::DeadEnd {
                 bail!("`targets` can only be added on `kind = \"dead_end\"` cards");
             }
             let (dep_t, dep_c) = crate::merkle::parse_card_ref(thread, val);
             if add && dep_t == thread && dep_c == claim {
-                bail!("card cannot reference itself in `{field}`");
+                bail!("card cannot reference itself in `{}`", field.as_str());
             }
             if add && (!is_valid_slug(dep_t) || !is_valid_slug(dep_c)) {
                 bail!("invalid card reference `{val}`");
@@ -1158,14 +1195,14 @@ pub fn update_claim_link(
             } else {
                 format!("{dep_t}/{dep_c}")
             };
-            let target_vec = if field == "deps" {
+            let target_vec = if field == CardLinkField::Deps {
                 &mut fm.deps
             } else {
                 &mut fm.targets
             };
             (target_vec, norm)
         }
-        "sources" => {
+        CardLinkField::Sources => {
             if add
                 && let Some(ref ae) = fm.audited_excerpt
                 && crate::library::parse_source_ref(ae) == crate::library::parse_source_ref(val)
@@ -1176,17 +1213,17 @@ pub fn update_claim_link(
             }
             (&mut fm.sources, val.to_string())
         }
-        "conventions" => (&mut fm.conventions, val.to_string()),
-        "lean_decls" => {
+        CardLinkField::Conventions => (&mut fm.conventions, val.to_string()),
+        CardLinkField::LeanDecls => {
             if add && !crate::lean::is_valid_lean_decl_name(val) {
                 bail!("invalid Lean declaration name `{val}`");
             }
             (&mut fm.lean_decls, val.to_string())
         }
-        _ => bail!("unsupported link field `{field}`"),
+        CardLinkField::LeanFile => unreachable!("handled above"),
     };
     if add {
-        if field == "deps" || field == "targets" {
+        if matches!(field, CardLinkField::Deps | CardLinkField::Targets) {
             let target_ref = crate::merkle::parse_card_ref(thread, &norm_val);
             if !list
                 .iter()
@@ -1194,7 +1231,7 @@ pub fn update_claim_link(
             {
                 list.push(norm_val);
             }
-        } else if field == "sources" {
+        } else if field == CardLinkField::Sources {
             let target_ref = crate::library::parse_source_ref(&norm_val);
             if !list
                 .iter()
@@ -1205,10 +1242,10 @@ pub fn update_claim_link(
         } else if !list.iter().any(|x| x == &norm_val) {
             list.push(norm_val);
         }
-    } else if field == "deps" || field == "targets" {
+    } else if matches!(field, CardLinkField::Deps | CardLinkField::Targets) {
         let target_ref = crate::merkle::parse_card_ref(thread, val);
         list.retain(|x| crate::merkle::parse_card_ref(thread, x) != target_ref);
-    } else if field == "sources" {
+    } else if field == CardLinkField::Sources {
         let target_ref = crate::library::parse_source_ref(val);
         list.retain(|x| crate::library::parse_source_ref(x) != target_ref);
     } else {
@@ -2912,9 +2949,16 @@ Actual notes section.
         assert!(card_notes.contains("Excerpt notes should stay in excerpt."));
 
         // Linking a card's own audited_excerpt in sources is rejected.
-        let link_err = update_claim_link(root, "t1", "audit-a", "sources", "paper#ex-a", true)
-            .unwrap_err()
-            .to_string();
+        let link_err = update_claim_link(
+            root,
+            "t1",
+            "audit-a",
+            CardLinkField::Sources,
+            "paper#ex-a",
+            true,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(link_err.contains("already audits it via `audited_excerpt`"));
 
         // Merkle evaluation, blind referee prompt, and audit dossier MUST terminate cleanly on cyclic context
@@ -3854,19 +3898,27 @@ Keep [? nested [a, b] interval] too.
         assert!(Workspace::find_root(non_ws.path()).is_err());
 
         // update_claim_link: reject self-dep, unsupported field; allow cross-thread add and `*` unlink.
-        assert!(update_claim_link(root, "t1", "c1", "deps", "c1", true).is_err());
-        assert!(update_claim_link(root, "t1", "c1", "unknown_field", "x", true).is_err());
-        update_claim_link(root, "t1", "c1", "deps", "t2/u1", true).unwrap();
-        update_claim_link(root, "t1", "c1", "deps", "c2", true).unwrap();
+        assert!(update_claim_link(root, "t1", "c1", CardLinkField::Deps, "c1", true).is_err());
+        assert!(CardLinkField::parse("unknown_field").is_err());
+        update_claim_link(root, "t1", "c1", CardLinkField::Deps, "t2/u1", true).unwrap();
+        update_claim_link(root, "t1", "c1", CardLinkField::Deps, "c2", true).unwrap();
         let ws_linked = Workspace::load(root).unwrap();
         assert_eq!(
             ws_linked.card("t1", "c1").unwrap().frontmatter.deps,
             vec!["t2/u1".to_string(), "c2".to_string()]
         );
-        update_claim_link(root, "t1", "c1", "deps", "t2/u1", false).unwrap();
-        update_claim_link(root, "t1", "c1", "deps", "c2", false).unwrap();
-        update_claim_link(root, "t1", "c1", "lean_file", "formal/Proof.lean", true).unwrap();
-        update_claim_link(root, "t1", "c1", "lean_file", "*", false).unwrap();
+        update_claim_link(root, "t1", "c1", CardLinkField::Deps, "t2/u1", false).unwrap();
+        update_claim_link(root, "t1", "c1", CardLinkField::Deps, "c2", false).unwrap();
+        update_claim_link(
+            root,
+            "t1",
+            "c1",
+            CardLinkField::LeanFile,
+            "formal/Proof.lean",
+            true,
+        )
+        .unwrap();
+        update_claim_link(root, "t1", "c1", CardLinkField::LeanFile, "*", false).unwrap();
         let ws_cleared = Workspace::load(root).unwrap();
         assert!(
             ws_cleared
@@ -4025,5 +4077,101 @@ Keep [? nested [a, b] interval] too.
         assert!(cone.paths.contains("threads/t1/cards/dead-branch.md"));
         assert!(!cone.paths.contains("threads/t1/cards/live.md"));
         assert!(!cone.paths.contains("library/excerpts/paper/ex1.md"));
+    }
+
+    #[test]
+    fn dead_end_morphing_route_migration_and_targets_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "dead-ws", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "base-lem", "Base Lemma", CardKind::Claim).unwrap();
+        create_card(root, "t1", "main-thm", "Main Theorem", CardKind::Claim).unwrap();
+
+        let main_path = root.join("threads/t1/cards/main-thm.md");
+        fs::write(
+            &main_path,
+            "+++\ntitle = \"Main Theorem\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $f(n) > 0$.\n\n## Proof\n\nAttempted induction on $n$ using the naive inequality.\n\n## Notes\n\nOriginal note.\n",
+        )
+        .unwrap();
+
+        // Refuses without force when proof exists.
+        assert!(set_card_kind(root, "t1", "main-thm", CardKind::DeadEnd, false).is_err());
+        // Morph CLAIM -> DEAD with force=true archives proof draft under ## Notes and adds ## Obstruction.
+        let m1 = set_card_kind(root, "t1", "main-thm", CardKind::DeadEnd, true).unwrap();
+        assert!(m1.changed);
+        let after_dead = fs::read_to_string(&main_path).unwrap();
+        assert!(after_dead.contains("kind = \"dead_end\""));
+        assert!(after_dead.contains("## Approach"));
+        assert!(after_dead.contains("## Obstruction"));
+        assert!(after_dead.contains("### Prior proof draft"));
+        assert!(after_dead.contains("Attempted induction on $n$"));
+        assert!(after_dead.contains("Original note."));
+
+        // Fill in a concrete obstruction and revive DEAD -> CLAIM.
+        let with_obs = after_dead.replace(
+            "Record the concrete obstruction or counterexample here.",
+            "Counterexample at $n = 2$: $f(2) = -1$.",
+        );
+        fs::write(&main_path, with_obs).unwrap();
+        let m2 = set_card_kind(root, "t1", "main-thm", CardKind::Claim, false).unwrap();
+        assert!(m2.changed);
+        let after_revive = fs::read_to_string(&main_path).unwrap();
+        assert!(after_revive.contains("## Statement"));
+        assert!(after_revive.contains("## Proof"));
+        assert!(after_revive.contains("### Prior obstruction"));
+        assert!(after_revive.contains("Counterexample at $n = 2$"));
+        assert!(after_revive.contains("### Prior proof draft"));
+
+        // Adding `targets` on a live Claim card is rejected.
+        assert!(
+            update_claim_link(
+                root,
+                "t1",
+                "main-thm",
+                CardLinkField::Targets,
+                "base-lem",
+                true,
+            )
+            .is_err()
+        );
+
+        // migrate_routes converts legacy routes.toml -> DEAD cards + scratch.md.
+        add_route(
+            root,
+            "t1",
+            Some("old-sieve"),
+            RouteEntry {
+                title: "Legacy Sieve Dead End".into(),
+                status: RouteStatus::DeadEnd,
+                summary: "Try Selberg sieve directly.".into(),
+                obstacle: "Parity barrier blocks lower bound.".into(),
+                revisit_when: "If bilinear estimate improves.".into(),
+                claims: vec!["main-thm".into()],
+                updated_at: None,
+            },
+        )
+        .unwrap();
+        add_route(
+            root,
+            "t1",
+            Some("active-plan"),
+            RouteEntry {
+                title: "Active Strategy Note".into(),
+                status: RouteStatus::Active,
+                summary: "Use spectral flattening.".into(),
+                obstacle: String::new(),
+                revisit_when: String::new(),
+                claims: vec![],
+                updated_at: None,
+            },
+        )
+        .unwrap();
+        let mig = migrate_routes(root).unwrap();
+        assert_eq!(mig.routes_files_removed, 1);
+        assert_eq!(mig.dead_end_cards_created.len(), 1);
+        assert_eq!(mig.scratch_notes_migrated, 1);
+        assert!(!root.join("threads/t1/routes.toml").exists());
+        let scratch = fs::read_to_string(root.join("threads/t1/notes/scratch.md")).unwrap();
+        assert!(scratch.contains("Active Strategy Note"));
     }
 }

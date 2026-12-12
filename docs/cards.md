@@ -106,7 +106,7 @@ Non-active cards hide by default behind **Show archived** in the Workbench left 
 
 - **Click title:** opens the card directly in the Workbench.
 - **Click card body:** pins the card's upstream premises and downstream blast radius. Direct 1-hop arrows highlight at full weight; transitive cone arrows render at medium weight; unrelated cards dim. Click empty canvas or press `Escape` to unpin.
-- **Preview drawer:** opens by default at the bottom of the Board so clicking any card shows its full-width KaTeX `Statement`/`Proof` beside blockers and links. Press `Space` or hover the center of the footer bar and click the chevron to collapse or reopen it (change the default in **Settings**).
+- **Preview drawer:** opens by default at the bottom of the Board so clicking any card shows its full-width KaTeX `Statement`/`Proof` beside blockers and links. Press `Space` or click the centered chevron in the footer bar to collapse or reopen it (change the default in **Settings**).
 - **`Frontier (F)`, `Sources (S)`, and `Dead ends (D)`:** toggle Frontier highlights, the left Library source column, or the flush-nested `DEAD` card overlay in place without moving the camera. Press `0` to fit the full Board or `/` to jump to a card.
 
 ---

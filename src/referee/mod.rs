@@ -1668,7 +1668,7 @@ mod tests {
         assert_eq!(ev.referee.as_ref().unwrap().verdict, RefereeVerdict::Gap);
         assert_eq!(
             ev.referee.as_ref().unwrap().reviewer,
-            "precheck:deterministic"
+            crate::model::PRECHECK_REVIEWER_ID
         );
 
         // skip_prechecks = true proceeds to Ready with stripped prompt
@@ -3792,5 +3792,49 @@ mod tests {
         );
         assert_eq!(ledger[0].raw_outcome, "retry_error");
         assert!(!ledger[0].is_success_outcome());
+    }
+
+    #[test]
+    fn dead_end_cards_appear_in_develop_prompt_only_never_blind_referee() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "dead-prompt", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "base-lem", "Base Lemma", CardKind::Claim).unwrap();
+        create_card(root, "t1", "main-thm", "Main Theorem", CardKind::Claim).unwrap();
+        crate::workspace::create_dead_end_card(
+            root,
+            "t1",
+            crate::workspace::DeadEndCardSpec {
+                title: "Branching Naive Bound",
+                approach: "Branch off base-lem directly.",
+                obstruction: "Counterexample at n=2.",
+                deps: vec!["base-lem".into()],
+                targets: vec!["main-thm".into()],
+                explicit_slug: Some("dead-branch"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::workspace::create_dead_end_card(
+            root,
+            "t1",
+            crate::workspace::DeadEndCardSpec {
+                title: "Thread-Wide Dead Idea",
+                approach: "Try global Fourier inversion.",
+                obstruction: "Non-abelian characters do not commute.",
+                explicit_slug: Some("dead-global"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let dev_prompt = compose_prompt(&ws, "t1", Some("main-thm"), PromptRole::Develop).unwrap();
+        assert!(dev_prompt.contains("Pruned approaches & dead ends"));
+        assert!(dev_prompt.contains("Branching Naive Bound"));
+
+        let ref_prompt = compose_prompt(&ws, "t1", Some("main-thm"), PromptRole::Referee).unwrap();
+        assert!(!ref_prompt.contains("Branching Naive Bound"));
+        assert!(!ref_prompt.contains("Thread-Wide Dead Idea"));
     }
 }

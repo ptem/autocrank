@@ -517,9 +517,11 @@ fn render_legacy_thread_sources(
         r#"<details class="conv-legacy-wrap">
   <summary class="conv-legacy-sum">
     <span>Legacy thread sources (<code>threads/{slug}/sources.toml</code> &middot; {n} {lbl})</span>
-    <span class="small muted">Manage papers in <a href="{lib_href}">Library</a></span>
   </summary>
-  <div class="conv-legacy-list">{srows}</div>
+  <div class="conv-legacy-list">
+    <div class="small muted" style="padding:4px 0 8px">Manage papers in <a href="{lib_href}">Library</a></div>
+    {srows}
+  </div>
 </details>"#,
         lbl = if n == 1 { "entry" } else { "entries" },
     )
@@ -730,7 +732,7 @@ pub fn render_ledger_page(
 
     let body_inner = format!(
         r##"<div class="shell-3col conv-shell" id="conv-shell">
-  <section class="center-pane conv-center">
+  <main class="center-pane conv-center">
     <div class="conv-toolbar">
       <div class="conv-toolbar-left">
         <div class="conv-search-wrap">
@@ -758,7 +760,7 @@ pub fn render_ledger_page(
       <div class="conv-index-inner" id="conv-index-root">{initial_index_html}</div>
       <div class="conv-index-inner">{legacy_sources_html}</div>
     </div>
-  </section>
+  </main>
   <div class="sash right-sash" data-sash="right" role="separator" aria-orientation="vertical" aria-label="Resize conventions inspector" title="Drag to resize · <120px to collapse · double-click to reset (])"><span class="sash-tip"></span></div>
   <aside class="right-rail conv-inspector" id="conv-inspector">
     <div class="rr-tabs" role="tablist" aria-label="Convention inspector">

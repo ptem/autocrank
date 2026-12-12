@@ -596,7 +596,7 @@ fn render_settings_drivers_block(
   </div>
   <div class="settings-list">{driver_rows}</div>
   <details class="rr-subform" style="margin-top:8px;border-top:0;padding-top:4px">
-    <summary class="small"><a>+ Add or override a driver in {drv_target_file}</a></summary>
+    <summary class="small"><span class="link-like">+ Add or override a driver in {drv_target_file}</span></summary>
     <form method="post" action="/settings/driver" class="form-stack" style="margin-top:10px">
       <input type="hidden" name="csrf" value="{csrf}" />
       <input type="hidden" name="thread" value="{slug}" />
@@ -1088,7 +1088,7 @@ fn render_settings_workspace_pane(
       <p>Command executed by Compile PDF on <code>.tex</code> or <code>.typ</code> drafts (leave blank to disable).</p>
     </div>
     <div class="settings-row-ctrl">
-      <input type="text" name="pdf_compiler" value="{pdf_cmd}" placeholder="pdflatex -no-shell-escape -interaction=nonstopmode -halt-on-error" />
+      <input type="text" name="pdf_compiler" value="{pdf_cmd}" aria-label="PDF compiler command" placeholder="pdflatex -no-shell-escape -interaction=nonstopmode -halt-on-error" />
     </div>
   </div>
 
@@ -1109,8 +1109,8 @@ fn render_settings_workspace_pane(
       <input type="hidden" name="csrf" value="{csrf}" />
       <input type="hidden" name="thread" value="{slug}" />
       <input type="hidden" name="op" value="upsert" />
-      <input type="text" name="ext" placeholder="jl" style="width:72px" required />
-      <input type="text" name="cmd" placeholder="julia --project=." style="flex:1;min-width:180px" required />
+      <input type="text" name="ext" aria-label="Check runner file extension" placeholder="jl" style="width:72px" required />
+      <input type="text" name="cmd" aria-label="Check runner command" placeholder="julia --project=." style="flex:1;min-width:180px" required />
       <button type="submit">Add / update runner</button>
     </form>
   </div>

@@ -590,9 +590,6 @@ fn is_two_braced_arg_math_cmd(cs: &str) -> bool {
             | "\\overset"
             | "\\underset"
             | "\\stackrel"
-            | "\\textcolor"
-            | "\\colorbox"
-            | "\\href"
     )
 }
 
@@ -811,6 +808,37 @@ impl<'a> MathLintState<'a> {
                         );
                     }
                     after_arg_cs = ge;
+                }
+            } else if matches!(arg_cs, "\\href" | "\\textcolor" | "\\colorbox") {
+                let k1 = skip_ascii_ws(self.bytes, after_arg_cs);
+                if k1 < n
+                    && self.bytes[k1] == b'{'
+                    && let Some(ge1) = find_balanced_braces_in_math(self.expr, k1)
+                {
+                    // Arg 1 is a URL (`\href`) or color name (`\textcolor`, `\colorbox`), not math.
+                    after_arg_cs = ge1;
+                    let k2 = skip_ascii_ws(self.bytes, after_arg_cs);
+                    if k2 < n
+                        && self.bytes[k2] == b'{'
+                        && let Some(ge2) = find_balanced_braces_in_math(self.expr, k2)
+                    {
+                        let sub_line = self.line_at(k2);
+                        if arg_cs == "\\textcolor" {
+                            lint_math_slice(
+                                &self.expr[k2 + 1..ge2 - 1],
+                                self.display_mode,
+                                sub_line,
+                                self.warnings,
+                            );
+                        } else {
+                            lint_nested_math_in_text(
+                                &self.expr[k2 + 1..ge2 - 1],
+                                sub_line,
+                                self.warnings,
+                            );
+                        }
+                        after_arg_cs = ge2;
+                    }
                 }
             } else if is_two_braced_arg_math_cmd(arg_cs) {
                 for _ in 0..2 {

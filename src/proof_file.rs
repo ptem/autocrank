@@ -142,16 +142,25 @@ impl ResolvedProofFile {
             // A theorem/lemma/proposition call with no paired `#proof[...]` has no proof text
             if [
                 "#theorem",
+                "#thm",
                 "#lemma",
+                "#lem",
                 "#proposition",
+                "#prop",
                 "#corollary",
+                "#cor",
                 "#claim",
                 "#conjecture",
                 "#fact",
             ]
             .iter()
-            .any(|p| trimmed.starts_with(p))
-            {
+            .any(|p| {
+                trimmed.strip_prefix(p).is_some_and(|rest| {
+                    rest.chars()
+                        .next()
+                        .is_none_or(|c| matches!(c, '[' | '(' | ' ' | '\t' | '\n' | '\r'))
+                })
+            }) {
                 return String::new();
             }
             return masked;
@@ -172,12 +181,20 @@ impl ResolvedProofFile {
                 env_name,
                 "theorem"
                     | "theorem*"
+                    | "thm"
+                    | "thm*"
                     | "lemma"
                     | "lemma*"
+                    | "lem"
+                    | "lem*"
                     | "proposition"
                     | "proposition*"
+                    | "prop"
+                    | "prop*"
                     | "corollary"
                     | "corollary*"
+                    | "cor"
+                    | "cor*"
                     | "claim"
                     | "claim*"
                     | "conjecture"
@@ -2664,6 +2681,41 @@ Following section.
         .unwrap();
         let tex_whole = resolve_proof_file(dir.path(), "notes/whole.tex").unwrap();
         assert!(!tex_whole.target_text_for_prechecks().contains("TODO"));
+
+        // Abbreviated TeX (`thm`/`lem`/`prop`/`cor`) and Typst (`#thm`/`#lem`/`#prop`/`#cor`)
+        // statement-only fragments without a paired proof yield empty precheck text.
+        fs::write(
+            dir.path().join("notes/abbrev.tex"),
+            "\\begin{thm}\\label{thm:a}\nEvery prime $p$ is positive.\n\\end{thm}\n\
+             \\begin{lem*}\\label{lem:b}\nTrivial bound.\n\\end{lem*}\n\
+             \\begin{prop}\\label{prop:c}\nCompactness holds.\n\\end{prop}\n\
+             \\begin{cor}\\label{cor:d}\nImmediate consequence.\n\\end{cor}\n",
+        )
+        .unwrap();
+        for lbl in ["thm:a", "lem:b", "prop:c", "cor:d"] {
+            let r = resolve_proof_file(dir.path(), &format!("notes/abbrev.tex#{lbl}")).unwrap();
+            assert!(
+                r.target_text_for_prechecks().is_empty(),
+                "expected empty precheck text for statement-only TeX {lbl}, got: {:?}",
+                r.target_text_for_prechecks()
+            );
+        }
+        fs::write(
+            dir.path().join("notes/abbrev.typ"),
+            "#thm[Every prime is positive.] <thm:ta>\n\
+             #lem[Trivial bound.] <lem:tb>\n\
+             #prop[Compactness holds.] <prop:tc>\n\
+             #cor[Immediate consequence.] <cor:td>\n",
+        )
+        .unwrap();
+        for lbl in ["thm:ta", "lem:tb", "prop:tc", "cor:td"] {
+            let r = resolve_proof_file(dir.path(), &format!("notes/abbrev.typ#{lbl}")).unwrap();
+            assert!(
+                r.target_text_for_prechecks().is_empty(),
+                "expected empty precheck text for statement-only Typst {lbl}, got: {:?}",
+                r.target_text_for_prechecks()
+            );
+        }
         let typ_whole = resolve_proof_file(dir.path(), "notes/whole.typ").unwrap();
         assert!(!typ_whole.target_text_for_prechecks().contains("TODO"));
         let md_whole = resolve_proof_file(dir.path(), "notes/whole.md").unwrap();

@@ -229,17 +229,68 @@ fn find_cycle_nodes(ws: &Workspace) -> BTreeSet<CardKey> {
     tarjan.cycles
 }
 
+struct CachedProofResolution {
+    merkle_token: String,
+    error_message: Option<String>,
+}
+
+fn resolve_proof_file_cached<'a>(
+    cache: &'a mut BTreeMap<(String, String), CachedProofResolution>,
+    thread_slug: &str,
+    thread_dir: &Path,
+    pf: &str,
+) -> &'a CachedProofResolution {
+    let cache_key = (thread_slug.to_string(), pf.to_string());
+    cache.entry(cache_key).or_insert_with(|| {
+        match crate::proof_file::resolve_proof_file(thread_dir, pf) {
+            Ok(resolved) => CachedProofResolution {
+                merkle_token: resolved.merkle_hash_token(),
+                error_message: None,
+            },
+            Err(err) => CachedProofResolution {
+                merkle_token: err.merkle_sentinel().to_string(),
+                error_message: Some(err.to_string()),
+            },
+        }
+    })
+}
+
 pub fn evaluate_workspace(ws: &Workspace) -> WorkspaceEvaluation {
     let mut hashes: BTreeMap<CardKey, String> = BTreeMap::new();
     let mut legacy_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
+    let mut proof_cache: BTreeMap<(String, String), CachedProofResolution> = BTreeMap::new();
     let cycles = find_cycle_nodes(ws);
 
-    // 1. Compute canonical (status-free excerpt) and legacy (status-included excerpt) Merkle hashes.
+    // Legacy hashes can only differ from canonical hashes when the library contains an
+    // `ExternalRef` source or an excerpt whose frontmatter status is not `verified`.
+    let needs_legacy = ws
+        .library
+        .index
+        .sources
+        .values()
+        .any(|s| s.provenance == SourceProvenance::ExternalRef)
+        || ws
+            .library
+            .excerpts
+            .values()
+            .flat_map(|m| m.values())
+            .any(|ex| ex.frontmatter.status != ExcerptStatus::Verified);
+
+    // 1. Compute canonical (status-free excerpt) and optional legacy (status-included excerpt) Merkle hashes.
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
             let key = CardKey::new(t_slug, c_id);
-            compute_hash(ws, &key, false, &mut hashes, &cycles);
-            compute_hash(ws, &key, true, &mut legacy_hashes, &cycles);
+            compute_hash(ws, &key, false, &mut hashes, &cycles, &mut proof_cache);
+            if needs_legacy {
+                compute_hash(
+                    ws,
+                    &key,
+                    true,
+                    &mut legacy_hashes,
+                    &cycles,
+                    &mut proof_cache,
+                );
+            }
         }
     }
 
@@ -249,6 +300,7 @@ pub fn evaluate_workspace(ws: &Workspace) -> WorkspaceEvaluation {
         hashes: &hashes,
         legacy_hashes: &legacy_hashes,
         cycles: &cycles,
+        proof_cache: &proof_cache,
     };
     let mut all_states: BTreeMap<CardKey, DerivedClaimState> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
@@ -304,6 +356,7 @@ fn compute_hash(
     include_excerpt_status: bool,
     hashes: &mut BTreeMap<CardKey, String>,
     cycles: &BTreeSet<CardKey>,
+    proof_cache: &mut BTreeMap<(String, String), CachedProofResolution>,
 ) -> String {
     if cycles.contains(key) {
         return "CYCLE".to_string();
@@ -339,11 +392,8 @@ fn compute_hash(
         hasher.update(b"\nPROOF_FILE:");
         hasher.update(pf.as_bytes());
         hasher.update(b":");
-        let fh = match crate::proof_file::resolve_proof_file(&thread.dir, pf) {
-            Ok(resolved) => resolved.merkle_hash_token(),
-            Err(err) => err.merkle_sentinel().to_string(),
-        };
-        hasher.update(fh.as_bytes());
+        let cached = resolve_proof_file_cached(proof_cache, &key.thread, &thread.dir, pf);
+        hasher.update(cached.merkle_token.as_bytes());
     }
 
     // Sorted, normalized upstream dependency Merkle hashes (local or cross-thread)
@@ -368,7 +418,7 @@ fn compute_hash(
             hasher.update(b"\nDEAD_DEP:");
             hasher.update(dep_label.as_bytes());
         } else {
-            let dh = compute_hash(ws, dk, include_excerpt_status, hashes, cycles);
+            let dh = compute_hash(ws, dk, include_excerpt_status, hashes, cycles, proof_cache);
             hasher.update(b"\nDEP:");
             hasher.update(dep_label.as_bytes());
             hasher.update(b"=");
@@ -917,6 +967,7 @@ struct DeriveContext<'a> {
     hashes: &'a BTreeMap<CardKey, String>,
     legacy_hashes: &'a BTreeMap<CardKey, String>,
     cycles: &'a BTreeSet<CardKey>,
+    proof_cache: &'a BTreeMap<(String, String), CachedProofResolution>,
 }
 
 #[derive(Default)]
@@ -959,13 +1010,14 @@ fn push_direct_structural_ref_error(acc: &mut CardTaintAcc, msg: String) {
 /// Phase 1 of `derive_card`: validate locks, corrupt evidence, proof_file, conventions,
 /// cited sources/excerpts, audited_excerpt, check paths, and lean_file.
 fn validate_card_references(
-    ws: &Workspace,
+    ctx: &DeriveContext<'_>,
     key: &CardKey,
     thread: &ThreadData,
     claim: &ClaimDoc,
     statement_lock_broken: bool,
     acc: &mut CardTaintAcc,
 ) {
+    let ws = ctx.ws;
     if statement_lock_broken {
         acc.diagnostics.push(
             "statement lock broken: statement changed while locked (revert edit or run `autocrank lock-statement --unlock`)".into(),
@@ -1001,22 +1053,27 @@ fn validate_card_references(
         );
     }
 
-    if let Some(ref pf) = claim.frontmatter.proof_file
-        && let Err(err) = crate::proof_file::resolve_proof_file(&thread.dir, pf)
-    {
-        let msg = err.to_string();
-        acc.diagnostics.push(msg.clone());
-        push_taint_entry(
-            &mut acc.entries,
-            TaintEntry {
-                category: TaintCategory::Structural,
-                kind: TaintKind::BrokenProofFile,
-                message: msg,
-                direct: true,
-                origin: None,
-                excerpt_ref: None,
-            },
-        );
+    if let Some(ref pf) = claim.frontmatter.proof_file {
+        let proof_err = match ctx.proof_cache.get(&(key.thread.clone(), pf.clone())) {
+            Some(cached) => cached.error_message.clone(),
+            None => crate::proof_file::resolve_proof_file(&thread.dir, pf)
+                .err()
+                .map(|e| e.to_string()),
+        };
+        if let Some(msg) = proof_err {
+            acc.diagnostics.push(msg.clone());
+            push_taint_entry(
+                &mut acc.entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    kind: TaintKind::BrokenProofFile,
+                    message: msg,
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: None,
+                },
+            );
+        }
     }
     for cid in &claim.frontmatter.conventions {
         if ws.resolve_convention(&key.thread, cid).is_none() {
@@ -1771,7 +1828,7 @@ fn derive_card(
     }
 
     let mut acc = CardTaintAcc::default();
-    validate_card_references(ctx.ws, key, thread, claim, statement_lock_broken, &mut acc);
+    validate_card_references(ctx, key, thread, claim, statement_lock_broken, &mut acc);
     propagate_upstream_taints(ctx, key, claim, visiting, states, &mut acc);
     let ev_summary = evaluate_card_evidence(
         thread,
@@ -4655,6 +4712,100 @@ Formal.
                 .iter()
                 .any(|f| f.card == "mod-check" && f.reason == FrontierReason::Stale),
             "modified non-formal check must surface in Frontier as Stale: {frontier:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_end_cx_witness_stays_current_and_blocks_dependents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "dead-merkle", "t1", VerificationMode::Hybrid)
+            .unwrap();
+        crate::workspace::create_card(root, "t1", "base-lem", "Base Lemma", CardKind::Claim)
+            .unwrap();
+        crate::workspace::create_card(root, "t1", "main-thm", "Main Theorem", CardKind::Claim)
+            .unwrap();
+        std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+        std::fs::write(
+            root.join("threads/t1/checks/cx_witness.sh"),
+            "echo 'counterexample n=2'\nexit 1\n",
+        )
+        .unwrap();
+        crate::workspace::create_dead_end_card(
+            root,
+            "t1",
+            crate::workspace::DeadEndCardSpec {
+                title: "Branching Naive Bound",
+                approach: "Branch off base-lem directly.",
+                obstruction: "Counterexample at n=2.",
+                revisit_when: Some("Only for abelian case"),
+                deps: vec!["base-lem".into()],
+                targets: vec!["main-thm".into()],
+                explicit_slug: Some("dead-branch"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db_path = root.join("threads/t1/cards/dead-branch.md");
+        let db_raw = std::fs::read_to_string(&db_path).unwrap();
+        std::fs::write(
+            &db_path,
+            db_raw.replacen(
+                "checks = []\n+++\n",
+                "\n[[checks]]\nid = \"cx\"\nrunner = \"sh\"\npath = \"checks/cx_witness.sh\"\nkind = \"falsification\"\n+++\n",
+                1,
+            ),
+        )
+        .unwrap();
+        let ws0 = Workspace::load(root).unwrap();
+        let _rec = crate::runners::run_bound_check(&ws0, "t1", "dead-branch", "cx")
+            .await
+            .unwrap();
+
+        // Editing upstream live card `base-lem` must NOT stale `dead-branch`'s cx witness receipt.
+        let base_path = root.join("threads/t1/cards/base-lem.md");
+        let base_orig = std::fs::read_to_string(&base_path).unwrap();
+        std::fs::write(&base_path, format!("{base_orig}\nExtra proof detail.\n")).unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ws_eval = evaluate_workspace(&ws);
+        let db_st = ws_eval.card("t1", "dead-branch").unwrap();
+        assert_eq!(db_st.state, EpistemicState::DeadEnd);
+        assert_eq!(db_st.label, "Dead end (cx witness)");
+        assert!(!db_st.has_failed_check);
+        assert_eq!(crate::graph::card_status_glyph(db_st).quiet_code, "cx");
+        assert_eq!(
+            crate::graph::count_direct_card_uses(&ws, "t1", "base-lem"),
+            0
+        );
+        let frontier = compute_next_frontier(&ws, &ws_eval, Some("t1"));
+        assert!(frontier.iter().all(|f| f.card != "dead-branch"));
+        assert!(check_card_cookable(&ws, &ws_eval, "t1", "dead-branch").is_err());
+
+        // Active card depending on a DEAD card raises a Structural blocker and blocks cook.
+        crate::workspace::update_claim_link(
+            root,
+            "t1",
+            "main-thm",
+            crate::workspace::CardLinkField::Deps,
+            "dead-branch",
+            true,
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let eval2 = evaluate_workspace(&ws2);
+        let main_st = eval2.card("t1", "main-thm").unwrap();
+        assert!(
+            main_st
+                .taint_entries
+                .iter()
+                .any(|t| t.message.contains("depends on DEAD card: dead-branch"))
+        );
+        assert!(check_card_cookable(&ws2, &eval2, "t1", "main-thm").is_err());
+        let fr2 = compute_next_frontier(&ws2, &eval2, Some("t1"));
+        assert!(
+            fr2.iter()
+                .any(|f| f.card == "main-thm" && f.reason == FrontierReason::Broken)
         );
     }
 }
