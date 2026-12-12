@@ -19,7 +19,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
@@ -42,8 +41,8 @@ def _capture_view(
     theme: str = "dark",
     after_js: str | None = None,
     ready_js: str | None = None,
+    expect_navigation: bool = False,
     extra_wait_s: float = 0.0,
-    allow_vertical_scroll: bool = False,
 ) -> list[str]:
     cdp.call(
         "Emulation.setEmulatedMedia",
@@ -53,63 +52,18 @@ def _capture_view(
         "Emulation.setDeviceMetricsOverride",
         {"width": 1728, "height": 1080, "deviceScaleFactor": 1, "mobile": False},
     )
-    loaded = vqa.navigate_and_wait(cdp, f"{base_url}{url_path}", timeout=10.0)
-    ready_ok = True
-    if after_js:
-        cdp.call("Runtime.evaluate", {"expression": after_js})
-        if ready_js:
-            ready_ok = vqa.wait_until(cdp, ready_js, timeout=8.0)
-        else:
-            vqa.wait_raf_settled(cdp, frames=3)
-    if extra_wait_s > 0:
-        time.sleep(extra_wait_s)
-        vqa.wait_raf_settled(cdp, frames=2)
-
-    events = cdp.drain_events(0.03)
-    net_errors = []
-    js_errors = []
-    for ev in events:
-        method = ev.get("method")
-        params = ev.get("params", {})
-        if method == "Network.responseReceived":
-            resp = params.get("response", {})
-            st = resp.get("status", 0)
-            u = resp.get("url", "")
-            if st >= 400 and u.startswith(base_url):
-                net_errors.append(f"HTTP {st} {u}")
-        elif method == "Runtime.exceptionThrown":
-            js_errors.append(params.get("exceptionDetails", {}).get("text", "JS exception"))
-
-    geom = cdp.call(
-        "Runtime.evaluate",
-        {"expression": vqa.GEOMETRY_JS, "returnByValue": True},
-    ).get("result", {}).get("value", {})
-
-    errs: list[str] = []
-    if not loaded:
-        errs.append("Page.loadEventFired timed out")
-    if not ready_ok:
-        errs.append("ready condition timed out")
-    if geom.get("pageOverflow"):
-        errs.append(f"horizontal overflow sw={geom.get('sw')} > vw={geom.get('vw')}")
-    if not allow_vertical_scroll and geom.get("verticalOverflow"):
-        errs.append(f"vertical overflow sh={geom.get('sh')} > vh={geom.get('vh')}")
-    if geom.get("navOverflow"):
-        errs.append("nav overflow")
-    if geom.get("containerOverflows"):
-        errs.append(f"container escape: {geom['containerOverflows']}")
-    if geom.get("heightDrifts"):
-        errs.append(f"control height drift: {geom['heightDrifts']}")
-    if geom.get("cardDrifts"):
-        errs.append(f"card height drift: {geom['cardDrifts']}")
-    if geom.get("slotWraps", 0) > 0:
-        errs.append(f"slot wrapped ({geom['slotWraps']})")
-    if geom.get("katexErrors"):
-        errs.append(f"katex errors: {geom['katexErrors']}")
-    if net_errors:
-        errs.append(f"network errors: {net_errors}")
-    if js_errors:
-        errs.append(f"js errors: {js_errors}")
+    geom, errs = vqa.verify_view(
+        cdp,
+        base_url,
+        url_path,
+        after_js=after_js,
+        ready_js=ready_js,
+        expect_navigation=expect_navigation,
+        load_timeout=10.0,
+        ready_timeout=8.0,
+        extra_wait_s=extra_wait_s,
+        drain_wait_s=0.03,
+    )
 
     shot = cdp.call("Page.captureScreenshot", {"format": "png"})
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -187,35 +141,37 @@ def main() -> int:
         cdp.call("Network.enable")
 
         # 1. Core showcase screenshots (14 images)
+        # Note: Loaded card/dead-end/excerpt previews carry `.cb-preview-math-col.prose`;
+        # collapsed paper-stack previews use `.cb-stack-prev-list` without `.prose`.
         showcase_shots: list[dict[str, Any]] = [
             {
                 "name": "cards-board-overview",
                 "path": "/t/spectral-gap/graph",
                 "after_js": (
-                    "document.getElementById('cb-sources-btn')?.click();"
-                    "document.getElementById('cb-zoom-fit')?.click();"
-                    "document.querySelector('.cb-node[data-card-key=\"spectral-gap/cheeger-inequality\"] .cb-card-title')?.click();"
+                    "document.getElementById('cb-sources-btn').click();"
+                    "document.getElementById('cb-zoom-fit').click();"
+                    "document.querySelector('.cb-node[data-card-key=\"spectral-gap/cheeger-inequality\"] .cb-card-title').click();"
                 ),
-                "ready_js": "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col')",
+                "ready_js": "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col.prose') !== null && document.querySelectorAll('#cb-preview-drawer .katex').length > 0",
             },
             {
                 "name": "cards-board-sources",
                 "path": "/t/spectral-gap/graph",
                 "after_js": (
-                    "if (document.getElementById('cb-preview-drawer')?.classList.contains('is-open')) {"
+                    "if (document.getElementById('cb-preview-drawer').classList.contains('is-open')) {"
                     "  document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));"
                     "}"
-                    "document.getElementById('cb-sources-btn')?.click();"
-                    "document.querySelector('[data-toggle-stack]')?.click();"
-                    "document.getElementById('cb-zoom-fit')?.click();"
+                    "document.getElementById('cb-sources-btn').click();"
+                    "document.querySelector('[data-toggle-stack]').click();"
+                    "document.getElementById('cb-zoom-fit').click();"
                 ),
-                "ready_js": "document.querySelector('.cb-src-group-frame')",
+                "ready_js": "document.querySelector('.cb-src-group-frame') !== null",
             },
             {
                 "name": "cards-workbench-anatomy",
                 "path": "/t/spectral-gap/c/mixing-time-corollary",
                 "after_js": "setViewMode('preview', false);",
-                "ready_js": "document.getElementById('split-ws')?.getAttribute('data-view-mode') === 'preview'",
+                "ready_js": "document.getElementById('split-ws').getAttribute('data-view-mode') === 'preview'",
             },
             {
                 "name": "cards-library-src",
@@ -226,46 +182,46 @@ def main() -> int:
                 "name": "cards-signoff-modal",
                 "path": "/t/spectral-gap/graph",
                 "after_js": (
-                    "if (document.getElementById('cb-preview-drawer')?.classList.contains('is-open')) {"
+                    "if (document.getElementById('cb-preview-drawer').classList.contains('is-open')) {"
                     "  document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));"
                     "}"
-                    "document.getElementById('cb-sources-btn')?.click();"
-                    "document.getElementById('cb-zoom-fit')?.click();"
-                    "document.getElementById('cb-signoff-btn')?.click();"
+                    "document.getElementById('cb-sources-btn').click();"
+                    "document.getElementById('cb-zoom-fit').click();"
+                    "document.getElementById('cb-signoff-btn').click();"
                 ),
-                "ready_js": "document.querySelector('#cb-signoff-modal[open] .cb-modal-row')",
+                "ready_js": "document.querySelector('#cb-signoff-modal[open] .cb-modal-row') !== null",
             },
             {
                 "name": "workbench-dark",
                 "path": "/t/spectral-gap/c/quasirandom-multiplicity",
                 "after_js": "setViewMode('preview', false);",
-                "ready_js": "document.getElementById('split-ws')?.getAttribute('data-view-mode') === 'preview'",
+                "ready_js": "document.getElementById('split-ws').getAttribute('data-view-mode') === 'preview'",
             },
             {
                 "name": "workbench-balmer-light",
                 "path": "/t/spectral-gap/c/cheeger-inequality",
                 "theme": "light",
                 "after_js": "document.documentElement.setAttribute('data-theme', 'balmer'); setViewMode('preview', false);",
-                "ready_js": "document.getElementById('split-ws')?.getAttribute('data-view-mode') === 'preview'",
+                "ready_js": "document.getElementById('split-ws').getAttribute('data-view-mode') === 'preview'",
             },
             {
                 "name": "workbench-split-conventions",
                 "path": "/t/spectral-gap/c/flattening-lemma",
                 "after_js": (
                     "setViewMode('split', false);"
-                    "setRightRailTab('notation');"
+                    "setRightRailTab('notation', false);"
                     "Array.from(document.querySelectorAll('[data-rr-panel=\"notation\"] details')).slice(0, 3).forEach(d => d.setAttribute('open', ''));"
                 ),
-                "ready_js": "document.querySelector('.rr-tab[data-rr-tab=\"notation\"].active')",
+                "ready_js": "document.querySelector('.rr-tab[data-rr-tab=\"notation\"].active') !== null",
             },
             {
                 "name": "crank-board-workspace",
                 "path": "/graph",
                 "after_js": (
-                    "document.getElementById('cb-zoom-fit')?.click();"
-                    "document.querySelector('.cb-node[data-card-key=\"spectral-gap/mixing-time-corollary\"] .cb-card-title')?.click();"
+                    "document.getElementById('cb-zoom-fit').click();"
+                    "document.querySelector('.cb-node[data-card-key=\"spectral-gap/mixing-time-corollary\"] .cb-card-title').click();"
                 ),
-                "ready_js": "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col')",
+                "ready_js": "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col.prose') !== null && document.querySelectorAll('#cb-preview-drawer .katex').length > 0",
             },
             {
                 "name": "conventions-ledger",
@@ -275,12 +231,12 @@ def main() -> int:
                 "name": "dead-ends-board",
                 "path": "/t/spectral-gap/graph",
                 "after_js": (
-                    "document.getElementById('cb-zoom-fit')?.click();"
-                    "document.getElementById('cb-dead-btn')?.click();"
-                    "document.querySelector('.cb-dead-skirt-btn')?.click();"
-                    "document.querySelector('.cb-dead-pop .cb-dead-row')?.click();"
+                    "document.getElementById('cb-zoom-fit').click();"
+                    "document.getElementById('cb-dead-btn').click();"
+                    "document.querySelector('.cb-dead-skirt-btn').click();"
+                    "document.querySelector('.cb-dead-pop .cb-dead-row').click();"
                 ),
-                "ready_js": "document.querySelector('.cb-dead-pop .cb-dead-row') && document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col')",
+                "ready_js": "document.querySelector('.cb-dead-pop .cb-dead-row') !== null && document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col.prose') !== null",
             },
             {
                 "name": "library-verifier",
@@ -355,8 +311,9 @@ def main() -> int:
                         base_url,
                         out_dir / "sync-changelog.png",
                         "/sync?t=spectral-gap",
-                        after_js="document.querySelector('form[action=\"/sync/run\"] button[type=\"submit\"]')?.click();",
+                        after_js="document.querySelector('form[action=\"/sync/run\"] button[type=\"submit\"]').click();",
                         ready_js="document.body.textContent.includes('Incoming math changelog')",
+                        expect_navigation=True,
                     )
                 )
                 _stop_proc(server_proc)
@@ -370,8 +327,9 @@ def main() -> int:
                         base_url,
                         out_dir / "sync-conflict.png",
                         "/sync?t=spectral-gap",
-                        after_js="document.querySelector('form[action=\"/sync/run\"] button[type=\"submit\"]')?.click();",
+                        after_js="document.querySelector('form[action=\"/sync/run\"] button[type=\"submit\"]').click();",
                         ready_js="document.body.textContent.includes('Yours (local)') && document.querySelectorAll('.katex').length > 0",
+                        expect_navigation=True,
                     )
                 )
                 _stop_proc(server_proc)

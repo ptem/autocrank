@@ -20,6 +20,11 @@
         , extraPackages ? (_: [ ])
         }:
         let
+          validTools = [
+            "python" "sympy" "numpy" "scipy" "mpmath"
+            "pari" "sage" "lean4" "elan" "typst" "tex"
+          ];
+          unknownTools = builtins.filter (t: !(builtins.elem t validTools)) tools;
           has = name: builtins.elem name tools;
           pyPkgs =
             (pkgs.lib.optional (has "sympy") "sympy")
@@ -39,12 +44,17 @@
             ++ (pkgs.lib.optional (has "tex") pkgs.texliveMedium)
             ++ (extraPackages pkgs);
         in
-        pkgs.mkShell {
-          packages = toolPkgs;
-          shellHook = ''
-            echo "autocrank research shell ready (tools: ${builtins.concatStringsSep ", " tools})"
-          '';
-        };
+        if unknownTools != [ ] then
+          throw "autocrank.lib.mkResearchShell: unknown tool(s): ${builtins.concatStringsSep ", " unknownTools} (valid keys: ${builtins.concatStringsSep ", " validTools})"
+        else
+          pkgs.mkShell {
+            packages = toolPkgs;
+            shellHook = ''
+              if [ -t 1 ] && [ -t 2 ]; then
+                echo "autocrank research shell ready (tools: ${builtins.concatStringsSep ", " tools})" >&2
+              fi
+            '';
+          };
     in
     {
       lib = {
@@ -140,7 +150,9 @@
               pkgs.watchexec
             ] ++ linuxDevPkgs ++ pkgs.lib.optionals isLinux [ pkgs.chromium ];
             shellHook = ''
-              echo "autocrank QA shell ready (run ./scripts/check.sh [--fast] or python3 ./scripts/visual-qa.py [--fast])"
+              if [ -t 1 ] && [ -t 2 ]; then
+                echo "autocrank QA shell ready (run ./scripts/check.sh [--fast] or python3 ./scripts/visual-qa.py [--fast])" >&2
+              fi
             '';
           };
         });

@@ -47,7 +47,14 @@ download_file() {
   url="$1"
   dest="$2"
   if need_cmd curl; then
-    curl -fsSL "$url" -o "$dest"
+    case "$url" in
+      https://*)
+        curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$dest"
+        ;;
+      *)
+        curl -fsSL "$url" -o "$dest"
+        ;;
+    esac
   elif need_cmd wget; then
     wget -qO "$dest" "$url"
   else
@@ -58,10 +65,10 @@ download_file() {
 resolve_latest_tag() {
   latest_url="https://github.com/${REPO}/releases/latest"
   if need_cmd curl; then
-    effective=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$latest_url") \
+    effective=$(curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "$latest_url") \
       || die "failed to query latest release at ${latest_url}"
   elif need_cmd wget; then
-    effective=$(wget --max-redirect=5 --spider -S "$latest_url" 2>&1 \
+    effective=$(wget -S -O /dev/null "$latest_url" 2>&1 \
       | awk 'tolower($1) == "location:" { loc = $2 } END { gsub(/\r/, "", loc); print loc }')
     [ -n "$effective" ] || die "failed to query latest release at ${latest_url}"
   else
@@ -89,6 +96,18 @@ sha256_file() {
   fi
 }
 
+tmpdir=""
+tmpbin=""
+
+cleanup() {
+  if [ -n "${tmpdir:-}" ]; then
+    rm -rf "$tmpdir"
+  fi
+  if [ -n "${tmpbin:-}" ]; then
+    rm -f "$tmpbin"
+  fi
+}
+
 main() {
   need_cmd tar || die "tar is required to unpack the release archive"
 
@@ -105,8 +124,10 @@ main() {
   archive="autocrank-${tag}-${target}.tar.gz"
   base_url="${AUTOCRANK_DOWNLOAD_BASE_URL:-https://github.com/${REPO}/releases/download/${tag}}"
 
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   tmpdir=$(mktemp -d 2>/dev/null || mktemp -d -t autocrank-install)
-  trap 'rm -rf "$tmpdir"' EXIT INT TERM
 
   printf 'Downloading %s (%s)...\n' "$archive" "$tag"
   download_file "${base_url}/${archive}" "${tmpdir}/${archive}" \
@@ -126,8 +147,11 @@ main() {
   [ -f "$extracted" ] || die "unexpected archive layout: missing autocrank binary"
 
   mkdir -p "$INSTALL_DIR"
-  chmod +x "$extracted"
-  mv "$extracted" "${INSTALL_DIR}/autocrank"
+  tmpbin=$(mktemp "${INSTALL_DIR}/.autocrank.XXXXXX" 2>/dev/null || printf '%s/.autocrank.tmp.%s' "$INSTALL_DIR" "$$")
+  cp "$extracted" "$tmpbin"
+  chmod +x "$tmpbin"
+  mv -f "$tmpbin" "${INSTALL_DIR}/autocrank"
+  tmpbin=""
 
   printf 'Installed %s\n' "$("${INSTALL_DIR}/autocrank" --version 2>/dev/null || printf '%s' "${INSTALL_DIR}/autocrank")"
   printf 'Location: %s/autocrank\n' "$INSTALL_DIR"
@@ -136,6 +160,7 @@ main() {
     *":${INSTALL_DIR}:"*) ;;
     *)
       printf '\nNote: %s is not on your PATH. Add it to your shell profile:\n' "$INSTALL_DIR"
+      # shellcheck disable=SC2016
       printf '  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
       ;;
   esac

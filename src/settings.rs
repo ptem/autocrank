@@ -851,7 +851,7 @@ pub fn inspect_env_tools() -> Vec<ToolProbe> {
         ("gp", "add \"pari\" to flake.nix"),
         ("pdftotext", "bundled by mkResearchShell (poppler)"),
         ("pdftoppm", "bundled by mkResearchShell (poppler)"),
-        ("pdflatex", "add \"latex\" to flake.nix"),
+        ("pdflatex", "add \"tex\" to flake.nix"),
         ("typst", "add \"typst\" to flake.nix"),
         ("git", "required for Sync & Cook"),
         ("nix", "optional reproducible research shell"),
@@ -881,34 +881,125 @@ pub struct FlakeInfo {
     pub raw_preview: String,
 }
 
+fn is_nix_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'\'')
+}
+
+fn skip_nix_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn parse_nix_quoted_string(raw: &str, start_quote: usize) -> (String, usize) {
+    let bytes = raw.as_bytes();
+    let mut i = start_quote + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        let len = ch.len_utf8();
+        if ch == '\\' && i + len < bytes.len() {
+            i += len;
+            let esc = raw[i..].chars().next().unwrap_or('\0');
+            out.push(esc);
+            i += esc.len_utf8();
+            continue;
+        }
+        if ch == '"' {
+            return (out, i + len);
+        }
+        out.push(ch);
+        i += len;
+    }
+    (out, bytes.len())
+}
+
+fn extract_flake_tools(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        i = skip_nix_ws_and_comments(bytes, i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            let (_, next) = parse_nix_quoted_string(raw, i);
+            i = next;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+            i += 2;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+                    // `'''` escapes a literal `''` inside Nix indented strings.
+                    if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                        i += 3;
+                        continue;
+                    }
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let prev_ok = i == 0 || !is_nix_ident_byte(bytes[i - 1]);
+        if prev_ok
+            && bytes[i..].starts_with(b"tools")
+            && bytes.get(i + 5).is_none_or(|b| !is_nix_ident_byte(*b))
+        {
+            let after_ident = skip_nix_ws_and_comments(bytes, i + 5);
+            if bytes.get(after_ident) == Some(&b'=') {
+                let after_eq = skip_nix_ws_and_comments(bytes, after_ident + 1);
+                if bytes.get(after_eq) == Some(&b'[') {
+                    let mut tools = Vec::new();
+                    let mut j = after_eq + 1;
+                    while j < bytes.len() {
+                        j = skip_nix_ws_and_comments(bytes, j);
+                        if j >= bytes.len() || bytes[j] == b']' {
+                            break;
+                        }
+                        if bytes[j] == b'"' {
+                            let (tok, next) = parse_nix_quoted_string(raw, j);
+                            if !tok.trim().is_empty() {
+                                tools.push(tok);
+                            }
+                            j = next;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    return tools;
+                }
+            }
+        }
+        i += 1;
+    }
+    Vec::new()
+}
+
 /// Read-only inspection of `flake.nix` (extracts `tools = [ ... ];` when present).
 pub fn inspect_flake_nix(ws_root: &Path) -> FlakeInfo {
     let path = ws_root.join("flake.nix");
     let Ok(raw) = fs::read_to_string(&path) else {
         return FlakeInfo::default();
     };
-    let mut tools = Vec::new();
-    if let Some(pos) = raw.find("tools")
-        && let Some(lb) = raw[pos..].find('[')
-        && let Some(rb) = raw[pos + lb + 1..].find(']')
-    {
-        let inside = &raw[pos + lb + 1..pos + lb + 1 + rb];
-        let mut chars = inside.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '"' {
-                let mut tok = String::new();
-                for c in chars.by_ref() {
-                    if c == '"' {
-                        break;
-                    }
-                    tok.push(c);
-                }
-                if !tok.trim().is_empty() {
-                    tools.push(tok);
-                }
-            }
-        }
-    }
+    let tools = extract_flake_tools(&raw);
     FlakeInfo {
         present: true,
         tools,
@@ -1058,6 +1149,39 @@ mod tests {
         let fi = inspect_flake_nix(tmp.path());
         assert!(fi.present);
         assert_eq!(fi.tools, vec!["python", "lean4", "sympy"]);
+
+        // Description containing `tools`, non-ASCII UTF-8, and `# tools = [...]` comments must not fool the parser.
+        fs::write(
+            tmp.path().join("flake.nix"),
+            r#"{
+  description = "autocrank — ∑ workspace (my-tools)";
+  # non-ASCII comment — αβγ
+  outputs = { self, nixpkgs, autocrank }:
+    let
+      systems = [ "x86_64-linux" "aarch64-darwin" ];
+      # tools = [ "fake-from-comment" ];
+    in {
+      devShells.x86_64-linux.default = autocrank.lib.mkResearchShell {
+        tools = [
+          "python"
+          # "commented-out"
+          "tex"
+        ];
+      };
+    };
+}"#,
+        )
+        .unwrap();
+        let fi2 = inspect_flake_nix(tmp.path());
+        assert!(fi2.present);
+        assert_eq!(fi2.tools, vec!["python", "tex"]);
+
+        // Missing `pdflatex` probe hint must recommend `"tex"`, matching `VALID_NIX_TOOLS`.
+        let probes = inspect_env_tools();
+        let pdflatex = probes.iter().find(|p| p.name == "pdflatex").unwrap();
+        if !pdflatex.installed {
+            assert_eq!(pdflatex.detail, "add \"tex\" to flake.nix");
+        }
     }
 
     #[test]

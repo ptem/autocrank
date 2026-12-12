@@ -2,8 +2,8 @@
   description = "Math research workspace (Python / SymPy / mpmath)";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     autocrank.url = "github:ptem/autocrank";
+    nixpkgs.follows = "autocrank/nixpkgs";
   };
 
   outputs = { self, nixpkgs, autocrank }:
@@ -15,6 +15,7 @@
       devShells = forAllSystems (system: {
         default = autocrank.lib.mkResearchShell {
           inherit system;
+          pkgs = nixpkgs.legacyPackages.${system};
           tools = [ "python" "sympy" "mpmath" "numpy" ];
           # Add any nixpkgs packages here (e.g. pkgs.texliveMedium, pkgs.typst):
           extraPackages = pkgs: [ ];

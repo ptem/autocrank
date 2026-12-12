@@ -15,26 +15,61 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use tempfile::tempdir;
 
+const AGENT_ENV_VARS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "GEMINI_CLI",
+    "ANTIGRAVITY_AGENT",
+    "CURSOR_AGENT",
+    "OPENCODE",
+    "AUTOCRANK_COOK_WORKER",
+];
+
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_autocrank")
 }
 
-fn run_ac(root: &Path, args: &[&str]) -> Output {
-    Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(args)
-        .env("HOME", root)
+/// Build an isolated `autocrank` command with scrubbed agent env vars and temp `HOME`/`XDG_CONFIG_HOME`.
+fn ac_raw_cmd(root: &Path) -> Command {
+    let mut cmd = Command::new(bin_path());
+    cmd.env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join(".xdg"))
         .env("GIT_AUTHOR_NAME", "autocrank-test")
         .env("GIT_AUTHOR_EMAIL", "test@autocrank.local")
         .env("GIT_COMMITTER_NAME", "autocrank-test")
-        .env("GIT_COMMITTER_EMAIL", "test@autocrank.local")
+        .env("GIT_COMMITTER_EMAIL", "test@autocrank.local");
+    for var in AGENT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+fn ac_cmd(root: &Path) -> Command {
+    let mut cmd = ac_raw_cmd(root);
+    cmd.arg("--root").arg(root);
+    cmd
+}
+
+fn run_ac(root: &Path, args: &[&str]) -> Output {
+    ac_cmd(root)
+        .args(args)
         .output()
         .expect("failed to execute autocrank binary")
 }
 
-fn run_git(dir: &Path, args: &[&str]) {
+fn run_ac_with_env(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let mut cmd = ac_cmd(root);
+    cmd.args(args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("failed to execute autocrank binary")
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -52,6 +87,11 @@ fn run_git(dir: &Path, args: &[&str]) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let _ = git_stdout(dir, args);
 }
 
 fn write_exec_script(path: &Path, body: &str) {
@@ -90,12 +130,11 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
     let root = dir.path();
 
     // 1. Initialize workspace + claim + local scanned PDF + excerpt
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init", "--name", "e2e", "--thread", "main", "--mode", "hybrid",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(
@@ -177,7 +216,8 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
         "non-TTY `autocrank verify` must be rejected"
     );
     assert!(
-        String::from_utf8_lossy(&verify_card_non_tty.stderr).contains("interactive terminal"),
+        String::from_utf8_lossy(&verify_card_non_tty.stderr)
+            .contains("without an interactive terminal (TTY)"),
         "expected TTY rejection on verify, got: {}",
         String::from_utf8_lossy(&verify_card_non_tty.stderr)
     );
@@ -196,6 +236,12 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
         !clear_sus_non_tty.status.success(),
         "non-TTY `source suspect --clear` must be rejected"
     );
+    assert!(
+        String::from_utf8_lossy(&clear_sus_non_tty.stderr)
+            .contains("without an interactive terminal (TTY)"),
+        "expected TTY rejection on suspect --clear, got: {}",
+        String::from_utf8_lossy(&clear_sus_non_tty.stderr)
+    );
     // Clear back via file write for rest of test (simulating human interactive clear)
     let ex_path = root.join("library/excerpts/book-scan/theorem-1.md");
     let ex_sus_raw = fs::read_to_string(&ex_path).unwrap();
@@ -210,18 +256,17 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
         "non-TTY source verify-excerpt must be rejected"
     );
     assert!(
-        String::from_utf8_lossy(&verify_ex_non_tty.stderr).contains("interactive terminal"),
+        String::from_utf8_lossy(&verify_ex_non_tty.stderr)
+            .contains("without an interactive terminal (TTY)"),
         "expected TTY rejection message, got: {}",
         String::from_utf8_lossy(&verify_ex_non_tty.stderr)
     );
 
-    let verify_ex_agent = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(["source", "verify-excerpt", "book-scan", "theorem-1"])
-        .env("CLAUDECODE", "1")
-        .output()
-        .expect("run autocrank with CLAUDECODE=1");
+    let verify_ex_agent = run_ac_with_env(
+        root,
+        &["source", "verify-excerpt", "book-scan", "theorem-1"],
+        &[("CLAUDECODE", "1")],
+    );
     assert!(!verify_ex_agent.status.success());
     assert!(
         String::from_utf8_lossy(&verify_ex_agent.stderr).contains("CLAUDECODE"),
@@ -249,17 +294,12 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
         "non-TTY migrate-hashes must refuse to backfill unreceipted verified excerpts"
     );
     assert!(
-        String::from_utf8_lossy(&mig_non_tty.stderr).contains("interactive terminal"),
+        String::from_utf8_lossy(&mig_non_tty.stderr)
+            .contains("without an interactive terminal (TTY)"),
         "expected TTY rejection on migrate-hashes, got: {}",
         String::from_utf8_lossy(&mig_non_tty.stderr)
     );
-    let mig_agent = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(["migrate-hashes"])
-        .env("CLAUDECODE", "1")
-        .output()
-        .expect("run migrate-hashes with CLAUDECODE=1");
+    let mig_agent = run_ac_with_env(root, &["migrate-hashes"], &[("CLAUDECODE", "1")]);
     assert!(!mig_agent.status.success());
     assert!(
         String::from_utf8_lossy(&mig_agent.stderr).contains("CLAUDECODE"),
@@ -447,12 +487,11 @@ fn e2e_claim_merkle_excerpt_and_referee_demotion_workflow() {
 fn e2e_manuscript_precheck_verify_and_staleness_workflow() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init", "--name", "ms-e2e", "--thread", "main", "--mode", "informal",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -578,12 +617,11 @@ fn e2e_cook_worktree_lifecycle_and_evidence_tamper_guard() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init", "--name", "cook-e2e", "--thread", "main", "--mode", "hybrid",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -652,15 +690,7 @@ fn e2e_cook_worktree_lifecycle_and_evidence_tamper_guard() {
         String::from_utf8_lossy(&cook_ok.stdout),
         String::from_utf8_lossy(&cook_ok.stderr)
     );
-    let branches = String::from_utf8_lossy(
-        &Command::new("git")
-            .args(["branch", "--list", "cook/*"])
-            .current_dir(root)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .to_string();
+    let branches = git_stdout(root, &["branch", "--list", "cook/*"]);
     assert!(
         branches.contains("cook/main/"),
         "expected cook/main/* branch, got:\n{branches}"
@@ -670,15 +700,10 @@ fn e2e_cook_worktree_lifecycle_and_evidence_tamper_guard() {
         .map(|l| l.trim().trim_start_matches(['*', '+']).trim())
         .find(|l| l.starts_with("cook/main/"))
         .expect("cook/main/* branch present");
-    let cook_ev = String::from_utf8_lossy(
-        &Command::new("git")
-            .args(["show", &format!("{cook_branch}:.evidence/main/c1.json")])
-            .current_dir(root)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .to_string();
+    let cook_ev = git_stdout(
+        root,
+        &["show", &format!("{cook_branch}:.evidence/main/c1.json")],
+    );
     assert!(
         cook_ev.contains("\"verdict\": \"PASS\""),
         "expected ref-ok PASS verdict committed on cook branch in 1 step, got:\n{cook_ev}"
@@ -722,39 +747,43 @@ fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init", "--name", "srv-e2e", "--thread", "main", "--mode", "hybrid",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
 
     let spawn_server = |read_only: bool| -> (ChildGuard, String) {
-        let mut cmd = Command::new(bin_path());
-        cmd.arg("--root")
-            .arg(root)
-            .args(["serve", "--host", "127.0.0.1", "--port", "0"])
-            .env("HOME", root)
+        let mut cmd = ac_cmd(root);
+        cmd.args(["serve", "--host", "127.0.0.1", "--port", "0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if read_only {
             cmd.arg("--read-only");
         }
-        let mut child = cmd.spawn().expect("failed to spawn autocrank serve");
-        let stdout = child.stdout.take().unwrap();
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
+        let mut guard = ChildGuard(cmd.spawn().expect("failed to spawn autocrank serve"));
+        let stdout = guard.0.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let res = reader.read_line(&mut line).map(|_| line);
+            let _ = tx.send(res);
+        });
+        let line = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("timed out waiting for autocrank serve listening URL")
+            .expect("failed reading autocrank serve stdout");
         let addr = line
             .split("http://")
             .nth(1)
             .and_then(|s| s.split_whitespace().next())
             .expect("missing listening URL in autocrank serve stdout")
             .to_string();
-        (ChildGuard(child), addr)
+        (guard, addr)
     };
 
     // 1. LocalEdit server on ephemeral port 0 serves workbench + board + ledger + library + vendored assets,
@@ -814,12 +843,11 @@ fn e2e_agent_cli_context_link_convention_lifecycle_excerpt_and_doctor() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init", "--name", "cli-e2e", "--thread", "main", "--mode", "hybrid",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -882,9 +910,7 @@ fn e2e_agent_cli_context_link_convention_lifecycle_excerpt_and_doctor() {
         .success()
     );
 
-    let mut ex_child = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
+    let mut ex_child = ac_cmd(root)
         .args([
             "source",
             "add-excerpt",
@@ -894,7 +920,6 @@ fn e2e_agent_cli_context_link_convention_lifecycle_excerpt_and_doctor() {
             "3",
             "--stdin",
         ])
-        .env("HOME", root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1002,12 +1027,11 @@ fn e2e_cook_stagnation_circuit_breaker_stops_early() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init", "--name", "stag-e2e", "--thread", "main", "--mode", "hybrid",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -1086,13 +1110,12 @@ fn e2e_cards_shared_conventions_cross_thread_lock_and_next_frontier() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init", "--name", "dag-e2e", "--thread", "t1", "--mode", "hybrid", "--no-nix",
             "--no-git",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -1250,7 +1273,8 @@ fn e2e_cards_shared_conventions_cross_thread_lock_and_next_frontier() {
     let unlock_denied = run_ac(root, &["lock-statement", "t1", "base-lemma", "--unlock"]);
     assert!(!unlock_denied.status.success());
     assert!(
-        String::from_utf8_lossy(&unlock_denied.stderr).contains("interactive terminal"),
+        String::from_utf8_lossy(&unlock_denied.stderr)
+            .contains("without an interactive terminal (TTY)"),
         "expected human-only TTY error on unlock, got: {}",
         String::from_utf8_lossy(&unlock_denied.stderr)
     );
@@ -1258,29 +1282,15 @@ fn e2e_cards_shared_conventions_cross_thread_lock_and_next_frontier() {
     let relock_denied = run_ac(root, &["lock-statement", "t1", "base-lemma"]);
     assert!(!relock_denied.status.success());
     assert!(
-        String::from_utf8_lossy(&relock_denied.stderr).contains("interactive terminal"),
+        String::from_utf8_lossy(&relock_denied.stderr)
+            .contains("without an interactive terminal (TTY)"),
         "expected human-only TTY error on broken-lock re-lock, got: {}",
         String::from_utf8_lossy(&relock_denied.stderr)
     );
 
-    let mut cook_cmd = Command::new(bin_path());
-    for var in [
-        "CLAUDECODE",
-        "CLAUDE_CODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CODEX_CI",
-        "CODEX_SANDBOX",
-        "GEMINI_CLI",
-        "ANTIGRAVITY_AGENT",
-        "CURSOR_AGENT",
-        "OPENCODE",
-    ] {
-        cook_cmd.env_remove(var);
-    }
-    let cook_env_denied = cook_cmd
+    let cook_env_denied = ac_raw_cmd(root)
         .args(["lock-statement", "t1", "base-lemma", "--unlock"])
         .current_dir(root)
-        .env("HOME", root)
         .env("AUTOCRANK_COOK_WORKER", "1")
         .output()
         .unwrap();
@@ -1306,7 +1316,7 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init",
             "--name",
@@ -1317,7 +1327,6 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
             "hybrid",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -1336,14 +1345,11 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     let ev_path = root.join(".evidence/main/c1.json");
     assert!(!ev_path.exists());
 
-    let rc = Command::new(bin_path())
-        .args(["--root"])
-        .arg(root)
-        .args(["run-check", "main", "c1"])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "1")
-        .output()
-        .unwrap();
+    let rc = run_ac_with_env(
+        root,
+        &["run-check", "main", "c1"],
+        &[("AUTOCRANK_COOK_WORKER", "1")],
+    );
     assert!(
         rc.status.success(),
         "dry-run run-check failed: {}",
@@ -1363,10 +1369,9 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
         "AUTOCRANK_COOK_WORKER=1 run-check must NOT write .evidence/"
     );
 
-    let rrec = Command::new(bin_path())
-        .args(["--root"])
-        .arg(root)
-        .args([
+    let rrec = run_ac_with_env(
+        root,
+        &[
             "referee",
             "record",
             "main",
@@ -1375,11 +1380,9 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
             "PASS",
             "--notes",
             "self",
-        ])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "1")
-        .output()
-        .unwrap();
+        ],
+        &[("AUTOCRANK_COOK_WORKER", "1")],
+    );
     assert!(rrec.status.success());
     assert!(
         String::from_utf8_lossy(&rrec.stdout).contains("skipped `referee record`"),
@@ -1391,14 +1394,11 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
         "AUTOCRANK_COOK_WORKER=1 referee record must NOT write .evidence/"
     );
 
-    let rrun = Command::new(bin_path())
-        .args(["--root"])
-        .arg(root)
-        .args(["referee", "run", "main", "c1"])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "1")
-        .output()
-        .unwrap();
+    let rrun = run_ac_with_env(
+        root,
+        &["referee", "run", "main", "c1"],
+        &[("AUTOCRANK_COOK_WORKER", "1")],
+    );
     assert!(rrun.status.success());
     assert!(
         String::from_utf8_lossy(&rrun.stdout).contains("skipped `referee run`"),
@@ -1411,14 +1411,11 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     //     handling AND centralized blocking across sync, recursive cook, manuscript verify,
     //     lock-statement, migrate-hashes, serve, and setup-harness while keeping `sync --status`
     //     read-only access intact.
-    let rc_true = Command::new(bin_path())
-        .args(["--root"])
-        .arg(root)
-        .args(["run-check", "main", "c1"])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "true")
-        .output()
-        .unwrap();
+    let rc_true = run_ac_with_env(
+        root,
+        &["run-check", "main", "c1"],
+        &[("AUTOCRANK_COOK_WORKER", "true")],
+    );
     assert!(rc_true.status.success());
     assert!(String::from_utf8_lossy(&rc_true.stdout).contains("dry-run"));
     assert!(
@@ -1426,10 +1423,9 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
         "AUTOCRANK_COOK_WORKER=true run-check must NOT write .evidence/"
     );
 
-    let rrec_true = Command::new(bin_path())
-        .args(["--root"])
-        .arg(root)
-        .args([
+    let rrec_true = run_ac_with_env(
+        root,
+        &[
             "referee",
             "record",
             "main",
@@ -1438,35 +1434,27 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
             "PASS",
             "--notes",
             "self",
-        ])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "true")
-        .output()
-        .unwrap();
+        ],
+        &[("AUTOCRANK_COOK_WORKER", "true")],
+    );
     assert!(rrec_true.status.success());
     assert!(String::from_utf8_lossy(&rrec_true.stdout).contains("skipped `referee record`"));
     assert!(!ev_path.exists());
 
-    let rrun_true = Command::new(bin_path())
-        .args(["--root"])
-        .arg(root)
-        .args(["referee", "run", "main", "c1"])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "true")
-        .output()
-        .unwrap();
+    let rrun_true = run_ac_with_env(
+        root,
+        &["referee", "run", "main", "c1"],
+        &[("AUTOCRANK_COOK_WORKER", "true")],
+    );
     assert!(rrun_true.status.success());
     assert!(String::from_utf8_lossy(&rrun_true.stdout).contains("skipped `referee run`"));
     assert!(!ev_path.exists());
 
-    let sync_status_ok = Command::new(bin_path())
-        .args(["--root"])
-        .arg(root)
-        .args(["sync", "--status"])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "true")
-        .output()
-        .unwrap();
+    let sync_status_ok = run_ac_with_env(
+        root,
+        &["sync", "--status"],
+        &[("AUTOCRANK_COOK_WORKER", "true")],
+    );
     assert!(
         sync_status_ok.status.success(),
         "read-only `sync --status` must stay allowed in worker mode: {}",
@@ -1484,14 +1472,7 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
             &["serve", "--port", "0"][..],
             &["setup-harness"][..],
         ] {
-            let out = Command::new(bin_path())
-                .args(["--root"])
-                .arg(root)
-                .args(blocked_args)
-                .env("HOME", root)
-                .env("AUTOCRANK_COOK_WORKER", env_val)
-                .output()
-                .unwrap();
+            let out = run_ac_with_env(root, blocked_args, &[("AUTOCRANK_COOK_WORKER", env_val)]);
             assert!(
                 !out.status.success(),
                 "expected {blocked_args:?} to fail under AUTOCRANK_COOK_WORKER={env_val}"
@@ -1577,26 +1558,14 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     );
 
     // Confirm `rewrite.py` was NEVER committed on the cook branch
-    let branch_name = String::from_utf8_lossy(
-        &Command::new("git")
-            .args(["branch", "--list", "cook/*", "--format=%(refname:short)"])
-            .current_dir(root)
-            .output()
-            .unwrap()
-            .stdout,
+    let branch_name = git_stdout(
+        root,
+        &["branch", "--list", "cook/*", "--format=%(refname:short)"],
     )
     .trim()
     .to_string();
     assert!(!branch_name.is_empty(), "expected a cook/* branch");
-    let tree_files = String::from_utf8_lossy(
-        &Command::new("git")
-            .args(["ls-tree", "-r", "--name-only", &branch_name])
-            .current_dir(root)
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .to_string();
+    let tree_files = git_stdout(root, &["ls-tree", "-r", "--name-only", &branch_name]);
     assert!(
         !tree_files.contains("rewrite.py"),
         "rewrite.py must never appear in cook branch tree:\n{tree_files}"
@@ -1646,9 +1615,7 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
     let shim_log = root.join("shim.log");
 
     // 1. Run `autocrank referee run` via `claude-code` demo shim
-    let claude_out = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
+    let claude_out = ac_cmd(root)
         .args([
             "referee",
             "run",
@@ -1661,8 +1628,6 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
             "--effort",
             "high",
         ])
-        .env("HOME", root)
-        .env("XDG_CONFIG_HOME", root.join(".xdg"))
         .env("PATH", &shim_path)
         .env("AUTOCRANK_SHIM_LOG", &shim_log)
         .env_remove("ANTHROPIC_API_KEY")
@@ -1682,9 +1647,7 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
     );
 
     // 2. Run `autocrank referee run` via `agy-cli` demo shim with baked-effort model slug
-    let agy_out = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
+    let agy_out = ac_cmd(root)
         .args([
             "referee",
             "run",
@@ -1697,8 +1660,6 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
             "--effort",
             "high",
         ])
-        .env("HOME", root)
-        .env("XDG_CONFIG_HOME", root.join(".xdg"))
         .env("PATH", &shim_path)
         .env("AUTOCRANK_SHIM_LOG", &shim_log)
         .env_remove("ANTHROPIC_API_KEY")
@@ -1753,9 +1714,7 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
     run_git(root, &["config", "user.email", "demo@example.com"]);
     run_git(root, &["add", "-A"]);
     run_git(root, &["commit", "-m", "add demo claims"]);
-    let cook_blocked = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
+    let cook_blocked = ac_cmd(root)
         .args([
             "cook",
             "--thread",
@@ -1769,8 +1728,6 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
             "--referee-driver",
             "agy-cli",
         ])
-        .env("HOME", root)
-        .env("XDG_CONFIG_HOME", root.join(".xdg"))
         .env("PATH", &shim_path)
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("AUTOCRANK_SHIM_SCENARIO")
@@ -1792,9 +1749,7 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
     );
 
     let log_len_before_cook = fs::read_to_string(&shim_log).unwrap().len();
-    let cook_allowed = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
+    let cook_allowed = ac_cmd(root)
         .args([
             "cook",
             "--thread",
@@ -1809,8 +1764,6 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
             "agy-cli",
             "--allow-unattended",
         ])
-        .env("HOME", root)
-        .env("XDG_CONFIG_HOME", root.join(".xdg"))
         .env("PATH", &shim_path)
         .env("AUTOCRANK_SHIM_LOG", &shim_log)
         .env_remove("ANTHROPIC_API_KEY")
@@ -1847,7 +1800,7 @@ fn e2e_audit_dossier_markdown_json_and_strict_gates() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init",
             "--name",
@@ -1858,7 +1811,6 @@ fn e2e_audit_dossier_markdown_json_and_strict_gates() {
             "hybrid",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -1937,7 +1889,7 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init",
             "--name",
@@ -1948,7 +1900,6 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
             "hybrid",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -2010,9 +1961,7 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
     );
     let sid = "sample-paper".to_string();
 
-    let mut ex_ctx = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
+    let mut ex_ctx = ac_cmd(root)
         .args([
             "source",
             "add-excerpt",
@@ -2022,7 +1971,6 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
             "1",
             "--stdin",
         ])
-        .env("HOME", root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2038,9 +1986,7 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
     assert!(ex_ctx.wait_with_output().unwrap().status.success());
 
     let ctx_ref = format!("{sid}#setup-definition");
-    let mut ex_main = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
+    let mut ex_main = ac_cmd(root)
         .args([
             "source",
             "add-excerpt",
@@ -2054,7 +2000,6 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
             "g-group",
             "--stdin",
         ])
-        .env("HOME", root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2071,10 +2016,9 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
     let main_ref = format!("{sid}#main-lemma");
 
     // 1. `card from-excerpt --lock` is blocked under AUTOCRANK_COOK_WORKER=1
-    let cook_lock = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args([
+    let cook_lock = run_ac_with_env(
+        root,
+        &[
             "card",
             "from-excerpt",
             "main",
@@ -2082,11 +2026,9 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
             "--slug",
             "audit-blocked",
             "--lock",
-        ])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "1")
-        .output()
-        .unwrap();
+        ],
+        &[("AUTOCRANK_COOK_WORKER", "1")],
+    );
     assert!(!cook_lock.status.success());
     assert!(
         String::from_utf8_lossy(&cook_lock.stderr).contains("AUTOCRANK_COOK_WORKER"),
@@ -2186,16 +2128,42 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
         "audit-main must NOT show [suspect source] from its own audited_excerpt:\n{next_out}"
     );
 
-    // 4. `card set-kind`: locked card fails; Definition -> Claim promotion succeeds even with CLAUDECODE=1;
-    //    Claim -> Definition fails under CLAUDECODE=1 and non-TTY; ALL set-kind fails under AUTOCRANK_COOK_WORKER=1.
+    // 4. `card set-kind`: Claim -> Definition fails non-TTY; locked Definition -> Claim hits the
+    //    statement-lock guard directly; unlocked Definition -> Claim succeeds even with CLAUDECODE=1;
+    //    Claim -> Definition fails under CLAUDECODE=1; ALL set-kind fails under AUTOCRANK_COOK_WORKER=1.
+    let non_tty_downgrade = run_ac(
+        root,
+        &["card", "set-kind", "main", "audit-main", "definition"],
+    );
+    assert!(!non_tty_downgrade.status.success());
     assert!(
-        !run_ac(
+        String::from_utf8_lossy(&non_tty_downgrade.stderr)
+            .contains("without an interactive terminal (TTY)"),
+        "expected non-TTY human-gate rejection on Claim -> Definition downgrade, got: {}",
+        String::from_utf8_lossy(&non_tty_downgrade.stderr)
+    );
+
+    assert!(
+        run_ac(
             root,
-            &["card", "set-kind", "main", "audit-main", "definition"]
+            &["new-card", "main", "Locked Def", "--kind", "definition"]
         )
         .status
         .success()
     );
+    assert!(
+        run_ac(root, &["lock-statement", "main", "locked-def"])
+            .status
+            .success()
+    );
+    let locked_promote = run_ac(root, &["card", "set-kind", "main", "locked-def", "claim"]);
+    assert!(!locked_promote.status.success());
+    assert!(
+        String::from_utf8_lossy(&locked_promote.stderr).contains("locked statement"),
+        "expected statement-lock rejection on locked Definition -> Claim promotion, got: {}",
+        String::from_utf8_lossy(&locked_promote.stderr)
+    );
+
     assert!(
         run_ac(
             root,
@@ -2204,24 +2172,18 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
         .status
         .success()
     );
-    let cook_promote = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(["card", "set-kind", "main", "promotable-def", "claim"])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "1")
-        .output()
-        .unwrap();
+    let cook_promote = run_ac_with_env(
+        root,
+        &["card", "set-kind", "main", "promotable-def", "claim"],
+        &[("AUTOCRANK_COOK_WORKER", "1")],
+    );
     assert!(!cook_promote.status.success());
 
-    let agent_promote = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(["card", "set-kind", "main", "promotable-def", "claim"])
-        .env("HOME", root)
-        .env("CLAUDECODE", "1")
-        .output()
-        .unwrap();
+    let agent_promote = run_ac_with_env(
+        root,
+        &["card", "set-kind", "main", "promotable-def", "claim"],
+        &[("CLAUDECODE", "1")],
+    );
     assert!(
         agent_promote.status.success(),
         "Definition -> Claim promotion should succeed even under CLAUDECODE=1:\n{}",
@@ -2233,14 +2195,11 @@ fn e2e_card_set_kind_and_from_excerpt_workflow() {
     assert!(promoted_raw.contains("## Statement"));
     assert!(promoted_raw.contains("## Proof"));
 
-    let agent_downgrade = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(["card", "set-kind", "main", "promotable-def", "definition"])
-        .env("HOME", root)
-        .env("CLAUDECODE", "1")
-        .output()
-        .unwrap();
+    let agent_downgrade = run_ac_with_env(
+        root,
+        &["card", "set-kind", "main", "promotable-def", "definition"],
+        &[("CLAUDECODE", "1")],
+    );
     assert!(!agent_downgrade.status.success());
     assert!(
         String::from_utf8_lossy(&agent_downgrade.stderr).contains("CLAUDECODE"),
@@ -2253,12 +2212,11 @@ fn e2e_blind_statement_fidelity_cli_and_audit_workflow() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init", "--name", "fid-e2e", "--thread", "main", "--mode", "hybrid",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -2306,14 +2264,11 @@ fn e2e_blind_statement_fidelity_cli_and_audit_workflow() {
     assert!(!prompt_txt.contains("SECRET_NOTES_TEXT"));
 
     // 2. `referee fidelity` is blocked inside AUTOCRANK_COOK_WORKER=1
-    let worker_blocked = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(["referee", "fidelity", "main", "c1"])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "1")
-        .output()
-        .unwrap();
+    let worker_blocked = run_ac_with_env(
+        root,
+        &["referee", "fidelity", "main", "c1"],
+        &[("AUTOCRANK_COOK_WORKER", "1")],
+    );
     assert!(!worker_blocked.status.success());
     assert!(String::from_utf8_lossy(&worker_blocked.stderr).contains("AUTOCRANK_COOK_WORKER"));
 
@@ -2334,14 +2289,10 @@ fn e2e_blind_statement_fidelity_cli_and_audit_workflow() {
     )
     .unwrap();
 
-    let fid_run = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(["referee", "fidelity", "main", "c1", "--driver", "fid-stub"])
-        .env("HOME", root)
-        .env("XDG_CONFIG_HOME", root.join(".xdg"))
-        .output()
-        .unwrap();
+    let fid_run = run_ac(
+        root,
+        &["referee", "fidelity", "main", "c1", "--driver", "fid-stub"],
+    );
     assert!(
         fid_run.status.success(),
         "referee fidelity failed:\nstdout:\n{}\nstderr:\n{}",
@@ -2370,7 +2321,7 @@ fn e2e_lifecycle_guard_and_from_excerpt_citer_rewire_cli() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init",
             "--name",
@@ -2383,7 +2334,6 @@ fn e2e_lifecycle_guard_and_from_excerpt_citer_rewire_cli() {
             "--no-git",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -2425,14 +2375,11 @@ fn e2e_lifecycle_guard_and_from_excerpt_citer_rewire_cli() {
     .unwrap();
 
     // 1. AUTOCRANK_COOK_WORKER=1 blocks `card set-lifecycle`.
-    let blocked = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(["card", "set-lifecycle", "main", "base", "parked"])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "1")
-        .output()
-        .unwrap();
+    let blocked = run_ac_with_env(
+        root,
+        &["card", "set-lifecycle", "main", "base", "parked"],
+        &[("AUTOCRANK_COOK_WORKER", "1")],
+    );
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("AUTOCRANK_COOK_WORKER"));
 
@@ -2516,7 +2463,7 @@ fn e2e_non_arxiv_library_sources_transcript_and_locators() {
     let dir = tempdir().unwrap();
     let root = dir.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init",
             "--name",
@@ -2527,7 +2474,6 @@ fn e2e_non_arxiv_library_sources_transcript_and_locators() {
             "informal",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -2649,9 +2595,7 @@ fn e2e_non_arxiv_library_sources_transcript_and_locators() {
     );
 
     // 7. Add excerpt with arbitrary `--locator`
-    let mut ex_child = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
+    let mut ex_child = ac_cmd(root)
         .args([
             "source",
             "add-excerpt",
@@ -2661,7 +2605,6 @@ fn e2e_non_arxiv_library_sources_transcript_and_locators() {
             "§II.5, p. 112",
             "--stdin",
         ])
-        .env("HOME", root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2696,13 +2639,12 @@ fn e2e_non_arxiv_library_sources_transcript_and_locators() {
 fn e2e_next_for_cone_priority_and_source_edit_cli() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init", "--name", "e2e-cone", "--thread", "main", "--mode", "informal", "--no-nix",
             "--no-git",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(
@@ -2759,14 +2701,11 @@ fn e2e_next_for_cone_priority_and_source_edit_cli() {
         "set-priority failed:\n{}",
         String::from_utf8_lossy(&sp.stderr)
     );
-    let sp_worker = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(["card", "set-priority", "t2", "goal", "low"])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "1")
-        .output()
-        .unwrap();
+    let sp_worker = run_ac_with_env(
+        root,
+        &["card", "set-priority", "t2", "goal", "low"],
+        &[("AUTOCRANK_COOK_WORKER", "1")],
+    );
     assert!(
         !sp_worker.status.success(),
         "cook worker must not run card set-priority"
@@ -2855,14 +2794,11 @@ fn e2e_next_for_cone_priority_and_source_edit_cli() {
     );
 
     // Cook worker refused on `source edit` and `source attach-transcript`
-    let ed_worker = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args(["source", "edit", "hartshorne", "--note", "blocked"])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "1")
-        .output()
-        .unwrap();
+    let ed_worker = run_ac_with_env(
+        root,
+        &["source", "edit", "hartshorne", "--note", "blocked"],
+        &[("AUTOCRANK_COOK_WORKER", "1")],
+    );
     assert!(
         !ed_worker.status.success(),
         "cook worker must not run source edit"
@@ -2870,19 +2806,16 @@ fn e2e_next_for_cone_priority_and_source_edit_cli() {
 
     let tr_tmp = root.join("tr_tmp.md");
     fs::write(&tr_tmp, "# Transcript\n").unwrap();
-    let att_worker = Command::new(bin_path())
-        .arg("--root")
-        .arg(root)
-        .args([
+    let att_worker = run_ac_with_env(
+        root,
+        &[
             "source",
             "attach-transcript",
             "hartshorne",
             tr_tmp.to_str().unwrap(),
-        ])
-        .env("HOME", root)
-        .env("AUTOCRANK_COOK_WORKER", "1")
-        .output()
-        .unwrap();
+        ],
+        &[("AUTOCRANK_COOK_WORKER", "1")],
+    );
     assert!(
         !att_worker.status.success(),
         "cook worker must not run source attach-transcript"
@@ -2926,7 +2859,7 @@ fn e2e_cli_unknown_filters_dedup_check_errors_bib_transcript_and_fetch_exit() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
 
-    let init = Command::new(bin_path())
+    let init = ac_raw_cmd(root)
         .args([
             "init",
             "--name",
@@ -2939,7 +2872,6 @@ fn e2e_cli_unknown_filters_dedup_check_errors_bib_transcript_and_fetch_exit() {
             "--no-git",
         ])
         .arg(root)
-        .env("HOME", root)
         .output()
         .unwrap();
     assert!(

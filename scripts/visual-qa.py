@@ -76,6 +76,20 @@ class SimpleCDPClient:
 
         self._next_id = 1
         self.events: list[dict[str, Any]] = []
+        self.req_urls: dict[str, str] = {}
+
+    def _record_event(self, msg: dict[str, Any]) -> None:
+        if msg.get("method") == "Network.requestWillBeSent":
+            params = msg.get("params", {})
+            req_id = params.get("requestId")
+            url = params.get("request", {}).get("url", "")
+            if req_id and url:
+                self.req_urls[req_id] = url
+        self.events.append(msg)
+
+    def clear_events(self) -> None:
+        self.events.clear()
+        self.req_urls.clear()
 
     def _recv_exact(self, n: int) -> bytes:
         out = bytearray()
@@ -145,7 +159,7 @@ class SimpleCDPClient:
                 if "error" in msg:
                     raise RuntimeError(f"CDP {method} error: {msg['error']}")
                 return msg.get("result", {})
-            self.events.append(msg)
+            self._record_event(msg)
 
     def drain_events(self, wait_s: float = 0.02) -> list[dict[str, Any]]:
         end = time.monotonic() + wait_s
@@ -157,7 +171,7 @@ class SimpleCDPClient:
             self.sock.settimeout(min(rem, 0.02))
             try:
                 raw = self._recv_message()
-                self.events.append(json.loads(raw))
+                self._record_event(json.loads(raw))
             except socket.timeout:
                 break
         self.sock.settimeout(orig_timeout)
@@ -179,7 +193,7 @@ class SimpleCDPClient:
                 try:
                     raw = self._recv_message()
                     msg = json.loads(raw)
-                    self.events.append(msg)
+                    self._record_event(msg)
                     if msg.get("method") == method_name:
                         found = True
                         break
@@ -405,25 +419,87 @@ def parse_viewports(raw: str | None, fast: bool, include_narrow: bool) -> list[t
     return vps
 
 
-def wait_raf_settled(cdp: SimpleCDPClient, frames: int = 2) -> None:
-    cdp.call(
+class JSEvalError(RuntimeError):
+    """Raised when CDP Runtime.evaluate returns exceptionDetails."""
+
+
+def format_exception_details(details: dict[str, Any]) -> str:
+    text = details.get("text") or "JS exception"
+    exc_desc = details.get("exception", {}).get("description")
+    if exc_desc:
+        first_line = str(exc_desc).splitlines()[0]
+        if first_line and first_line not in text:
+            return f"{text}: {first_line}"
+    return str(text)
+
+
+def eval_js(
+    cdp: SimpleCDPClient,
+    expression: str,
+    *,
+    return_by_value: bool = True,
+    await_promise: bool = False,
+) -> Any:
+    res = cdp.call(
         "Runtime.evaluate",
         {
-            "expression": (
-                f"new Promise(resolve => {{"
-                f"  let left = {frames};"
-                f"  const step = () => (--left <= 0 ? resolve(true) : requestAnimationFrame(step));"
-                f"  requestAnimationFrame(step);"
-                f"}})"
-            ),
-            "awaitPromise": True,
-            "returnByValue": True,
+            "expression": expression,
+            "returnByValue": return_by_value,
+            "awaitPromise": await_promise,
         },
+    )
+    if "exceptionDetails" in res:
+        raise JSEvalError(format_exception_details(res["exceptionDetails"]))
+    return res.get("result", {}).get("value")
+
+
+def drain_cdp_errors(
+    cdp: SimpleCDPClient,
+    base_url: str,
+    wait_s: float = 0.02,
+) -> tuple[list[str], list[str]]:
+    events = cdp.drain_events(wait_s)
+    net_errors: list[str] = []
+    js_errors: list[str] = []
+    for ev in events:
+        method = ev.get("method")
+        params = ev.get("params", {})
+        if method == "Network.responseReceived":
+            resp = params.get("response", {})
+            st = resp.get("status", 0)
+            u = resp.get("url", "")
+            if st >= 400 and u.startswith(base_url):
+                net_errors.append(f"HTTP {st} {u}")
+        elif method == "Network.loadingFailed":
+            if params.get("canceled") is True:
+                continue
+            req_id = params.get("requestId", "")
+            u = cdp.req_urls.get(req_id, "")
+            if u.startswith(base_url):
+                err_txt = params.get("errorText") or "loadingFailed"
+                net_errors.append(f"Network {err_txt} {u}")
+        elif method == "Runtime.exceptionThrown":
+            js_errors.append(format_exception_details(params.get("exceptionDetails", {})))
+    return net_errors, js_errors
+
+
+def wait_raf_settled(cdp: SimpleCDPClient, frames: int = 2) -> None:
+    eval_js(
+        cdp,
+        (
+            f"new Promise(resolve => {{"
+            f"  let left = {frames};"
+            f"  const step = () => (--left <= 0 ? resolve(true) : requestAnimationFrame(step));"
+            f"  requestAnimationFrame(step);"
+            f"}})"
+        ),
+        return_by_value=True,
+        await_promise=True,
     )
 
 
 def navigate_and_wait(cdp: SimpleCDPClient, url: str, timeout: float = 5.0) -> bool:
-    cdp.events.clear()
+    cdp.clear_events()
     cdp.call("Page.navigate", {"url": url})
     loaded = cdp.wait_for_event("Page.loadEventFired", timeout=timeout)
     wait_raf_settled(cdp, frames=2)
@@ -433,15 +509,98 @@ def navigate_and_wait(cdp: SimpleCDPClient, url: str, timeout: float = 5.0) -> b
 def wait_until(cdp: SimpleCDPClient, js_expr: str, timeout: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        res = cdp.call(
-            "Runtime.evaluate",
-            {"expression": f"Boolean({js_expr})", "returnByValue": True},
-        )
-        if res.get("result", {}).get("value") is True:
+        val = eval_js(cdp, f"Boolean({js_expr})", return_by_value=True)
+        if val is True:
             wait_raf_settled(cdp, frames=1)
             return True
         time.sleep(0.025)
     return False
+
+
+def verify_view(
+    cdp: SimpleCDPClient,
+    base_url: str,
+    url_path: str,
+    *,
+    after_js: str | None = None,
+    ready_js: str | None = None,
+    expect_navigation: bool = False,
+    load_timeout: float = 5.0,
+    ready_timeout: float = 5.0,
+    extra_wait_s: float = 0.0,
+    drain_wait_s: float = 0.02,
+) -> tuple[dict[str, Any], list[str]]:
+    """Navigate to `url_path`, run optional `after_js`/`ready_js`, measure geometry, and drain errors."""
+    loaded = navigate_and_wait(cdp, f"{base_url}{url_path}", timeout=load_timeout)
+    ready_ok = True
+    eval_errors: list[str] = []
+    if after_js:
+        if expect_navigation:
+            # Wait for the post-action navigation load event before polling `ready_js`.
+            cdp.events.clear()
+        try:
+            eval_js(cdp, after_js, return_by_value=False)
+            if expect_navigation:
+                nav_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=load_timeout)
+                if not nav_loaded:
+                    eval_errors.append("post-action Page.loadEventFired timed out")
+                wait_raf_settled(cdp, frames=2)
+            if ready_js:
+                ready_ok = wait_until(cdp, ready_js, timeout=ready_timeout)
+            else:
+                wait_raf_settled(cdp, frames=2)
+        except JSEvalError as exc:
+            eval_errors.append(f"after_js/ready_js {exc}")
+
+    if extra_wait_s > 0:
+        time.sleep(extra_wait_s)
+        wait_raf_settled(cdp, frames=2)
+
+    geom: dict[str, Any] = {}
+    try:
+        raw_geom = eval_js(cdp, GEOMETRY_JS, return_by_value=True)
+        if isinstance(raw_geom, dict):
+            geom = raw_geom
+        else:
+            eval_errors.append(f"GEOMETRY_JS returned non-dict: {raw_geom!r}")
+    except JSEvalError as exc:
+        eval_errors.append(f"GEOMETRY_JS {exc}")
+
+    net_errors, js_errors = drain_cdp_errors(cdp, base_url, wait_s=drain_wait_s)
+
+    page_fail: list[str] = []
+    if not loaded:
+        page_fail.append("Page.loadEventFired timed out")
+    if not ready_ok:
+        page_fail.append("ready condition timed out")
+    page_fail.extend(eval_errors)
+    if geom.get("vw") is None or geom.get("vh") is None:
+        page_fail.append(f"GEOMETRY_JS missing viewport dimensions: {geom!r}")
+    if geom.get("pageOverflow"):
+        page_fail.append(f"page overflow scrollWidth={geom.get('sw')} > vw={geom.get('vw')}")
+    if geom.get("verticalOverflow"):
+        page_fail.append(f"vertical viewport leak scrollHeight={geom.get('sh')} > vh={geom.get('vh')}")
+    if geom.get("navOverflow"):
+        page_fail.append("topbar nav has horizontal overflow/scrollbar")
+    if geom.get("inspWrapped"):
+        page_fail.append("Crank Board inspector actions wrapped or clipped")
+    if geom.get("centerWidth") is not None and geom["centerWidth"] < 300:
+        page_fail.append(f".center-pane collapsed to {geom['centerWidth']}px")
+    if geom.get("containerOverflows"):
+        page_fail.append(f"container escape: {geom['containerOverflows']}")
+    if geom.get("heightDrifts"):
+        page_fail.append(f"control height drift: {geom['heightDrifts']}")
+    if geom.get("cardDrifts"):
+        page_fail.append(f"side card height drift: {geom['cardDrifts']}")
+    if geom.get("slotWraps", 0) > 0:
+        page_fail.append(f"slot header/footer wrapped ({geom['slotWraps']})")
+    if geom.get("katexErrors"):
+        page_fail.append(f"katex errors: {geom['katexErrors']}")
+    if net_errors:
+        page_fail.append(f"network errors: {net_errors}")
+    if js_errors:
+        page_fail.append(f"js errors: {js_errors}")
+    return geom, page_fail
 
 
 def build_isolated_env(repo_root: Path, tmp_dir: Path) -> dict[str, str]:
@@ -510,23 +669,26 @@ def main() -> int:
     parser.add_argument("--list-views", action="store_true", help="Print available view names and viewport presets, then exit")
     args = parser.parse_args()
 
+    # Note: Card/dead-end/excerpt previews render `.cb-preview-math-col.prose`, whereas
+    # collapsed paper-stack previews (`render_source_preview_drawer`) render `.cb-stack-prev-list`
+    # without `.prose` (wait on `#cb-preview-drawer.is-open .cb-stack-prev-list` if ever tested).
     all_checks: list[tuple[str, str, str | None, str | None]] = [
         ("workbench", "/t/spectral-gap/c/mixing-time-corollary", None, None),
         ("workbench-abstain", "/t/spectral-gap/c/small-prime-constant", None, None),
         ("workbench-audited", "/t/spectral-gap/c/flattening-lemma", None, None),
         ("workbench-stale", "/t/spectral-gap/c/quasirandom-multiplicity", None, None),
-        ("workbench-lean", "/t/spectral-gap/c/quasirandom-multiplicity", "document.querySelector('[data-mode-btn=\"lean\"]')?.click()", "document.getElementById('split-ws')?.getAttribute('data-view-mode') === 'lean'"),
+        ("workbench-lean", "/t/spectral-gap/c/quasirandom-multiplicity", "document.querySelector('[data-mode-btn=\"lean\"]').click()", "document.getElementById('split-ws').getAttribute('data-view-mode') === 'lean'"),
         ("workbench-frontier", "/t/spectral-gap?filter=frontier", None, None),
         ("workbench-dead-end", "/t/spectral-gap/c/dead-naive-girth-trace", None, None),
         ("graph", "/t/spectral-gap/graph", None, None),
-        ("graph-sources", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn')?.click(); document.getElementById('cb-zoom-fit')?.click()", None),
-        ("graph-sources-unfolded", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn')?.click(); document.querySelector('[data-toggle-stack]')?.click(); document.getElementById('cb-zoom-fit')?.click()", None),
-        ("graph-dead-ends", "/t/spectral-gap/graph", "document.getElementById('cb-dead-btn')?.click(); document.querySelector('.cb-dead-skirt-btn')?.click()", "document.querySelector('.cb-dead-pop .cb-dead-row')"),
-        ("graph-dead-preview", "/t/spectral-gap/graph", "document.getElementById('cb-dead-btn')?.click(); document.querySelector('.cb-dead-skirt-btn')?.click(); document.querySelector('.cb-dead-pop .cb-dead-row')?.click()", "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col')"),
-        ("graph-pinned", "/t/spectral-gap/graph", "document.getElementById('cb-preview-btn')?.click(); document.querySelector('.cb-node[data-role=\"card\"] .cb-card-title')?.click()", None),
-        ("graph-preview-drawer", "/t/spectral-gap/graph", "document.querySelector('.cb-node[data-role=\"card\"] .cb-card-title')?.click()", "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col')"),
-        ("graph-signoff-modal", "/t/spectral-gap/graph", "document.getElementById('cb-signoff-btn')?.click()", "document.querySelector('#cb-signoff-modal[open] .cb-modal-row') || (document.querySelector('#cb-signoff-modal[open] .cb-modal-empty') && !(document.getElementById('cb-modal-body')?.textContent || '').includes('Loading'))"),
-        ("graph-swarm-modal", "/t/spectral-gap/graph", "document.getElementById('cb-swarm-btn')?.click()", "document.querySelector('#cb-swarm-modal[open]') && !(document.getElementById('cb-swarm-preflight-status')?.textContent || '').includes('Checking')"),
+        ("graph-sources", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn').click(); document.getElementById('cb-zoom-fit').click()", "document.getElementById('cb-sources-btn').classList.contains('is-on')"),
+        ("graph-sources-unfolded", "/t/spectral-gap/graph", "document.getElementById('cb-sources-btn').click(); document.querySelector('[data-toggle-stack]').click(); document.getElementById('cb-zoom-fit').click()", "document.querySelector('.cb-src-group-frame') !== null"),
+        ("graph-dead-ends", "/t/spectral-gap/graph", "document.getElementById('cb-dead-btn').click(); document.querySelector('.cb-dead-skirt-btn').click()", "document.querySelector('.cb-dead-pop .cb-dead-row') !== null"),
+        ("graph-dead-preview", "/t/spectral-gap/graph", "document.getElementById('cb-dead-btn').click(); document.querySelector('.cb-dead-skirt-btn').click(); document.querySelector('.cb-dead-pop .cb-dead-row').click()", "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col.prose') !== null"),
+        ("graph-pinned", "/t/spectral-gap/graph", "document.getElementById('cb-preview-btn').click(); document.querySelector('.cb-node[data-role=\"card\"] .cb-card-title').click()", "document.querySelector('.cb-node.is-selected') !== null && !document.getElementById('cb-preview-drawer').classList.contains('is-open')"),
+        ("graph-preview-drawer", "/t/spectral-gap/graph", "document.querySelector('.cb-node[data-role=\"card\"] .cb-card-title').click()", "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col.prose') !== null"),
+        ("graph-signoff-modal", "/t/spectral-gap/graph", "document.getElementById('cb-signoff-btn').click()", "document.querySelector('#cb-signoff-modal[open] .cb-modal-row') || (document.querySelector('#cb-signoff-modal[open] .cb-modal-empty') && !(document.getElementById('cb-modal-body')?.textContent || '').includes('Loading'))"),
+        ("graph-swarm-modal", "/t/spectral-gap/graph", "document.getElementById('cb-swarm-btn').click()", "document.querySelector('#cb-swarm-modal[open]') && !(document.getElementById('cb-swarm-preflight-status')?.textContent || '').includes('Checking')"),
         ("graph-all", "/graph", None, None),
         ("notes-tex", "/t/spectral-gap/notes?file=spectral-gap-draft.tex", None, None),
         ("library-excerpt", "/library/bourgain-gamburd-2008/e/prop-4-1-trace", None, None),
@@ -535,8 +697,10 @@ def main() -> int:
         ("stats", "/stats?t=spectral-gap&scope=all", None, None),
         ("stats-detailed", "/stats?t=spectral-gap&scope=all&detail=full", None, None),
         ("settings", "/settings?t=spectral-gap&section=local", None, None),
-        ("settings-custom-hex", "/settings?t=spectral-gap&section=local", "document.querySelector('input[name=\"theme\"][value=\"custom\"]')?.click(); document.getElementById('custom-theme-panel')?.scrollIntoView({block:'center'})", None),
+        ("settings-custom-hex", "/settings?t=spectral-gap&section=local", "document.querySelector('input[name=\"theme\"][value=\"custom\"]').click(); document.getElementById('settings-custom-theme').scrollIntoView({block:'center'})", "(() => { const el = document.getElementById('settings-custom-theme'); return !!el && getComputedStyle(el).display !== 'none'; })()"),
         ("settings-workspace", "/settings?t=spectral-gap&section=workspace", None, None),
+        ("settings-env", "/settings?t=spectral-gap&section=env", None, None),
+        ("sync", "/sync?t=spectral-gap", None, None),
     ]
 
     if args.list_views:
@@ -631,15 +795,17 @@ def main() -> int:
             "workbench-stale",
             "workbench-lean",
             "workbench-frontier",
+            "workbench-dead-end",
             "graph",
             "graph-sources",
             "graph-sources-unfolded",
+            "graph-dead-ends",
+            "graph-dead-preview",
             "graph-pinned",
             "graph-preview-drawer",
             "graph-signoff-modal",
             "graph-swarm-modal",
             "graph-all",
-            "routes-popover",
             "notes-tex",
             "library-excerpt",
             "library-verified",
@@ -649,6 +815,8 @@ def main() -> int:
             "settings",
             "settings-custom-hex",
             "settings-workspace",
+            "settings-env",
+            "sync",
         }
 
         for theme in themes:
@@ -662,68 +830,15 @@ def main() -> int:
                     {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False},
                 )
                 for name, path, after_js, ready_js in checks:
-                    loaded = navigate_and_wait(cdp, f"{base_url}{path}")
-                    ready_ok = True
-                    if after_js:
-                        cdp.call("Runtime.evaluate", {"expression": after_js})
-                        if ready_js:
-                            ready_ok = wait_until(cdp, ready_js, timeout=5.0)
-                        else:
-                            wait_raf_settled(cdp, frames=2)
-                    events = cdp.drain_events(0.02)
-
-                    net_errors = []
-                    js_errors = []
-                    for ev in events:
-                        method = ev.get("method")
-                        params = ev.get("params", {})
-                        if method == "Network.responseReceived":
-                            resp = params.get("response", {})
-                            st = resp.get("status", 0)
-                            u = resp.get("url", "")
-                            if st >= 400 and u.startswith(base_url):
-                                net_errors.append(f"HTTP {st} {u}")
-                        elif method == "Runtime.exceptionThrown":
-                            desc = params.get("exceptionDetails", {}).get("text", "JS exception")
-                            js_errors.append(desc)
-
-                    eval_res = cdp.call(
-                        "Runtime.evaluate",
-                        {"expression": GEOMETRY_JS, "returnByValue": True},
+                    geom, page_fail = verify_view(
+                        cdp,
+                        base_url,
+                        path,
+                        after_js=after_js,
+                        ready_js=ready_js,
                     )
-                    geom = eval_res.get("result", {}).get("value", {})
 
                     tag = f"{name}-{vp_name}-{theme}"
-                    page_fail = []
-                    if not loaded:
-                        page_fail.append("Page.loadEventFired timed out")
-                    if not ready_ok:
-                        page_fail.append("ready condition timed out")
-                    if geom.get("pageOverflow"):
-                        page_fail.append(f"page overflow scrollWidth={geom.get('sw')} > vw={geom.get('vw')}")
-                    if geom.get("verticalOverflow"):
-                        page_fail.append(f"vertical viewport leak scrollHeight={geom.get('sh')} > vh={geom.get('vh')}")
-                    if geom.get("navOverflow"):
-                        page_fail.append("topbar nav has horizontal overflow/scrollbar")
-                    if geom.get("inspWrapped"):
-                        page_fail.append("Crank Board inspector actions wrapped or clipped")
-                    if geom.get("centerWidth") is not None and geom["centerWidth"] < 300:
-                        page_fail.append(f".center-pane collapsed to {geom['centerWidth']}px")
-                    if geom.get("containerOverflows"):
-                        page_fail.append(f"container escape: {geom['containerOverflows']}")
-                    if geom.get("heightDrifts"):
-                        page_fail.append(f"control height drift: {geom['heightDrifts']}")
-                    if geom.get("cardDrifts"):
-                        page_fail.append(f"side card height drift: {geom['cardDrifts']}")
-                    if geom.get("slotWraps", 0) > 0:
-                        page_fail.append(f"slot header/footer wrapped ({geom['slotWraps']})")
-                    if geom.get("katexErrors"):
-                        page_fail.append(f"katex errors: {geom['katexErrors']}")
-                    if net_errors:
-                        page_fail.append(f"network errors: {net_errors}")
-                    if js_errors:
-                        page_fail.append(f"js errors: {js_errors}")
-
                     status_lbl = "PASS" if not page_fail else "FAIL"
                     print(f"[{status_lbl}] {tag:38s} sw={geom.get('sw')}/{geom.get('vw')} sh={geom.get('sh')}/{geom.get('vh')}")
                     if page_fail:
@@ -738,7 +853,7 @@ def main() -> int:
                         png_path.write_bytes(base64.b64decode(shot["data"]))
                         captured.append(str(png_path))
 
-        # Capture Balmer theme screenshots (dark + light at primary 1728x1080) for Workbench & Board Sources
+        # Capture Balmer theme screenshots (dark + light at primary 1728x1080) with full verification
         if run_balmer:
             cdp.call(
                 "Emulation.setDeviceMetricsOverride",
@@ -749,15 +864,36 @@ def main() -> int:
                     "Emulation.setEmulatedMedia",
                     {"features": [{"name": "prefers-color-scheme", "value": theme}]},
                 )
-                for bname, bpath, bjs in [
-                    ("balmer-workbench", "/t/spectral-gap/c/mixing-time-corollary", "document.documentElement.setAttribute('data-theme','balmer')"),
-                    ("balmer-graph-sources", "/t/spectral-gap/graph", "document.documentElement.setAttribute('data-theme','balmer'); document.getElementById('cb-sources-btn')?.click(); document.getElementById('cb-zoom-fit')?.click()"),
+                for bname, bpath, bjs, bready in [
+                    (
+                        "balmer-workbench",
+                        "/t/spectral-gap/c/mixing-time-corollary",
+                        "document.documentElement.setAttribute('data-theme','balmer')",
+                        "document.documentElement.getAttribute('data-theme') === 'balmer'",
+                    ),
+                    (
+                        "balmer-graph-sources",
+                        "/t/spectral-gap/graph",
+                        "document.documentElement.setAttribute('data-theme','balmer'); document.getElementById('cb-sources-btn').click(); document.getElementById('cb-zoom-fit').click()",
+                        "document.documentElement.getAttribute('data-theme') === 'balmer' && document.getElementById('cb-sources-btn').classList.contains('is-on')",
+                    ),
                 ]:
-                    navigate_and_wait(cdp, f"{base_url}{bpath}")
-                    cdp.call("Runtime.evaluate", {"expression": bjs})
-                    wait_raf_settled(cdp, frames=2)
+                    geom, page_fail = verify_view(
+                        cdp,
+                        base_url,
+                        bpath,
+                        after_js=bjs,
+                        ready_js=bready,
+                    )
+                    tag = f"{bname}-1728x1080-{theme}"
+                    status_lbl = "PASS" if not page_fail else "FAIL"
+                    print(f"[{status_lbl}] {tag:38s} sw={geom.get('sw')}/{geom.get('vw')} sh={geom.get('sh')}/{geom.get('vh')}")
+                    if page_fail:
+                        for f in page_fail:
+                            print(f"       -> {f}")
+                            failures.append(f"{tag}: {f}")
                     shot = cdp.call("Page.captureScreenshot", {"format": "png"})
-                    png_path = out_dir / f"{bname}-1728x1080-{theme}.png"
+                    png_path = out_dir / f"{tag}.png"
                     png_path.write_bytes(base64.b64decode(shot["data"]))
                     captured.append(str(png_path))
 
@@ -770,15 +906,24 @@ def main() -> int:
                 "Emulation.setEmulatedMedia",
                 {"features": [{"name": "prefers-color-scheme", "value": "dark"}]},
             )
-            # Verify zero CSS !important ghost edges on hidden Layer -1 sources when pinning a card,
-            # zero camera jump on Sources/Frontier toggles, default-open empty-state preview drawer persistence,
-            # full-width math column, scrollable 5-card source container with real-time live-bending arrows,
-            # Shift-peek, HUD hotkeys (F/S/Space), and Layer -1 paper stack unfold!
+
+            def check_interactive_errors(suite_name: str) -> list[str]:
+                net_errs, js_errs = drain_cdp_errors(cdp, base_url)
+                out: list[str] = []
+                if net_errs:
+                    out.append(f"network errors: {net_errs}")
+                if js_errs:
+                    out.append(f"js errors: {js_errs}")
+                for msg in out:
+                    failures.append(f"{suite_name}: {msg}")
+                    print(f"[FAIL] {suite_name:34s} -> {msg}")
+                return out
+
+            # 1. Board HUD, Layer -1 stacks, preview drawer, and hotkeys
             navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph")
-            ghost_res = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """(() => {
+            gval = eval_js(
+                cdp,
+                """(() => {
                       const stage = document.getElementById('cb-stage');
                       const noClearBtn = !document.getElementById('cb-insp-clear');
                       // Drawer starts OPEN by default in empty state
@@ -832,16 +977,16 @@ def main() -> int:
                         total: hiddenSrcEdges.length, leaked, peekAttr, srcOn, collapsedCount, frameCount, frontierOn
                       };
                     })()""",
-                    "returnByValue": True,
-                },
+            ) or {}
+            drawer_loaded = wait_until(
+                cdp,
+                "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col.prose') !== null",
             )
-            wait_until(cdp, "document.querySelector('#cb-preview-drawer.is-open .cb-preview-math-col')")
-            drawer_check = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """(() => {
+            drawer_check = eval_js(
+                cdp,
+                """(() => {
                       const d = document.getElementById('cb-preview-drawer');
-                      const mc = d?.querySelector('.cb-preview-math-col');
+                      const mc = d?.querySelector('.cb-preview-math-col.prose');
                       const firstEdge = document.querySelector('#cb-stack-edges path[data-from^="src:bourgain-gamburd-2008#"]');
                       return {
                         hasMathCol: !!mc,
@@ -851,13 +996,12 @@ def main() -> int:
                         katexErrs: d?.querySelectorAll('.katex-error').length || 0
                       };
                     })()""",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value", {})
-            gval = ghost_res.get("result", {}).get("value", {})
+            ) or {}
             edge_bent = bool(gval.get("edgeBefore")) and gval.get("edgeBefore") != drawer_check.get("edgeAfter")
+            suite1_errs = check_interactive_errors("board-hud-stacks-drawer")
             if (
-                not gval.get("noClearBtn")
+                not drawer_loaded
+                or not gval.get("noClearBtn")
                 or not gval.get("defaultOpen")
                 or not gval.get("hasEmptyText")
                 or not gval.get("closedBySpace")
@@ -880,17 +1024,16 @@ def main() -> int:
                 or not drawer_check.get("mathFullWidth")
                 or drawer_check.get("katexErrs", 1) != 0
             ):
-                failures.append(f"board-hud-stacks-drawer: unexpected {gval!r} drawer={drawer_check!r} edge_bent={edge_bent}")
-                print(f"[FAIL] board-hud-stacks-drawer            -> {gval!r} drawer={drawer_check!r} edge_bent={edge_bent}")
-            else:
+                failures.append(f"board-hud-stacks-drawer: drawer_loaded={drawer_loaded} unexpected {gval!r} drawer={drawer_check!r} edge_bent={edge_bent}")
+                print(f"[FAIL] board-hud-stacks-drawer            -> drawer_loaded={drawer_loaded} {gval!r} drawer={drawer_check!r} edge_bent={edge_bent}")
+            elif not suite1_errs:
                 print(f"[PASS] board-hud-stacks-drawer            -> 0 leaked edges, 0 camera jump, default-open full-width drawer, scrollable {gval['frameH']}px stack + live-bending arrows ok")
 
-            # Verify IDE drag-resizable sash + snap-collapse + double-click reset on Workbench via real CDP pointer input
+            # 2. IDE drag-resizable sash + snap-collapse + double-click reset on Workbench
             navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
-            sash_box = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """(() => {
+            sash_box = eval_js(
+                cdp,
+                """(() => {
                       localStorage.removeItem('autocrank_left_w');
                       const rail = document.querySelector('.left-rail');
                       const sash = document.querySelector('[data-sash="left"]');
@@ -898,45 +1041,32 @@ def main() -> int:
                       const r = sash.getBoundingClientRect();
                       return { w0: Math.round(rail.getBoundingClientRect().width), sx: r.left + r.width / 2, sy: r.top + 120 };
                     })()""",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value")
+            )
             sash_res = {"ok": False}
             if sash_box:
                 sx = sash_box["sx"]
                 sy = sash_box["sy"]
-                # Drag right +64px
                 cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 1})
                 cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": sx + 64, "y": sy, "buttons": 1})
                 cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": sx + 64, "y": sy, "button": "left", "buttons": 0, "clickCount": 1})
                 wait_raf_settled(cdp, frames=1)
-                w_grow = cdp.call(
-                    "Runtime.evaluate",
-                    {"expression": "Math.round(document.querySelector('.left-rail').getBoundingClientRect().width)", "returnByValue": True},
-                ).get("result", {}).get("value", 0)
-                # Drag far left (<120px) to snap-collapse
+                w_grow = eval_js(cdp, "Math.round(document.querySelector('.left-rail').getBoundingClientRect().width)") or 0
                 sx2 = sx + 64
                 cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": sx2, "y": sy, "button": "left", "buttons": 1, "clickCount": 1})
                 cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 40, "y": sy, "buttons": 1})
                 cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": 40, "y": sy, "button": "left", "buttons": 0, "clickCount": 1})
                 wait_raf_settled(cdp, frames=1)
-                collapsed = cdp.call(
-                    "Runtime.evaluate",
-                    {"expression": "document.querySelector('.shell-3col')?.getAttribute('data-hide-left') === '1'", "returnByValue": True},
-                ).get("result", {}).get("value", False)
-                # Double-click sash to restore & reset
-                cdp.call(
-                    "Runtime.evaluate",
-                    {"expression": "document.querySelector('[data-sash=\"left\"]')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))"},
+                collapsed = bool(eval_js(cdp, "document.querySelector('.shell-3col')?.getAttribute('data-hide-left') === '1'"))
+                eval_js(
+                    cdp,
+                    "document.querySelector('[data-sash=\"left\"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))",
+                    return_by_value=False,
                 )
                 wait_raf_settled(cdp, frames=1)
-                after_reset = cdp.call(
-                    "Runtime.evaluate",
-                    {
-                        "expression": "({ restored: document.querySelector('.shell-3col')?.getAttribute('data-hide-left') !== '1', wReset: Math.round(document.querySelector('.left-rail').getBoundingClientRect().width) })",
-                        "returnByValue": True,
-                    },
-                ).get("result", {}).get("value", {})
+                after_reset = eval_js(
+                    cdp,
+                    "({ restored: document.querySelector('.shell-3col')?.getAttribute('data-hide-left') !== '1', wReset: Math.round(document.querySelector('.left-rail').getBoundingClientRect().width) })",
+                ) or {}
                 sash_res = {
                     "ok": True,
                     "w0": sash_box["w0"],
@@ -945,6 +1075,7 @@ def main() -> int:
                     "restored": after_reset.get("restored", False),
                     "wReset": after_reset.get("wReset", 0),
                 }
+            suite2_errs = check_interactive_errors("workbench-sash-drag-collapse")
             if (
                 not sash_res.get("ok")
                 or sash_res.get("wGrow", 0) <= sash_res.get("w0", 999) + 30
@@ -953,31 +1084,29 @@ def main() -> int:
             ):
                 failures.append(f"workbench-sash-drag-collapse: unexpected {sash_res!r}")
                 print(f"[FAIL] workbench-sash-drag-collapse       -> {sash_res!r}")
-            else:
+            elif not suite2_errs:
                 print(f"[PASS] workbench-sash-drag-collapse       -> {sash_res['w0']}px -> {sash_res['wGrow']}px -> collapsed -> reset {sash_res['wReset']}px")
 
-            # Verify unified collapsible Library tree status filters (All | Todo | Susp | Clean)
+            # 3. Unified collapsible Library tree status filters (All | Todo | Susp | Clean)
             navigate_and_wait(cdp, f"{base_url}/library/bourgain-gamburd-2008/e/prop-4-1-trace")
-            lib_res = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """(() => {
+            lib_res = eval_js(
+                cdp,
+                """(() => {
                       const allCards = document.querySelectorAll('.lib-ex-card').length;
-                      document.querySelector('[data-lib-filter="clean"]')?.click();
+                      document.querySelector('[data-lib-filter="clean"]').click();
                       const cleanVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
-                      document.querySelector('[data-lib-filter="todo"]')?.click();
+                      document.querySelector('[data-lib-filter="todo"]').click();
                       const todoVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
-                      document.querySelector('[data-lib-filter="suspect"]')?.click();
+                      document.querySelector('[data-lib-filter="suspect"]').click();
                       const suspVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
-                      document.querySelector('[data-lib-filter="all"]')?.click();
+                      document.querySelector('[data-lib-filter="all"]').click();
                       const restoredVis = Array.from(document.querySelectorAll('.lib-ex-card')).filter(el => !el.hidden).length;
                       const previewPost = document.querySelector('textarea[name="raw_text"]')?.getAttribute('hx-post') || '';
                       const previewText = document.getElementById('ex-preview')?.textContent || '';
                       return { allCards, cleanVis, todoVis, suspVis, restoredVis, previewPost, hasRawFm: previewText.includes('+++') };
                     })()""",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value", {})
+            ) or {}
+            suite3_errs = check_interactive_errors("library-tree-filters")
             if (
                 lib_res.get("allCards", 0) < 6
                 or lib_res.get("cleanVis", 0) < 5
@@ -989,32 +1118,30 @@ def main() -> int:
             ):
                 failures.append(f"library-tree-filters: unexpected {lib_res!r}")
                 print(f"[FAIL] library-tree-filters               -> {lib_res!r}")
-            else:
+            elif not suite3_errs:
                 print(f"[PASS] library-tree-filters               -> all={lib_res['allCards']} clean={lib_res['cleanVis']} todo={lib_res['todoVis']} susp={lib_res['suspVis']}")
 
-            # Verify zero-reload Library excerpt + source switching, persistent PDF iframe, and popstate Back
-            cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """(() => {
+            # 4. Zero-reload Library excerpt + source switching, persistent PDF iframe, and popstate Back
+            eval_js(
+                cdp,
+                """(() => {
                       window.__navToken = 'lib-alive-1';
                       const f = document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active');
                       if (f) f.__origFrame = true;
-                      document.querySelector('.lib-ex-card[data-lib-source="bourgain-gamburd-2008"][data-lib-excerpt="sec-2-setup"]')?.click();
-                    })()"""
-                },
+                      document.querySelector('.lib-ex-card[data-lib-source="bourgain-gamburd-2008"][data-lib-excerpt="sec-2-setup"]').click();
+                    })()""",
+                return_by_value=False,
             )
-            wait_until(
+            lib_w1 = wait_until(
                 cdp,
                 "location.pathname === '/library/bourgain-gamburd-2008/e/sec-2-setup'"
                 " && document.querySelector('.lib-ex-card.active')?.getAttribute('data-lib-excerpt') === 'sec-2-setup'"
                 " && document.querySelectorAll('#lib-pdf-stage iframe.pdf-frame').length === 1"
                 " && (document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active')?.getAttribute('src') || '').includes('page=2')",
             )
-            lib_nav1 = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """({
+            lib_nav1 = eval_js(
+                cdp,
+                """({
                       token: window.__navToken,
                       path: location.pathname,
                       mode: document.getElementById('lib-pane')?.getAttribute('data-lib-mode'),
@@ -1024,45 +1151,36 @@ def main() -> int:
                       activeFrames: document.querySelectorAll('#lib-pdf-stage iframe.pdf-frame.is-active').length,
                       totalFrames: document.querySelectorAll('#lib-pdf-stage iframe.pdf-frame').length
                     })""",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value", {})
-            # Click source breadcrumb -> full source PDF mode should reuse the already-mounted same-PDF iframe!
-            cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """(() => {
+            ) or {}
+            eval_js(
+                cdp,
+                """(() => {
                       const f = document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active');
                       if (f) f.__beforeSource = true;
-                      document.querySelector('#lib-head-slot .lib-breadcrumb a[href="/library/bourgain-gamburd-2008"]')?.click();
-                    })()"""
-                },
+                      document.querySelector('#lib-head-slot .lib-breadcrumb a[href="/library/bourgain-gamburd-2008"]').click();
+                    })()""",
+                return_by_value=False,
             )
-            wait_until(cdp, "document.getElementById('lib-pane')?.getAttribute('data-lib-mode') === 'source'")
-            lib_nav2 = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """({
+            lib_w2 = wait_until(cdp, "document.getElementById('lib-pane')?.getAttribute('data-lib-mode') === 'source'")
+            lib_nav2 = eval_js(
+                cdp,
+                """({
                       token: window.__navToken,
                       path: location.pathname,
                       mode: document.getElementById('lib-pane')?.getAttribute('data-lib-mode'),
                       sameIframe: !!(document.querySelector('#lib-pdf-stage iframe.pdf-frame.is-active')?.__beforeSource)
                     })""",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value", {})
-            # Browser Back -> restores excerpt with zero full page reload
-            cdp.call("Runtime.evaluate", {"expression": "history.back()"})
-            wait_until(cdp, "location.pathname === '/library/bourgain-gamburd-2008/e/sec-2-setup'")
-            lib_back = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": "({ token: window.__navToken, path: location.pathname, mode: document.getElementById('lib-pane')?.getAttribute('data-lib-mode') })",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value", {})
+            ) or {}
+            eval_js(cdp, "history.back()", return_by_value=False)
+            lib_w3 = wait_until(cdp, "location.pathname === '/library/bourgain-gamburd-2008/e/sec-2-setup'")
+            lib_back = eval_js(
+                cdp,
+                "({ token: window.__navToken, path: location.pathname, mode: document.getElementById('lib-pane')?.getAttribute('data-lib-mode') })",
+            ) or {}
+            suite4_errs = check_interactive_errors("library-zero-reload-nav")
             if (
-                lib_nav1.get("token") != "lib-alive-1"
+                not (lib_w1 and lib_w2 and lib_w3)
+                or lib_nav1.get("token") != "lib-alive-1"
                 or lib_nav1.get("path") != "/library/bourgain-gamburd-2008/e/sec-2-setup"
                 or lib_nav1.get("activeEx") != "sec-2-setup"
                 or lib_nav1.get("katex", 0) < 1
@@ -1074,28 +1192,26 @@ def main() -> int:
                 or lib_back.get("token") != "lib-alive-1"
                 or lib_back.get("path") != "/library/bourgain-gamburd-2008/e/sec-2-setup"
             ):
-                failures.append(f"library-zero-reload-nav: nav1={lib_nav1!r} nav2={lib_nav2!r} back={lib_back!r}")
-                print(f"[FAIL] library-zero-reload-nav            -> nav1={lib_nav1!r} nav2={lib_nav2!r} back={lib_back!r}")
-            else:
-                print(f"[PASS] library-zero-reload-nav            -> 0 reloads, same-PDF iframe preserved, popstate ok")
+                failures.append(f"library-zero-reload-nav: waits={(lib_w1, lib_w2, lib_w3)} nav1={lib_nav1!r} nav2={lib_nav2!r} back={lib_back!r}")
+                print(f"[FAIL] library-zero-reload-nav            -> waits={(lib_w1, lib_w2, lib_w3)} nav1={lib_nav1!r} nav2={lib_nav2!r} back={lib_back!r}")
+            elif not suite4_errs:
+                print("[PASS] library-zero-reload-nav            -> 0 reloads, same-PDF iframe preserved, popstate ok")
 
-            # Verify zero-reload Workbench card switching (left rail + wiki-link/Premises + right-rail sash width + Back)
+            # 5. Zero-reload Workbench card switching
             navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
-            cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """(() => {
+            eval_js(
+                cdp,
+                """(() => {
                       window.__navToken = 'wb-alive-1';
                       setRailWidth('right', 368, false);
-                      document.querySelector('.left-rail a.scard[data-card-key="spectral-gap/cheeger-inequality"]')?.click();
-                    })()"""
-                },
+                      document.querySelector('.left-rail a.scard[data-card-key="spectral-gap/cheeger-inequality"]').click();
+                    })()""",
+                return_by_value=False,
             )
-            wait_until(cdp, "location.pathname === '/t/spectral-gap/c/cheeger-inequality' && document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key') === 'spectral-gap/cheeger-inequality'")
-            wb_nav1 = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """({
+            wb_w1 = wait_until(cdp, "location.pathname === '/t/spectral-gap/c/cheeger-inequality' && document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key') === 'spectral-gap/cheeger-inequality'")
+            wb_nav1 = eval_js(
+                cdp,
+                """({
                       token: window.__navToken,
                       path: location.pathname,
                       h1: document.querySelector('#wb-center h1')?.textContent || '',
@@ -1103,26 +1219,22 @@ def main() -> int:
                       activeKey: document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key'),
                       rightW: Math.round(document.getElementById('wb-right')?.getBoundingClientRect().width || 0)
                     })""",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value", {})
-            # Click back via history.back() -> restores mixing-time-corollary with zero reload
-            cdp.call("Runtime.evaluate", {"expression": "history.back()"})
-            wait_until(cdp, "location.pathname === '/t/spectral-gap/c/mixing-time-corollary' && document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key') === 'spectral-gap/mixing-time-corollary'")
-            wb_back = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """({
+            ) or {}
+            eval_js(cdp, "history.back()", return_by_value=False)
+            wb_w2 = wait_until(cdp, "location.pathname === '/t/spectral-gap/c/mixing-time-corollary' && document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key') === 'spectral-gap/mixing-time-corollary'")
+            wb_back = eval_js(
+                cdp,
+                """({
                       token: window.__navToken,
                       path: location.pathname,
                       activeKey: document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key'),
                       rightW: Math.round(document.getElementById('wb-right')?.getBoundingClientRect().width || 0)
                     })""",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value", {})
+            ) or {}
+            suite5_errs = check_interactive_errors("workbench-zero-reload-nav")
             if (
-                wb_nav1.get("token") != "wb-alive-1"
+                not (wb_w1 and wb_w2)
+                or wb_nav1.get("token") != "wb-alive-1"
                 or wb_nav1.get("path") != "/t/spectral-gap/c/cheeger-inequality"
                 or wb_nav1.get("activeKey") != "spectral-gap/cheeger-inequality"
                 or wb_nav1.get("katex", 0) < 1
@@ -1132,19 +1244,18 @@ def main() -> int:
                 or wb_back.get("activeKey") != "spectral-gap/mixing-time-corollary"
                 or abs(wb_back.get("rightW", 0) - 368) > 2
             ):
-                failures.append(f"workbench-zero-reload-nav: nav1={wb_nav1!r} back={wb_back!r}")
-                print(f"[FAIL] workbench-zero-reload-nav          -> nav1={wb_nav1!r} back={wb_back!r}")
-            else:
+                failures.append(f"workbench-zero-reload-nav: waits={(wb_w1, wb_w2)} nav1={wb_nav1!r} back={wb_back!r}")
+                print(f"[FAIL] workbench-zero-reload-nav          -> waits={(wb_w1, wb_w2)} nav1={wb_nav1!r} back={wb_back!r}")
+            elif not suite5_errs:
                 print(f"[PASS] workbench-zero-reload-nav          -> 0 reloads, right rail {wb_nav1['rightW']}px preserved, popstate ok")
 
-            # Verify side-by-side Workbench Lean pane + right-rail Inspect Lean + soft-nav fallback to non-Lean card
+            # 6. Side-by-side Workbench Lean pane + soft-nav fallback to non-Lean card
             navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/quasirandom-multiplicity")
-            lean_res = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """(() => {
+            lean_res = eval_js(
+                cdp,
+                """(() => {
                       window.__leanNavToken = 'lean-alive-1';
-                      document.querySelector('.lean-inspect-btn')?.click();
+                      document.querySelector('.lean-inspect-btn').click();
                       const ws = document.getElementById('split-ws');
                       const prev = document.querySelector('.ws-preview-col');
                       const lean = document.querySelector('.ws-lean-col');
@@ -1160,20 +1271,16 @@ def main() -> int:
                         katexErrsInLean: document.querySelectorAll('.ws-lean-col .katex-error, .ws-lean-col .katex').length,
                       };
                     })()""",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value", {})
-            cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": "document.querySelector('.left-rail a.scard[data-card-key=\"spectral-gap/flattening-lemma\"]')?.click()",
-                },
+            ) or {}
+            eval_js(
+                cdp,
+                "document.querySelector('.left-rail a.scard[data-card-key=\"spectral-gap/flattening-lemma\"]').click()",
+                return_by_value=False,
             )
-            wait_until(cdp, "location.pathname === '/t/spectral-gap/c/flattening-lemma' && document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key') === 'spectral-gap/flattening-lemma'")
-            lean_fallback = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """(() => {
+            lean_w = wait_until(cdp, "location.pathname === '/t/spectral-gap/c/flattening-lemma' && document.querySelector('.left-rail a.scard.active')?.getAttribute('data-card-key') === 'spectral-gap/flattening-lemma'")
+            lean_fallback = eval_js(
+                cdp,
+                """(() => {
                       const ws = document.getElementById('split-ws');
                       const ed = document.querySelector('.ws-editor-col');
                       const prev = document.querySelector('.ws-preview-col');
@@ -1185,11 +1292,11 @@ def main() -> int:
                         prevW: prev ? Math.round(prev.getBoundingClientRect().width) : 0,
                       };
                     })()""",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value", {})
+            ) or {}
+            suite6_errs = check_interactive_errors("workbench-lean-pane")
             if (
-                lean_res.get("mode") != "lean"
+                not lean_w
+                or lean_res.get("mode") != "lean"
                 or lean_res.get("prevW", 0) < 200
                 or lean_res.get("leanW", 0) < 200
                 or not lean_res.get("edHidden")
@@ -1201,18 +1308,16 @@ def main() -> int:
                 or lean_fallback.get("edW", 0) < 200
                 or lean_fallback.get("prevW", 0) < 200
             ):
-                failures.append(f"workbench-lean-pane: lean={lean_res!r} fallback={lean_fallback!r}")
-                print(f"[FAIL] workbench-lean-pane                -> lean={lean_res!r} fallback={lean_fallback!r}")
-            else:
+                failures.append(f"workbench-lean-pane: lean_w={lean_w} lean={lean_res!r} fallback={lean_fallback!r}")
+                print(f"[FAIL] workbench-lean-pane                -> lean_w={lean_w} lean={lean_res!r} fallback={lean_fallback!r}")
+            elif not suite6_errs:
                 print(f"[PASS] workbench-lean-pane                -> side-by-side {lean_res['prevW']}px|{lean_res['leanW']}px, {lean_res['targetLines']} target line(s), soft-nav fallback={lean_fallback['mode']}")
 
-            # Verify clicking card center/title (including dimmed cards) selects without navigating,
-            # while clicking the corner open link (`a.cb-open-link`) navigates directly to Workbench
+            # 7. Clicking card title selects without navigating; corner link opens Workbench
             navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph")
-            sel_res = cdp.call(
-                "Runtime.evaluate",
-                {
-                    "expression": """(() => {
+            sel_res = eval_js(
+                cdp,
+                """(() => {
                       const cards = Array.from(document.querySelectorAll('.cb-node[data-role="card"]'));
                       if (cards.length < 2) return { ok: false, count: cards.length };
                       const t0 = cards[0].querySelector('.cb-card-title');
@@ -1225,32 +1330,29 @@ def main() -> int:
                       const pathAfter2 = window.location.pathname;
                       return { ok: true, firstSel, secondSel, pathAfter1, pathAfter2 };
                     })()""",
-                    "returnByValue": True,
-                },
-            ).get("result", {}).get("value", {})
+            ) or {}
             cdp.events.clear()
-            cdp.call(
-                "Runtime.evaluate",
-                {"expression": "document.querySelector('.cb-node[data-role=\"card\"].is-selected a.cb-open-link')?.click()"},
+            eval_js(
+                cdp,
+                "document.querySelector('.cb-node[data-role=\"card\"].is-selected a.cb-open-link').click()",
+                return_by_value=False,
             )
-            cdp.wait_for_event("Page.loadEventFired", timeout=5.0)
+            open_loaded = cdp.wait_for_event("Page.loadEventFired", timeout=5.0)
             wait_raf_settled(cdp, frames=1)
-            nav_res = cdp.call(
-                "Runtime.evaluate",
-                {"expression": "window.location.pathname", "returnByValue": True},
-            )
-            nav_path = nav_res.get("result", {}).get("value", "")
+            nav_path = eval_js(cdp, "window.location.pathname") or ""
+            suite7_errs = check_interactive_errors("board-select-and-open")
             if (
-                not sel_res.get("ok")
+                not open_loaded
+                or not sel_res.get("ok")
                 or not sel_res.get("firstSel")
                 or not sel_res.get("secondSel")
                 or sel_res.get("pathAfter1") != "/t/spectral-gap/graph"
                 or sel_res.get("pathAfter2") != "/t/spectral-gap/graph"
                 or not re.match(r"^/t/[^/]+/c/[^/]+$", nav_path)
             ):
-                failures.append(f"board-select-and-open: sel={sel_res!r} nav={nav_path!r}")
-                print(f"[FAIL] board-select-and-open              -> sel={sel_res!r} nav={nav_path!r}")
-            else:
+                failures.append(f"board-select-and-open: loaded={open_loaded} sel={sel_res!r} nav={nav_path!r}")
+                print(f"[FAIL] board-select-and-open              -> loaded={open_loaded} sel={sel_res!r} nav={nav_path!r}")
+            elif not suite7_errs:
                 print(f"[PASS] board-select-and-open              -> title clicks select cleanly, corner link opens {nav_path}")
 
         cdp.close()

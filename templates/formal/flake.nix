@@ -2,8 +2,8 @@
   description = "Formal Lean 4 math research workspace";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     autocrank.url = "github:ptem/autocrank";
+    nixpkgs.follows = "autocrank/nixpkgs";
   };
 
   outputs = { self, nixpkgs, autocrank }:
@@ -15,6 +15,7 @@
       devShells = forAllSystems (system: {
         default = autocrank.lib.mkResearchShell {
           inherit system;
+          pkgs = nixpkgs.legacyPackages.${system};
           tools = [ "lean4" "python" ];
           extraPackages = pkgs: [ ];
         };

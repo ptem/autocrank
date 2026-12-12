@@ -991,14 +991,18 @@ fn render_project_flake(name: &str, tools: &[String]) -> String {
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(" ");
-    let safe_desc = name.replace('\\', "\\\\").replace('"', "\\\"");
+    let safe_desc = name
+        .replace(['\r', '\n'], " ")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace("${", "\\${");
     format!(
         r#"{{
   description = "autocrank math research workspace ({safe_desc})";
 
   inputs = {{
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     autocrank.url = "github:ptem/autocrank";
+    nixpkgs.follows = "autocrank/nixpkgs";
   }};
 
   outputs = {{ self, nixpkgs, autocrank }}:
@@ -1010,6 +1014,7 @@ fn render_project_flake(name: &str, tools: &[String]) -> String {
       devShells = forAllSystems (system: {{
         default = autocrank.lib.mkResearchShell {{
           inherit system;
+          pkgs = nixpkgs.legacyPackages.${{system}};
           # Available keys: "python" "sympy" "numpy" "scipy" "mpmath" "pari" "sage" "lean4" "elan" "typst" "tex"
           tools = [ {tools_nix} ];
           extraPackages = pkgs: [ ];
@@ -4744,6 +4749,17 @@ mod tests {
         );
         let flake = fs::read_to_string(d_nix.path().join("flake.nix")).unwrap();
         assert!(flake.contains("\"python\" \"lean4\""));
+        assert!(flake.contains("nixpkgs.follows = \"autocrank/nixpkgs\";"));
+        assert!(flake.contains("pkgs = nixpkgs.legacyPackages.${system};"));
+        assert!(!flake.contains("nixpkgs.url ="));
+
+        let escaped = render_project_flake("lab ${foo}\n\"bar\"\\baz", &["python".into()]);
+        assert!(
+            escaped.contains(
+                r#"description = "autocrank math research workspace (lab \${foo} \"bar\"\\baz)";"#
+            ),
+            "unexpected escaped flake description: {escaped}"
+        );
         let readme = fs::read_to_string(d_nix.path().join("README.md")).unwrap();
         assert!(readme.contains("# shimura-lab"));
         assert!(readme.contains("install.sh"));
