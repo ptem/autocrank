@@ -317,7 +317,13 @@ pub fn run_referee_prechecks(
         }
     }
 
-    // 1. Statement vacuousness / starter placeholder check
+    // 1. Statement vacuousness / starter placeholder / unhashed heading qualifier check
+    if let Some((_, msg)) = crate::workspace::statement_heading_qualifier_warning(&doc.body) {
+        report.warnings.push(PrecheckFinding {
+            code: "statement_heading_qualifier",
+            message: msg,
+        });
+    }
     let stmt_clean = strip_markdown_noise(&doc.statement_section);
     let stmt_low = stmt_clean.to_ascii_lowercase();
     if PLACEHOLDER_STATEMENTS.iter().any(|p| stmt_low.contains(p)) {
@@ -405,11 +411,23 @@ pub fn run_referee_prechecks(
         let proof_low = proof_clean.to_ascii_lowercase();
 
         if !has_current_formal_pass {
+            let alpha_only: String = proof_low
+                .chars()
+                .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             if proof_low.contains(PLACEHOLDER_PROOF) {
                 report.blockers.push(PrecheckFinding {
                     code: "placeholder_proof",
                     message: "`## Proof` still contains the default starter placeholder text."
                         .into(),
+                });
+            } else if VACUOUS_PROOF_MARKERS.contains(&alpha_only.as_str()) {
+                report.blockers.push(PrecheckFinding {
+                    code: "vacuous_proof",
+                    message: format!("Proof reduces to vacuous marker `{alpha_only}`."),
                 });
             } else if proof_clean.chars().count() < MIN_PROOF_CHARS
                 || word_count(&proof_clean) < MIN_PROOF_WORDS
@@ -422,20 +440,6 @@ pub fn run_referee_prechecks(
                         word_count(&proof_clean)
                     ),
                 });
-            } else {
-                let alpha_only: String = proof_low
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if VACUOUS_PROOF_MARKERS.contains(&alpha_only.as_str()) {
-                    report.blockers.push(PrecheckFinding {
-                        code: "vacuous_proof",
-                        message: format!("Proof reduces to vacuous marker `{alpha_only}`."),
-                    });
-                }
             }
         }
 
@@ -852,5 +856,190 @@ mod tests {
             "genuine Markdown inline code span must still be stripped: {cleaned_md}"
         );
         assert!(cleaned_md.contains("markers in valid output"));
+    }
+
+    #[test]
+    fn vacuous_markers_fire_specifically_and_covers_all_precheck_codes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "precheck-cov", "t1", VerificationMode::Hybrid).unwrap();
+        let pdf = root.join("p.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(crate::library::add_local_pdf(
+            root,
+            &pdf,
+            Some("Paper (2025)"),
+            Some("p1"),
+            false,
+        ))
+        .unwrap();
+        crate::library::create_excerpt_with_body(
+            root,
+            "p1",
+            "Ex One",
+            Some("1"),
+            Some(1),
+            ExcerptStatus::Draft,
+            Some("Verified body."),
+        )
+        .unwrap();
+        crate::library::create_excerpt_with_body(
+            root,
+            "p1",
+            "Ex Two",
+            Some("2"),
+            Some(2),
+            ExcerptStatus::Draft,
+            Some("Verified body two."),
+        )
+        .unwrap();
+        crate::library::create_excerpt_with_body(
+            root,
+            "p1",
+            "Ex Three",
+            Some("3"),
+            Some(3),
+            ExcerptStatus::Draft,
+            Some("Verified body three."),
+        )
+        .unwrap();
+        crate::library::verify_all_source_excerpts(root, "p1").unwrap();
+
+        // Corrupt receipt on ex-three -> `excerpt_receipt_invalid`; modify ex-two body -> `excerpt_modified_after_verify` + `suspect_source`.
+        fs::write(
+            root.join(".evidence/_excerpts/p1/ex-three.json"),
+            "{bad json",
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/excerpts/p1/ex-two.md"),
+            "+++\ntitle = \"Ex Two\"\npages = \"2\"\npage = 2\nstatus = \"verified\"\nsuspect = true\n+++\n\nAltered body.\n",
+        )
+        .unwrap();
+
+        // 1. Short vacuous marker ("Left as an exercise.") hits VACUOUS_PROOF_MARKERS specifically,
+        //    plus missing_proof_file, circular_audited_excerpt, statement_heading_qualifier,
+        //    excerpt_receipt_invalid, excerpt_modified_after_verify, suspect_source, statement_lock_broken.
+        fs::write(
+            root.join("threads/t1/cards/c-vac.md"),
+            "+++\ntitle = \"Vacuous\"\nproof_file = \"notes/missing.tex\"\naudited_excerpt = \"p1#ex-one\"\nsources = [\"p1#ex-one\", \"p1#ex-two\", \"p1#ex-three\"]\n+++\n\n## Statement (for all $p \\ge 5$)\n\nEvery finite group $G$ satisfies the stated bound.\n\n## Proof\n\nLeft as an exercise.\n",
+        )
+        .unwrap();
+        let ws0 = Workspace::load(root).unwrap();
+        crate::workspace::lock_card_statement(&ws0, "t1", "c-vac", false).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c-vac.md"),
+            "+++\ntitle = \"Vacuous\"\nproof_file = \"notes/missing.tex\"\naudited_excerpt = \"p1#ex-one\"\nsources = [\"p1#ex-one\", \"p1#ex-two\", \"p1#ex-three\"]\n+++\n\n## Statement (for all $p \\ge 5$)\n\nEvery finite group $G$ satisfies a modified bound.\n\n## Proof\n\nLeft as an exercise.\n",
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        let eval1 = evaluate_workspace(&ws1);
+        let rep = run_referee_prechecks(&ws1, &ws1.threads["t1"], &eval1.threads["t1"], "c-vac");
+        assert!(
+            rep.blockers.iter().any(|b| {
+                b.code == "vacuous_proof" && b.message.contains("Proof reduces to vacuous marker")
+            }),
+            "expected specific vacuous marker message, got {:?}",
+            rep.blockers
+        );
+        for code in ["statement_lock_broken", "missing_proof_file"] {
+            assert!(
+                rep.blockers.iter().any(|b| b.code == code),
+                "missing blocker `{code}` in {:?}",
+                rep.blockers
+            );
+        }
+        for code in [
+            "circular_audited_excerpt",
+            "statement_heading_qualifier",
+            "excerpt_receipt_invalid",
+            "excerpt_modified_after_verify",
+            "suspect_source",
+        ] {
+            assert!(
+                rep.warnings.iter().any(|w| w.code == code),
+                "missing warning `{code}` in {:?}",
+                rep.warnings
+            );
+        }
+
+        // 2. Passing formal Lean check exempts short inline proof (`has_current_formal_pass`),
+        //    and modifying a check script since referee emits `check_modified_since_referee`.
+        fs::create_dir_all(root.join("threads/t1/formal")).unwrap();
+        let lean_rel = "formal/Thm.lean";
+        fs::write(
+            root.join("threads/t1").join(lean_rel),
+            "theorem foo : True := trivial\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c-formal.md"),
+            "+++\ntitle = \"Formal\"\n\n[[checks]]\nid = \"lean-ok\"\nkind = \"formal_proof\"\npath = \"formal/Thm.lean\"\ntarget = \"foo\"\n+++\n\n## Statement\n\nEvery formal statement holds cleanly in Lean 4.\n\n## Proof\n\nSee Lean.\n",
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let eval2 = evaluate_workspace(&ws2);
+        let mh = eval2.card("t1", "c-formal").unwrap().merkle_hash.clone();
+        let spec = &ws2.card("t1", "c-formal").unwrap().frontmatter.checks[0];
+        let fh =
+            crate::lean::compute_check_file_hash(&ws2.root, &ws2.threads["t1"].dir, spec).unwrap();
+        let mut ev = EvidenceFile::default();
+        ev.checks.insert(
+            "lean-ok".into(),
+            CheckReceipt {
+                check_id: "lean-ok".into(),
+                kind: CheckKind::FormalProof,
+                claim_hash: mh.clone(),
+                file_hash: fh.clone(),
+                spec_hash: Some(spec.spec_hash()),
+                passed: true,
+                exit_code: 0,
+                duration_ms: 10,
+                ran_at: chrono::Utc::now(),
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                lean_axioms: Some(vec!["propext".into()]),
+                lean_signature: Some("foo : True".into()),
+                lean_import_hashes: Default::default(),
+            },
+        );
+        let mut ref_hashes = std::collections::BTreeMap::new();
+        ref_hashes.insert("lean-ok".into(), "older-check-hash".into());
+        ev.referee = Some(RefereeRecord {
+            verdict: RefereeVerdict::Pass,
+            claim_hash: mh,
+            reviewer: "blind".into(),
+            driver: None,
+            model: None,
+            model_family: None,
+            effort: None,
+            notes: "ok".into(),
+            recorded_at: chrono::Utc::now(),
+            check_file_hashes: ref_hashes,
+            unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
+        });
+        ws2.save_evidence("t1", "c-formal", &ev).unwrap();
+        let ws3 = Workspace::load(root).unwrap();
+        let eval3 = evaluate_workspace(&ws3);
+        let rep_f =
+            run_referee_prechecks(&ws3, &ws3.threads["t1"], &eval3.threads["t1"], "c-formal");
+        assert!(
+            !rep_f.blockers.iter().any(|b| b.code == "vacuous_proof"),
+            "current formal pass must exempt short inline proof: {:?}",
+            rep_f.blockers
+        );
+        assert!(
+            rep_f
+                .warnings
+                .iter()
+                .any(|w| w.code == "check_modified_since_referee"),
+            "expected check_modified_since_referee warning: {:?}",
+            rep_f.warnings
+        );
     }
 }

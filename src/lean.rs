@@ -1,14 +1,14 @@
 use crate::merkle::{CardKey, parse_card_ref, sha256_file};
-use crate::model::{CardKind, CheckKind, CheckSpec, Lifecycle};
-use crate::workspace::{Workspace, safe_join};
+use crate::model::{CardKind, CheckKind, CheckSpec, ClaimDoc, Lifecycle};
+use crate::workspace::{ThreadData, Workspace, git_show_workspace_file, safe_join};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 pub const MAX_LEAN_LOCAL_IMPORTS: usize = 256;
+pub const STANDARD_LEAN_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
 
 #[derive(Debug, Clone, Default)]
 pub struct LeanImportClosure {
@@ -880,28 +880,6 @@ pub fn compute_check_file_hash(
     compute_check_file_hash_and_imports(ws_root, thread_dir, spec).map(|(h, _)| h)
 }
 
-fn git_show_bytes(ws_root: &Path, git_ref: &str, rel_path: &str) -> Option<Vec<u8>> {
-    if !crate::workspace::is_safe_git_oid_or_head(git_ref) || rel_path.contains('\0') {
-        return None;
-    }
-    let rel_clean = rel_path.trim_start_matches("./");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(ws_root)
-        .args([
-            "show",
-            "--end-of-options",
-            &format!("{git_ref}:./{rel_clean}"),
-        ])
-        .output()
-        .ok()?;
-    if out.status.success() {
-        Some(out.stdout)
-    } else {
-        None
-    }
-}
-
 fn normalize_rel_str(p: &Path) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for c in p.components() {
@@ -932,7 +910,7 @@ pub fn resolve_git_lean_closure(
     git_ref: &str,
 ) -> Option<(String, BTreeMap<String, String>)> {
     let main_rel = normalize_rel_str(&Path::new("threads").join(thread_slug).join(&spec.path))?;
-    let main_bytes = git_show_bytes(ws_root, git_ref, &main_rel)?;
+    let main_bytes = git_show_workspace_file(ws_root, git_ref, &main_rel)?;
     let main_sha = crate::merkle::sha256_bytes(&main_bytes);
     let main_text = String::from_utf8_lossy(&main_bytes).to_string();
 
@@ -944,13 +922,15 @@ pub fn resolve_git_lean_closure(
     }
 
     let thread_prefix = format!("threads/{thread_slug}");
-    let t_toml = git_show_bytes(ws_root, git_ref, &format!("{thread_prefix}/lakefile.toml"))
+    let t_toml =
+        git_show_workspace_file(ws_root, git_ref, &format!("{thread_prefix}/lakefile.toml"))
+            .map(|b| String::from_utf8_lossy(&b).to_string());
+    let t_lean =
+        git_show_workspace_file(ws_root, git_ref, &format!("{thread_prefix}/lakefile.lean"))
+            .map(|b| String::from_utf8_lossy(&b).to_string());
+    let r_toml = git_show_workspace_file(ws_root, git_ref, "lakefile.toml")
         .map(|b| String::from_utf8_lossy(&b).to_string());
-    let t_lean = git_show_bytes(ws_root, git_ref, &format!("{thread_prefix}/lakefile.lean"))
-        .map(|b| String::from_utf8_lossy(&b).to_string());
-    let r_toml = git_show_bytes(ws_root, git_ref, "lakefile.toml")
-        .map(|b| String::from_utf8_lossy(&b).to_string());
-    let r_lean = git_show_bytes(ws_root, git_ref, "lakefile.lean")
+    let r_lean = git_show_workspace_file(ws_root, git_ref, "lakefile.lean")
         .map(|b| String::from_utf8_lossy(&b).to_string());
 
     let (workdir_rel, lake_toml, lake_lean, has_lake) = if t_toml.is_some() || t_lean.is_some() {
@@ -1020,7 +1000,7 @@ pub fn resolve_git_lean_closure(
                 if visited.contains(&cand_rel) {
                     break;
                 }
-                if let Some(bytes) = git_show_bytes(ws_root, git_ref, &cand_rel) {
+                if let Some(bytes) = git_show_workspace_file(ws_root, git_ref, &cand_rel) {
                     visited.insert(cand_rel.clone());
                     if import_hashes.len() >= MAX_LEAN_LOCAL_IMPORTS {
                         let h = compute_lean_closure_hash(&main_sha, &import_hashes);
@@ -1336,12 +1316,92 @@ pub fn find_decl_line(decls: &[LeanDeclLocation], target: &str) -> Option<usize>
         .map(|d| d.line)
 }
 
+/// Collect a card's deduplicated declared Lean symbols `(decl_name, abs_file, module)` from
+/// `formal_proof` check targets and `frontmatter.lean_decls` (shared by `LeanDeclIndex::build`
+/// and `collect_card_lean_advisories`).
+fn card_declared_lean_symbols(
+    td: &ThreadData,
+    doc: &ClaimDoc,
+) -> Vec<(String, Option<PathBuf>, Option<String>)> {
+    let mut out: Vec<(String, Option<PathBuf>, Option<String>)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for ch in &doc.frontmatter.checks {
+        if ch.kind == CheckKind::FormalProof
+            && let Some(ref target) = ch.target
+        {
+            let t = target.trim().to_string();
+            if !t.is_empty() && seen.insert(t.clone()) {
+                out.push((t, safe_join(&td.dir, &ch.path).ok(), ch.module.clone()));
+            }
+        }
+    }
+    let fallback_abs = doc
+        .frontmatter
+        .lean_file
+        .as_deref()
+        .and_then(|lf| safe_join(&td.dir, lf).ok())
+        .or_else(|| {
+            doc.frontmatter
+                .checks
+                .iter()
+                .find(|c| c.kind == CheckKind::FormalProof)
+                .and_then(|c| safe_join(&td.dir, &c.path).ok())
+        });
+    for decl in &doc.frontmatter.lean_decls {
+        let d = decl.trim().to_string();
+        if !d.is_empty() && seen.insert(d.clone()) {
+            out.push((d, fallback_abs.clone(), None));
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct LeanAdvisoryCache {
+    raw_files: BTreeMap<PathBuf, Option<String>>,
+    decls: BTreeMap<PathBuf, Vec<LeanDeclLocation>>,
+    closures: BTreeMap<(PathBuf, Option<String>), LeanImportClosure>,
+}
+
+impl LeanAdvisoryCache {
+    fn raw_text(&mut self, abs: &Path) -> Option<&str> {
+        self.raw_files
+            .entry(abs.to_path_buf())
+            .or_insert_with(|| fs::read_to_string(abs).ok())
+            .as_deref()
+    }
+
+    fn decls_for(&mut self, abs: &Path) -> &[LeanDeclLocation] {
+        if !self.decls.contains_key(abs) {
+            let parsed = self
+                .raw_text(abs)
+                .map(extract_lean_declarations)
+                .unwrap_or_default();
+            self.decls.insert(abs.to_path_buf(), parsed);
+        }
+        &self.decls[abs]
+    }
+
+    fn closure_for(
+        &mut self,
+        ws_root: &Path,
+        thread_dir: &Path,
+        abs: &Path,
+        module: Option<&str>,
+    ) -> &LeanImportClosure {
+        let key = (abs.to_path_buf(), module.map(str::to_string));
+        self.closures
+            .entry(key)
+            .or_insert_with(|| resolve_local_lean_imports(ws_root, thread_dir, abs, module))
+    }
+}
+
 impl LeanDeclIndex {
     /// Build a workspace-wide declaration ownership index from active cards' `formal_proof` check
     /// `target`s and explicit `frontmatter.lean_decls` (covering `Definition` cards & helper lemmas).
     pub fn build(ws: &Workspace) -> Self {
         let mut idx = Self::default();
-        let mut file_decl_cache: BTreeMap<PathBuf, Vec<LeanDeclLocation>> = BTreeMap::new();
+        let mut cache = LeanAdvisoryCache::default();
 
         for (t_slug, td) in &ws.threads {
             for (c_id, doc) in &td.claims {
@@ -1350,51 +1410,14 @@ impl LeanDeclIndex {
                 {
                     continue;
                 }
-                let mut card_decls: Vec<(String, Option<PathBuf>)> = Vec::new();
-                let mut seen_for_card: BTreeSet<String> = BTreeSet::new();
-
-                for ch in &doc.frontmatter.checks {
-                    if ch.kind == CheckKind::FormalProof
-                        && let Some(ref target) = ch.target
-                    {
-                        let t = target.trim().to_string();
-                        if !t.is_empty() && seen_for_card.insert(t.clone()) {
-                            let abs = safe_join(&td.dir, &ch.path).ok();
-                            card_decls.push((t, abs));
-                        }
-                    }
-                }
-                let fallback_abs = doc
-                    .frontmatter
-                    .lean_file
-                    .as_deref()
-                    .and_then(|lf| safe_join(&td.dir, lf).ok())
-                    .or_else(|| {
-                        doc.frontmatter
-                            .checks
-                            .iter()
-                            .find(|c| c.kind == CheckKind::FormalProof)
-                            .and_then(|c| safe_join(&td.dir, &c.path).ok())
-                    });
-                for decl in &doc.frontmatter.lean_decls {
-                    let d = decl.trim().to_string();
-                    if !d.is_empty() && seen_for_card.insert(d.clone()) {
-                        card_decls.push((d, fallback_abs.clone()));
-                    }
-                }
-
-                for (decl, abs_opt) in card_decls {
+                for (decl, abs_opt, _) in card_declared_lean_symbols(td, doc) {
                     let ws_rel = abs_opt
                         .as_deref()
                         .and_then(|p| workspace_rel_path(&ws.root, p));
-                    let line = abs_opt.as_deref().filter(|p| p.is_file()).and_then(|p| {
-                        let decls = file_decl_cache.entry(p.to_path_buf()).or_insert_with(|| {
-                            fs::read_to_string(p)
-                                .map(|s| extract_lean_declarations(&s))
-                                .unwrap_or_default()
-                        });
-                        find_decl_line(decls, &decl)
-                    });
+                    let line = abs_opt
+                        .as_deref()
+                        .filter(|p| p.is_file())
+                        .and_then(|p| find_decl_line(cache.decls_for(p), &decl));
                     let owner = LeanDeclOwner {
                         thread: t_slug.clone(),
                         card_id: c_id.clone(),
@@ -1537,6 +1560,17 @@ pub fn collect_card_lean_advisories(
     thread_slug: &str,
     card_id: &str,
 ) -> Vec<LeanAdvisory> {
+    let mut cache = LeanAdvisoryCache::default();
+    collect_card_lean_advisories_cached(ws, index, thread_slug, card_id, &mut cache)
+}
+
+fn collect_card_lean_advisories_cached(
+    ws: &Workspace,
+    index: &LeanDeclIndex,
+    thread_slug: &str,
+    card_id: &str,
+    cache: &mut LeanAdvisoryCache,
+) -> Vec<LeanAdvisory> {
     let Some(td) = ws.threads.get(thread_slug) else {
         return Vec::new();
     };
@@ -1561,39 +1595,7 @@ pub fn collect_card_lean_advisories(
     };
 
     // 1. Duplicate declaration ownership across active cards
-    let mut own_decls: Vec<(String, Option<PathBuf>, Option<String>)> = Vec::new();
-    for ch in &doc.frontmatter.checks {
-        if ch.kind == CheckKind::FormalProof
-            && let Some(ref t) = ch.target
-        {
-            let trimmed = t.trim().to_string();
-            if !trimmed.is_empty() {
-                own_decls.push((
-                    trimmed,
-                    safe_join(&td.dir, &ch.path).ok(),
-                    ch.module.clone(),
-                ));
-            }
-        }
-    }
-    let fallback_abs = doc
-        .frontmatter
-        .lean_file
-        .as_deref()
-        .and_then(|lf| safe_join(&td.dir, lf).ok())
-        .or_else(|| {
-            doc.frontmatter
-                .checks
-                .iter()
-                .find(|c| c.kind == CheckKind::FormalProof)
-                .and_then(|c| safe_join(&td.dir, &c.path).ok())
-        });
-    for d in &doc.frontmatter.lean_decls {
-        let trimmed = d.trim().to_string();
-        if !trimmed.is_empty() && !own_decls.iter().any(|(x, _, _)| x == &trimmed) {
-            own_decls.push((trimmed, fallback_abs.clone(), None));
-        }
-    }
+    let own_decls = card_declared_lean_symbols(td, doc);
 
     for (decl, abs_opt, mod_opt) in &own_decls {
         if let Some(owners) = index.by_decl.get(decl) {
@@ -1616,17 +1618,16 @@ pub fn collect_card_lean_advisories(
         // 2. Missing declared symbol in bound `.lean` file OR its transitive local imports
         if let Some(abs) = abs_opt
             && abs.is_file()
-            && let Ok(raw) = fs::read_to_string(abs)
+            && cache.raw_text(abs).is_some()
         {
-            let decls = extract_lean_declarations(&raw);
-            let mut found = find_decl_line(&decls, decl).is_some();
+            let mut found = find_decl_line(cache.decls_for(abs), decl).is_some();
             if !found {
-                let closure =
-                    resolve_local_lean_imports(&ws.root, &td.dir, abs, mod_opt.as_deref());
-                for imp_p in &closure.import_paths {
-                    if let Ok(imp_raw) = fs::read_to_string(imp_p)
-                        && find_decl_line(&extract_lean_declarations(&imp_raw), decl).is_some()
-                    {
+                let imp_paths: Vec<PathBuf> = cache
+                    .closure_for(&ws.root, &td.dir, abs, mod_opt.as_deref())
+                    .import_paths
+                    .clone();
+                for imp_p in &imp_paths {
+                    if find_decl_line(cache.decls_for(imp_p), decl).is_some() {
                         found = true;
                         break;
                     }
@@ -1667,15 +1668,17 @@ pub fn collect_card_lean_advisories(
             own_rels.insert(ws_rel.clone());
             closure_rels.insert(ws_rel.clone());
         }
-        let closure = resolve_local_lean_imports(&ws.root, &td.dir, abs, mod_opt.as_deref());
-        if closure.truncated {
-            any_truncated = true;
+        {
+            let closure = cache.closure_for(&ws.root, &td.dir, abs, mod_opt.as_deref());
+            if closure.truncated {
+                any_truncated = true;
+            }
+            for imp_rel in closure.imports.keys() {
+                imported_rels.insert(imp_rel.clone());
+                closure_rels.insert(imp_rel.clone());
+            }
         }
-        for imp_rel in closure.imports.keys() {
-            imported_rels.insert(imp_rel.clone());
-            closure_rels.insert(imp_rel.clone());
-        }
-        if let Ok(raw) = fs::read_to_string(abs) {
+        if let Some(raw) = cache.raw_text(abs).map(str::to_string) {
             let cleaned = strip_lean_comments(&raw);
             body_tokens.extend(collect_lean_ident_tokens(&cleaned));
 
@@ -1685,7 +1688,7 @@ pub fn collect_card_lean_advisories(
             if let Some(ws_rel) = ws_rel_opt
                 && !own_decl_names.is_empty()
             {
-                let mut file_decls = extract_lean_declarations(&raw);
+                let mut file_decls = cache.decls_for(abs).to_vec();
                 file_decls.sort_by_key(|d| d.line);
                 let lines: Vec<&str> = cleaned.lines().collect();
                 let mut scoped = BTreeSet::new();
@@ -1809,10 +1812,13 @@ pub fn collect_card_lean_advisories(
 /// Collect all non-blocking Lean advisories across the workspace (deterministic card order).
 pub fn collect_workspace_lean_advisories(ws: &Workspace) -> Vec<LeanAdvisory> {
     let index = LeanDeclIndex::build(ws);
+    let mut cache = LeanAdvisoryCache::default();
     let mut out = Vec::new();
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
-            out.extend(collect_card_lean_advisories(ws, &index, t_slug, c_id));
+            out.extend(collect_card_lean_advisories_cached(
+                ws, &index, t_slug, c_id, &mut cache,
+            ));
         }
     }
     out
@@ -2161,6 +2167,33 @@ end Outer
             !closure.imports.keys().any(|k| k.contains("Escaped")),
             "local [[require]] path escaping workspace must be ignored: {:?}",
             closure.imports
+        );
+    }
+
+    #[test]
+    fn noncomputable_section_preserves_enclosing_namespace_scope() {
+        let src = "\
+namespace Spectral
+noncomputable section Helpers
+def helper : Nat := 1
+end Helpers
+theorem after_section : True := trivial
+noncomputable section
+def anon_helper : Nat := 2
+end
+theorem after_anon : True := trivial
+end Spectral
+";
+        let decls = extract_lean_declarations(src);
+        let fqns: Vec<&str> = decls.iter().map(|d| d.fqn.as_str()).collect();
+        assert_eq!(
+            fqns,
+            vec![
+                "Spectral.helper",
+                "Spectral.after_section",
+                "Spectral.anon_helper",
+                "Spectral.after_anon",
+            ]
         );
     }
 }

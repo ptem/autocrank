@@ -1,6 +1,6 @@
 use crate::lean::{
-    compute_check_file_hash_and_imports, resolve_lean_workdir, resolve_local_lean_imports,
-    strip_lean_comments,
+    STANDARD_LEAN_AXIOMS, compute_check_file_hash_and_imports, resolve_lean_workdir,
+    resolve_local_lean_imports, strip_lean_comments,
 };
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace};
 use crate::model::*;
@@ -33,7 +33,11 @@ pub enum BoundCheckOutcome {
     TimedOut(Duration),
 }
 
-const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
+const EXIT_BAD_AXIOMS: i32 = 2;
+const EXIT_PARSE_OR_SENTINEL: i32 = 3;
+const EXIT_MISSING_MODULE: i32 = 4;
+const EXIT_FRESH_CHECKER_FAIL: i32 = 5;
+const EXIT_BYPASS_OR_PATH_MISMATCH: i32 = 6;
 
 /// Validate that a Lean identifier (`target` or `module`) is a non-empty dot-separated path of
 /// ordinary identifier segments with zero whitespace, newlines, quotes, or comment delimiters.
@@ -361,32 +365,53 @@ fn scan_lean_sources_for_bypass_with_cap(
     files_to_scan.sort();
     files_to_scan.dedup();
     for p in &files_to_scan {
-        if let Ok(raw) = std::fs::read_to_string(p) {
-            let cleaned = strip_lean_comments(&raw);
-            let lbl = p
-                .strip_prefix(workdir)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .to_string();
-            if let Some(reason) = check_lean_text_for_bypass(&lbl, &cleaned, enforce_kernel_tc) {
-                return Some(reason);
+        let raw = match std::fs::read_to_string(p) {
+            Ok(s) => s,
+            Err(e) => {
+                let lbl = p
+                    .strip_prefix(workdir)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .to_string();
+                return Some(format!("cannot read `{lbl}` during Lean bypass scan: {e}"));
             }
+        };
+        let cleaned = strip_lean_comments(&raw);
+        let lbl = p
+            .strip_prefix(workdir)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .to_string();
+        if let Some(reason) = check_lean_text_for_bypass(&lbl, &cleaned, enforce_kernel_tc) {
+            return Some(reason);
         }
     }
     if enforce_kernel_tc {
         let lf_toml = workdir.join("lakefile.toml");
-        if lf_toml.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&lf_toml)
-        {
+        if lf_toml.is_file() {
+            let raw = match std::fs::read_to_string(&lf_toml) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Some(format!(
+                        "cannot read `lakefile.toml` during Lean bypass scan: {e}"
+                    ));
+                }
+            };
             let cleaned = strip_toml_comments(&raw);
             if cleaned.contains("skipKernelTC") {
                 return Some("`lakefile.toml` enables forbidden `skipKernelTC` Lean option".into());
             }
         }
         let lf_lean = workdir.join("lakefile.lean");
-        if lf_lean.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&lf_lean)
-        {
+        if lf_lean.is_file() {
+            let raw = match std::fs::read_to_string(&lf_lean) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Some(format!(
+                        "cannot read `lakefile.lean` during Lean bypass scan: {e}"
+                    ));
+                }
+            };
             let cleaned = strip_lean_comments(&raw);
             if cleaned.contains("skipKernelTC") {
                 return Some("`lakefile.lean` enables forbidden `skipKernelTC` Lean option".into());
@@ -495,7 +520,7 @@ pub fn parse_and_validate_lean_axioms(stdout: &str, target: &str) -> Result<(Vec
             }
             let valid = axioms
                 .iter()
-                .all(|a| ALLOWED_LEAN_AXIOMS.contains(&a.as_str()));
+                .all(|a| STANDARD_LEAN_AXIOMS.contains(&a.as_str()));
             return Ok((axioms, valid));
         }
     }
@@ -631,11 +656,12 @@ pub async fn execute_bound_check_with_options(
         bail!("check file not found: {}", check_path.display());
     }
     let (file_hash, lean_import_hashes) =
-        compute_check_file_hash_and_imports(&ws.root, &thread.dir, spec).unwrap_or_default();
+        compute_check_file_hash_and_imports(&ws.root, &thread.dir, spec)
+            .ok_or_else(|| anyhow!("failed to hash check file `{}`", check_path.display()))?;
 
     let eff_timeout = opts.timeout.unwrap_or(DEFAULT_CHECK_TIMEOUT);
     let t0 = Instant::now();
-    let (passed, exit_code, stdout, stderr, lean_axioms, lean_sig) = match spec.kind {
+    let res = match spec.kind {
         CheckKind::FormalProof => {
             match run_lean_formal_check(
                 ws,
@@ -683,9 +709,14 @@ pub async fn execute_bound_check_with_options(
                     stderr,
                 } => {
                     let code = status.code().unwrap_or(-1);
-                    let out_s = String::from_utf8_lossy(&stdout).to_string();
-                    let err_s = String::from_utf8_lossy(&stderr).to_string();
-                    (code == 0, code, out_s, err_s, None, None)
+                    LeanCheckResult {
+                        passed: code == 0,
+                        exit_code: code,
+                        stdout: String::from_utf8_lossy(&stdout).to_string(),
+                        stderr: String::from_utf8_lossy(&stderr).to_string(),
+                        lean_axioms: None,
+                        lean_signature: None,
+                    }
                 }
                 RunOutcome::Cancelled => return Ok(BoundCheckOutcome::Cancelled),
                 RunOutcome::TimedOut => return Ok(BoundCheckOutcome::TimedOut(eff_timeout)),
@@ -699,14 +730,14 @@ pub async fn execute_bound_check_with_options(
         kind: spec.kind,
         claim_hash,
         file_hash,
-        passed,
-        exit_code,
+        passed: res.passed,
+        exit_code: res.exit_code,
         duration_ms,
         ran_at: Utc::now(),
-        stdout_tail: tail_string(&stdout, 4000),
-        stderr_tail: tail_string(&stderr, 2000),
-        lean_axioms,
-        lean_signature: lean_sig,
+        stdout_tail: tail_string(&res.stdout, 4000),
+        stderr_tail: tail_string(&res.stderr, 2000),
+        lean_axioms: res.lean_axioms,
+        lean_signature: res.lean_signature,
         lean_import_hashes,
         spec_hash: Some(spec.spec_hash()),
     })))
@@ -778,23 +809,30 @@ pub async fn run_bound_check_with_lock(
     Ok(receipt)
 }
 
-type LeanCheckFields = (
-    bool,
-    i32,
-    String,
-    String,
-    Option<Vec<String>>,
-    Option<String>,
-);
+struct LeanCheckResult {
+    passed: bool,
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+    lean_axioms: Option<Vec<String>>,
+    lean_signature: Option<String>,
+}
 
 enum LeanCheckOutcome {
-    Completed(LeanCheckFields),
+    Completed(LeanCheckResult),
     Cancelled,
     TimedOut,
 }
 
 fn lean_preflight_rejection(stderr: String) -> LeanCheckOutcome {
-    LeanCheckOutcome::Completed((false, 6, String::new(), stderr, None, None))
+    LeanCheckOutcome::Completed(LeanCheckResult {
+        passed: false,
+        exit_code: EXIT_BYPASS_OR_PATH_MISMATCH,
+        stdout: String::new(),
+        stderr,
+        lean_axioms: None,
+        lean_signature: None,
+    })
 }
 
 async fn run_lean_formal_check(
@@ -902,17 +940,17 @@ async fn run_lean_formal_check(
                 RunOutcome::TimedOut => return Ok(LeanCheckOutcome::TimedOut),
             };
         if !build_status.success() {
-            return Ok(LeanCheckOutcome::Completed((
-                false,
-                build_status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&build_stdout).to_string(),
-                format!(
+            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+                passed: false,
+                exit_code: build_status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&build_stdout).to_string(),
+                stderr: format!(
                     "[autocrank] `lake build {module}` failed:\n{}",
                     String::from_utf8_lossy(&build_stderr)
                 ),
-                None,
-                None,
-            )));
+                lean_axioms: None,
+                lean_signature: None,
+            }));
         }
         format!("import {module}\n{trailer}")
     } else {
@@ -952,28 +990,28 @@ async fn run_lean_formal_check(
 
     let clean_stdout = strip_lean_sentinels(&stdout, &sig_sentinel, &ax_sentinel);
     if code != 0 {
-        return Ok(LeanCheckOutcome::Completed((
-            false,
-            code,
-            clean_stdout,
+        return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+            passed: false,
+            exit_code: code,
+            stdout: clean_stdout,
             stderr,
-            None,
-            None,
-        )));
+            lean_axioms: None,
+            lean_signature: None,
+        }));
     }
 
     let (sig_region, ax_region) =
         match slice_lean_sentinel_regions(&stdout, &sig_sentinel, &ax_sentinel) {
             Ok(regions) => regions,
             Err(e) => {
-                return Ok(LeanCheckOutcome::Completed((
-                    false,
-                    3,
-                    clean_stdout,
-                    format!("{stderr}\n[autocrank] {e}"),
-                    None,
-                    None,
-                )));
+                return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+                    passed: false,
+                    exit_code: EXIT_PARSE_OR_SENTINEL,
+                    stdout: clean_stdout,
+                    stderr: format!("{stderr}\n[autocrank] {e}"),
+                    lean_axioms: None,
+                    lean_signature: None,
+                }));
             }
         };
 
@@ -981,42 +1019,42 @@ async fn run_lean_formal_check(
     let (axioms, valid) = match parse_and_validate_lean_axioms(&ax_region, target) {
         Ok(pair) => pair,
         Err(e) => {
-            return Ok(LeanCheckOutcome::Completed((
-                false,
-                3,
-                clean_stdout,
-                format!("{stderr}\n[autocrank] {e}"),
-                None,
-                sig,
-            )));
+            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+                passed: false,
+                exit_code: EXIT_PARSE_OR_SENTINEL,
+                stdout: clean_stdout,
+                stderr: format!("{stderr}\n[autocrank] {e}"),
+                lean_axioms: None,
+                lean_signature: sig,
+            }));
         }
     };
 
     if !valid {
-        return Ok(LeanCheckOutcome::Completed((
-            false,
-            2,
-            clean_stdout,
+        return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+            passed: false,
+            exit_code: EXIT_BAD_AXIOMS,
+            stdout: clean_stdout,
             stderr,
-            Some(axioms),
-            sig,
-        )));
+            lean_axioms: Some(axioms),
+            lean_signature: sig,
+        }));
     }
 
     // Optional independent fresh-environment kernel replay via `leanchecker --fresh <module>`.
     if spec.fresh_checker {
         let Some(ref module) = spec.module else {
-            return Ok(LeanCheckOutcome::Completed((
-                false,
-                4,
-                clean_stdout,
-                format!(
+            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+                passed: false,
+                exit_code: EXIT_MISSING_MODULE,
+                stdout: clean_stdout,
+                stderr: format!(
                     "{stderr}\n[autocrank] `fresh_checker = true` requires `module` to be set on formal_proof check `{}`",
                     spec.id
                 ),
-                Some(axioms),
-                sig,
-            )));
+                lean_axioms: Some(axioms),
+                lean_signature: sig,
+            }));
         };
         let rem = remaining();
         if rem.is_zero() {
@@ -1050,53 +1088,62 @@ async fn run_lean_formal_check(
             Ok(RunOutcome::Cancelled) => return Ok(LeanCheckOutcome::Cancelled),
             Ok(RunOutcome::TimedOut) => return Ok(LeanCheckOutcome::TimedOut),
             Err(e) => {
-                return Ok(LeanCheckOutcome::Completed((
-                    false,
-                    5,
-                    clean_stdout,
-                    format!(
+                return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+                    passed: false,
+                    exit_code: EXIT_FRESH_CHECKER_FAIL,
+                    stdout: clean_stdout,
+                    stderr: format!(
                         "{stderr}\n[autocrank] failed to spawn `{lc_bin} {}`: {e} (install `leanchecker` or disable `fresh_checker`)",
                         lc_args.join(" ")
                     ),
-                    Some(axioms),
-                    sig,
-                )));
+                    lean_axioms: Some(axioms),
+                    lean_signature: sig,
+                }));
             }
         };
         let lc_stdout = String::from_utf8_lossy(&lc_raw_out);
         let lc_stderr = String::from_utf8_lossy(&lc_raw_err);
         if !lc_status.success() {
-            return Ok(LeanCheckOutcome::Completed((
-                false,
-                lc_status.code().unwrap_or(5),
-                format!("{clean_stdout}\n{lc_stdout}"),
-                format!(
+            return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+                passed: false,
+                exit_code: lc_status.code().unwrap_or(EXIT_FRESH_CHECKER_FAIL),
+                stdout: format!("{clean_stdout}\n{lc_stdout}"),
+                stderr: format!(
                     "{stderr}\n[autocrank] `leanchecker --fresh {module}` failed:\n{lc_stderr}"
                 ),
-                Some(axioms),
-                sig,
-            )));
+                lean_axioms: Some(axioms),
+                lean_signature: sig,
+            }));
         }
         let combined_out =
             format!("{clean_stdout}\n[autocrank] leanchecker --fresh {module}: OK\n{lc_stdout}");
-        return Ok(LeanCheckOutcome::Completed((
-            true,
-            0,
-            combined_out,
+        return Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+            passed: true,
+            exit_code: 0,
+            stdout: combined_out,
             stderr,
-            Some(axioms),
-            sig,
-        )));
+            lean_axioms: Some(axioms),
+            lean_signature: sig,
+        }));
     }
 
-    Ok(LeanCheckOutcome::Completed((
-        true,
-        0,
-        clean_stdout,
+    Ok(LeanCheckOutcome::Completed(LeanCheckResult {
+        passed: true,
+        exit_code: 0,
+        stdout: clean_stdout,
         stderr,
-        Some(axioms),
-        sig,
-    )))
+        lean_axioms: Some(axioms),
+        lean_signature: sig,
+    }))
+}
+
+fn is_typst_compiler_cmd(cmd: &[String]) -> bool {
+    cmd.iter().any(|tok| {
+        Path::new(tok)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("typst") || n.eq_ignore_ascii_case("typst.exe"))
+    })
 }
 
 /// Opt-in LaTeX / Typst compilation to PDF (strictly confined to workspace; `-no-shell-escape`).
@@ -1114,32 +1161,58 @@ pub async fn compile_pdf(
     if !src_path.is_file() {
         bail!("source document not found: {}", src_path.display());
     }
-    let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let cmd_parts = if ext == "typ" {
-        match ws.resolve_pdf_compiler(thread) {
-            Some(c) if c.first().is_some_and(|b| b.contains("typst")) => c,
-            _ => vec!["typst".into(), "compile".into()],
-        }
-    } else {
-        ws.resolve_pdf_compiler(thread).unwrap_or_else(|| {
-            vec![
-                "pdflatex".into(),
-                "-no-shell-escape".into(),
-                "-interaction=nonstopmode".into(),
-                "-halt-on-error".into(),
-            ]
-        })
-    };
-    let (bin, args) = cmd_parts
-        .split_first()
-        .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "tex" | "typ") {
+        bail!(
+            "compile_pdf supports only `.tex` and `.typ` files, got `{}`",
+            src_path.display()
+        );
+    }
     let parent = src_path.parent().unwrap_or(&thread.dir);
     let fname = src_path
         .file_name()
         .ok_or_else(|| anyhow!("invalid source filename"))?;
+    let fname_lossy = fname.to_string_lossy();
+    if fname_lossy.starts_with('-') {
+        bail!(
+            "refusing to compile source filename starting with `-`: `{}`",
+            fname_lossy
+        );
+    }
+    let guarded_fname = Path::new(".").join(fname);
+
+    let configured = ws.resolve_pdf_compiler(thread);
+    let cmd_parts = if ext == "typ" {
+        match configured {
+            Some(c) if is_typst_compiler_cmd(&c) => c,
+            _ => vec!["typst".into(), "compile".into()],
+        }
+    } else {
+        match configured {
+            Some(c) if !is_typst_compiler_cmd(&c) => c,
+            _ => vec![
+                "pdflatex".into(),
+                "-no-shell-escape".into(),
+                "-interaction=nonstopmode".into(),
+                "-halt-on-error".into(),
+            ],
+        }
+    };
+    let (bin, args) = cmd_parts
+        .split_first()
+        .ok_or_else(|| anyhow!("empty pdf_compiler command"))?;
+    let is_typst = ext == "typ";
 
     let mut cmd1 = Command::new(bin);
-    cmd1.args(args).arg(fname).current_dir(parent);
+    cmd1.args(args);
+    if is_typst {
+        cmd1.arg("--");
+    }
+    cmd1.arg(&guarded_fname).current_dir(parent);
     let (mut status, mut raw_stdout, mut raw_stderr) =
         match run_command_bounded(cmd1, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), None)
             .await
@@ -1164,7 +1237,7 @@ pub async fn compile_pdf(
             || out_first.contains("Label(s) may have changed")
         {
             let mut cmd2 = Command::new(bin);
-            cmd2.args(args).arg(fname).current_dir(parent);
+            cmd2.args(args).arg(&guarded_fname).current_dir(parent);
             match run_command_bounded(cmd2, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), None)
                 .await
                 .with_context(|| format!("failed second pass of `{bin}`"))?
@@ -1919,6 +1992,255 @@ Formal.
                 .as_deref()
                 .is_some_and(|s| s.contains("exceeded 3 files")),
             "exceeding scan cap (4 files with cap=3) must fail closed: {trunc_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compile_pdf_guards_extensions_leading_dash_wrappers_two_pass_and_missing_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "pdf-test", "t1", VerificationMode::Hybrid).unwrap();
+        let notes = root.join("threads/t1/notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("draft.tex"), "\\documentclass{article}\n").unwrap();
+        std::fs::write(notes.join("draft.typ"), "= Hello\n").unwrap();
+        std::fs::write(notes.join("notes.md"), "# Markdown\n").unwrap();
+        std::fs::write(notes.join("-shell-escape.tex"), "sneaky\n").unwrap();
+
+        // Mock compiler wrapper that logs invocations and writes a PDF unless requested not to.
+        let bin_dir = root.join("mock_bins");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mock_pdflatex = bin_dir.join("mock-pdflatex");
+        let count_file = root.join("tex_pass_count");
+        std::fs::write(
+            &mock_pdflatex,
+            format!(
+                "#!/bin/sh\ncnt=0\n[ -f \"{cf}\" ] && cnt=$(cat \"{cf}\")\ncnt=$((cnt + 1))\necho \"$cnt\" > \"{cf}\"\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  ./*) ;;\n  *) echo \"expected ./ guarded filename, got $last\" >&2; exit 9 ;;\nesac\nif [ \"$cnt\" -eq 1 ]; then\n  echo \"Rerun to get cross-references right\"\nfi\nprintf '%%PDF-1.4\\n' > \"$(basename \"$last\" .tex).pdf\"\n",
+                cf = count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_pdflatex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Mock wrapped typst: `mock-wrap typst compile -- ./draft.typ`
+        let mock_wrap = bin_dir.join("mock-wrap");
+        std::fs::write(
+            &mock_wrap,
+            "#!/bin/sh\n# Expect: typst compile -- ./draft.typ\nif [ \"$1\" != \"typst\" ] || [ \"$2\" != \"compile\" ] || [ \"$3\" != \"--\" ]; then\n  echo \"bad typst wrapper args: $*\" >&2\n  exit 8\nfi\nprintf '%%PDF-1.4\\n' > \"$(basename \"$4\" .typ).pdf\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Mock exit-0-without-PDF compiler
+        let mock_nopdf = bin_dir.join("mock-nopdf");
+        std::fs::write(&mock_nopdf, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mock_nopdf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Disallowed extension (.md) and leading-dash filename rejected before spawning.
+        let ws0 = Workspace::load(root).unwrap();
+        let err_ext = rt
+            .block_on(compile_pdf(&ws0, "t1", "notes/notes.md"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_ext.contains(".tex") && err_ext.contains(".typ"),
+            "{err_ext}"
+        );
+        let err_dash = rt
+            .block_on(compile_pdf(&ws0, "t1", "notes/-shell-escape.tex"))
+            .unwrap_err()
+            .to_string();
+        assert!(err_dash.contains("starting with `-`"), "{err_dash}");
+
+        // 2. `.tex` two-pass compilation + `#label` fragment stripping + `./` guard.
+        let proj_tex = format!(
+            "name = \"pdf-test\"\npdf_compiler = [\"{}\"]\n",
+            mock_pdflatex.display()
+        );
+        std::fs::write(root.join("project.toml"), &proj_tex).unwrap();
+        let ws_tex = Workspace::load(root).unwrap();
+        let (pdf_path, _) = rt
+            .block_on(compile_pdf(&ws_tex, "t1", "notes/draft.tex#thm:main"))
+            .unwrap();
+        assert!(pdf_path.ends_with("notes/draft.pdf") && pdf_path.is_file());
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+
+        // 3. Wrapped Typst compiler (`[".../mock-wrap", "typst", "compile"]`) detected across argv.
+        assert!(is_typst_compiler_cmd(&[
+            "nix".into(),
+            "develop".into(),
+            "--command".into(),
+            "typst".into(),
+            "compile".into(),
+        ]));
+        let proj_typ = format!(
+            "name = \"pdf-test\"\npdf_compiler = [\"{}\", \"typst\", \"compile\"]\n",
+            mock_wrap.display()
+        );
+        std::fs::write(root.join("project.toml"), proj_typ).unwrap();
+        let ws_typ = Workspace::load(root).unwrap();
+        let (typ_pdf, _) = rt
+            .block_on(compile_pdf(&ws_typ, "t1", "notes/draft.typ"))
+            .unwrap();
+        assert!(typ_pdf.ends_with("notes/draft.pdf") && typ_pdf.is_file());
+
+        // 4. Exit 0 without producing a PDF errors cleanly.
+        std::fs::remove_file(notes.join("draft.pdf")).unwrap();
+        let proj_no = format!(
+            "name = \"pdf-test\"\npdf_compiler = [\"{}\"]\n",
+            mock_nopdf.display()
+        );
+        std::fs::write(root.join("project.toml"), proj_no).unwrap();
+        let ws_no = Workspace::load(root).unwrap();
+        let err_no = rt
+            .block_on(compile_pdf(&ws_no, "t1", "notes/draft.tex"))
+            .unwrap_err()
+            .to_string();
+        assert!(err_no.contains("PDF was not created"), "{err_no}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_checker_and_runner_error_paths_execute_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "fc-test", "t1", VerificationMode::Hybrid).unwrap();
+        let formal = root.join("threads/t1/formal");
+        std::fs::create_dir_all(&formal).unwrap();
+        std::fs::write(formal.join("lakefile.toml"), "name = \"Demo\"\n").unwrap();
+        std::fs::write(
+            formal.join("Demo.lean"),
+            "set_option debug.skipKernelTC true\ntheorem ok : True := trivial\n",
+        )
+        .unwrap();
+
+        // Mock `lake` handling `build`, `env lean --stdin`, and `env leanchecker --fresh <mod>`.
+        let bin_dir = root.join("mock_lake");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mock_lake = bin_dir.join("lake");
+        let mode_file = root.join("mock_lake_mode");
+        std::fs::write(
+            &mock_lake,
+            format!(
+                "#!/bin/sh\nmode=$(cat \"{mf}\" 2>/dev/null || echo ok)\nif [ \"$1\" = \"build\" ]; then\n  [ \"$mode\" = \"build_fail\" ] && {{ echo \"build boom\" >&2; exit 1; }}\n  exit 0\nfi\nif [ \"$1\" = \"env\" ] && [ \"$2\" = \"lean\" ]; then\n  stdin_txt=$(cat)\n  [ \"$mode\" = \"no_sentinel\" ] && {{ echo \"plain output\"; exit 0; }}\n  sig=$(printf '%s\\n' \"$stdin_txt\" | sed -n 's/.*\"\\(__AUTOCRANK_SIG_[^\"]*\\)\".*/\\1/p' | head -n1)\n  ax=$(printf '%s\\n' \"$stdin_txt\" | sed -n 's/.*\"\\(__AUTOCRANK_AXIOMS_[^\"]*\\)\".*/\\1/p' | head -n1)\n  echo \"$sig\"\n  echo \"@ok : True\"\n  echo \"$ax\"\n  echo \"'ok' does not depend on any axioms\"\n  exit 0\nfi\nif [ \"$1\" = \"env\" ] && [ \"$2\" = \"leanchecker\" ]; then\n  [ \"$mode\" = \"lc_fail\" ] && {{ echo \"kernel rejected\" >&2; exit 7; }}\n  echo \"leanchecker ok\"\n  exit 0\nfi\nexit 2\n",
+                mf = mode_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_lake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let proj = format!(
+            "name = \"fc-test\"\n[runners]\nlean = [\"{}\", \"env\", \"lean\"]\n",
+            mock_lake.display()
+        );
+        std::fs::write(root.join("project.toml"), proj).unwrap();
+
+        let card_md = r#"+++
+title = "Fresh Checker Card"
+kind = "claim"
+
+[[checks]]
+id = "fc-ok"
+kind = "formal_proof"
+path = "formal/Demo.lean"
+target = "ok"
+module = "Demo"
+fresh_checker = true
+
+[[checks]]
+id = "fc-nomod"
+kind = "formal_proof"
+path = "formal/Demo.lean"
+target = "ok"
+fresh_checker = true
+
+[[checks]]
+id = "skip-no-fc"
+kind = "formal_proof"
+path = "formal/Demo.lean"
+target = "ok"
+module = "Demo"
+
+[[checks]]
+id = "missing-file"
+kind = "sanity"
+path = "checks/nope.py"
+
+[[checks]]
+id = "bad-runner"
+kind = "sanity"
+path = "formal/Demo.lean"
+runner = "nonexistent_runner"
++++
+
+## Statement
+
+Fresh checker test claim.
+
+## Proof
+
+Formalized in Lean.
+"#;
+        std::fs::write(root.join("threads/t1/cards/c1.md"), card_md).unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Without `fresh_checker = true`, `debug.skipKernelTC` in Demo.lean is rejected (exit 6).
+        std::fs::write(&mode_file, "ok").unwrap();
+        let rec_skip = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "skip-no-fc"))
+            .unwrap();
+        assert!(!rec_skip.passed && rec_skip.exit_code == 6);
+
+        // 2. With `fresh_checker = true` and `module = "Demo"`, `skipKernelTC` is allowed and `leanchecker --fresh` passes!
+        let rec_fc = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "fc-ok"))
+            .unwrap();
+        assert!(rec_fc.passed, "stderr: {}", rec_fc.stderr_tail);
+        assert!(rec_fc.stdout_tail.contains("leanchecker --fresh Demo: OK"));
+
+        // 3. `fresh_checker = true` with missing `module` fails with exit 4.
+        let rec_nomod = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "fc-nomod"))
+            .unwrap();
+        assert!(!rec_nomod.passed && rec_nomod.exit_code == 4);
+
+        // 4. `leanchecker --fresh` non-zero exit fails cleanly with exit 7.
+        std::fs::write(&mode_file, "lc_fail").unwrap();
+        let rec_lcf = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "fc-ok"))
+            .unwrap();
+        assert!(!rec_lcf.passed && rec_lcf.exit_code == 7);
+        assert!(rec_lcf.stderr_tail.contains("kernel rejected"));
+
+        // 5. `lake build` failure and missing sentinels fail cleanly.
+        std::fs::write(&mode_file, "build_fail").unwrap();
+        let rec_bf = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "fc-ok"))
+            .unwrap();
+        assert!(!rec_bf.passed && rec_bf.stderr_tail.contains("build boom"));
+
+        std::fs::write(&mode_file, "no_sentinel").unwrap();
+        let rec_ns = rt
+            .block_on(execute_bound_check(&ws, "t1", "c1", "fc-ok"))
+            .unwrap();
+        assert!(!rec_ns.passed && rec_ns.exit_code == 3);
+
+        // 6. Missing check file and unconfigured runner return explicit errors.
+        assert!(
+            rt.block_on(execute_bound_check(&ws, "t1", "c1", "missing-file"))
+                .is_err()
+        );
+        assert!(
+            rt.block_on(execute_bound_check(&ws, "t1", "c1", "bad-runner"))
+                .is_err()
         );
     }
 }

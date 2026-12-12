@@ -270,28 +270,10 @@ fn resolve_git_commit_oid(root: &Path, git_ref: &str) -> Result<String> {
 }
 
 fn git_show_file_bytes(root: &Path, git_ref: &str, rel_path: &str) -> Option<Vec<u8>> {
-    if !crate::workspace::is_safe_git_oid_or_head(git_ref) || rel_path.contains('\0') {
-        return None;
-    }
     if !is_inside_git_work_tree(root) {
         return None;
     }
-    let rel_clean = rel_path.trim_start_matches("./");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "show",
-            "--end-of-options",
-            &format!("{git_ref}:./{rel_clean}"),
-        ])
-        .output()
-        .ok()?;
-    if out.status.success() {
-        Some(out.stdout)
-    } else {
-        None
-    }
+    crate::workspace::git_show_workspace_file(root, git_ref, rel_path)
 }
 
 #[derive(Clone, Copy)]
@@ -1261,37 +1243,23 @@ fn compose_prompt_with_corpus(
             }
             for raw_ref in &claim.frontmatter.sources {
                 let (sid, ex_opt) = parse_source_ref(raw_ref);
-                if let Some(s) = thread.sources.sources.get(sid) {
+                if let Some(resolved) = ws.resolve_source(&thread.slug, sid) {
                     // Unhashed `ref_note` stays hidden from blind referees (matching `## Notes` isolation).
-                    let meta = if role == PromptRole::Referee || s.ref_note.trim().is_empty() {
-                        format!("`{raw_ref}` [{}]: {}", s.provenance.label(), s.citation)
-                    } else {
-                        format!(
-                            "`{raw_ref}` [{}]: {} ({})",
-                            s.provenance.label(),
-                            s.citation,
-                            s.ref_note
-                        )
-                    };
-                    push_anchored_bullet(
-                        &mut out,
-                        use_anchors.then_some(&mut corpus),
-                        "EX",
-                        &meta,
-                        "- ",
-                        "  ",
-                    );
-                } else if let Some(ls) = ws.library.index.sources.get(sid) {
-                    let meta = if role == PromptRole::Referee || ls.ref_note.trim().is_empty() {
-                        format!("`{raw_ref}` [{}]: {}", ls.provenance.label(), ls.citation)
-                    } else {
-                        format!(
-                            "`{raw_ref}` [{}]: {} ({})",
-                            ls.provenance.label(),
-                            ls.citation,
-                            ls.ref_note
-                        )
-                    };
+                    let meta =
+                        if role == PromptRole::Referee || resolved.ref_note().trim().is_empty() {
+                            format!(
+                                "`{raw_ref}` [{}]: {}",
+                                resolved.provenance().label(),
+                                resolved.citation()
+                            )
+                        } else {
+                            format!(
+                                "`{raw_ref}` [{}]: {} ({})",
+                                resolved.provenance().label(),
+                                resolved.citation(),
+                                resolved.ref_note()
+                            )
+                        };
                     push_anchored_bullet(
                         &mut out,
                         use_anchors.then_some(&mut corpus),
@@ -4260,28 +4228,25 @@ pub fn resolve_fidelity_baseline(
         .claims
         .get(card)
         .ok_or_else(|| anyhow!("unknown card `{thread}/{card}`"))?;
-    let to_git_sha = resolve_git_commit_oid(&ws.root, "HEAD").ok();
+    let head_oid = resolve_git_commit_oid(&ws.root, "HEAD").ok();
+    let clean_to_git_sha = crate::workspace::git_head_if_card_cone_clean(ws, thread, card);
 
     match target {
         FidelityTarget::GitRef(r) => {
             let oid = resolve_git_commit_oid(&ws.root, r)?;
-            build_git_ref_baseline(ws, thread, card, cur_doc, &oid, to_git_sha)
+            build_git_ref_baseline(ws, thread, card, cur_doc, &oid, clean_to_git_sha)
         }
-        FidelityTarget::Excerpt => build_excerpt_baseline(ws, thread, card, cur_doc, to_git_sha),
+        FidelityTarget::Excerpt => {
+            build_excerpt_baseline(ws, thread, card, cur_doc, clean_to_git_sha)
+        }
         FidelityTarget::Auto => {
             if is_inside_git_work_tree(&ws.root) {
                 let mut seen_oids: BTreeSet<String> = BTreeSet::new();
-                // 1. Check dirty working tree vs HEAD first
-                if let Some(ref head_oid) = to_git_sha
-                    && seen_oids.insert(head_oid.clone())
-                    && let Ok(b) = build_git_ref_baseline(
-                        ws,
-                        thread,
-                        card,
-                        cur_doc,
-                        head_oid,
-                        to_git_sha.clone(),
-                    )
+                // 1. Check dirty working tree vs HEAD first (working tree differs from HEAD,
+                //    so `to_git_sha` is strictly `None`).
+                if let Some(ref h_oid) = head_oid
+                    && seen_oids.insert(h_oid.clone())
+                    && let Ok(b) = build_git_ref_baseline(ws, thread, card, cur_doc, h_oid, None)
                     && baseline_has_any_change(&b)
                 {
                     return Ok(b);
@@ -4293,9 +4258,14 @@ pub fn resolve_fidelity_baseline(
                     if !seen_oids.insert(oid.clone()) {
                         continue;
                     }
-                    if let Ok(b) =
-                        build_git_ref_baseline(ws, thread, card, cur_doc, &oid, to_git_sha.clone())
-                        && baseline_has_any_change(&b)
+                    if let Ok(b) = build_git_ref_baseline(
+                        ws,
+                        thread,
+                        card,
+                        cur_doc,
+                        &oid,
+                        clean_to_git_sha.clone(),
+                    ) && baseline_has_any_change(&b)
                     {
                         return Ok(b);
                     }
@@ -4319,9 +4289,14 @@ pub fn resolve_fidelity_baseline(
                     if !seen_oids.insert(oid.clone()) {
                         continue;
                     }
-                    if let Ok(b) =
-                        build_git_ref_baseline(ws, thread, card, cur_doc, &oid, to_git_sha.clone())
-                        && baseline_has_any_change(&b)
+                    if let Ok(b) = build_git_ref_baseline(
+                        ws,
+                        thread,
+                        card,
+                        cur_doc,
+                        &oid,
+                        clean_to_git_sha.clone(),
+                    ) && baseline_has_any_change(&b)
                     {
                         return Ok(b);
                     }
@@ -4330,7 +4305,7 @@ pub fn resolve_fidelity_baseline(
 
             // 4. Fall back to `audited_excerpt` when present
             if cur_doc.frontmatter.audited_excerpt.is_some() {
-                return build_excerpt_baseline(ws, thread, card, cur_doc, to_git_sha);
+                return build_excerpt_baseline(ws, thread, card, cur_doc, clean_to_git_sha);
             }
 
             bail!(
@@ -7304,6 +7279,35 @@ mod tests {
                 .any(|(r, _, body)| r == "p1#branch-ex" && body.contains("Branch-only theorem")),
             "GitPair baseline must load branch-only excerpts from head_oid: {:?}",
             baseline.context_excerpts
+        );
+
+        // Dirty working tree statement vs HEAD must set `to_git_sha = None`; committed clean revision
+        // must stamp `to_git_sha = Some(head_oid)`.
+        fs::write(
+            groot.join("threads/t1/cards/claim1.md"),
+            "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\nEvery $X$ is strictly bounded by $2$.\n\n## Proof\nProof.\n",
+        )
+        .unwrap();
+        let ws_dirty = Workspace::load(groot).unwrap();
+        let b_dirty =
+            resolve_fidelity_baseline(&ws_dirty, "t1", "claim1", &FidelityTarget::Auto, 10)
+                .unwrap();
+        assert_eq!(
+            b_dirty.to_git_sha, None,
+            "dirty working tree statement must never stamp HEAD onto to_git_sha"
+        );
+
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "commit bounded by 2"]);
+        let committed_head = resolve_git_commit_oid(groot, "HEAD").unwrap();
+        let ws_clean = Workspace::load(groot).unwrap();
+        let b_clean =
+            resolve_fidelity_baseline(&ws_clean, "t1", "claim1", &FidelityTarget::Auto, 10)
+                .unwrap();
+        assert_eq!(
+            b_clean.to_git_sha.as_deref(),
+            Some(committed_head.as_str()),
+            "committed clean revision should stamp HEAD onto to_git_sha"
         );
     }
 }

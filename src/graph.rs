@@ -1168,16 +1168,32 @@ pub fn build_dag_layout(
     }
 
     // 7. Collect cited sources / excerpts into Layer -1 (at x = SRC_X, centered near their citers).
-    let mut source_citers: BTreeMap<String, Vec<CardKey>> = BTreeMap::new();
+    // Key thread-local bare sources by `(Some(thread), sid)` so distinct thread-local `sources.toml`
+    // entries sharing a key never collide across threads or shadow another thread's library source.
+    let mut source_citers: BTreeMap<(Option<String>, String), Vec<CardKey>> = BTreeMap::new();
     for k in &all_cards {
         if let Some(doc) = ws.card(&k.thread, &k.card) {
+            let mut seen_card_refs = BTreeSet::new();
             for raw_ref in &doc.frontmatter.sources {
                 let (sid, ex_opt) = parse_source_ref(raw_ref);
                 let canonical_ref = match ex_opt {
                     Some(ex) => format!("{sid}#{ex}"),
                     None => sid.to_string(),
                 };
-                let citers = source_citers.entry(canonical_ref).or_default();
+                let local_thread = if ex_opt.is_none()
+                    && matches!(
+                        ws.resolve_source(&k.thread, sid),
+                        Some(crate::workspace::ResolvedSource::ThreadLocal(_))
+                    ) {
+                    Some(k.thread.clone())
+                } else {
+                    None
+                };
+                let key = (local_thread, canonical_ref);
+                if !seen_card_refs.insert(key.clone()) {
+                    continue;
+                }
+                let citers = source_citers.entry(key).or_default();
                 if !citers.contains(k) {
                     citers.push(k.clone());
                 }
@@ -1185,9 +1201,9 @@ pub fn build_dag_layout(
         }
     }
 
-    let mut src_items: Vec<(String, f64, Vec<CardKey>)> = source_citers
+    let mut src_items: Vec<(Option<String>, String, f64, Vec<CardKey>)> = source_citers
         .into_iter()
-        .map(|(raw_ref, citers)| {
+        .map(|((local_thread, raw_ref), citers)| {
             let avg_y = if citers.is_empty() {
                 0.0
             } else {
@@ -1197,12 +1213,13 @@ pub fn build_dag_layout(
                     .sum();
                 sum / (citers.len() as f64) - SRC_H * 0.5
             };
-            (raw_ref, avg_y, citers)
+            (local_thread, raw_ref, avg_y, citers)
         })
         .collect();
     src_items.sort_by(|a, b| {
-        a.1.partial_cmp(&b.1)
+        a.2.partial_cmp(&b.2)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.0.cmp(&b.0))
     });
 
@@ -1212,7 +1229,7 @@ pub fn build_dag_layout(
     let source_count = src_items.len();
     let mut suspect_source_count = 0usize;
 
-    for (raw_ref, desired_y, citers) in src_items {
+    for (local_thread, raw_ref, desired_y, citers) in src_items {
         let y = if desired_y < prev_bottom + 14.0 {
             prev_bottom + 14.0
         } else {
@@ -1221,7 +1238,10 @@ pub fn build_dag_layout(
         prev_bottom = y + SRC_H;
 
         let (sid, ex_opt) = parse_source_ref(&raw_ref);
-        let first_thread = citers.first().map_or("", |c| c.thread.as_str());
+        let first_thread = local_thread
+            .as_deref()
+            .or_else(|| citers.first().map(|c| c.thread.as_str()))
+            .unwrap_or("");
         let (title, state_label, tone, sev, href, blockers, is_suspect) = if let Some(ex) = ex_opt {
             if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
                 let eff_status = ws.library.effective_excerpt_status(sid, ex);
@@ -1325,45 +1345,28 @@ pub fn build_dag_layout(
                     false,
                 )
             }
-        } else if let Some(ls) = ws.library.index.sources.get(sid) {
-            let (tone, sev, bl) = if ls.provenance.is_tainted() {
+        } else if let Some(resolved) = ws.resolve_source(first_thread, sid) {
+            let (tone, sev, bl) = if resolved.provenance().is_tainted() {
                 (
                     BadgeTone::Warning,
                     EdgeSeverity::Warn,
-                    vec![format!("{} source", ls.provenance.label())],
+                    vec![format!("{} source", resolved.provenance().label())],
                 )
             } else {
                 (BadgeTone::Muted, EdgeSeverity::Clean, vec![])
             };
-            (
-                ls.citation.clone(),
-                ls.provenance.label().to_string(),
-                tone,
-                sev,
-                format!("/library/{sid}"),
-                bl,
-                false,
-            )
-        } else if let Some(ts) = ws
-            .threads
-            .get(first_thread)
-            .and_then(|td| td.sources.sources.get(sid))
-        {
-            let (tone, sev, bl) = if ts.provenance.is_tainted() {
-                (
-                    BadgeTone::Warning,
-                    EdgeSeverity::Warn,
-                    vec![format!("{} source", ts.provenance.label())],
-                )
-            } else {
-                (BadgeTone::Muted, EdgeSeverity::Clean, vec![])
+            let href = match resolved {
+                crate::workspace::ResolvedSource::ThreadLocal(_) => {
+                    format!("/t/{first_thread}/ledger")
+                }
+                crate::workspace::ResolvedSource::Library(_) => format!("/library/{sid}"),
             };
             (
-                ts.citation.clone(),
-                ts.provenance.label().to_string(),
+                resolved.citation().to_string(),
+                resolved.provenance().label().to_string(),
                 tone,
                 sev,
-                format!("/t/{first_thread}/ledger"),
+                href,
                 bl,
                 false,
             )
@@ -1379,29 +1382,48 @@ pub fn build_dag_layout(
             )
         };
 
-        let nid = source_node_id(&raw_ref);
+        let nid = match local_thread.as_deref() {
+            Some(lt) => source_node_id(&format!("{lt}/{raw_ref}")),
+            None => source_node_id(&raw_ref),
+        };
         let cite_count = citers.len();
-        let src_entry = ws.library.index.sources.get(sid);
-        let source_citation = src_entry
-            .map(|s| s.citation.clone())
-            .or_else(|| {
-                ws.threads
-                    .get(first_thread)
-                    .and_then(|td| td.sources.sources.get(sid))
-                    .map(|s| s.citation.clone())
-            })
-            .unwrap_or_else(|| sid.to_string());
-        let source_blob = src_entry.map(|s| {
-            if s.tex_dir.is_some() {
-                "TeX".to_string()
-            } else if s.effective_pdf_blob(sid).is_some() {
-                "PDF".to_string()
-            } else if s.transcript.is_some() {
-                "TXT".to_string()
-            } else {
-                s.effective_kind().short_badge().to_string()
+        let (source_citation, source_blob) = if ex_opt.is_some() {
+            let src_entry = ws.library.index.sources.get(sid);
+            let cit = src_entry
+                .map(|s| s.citation.clone())
+                .unwrap_or_else(|| sid.to_string());
+            let blob = src_entry.map(|s| {
+                if s.tex_dir.is_some() {
+                    "TeX".to_string()
+                } else if s.effective_pdf_blob(sid).is_some() {
+                    "PDF".to_string()
+                } else if s.transcript.is_some() {
+                    "TXT".to_string()
+                } else {
+                    s.effective_kind().short_badge().to_string()
+                }
+            });
+            (cit, blob)
+        } else {
+            match ws.resolve_source(first_thread, sid) {
+                Some(crate::workspace::ResolvedSource::ThreadLocal(ts)) => {
+                    (ts.citation.clone(), None)
+                }
+                Some(crate::workspace::ResolvedSource::Library(s)) => {
+                    let blob = if s.tex_dir.is_some() {
+                        "TeX".to_string()
+                    } else if s.effective_pdf_blob(sid).is_some() {
+                        "PDF".to_string()
+                    } else if s.transcript.is_some() {
+                        "TXT".to_string()
+                    } else {
+                        s.effective_kind().short_badge().to_string()
+                    };
+                    (s.citation.clone(), Some(blob))
+                }
+                None => (sid.to_string(), None),
             }
-        });
+        };
         let (src_glyph, source_pages, display_title) = if let Some(ex) = ex_opt {
             if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
                 let g = excerpt_status_glyph(&ws.library, sid, ex, ex_doc);
@@ -1454,10 +1476,14 @@ pub fn build_dag_layout(
         };
 
         node_index.insert(nid.clone(), nodes.len());
+        let stack_source_id = match local_thread.as_deref() {
+            Some(lt) => format!("{lt}/{sid}"),
+            None => sid.to_string(),
+        };
         nodes.push(GraphNode {
             id: nid.clone(),
             node_kind: "source".into(),
-            thread: String::new(),
+            thread: local_thread.unwrap_or_default(),
             slug: raw_ref.clone(),
             title: display_title,
             card_kind: None,
@@ -1492,7 +1518,7 @@ pub fn build_dag_layout(
             } else {
                 "t-sub".to_string()
             },
-            source_id: Some(sid.to_string()),
+            source_id: Some(stack_source_id),
             excerpt_slug: ex_opt.map(str::to_string),
             source_citation: Some(source_citation),
             source_pages,
@@ -2601,5 +2627,102 @@ mod tests {
             message: "open referee gap".into(),
         });
         assert_eq!(card_blockers(&st5, None).len(), 2);
+    }
+
+    #[test]
+    fn thread_local_sources_shadow_library_and_stay_distinct_across_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_thread(root, "t2", "Thread 2", "", VerificationMode::Hybrid)
+            .unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Card 1", CardKind::Claim).unwrap();
+        crate::workspace::create_card(root, "t2", "c2", "Card 2", CardKind::Claim).unwrap();
+
+        // Register a library source `shared_paper` AND distinct thread-local `sources.toml` entries
+        // under the same key in `t1` (shadowing library) and `t2` (distinct local source `local_only`).
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("shared_paper"),
+                citation: "Library Shared Paper (2024)",
+                kind: SourceKind::Book,
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/sources.toml"),
+            "[sources.shared_paper]\ncitation = \"T1 Local Override (2020)\"\nprovenance = \"local_pdf\"\n\n[sources.local_only]\ncitation = \"T1 Local Only\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t2/sources.toml"),
+            "[sources.local_only]\ncitation = \"T2 Local Only\"\nprovenance = \"unrefereed_preprint\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Card 1\"\nkind = \"claim\"\nsources = [\"shared_paper\", \"shared_paper\", \"local_only\"]\n+++\n\n## Statement\n\nSee [[shared_paper]].\n\n## Proof\n\nDone.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t2/cards/c2.md"),
+            "+++\ntitle = \"Card 2\"\nkind = \"claim\"\nsources = [\"shared_paper\", \"local_only\"]\n+++\n\n## Statement\n\nSee [[shared_paper]].\n\n## Proof\n\nDone.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        // Precedence matches merkle.rs across resolve_source, markdown wikilinks, and context.
+        assert_eq!(
+            ws.resolve_source("t1", "shared_paper").unwrap().citation(),
+            "T1 Local Override (2020)"
+        );
+        assert_eq!(
+            ws.resolve_source("t2", "shared_paper").unwrap().citation(),
+            "Library Shared Paper (2024)"
+        );
+        let t1_html =
+            crate::markdown::render_markdown_in_workspace("See [[shared_paper]].", &ws, "t1");
+        assert!(
+            t1_html.contains("/t/t1/ledger") && t1_html.contains("T1 Local Override (2020)"),
+            "expected t1 wikilink to follow thread-local override, got: {t1_html}"
+        );
+        let t1_ctx = crate::workspace::render_thread_context(&ws, "t1", Some("c1")).unwrap();
+        assert!(t1_ctx.contains("T1 Local Override (2020)"));
+        assert!(!t1_ctx.contains("Library Shared Paper (2024)"));
+
+        // Global board builds distinct source nodes for t1/shared_paper, library shared_paper,
+        // t1/local_only, and t2/local_only, and deduplicates c1's duplicate `shared_paper` entry.
+        let eval = crate::merkle::evaluate_workspace(&ws);
+        let layout = build_dag_layout(&ws, &eval, GraphScope::Workspace);
+        let src_nodes: Vec<&GraphNode> = layout
+            .nodes
+            .iter()
+            .filter(|n| n.node_kind == "source")
+            .collect();
+        assert_eq!(src_nodes.len(), 4, "nodes: {src_nodes:#?}");
+        let titles: Vec<&str> = src_nodes.iter().map(|n| n.title.as_str()).collect();
+        assert!(titles.contains(&"T1 Local Override (2020)"));
+        assert!(titles.contains(&"Library Shared Paper (2024)"));
+        assert!(titles.contains(&"T1 Local Only"));
+        assert!(titles.contains(&"T2 Local Only"));
+        // c1 cited `shared_paper` twice, so it must still produce only 1 edge to t1/shared_paper.
+        let t1_shared_edges = layout
+            .edges
+            .iter()
+            .filter(|e| {
+                e.is_source
+                    && e.to == card_node_id("t1", "c1")
+                    && e.from == source_node_id("t1/shared_paper")
+            })
+            .count();
+        assert_eq!(t1_shared_edges, 1);
     }
 }

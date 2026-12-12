@@ -348,8 +348,10 @@ pub async fn detect_card_integrity_drift_between(
             ) {
                 (Ok((old_fm, old_body)), Ok((now_fm, now_body))) => {
                     had_preexisting_checks = !old_fm.checks.is_empty();
-                    let (old_stmt, _, _) = crate::workspace::split_body_sections(&old_body);
-                    let (now_stmt, _, _) = crate::workspace::split_body_sections(&now_body);
+                    let (old_stmt, _, _) =
+                        crate::workspace::split_body_sections_for_kind(&old_body, old_fm.kind);
+                    let (now_stmt, _, _) =
+                        crate::workspace::split_body_sections_for_kind(&now_body, now_fm.kind);
                     if compute_card_statement_hash(old_fm.kind, &old_stmt)
                         != compute_card_statement_hash(now_fm.kind, &now_stmt)
                     {
@@ -3894,8 +3896,10 @@ pub async fn inspect_cook_branch(
                     crate::workspace::split_frontmatter(n),
                 ) {
                     (Ok((ofm, ob)), Ok((nfm, nb))) => {
-                        let (os, _, _) = crate::workspace::split_body_sections(&ob);
-                        let (ns, _, _) = crate::workspace::split_body_sections(&nb);
+                        let (os, _, _) =
+                            crate::workspace::split_body_sections_for_kind(&ob, ofm.kind);
+                        let (ns, _, _) =
+                            crate::workspace::split_body_sections_for_kind(&nb, nfm.kind);
                         compute_card_statement_hash(ofm.kind, &os)
                             != compute_card_statement_hash(nfm.kind, &ns)
                     }

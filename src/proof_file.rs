@@ -118,6 +118,16 @@ impl ResolvedProofFile {
     /// satisfy proof-length checks.
     pub fn target_text_for_prechecks(&self) -> String {
         if self.fragment.is_none() {
+            if self.is_typst() {
+                return mask_typst_comments(&self.target_body);
+            }
+            if Path::new(&self.path_str)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
+            {
+                return mask_tex_comments(&self.target_body);
+            }
             return self.target_body.clone();
         }
         if self.is_typst() {
@@ -345,7 +355,14 @@ pub fn resolve_proof_file_from_text_with_includes(
             thread_dir,
             include_reader,
         ),
-        Some("typ") => extract_typst_fragment(path_str, file_path, content, frag),
+        Some("typ") => extract_typst_fragment(
+            path_str,
+            file_path,
+            content,
+            frag,
+            thread_dir,
+            include_reader,
+        ),
         _ => Err(ProofFileError::UnsupportedFragmentFormat {
             path: path_str.to_string(),
             label: frag.to_string(),
@@ -1336,13 +1353,16 @@ fn extract_tex_fragment(
         .map(|ps| src[ps.start..ps.end].trim().to_string());
     let proof_masked = proof_span_opt.as_ref().map(|ps| &masked[ps.start..ps.end]);
 
+    let macro_limit = proof_span_opt
+        .as_ref()
+        .map_or(target_start, |ps| ps.start.max(target_start));
     let mut macro_defs = Vec::new();
     let mut visited = BTreeSet::new();
     visited.insert(file_path.clone());
     collect_tex_macros_recursive(
         src,
         &masked,
-        target_start,
+        macro_limit,
         &file_path,
         thread_dir,
         include_reader,
@@ -1657,8 +1677,82 @@ struct TypstDef {
     dep_scan: String,
 }
 
-fn collect_typst_defs(src: &str, masked: &str, delim_mask: &[u8], limit: usize) -> Vec<TypstDef> {
-    let mut defs = Vec::new();
+fn extract_typst_import_path(raw: &str) -> Option<&str> {
+    let q1 = raw.find('"')?;
+    let rest = &raw[q1 + 1..];
+    let q2 = rest.find('"')?;
+    Some(&rest[..q2])
+}
+
+fn load_typst_import(
+    current_file: &Path,
+    thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
+    raw_inc: &str,
+) -> Option<(PathBuf, String)> {
+    let clean = raw_inc.trim();
+    if clean.is_empty() || clean.starts_with('/') || clean.starts_with('@') {
+        return None;
+    }
+    let rel_dir: PathBuf = if let Some(td) = thread_dir {
+        let parent = current_file.parent().unwrap_or_else(|| Path::new(""));
+        parent
+            .strip_prefix(td)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                fs::canonicalize(td)
+                    .ok()
+                    .and_then(|c| parent.strip_prefix(&c).ok().map(Path::to_path_buf))
+            })
+            .unwrap_or_default()
+    } else {
+        current_file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    };
+
+    let raw_candidates = [rel_dir.join(clean), PathBuf::from(clean)];
+    let mut seen_cands = BTreeSet::new();
+    for cand_path in raw_candidates {
+        let Some(cand) = normalize_thread_rel_candidate(&cand_path) else {
+            continue;
+        };
+        if !seen_cands.insert(cand.clone()) {
+            continue;
+        }
+        if let Some(reader) = include_reader {
+            if let Some(found) = reader(&cand) {
+                return Some(found);
+            }
+        } else if let Some(td) = thread_dir
+            && let Ok(p) = safe_join(td, &cand)
+            && p.is_file()
+            && let Ok(text) = fs::read_to_string(&p)
+        {
+            return Some((p, text));
+        }
+    }
+    None
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive Typst macro collector carries shared traversal state matching TeX collector"
+)]
+fn collect_typst_defs_recursive(
+    src: &str,
+    masked: &str,
+    delim_mask: &[u8],
+    limit: usize,
+    current_file: &Path,
+    thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
+    visited: &mut BTreeSet<PathBuf>,
+    depth: usize,
+    defs: &mut Vec<TypstDef>,
+) {
     let mut i = 0usize;
     let mut brace_depth = 0usize;
     let mut bracket_depth = 0usize;
@@ -1686,8 +1780,31 @@ fn collect_typst_defs(src: &str, masked: &str, delim_mask: &[u8], limit: usize) 
                         .get(i + 7)
                         .is_some_and(|c| c.is_ascii_whitespace())
                 {
-                    let (def, end) = parse_typst_import(src, masked, delim_mask, i, limit);
-                    defs.push(def);
+                    let (mut import_defs, import_path, end) =
+                        parse_typst_import(src, masked, delim_mask, i, limit);
+                    if depth < 4
+                        && (include_reader.is_some() || thread_dir.is_some())
+                        && let Some(raw_inc) = import_path
+                        && let Some((inc_path, inc_src)) =
+                            load_typst_import(current_file, thread_dir, include_reader, raw_inc)
+                        && visited.insert(inc_path.clone())
+                    {
+                        let inc_masked = mask_typst_comments(&inc_src);
+                        let inc_delim = mask_typst_math_and_escapes(inc_masked.as_bytes());
+                        collect_typst_defs_recursive(
+                            &inc_src,
+                            &inc_masked,
+                            &inc_delim,
+                            inc_masked.len(),
+                            &inc_path,
+                            thread_dir,
+                            include_reader,
+                            visited,
+                            depth + 1,
+                            defs,
+                        );
+                    }
+                    defs.append(&mut import_defs);
                     i = end;
                     continue;
                 }
@@ -1704,7 +1821,6 @@ fn collect_typst_defs(src: &str, masked: &str, delim_mask: &[u8], limit: usize) 
         }
         i += 1;
     }
-    defs
 }
 
 fn scan_typst_stmt_end(delim_mask: &[u8], start: usize, limit: usize) -> usize {
@@ -1764,46 +1880,61 @@ fn parse_typst_let(
     ))
 }
 
-fn parse_typst_import(
-    src: &str,
+fn parse_typst_import<'a>(
+    src: &'a str,
     masked: &str,
     delim_mask: &[u8],
     start: usize,
     limit: usize,
-) -> (TypstDef, usize) {
+) -> (Vec<TypstDef>, Option<&'a str>, usize) {
     let end = scan_typst_stmt_end(delim_mask, start, limit);
-    let raw = src[start..end].trim().to_string();
+    let raw_slice = src[start..end].trim();
+    let raw = raw_slice.to_string();
+    let import_path = extract_typst_import_path(raw_slice);
     let masked_stmt = &masked[start..end];
     if let Some((_, after_colon)) = masked_stmt.split_once(':') {
-        let items = after_colon.trim().trim_end_matches(';');
+        let items = after_colon
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')');
         if items.contains('*') {
             return (
-                TypstDef {
+                vec![TypstDef {
                     names: Vec::new(),
                     always_include: true,
                     raw_def: raw,
                     dep_scan: String::new(),
-                },
+                }],
+                import_path,
                 end,
             );
         }
-        let mut names = Vec::new();
+        let mut out = Vec::new();
         for part in items.split(',') {
             let p = part.trim();
-            let alias = p.split_once(" as ").map(|(_, a)| a.trim()).unwrap_or(p);
+            if p.is_empty() {
+                continue;
+            }
+            let (orig, alias) = p
+                .split_once(" as ")
+                .map(|(o, a)| (o.trim(), a.trim()))
+                .unwrap_or((p, p));
             if !alias.is_empty() {
-                names.push(alias.to_string());
+                out.push(TypstDef {
+                    names: vec![alias.to_string()],
+                    always_include: false,
+                    raw_def: raw.clone(),
+                    dep_scan: if orig != alias {
+                        orig.to_string()
+                    } else {
+                        String::new()
+                    },
+                });
             }
         }
-        return (
-            TypstDef {
-                names,
-                always_include: false,
-                raw_def: raw,
-                dep_scan: String::new(),
-            },
-            end,
-        );
+        return (out, import_path, end);
     }
     // Module import `#import "foo.typ"` or `#import "foo.typ" as bar`
     let mut names = Vec::new();
@@ -1812,22 +1943,20 @@ fn parse_typst_import(
         if !a.is_empty() {
             names.push(a.to_string());
         }
-    } else if let Some(q1) = raw.find('"')
-        && let Some(q2_rel) = raw[q1 + 1..].find('"')
+    } else if let Some(mod_path) = import_path
+        && let Some(stem) = Path::new(mod_path).file_stem().and_then(|s| s.to_str())
     {
-        let mod_path = &raw[q1 + 1..q1 + 1 + q2_rel];
-        if let Some(stem) = Path::new(mod_path).file_stem().and_then(|s| s.to_str()) {
-            names.push(stem.to_string());
-        }
+        names.push(stem.to_string());
     }
     let always_include = names.is_empty();
     (
-        TypstDef {
+        vec![TypstDef {
             names,
             always_include,
             raw_def: raw,
             dep_scan: String::new(),
-        },
+        }],
+        import_path,
         end,
     )
 }
@@ -1898,9 +2027,11 @@ fn filter_transitive_typst_defs(
         }
     }
 
+    let mut seen_raw: BTreeSet<&str> = BTreeSet::new();
     needed
         .into_iter()
         .map(|idx| defs[idx].raw_def.as_str())
+        .filter(|raw| seen_raw.insert(*raw))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1910,6 +2041,8 @@ fn extract_typst_fragment(
     file_path: PathBuf,
     src: &str,
     raw_fragment: &str,
+    thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
 ) -> Result<ResolvedProofFile, ProofFileError> {
     let target_label = raw_fragment
         .trim()
@@ -2077,8 +2210,23 @@ fn extract_typst_fragment(
     let proof_body = proof_span.map(|(s, e)| src[s..e].trim().to_string());
     let proof_masked = proof_span.map(|(s, e)| &masked[s..e]);
 
-    let defs = collect_typst_defs(src, &masked, &delim_mask, target_start);
+    let mut defs = Vec::new();
+    let mut visited = BTreeSet::new();
+    visited.insert(file_path.clone());
+    collect_typst_defs_recursive(
+        src,
+        &masked,
+        &delim_mask,
+        target_start,
+        &file_path,
+        thread_dir,
+        include_reader,
+        &mut visited,
+        0,
+        &mut defs,
+    );
     let preamble_macros = filter_transitive_typst_defs(&defs, target_masked, proof_masked);
+    let included_paths: Vec<PathBuf> = visited.into_iter().filter(|p| p != &file_path).collect();
 
     Ok(ResolvedProofFile {
         file_path,
@@ -2087,7 +2235,7 @@ fn extract_typst_fragment(
         preamble_macros,
         target_body,
         proof_body,
-        included_paths: Vec::new(),
+        included_paths,
     })
 }
 
@@ -2395,6 +2543,151 @@ Following section.
             !sec.target_body.contains("Following section."),
             "section must stop at next peer heading: {}",
             sec.target_body
+        );
+    }
+
+    #[test]
+    fn typst_local_imports_resolve_transitively_hash_into_merkle_and_stay_confined() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        fs::write(outside.path().join("secret.typ"), "#let Secret = $999$\n").unwrap();
+        fs::write(
+            dir.path().join("notes/base.typ"),
+            "#let BaseConst = $c_0$\n#let UnusedBase = $99$\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("notes/macros.typ"),
+            "#import \"base.typ\": *\n#let SpecGap = $lambda_1 >= BaseConst$\n#let AliasSrc = $BaseConst + 1$\n#let UnusedMacro = $42$\n",
+        )
+        .unwrap();
+        // Cyclic pair to verify visited-set termination.
+        fs::write(
+            dir.path().join("notes/cyc_a.typ"),
+            "#import \"cyc_b.typ\": *\n#let CycA = $1$\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("notes/cyc_b.typ"),
+            "#import \"cyc_a.typ\": *\n#let CycB = $2$\n",
+        )
+        .unwrap();
+
+        let typ = r#"
+#import "@preview/ctheorems:1.1.3": thmbox
+#import "../secret.typ": Secret
+#import "macros.typ": AliasSrc as MyGap, UnusedMacro
+#import "cyc_a.typ": *
+
+#theorem[We have #MyGap and #CycB.] <thm:imp>
+#proof[Immediate from #MyGap.]
+"#;
+        fs::write(dir.path().join("notes/main.typ"), typ).unwrap();
+
+        let r1 = resolve_proof_file(dir.path(), "notes/main.typ#thm:imp").unwrap();
+        assert!(r1.preamble_macros.contains("#let BaseConst = $c_0$"));
+        assert!(
+            r1.preamble_macros
+                .contains("#let AliasSrc = $BaseConst + 1$")
+        );
+        assert!(r1.preamble_macros.contains("#let CycB = $2$"));
+        assert!(
+            !r1.preamble_macros.contains("#let UnusedBase")
+                && !r1.preamble_macros.contains("#let UnusedMacro")
+                && !r1.preamble_macros.contains("#let SpecGap")
+                && !r1.preamble_macros.contains("#let CycA")
+                && !r1.preamble_macros.contains("Secret"),
+            "unrelated or escaping imports leaked into preamble: {}",
+            r1.preamble_macros
+        );
+        // External @preview import stays literal and causes no filesystem error.
+        assert!(!r1.included_paths.is_empty());
+        assert!(
+            r1.included_paths
+                .iter()
+                .any(|p| p.ends_with("notes/base.typ")),
+            "expected nested notes/base.typ in included_paths: {:?}",
+            r1.included_paths
+        );
+        let tok1 = r1.merkle_hash_token();
+
+        // Editing an UNUSED #let inside base.typ does NOT change merkle_hash_token().
+        fs::write(
+            dir.path().join("notes/base.typ"),
+            "#let BaseConst = $c_0$\n#let UnusedBase = $1000$\n",
+        )
+        .unwrap();
+        let r2 = resolve_proof_file(dir.path(), "notes/main.typ#thm:imp").unwrap();
+        assert_eq!(tok1, r2.merkle_hash_token());
+
+        // Editing the USED #let BaseConst inside nested base.typ DOES invalidate merkle_hash_token().
+        fs::write(
+            dir.path().join("notes/base.typ"),
+            "#let BaseConst = $c_1$\n#let UnusedBase = $1000$\n",
+        )
+        .unwrap();
+        let r3 = resolve_proof_file(dir.path(), "notes/main.typ#thm:imp").unwrap();
+        assert_ne!(tok1, r3.merkle_hash_token());
+
+        // Qualified module import `#import "macros.typ" as m` + `m.SpecGap` pulls in SpecGap & BaseConst.
+        let mod_typ = "#import \"macros.typ\" as m\n#theorem[Bound #m.SpecGap.] <thm:mod>\n";
+        fs::write(dir.path().join("notes/mod_main.typ"), mod_typ).unwrap();
+        let rm = resolve_proof_file(dir.path(), "notes/mod_main.typ#thm:mod").unwrap();
+        assert!(rm.preamble_macros.contains("#import \"macros.typ\" as m"));
+        assert!(rm.preamble_macros.contains("#let SpecGap"));
+        assert!(rm.preamble_macros.contains("#let BaseConst"));
+        assert!(!rm.preamble_macros.contains("UnusedMacro"));
+    }
+
+    #[test]
+    fn whole_file_precheck_masks_tex_and_typst_only_and_delayed_proof_captures_intermediate_macros()
+    {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+
+        // 1. Whole-file `.tex` masks `% TODO` comments, while `.md` preserves `50% TODO`.
+        fs::write(
+            dir.path().join("notes/whole.tex"),
+            "% TODO ignored comment\nActual proof body.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("notes/whole.typ"),
+            "// TODO ignored typst comment\nActual typst proof.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("notes/whole.md"),
+            "At least 50% TODO stays literal in Markdown.\n",
+        )
+        .unwrap();
+        let tex_whole = resolve_proof_file(dir.path(), "notes/whole.tex").unwrap();
+        assert!(!tex_whole.target_text_for_prechecks().contains("TODO"));
+        let typ_whole = resolve_proof_file(dir.path(), "notes/whole.typ").unwrap();
+        assert!(!typ_whole.target_text_for_prechecks().contains("TODO"));
+        let md_whole = resolve_proof_file(dir.path(), "notes/whole.md").unwrap();
+        assert!(md_whole.target_text_for_prechecks().contains("50% TODO"));
+
+        // 2. Delayed `\begin{proof}[Proof of Theorem~\ref{thm:late}]` picks up macros defined
+        //    between the theorem and its delayed proof.
+        let delayed_tex = r#"\documentclass{article}
+\begin{document}
+\begin{theorem}\label{thm:late}
+Main statement holds.
+\end{theorem}
+\newcommand{\LateHelper}{\mathbb{F}_p}
+\begin{proof}[Proof of Theorem~\ref{thm:late}]
+Compute over $\LateHelper$ directly.
+\end{proof}
+\end{document}
+"#;
+        fs::write(dir.path().join("notes/delayed.tex"), delayed_tex).unwrap();
+        let delayed = resolve_proof_file(dir.path(), "notes/delayed.tex#thm:late").unwrap();
+        assert!(
+            delayed.preamble_macros.contains("\\LateHelper"),
+            "delayed proof macro must be captured: {}",
+            delayed.preamble_macros
         );
     }
 }

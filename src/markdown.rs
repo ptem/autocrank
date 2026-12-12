@@ -376,27 +376,18 @@ fn resolve_wikilink_html(raw_inner: &str, ws: &Workspace, active_thread: &str) -
         ));
     }
 
-    // 4. Whole library source (`source-id`)
-    if let Some(src) = ws.library.index.sources.get(raw_target) {
-        let href = format!("/library/{}", escape_html(raw_target));
+    // 4. Thread-local (`sources.toml`) or whole library source (`source-id`), matching `merkle.rs`
+    if let Some(resolved) = ws.resolve_source(active_thread, raw_target) {
+        let href = match resolved {
+            crate::workspace::ResolvedSource::ThreadLocal(_) => {
+                format!("/t/{}/ledger", escape_html(active_thread))
+            }
+            crate::workspace::ResolvedSource::Library(_) => {
+                format!("/library/{}", escape_html(raw_target))
+            }
+        };
         let text = custom_label.unwrap_or(raw_target);
-        let tip = format!("{raw_target} — {}", src.citation);
-        return Some(format!(
-            r#"<a class="wikilink wikilink-src" href="{href}" title="{tip}">{label}</a>"#,
-            tip = escape_html(&tip),
-            label = escape_html(text),
-        ));
-    }
-
-    // 5. Thread-local source (`sources.toml`)
-    if let Some(src) = ws
-        .threads
-        .get(active_thread)
-        .and_then(|td| td.sources.sources.get(raw_target))
-    {
-        let href = format!("/t/{}/ledger", escape_html(active_thread));
-        let text = custom_label.unwrap_or(raw_target);
-        let tip = format!("{raw_target} — {}", src.citation);
+        let tip = format!("{raw_target} — {}", resolved.citation());
         return Some(format!(
             r#"<a class="wikilink wikilink-src" href="{href}" title="{tip}">{label}</a>"#,
             tip = escape_html(&tip),
@@ -1711,22 +1702,13 @@ pub fn lint_katex_markdown(input: &str) -> Vec<KatexLintWarning> {
     warnings
 }
 
-/// Lint a card `.md` file that begins with `+++...+++` TOML frontmatter, returning warnings
-/// with accurate 1-based file line numbers (skipping the frontmatter block).
+/// Lint a card `.md` file that begins with `+++...+++` or `---...---` TOML frontmatter, returning
+/// warnings with accurate 1-based file line numbers (skipping the frontmatter block).
 pub fn lint_card_markdown_file(raw: &str) -> Vec<KatexLintWarning> {
     let norm = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    let (body, line_offset) = if let Some(rest) = norm.strip_prefix("+++\n")
-        && let Some(end_idx) = rest.find("\n+++")
-    {
-        let after = &rest[end_idx + 4..];
-        let body_start_in_norm = 4 + end_idx + 4;
-        let offset = norm.as_bytes()[..body_start_in_norm]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count();
-        (after, offset)
-    } else {
-        (norm.as_str(), 0)
+    let (body, line_offset) = match crate::workspace::strip_frontmatter_block(&norm) {
+        Ok(Some((_, body_str, offset))) => (body_str, offset),
+        _ => (norm.as_str(), 0),
     };
     let mut warns = lint_katex_markdown(body);
     for w in &mut warns {
@@ -1866,9 +1848,9 @@ Plain currency and shell vars: costs $100 and $200, range $100-$200, env $HOME a
 $$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
 ~~~~
 
-    ```
-    $a^b^c$
-    ```
+   ```
+   $a^b^c$
+   ```
 "#;
         let w_valid = lint_katex_markdown(valid_md);
         assert!(
@@ -2013,5 +1995,105 @@ $$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
             "wikilink inside attribute must remain literal text, got: {title_html}"
         );
         assert!(title_html.contains(r#"class="wikilink"#));
+    }
+
+    #[test]
+    fn lint_card_frontmatter_conventions_math_branches_and_wikilink_edge_cases() {
+        // 1. Frontmatter variants: `---`, trailing spaces on `+++`, and empty `+++\n+++`.
+        let dash_card = "---\ntitle = \"Dash\"\n---\n\nBad: $a^b^c$\n";
+        let w_dash = lint_card_markdown_file(dash_card);
+        assert!(
+            w_dash
+                .iter()
+                .any(|w| w.code == "double_superscript" && w.line == 5),
+            "expected line 5 for --- card, got {w_dash:?}"
+        );
+
+        let ws_card = "\u{feff}+++   \ntitle = \"Spaces\"\n+++  \n\nBad: $a_b_c$\n";
+        let w_ws = lint_card_markdown_file(ws_card);
+        assert!(
+            w_ws.iter()
+                .any(|w| w.code == "double_subscript" && w.line == 5),
+            "expected line 5 for trailing-space +++ card, got {w_ws:?}"
+        );
+
+        let empty_fm = "+++\n+++\nBad: $\\,^2$\n";
+        let w_empty = lint_card_markdown_file(empty_fm);
+        assert!(
+            w_empty
+                .iter()
+                .any(|w| w.code == "script_after_spacing" && w.line == 3),
+            "expected line 3 for empty frontmatter card, got {w_empty:?}"
+        );
+
+        // 2. lint_katex_conventions covers symbol, definition, macro name, and macro expansion.
+        let mut conv = crate::model::ConventionsFile::default();
+        conv.symbols.insert(
+            "bad_all".into(),
+            crate::model::Convention {
+                symbol: "$a^b^c$".into(),
+                definition: "See $\\,^2$".into(),
+                source_notation: None,
+                katex_macro: Some(("noSlash".into(), "x_1_2".into())),
+            },
+        );
+        let cw = lint_katex_conventions(&conv);
+        assert!(cw.iter().any(|m| m.contains("symbol:")), "{cw:?}");
+        assert!(cw.iter().any(|m| m.contains("definition:")), "{cw:?}");
+        assert!(
+            cw.iter().any(|m| m.contains("must start with `\\`")),
+            "{cw:?}"
+        );
+        assert!(cw.iter().any(|m| m.contains("expansion:")), "{cw:?}");
+
+        // 3. Previously uncovered lint_math_slice and unclosed delimiter branches.
+        for (expr, disp, expected) in [
+            ("x^", false, "missing_script_arg"),
+            ("{\\left}", false, "unmatched_left_right"),
+            ("\\left( x \\right", false, "unmatched_left_right"),
+            ("x \\right)", false, "unmatched_left_right"),
+            ("\\end{pmatrix}", true, "mismatched_env"),
+            ("\\begin{pmatrix} a", true, "mismatched_env"),
+            ("\\text{bad $a^b^c$ here}", false, "double_superscript"),
+        ] {
+            let ws = lint_katex_math_expr(expr, disp, 1);
+            assert!(
+                ws.iter().any(|w| w.code == expected),
+                "expected `{expected}` for `{expr}`, got {ws:?}"
+            );
+        }
+        assert!(lint_katex_math_expr("\\verb|$a^b^c$| + x", false, 1).is_empty());
+        for unclosed in ["\\[x + 1", "\\(x + 1", "foo $\\alpha + x^2"] {
+            let ws = lint_katex_markdown(unclosed);
+            assert!(
+                ws.iter().any(|w| w.code == "unclosed_math_delimiter"),
+                "expected unclosed_math_delimiter for `{unclosed}`, got {ws:?}"
+            );
+        }
+
+        // 4. resolve_wikilink_html edge cases (local source, broken refs, escaped, fenced, empty label).
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "wiki-edge", "t1", VerificationMode::Informal).unwrap();
+        create_card(root, "t1", "c1", "Card One", CardKind::Claim).unwrap();
+        std::fs::write(
+            root.join("threads/t1/sources.toml"),
+            "[sources.loc]\ncitation = \"Local Ref (2025)\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let edge_md = concat!(
+            "Local [[loc]], broken excerpt [[loc#missing]], broken xthread [[t9/nope]], ",
+            "escaped \\[[c1]], empty label [[c1| ]], invalid [[bad target!!]].\n",
+            "```\n[[c1]]\n```\n"
+        );
+        let html = render_markdown_in_workspace(edge_md, &ws, "t1");
+        assert!(html.contains(r#"href="/t/t1/ledger""#));
+        assert!(html.contains("[[loc#missing]]"));
+        assert!(html.contains("[[t9/nope]]"));
+        assert!(html.contains("[[c1]]"));
+        assert!(html.contains(">Card One</a>"));
+        assert!(html.contains("[[bad target!!]]"));
+        assert!(html.contains("<code>[[c1]]\n</code>"));
     }
 }

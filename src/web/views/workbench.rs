@@ -2459,57 +2459,41 @@ pub fn render_claim_panes(
                     escape_html(raw_ref)
                 ));
             }
-        } else if let Some(ls) = ws.library.index.sources.get(sid) {
-            let bcls = if ls.provenance.is_tainted() {
+        } else if let Some(resolved) = ws.resolve_source(&td.slug, sid) {
+            let bcls = if resolved.provenance().is_tainted() {
                 "warning"
             } else {
                 "muted"
             };
-            let unlink = make_unlink_form("sources", raw_ref, "cited source", &ls.citation);
+            let unlink = make_unlink_form("sources", raw_ref, "cited source", resolved.citation());
             let foot = if unlink.is_empty() {
                 String::new()
             } else {
                 format!(r#"<div class="premise-foot">{unlink}</div>"#)
             };
-            let lib_t_q = if mode.is_static_export() {
-                String::new()
-            } else {
-                format!("?t={slug}")
+            let href = match resolved {
+                crate::workspace::ResolvedSource::ThreadLocal(_) => {
+                    format!("/t/{slug}/ledger")
+                }
+                crate::workspace::ResolvedSource::Library(_) => {
+                    let lib_t_q = if mode.is_static_export() {
+                        String::new()
+                    } else {
+                        format!("?t={slug}")
+                    };
+                    format!("/library/{}{lib_t_q}", escape_html(sid))
+                }
             };
             sources_html.push_str(&format!(
                 r#"<div class="premise-item">
   <div class="link-row">
-    <a href="/library/{s}{lib_t_q}">{cit}</a>
+    <a href="{href}">{cit}</a>
     <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{prov}</span>
   </div>
   {foot}
 </div>"#,
-                s = escape_html(sid),
-                cit = escape_html(&ls.citation),
-                prov = ls.provenance.label(),
-            ));
-        } else if let Some(ts) = td.sources.sources.get(sid) {
-            let bcls = if ts.provenance.is_tainted() {
-                "warning"
-            } else {
-                "muted"
-            };
-            let unlink = make_unlink_form("sources", raw_ref, "cited source", &ts.citation);
-            let foot = if unlink.is_empty() {
-                String::new()
-            } else {
-                format!(r#"<div class="premise-foot">{unlink}</div>"#)
-            };
-            sources_html.push_str(&format!(
-                r#"<div class="premise-item">
-  <div class="link-row">
-    <a href="/t/{slug}/ledger">{cit}</a>
-    <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{prov}</span>
-  </div>
-  {foot}
-</div>"#,
-                cit = escape_html(&ts.citation),
-                prov = ts.provenance.label(),
+                cit = escape_html(resolved.citation()),
+                prov = resolved.provenance().label(),
             ));
         } else {
             let unlink = make_unlink_form("sources", raw_ref, "cited source", raw_ref);

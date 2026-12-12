@@ -410,26 +410,30 @@ fn compute_hash(
         hasher.update(b"\nSRC:");
         hasher.update(raw_ref.as_bytes());
         hasher.update(b"=");
-        if let Some(src) = thread.sources.sources.get(sid) {
-            hasher.update(src.provenance.label().as_bytes());
-            hasher.update(b"|");
-            hasher.update(canonicalize_text(&src.citation).as_bytes());
-        } else if let Some(lsrc) = ws.library.index.sources.get(sid) {
-            // Normalize ExternalRef to local_pdf on canonical excerpt-pinned citations so
-            // later attaching a local PDF copy never stales existing passing checks or referee PASSes.
-            let prov_lbl = if !include_excerpt_status
-                && ex_opt.is_some()
-                && lsrc.provenance == SourceProvenance::ExternalRef
-            {
-                SourceProvenance::LocalPdf.label()
-            } else {
-                lsrc.provenance.label()
-            };
-            hasher.update(prov_lbl.as_bytes());
-            hasher.update(b"|");
-            hasher.update(canonicalize_text(&lsrc.citation).as_bytes());
-        } else {
-            hasher.update(b"MISSING_SRC");
+        match ws.resolve_source(&thread.slug, sid) {
+            Some(crate::workspace::ResolvedSource::ThreadLocal(src)) => {
+                hasher.update(src.provenance.label().as_bytes());
+                hasher.update(b"|");
+                hasher.update(canonicalize_text(&src.citation).as_bytes());
+            }
+            Some(crate::workspace::ResolvedSource::Library(lsrc)) => {
+                // Normalize ExternalRef to local_pdf on canonical excerpt-pinned citations so
+                // later attaching a local PDF copy never stales existing passing checks or referee PASSes.
+                let prov_lbl = if !include_excerpt_status
+                    && ex_opt.is_some()
+                    && lsrc.provenance == SourceProvenance::ExternalRef
+                {
+                    SourceProvenance::LocalPdf.label()
+                } else {
+                    lsrc.provenance.label()
+                };
+                hasher.update(prov_lbl.as_bytes());
+                hasher.update(b"|");
+                hasher.update(canonicalize_text(&lsrc.citation).as_bytes());
+            }
+            None => {
+                hasher.update(b"MISSING_SRC");
+            }
         }
         if let Some(ex_slug) = ex_opt {
             hasher.update(b"|EX:");
@@ -568,7 +572,7 @@ pub fn is_check_receipt_valid_for_spec(spec: &CheckSpec, rec: &CheckReceipt) -> 
         };
         if !axioms
             .iter()
-            .all(|a| matches!(a.as_str(), "propext" | "Classical.choice" | "Quot.sound"))
+            .all(|a| crate::lean::STANDARD_LEAN_AXIOMS.contains(&a.as_str()))
         {
             return false;
         }
@@ -1114,91 +1118,95 @@ fn derive_card(
             }
         };
 
-        if let Some(src) = thread.sources.sources.get(sid) {
-            if src.provenance.is_tainted()
-                && !(src.provenance.clears_with_verified_excerpt() && excerpt_pinned_existing)
-            {
-                let (cat, tk) = source_taint_cat(src.provenance);
-                push_taint_entry(
-                    &mut taint_entries,
-                    TaintEntry {
-                        category: cat,
-                        kind: tk,
-                        message: format!("{} source: {sid}", src.provenance.label()),
-                        direct: true,
-                        origin: None,
-                        excerpt_ref: None,
-                    },
-                );
-            }
-            if let Some(ref sp) = src.path {
-                match safe_join(&thread.dir, sp) {
-                    Ok(p) if p.is_file() => {}
-                    Ok(_) => {
-                        let msg = format!("source `{sid}` missing file `{sp}`");
-                        diagnostics.push(msg.clone());
-                        push_taint_entry(
-                            &mut taint_entries,
-                            TaintEntry {
-                                category: TaintCategory::Structural,
-                                kind: TaintKind::BrokenReference,
-                                message: msg,
-                                direct: true,
-                                origin: None,
-                                excerpt_ref: None,
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        let msg = format!("source `{sid}` invalid path: {e}");
-                        diagnostics.push(msg.clone());
-                        push_taint_entry(
-                            &mut taint_entries,
-                            TaintEntry {
-                                category: TaintCategory::Structural,
-                                kind: TaintKind::BrokenReference,
-                                message: msg,
-                                direct: true,
-                                origin: None,
-                                excerpt_ref: None,
-                            },
-                        );
+        match ws.resolve_source(&thread.slug, sid) {
+            Some(crate::workspace::ResolvedSource::ThreadLocal(src)) => {
+                if src.provenance.is_tainted()
+                    && !(src.provenance.clears_with_verified_excerpt() && excerpt_pinned_existing)
+                {
+                    let (cat, tk) = source_taint_cat(src.provenance);
+                    push_taint_entry(
+                        &mut taint_entries,
+                        TaintEntry {
+                            category: cat,
+                            kind: tk,
+                            message: format!("{} source: {sid}", src.provenance.label()),
+                            direct: true,
+                            origin: None,
+                            excerpt_ref: None,
+                        },
+                    );
+                }
+                if let Some(ref sp) = src.path {
+                    match safe_join(&thread.dir, sp) {
+                        Ok(p) if p.is_file() => {}
+                        Ok(_) => {
+                            let msg = format!("source `{sid}` missing file `{sp}`");
+                            diagnostics.push(msg.clone());
+                            push_taint_entry(
+                                &mut taint_entries,
+                                TaintEntry {
+                                    category: TaintCategory::Structural,
+                                    kind: TaintKind::BrokenReference,
+                                    message: msg,
+                                    direct: true,
+                                    origin: None,
+                                    excerpt_ref: None,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            let msg = format!("source `{sid}` invalid path: {e}");
+                            diagnostics.push(msg.clone());
+                            push_taint_entry(
+                                &mut taint_entries,
+                                TaintEntry {
+                                    category: TaintCategory::Structural,
+                                    kind: TaintKind::BrokenReference,
+                                    message: msg,
+                                    direct: true,
+                                    origin: None,
+                                    excerpt_ref: None,
+                                },
+                            );
+                        }
                     }
                 }
             }
-        } else if let Some(lsrc) = ws.library.index.sources.get(sid) {
-            // When an existing excerpt from a ScannedPdf or ExternalRef source is pinned, the
-            // excerpt's own HumanSignoff state (draft/ocr_unverified/modified vs verified)
-            // represents that single sign-off item (no double-count!). Preprints/recalled/abstract-only remain caveats.
-            if lsrc.provenance.is_tainted()
-                && !(lsrc.provenance.clears_with_verified_excerpt() && excerpt_pinned_existing)
-            {
-                let (cat, tk) = source_taint_cat(lsrc.provenance);
+            Some(crate::workspace::ResolvedSource::Library(lsrc)) => {
+                // When an existing excerpt from a ScannedPdf or ExternalRef source is pinned, the
+                // excerpt's own HumanSignoff state (draft/ocr_unverified/modified vs verified)
+                // represents that single sign-off item (no double-count!). Preprints/recalled/abstract-only remain caveats.
+                if lsrc.provenance.is_tainted()
+                    && !(lsrc.provenance.clears_with_verified_excerpt() && excerpt_pinned_existing)
+                {
+                    let (cat, tk) = source_taint_cat(lsrc.provenance);
+                    push_taint_entry(
+                        &mut taint_entries,
+                        TaintEntry {
+                            category: cat,
+                            kind: tk,
+                            message: format!("{} source: {sid}", lsrc.provenance.label()),
+                            direct: true,
+                            origin: None,
+                            excerpt_ref: None,
+                        },
+                    );
+                }
+            }
+            None => {
+                diagnostics.push(format!("undefined source `{sid}`"));
                 push_taint_entry(
                     &mut taint_entries,
                     TaintEntry {
-                        category: cat,
-                        kind: tk,
-                        message: format!("{} source: {sid}", lsrc.provenance.label()),
+                        category: TaintCategory::Structural,
+                        kind: TaintKind::BrokenReference,
+                        message: format!("missing source: {sid}"),
                         direct: true,
                         origin: None,
                         excerpt_ref: None,
                     },
                 );
             }
-        } else {
-            diagnostics.push(format!("undefined source `{sid}`"));
-            push_taint_entry(
-                &mut taint_entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::BrokenReference,
-                    message: format!("missing source: {sid}"),
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: None,
-                },
-            );
         }
     }
     if let Some(ref raw_ae) = claim.frontmatter.audited_excerpt {

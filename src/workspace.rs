@@ -44,6 +44,35 @@ impl ThreadData {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ResolvedSource<'a> {
+    ThreadLocal(&'a SourceEntry),
+    Library(&'a LibrarySource),
+}
+
+impl<'a> ResolvedSource<'a> {
+    pub fn provenance(self) -> SourceProvenance {
+        match self {
+            Self::ThreadLocal(s) => s.provenance,
+            Self::Library(s) => s.provenance,
+        }
+    }
+
+    pub fn citation(self) -> &'a str {
+        match self {
+            Self::ThreadLocal(s) => &s.citation,
+            Self::Library(s) => &s.citation,
+        }
+    }
+
+    pub fn ref_note(self) -> &'a str {
+        match self {
+            Self::ThreadLocal(s) => &s.ref_note,
+            Self::Library(s) => &s.ref_note,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Workspace {
     pub root: PathBuf,
@@ -77,6 +106,34 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 /// preventing Git option injection (e.g. `--output=...`) from untrusted `.evidence/` JSON fields.
 pub(crate) fn is_safe_git_oid_or_head(s: &str) -> bool {
     s == "HEAD" || ((7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Read a workspace-relative file at a validated Git revision (`HEAD` or hex OID) using
+/// `--end-of-options` and `./`-prefixed paths so subdirectory workspaces inside monorepos work.
+pub(crate) fn git_show_workspace_file(
+    ws_root: &Path,
+    git_ref: &str,
+    rel_path: &str,
+) -> Option<Vec<u8>> {
+    if !is_safe_git_oid_or_head(git_ref) || rel_path.contains('\0') {
+        return None;
+    }
+    let rel_clean = rel_path.trim_start_matches("./");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(ws_root)
+        .args([
+            "show",
+            "--end-of-options",
+            &format!("{git_ref}:./{rel_clean}"),
+        ])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(out.stdout)
+    } else {
+        None
+    }
 }
 
 /// Strictly confine a relative path inside `base` (blocks `..`, root paths, live escaping symlinks,
@@ -137,38 +194,61 @@ pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(cur)
 }
 
-/// Split TOML frontmatter delimited by `+++` (canonical) or `---` from markdown body.
-pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
-    let stripped_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let norm = stripped_bom.replace("\r\n", "\n");
+/// Split an already-normalized (`\n`, BOM-stripped) file with `+++` or `---` frontmatter into
+/// `(frontmatter_str, body_str, body_line_offset)` where `body_line_offset` is the exact count of
+/// preceding newlines so 1-based line numbers inside `body_str` map to 1-based file line numbers.
+/// Returns `Ok(None)` when no valid opening delimiter is present, or `Err` when unterminated.
+pub(crate) fn strip_frontmatter_block(norm: &str) -> Result<Option<(&str, &str, usize)>> {
     let mut lines = norm.split_inclusive('\n');
-    let first = lines
-        .next()
-        .ok_or_else(|| anyhow!("empty claim file (missing TOML frontmatter)"))?;
+    let Some(first) = lines.next() else {
+        return Ok(None);
+    };
     let delim = match first.trim() {
         "+++" => "+++",
         "---" => "---",
-        _ => bail!("missing TOML frontmatter (expected opening `+++` or `---`)"),
+        _ => return Ok(None),
     };
 
-    let mut fm_lines = Vec::new();
+    let fm_start = first.len();
     let mut consumed = first.len();
+    let mut fm_end = fm_start;
     let mut closed = false;
     for line in lines {
-        consumed += line.len();
         if line.trim() == delim {
+            fm_end = consumed;
+            consumed += line.len();
             closed = true;
             break;
         }
-        fm_lines.push(line);
+        consumed += line.len();
     }
     if !closed {
         bail!("unterminated frontmatter block (missing closing `{delim}`)");
     }
-    let fm_str = fm_lines.concat();
-    let body = norm[consumed..].to_string();
+    let line_offset = norm.as_bytes()[..consumed]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    Ok(Some((
+        &norm[fm_start..fm_end],
+        &norm[consumed..],
+        line_offset,
+    )))
+}
 
-    let fm: ClaimFrontmatter = toml::from_str(&fm_str).map_err(|e| {
+/// Split TOML frontmatter delimited by `+++` (canonical) or `---` from markdown body.
+pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
+    let stripped_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let norm = stripped_bom.replace("\r\n", "\n");
+    if norm.is_empty() {
+        bail!("empty claim file (missing TOML frontmatter)");
+    }
+    let Some((fm_str, body_str, _)) = strip_frontmatter_block(&norm)? else {
+        bail!("missing TOML frontmatter (expected opening `+++` or `---`)");
+    };
+    let body = body_str.to_string();
+
+    let fm: ClaimFrontmatter = toml::from_str(fm_str).map_err(|e| {
         let msg = e.to_string();
         if msg.contains("reference") {
             anyhow!(
@@ -264,11 +344,23 @@ pub(crate) fn match_h2_keyword<'a>(
     None
 }
 
-/// Partition markdown body into `## Statement` (or `## Definition` / `## Example`),
-/// `## Proof`, and `## Notes` (case-insensitive heading match outside CommonMark code fences).
-/// ONLY `## Notes` is excluded from the Merkle hash; any subsequent non-Notes `## ` heading
-/// (such as `## Appendix` or `## Proof (continued)`) switches back into `Proof` so it is hashed.
-pub fn split_body_sections(body: &str) -> (String, String, String) {
+fn primary_heading_keyword(kind: CardKind) -> &'static str {
+    match kind {
+        CardKind::Claim => "statement",
+        CardKind::Definition => "definition",
+        CardKind::Example => "example",
+        CardKind::DeadEnd => "approach",
+    }
+}
+
+/// Partition markdown body into `## Statement` (or `## Definition` / `## Example` / `## Approach`),
+/// `## Proof` (or `## Obstruction`), and `## Notes` (case-insensitive heading match outside CommonMark
+/// code fences). ONLY `## Notes` is excluded from the Merkle hash; any subsequent non-Notes `## `
+/// heading (such as `## Appendix` or `## Proof (continued)`) switches back into `Proof` so it is hashed.
+/// Once inside `## Proof` / `## Obstruction`, sub-headings such as `## Example` or `## Definition`
+/// stay verbatim inside `proof` rather than hijacking `statement_section`.
+pub fn split_body_sections_for_kind(body: &str, kind: CardKind) -> (String, String, String) {
+    let primary_kw = primary_heading_keyword(kind);
     let mut statement = Vec::new();
     let mut proof = Vec::new();
     let mut notes = Vec::new();
@@ -285,22 +377,23 @@ pub fn split_body_sections(body: &str) -> (String, String, String) {
 
     for line in body.lines() {
         if !fence.step(line) {
-            if match_h2_keyword(line, &["statement", "definition", "example", "approach"]).is_some()
-            {
-                cur = Sec::Statement;
-                continue;
-            } else if match_h2_keyword(line, &["proof", "obstruction"]).is_some() {
+            if match_h2_keyword(line, &["proof", "obstruction"]).is_some() {
                 cur = Sec::Proof;
                 continue;
             } else if match_h2_keyword(line, &["notes"]).is_some() {
                 cur = Sec::Notes;
                 continue;
-            } else if cur == Sec::Notes {
-                let lead_ws = line.len() - line.trim_start().len();
-                if lead_ws <= 3 && line[lead_ws..].starts_with("## ") {
-                    // Any non-Notes top-level heading after `## Notes` is treated as mathematical content.
-                    cur = Sec::Proof;
-                }
+            } else if cur == Sec::Pre
+                && match_h2_keyword(line, &["statement", "definition", "example", "approach"])
+                    .is_some()
+            {
+                cur = Sec::Statement;
+                continue;
+            } else if cur == Sec::Statement && match_h2_keyword(line, &[primary_kw]).is_some() {
+                continue;
+            } else if cur == Sec::Notes && is_h2_heading(line) {
+                // Any non-Notes top-level heading after `## Notes` is treated as mathematical content.
+                cur = Sec::Proof;
             }
         }
         match cur {
@@ -317,9 +410,71 @@ pub fn split_body_sections(body: &str) -> (String, String, String) {
     )
 }
 
+/// Kind-agnostic shorthand for `split_body_sections_for_kind(body, CardKind::Claim)`.
+pub fn split_body_sections(body: &str) -> (String, String, String) {
+    split_body_sections_for_kind(body, CardKind::Claim)
+}
+
+/// Warn when a card's primary `## Statement`/`## Definition`/`## Example`/`## Approach` heading
+/// carries a trailing qualifier containing math or quantifier cues, because heading suffixes are
+/// rendered in UI previews while excluded from `statement_section`, statement locks, and blind
+/// referee prompts (preserving backward compatibility with benign labels like `(Theorem 3.1)`).
+pub fn statement_heading_qualifier_warning(body: &str) -> Option<(usize, String)> {
+    let mut fence = FenceState::default();
+    for (idx, line) in body.lines().enumerate() {
+        if fence.step(line) {
+            continue;
+        }
+        if match_h2_keyword(line, &["proof", "obstruction", "notes"]).is_some() {
+            break;
+        }
+        if let Some((_, kw, suffix)) =
+            match_h2_keyword(line, &["statement", "definition", "example", "approach"])
+        {
+            let trimmed = suffix.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let has_math_symbol = trimmed
+                .chars()
+                .any(|c| matches!(c, '$' | '=' | '<' | '>' | '\\'));
+            let has_quantifier = trimmed
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|w| {
+                    matches!(
+                        w.to_ascii_lowercase().as_str(),
+                        "for"
+                            | "if"
+                            | "assuming"
+                            | "when"
+                            | "only"
+                            | "where"
+                            | "suppose"
+                            | "let"
+                            | "all"
+                            | "every"
+                            | "unless"
+                            | "provided"
+                    )
+                });
+            if has_math_symbol || has_quantifier {
+                return Some((
+                    idx + 1,
+                    format!(
+                        "`## {kw} {trimmed}` puts a mathematical qualifier on the heading line, which is NOT hashed into `statement_section`, statement locks, or blind referee prompts; move hypotheses into the body"
+                    ),
+                ));
+            }
+            return None;
+        }
+    }
+    None
+}
+
 pub fn parse_claim_file(raw: &str) -> Result<ClaimDoc> {
     let (frontmatter, body) = split_frontmatter(raw)?;
-    let (statement_section, proof_section, _notes_section) = split_body_sections(&body);
+    let (statement_section, proof_section, _notes_section) =
+        split_body_sections_for_kind(&body, frontmatter.kind);
     Ok(ClaimDoc {
         raw_text: raw.to_string(),
         frontmatter,
@@ -749,6 +904,23 @@ impl Workspace {
             return Some((cv, false));
         }
         self.conventions.symbols.get(key).map(|cv| (cv, true))
+    }
+
+    /// Resolve a source ID (`sid`) in `thread` with thread-local `sources.toml` shadowing
+    /// workspace-wide `library/index.toml` (matching `resolve_convention` and `merkle.rs`).
+    pub fn resolve_source(&self, thread: &str, sid: &str) -> Option<ResolvedSource<'_>> {
+        if let Some(src) = self
+            .threads
+            .get(thread)
+            .and_then(|td| td.sources.sources.get(sid))
+        {
+            return Some(ResolvedSource::ThreadLocal(src));
+        }
+        self.library
+            .index
+            .sources
+            .get(sid)
+            .map(ResolvedSource::Library)
     }
 
     /// Return merged effective conventions for `thread` (workspace shared + thread-local overrides),
@@ -2740,14 +2912,14 @@ fn rewrite_body_for_kind_change(
         let in_fence = fence.step(line_no_nl);
 
         if skipping_starter_proof {
-            if !in_fence && line_no_nl.trim_start().starts_with("## ") {
+            if !in_fence && is_h2_heading(line_no_nl) {
                 skipping_starter_proof = false;
             } else {
                 continue;
             }
         }
         if capturing_obstruction {
-            if !in_fence && line_no_nl.trim_start().starts_with("## ") {
+            if !in_fence && is_h2_heading(line_no_nl) {
                 capturing_obstruction = false;
             } else {
                 captured_obstruction.push(raw_line.to_string());
@@ -2755,7 +2927,7 @@ fn rewrite_body_for_kind_change(
             }
         }
         if capturing_proof {
-            if !in_fence && line_no_nl.trim_start().starts_with("## ") {
+            if !in_fence && is_h2_heading(line_no_nl) {
                 capturing_proof = false;
             } else {
                 captured_proof.push(raw_line.to_string());
@@ -2868,7 +3040,7 @@ fn rewrite_body_for_kind_change(
                 if !saw_notes && match_h2_keyword(line_no_nl, &["notes"]).is_some() {
                     saw_notes = true;
                     in_notes = true;
-                } else if in_notes && line_no_nl.trim_start().starts_with("## ") {
+                } else if in_notes && is_h2_heading(line_no_nl) {
                     insert_byte = Some(offset);
                     break;
                 }
@@ -3862,13 +4034,19 @@ pub fn render_thread_context(
                 for entry in prior_failures.iter().take(5) {
                     let stmt_lbl = match entry.statement_hash.as_deref() {
                         Some(s) if s == st.statement_hash => "current stmt".to_string(),
-                        Some(s) => format!("prior stmt {}", &s[..7.min(s.len())]),
+                        Some(s) => {
+                            let short: String = s.chars().take(7).collect();
+                            format!("prior stmt {short}")
+                        }
                         None => "stmt unknown".to_string(),
                     };
                     let git_lbl = entry
                         .git_sha
                         .as_deref()
-                        .map(|g| format!(", git {}", &g[..7.min(g.len())]))
+                        .map(|g| {
+                            let short: String = g.chars().take(7).collect();
+                            format!(", git {short}")
+                        })
                         .unwrap_or_default();
                     out.push_str(&format!(
                         "- `{}` ({}, exit {}, {}, {}{})\n",
@@ -3993,17 +4171,11 @@ pub fn render_thread_context(
                     } else {
                         out.push_str(&format!("- `{raw_ref}` [MISSING EXCERPT]\n"));
                     }
-                } else if let Some(ls) = ws.library.index.sources.get(sid) {
+                } else if let Some(resolved) = ws.resolve_source(thread_slug, sid) {
                     out.push_str(&format!(
                         "- `{sid}` [{}]: {}\n",
-                        ls.provenance.label(),
-                        ls.citation
-                    ));
-                } else if let Some(ts) = td.sources.sources.get(sid) {
-                    out.push_str(&format!(
-                        "- `{sid}` [{}]: {}\n",
-                        ts.provenance.label(),
-                        ts.citation
+                        resolved.provenance().label(),
+                        resolved.citation()
                     ));
                 } else {
                     out.push_str(&format!("- `{raw_ref}` [UNDEFINED]\n"));
@@ -4592,26 +4764,13 @@ pub fn build_excerpt_context_prompt(
 }
 
 /// Extract open questions from Markdown prose: line-start `? ...` / `[?] ...` / `[? ...]`
-/// and inline `[? ...]` spans outside fenced code blocks, inline code, and `$...$` math.
+/// and inline `[? ...]` spans outside fenced code blocks, inline code, and `$...$`/`$$...$$` math.
 pub fn extract_open_questions_from_markdown(md: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence = FenceState::default();
     for raw_line in md.lines() {
-        let trimmed = raw_line.trim_start();
-        if let Some((fch, flen)) = fence {
-            let count = trimmed.bytes().take_while(|&b| b == fch).count();
-            if count >= flen && trimmed[count..].trim().is_empty() {
-                fence = None;
-            }
+        if fence.step(raw_line) {
             continue;
-        } else if let Some(first) = trimmed.bytes().next()
-            && matches!(first, b'`' | b'~')
-        {
-            let count = trimmed.bytes().take_while(|&b| b == first).count();
-            if count >= 3 {
-                fence = Some((first, count));
-                continue;
-            }
         }
 
         let stripped = raw_line.trim().trim_start_matches(['-', '*', ' ']);
@@ -4624,44 +4783,140 @@ pub fn extract_open_questions_from_markdown(md: &str) -> Vec<String> {
             continue;
         }
 
-        // Scan for inline `[? ...]` outside backticks and `$...$` math spans
+        // Scan for inline `[? ...]` outside backticks and `$...$` / `$$...$$` math spans.
         let bytes = raw_line.as_bytes();
+        let len = bytes.len();
         let mut i = 0usize;
-        let mut in_code = false;
-        let mut in_math = false;
-        while i < bytes.len() {
+        let mut math_delim: usize = 0; // 0 = outside math, 1 = `$`, 2 = `$$`
+        while i < len {
             let b = bytes[i];
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+            if b == b'\\' {
+                let next_len = raw_line[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + next_len;
                 continue;
             }
-            if b == b'`' && !in_math {
-                in_code = !in_code;
+            if b == b'`' && math_delim == 0 {
+                let run = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+                let mut k = i + run;
+                let mut closed = None;
+                while k < len {
+                    if bytes[k] == b'`' {
+                        let crun = bytes[k..].iter().take_while(|&&c| c == b'`').count();
+                        if crun == run {
+                            closed = Some(k + crun);
+                            break;
+                        }
+                        k += crun;
+                    } else {
+                        k += 1;
+                    }
+                }
+                i = closed.unwrap_or(i + run);
+                continue;
+            }
+            if b == b'$' {
+                let is_double = i + 1 < len && bytes[i + 1] == b'$';
+                if math_delim == 0 {
+                    math_delim = if is_double { 2 } else { 1 };
+                    i += math_delim;
+                    continue;
+                } else if math_delim == 2 && is_double {
+                    math_delim = 0;
+                    i += 2;
+                    continue;
+                } else if math_delim == 1 && !is_double {
+                    math_delim = 0;
+                    i += 1;
+                    continue;
+                }
                 i += 1;
                 continue;
             }
-            if b == b'$' && !in_code {
-                in_math = !in_math;
-                i += 1;
-                continue;
-            }
-            if !in_code
-                && !in_math
+            if math_delim == 0
                 && b == b'['
-                && i + 2 < bytes.len()
+                && i + 2 < len
                 && bytes[i + 1] == b'?'
                 && matches!(bytes[i + 2], b' ' | b']')
-                && let Some(rel_end) = raw_line[i + 2..].find(']')
             {
-                let end = i + 2 + rel_end + 1;
-                let snippet = raw_line[i..end].trim();
-                if snippet.len() >= 3 {
-                    out.push(snippet.to_string());
+                if bytes[i + 2] == b']' {
+                    out.push("[?]".to_string());
+                    i += 3;
+                    continue;
                 }
-                i = end;
-                continue;
+                let mut k = i + 2;
+                let mut bracket_depth = 1usize;
+                let mut inner_math = 0usize;
+                let mut close_idx = None;
+                while k < len {
+                    let kb = bytes[k];
+                    if kb == b'\\' {
+                        let next_len = raw_line[k + 1..].chars().next().map_or(0, char::len_utf8);
+                        k += 1 + next_len;
+                        continue;
+                    }
+                    if kb == b'`' && inner_math == 0 {
+                        let run = bytes[k..].iter().take_while(|&&c| c == b'`').count();
+                        let mut ck = k + run;
+                        let mut cclosed = None;
+                        while ck < len {
+                            if bytes[ck] == b'`' {
+                                let crun = bytes[ck..].iter().take_while(|&&c| c == b'`').count();
+                                if crun == run {
+                                    cclosed = Some(ck + crun);
+                                    break;
+                                }
+                                ck += crun;
+                            } else {
+                                ck += 1;
+                            }
+                        }
+                        k = cclosed.unwrap_or(k + run);
+                        continue;
+                    }
+                    if kb == b'$' {
+                        let dbl = k + 1 < len && bytes[k + 1] == b'$';
+                        if inner_math == 0 {
+                            inner_math = if dbl { 2 } else { 1 };
+                            k += inner_math;
+                            continue;
+                        } else if inner_math == 2 && dbl {
+                            inner_math = 0;
+                            k += 2;
+                            continue;
+                        } else if inner_math == 1 && !dbl {
+                            inner_math = 0;
+                            k += 1;
+                            continue;
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    if inner_math == 0 {
+                        if kb == b'[' {
+                            bracket_depth += 1;
+                        } else if kb == b']' {
+                            bracket_depth -= 1;
+                            if bracket_depth == 0 {
+                                close_idx = Some(k);
+                                break;
+                            }
+                        }
+                    }
+                    let ch_len = raw_line[k..].chars().next().map_or(1, char::len_utf8);
+                    k += ch_len;
+                }
+                if let Some(end_bracket) = close_idx {
+                    let end = end_bracket + 1;
+                    let snippet = raw_line[i..end].trim();
+                    if snippet.len() >= 3 {
+                        out.push(snippet.to_string());
+                    }
+                    i = end;
+                    continue;
+                }
             }
-            i += 1;
+            let ch_len = raw_line[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
         }
     }
     out
@@ -6076,5 +6331,223 @@ Actual notes section.
         assert!(!is_safe_git_oid_or_head("HEAD~1"));
         assert!(!is_safe_git_oid_or_head("abc123")); // < 7 chars
         assert!(!is_safe_git_oid_or_head(""));
+    }
+
+    #[test]
+    fn split_body_sections_for_kind_keeps_proof_subheadings_and_warns_on_math_qualifiers() {
+        let body = "\
+## Statement (Theorem 3.1)
+
+Every compact subset of a Hausdorff space is closed.
+
+## Proof
+
+Let $K \\subseteq X$ be compact.
+
+## Example
+
+Take $K = [0, 1] \\subseteq \\mathbb{R}$.
+
+## Definition
+
+A cover is finite when it has finitely many sets.
+
+## Notes
+
+Scratch remark.
+";
+        let (stmt, proof, notes) = split_body_sections_for_kind(body, CardKind::Claim);
+        assert_eq!(stmt, "Every compact subset of a Hausdorff space is closed.");
+        assert!(proof.contains("## Example"));
+        assert!(proof.contains("Take $K = [0, 1]"));
+        assert!(proof.contains("## Definition"));
+        assert!(proof.contains("A cover is finite"));
+        assert_eq!(notes, "Scratch remark.");
+
+        // Benign label produces no qualifier warning.
+        assert!(statement_heading_qualifier_warning(body).is_none());
+
+        // Math/quantifier qualifiers on the primary heading emit a targeted warning.
+        let qual_math = "## Statement (for $p \\ge 5$)\n\nMain body.\n";
+        let (ln, msg) = statement_heading_qualifier_warning(qual_math).unwrap();
+        assert_eq!(ln, 1);
+        assert!(msg.contains("NOT hashed"));
+
+        let qual_words = "## Statement (assuming GRH and for all odd primes)\n\nMain body.\n";
+        assert!(statement_heading_qualifier_warning(qual_words).is_some());
+
+        let qual_plain_label = "## Statement (Main Result, Part II)\n\nMain body.\n";
+        assert!(statement_heading_qualifier_warning(qual_plain_label).is_none());
+    }
+
+    #[test]
+    fn core_workspace_primitives_kind_indent_open_questions_and_dirty_cone() {
+        // 1. rewrite_body_for_kind_change respects <= 3 space CommonMark bound on `## `.
+        let dead_body = "\
+## Approach
+
+Try direct bound.
+
+## Obstruction
+
+Concrete failure:
+
+    ## Not a heading (4 spaces)
+
+Still part of obstruction.
+
+## Notes
+
+    ## Not a heading in notes
+
+End of notes.
+";
+        let rewritten =
+            rewrite_body_for_kind_change(dead_body, CardKind::DeadEnd, CardKind::Claim, false);
+        assert!(rewritten.contains("## Statement"));
+        assert!(rewritten.contains("### Prior obstruction"));
+        assert!(rewritten.contains("Still part of obstruction."));
+        assert!(rewritten.contains("    ## Not a heading in notes\n\nEnd of notes."));
+
+        // 2. extract_open_questions_from_markdown handles $$, `` ``, nested [0, 1], `\∈`, and 4-space fences.
+        let md = "\
+Skip $$[? display math]$$ and ``[? double backticks]`` and $x + [? inline math]$.
+Keep [? whether $x \\in [0, 1]$ holds] after \\∈ unicode escape.
+Keep [? nested [a, b] interval] too.
+    ```
+    [? inside 4-space indented line, not a CommonMark fence]
+    ```
+   ```
+   [? inside 3-space real CommonMark fence]
+   ```
+";
+        let qs = extract_open_questions_from_markdown(md);
+        assert_eq!(
+            qs,
+            vec![
+                "[? whether $x \\in [0, 1]$ holds]",
+                "[? nested [a, b] interval]",
+                "[? inside 4-space indented line, not a CommonMark fence]",
+            ]
+        );
+
+        // 3. find_root, Workspace::load parse_errors, resolve_claim_ref, update_claim_link,
+        //    non-ASCII prior check failure context rendering, and dirty-cone git_head_if_card_cone_clean.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "ws-core", "t1", VerificationMode::Hybrid).unwrap();
+        create_thread(root, "t2", "T2", "Q2", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "c1", "Alpha Lemma", CardKind::Claim).unwrap();
+        create_card(root, "t1", "c2", "Alpha Corollary", CardKind::Claim).unwrap();
+        create_card(root, "t2", "u1", "Upstream Card", CardKind::Claim).unwrap();
+
+        // find_root succeeds from nested subdir and fails outside any workspace.
+        let nested = root.join("threads/t1/cards");
+        assert_eq!(
+            Workspace::find_root(&nested).unwrap(),
+            root.canonicalize().unwrap()
+        );
+        let non_ws = tempfile::tempdir().unwrap();
+        assert!(Workspace::find_root(non_ws.path()).is_err());
+
+        // update_claim_link: reject self-dep, unsupported field; allow cross-thread add and `*` unlink.
+        assert!(update_claim_link(root, "t1", "c1", "deps", "c1", true).is_err());
+        assert!(update_claim_link(root, "t1", "c1", "unknown_field", "x", true).is_err());
+        update_claim_link(root, "t1", "c1", "deps", "t2/u1", true).unwrap();
+        update_claim_link(root, "t1", "c1", "deps", "c2", true).unwrap();
+        let ws_linked = Workspace::load(root).unwrap();
+        assert_eq!(
+            ws_linked.card("t1", "c1").unwrap().frontmatter.deps,
+            vec!["t2/u1".to_string(), "c2".to_string()]
+        );
+        update_claim_link(root, "t1", "c1", "deps", "t2/u1", false).unwrap();
+        update_claim_link(root, "t1", "c1", "deps", "c2", false).unwrap();
+        update_claim_link(root, "t1", "c1", "lean_file", "formal/Proof.lean", true).unwrap();
+        update_claim_link(root, "t1", "c1", "lean_file", "*", false).unwrap();
+        let ws_cleared = Workspace::load(root).unwrap();
+        assert!(
+            ws_cleared
+                .card("t1", "c1")
+                .unwrap()
+                .frontmatter
+                .deps
+                .is_empty()
+        );
+        assert!(
+            ws_cleared
+                .card("t1", "c1")
+                .unwrap()
+                .frontmatter
+                .lean_file
+                .is_none()
+        );
+
+        // resolve_claim_ref: exact, unique substring, ambiguous substring, and missing.
+        let td = &ws_cleared.threads["t1"];
+        assert_eq!(resolve_claim_ref(td, "c1").unwrap(), "c1");
+        assert_eq!(resolve_claim_ref(td, "Corollary").unwrap(), "c2");
+        assert!(resolve_claim_ref(td, "Alpha").is_err());
+        assert!(resolve_claim_ref(td, "nonexistent").is_err());
+
+        // Non-ASCII corrupt statement_hash / git_sha in check_failure_history never panics in context.
+        let mut ev = EvidenceFile::default();
+        ev.check_failure_history.push(CheckFailureEntry {
+            check_id: "chk".into(),
+            kind: CheckKind::Falsification,
+            claim_hash: "old".into(),
+            statement_hash: Some("λμνξοπρστ".into()),
+            file_hash: "fh".into(),
+            exit_code: 1,
+            ran_at: Utc::now(),
+            stdout_tail: "counterexample x = 0".into(),
+            stderr_tail: String::new(),
+            lean_axioms: None,
+            git_sha: Some("αβγδεζηθ".into()),
+        });
+        ws_cleared.save_evidence("t1", "c1", &ev).unwrap();
+        let ws_ev = Workspace::load(root).unwrap();
+        let ctx = render_thread_context(&ws_ev, "t1", Some("c1")).unwrap();
+        assert!(ctx.contains("Prior Check Failures (1)"));
+        assert!(ctx.contains("prior stmt λμνξοπρ"));
+        assert!(ctx.contains(", git αβγδεζη"));
+
+        // Workspace::load surfaces corrupt card parse_errors without aborting.
+        fs::write(root.join("threads/t1/cards/bad.md"), "not frontmatter").unwrap();
+        let ws_bad = Workspace::load(root).unwrap();
+        assert!(
+            ws_bad.threads["t1"]
+                .parse_errors
+                .iter()
+                .any(|e| e.contains("bad.md"))
+        );
+        fs::remove_file(root.join("threads/t1/cards/bad.md")).unwrap();
+
+        // git_head_if_card_cone_clean returns Some(head) when clean and None when card is dirty.
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "seed"]);
+        let ws_git = Workspace::load(root).unwrap();
+        assert!(git_head_if_card_cone_clean(&ws_git, "t1", "c1").is_some());
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            format!(
+                "{}\nDirty line.\n",
+                fs::read_to_string(root.join("threads/t1/cards/c1.md")).unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(git_head_if_card_cone_clean(&ws_git, "t1", "c1").is_none());
     }
 }

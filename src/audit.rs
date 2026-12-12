@@ -14,9 +14,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
 
-pub const AUDIT_SCHEMA_VERSION: u32 = 1;
+use crate::lean::STANDARD_LEAN_AXIOMS;
 
-const STANDARD_LEAN_AXIOMS: &[&str] = &["propext", "Quot.sound", "Classical.choice"];
+pub const AUDIT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1598,12 +1598,12 @@ pub fn build_audit_report(
             if let Some(ex_slug) = ex_opt {
                 direct_seeds.push((sid.to_string(), ex_slug.to_string()));
             } else {
-                let (prov, cit) = if let Some(s) = td.sources.sources.get(sid) {
-                    (s.provenance.label().to_string(), s.citation.clone())
-                } else if let Some(ls) = ws.library.index.sources.get(sid) {
-                    (ls.provenance.label().to_string(), ls.citation.clone())
-                } else {
-                    ("missing".to_string(), "[unregistered source]".to_string())
+                let (prov, cit) = match ws.resolve_source(&td.slug, sid) {
+                    Some(resolved) => (
+                        resolved.provenance().label().to_string(),
+                        resolved.citation().to_string(),
+                    ),
+                    None => ("missing".to_string(), "[unregistered source]".to_string()),
                 };
                 bare_source_seeds
                     .entry(sid.to_string())

@@ -1511,6 +1511,7 @@ async fn main() -> Result<()> {
             }
             let mut katex_warnings: Vec<String> = Vec::new();
             let mut stale_warnings: Vec<String> = Vec::new();
+            let mut heading_warnings: Vec<String> = Vec::new();
 
             if thread.is_none() {
                 for w in crate::markdown::lint_katex_conventions(&ws.conventions) {
@@ -1548,6 +1549,13 @@ async fn main() -> Result<()> {
                     katex_warnings.push(format!("threads/{slug}/conventions.toml: {w}"));
                 }
                 for (cid, doc) in &td.claims {
+                    if let Some((line_no, msg)) =
+                        crate::workspace::statement_heading_qualifier_warning(&doc.body)
+                    {
+                        heading_warnings.push(format!(
+                            "threads/{slug}/cards/{cid}.md:L{line_no}: [statement_heading_qualifier] {msg}"
+                        ));
+                    }
                     for w in crate::markdown::lint_card_markdown_file(&doc.raw_text) {
                         katex_warnings.push(format!(
                             "threads/{slug}/cards/{cid}.md:L{}: [{}] {}",
@@ -1582,6 +1590,9 @@ async fn main() -> Result<()> {
             for w in &katex_warnings {
                 eprintln!("[WARN] {w}");
             }
+            for w in &heading_warnings {
+                eprintln!("[WARN] {w}");
+            }
             for w in &stale_warnings {
                 eprintln!("[WARN] {w}");
             }
@@ -1598,8 +1609,10 @@ async fn main() -> Result<()> {
                     katex_warnings.len()
                 );
             }
-            let total_warnings =
-                katex_warnings.len() + stale_warnings.len() + lean_advisories.len();
+            let total_warnings = katex_warnings.len()
+                + heading_warnings.len()
+                + stale_warnings.len()
+                + lean_advisories.len();
             if total_warnings > 0 {
                 println!(
                     "OK: all threads, schemas, references, and DAG checks passed ({total_warnings} warning(s))."

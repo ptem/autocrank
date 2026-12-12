@@ -255,4 +255,134 @@ mod tests {
         assert!(md.contains("- **Clean verified claims:** `good-claim`\n"));
         assert!(md.contains("- **Active cards needing attention:** `bad-claim`, `setup-def`\n"));
     }
+
+    #[test]
+    fn digest_covers_thread_filter_tainted_verified_stale_pipes_routes_and_dead_ends() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "digest-full", "t1", VerificationMode::Informal).unwrap();
+        crate::workspace::create_thread(
+            root,
+            "t2",
+            "Other Thread",
+            "Q2",
+            VerificationMode::Informal,
+        )
+        .unwrap();
+        create_card(root, "t1", "tainted-ok", "Bound |x| <= 1", CardKind::Claim).unwrap();
+        create_card(root, "t1", "stale-c", "Stale Card", CardKind::Claim).unwrap();
+        create_card(root, "t1", "dead-c", "Dead Approach", CardKind::DeadEnd).unwrap();
+        create_card(root, "t1", "arch-c", "Archived Card", CardKind::Claim).unwrap();
+        create_card(root, "t2", "other-c", "Other Card", CardKind::Claim).unwrap();
+
+        // Add legacy route + caveated source + missing dep (for Structural warnings) + archived card.
+        fs::write(
+            root.join("threads/t1/routes.toml"),
+            "[routes.r1]\ntitle = \"Trace Route\"\nstatus = \"parked\"\nsummary = \"Needs sharper bound\"\nobstacle = \"Log loss\"\nrevisit_when = \"Better sieve\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/sources.toml"),
+            "[sources.pre1]\ncitation = \"Preprint | One\"\nprovenance = \"unrefereed_preprint\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/tainted-ok.md"),
+            "+++\ntitle = \"Bound |x| <= 1\"\nkind = \"claim\"\nsources = [\"pre1\"]\n+++\n\n## Statement\n\n$|x| \\le 1$.\n\n## Proof\n\nDirect.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/stale-c.md"),
+            "+++\ntitle = \"Stale Card\"\nkind = \"claim\"\ndeps = [\"ghost-dep\"]\n+++\n\n## Statement\n\nStale.\n\n## Proof\n\nStale.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/arch-c.md"),
+            "+++\ntitle = \"Archived Card\"\nkind = \"claim\"\nlifecycle = \"archived\"\n+++\n\n## Statement\n\nOld.\n\n## Proof\n\nOld.\n",
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        let ev1 = evaluate_workspace(&ws1);
+        let t_hash = ev1.card("t1", "tainted-ok").unwrap().merkle_hash.clone();
+        ws1.save_evidence(
+            "t1",
+            "tainted-ok",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Pass,
+                    claim_hash: t_hash.clone(),
+                    reviewer: "ref|1".into(),
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    notes: "ok".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: Default::default(),
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: t_hash,
+                    note: "ok".into(),
+                    signed_at: Utc::now(),
+                    signed_by: None,
+                    had_override_warnings: Vec::new(),
+                    waived_referee_gap_hash: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Record a stale referee receipt on `stale-c` (mismatched claim_hash).
+        ws1.save_evidence(
+            "t1",
+            "stale-c",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    verdict: RefereeVerdict::Pass,
+                    claim_hash: "old-hash".into(),
+                    reviewer: "blind-ref".into(),
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    notes: "old".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: Default::default(),
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws2 = Workspace::load(root).unwrap();
+        let md = render_digest(&ws2, Some("t1"));
+
+        // Thread filter excludes t2.
+        assert!(md.contains("## Thread `t1`"));
+        assert!(!md.contains("## Thread `t2`"));
+        // Routes & Structural warnings render cleanly.
+        assert!(md.contains("### Routes & dead ends"));
+        assert!(md.contains("`r1` [parked] **Trace Route**"));
+        assert!(md.contains("obstacle: Log loss"));
+        assert!(md.contains("revisit when: Better sieve"));
+        assert!(md.contains("### Structural warnings"));
+        assert!(md.contains("ghost-dep"));
+        // Pipe escaping in title & reviewer, plus stale referee format.
+        assert!(md.contains("Bound \\|x\\| <= 1"));
+        assert!(md.contains("PASS (ref\\|1)"));
+        assert!(md.contains("PASS (stale)"));
+        // Tainted verified claim stays OUT of Clean verified claims!
+        assert!(md.contains("- **Clean verified claims:** none yet\n"));
+        // DeadEnd and archived cards stay OUT of Active cards needing attention.
+        assert!(md.contains("- **Active cards needing attention:** `stale-c`\n"));
+    }
 }

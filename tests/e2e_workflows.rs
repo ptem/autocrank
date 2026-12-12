@@ -816,13 +816,17 @@ fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
         legacy_routes.lines().next().unwrap_or("")
     );
 
-    // 2. ReadOnly server on ephemeral port 0 serves pages but blocks POST mutations
+    // 2. ReadOnly server on ephemeral port 0 serves pages without write forms and omits POST routes
     let (_ro_guard, ro_addr) = spawn_server(true);
     let ok_resp = http_request(
         &ro_addr,
         &format!("GET /t/main HTTP/1.1\r\nHost: {ro_addr}\r\nConnection: close\r\n\r\n"),
     );
     assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        !ok_resp.contains("/cards/new") && !ok_resp.contains("name=\"csrf\""),
+        "read-only GET /t/main must omit write forms and CSRF tokens"
+    );
     let post_resp = http_request(
         &ro_addr,
         &format!(
@@ -830,10 +834,8 @@ fn e2e_live_server_ephemeral_port_and_readonly_smoke() {
         ),
     );
     assert!(
-        post_resp.starts_with("HTTP/1.1 404")
-            || post_resp.starts_with("HTTP/1.1 405")
-            || post_resp.starts_with("HTTP/1.1 403"),
-        "expected read-only rejection, got: {}",
+        post_resp.starts_with("HTTP/1.1 404") || post_resp.starts_with("HTTP/1.1 405"),
+        "expected read-only router omission (404/405, not 403 CSRF), got: {}",
         post_resp.lines().next().unwrap_or("")
     );
 }
