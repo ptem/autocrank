@@ -1494,10 +1494,19 @@ pub struct FrontierItem {
 }
 
 /// Collect the upstream dependency cone of `target` (inclusive of `target`), cycle-safe and
-/// cross-thread aware. Traversal stops at inactive (`parked`/`superseded`/`abandoned`) or
-/// `dead_end` cards so broken active dependents are surfaced without surfacing parked subtrees.
+/// cross-thread aware. Returns an empty cone when `target` itself is inactive or a `dead_end`,
+/// and stops traversal at inactive (`parked`/`superseded`/`abandoned`) or `dead_end` cards so
+/// broken active dependents are surfaced without surfacing parked or pruned subtrees.
 pub fn collect_upstream_cone(ws: &Workspace, target: &CardKey) -> BTreeSet<CardKey> {
     let mut cone = BTreeSet::new();
+    let Some(target_doc) = ws.card(&target.thread, &target.card) else {
+        return cone;
+    };
+    if target_doc.frontmatter.lifecycle != Lifecycle::Active
+        || target_doc.frontmatter.kind == CardKind::DeadEnd
+    {
+        return cone;
+    }
     let mut q = VecDeque::new();
     if cone.insert(target.clone()) {
         q.push_back(target.clone());
@@ -1523,29 +1532,38 @@ pub fn collect_upstream_cone(ws: &Workspace, target: &CardKey) -> BTreeSet<CardK
     cone
 }
 
-/// Count `(direct_active_citers, total_affected_active_cards)` across direct citers and their
-/// transitive active downstream `deps` cone for a Library source `source_id`, plus whether any
-/// affected card currently holds check, referee, or human sign-off receipts that would stale on
-/// a `citation` change.
+/// Count `(direct_citers, total_affected_cards)` across direct citers and their transitive
+/// downstream `deps` cone for a Library source `source_id`, plus whether any affected card
+/// currently holds check, referee, or human sign-off receipts that would stale on a `citation`
+/// change. Includes inactive (`parked`/`superseded`/`abandoned`) citers because `compute_hash`
+/// still hashes upstream `deps` regardless of lifecycle.
 pub fn source_citation_blast_radius(ws: &Workspace, source_id: &str) -> (usize, usize, bool) {
-    let rev_adj = build_reverse_adjacency(ws);
+    let mut rev_all: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
     let mut direct: BTreeSet<CardKey> = BTreeSet::new();
     for (t_slug, td) in &ws.threads {
         for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active {
+            if doc.frontmatter.kind == CardKind::DeadEnd {
                 continue;
+            }
+            let me = CardKey::new(t_slug, c_id);
+            for raw_dep in &doc.frontmatter.deps {
+                let (dt, dc) = parse_card_ref(t_slug, raw_dep);
+                rev_all
+                    .entry(CardKey::new(dt, dc))
+                    .or_default()
+                    .push(me.clone());
             }
             let cites = doc.frontmatter.sources.iter().any(|raw| {
                 let (sid, _) = parse_source_ref(raw);
                 sid == source_id
             });
             if cites {
-                direct.insert(CardKey::new(t_slug, c_id));
+                direct.insert(me);
             }
         }
     }
     let mut all = direct.clone();
-    all.extend(collect_downstream_cards(&rev_adj, direct.iter().cloned()));
+    all.extend(collect_downstream_cards(&rev_all, direct.iter().cloned()));
     let has_receipts = all.iter().any(|k| {
         ws.threads
             .get(&k.thread)
@@ -1557,12 +1575,14 @@ pub fn source_citation_blast_radius(ws: &Workspace, source_id: &str) -> (usize, 
     (direct.len(), all.len(), has_receipts)
 }
 
-/// Build workspace-wide reverse dependency adjacency map (`upstream -> [active downstream cards]`).
+/// Build workspace-wide reverse dependency adjacency map (`upstream -> [active non-dead-end downstream cards]`).
 pub fn build_reverse_adjacency(ws: &Workspace) -> BTreeMap<CardKey, Vec<CardKey>> {
     let mut rev_adj: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
         for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active {
+            if doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind == CardKind::DeadEnd
+            {
                 continue;
             }
             let me = CardKey::new(t_slug, c_id);
@@ -1650,8 +1670,10 @@ pub fn compute_next_frontier_for(
                 {
                     return false;
                 }
-                ws.card(&dk.thread, &dk.card)
-                    .is_some_and(|d| d.frontmatter.priority == crate::model::CardPriority::High)
+                ws.card(&dk.thread, &dk.card).is_some_and(|d| {
+                    d.frontmatter.kind == CardKind::Claim
+                        && d.frontmatter.priority == crate::model::CardPriority::High
+                })
             });
             if inherited_high {
                 crate::model::CardPriority::High
@@ -4007,5 +4029,62 @@ mod tests {
         // total active affected = 6 (`root-a`, `mid-a`, `goal`, `side1`, `side2`, `off-cone`), no receipts yet.
         let (direct, total, has_receipts) = source_citation_blast_radius(&ws, "serre");
         assert_eq!((direct, total, has_receipts), (2, 6, false));
+
+        // 5. DeadEnd card with `priority = high` must NOT boost upstream leaf, inflate unblocks_count,
+        // or return upstream deps under `--for <dead_end>`; parked citers MUST still count in blast radius.
+        fs::write(
+            root.join("threads/t1/cards/dead-hi.md"),
+            "+++\ntitle = \"Dead High\"\nkind = \"dead_end\"\npriority = \"high\"\ndeps = [\"low-leaf\"]\n+++\n\n## Approach\n\nTried.\n\n## Obstruction\n\nFailed.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/parked-citer.md"),
+            "+++\ntitle = \"Parked Citer\"\nlifecycle = \"parked\"\nsources = [\"serre#thm-1\"]\n+++\n\n## Statement\n\nParked.\n\n## Proof\n\nParked.\n",
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let ev_p = EvidenceFile {
+            referee: Some(RefereeRecord {
+                claim_hash: "H".into(),
+                verdict: RefereeVerdict::Pass,
+                reviewer: "r".into(),
+                driver: Some("d".into()),
+                model: None,
+                model_family: None,
+                effort: None,
+                recorded_at: Utc::now(),
+                notes: "ok".into(),
+                check_file_hashes: BTreeMap::new(),
+                unanchored_quote: false,
+            }),
+            ..Default::default()
+        };
+        ws2.save_evidence("t1", "parked-citer", &ev_p).unwrap();
+
+        let ws3 = Workspace::load(root).unwrap();
+        let eval3 = evaluate_workspace(&ws3);
+        let ws3_frontier = compute_next_frontier(&ws3, &eval3, None);
+        let low3 = ws3_frontier.iter().find(|f| f.card == "low-leaf").unwrap();
+        assert_eq!(
+            low3.priority,
+            CardPriority::Low,
+            "DeadEnd with high priority must not boost upstream leaf"
+        );
+        assert_eq!(
+            low3.unblocks_count, 1,
+            "DeadEnd must not inflate unblocks_count"
+        );
+        let dead_cone =
+            compute_next_frontier_for(&ws3, &eval3, None, Some(&CardKey::new("t1", "dead-hi")));
+        assert!(
+            dead_cone.is_empty(),
+            "next --for <dead_end> must return empty cone"
+        );
+        let (dir_p, tot_p, has_rec_p) = source_citation_blast_radius(&ws3, "serre");
+        assert_eq!(
+            (dir_p, tot_p, has_rec_p),
+            (3, 7, true),
+            "parked citer with receipt must count in source_citation_blast_radius"
+        );
     }
 }

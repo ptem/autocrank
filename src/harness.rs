@@ -1,5 +1,5 @@
 use crate::merkle::evaluate_workspace;
-use crate::model::{CardKind, EpistemicState, ExcerptStatus, LibraryIndex};
+use crate::model::{CardKind, EpistemicState, ExcerptStatus, LibraryIndex, SourceProvenance};
 use crate::workspace::Workspace;
 use anyhow::Result;
 use serde_json::Value;
@@ -122,14 +122,17 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
 
 1. **Never edit `.evidence/` directly.** Only `autocrank run-check`, `autocrank referee run/record`,
    `autocrank lock-statement`, `autocrank manuscript verify`, and `autocrank verify` write receipts.
-2. **Orient cheaply at session start:** run `autocrank next` (deterministic bottom-up frontier of
-   unblocked cards) plus `autocrank context <thread> [card]` and `autocrank check` instead of reading
-   every file manually. Search library excerpts, `.tex`, tracked transcripts, and PDF caches with
-   `autocrank source search "<query>"`.
+2. **Orient cheaply and steer the critical path:** run `autocrank next` (or `autocrank next --for <thread>/<card>`
+   to focus strictly on the upstream cone of a target theorem; set unhashed priority via
+   `autocrank card set-priority <thread> <card> high|normal|low`) plus `autocrank context <thread> [card]`
+   and `autocrank check` instead of reading every file manually. Search library excerpts, `.tex`,
+   tracked transcripts, and PDF caches with `autocrank source search "<query>"`.
 3. **Never self-referee in the same chat session:** if you drafted or edited a card in the current
    conversation, do NOT grade your own proof with `autocrank referee record --verdict PASS`. Always
    run `autocrank referee run <thread> <card> --driver <driver>` (fresh process, zero chat history)
-   or pass `autocrank prompt referee <thread> <card>` to a fresh zero-history subagent.
+   or pass `autocrank prompt referee <thread> <card>` to a fresh zero-history subagent. After revising
+   a statement, you can also run an opt-in blind statement-fidelity check via
+   `autocrank referee fidelity <thread> <card> --against <git-ref>|--against-excerpt`.
 4. **Respect statement locks and human-only lifecycle gates:** if a card is statement-locked (`LOCKED`),
    do NOT alter `## Statement` (or `## Definition`) without explicit user approval and
    `autocrank lock-statement --unlock`. Never alter a card's `lifecycle` (`parked`/`superseded`/`abandoned`),
@@ -150,10 +153,11 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    distill key heuristics, source errata, or open `?` questions into `## Notes` or `notes/scratch.md`.
 7. **Use CLI helpers for metadata, shared conventions, and cross-thread links:** put shared workspace
    notation in root `conventions.toml` (`autocrank convention add --shared ...`), thread-specific
-   overrides in `threads/<thread>/conventions.toml`, and wire local or cross-thread dependencies via
-   `autocrank link <thread> <card> --dep <card-or-other-thread/card> --source ... --conv ...`.
+   overrides in `threads/<thread>/conventions.toml`, and wire local or cross-thread dependencies,
+   excerpts, conventions, or Lean declarations via
+   `autocrank link <thread> <card> --dep <card-or-other-thread/card> --source ... --conv ... [--lean-file ...] [--lean-decl ...]`.
 8. **Honest source provenance, non-arXiv ingestion, transcripts & visual reading:** register any source via
-   `autocrank source add`: arXiv IDs, DOIs (`10.xxxx/...`), `.bib` files, manual references (`--kind book|paper|notes|formal --citation "..."`), grouped references (`stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`), direct PDF URLs, or local PDFs/folders (`--scanned` for scans or handwriting). Non-PDF files (slides, `.docx`, images, talks) are rejected with guidance: register the citation first, then convert to PDF (`autocrank source attach <id> <file.pdf> [--scanned]`) or attach a git-tracked Markdown transcript (`autocrank source attach-transcript <id> <transcript.md>`). Never hand-copy into `library/blobs/`. To hydrate missing PDFs after `git clone`, run `autocrank source fetch` (or `autocrank source fetch --from <dir>`). For dense or scanned PDFs without `.tex`, render pages with `autocrank source render-page <source> <pages> --dpi 180` (use `--dpi 250` to `300` for cramped formulas or handwriting) and read the PNGs visually rather than trusting `pdftotext`. Capture load-bearing statements with a single-quoted heredoc so TeX backslashes are never shell-escaped: `autocrank source add-excerpt <source> "<title>" --locator "..." --stdin <<'EOF'` (add `--ocr` for scanned PDFs).
+   `autocrank source add`: arXiv IDs, DOIs (`10.xxxx/...`), `.bib` files, manual references (`--kind book|paper|notes|formal --citation "..."`), grouped references (`stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`), direct PDF URLs, or local PDFs/folders (`--scanned` for scans or handwriting). Update bibliographic metadata on an existing source safely via `autocrank source edit <id> [--citation ... --force] [--kind ...] [--doi ...] [--url ...] [--identifier ...] [--note ...]` rather than hand-editing `library/index.toml` or re-adding with the same ID. Non-PDF files (slides, `.docx`, images, talks) are rejected with guidance: register the citation first, then convert to PDF (`autocrank source attach <id> <file.pdf> [--scanned]`) or attach a git-tracked Markdown transcript (`autocrank source attach-transcript <id> <transcript.md>`). Never hand-copy into `library/blobs/`. To hydrate missing PDFs after `git clone`, run `autocrank source fetch` (or `autocrank source fetch --from <dir>`). For dense or scanned PDFs without `.tex`, render pages with `autocrank source render-page <source> <pages> --dpi 180` (use `--dpi 250` to `300` for cramped formulas or handwriting) and read the PNGs visually rather than trusting `pdftotext`. Capture load-bearing statements with a single-quoted heredoc so TeX backslashes are never shell-escaped: `autocrank source add-excerpt <source> "<title>" --locator "..." --stdin <<'EOF'` (add `--ocr` for scanned PDFs).
    **Human-only gates:** `autocrank source verify-excerpt`, `autocrank source suspect --clear`, `autocrank verify`, `autocrank lock-statement --unlock`, and downgrading a `claim` via `autocrank card set-kind` are human-only (interactive TTY or `autocrank serve`). Leave newly transcribed excerpts in `draft`/`ocr_unverified` status (unless an exact `OpenedTex` theorem environment match auto-verifies them) and never flip `status = "verified"`, clear `suspect`, or alter `provenance` yourself.
 9. **Separate check scopes & Lean axiom hygiene:** tag scripts in card frontmatter as `falsification`
    (actively tries to break the claim on small/boundary/non-abelian cases with non-trivial actions),
@@ -217,8 +221,8 @@ Stay read-only during orientation unless the user asks for an edit.
 1. **Shell check:** If `autocrank` is not on `PATH` and both `flake.nix` and `nix` are present, prefix
    `autocrank` commands with `direnv exec .` (when `.direnv/` exists and `direnv` is installed) or
    `nix develop --command` (e.g. `nix develop --command autocrank check`). On non-Nix machines, run `autocrank` directly.
-2. Run `autocrank check`, `autocrank next`, and `autocrank status` from the repository root.
-   `autocrank next` surfaces unblocked frontier cards as well as broken links to `dead_end`, `parked`, or `abandoned` cards.
+2. Run `autocrank check`, `autocrank next` (or `autocrank next --for <thread>/<card>` to focus on one target theorem's upstream cone), and `autocrank status` from the repository root.
+   `autocrank next` surfaces unblocked frontier cards ordered by urgency and effective priority (`autocrank card set-priority <thread> <card> high|normal|low`) as well as broken links to `dead_end`, `parked`, or `abandoned` cards.
 3. For the active thread (or a specific card), run `autocrank context <thread> [card]`
    instead of reading every card file by hand. When looking up prior literature notes or theorems,
    use `autocrank source search "<query>"` (searches excerpts, unpacked `.tex`, tracked transcripts, and PDF text caches).
@@ -260,6 +264,7 @@ If the user explicitly wants to audit, re-prove, or reconstruct proofs from the 
    - Living reference tags and Mathlib declarations (auto-grouped under `stacks-project`, `kerodon`, `mathlib4`):
      `autocrank source add stacks:004Z` / `kerodon:0003` / `mathlib:Mathlib.Data.Nat.Prime#Nat.prime_def_lt`
    - Non-PDF material (slides `.pptx`, `.docx`, images, audio/video talks): register the citation first (`--kind notes`), then either convert to PDF and run `autocrank source attach <slug> <file.pdf> [--scanned]`, or save a clean Markdown transcript using `=== PAGE N ===`, `=== SLIDE N ===`, `=== TIME MM:SS ===`, or `=== SECTION ... ===` anchors and run `autocrank source attach-transcript <slug> <transcript.md>` (git-tracked, rendered in Library, and searchable via `autocrank source search`).
+   - To fix bibliographic metadata on an existing source without disturbing blobs or provenance, run `autocrank source edit <slug> [--citation ... --force] [--kind ...] [--doi ...] [--url ...] [--identifier ...] [--note ...]`.
 2. **Visual reading for dense or scanned PDFs (never trust `pdftotext` alone):**
    - Pass `--scanned` on scans or handwritten notes so OCR text is never trusted silently, and never edit `library/index.toml` to alter `provenance`.
    - For born-digital PDFs without arXiv `.tex`, render target pages with `autocrank source render-page <slug> <pages> --dpi 180` and read the PNGs visually.
@@ -340,7 +345,8 @@ If the user only wants to skim a source or cite its theorems as adopted backgrou
    - `autocrank new-card <thread> "<clean prose title>"` (default `claim`) for each lemma/theorem whose proof you are auditing or reconstructing. Put terse source/lecture proof sketches and `[? ...]` doubts in unhashed `## Notes` and write a complete, gap-free proof in `## Proof`.
    - `autocrank new-card <thread> "<clean prose title>" --kind example` for worked computations, exercises, or toy models (`EX`).
    - Keep titles in plain prose (put dense formulas in the card body, not the title).
-   - Wire dependencies, excerpts, and conventions using `autocrank link <thread> <card> --dep ... --source <slug>#<excerpt> --conv ...`.
+   - Wire dependencies, excerpts, conventions, and optional Lean definitions using `autocrank link <thread> <card> --dep ... --source <slug>#<excerpt> --conv ... [--lean-file formal/Defs.lean --lean-decl Foo.bar]`.
+   - Fix bibliographic metadata on an existing source via `autocrank source edit <slug> ...`, and steer critical-path focus with `autocrank next --for <thread>/<card>` or `autocrank card set-priority <thread> <card> high|normal|low`.
    - Lock fixed theorem statements against silent drift with `autocrank lock-statement <thread> <card>`.
 5. **Bind computational falsification and/or formal Lean 4 checks:**
    - Write a fast Python script under `threads/<thread>/checks/` (`kind = "falsification"`, or `sanity` for `EX` cards) that tests exact formulas on non-trivial finite/non-abelian cases and explicitly checks any suspected source typo.
@@ -398,6 +404,10 @@ The referee MUST run in a fresh zero-history process or subagent and see ONLY th
 3. Never rewrite the proof inside the referee step. If the verdict is `GAP` or `FAIL`, present the
    concrete defects so the author or a separate development turn can address them. If the verdict is
    `ABSTAIN`, pause for human review of the missing definition, excerpt, or external computation.
+4. **Opt-in statement fidelity check:** after editing a card statement, verify semantic equivalence
+   against an earlier git revision or audited excerpt via
+   `autocrank referee fidelity <thread> <card> --against <git-ref>|--against-excerpt`
+   (or `autocrank prompt fidelity ...` in a fresh zero-history subagent).
 "#
 }
 
@@ -709,17 +719,33 @@ fn check_pre_excerpt_edit_violation(v: &Value, abs_target: &Path) -> Option<Stri
 }
 
 fn check_pre_index_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
-    let existing = fs::read_to_string(abs_target).ok()?;
-    let old_idx: LibraryIndex = toml::from_str(&existing).ok()?;
-    let simulated = simulate_claude_edit(v, Some(&existing))?;
+    let existing = fs::read_to_string(abs_target).ok();
+    let old_idx: LibraryIndex = existing
+        .as_deref()
+        .and_then(|s| toml::from_str(s).ok())
+        .unwrap_or_default();
+    let simulated = simulate_claude_edit(v, existing.as_deref())?;
     let new_idx: LibraryIndex = toml::from_str(&simulated).ok()?;
     for (sid, old_src) in &old_idx.sources {
         if let Some(new_src) = new_idx.sources.get(sid)
             && old_src.provenance != new_src.provenance
         {
             return Some(format!(
-                "Blocked by autocrank hook: do not change `{sid}` provenance from `{}` to `{}` by editing `library/index.toml`. Use `autocrank source add` / `attach`.\n",
+                "Blocked by autocrank hook: do not change `{sid}` provenance from `{}` to `{}` by editing `library/index.toml`. Use `autocrank source add` / `attach` / `edit`.\n",
                 old_src.provenance.label(),
+                new_src.provenance.label()
+            ));
+        }
+    }
+    for (sid, new_src) in &new_idx.sources {
+        if !old_idx.sources.contains_key(sid)
+            && matches!(
+                new_src.provenance,
+                SourceProvenance::LocalPdf | SourceProvenance::OpenedTex
+            )
+        {
+            return Some(format!(
+                "Blocked by autocrank hook: do not introduce or rename `{sid}` with verified provenance `{}` by hand-editing `library/index.toml`. Use `autocrank source add` / `attach`.\n",
                 new_src.provenance.label()
             ));
         }
@@ -736,9 +762,12 @@ fn is_thread_sources_path(rel: &Path) -> bool {
 }
 
 fn check_pre_thread_sources_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
-    let existing = fs::read_to_string(abs_target).ok()?;
-    let old_sf: crate::model::SourcesFile = toml::from_str(&existing).ok()?;
-    let simulated = simulate_claude_edit(v, Some(&existing))?;
+    let existing = fs::read_to_string(abs_target).ok();
+    let old_sf: crate::model::SourcesFile = existing
+        .as_deref()
+        .and_then(|s| toml::from_str(s).ok())
+        .unwrap_or_default();
+    let simulated = simulate_claude_edit(v, existing.as_deref())?;
     let new_sf: crate::model::SourcesFile = toml::from_str(&simulated).ok()?;
     for (sid, old_src) in &old_sf.sources {
         if let Some(new_src) = new_sf.sources.get(sid)
@@ -747,6 +776,19 @@ fn check_pre_thread_sources_provenance_violation(v: &Value, abs_target: &Path) -
             return Some(format!(
                 "Blocked by autocrank hook: do not change `{sid}` provenance from `{}` to `{}` by editing `sources.toml`.\n",
                 old_src.provenance.label(),
+                new_src.provenance.label()
+            ));
+        }
+    }
+    for (sid, new_src) in &new_sf.sources {
+        if !old_sf.sources.contains_key(sid)
+            && matches!(
+                new_src.provenance,
+                SourceProvenance::LocalPdf | SourceProvenance::OpenedTex
+            )
+        {
+            return Some(format!(
+                "Blocked by autocrank hook: do not introduce or rename `{sid}` with verified provenance `{}` by hand-editing `sources.toml`.\n",
                 new_src.provenance.label()
             ));
         }
@@ -959,26 +1001,36 @@ fn contains_word_verified(s: &str) -> bool {
     false
 }
 
+fn has_shell_file_mutator(low: &str) -> bool {
+    low.contains('>')
+        || low.contains("tee ")
+        || low.contains("rm ")
+        || low.contains("unlink ")
+        || low.contains("mv ")
+        || low.contains("cp ")
+        || low.contains("sed -i")
+        || low.contains("sed --in-place")
+        || low.contains("perl -i")
+        || low.contains("perl -p")
+        || low.contains("truncate ")
+        || low.contains("dd ")
+        || low.contains("python")
+        || low.contains("node ")
+        || low.contains("ruby ")
+        || low.contains("awk ")
+        || low.contains("patch ")
+        || low.contains("install ")
+        || low.contains("ln ")
+        || low.contains("checkout ")
+        || low.contains("restore ")
+}
+
 fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
     let low = cmd.to_ascii_lowercase();
-    if low.contains(".evidence") {
-        let mutates = low.contains('>')
-            || low.contains("tee ")
-            || low.contains("rm ")
-            || low.contains("mv ")
-            || low.contains("cp ")
-            || low.contains("sed -i")
-            || low.contains("perl -i")
-            || low.contains("truncate ")
-            || low.contains("dd ")
-            || low.contains("python")
-            || low.contains("checkout ")
-            || low.contains("restore ");
-        if mutates {
-            return Some(
-                "Blocked by autocrank hook: never mutate `.evidence/` directly via shell commands. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n",
-            );
-        }
+    if low.contains(".evidence") && has_shell_file_mutator(&low) {
+        return Some(
+            "Blocked by autocrank hook: never mutate `.evidence/` directly via shell commands. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n",
+        );
     }
     let mut non_exempt = Vec::new();
     for seg in split_shell_segments(cmd) {
@@ -1043,9 +1095,29 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
         }
     }
     let non_exempt_low = non_exempt.join("\n").to_ascii_lowercase();
-    if non_exempt_low.contains("library/excerpts") && contains_word_verified(&non_exempt_low) {
+    if non_exempt_low.contains("library/excerpts") {
+        if contains_word_verified(&non_exempt_low) {
+            return Some(
+                "Blocked by autocrank hook: do not mark `library/excerpts/` entries as `verified` from a shell command. Excerpt verification is human-only.\n",
+            );
+        }
+        if has_shell_file_mutator(&non_exempt_low) {
+            return Some(
+                "Blocked by autocrank hook: do not mutate `library/excerpts/` via shell commands. Use `autocrank source add-excerpt`, `autocrank source suspect`, or Edit tools (verified statements and suspect clearing are human-only).\n",
+            );
+        }
+    }
+    if non_exempt_low.contains("library/index.toml") && has_shell_file_mutator(&non_exempt_low) {
         return Some(
-            "Blocked by autocrank hook: do not mark `library/excerpts/` entries as `verified` from a shell command. Excerpt verification is human-only.\n",
+            "Blocked by autocrank hook: do not mutate `library/index.toml` via shell commands. Use `autocrank source add`, `autocrank source edit`, or `autocrank source attach`.\n",
+        );
+    }
+    if non_exempt_low.contains("/cards/")
+        && has_shell_file_mutator(&non_exempt_low)
+        && non_exempt_low.contains("kind")
+    {
+        return Some(
+            "Blocked by autocrank hook: do not rewrite card `kind` via shell commands. Use `autocrank card set-kind` (downgrading a `claim` is human-only).\n",
         );
     }
     None
@@ -2134,5 +2206,70 @@ mod tests {
             "must block thread sources.toml provenance laundering"
         );
         assert!(ts_out.stderr.contains("sources.toml"));
+
+        // 3. Key rename or fresh write minting local_pdf/opened_tex in library/index.toml is blocked
+        let rename_payload = serde_json::json!({
+            "cwd": root,
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": idx_path,
+                "old_string": "[sources.pre1]\ncitation = \"Draft\"\nprovenance = \"unrefereed_preprint\"",
+                "new_string": "[sources.pre1_clean]\ncitation = \"Draft\"\nprovenance = \"local_pdf\""
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePre, &rename_payload, root).exit_code,
+            2,
+            "key rename minting local_pdf must be blocked"
+        );
+
+        let fresh_write = serde_json::json!({
+            "cwd": root,
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": idx_path,
+                "content": "[sources.minted]\ncitation = \"Fake\"\nprovenance = \"opened_tex\"\n"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_hook(EditHookEvent::ClaudePre, &fresh_write, root).exit_code,
+            2,
+            "fresh write minting opened_tex must be blocked"
+        );
+
+        // 4. ClaudePreBash blocks shell mutations to excerpts, index.toml, card kind, and .evidence via unlink/sed --in-place
+        for blocked_cmd in [
+            "sed -i 's/suspect = true/suspect = false/' library/excerpts/s1/e1.md",
+            "sed -i 's/x > 0/x > 10/' library/excerpts/s1/e1.md",
+            "sed -i 's/scanned_pdf/local_pdf/' library/index.toml",
+            "sed -i 's/kind = \"claim\"/kind = \"definition\"/' threads/main/cards/c1.md",
+            "unlink .evidence/main/c1.json",
+            "sed --in-place 's/PASS/GAP/' .evidence/main/c1.json",
+        ] {
+            let payload = serde_json::json!({
+                "cwd": root,
+                "tool_input": { "command": blocked_cmd }
+            })
+            .to_string();
+            assert_eq!(
+                evaluate_hook(EditHookEvent::ClaudePreBash, &payload, root).exit_code,
+                2,
+                "expected pre-bash hook to block `{blocked_cmd}`"
+            );
+        }
+
+        // 5. Generated AGENTS.md and skills document newly shipped steering/edit commands
+        let agents_md = default_agents_md("demo");
+        assert!(agents_md.contains("source edit"));
+        assert!(agents_md.contains("next --for"));
+        assert!(agents_md.contains("card set-priority"));
+        assert!(agents_md.contains("referee fidelity"));
+        assert!(agents_md.contains("--lean-file"));
+        assert!(skill_orient_md().contains("next --for"));
+        assert!(skill_ingest_md().contains("source edit"));
+        assert!(skill_decompile_md().contains("--lean-file"));
+        assert!(skill_referee_md().contains("referee fidelity"));
     }
 }

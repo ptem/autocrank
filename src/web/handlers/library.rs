@@ -683,6 +683,8 @@ pub struct NewExcerptForm {
     locator: String,
     #[serde(default)]
     page_start: String,
+    #[serde(default)]
+    t: Option<String>,
 }
 
 pub async fn library_new_excerpt_handler(
@@ -714,7 +716,14 @@ pub async fn library_new_excerpt_handler(
         &[],
         &[],
     ) {
-        Ok((ex_slug, _)) => Redirect::to(&format!("/library/{source}/e/{ex_slug}")).into_response(),
+        Ok((ex_slug, _)) => {
+            let dest = append_thread_param(
+                &format!("/library/{source}/e/{ex_slug}"),
+                form.t.as_deref(),
+                &state.root,
+            );
+            Redirect::to(&dest).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
@@ -986,11 +995,6 @@ pub async fn library_suspect_excerpt_handler(
 }
 
 #[derive(Deserialize)]
-pub struct SimpleCsrfForm {
-    csrf: String,
-}
-
-#[derive(Deserialize)]
 pub struct VerifyExcerptForm {
     csrf: String,
     #[serde(default)]
@@ -1074,20 +1078,31 @@ pub async fn library_verify_excerpt_handler(
     }
 }
 
+#[derive(Deserialize)]
+pub struct VerifyAllExcerptsForm {
+    csrf: String,
+    #[serde(default)]
+    t: Option<String>,
+}
+
 pub async fn library_verify_all_excerpts_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxPath(source): AxPath<String>,
-    Form(form): Form<SimpleCsrfForm>,
+    Form(form): Form<VerifyAllExcerptsForm>,
 ) -> Response {
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
     match verify_all_source_excerpts(&state.root, &source) {
-        Ok((n_ex, _)) => Redirect::to(&format!(
-            "/library/{source}?msg=Verified%20{n_ex}%20excerpt(s)"
-        ))
-        .into_response(),
+        Ok((n_ex, _)) => {
+            let dest = append_thread_param(
+                &format!("/library/{source}?msg=Verified%20{n_ex}%20excerpt(s)"),
+                form.t.as_deref(),
+                &state.root,
+            );
+            Redirect::to(&dest).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }

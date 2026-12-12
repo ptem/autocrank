@@ -165,6 +165,12 @@ pub async fn detect_card_integrity_drift_between(
                             old_fm.lifecycle, now_fm.lifecycle
                         ));
                     }
+                    if old_fm.priority != now_fm.priority {
+                        reasons.push(format!(
+                            "Card priority changed (`{}` -> `{}`)",
+                            old_fm.priority, now_fm.priority
+                        ));
+                    }
                     if old_fm.conventions != now_fm.conventions {
                         reasons.push("Linked card conventions changed".into());
                     }
@@ -326,6 +332,7 @@ pub async fn detect_card_integrity_drift_between(
     let mut diff_paths: Vec<String> = Vec::new();
     let mut touched_library_excerpts = false;
     let mut touched_library_index = false;
+    let mut touched_library_transcripts = false;
     let mut touched_thread_sources = false;
 
     if let Ok(ns_out) = run_git_raw_stdout(
@@ -359,6 +366,11 @@ pub async fn detect_card_integrity_drift_between(
             }
             if primary == "library/index.toml" || path1 == "library/index.toml" {
                 touched_library_index = true;
+            }
+            if primary.starts_with("library/transcripts/")
+                || path1.starts_with("library/transcripts/")
+            {
+                touched_library_transcripts = true;
             }
             if primary == thread_sources_rel || path1 == thread_sources_rel {
                 touched_thread_sources = true;
@@ -398,6 +410,9 @@ pub async fn detect_card_integrity_drift_between(
     }
     if touched_library_index {
         reasons.push("Branch modified `library/index.toml`".into());
+    }
+    if touched_library_transcripts {
+        reasons.push("Branch modified or added files under `library/transcripts/`".into());
     }
     if touched_thread_sources {
         reasons.push(format!("Branch modified `{thread_sources_rel}`"));
@@ -812,6 +827,14 @@ async fn verify_no_role_or_provenance_tampering(worktree: &Path, before_sha: &st
                     "agent attempted to change card `{rel}` lifecycle from `{}` to `{}` (reverted and halted)",
                     old_fm.lifecycle,
                     now_fm.lifecycle
+                );
+            }
+            if old_fm.priority != now_fm.priority {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!(
+                    "agent attempted to change card `{rel}` priority from `{}` to `{}` (reverted and halted)",
+                    old_fm.priority,
+                    now_fm.priority
                 );
             }
         }
@@ -4653,6 +4676,80 @@ mod tests {
             std::fs::read_to_string(&ts_path)
                 .unwrap()
                 .contains("recalled_unverified")
+        );
+
+        // 3. Direct card priority mutation is blocked and reverted, and drift flags priority + transcripts
+        let card_path = root.join("threads/main/cards/c1.md");
+        std::fs::create_dir_all(card_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &card_path,
+            "+++\ntitle = \"High Claim\"\npriority = \"high\"\n+++\n\n## Statement\n\nStmt.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+        let tr_path = root.join("library/transcripts/pre1.md");
+        std::fs::create_dir_all(tr_path.parent().unwrap()).unwrap();
+        std::fs::write(&tr_path, "# Original transcript\n").unwrap();
+        git_sync(&["add", "."]);
+        git_sync(&["commit", "-m", "add high card and transcript"]);
+        let sha2 = String::from_utf8(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        std::fs::write(
+            &card_path,
+            "+++\ntitle = \"High Claim\"\npriority = \"low\"\n+++\n\n## Statement\n\nStmt.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+        let err3 = rt
+            .block_on(verify_no_role_or_provenance_tampering(root, &sha2))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err3.contains("priority"),
+            "expected priority tamper error: {err3}"
+        );
+        assert!(
+            std::fs::read_to_string(&card_path)
+                .unwrap()
+                .contains("priority = \"high\"")
+        );
+
+        // Commit priority + transcript edits on a branch to verify `detect_card_integrity_drift_between` catches both
+        git_sync(&["checkout", "-b", "cook-drift-test"]);
+        std::fs::write(
+            &card_path,
+            "+++\ntitle = \"High Claim\"\npriority = \"low\"\n+++\n\n## Statement\n\nStmt.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+        std::fs::write(&tr_path, "# Tampered transcript\n").unwrap();
+        git_sync(&["add", "."]);
+        git_sync(&["commit", "-m", "drift"]);
+        let drift = rt
+            .block_on(detect_card_integrity_drift_between(
+                root, &sha2, "HEAD", "main", "c1",
+            ))
+            .expect("expected drift report");
+        assert!(
+            drift.reasons.iter().any(|r| r.contains("priority")),
+            "drift must flag priority change: {:?}",
+            drift.reasons
+        );
+        assert!(
+            drift
+                .reasons
+                .iter()
+                .any(|r| r.contains("library/transcripts/")),
+            "drift must flag library/transcripts/ change: {:?}",
+            drift.reasons
         );
     }
 }

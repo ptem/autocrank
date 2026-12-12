@@ -7847,4 +7847,85 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
     assert!(!exp_lib.contains("data-lib-edit-open"));
     let exp_c1 = std::fs::read_to_string(out_dir.path().join("t/t1/c/c1/index.html")).unwrap();
     assert!(!exp_c1.contains("/priority\""));
+
+    // 7. Regression checks:
+    //    - Add/Edit dialogs + search + New excerpt + Verify all + excerpt Verify/Suspect carry `js-active-thread` and dirty guards
+    //    - `NewExcerptForm` and `VerifyAllExcerptsForm` preserve `?t=t2`
+    //    - Workbench left rail shows inherited `HIGH` on a `low` upstream leaf blocking a `high` card
+    //    - Exported Board Inspector JS prefers rewritten DOM `a.cb-open-link` href before `info.href`
+    crate::workspace::create_thread(
+        root,
+        "t2",
+        "Thread Two",
+        "Second thread",
+        crate::model::VerificationMode::Informal,
+    )
+    .unwrap();
+    let resp_new_ex = http_post_form(
+        &app,
+        "/library/hartshorne/excerpts/new",
+        "csrf=test-csrf&title=Theorem+One&locator=p.+10&t=t2",
+    )
+    .await;
+    assert_eq!(resp_new_ex.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp_new_ex
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/library/hartshorne/e/theorem-one?t=t2"
+    );
+
+    let (_, ex_html) = http_get(&app, "/library/hartshorne/e/theorem-one?t=t2").await;
+    assert!(ex_html.contains("action=\"/library/hartshorne/e/theorem-one/verify\" style=\"display:inline\" data-lib-dirty-guard=\"1\""));
+    assert!(ex_html.contains("action=\"/library/hartshorne/e/theorem-one/suspect\" style=\"display:inline\" data-lib-dirty-guard=\"1\""));
+    assert!(ex_html.contains("id=\"lib-search-form\">\n    <input type=\"hidden\" name=\"t\" class=\"js-active-thread\" value=\"t2\" />"));
+    assert!(ex_html.contains("<input type=\"hidden\" name=\"mode\" value=\"quick\" />\n      <input type=\"hidden\" name=\"t\" class=\"js-active-thread\" value=\"t2\" />"));
+    assert!(ex_html.contains("id=\"lib-edit-form\" method=\"post\" action=\"\" class=\"form-stack\" data-no-dirty=\"1\" data-lib-dirty-guard=\"1\">\n      <input type=\"hidden\" name=\"csrf\" value=\"test-csrf\" />\n      <input type=\"hidden\" name=\"t\" class=\"js-active-thread\" value=\"t2\" />"));
+
+    let resp_vall = http_post_form(
+        &app,
+        "/library/hartshorne/excerpts/verify-all",
+        "csrf=test-csrf&t=t2",
+    )
+    .await;
+    assert_eq!(resp_vall.status(), StatusCode::SEE_OTHER);
+    let vall_loc = resp_vall
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        vall_loc.starts_with("/library/hartshorne?msg=Verified") && vall_loc.ends_with("&t=t2"),
+        "verify-all must preserve &t=t2: {vall_loc}"
+    );
+
+    // Inherited High priority renders HIGH (not LOW) in Workbench left rail
+    std::fs::write(
+        root.join("threads/t2/cards/low-base.md"),
+        "+++\ntitle = \"Low Base\"\npriority = \"low\"\n+++\n\n## Statement\n\nBase.\n\n## Proof\n\nTODO.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t2/cards/hi-top.md"),
+        "+++\ntitle = \"High Top\"\npriority = \"high\"\ndeps = [\"low-base\"]\n+++\n\n## Statement\n\nTop.\n\n## Proof\n\nTODO.\n",
+    )
+    .unwrap();
+    let (_, t2_wb) = http_get(&app, "/t/t2/c/low-base").await;
+    assert!(
+        t2_wb.contains("Inherited high frontier priority") && !t2_wb.contains(">LOW</span>"),
+        "inherited-high frontier card must show HIGH rather than contradicting LOW"
+    );
+
+    // Board sign-off modal preserves `?t=t2` and exported Board prefers rewritten DOM `a.cb-open-link`
+    let exp_dir2 = tempfile::tempdir().unwrap();
+    crate::export::export_static_site(root, exp_dir2.path(), false).unwrap();
+    let exp_graph = std::fs::read_to_string(exp_dir2.path().join("t/t2/graph/index.html")).unwrap();
+    assert!(
+        exp_graph.contains("var href = domHref || info.href;"),
+        "exported Board Inspector must prefer rewritten DOM href before raw info.href"
+    );
 }

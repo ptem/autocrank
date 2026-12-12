@@ -53,6 +53,10 @@ pub struct SyncState {
     pub target_ref: String,
     pub allow_broken_lock: bool,
     pub conflicts: Vec<SyncConflict>,
+    /// SHA-256 of conflicted files at pause time so stage-0 semantic TOML conflicts stay paused
+    /// until resolved via `sync --resolve` or edited on disk.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paused_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1049,8 +1053,16 @@ pub async fn read_conflict_versions(
     rel_path: &str,
 ) -> Result<(Option<String>, Option<String>, Option<String>)> {
     let _ = safe_join(root, rel_path)?;
-    let ours = git_show_opt(root, &format!(":2:{rel_path}")).await;
-    let theirs = git_show_opt(root, &format!(":3:{rel_path}")).await;
+    let ours = match git_show_opt(root, &format!(":2:{rel_path}")).await {
+        Some(text) => Some(text),
+        // Stage-0 semantic conflicts (e.g. TOML/JSON merged by git before semantic merge rejected them)
+        // have no `:2:`/`:3:` index entries; fall back to `HEAD` and `MERGE_HEAD` matching `resolve_sync_conflict`.
+        None => git_show_opt(root, &format!("HEAD:{rel_path}")).await,
+    };
+    let theirs = match git_show_opt(root, &format!(":3:{rel_path}")).await {
+        Some(text) => Some(text),
+        None => git_show_opt(root, &format!("MERGE_HEAD:{rel_path}")).await,
+    };
     let current = fs::read_to_string(root.join(rel_path)).ok();
     Ok((ours, theirs, current))
 }
@@ -1104,6 +1116,7 @@ pub async fn resolve_sync_conflict(
     };
     if let Some(mut st) = load_sync_state(root) {
         st.conflicts.retain(|c| c.path != rel_path);
+        st.paused_hashes.remove(rel_path);
         let _ = save_sync_state(root, &st);
     }
     Ok(action)
@@ -1974,7 +1987,67 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
                 ready_to_stage.push(path.clone());
             }
         }
+        // Also re-check stage-0 semantic conflicts recorded in `saved.conflicts` (e.g.
+        // `library/index.toml`, `conventions.toml`, `routes.toml` merged cleanly by Git textually
+        // before semantic merge rejected them) so blind resume never commits unresolved conflicts.
+        if let Some(ref st) = saved {
+            for sc in &st.conflicts {
+                if sc.path == "(post-merge check)" || unmerged.contains_key(&sc.path) {
+                    continue;
+                }
+                if let Some(
+                    kind @ (StructuredFileKind::CardEvidenceJson
+                    | StructuredFileKind::ManuscriptReceiptJson
+                    | StructuredFileKind::ExcerptReceiptJson),
+                ) = classify_structured_path(&sc.path)
+                {
+                    if !deferred_evidence.iter().any(|(p, _)| p == &sc.path) {
+                        deferred_evidence.push((sc.path.clone(), kind));
+                    }
+                    continue;
+                }
+                let full = root.join(&sc.path);
+                if full.is_file()
+                    && let Ok(txt) = fs::read_to_string(&full)
+                {
+                    if has_conflict_markers(&txt) {
+                        still_conflicted.push(SyncConflict {
+                            path: sc.path.clone(),
+                            reason: "still contains unresolved `<<<<<<<` conflict markers".into(),
+                            has_ours: sc.has_ours,
+                            has_theirs: sc.has_theirs,
+                        });
+                        continue;
+                    }
+                    let cur_hash = sha256_file(&full);
+                    let unchanged = match st.paused_hashes.get(&sc.path) {
+                        Some(paused_h) => cur_hash.as_deref() == Some(paused_h.as_str()),
+                        None => true,
+                    };
+                    if unchanged {
+                        still_conflicted.push(sc.clone());
+                        continue;
+                    }
+                    if sc.path.ends_with(".toml") && toml::from_str::<toml::Value>(&txt).is_err() {
+                        still_conflicted.push(SyncConflict {
+                            path: sc.path.clone(),
+                            reason: "edited TOML still fails to parse cleanly".into(),
+                            has_ours: sc.has_ours,
+                            has_theirs: sc.has_theirs,
+                        });
+                        continue;
+                    }
+                    ready_to_stage.push(sc.path.clone());
+                } else {
+                    ready_to_stage.push(sc.path.clone());
+                }
+            }
+        }
         if !still_conflicted.is_empty() {
+            if let Some(mut st) = saved.clone() {
+                st.conflicts = still_conflicted.clone();
+                let _ = save_sync_state(root, &st);
+            }
             return Ok(SyncOutcome::Conflicts {
                 branch,
                 auto_resolved,
@@ -2211,6 +2284,12 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
             let (created_merge_head, conflicts) =
                 merge_target_ref(root, target_ref, &mut auto_resolved).await?;
             if !conflicts.is_empty() {
+                let mut paused_hashes = BTreeMap::new();
+                for c in &conflicts {
+                    if let Some(h) = sha256_file(&root.join(&c.path)) {
+                        paused_hashes.insert(c.path.clone(), h);
+                    }
+                }
                 save_sync_state(
                     root,
                     &SyncState {
@@ -2221,6 +2300,7 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
                         target_ref: target_ref.clone(),
                         allow_broken_lock: opts.allow_broken_lock,
                         conflicts: conflicts.clone(),
+                        paused_hashes,
                     },
                 )?;
                 return Ok(SyncOutcome::Conflicts {
@@ -2255,6 +2335,7 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
                             target_ref: target_ref.clone(),
                             allow_broken_lock: opts.allow_broken_lock,
                             conflicts: synth_conflicts.clone(),
+                            paused_hashes: BTreeMap::new(),
                         },
                     )?;
                     return Ok(SyncOutcome::Conflicts {
@@ -3043,5 +3124,154 @@ mod tests {
         assert!(changelog.hydrated_sources.is_empty());
         assert!(changelog.hydrate_warnings.is_empty());
         assert!(changelog.missing_local_pdfs.is_empty());
+    }
+
+    #[test]
+    fn sync_stage0_semantic_toml_conflict_stays_paused_on_blind_resume_and_exposes_diffs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let origin = tmp.path().join("origin.git");
+            let alice = tmp.path().join("alice");
+            let bob = tmp.path().join("bob");
+
+            run_git_ok(
+                tmp.path(),
+                &["init", "--bare", origin.to_str().unwrap()],
+                None,
+            )
+            .await
+            .unwrap();
+            crate::workspace::init_workspace(
+                &alice,
+                "stage0-sync",
+                "main",
+                VerificationMode::Informal,
+            )
+            .unwrap();
+            run_git_ok(&alice, &["init", "-b", "main"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["config", "user.name", "Alice"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["config", "user.email", "alice@example.org"], None)
+                .await
+                .unwrap();
+            run_git_ok(
+                &alice,
+                &["remote", "add", "origin", origin.to_str().unwrap()],
+                None,
+            )
+            .await
+            .unwrap();
+            crate::library::add_reference_source(
+                &alice,
+                &crate::library::ManualSourceOpts {
+                    id: Some("hart"),
+                    kind: crate::model::SourceKind::Book,
+                    citation: "Hartshorne (1977)",
+                    doi: None,
+                    url: Some("https://example.org/h"),
+                    identifier: Some("ISBN-1"),
+                    ref_note: Some("Initial note"),
+                    bibtex: None,
+                    unrefereed: false,
+                    transcript: None,
+                },
+            )
+            .unwrap();
+            run_git_ok(&alice, &["add", "-A"], None).await.unwrap();
+            run_git_ok(&alice, &["commit", "-m", "seed"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["push", "-u", "origin", "HEAD"], None)
+                .await
+                .unwrap();
+
+            run_git_ok(
+                tmp.path(),
+                &["clone", origin.to_str().unwrap(), bob.to_str().unwrap()],
+                None,
+            )
+            .await
+            .unwrap();
+            run_git_ok(&bob, &["config", "user.name", "Bob"], None)
+                .await
+                .unwrap();
+            run_git_ok(&bob, &["config", "user.email", "bob@example.org"], None)
+                .await
+                .unwrap();
+
+            // Alice updates citation & syncs; Bob updates ref_note on same `[sources.hart]` table
+            crate::library::edit_library_source(
+                &alice,
+                "hart",
+                &crate::library::EditSourceOpts {
+                    citation: Some("Hartshorne, GTM 52 (1977)"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let opts = SyncOptions {
+                allow_broken_lock: false,
+                pull_default_into_branch: false,
+                pull_only: false,
+                skip_source_fetch: true,
+            };
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { .. }
+            ));
+
+            crate::library::edit_library_source(
+                &bob,
+                "hart",
+                &crate::library::EditSourceOpts {
+                    ref_note: Some("Bob updated note"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let first = run_sync(&bob, &opts).await.unwrap();
+            assert!(
+                matches!(first, SyncOutcome::Conflicts { .. }),
+                "expected semantic conflict pause, got {first:?}"
+            );
+
+            // 1. `/sync` Mine/Theirs reader must fall back to HEAD / MERGE_HEAD for stage-0 conflicts
+            let (ours, theirs, _) = read_conflict_versions(&bob, "library/index.toml")
+                .await
+                .unwrap();
+            assert!(
+                ours.as_deref()
+                    .is_some_and(|s| s.contains("Bob updated note")),
+                "expected Mine content via HEAD fallback, got {ours:?}"
+            );
+            assert!(
+                theirs
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Hartshorne, GTM 52 (1977)")),
+                "expected Theirs content via MERGE_HEAD fallback, got {theirs:?}"
+            );
+
+            // 2. Blind second `run_sync` without resolving MUST stay paused (never silently commit/push!)
+            let second = run_sync(&bob, &opts).await.unwrap();
+            assert!(
+                matches!(second, SyncOutcome::Conflicts { .. }),
+                "blind resume must stay paused on unresolved stage-0 conflict, got {second:?}"
+            );
+            assert!(bob.join(".git/MERGE_HEAD").is_file());
+
+            // 3. Explicit resolution via `resolve_sync_conflict` clears the pause and completes sync cleanly
+            resolve_sync_conflict(&bob, "library/index.toml", ConflictSide::Theirs)
+                .await
+                .unwrap();
+            let third = run_sync(&bob, &opts).await.unwrap();
+            assert!(
+                matches!(third, SyncOutcome::Synced { .. }),
+                "expected clean sync after resolving stage-0 conflict, got {third:?}"
+            );
+        });
     }
 }

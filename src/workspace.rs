@@ -1221,10 +1221,11 @@ pub fn create_card(
     if path.exists() {
         bail!("card `{thread}/{slug}` already exists");
     }
+    let title_toml = toml::Value::String(title.to_string()).to_string();
     let content = match kind {
         CardKind::Claim => format!(
             "+++\n\
-             title = {title:?}\n\
+             title = {title_toml}\n\
              lifecycle = \"active\"\n\
              deps = []\n\
              conventions = []\n\
@@ -1241,7 +1242,7 @@ pub fn create_card(
         ),
         CardKind::Definition => format!(
             "+++\n\
-             title = {title:?}\n\
+             title = {title_toml}\n\
              kind = \"definition\"\n\
              lifecycle = \"active\"\n\
              deps = []\n\
@@ -1258,7 +1259,7 @@ pub fn create_card(
         ),
         CardKind::Example => format!(
             "+++\n\
-             title = {title:?}\n\
+             title = {title_toml}\n\
              kind = \"example\"\n\
              lifecycle = \"active\"\n\
              deps = []\n\
@@ -1275,7 +1276,7 @@ pub fn create_card(
         ),
         CardKind::DeadEnd => format!(
             "+++\n\
-             title = {title:?}\n\
+             title = {title_toml}\n\
              kind = \"dead_end\"\n\
              lifecycle = \"active\"\n\
              deps = []\n\
@@ -1541,6 +1542,7 @@ pub fn create_card_with_seed(
         bail!("card `{thread}/{slug}` already exists");
     }
     let prov_line = note_prov.map(|p| format!("{p}\n")).unwrap_or_default();
+    let title_toml = toml::Value::String(clean_title.to_string()).to_string();
     let content = match kind {
         CardKind::Claim => {
             let stmt = clean_seed.as_deref().unwrap_or(
@@ -1548,7 +1550,7 @@ pub fn create_card_with_seed(
             );
             format!(
                 "+++\n\
-                 title = {clean_title:?}\n\
+                 title = {title_toml}\n\
                  lifecycle = \"active\"\n\
                  deps = []\n\
                  conventions = []\n\
@@ -1571,7 +1573,7 @@ pub fn create_card_with_seed(
             );
             format!(
                 "+++\n\
-                 title = {clean_title:?}\n\
+                 title = {title_toml}\n\
                  kind = \"definition\"\n\
                  lifecycle = \"active\"\n\
                  deps = []\n\
@@ -1593,7 +1595,7 @@ pub fn create_card_with_seed(
             );
             format!(
                 "+++\n\
-                 title = {clean_title:?}\n\
+                 title = {title_toml}\n\
                  kind = \"example\"\n\
                  lifecycle = \"active\"\n\
                  deps = []\n\
@@ -2626,6 +2628,9 @@ pub fn set_card_kind(
 
     let (mut fm, body) = split_frontmatter(&raw)?;
     fm.kind = new_kind;
+    if new_kind != CardKind::Claim {
+        fm.priority = crate::model::CardPriority::Normal;
+    }
     let new_body = rewrite_body_for_kind_change(&body, old_kind, new_kind, strip_starter_proof);
     let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, new_body);
     fs::write(&path, updated)?;
@@ -3165,6 +3170,12 @@ pub fn set_claim_priority(
         .join(format!("{claim_id}.md"));
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let (mut fm, body) = split_frontmatter(&raw)?;
+    if fm.kind != CardKind::Claim && priority != crate::model::CardPriority::Normal {
+        bail!(
+            "frontier priority only applies to `claim` cards (`{thread}/{claim_id}` is `{}`)",
+            fm.kind.label()
+        );
+    }
     fm.priority = priority;
     let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
     fs::write(&path, updated)?;
@@ -5206,5 +5217,34 @@ Actual notes section.
             !raw_norm.contains("priority ="),
             "default normal priority should be omitted from frontmatter:\n{raw_norm}"
         );
+
+        // 4. PDF-copied NBSP (\u{00a0}) in titles produces valid TOML for both create_card and create_card_with_seed
+        let nbsp_title = "Theorem\u{00a0}18.7";
+        let (nbsp_slug, nbsp_path) = create_card_with_seed(
+            root,
+            "t1",
+            nbsp_title,
+            CardKind::Claim,
+            None,
+            Some("Statement."),
+            Some("scratch.md"),
+        )
+        .unwrap();
+        let nbsp_doc = parse_claim_file(&fs::read_to_string(&nbsp_path).unwrap()).unwrap();
+        assert_eq!(nbsp_doc.frontmatter.title, nbsp_title);
+        let (_, nbsp_plain_path) =
+            create_card_from_title(root, "t1", "Lemma\u{00a0}2.1", CardKind::Definition, None)
+                .unwrap();
+        let nbsp_plain_doc =
+            parse_claim_file(&fs::read_to_string(&nbsp_plain_path).unwrap()).unwrap();
+        assert_eq!(nbsp_plain_doc.frontmatter.title, "Lemma\u{00a0}2.1");
+
+        // 5. Converting a High-priority Claim to Definition clears priority, and non-Claim rejects High priority
+        set_claim_priority(root, "t1", &nbsp_slug, CardPriority::High).unwrap();
+        set_card_kind(root, "t1", &nbsp_slug, CardKind::Definition, true).unwrap();
+        let conv_doc = parse_claim_file(&fs::read_to_string(&nbsp_path).unwrap()).unwrap();
+        assert_eq!(conv_doc.frontmatter.kind, CardKind::Definition);
+        assert_eq!(conv_doc.frontmatter.priority, CardPriority::Normal);
+        assert!(set_claim_priority(root, "t1", &nbsp_slug, CardPriority::High).is_err());
     }
 }

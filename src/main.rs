@@ -2718,6 +2718,11 @@ async fn main() -> Result<()> {
                 unrefereed,
             } => {
                 let root = resolve_root(cli.root)?;
+                if transcript.is_some() && is_cook_worker_env() {
+                    bail!(
+                        "refusing to run `autocrank source add --transcript` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
+                    );
+                }
                 let parsed_kind = match kind.as_deref() {
                     Some(raw) => Some(SourceKind::parse(raw).ok_or_else(|| {
                         anyhow!(
@@ -2727,26 +2732,7 @@ async fn main() -> Result<()> {
                     None => None,
                 };
                 if targets.is_empty() {
-                    if let Some(ref raw_doi) = doi {
-                        let (slug, entry) = add_doi_source(
-                            &root,
-                            raw_doi,
-                            id.as_deref(),
-                            citation.as_deref(),
-                            parsed_kind,
-                            unrefereed,
-                        )
-                        .await?;
-                        if let Some(ref tr) = transcript {
-                            attach_transcript(&root, &slug, tr)?;
-                        }
-                        println!(
-                            "Added DOI source `{slug}` [{}, {}] — {}",
-                            entry.effective_kind().label(),
-                            entry.provenance.label(),
-                            entry.citation
-                        );
-                    } else if let Some(ref cit) = citation {
+                    if let Some(ref cit) = citation {
                         let (slug, entry) = add_reference_source(
                             &root,
                             &ManualSourceOpts {
@@ -2764,6 +2750,40 @@ async fn main() -> Result<()> {
                         )?;
                         println!(
                             "Added reference `{slug}` [{}, {}] — {}",
+                            entry.effective_kind().label(),
+                            entry.provenance.label(),
+                            entry.citation
+                        );
+                    } else if let Some(ref raw_doi) = doi {
+                        let (slug, mut entry) = add_doi_source(
+                            &root,
+                            raw_doi,
+                            id.as_deref(),
+                            None,
+                            parsed_kind,
+                            unrefereed,
+                        )
+                        .await?;
+                        if url.is_some() || identifier.is_some() || note.is_some() {
+                            let (updated, _) = edit_library_source(
+                                &root,
+                                &slug,
+                                &EditSourceOpts {
+                                    citation: None,
+                                    kind: None,
+                                    doi: None,
+                                    url: url.as_deref(),
+                                    identifier: identifier.as_deref(),
+                                    ref_note: note.as_deref(),
+                                },
+                            )?;
+                            entry = updated;
+                        }
+                        if let Some(ref tr) = transcript {
+                            attach_transcript(&root, &slug, tr)?;
+                        }
+                        println!(
+                            "Added DOI source `{slug}` [{}, {}] — {}",
                             entry.effective_kind().label(),
                             entry.provenance.label(),
                             entry.citation
@@ -3365,6 +3385,11 @@ async fn main() -> Result<()> {
                 );
             }
             SourceAction::AttachTranscript { id, path } => {
+                if is_cook_worker_env() {
+                    bail!(
+                        "refusing to run `autocrank source attach-transcript` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
+                    );
+                }
                 let root = resolve_root(cli.root)?;
                 let dest = attach_transcript(&root, &id, &path)?;
                 println!("Attached transcript for `{id}` at {}", dest.display());

@@ -353,6 +353,18 @@ const SOFT_NAV_SCRIPT: &str = r##"
       }
 
       function softNavigate(kind, urlObj, opts) {
+        if (kind === "lib" && !urlObj.searchParams.has("t")) {
+          var libT = "";
+          try { libT = new URLSearchParams(location.search).get("t") || ""; } catch (_) {}
+          if (!libT) {
+            try { libT = sessionStorage.getItem("autocrank_last_thread") || ""; } catch (_) {}
+          }
+          if (!libT) {
+            var tSel = document.querySelector('header.topbar select[aria-label="Select thread"]');
+            if (tSel && tSel.value) libT = tSel.value;
+          }
+          if (libT) urlObj.searchParams.set("t", libT);
+        }
         var targetUrl = urlObj.pathname + urlObj.search + (urlObj.hash || "");
         var seq = ++navSeq;
         if (navCtrl) {
@@ -1850,11 +1862,15 @@ pub(super) fn render_left_rail(
         })
         .collect();
 
-    // Precompute frontier rank map so active frontier rank shows consistently in All view too
+    // Precompute frontier rank and effective priority maps so All view matches Frontier steering
     let frontier_rank_map: BTreeMap<String, usize> = frontier_items
         .iter()
         .enumerate()
         .map(|(i, item)| (item.card.clone(), i + 1))
+        .collect();
+    let frontier_prio_map: BTreeMap<String, CardPriority> = frontier_items
+        .iter()
+        .map(|item| (item.card.clone(), item.priority))
         .collect();
 
     let mut claim_items = String::new();
@@ -1879,14 +1895,24 @@ pub(super) fn render_left_rail(
             .map(|r| format!(r#"<span class="rail-frontier-rank">#{r}</span>"#))
             .unwrap_or_default();
         let kind_lbl = card_kind_code(doc.frontmatter.kind);
-        let prio_tag = match doc.frontmatter.priority {
+        let eff_prio = frontier_prio_map
+            .get(id)
+            .copied()
+            .unwrap_or(doc.frontmatter.priority);
+        let prio_tag = match eff_prio {
             CardPriority::High => {
-                r#"<span class="rail-prio is-high" title="High frontier priority">HIGH</span>"#
+                let tip = if doc.frontmatter.priority == CardPriority::High {
+                    "High frontier priority"
+                } else {
+                    "Inherited high frontier priority (blocks a high-priority card)"
+                };
+                format!(r#"<span class="rail-prio is-high" title="{tip}">HIGH</span>"#)
             }
             CardPriority::Low => {
                 r#"<span class="rail-prio is-low" title="Low frontier priority">LOW</span>"#
+                    .to_string()
             }
-            CardPriority::Normal => "",
+            CardPriority::Normal => String::new(),
         };
         let lock_tag = if st.statement_lock_broken {
             r#"<span class="c-lock is-err" title="Statement lock broken" aria-label="Statement lock broken">&#x1F513;</span>"#

@@ -92,6 +92,11 @@ fn render_excerpt_signoff_row(
         } else {
             String::new()
         };
+        let t_q = if mode.is_static_export() || thread_slug.is_empty() {
+            String::new()
+        } else {
+            format!("?t={}", escape_html(thread_slug))
+        };
         format!(
             r#"<div class="cb-modal-row">
   <div class="cb-modal-row-head">
@@ -101,7 +106,7 @@ fn render_excerpt_signoff_row(
       {via_html}
     </div>
     <div class="cb-modal-row-actions">
-      <a class="btn btn-nav" href="/library/{s}/e/{e}" target="_blank" rel="noopener">{open_verifier_lbl} &#8599;</a>
+      <a class="btn btn-nav" href="/library/{s}/e/{e}{t_q}" target="_blank" rel="noopener">{open_verifier_lbl} &#8599;</a>
       {verify_btn}
     </div>
   </div>
@@ -118,6 +123,11 @@ fn render_excerpt_signoff_row(
             cit = escape_html(src_cit),
         )
     } else if let Some(ls) = ws.library.index.sources.get(sid) {
+        let t_q = if mode.is_static_export() || thread_slug.is_empty() {
+            String::new()
+        } else {
+            format!("?t={}", escape_html(thread_slug))
+        };
         format!(
             r#"<div class="cb-modal-row">
   <div class="cb-modal-row-head">
@@ -127,7 +137,7 @@ fn render_excerpt_signoff_row(
       {via_html}
     </div>
     <div class="cb-modal-row-actions">
-      <a class="btn primary" href="/library/{s}" target="_blank" rel="noopener">Open source &#8599;</a>
+      <a class="btn primary" href="/library/{s}{t_q}" target="_blank" rel="noopener">Open source &#8599;</a>
     </div>
   </div>
   <div class="cb-modal-row-meta small muted"><code>{s}</code> &middot; Pin and verify a <code>#excerpt</code> from this source to clear source sign-off.</div>
@@ -201,6 +211,11 @@ fn render_suspect_source_row(
             )
         })
         .unwrap_or_default();
+    let t_q = if mode.is_static_export() || thread_slug.is_empty() {
+        String::new()
+    } else {
+        format!("?t={}", escape_html(thread_slug))
+    };
     format!(
         r#"<div class="cb-modal-row">
   <div class="cb-modal-row-head">
@@ -210,7 +225,7 @@ fn render_suspect_source_row(
       {via_html}
     </div>
     <div class="cb-modal-row-actions">
-      <a class="btn primary" href="/library/{s}/e/{e}" target="_blank" rel="noopener">Open excerpt &#8599;</a>
+      <a class="btn primary" href="/library/{s}/e/{e}{t_q}" target="_blank" rel="noopener">Open excerpt &#8599;</a>
       {clear_btn}
     </div>
   </div>
@@ -3623,7 +3638,8 @@ pub fn render_graph_page(
         }}
       }}
       inspBlockers.setAttribute("title", inspBlockers.textContent);
-      var href = info.href || (nodeById[activeId] && nodeById[activeId].querySelector("a.cb-open-link") && nodeById[activeId].querySelector("a.cb-open-link").getAttribute("href"));
+      var domHref = nodeById[activeId] && nodeById[activeId].querySelector("a.cb-open-link") && nodeById[activeId].querySelector("a.cb-open-link").getAttribute("href");
+      var href = domHref || info.href;
       if (href) {{
         inspTitle.setAttribute("href", href);
         inspOpen.setAttribute("href", href);

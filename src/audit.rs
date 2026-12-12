@@ -1009,23 +1009,29 @@ pub fn build_audit_report(
                 }
             }
         }
-        for raw_dep in &doc.frontmatter.deps {
-            let (dt, dc) = parse_card_ref(&key.thread, raw_dep);
-            if ws.card(dt, dc).is_some() {
-                q.push_back(CardKey::new(dt, dc));
+        if doc.frontmatter.kind != CardKind::DeadEnd {
+            for raw_dep in &doc.frontmatter.deps {
+                let (dt, dc) = parse_card_ref(&key.thread, raw_dep);
+                if ws.card(dt, dc).is_some() {
+                    q.push_back(CardKey::new(dt, dc));
+                }
             }
         }
-        // Track transitive excerpt files in cone_paths for accurate thread-cone git dirty checks
+        // Track transitive excerpt files and cited source transcripts in cone_paths for accurate
+        // thread-cone git dirty and conflict-marker checks.
         let mut ex_q: VecDeque<(String, String)> = VecDeque::new();
         let mut seen_ex: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut cited_sids: BTreeSet<String> = BTreeSet::new();
         if let Some(ref ae) = doc.frontmatter.audited_excerpt {
             let (ae_sid, ae_ex) = parse_source_ref(ae);
+            cited_sids.insert(ae_sid.to_string());
             if let Some(ae_slug) = ae_ex {
                 seen_ex.insert((ae_sid.to_string(), ae_slug.to_string()));
             }
         }
         for raw_src in &doc.frontmatter.sources {
             let (sid, ex_opt) = parse_source_ref(raw_src);
+            cited_sids.insert(sid.to_string());
             if let Some(ex_slug) = ex_opt
                 && seen_ex.insert((sid.to_string(), ex_slug.to_string()))
             {
@@ -1033,6 +1039,7 @@ pub fn build_audit_report(
             }
         }
         while let Some((sid, slug)) = ex_q.pop_front() {
+            cited_sids.insert(sid.clone());
             cone_paths.insert(format!("library/excerpts/{sid}/{slug}.md"));
             cone_paths.insert(format!(".evidence/_excerpts/{sid}/{slug}.json"));
             if let Some(ex) = ws.library.excerpts.get(&sid).and_then(|m| m.get(&slug)) {
@@ -1041,6 +1048,30 @@ pub fn build_audit_report(
                     if seen_ex.insert((csid.to_string(), cex.to_string())) {
                         ex_q.push_back((csid.to_string(), cex.to_string()));
                     }
+                }
+            }
+        }
+        for sid in cited_sids {
+            let default_rel = format!("transcripts/{sid}.md");
+            let tr_rel = ws
+                .library
+                .index
+                .sources
+                .get(&sid)
+                .and_then(|s| s.transcript.as_deref())
+                .unwrap_or(&default_rel);
+            let tr_norm = tr_rel.trim().trim_start_matches("./");
+            if !tr_norm.is_empty() && !tr_norm.contains("..") {
+                let rel_path = format!("library/{tr_norm}");
+                if ws.root.join(&rel_path).is_file()
+                    || ws
+                        .library
+                        .index
+                        .sources
+                        .get(&sid)
+                        .is_some_and(|s| s.transcript.is_some())
+                {
+                    cone_paths.insert(rel_path);
                 }
             }
         }
@@ -1445,7 +1476,9 @@ pub fn build_audit_report(
         let Some(doc) = td.claims.get(&key.card) else {
             continue;
         };
-        if doc.frontmatter.lifecycle != Lifecycle::Active {
+        if doc.frontmatter.lifecycle != Lifecycle::Active
+            || doc.frontmatter.kind == CardKind::DeadEnd
+        {
             continue;
         }
         let mut ex_q: VecDeque<(String, String)> = VecDeque::new();
@@ -2447,5 +2480,90 @@ mod tests {
         let md = render_audit_markdown(&report);
         assert!(md.contains("Recorded check failures / counterexamples (1)"));
         assert!(!md.contains("\n## Injected Heading"));
+    }
+
+    #[test]
+    fn audit_excludes_dead_ends_from_blast_radius_and_tracks_cited_transcript_conflicts() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        init_workspace(root, "audit-tr", "t1", VerificationMode::Informal).unwrap();
+        let tr_src = root.join("lec1.md");
+        fs::write(
+            &tr_src,
+            "# Lecture 1\n<<<<<<< HEAD\nA\n=======\nB\n>>>>>>> main\n",
+        )
+        .unwrap();
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("lec1"),
+                kind: SourceKind::Notes,
+                citation: "Lecture 1 Notes",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: Some(tr_src.as_path()),
+            },
+        )
+        .unwrap();
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("dead-only-src"),
+                kind: SourceKind::Book,
+                citation: "Only Cited By Dead End",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Active Claim\"\nsources = [\"lec1\"]\n+++\n\n## Statement\n\nUses lecture 1.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/de1.md"),
+            "+++\ntitle = \"Pruned Dead End\"\nkind = \"dead_end\"\ndeps = [\"c1\"]\nsources = [\"dead-only-src\"]\n+++\n\n## Approach\n\nTried.\n\n## Obstruction\n\nFailed.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+        let drivers = crate::drivers::DriversFile::default();
+        let rep = build_audit_report(&ws, &eval, &drivers, Some("t1")).unwrap();
+        assert_eq!(rep.counts.active_dead_ends, 1);
+        assert!(
+            !rep.bare_sources
+                .iter()
+                .any(|b| b.source_id == "dead-only-src"),
+            "dead_end-only source must not appear in audit bare_sources: {:?}",
+            rep.bare_sources
+        );
+        let lec_row = rep
+            .bare_sources
+            .iter()
+            .find(|b| b.source_id == "lec1")
+            .unwrap();
+        assert_eq!(
+            lec_row.blast_radius, 1,
+            "dead_end must not inflate blast_radius on lec1: {:?}",
+            lec_row.affected_cards
+        );
+        assert!(
+            rep.integrity_errors
+                .iter()
+                .any(|e| e.contains("library/transcripts/lec1.md")),
+            "thread-scoped audit must surface conflict markers in cited tracked transcript: {:?}",
+            rep.integrity_errors
+        );
     }
 }

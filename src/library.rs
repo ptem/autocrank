@@ -55,15 +55,20 @@ impl LibraryData {
         true
     }
 
-    /// Return the next unverified `(source_id, excerpt_slug)` in deterministic sorted order after
-    /// `(cur_sid, cur_ex)`, wrapping around from the top and never returning `(cur_sid, cur_ex)`.
+    /// Return the next unverified, non-suspect `(source_id, excerpt_slug)` in deterministic sorted
+    /// order after `(cur_sid, cur_ex)`, wrapping around from the top and never returning
+    /// `(cur_sid, cur_ex)`. Skipping `suspect = true` keeps `Verify & next` aligned with the
+    /// Library `Todo` queue instead of jumping onto flagged suspect excerpts.
     pub fn next_unverified_excerpt(&self, cur_sid: &str, cur_ex: &str) -> Option<(String, String)> {
         let mut first_before: Option<(String, String)> = None;
         let cur_key = (cur_sid, cur_ex);
         for (sid, ex_map) in &self.excerpts {
-            for ex_slug in ex_map.keys() {
+            for (ex_slug, doc) in ex_map {
                 let key = (sid.as_str(), ex_slug.as_str());
-                if key == cur_key || self.is_excerpt_verified(sid, ex_slug) {
+                if key == cur_key
+                    || doc.frontmatter.suspect
+                    || self.is_excerpt_verified(sid, ex_slug)
+                {
                     continue;
                 }
                 if key > cur_key {
@@ -692,22 +697,69 @@ pub fn parse_mathlib_ref(input: &str) -> Option<(Option<String>, String)> {
     None
 }
 
+/// Parse an `http://` or `https://` URL into lowercase `(host, path)` without substring spoofing.
+fn parse_http_host_and_path(raw: &str) -> Option<(String, String)> {
+    let t = raw.trim();
+    let rest = if t.len() >= 8 && t[..8].eq_ignore_ascii_case("https://") {
+        &t[8..]
+    } else if t.len() >= 7 && t[..7].eq_ignore_ascii_case("http://") {
+        &t[7..]
+    } else {
+        return None;
+    };
+    let split_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..split_idx];
+    if authority.is_empty() {
+        return None;
+    }
+    let after_userinfo = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host_raw = if let Some(after_lbr) = after_userinfo.strip_prefix('[') {
+        after_lbr.split_once(']')?.0
+    } else {
+        after_userinfo
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(after_userinfo)
+    };
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let tail = &rest[split_idx..];
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = tail[..path_end].to_ascii_lowercase();
+    Some((host, path))
+}
+
+fn is_stacks_url(url: &str) -> bool {
+    parse_http_host_and_path(url).is_some_and(|(host, _)| host == "stacks.math.columbia.edu")
+}
+
+fn is_kerodon_url(url: &str) -> bool {
+    parse_http_host_and_path(url)
+        .is_some_and(|(host, _)| host == "kerodon.net" || host == "www.kerodon.net")
+}
+
+fn is_mathlib_docs_url(url: &str) -> bool {
+    parse_http_host_and_path(url).is_some_and(|(host, path)| {
+        host == "leanprover-community.github.io"
+            && (path == "/mathlib4_docs" || path.starts_with("/mathlib4_docs/"))
+    })
+}
+
 fn is_stacks_source(src: &LibrarySource) -> bool {
-    src.url
-        .as_deref()
-        .is_some_and(|u| u.to_ascii_lowercase().contains("stacks.math.columbia.edu"))
+    src.url.as_deref().is_some_and(is_stacks_url)
 }
 
 fn is_kerodon_source(src: &LibrarySource) -> bool {
-    src.url
-        .as_deref()
-        .is_some_and(|u| u.to_ascii_lowercase().contains("kerodon.net"))
+    src.url.as_deref().is_some_and(is_kerodon_url)
 }
 
 fn is_mathlib_source(src: &LibrarySource) -> bool {
-    src.url
-        .as_deref()
-        .is_some_and(|u| u.to_ascii_lowercase().contains("mathlib4_docs"))
+    src.url.as_deref().is_some_and(is_mathlib_docs_url)
 }
 
 /// Deterministic canonical external link for an excerpt when available (Stacks/Kerodon tag URL,
@@ -1743,31 +1795,19 @@ pub fn edit_library_source(
     }
     if let Some(raw_url) = opts.url {
         let next_url = validate_opt_http_url(Some(raw_url))?;
-        if was_stacks
-            && !next_url
-                .as_deref()
-                .is_some_and(|u| u.to_ascii_lowercase().contains("stacks.math.columbia.edu"))
-        {
+        if was_stacks && !next_url.as_deref().is_some_and(is_stacks_url) {
             bail!(
                 "Stacks Project source URL must retain host `stacks.math.columbia.edu` so tag links and locators stay intact"
             );
         }
-        if was_kerodon
-            && !next_url
-                .as_deref()
-                .is_some_and(|u| u.to_ascii_lowercase().contains("kerodon.net"))
-        {
+        if was_kerodon && !next_url.as_deref().is_some_and(is_kerodon_url) {
             bail!(
                 "Kerodon source URL must retain host `kerodon.net` so tag links and locators stay intact"
             );
         }
-        if was_mathlib
-            && !next_url
-                .as_deref()
-                .is_some_and(|u| u.to_ascii_lowercase().contains("mathlib4_docs"))
-        {
+        if was_mathlib && !next_url.as_deref().is_some_and(is_mathlib_docs_url) {
             bail!(
-                "Mathlib source URL must retain `mathlib4_docs` so declaration links stay intact"
+                "Mathlib source URL must retain `https://leanprover-community.github.io/mathlib4_docs/...` so declaration links stay intact"
             );
         }
         src.url = next_url;
@@ -1808,14 +1848,21 @@ pub fn add_reference_source(
     let lib_dir = root.join("library");
     fs::create_dir_all(lib_dir.join("excerpts"))?;
     let mut data = load_library(root);
+    if !data.parse_errors.is_empty() {
+        bail!(
+            "refusing to update `library/index.toml` while parse errors exist: {}",
+            data.parse_errors.join("; ")
+        );
+    }
     let slug = match opts.id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) if is_valid_slug(s) => s.to_string(),
         Some(s) => slugify(s),
         None => next_unique_source_slug(&data.index.sources, cit),
     };
-    if data.index.sources.contains_key(&slug) && opts.id.is_none() {
-        // Guaranteed unique by `next_unique_source_slug`, defensive guard only.
-        bail!("source `{slug}` already exists");
+    if data.index.sources.contains_key(&slug) {
+        bail!(
+            "source `{slug}` already exists; use `autocrank source edit {slug}` to update metadata or choose another `--id`"
+        );
     }
 
     let provenance = if opts.unrefereed {
@@ -2076,6 +2123,11 @@ pub async fn add_doi_source(
                 Some(s) => slugify(s),
                 None => next_unique_source_slug(&data.index.sources, &bib.cite_key),
             };
+            if data.index.sources.contains_key(&slug) {
+                bail!(
+                    "source `{slug}` already exists; use `autocrank source edit {slug}` to update metadata or choose another `--id`"
+                );
+            }
             let entry = LibrarySource {
                 citation,
                 provenance: if unrefereed {
@@ -4890,5 +4942,155 @@ mod tests {
         )
         .unwrap_err();
         assert!(parse_err.to_string().contains("parse errors"));
+    }
+
+    #[test]
+    fn duplicate_id_rejection_strict_host_guards_and_suspect_skip_in_next_unverified() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "lib-hardening", "t1", VerificationMode::Informal)
+            .unwrap();
+
+        // 1. Adding a manual reference with an existing `--id` must fail instead of overwriting a scanned PDF
+        let pdf = root.join("scan.pdf");
+        fs::write(&pdf, b"%PDF-1.4\nscan").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(add_local_pdf_with_options(
+            root,
+            &pdf,
+            &PdfAddOptions {
+                citation: Some("Scanned Notes (2024)"),
+                explicit_id: Some("scan1"),
+                scanned: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let dup_err = add_reference_source(
+            root,
+            &ManualSourceOpts {
+                id: Some("scan1"),
+                kind: SourceKind::Book,
+                citation: "Attempted Overwrite",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("already exists"));
+        let lib_after = load_library(root);
+        assert_eq!(
+            lib_after.index.sources["scan1"].provenance,
+            SourceProvenance::ScannedPdf
+        );
+        assert!(lib_after.index.sources["scan1"].pdf_blob.is_some());
+
+        // 2. Host parsing blocks substring spoofing and prevents hijacking unrelated source URLs
+        add_grouped_reference_excerpt(
+            root,
+            &GroupedRefTarget::Stacks {
+                tag: "004Z".to_string(),
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            edit_library_source(
+                root,
+                "stacks-project",
+                &EditSourceOpts {
+                    url: Some("https://evil.test/stacks.math.columbia.edu"),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        let (_, unrelated) = add_reference_source(
+            root,
+            &ManualSourceOpts {
+                id: Some("notes-about-kerodon"),
+                kind: SourceKind::Notes,
+                citation: "Personal Notes",
+                doi: None,
+                url: Some("https://example.org/notes/kerodon.net-summary"),
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        let fm = ExcerptFrontmatter {
+            title: "Section 004Z".into(),
+            pages: None,
+            page_start: None,
+            locator: Some("004Z".into()),
+            status: ExcerptStatus::Draft,
+            suspect: false,
+            context: Vec::new(),
+            conventions: Vec::new(),
+        };
+        assert_eq!(
+            excerpt_canonical_url(&unrelated, &fm).as_deref(),
+            Some("https://example.org/notes/kerodon.net-summary"),
+            "unrelated source URL must not be hijacked to kerodon.net"
+        );
+
+        // 3. `next_unverified_excerpt` skips `suspect = true` drafts to stay aligned with `Todo`
+        create_excerpt_with_meta(
+            root,
+            "scan1",
+            "Alpha",
+            None,
+            None,
+            Some("p. 1"),
+            ExcerptStatus::Draft,
+            Some("A"),
+            &[],
+            &[],
+        )
+        .unwrap();
+        create_excerpt_with_meta(
+            root,
+            "scan1",
+            "Beta Suspect",
+            None,
+            None,
+            Some("p. 2"),
+            ExcerptStatus::Draft,
+            Some("B"),
+            &[],
+            &[],
+        )
+        .unwrap();
+        set_excerpt_suspect(root, "scan1", "beta-suspect", true).unwrap();
+        create_excerpt_with_meta(
+            root,
+            "scan1",
+            "Gamma",
+            None,
+            None,
+            Some("p. 3"),
+            ExcerptStatus::Draft,
+            Some("G"),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let lib = load_library(root);
+        let next = lib.next_unverified_excerpt("scan1", "alpha");
+        assert_eq!(
+            next,
+            Some(("scan1".to_string(), "gamma".to_string())),
+            "next_unverified_excerpt must skip suspect excerpts"
+        );
     }
 }

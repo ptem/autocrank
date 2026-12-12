@@ -2668,7 +2668,7 @@ fn e2e_next_for_cone_priority_and_source_edit_cli() {
         String::from_utf8_lossy(&ed_cit_force.stderr)
     );
 
-    // Cook worker refused on `source edit`
+    // Cook worker refused on `source edit` and `source attach-transcript`
     let ed_worker = Command::new(bin_path())
         .arg("--root")
         .arg(root)
@@ -2681,4 +2681,56 @@ fn e2e_next_for_cone_priority_and_source_edit_cli() {
         !ed_worker.status.success(),
         "cook worker must not run source edit"
     );
+
+    let tr_tmp = root.join("tr_tmp.md");
+    fs::write(&tr_tmp, "# Transcript\n").unwrap();
+    let att_worker = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args([
+            "source",
+            "attach-transcript",
+            "hartshorne",
+            tr_tmp.to_str().unwrap(),
+        ])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !att_worker.status.success(),
+        "cook worker must not run source attach-transcript"
+    );
+
+    // `source add --citation ... --doi ... --url ... --identifier ... --note ...` preserves every flag
+    let add_full = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            "--id",
+            "serre-fac",
+            "--kind",
+            "book",
+            "--citation",
+            "J.-P. Serre, FAC (1955)",
+            "--doi",
+            "10.2307/1969915",
+            "--url",
+            "https://example.org/serre-fac",
+            "--identifier",
+            "MR0068874",
+            "--note",
+            "Custom offline note",
+        ],
+    );
+    assert!(
+        add_full.status.success(),
+        "source add --citation --doi failed:\n{}",
+        String::from_utf8_lossy(&add_full.stderr)
+    );
+    let idx_raw = fs::read_to_string(root.join("library/index.toml")).unwrap();
+    assert!(idx_raw.contains("url = \"https://example.org/serre-fac\""));
+    assert!(idx_raw.contains("identifier = \"MR0068874\""));
+    assert!(idx_raw.contains("ref_note = \"Custom offline note\""));
 }

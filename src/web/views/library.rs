@@ -404,7 +404,7 @@ pub fn render_library_partial(
                 String::new()
             } else if has_next_todo {
                 format!(
-                    r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline-flex;gap:8px;align-items:center">
+                    r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline-flex;gap:8px;align-items:center" data-lib-dirty-guard="1">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
   <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
   <button type="submit">{verify_label}</button>
@@ -413,7 +413,7 @@ pub fn render_library_partial(
                 )
             } else {
                 format!(
-                    r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline">
+                    r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/verify" style="display:inline" data-lib-dirty-guard="1">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
   <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
   <button type="submit" class="primary">{verify_label}</button>
@@ -429,7 +429,7 @@ pub fn render_library_partial(
                     ("1", "Flag as suspect", "btn-danger")
                 };
                 format!(
-                    r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/suspect" style="display:inline">
+                    r#"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/suspect" style="display:inline" data-lib-dirty-guard="1">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
   <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
   <input type="hidden" name="suspect" value="{next_val}" />
@@ -765,10 +765,12 @@ pub fn render_library_partial(
                 note_attr = escape_html(&src.ref_note),
             );
             let verify_form = if unverified_count > 0 {
+                let src_t_val = escape_html(&active_thread.slug);
                 format!(
-                    r#"<form method="post" action="/library/{sid_esc}/excerpts/verify-all" style="display:inline"
+                    r#"<form method="post" action="/library/{sid_esc}/excerpts/verify-all" style="display:inline" data-lib-dirty-guard="1"
         onsubmit="return confirm('Mark all {unverified_count} unverified excerpt(s) on {sid_esc} as human-verified? Existing card receipts will stay valid.')">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
+    <input type="hidden" name="t" class="js-active-thread" value="{src_t_val}" />
     <button type="submit" class="primary">Verify all draft excerpts ({unverified_count})</button>
   </form>"#
                 )
@@ -999,11 +1001,13 @@ pub fn render_library_page(
         let add_ex_inline = if mode.is_read_only() {
             String::new()
         } else {
+            let ex_t_val = escape_html(&active_thread.slug);
             format!(
                 r#"<details class="lib-add-ex">
   <summary class="lib-add-ex-btn">+ New excerpt</summary>
-  <form method="post" action="/library/{sid_esc}/excerpts/new" class="form-stack lib-add-ex-form" data-no-dirty="1">
+  <form method="post" action="/library/{sid_esc}/excerpts/new" class="form-stack lib-add-ex-form" data-no-dirty="1" data-lib-dirty-guard="1">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
+    <input type="hidden" name="t" class="js-active-thread" value="{ex_t_val}" />
     <input type="text" name="title" class="ctrl-sm" placeholder="e.g. Theorem 18.7" required />
     <div style="display:flex;gap:6px">
       <input type="text" name="locator" class="ctrl-sm" placeholder="{loc_placeholder}" style="flex:1;min-width:0" />
@@ -1116,7 +1120,7 @@ pub fn render_library_page(
     <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="quick" data-no-dirty="1" data-lib-dirty-guard="1">
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="mode" value="quick" />
-      <input type="hidden" name="t" value="{t_slug_esc}" />
+      <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
       <label>Identifier, URL, or single BibTeX entry
         <input type="text" name="target" id="lib-add-quick-input" placeholder="arXiv ID, DOI (10.xxxx/...), stacks:004Z, kerodon:0003, mathlib:Decl, PDF URL..." required />
       </label>
@@ -1128,7 +1132,7 @@ pub fn render_library_page(
     <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="manual" data-no-dirty="1" data-lib-dirty-guard="1" hidden>
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="mode" value="manual" />
-      <input type="hidden" name="t" value="{t_slug_esc}" />
+      <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
       <label>Citation
         <input type="text" name="citation" placeholder="e.g. R. Hartshorne, Algebraic Geometry, GTM 52, Springer (1977)" required />
       </label>
@@ -1173,7 +1177,7 @@ pub fn render_library_page(
     <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="bibtex" data-no-dirty="1" data-lib-dirty-guard="1" hidden>
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="mode" value="bibtex" />
-      <input type="hidden" name="t" value="{t_slug_esc}" />
+      <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
       <label>BibTeX entries (one or more)
         <textarea name="bibtex" rows="8" class="code-ed" style="border:1px solid var(--border);border-radius:var(--radius);padding:10px;min-height:160px" placeholder="@book{{Hartshorne1977,&#10;  author = {{Robin Hartshorne}},&#10;  title = {{Algebraic Geometry}},&#10;  publisher = {{Springer}},&#10;  year = {{1977}}&#10;}}" required></textarea>
       </label>
@@ -1201,7 +1205,7 @@ pub fn render_library_page(
   <div class="lib-add-dialog-body">
     <form id="lib-edit-form" method="post" action="" class="form-stack" data-no-dirty="1" data-lib-dirty-guard="1">
       <input type="hidden" name="csrf" value="{csrf_esc}" />
-      <input type="hidden" name="t" value="{t_slug_esc}" />
+      <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
       <label>Citation
         <input type="text" name="citation" id="lib-edit-citation" required />
       </label>
@@ -1368,6 +1372,7 @@ pub fn render_library_page(
         format!(
             r#"<div class="lib-search-box">
   <form method="get" action="/library" class="quick-add" id="lib-search-form">
+    <input type="hidden" name="t" class="js-active-thread" value="{t_slug_esc}" />
     <input type="text" id="lib-search-input" name="q" value="{av}" placeholder="Search excerpts, .tex, PDFs..." />
     <button type="submit" class="ctrl-sm">Go</button>
   </form>
