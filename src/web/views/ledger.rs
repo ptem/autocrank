@@ -227,23 +227,11 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
     )
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
-)]
-pub fn render_ledger_page(
+fn build_ledger_items_and_sources(
     ws: &Workspace,
     td: &ThreadData,
-    flash: Option<&str>,
-    err_flash: Option<&str>,
-    chrome: PageChrome<'_>,
-) -> String {
-    let mode = chrome.mode;
-    let csrf_token = chrome.csrf_token;
-    let slug = escape_html(&td.slug);
-    let csrf = escape_html(csrf_token);
-    let read_only = mode.is_read_only();
-    let is_static = mode.is_static_export();
+    is_static: bool,
+) -> (Vec<ConvItemPayload>, Vec<SourceSummary>) {
     let link_for = |abs: String| -> String {
         if is_static {
             format!("../../../{}/index.html", abs.trim_start_matches('/'))
@@ -403,20 +391,10 @@ pub fn render_ledger_page(
         });
     }
 
-    let threads: Vec<String> = ws.threads.keys().cloned().collect();
-    let sources: Vec<SourceSummary> = active_sources.into_values().collect();
-    let override_count = items.iter().filter(|i| i.scope == "override").count();
-    let flagged_count = items
-        .iter()
-        .filter(|i| {
-            i.excerpts
-                .iter()
-                .any(|e| e.status_tone == "err" || e.status_tone == "warn")
-        })
-        .count();
-    let macro_count = items.iter().filter(|i| i.macro_cmd.is_some()).count();
+    (items, active_sources.into_values().collect())
+}
 
-    // Order initial SSR list: thread-local & overrides first, then workspace shared
+fn render_initial_ledger_index(slug: &str, items: &[ConvItemPayload], read_only: bool) -> String {
     let local_items: Vec<&ConvItemPayload> = items.iter().filter(|i| i.scope != "shared").collect();
     let shared_items: Vec<&ConvItemPayload> =
         items.iter().filter(|i| i.scope == "shared").collect();
@@ -425,195 +403,131 @@ pub fn render_ledger_page(
         .or_else(|| shared_items.first())
         .map(|i| i.key.as_str());
 
-    let mut initial_index_html = String::new();
+    let mut html = String::new();
     if items.is_empty() {
         let empty_cta = if read_only {
             String::new()
         } else {
             r#"<div style="margin-top:12px"><button type="button" class="btn primary ctrl-sm" id="conv-empty-add">+ Add first convention</button></div>"#.to_string()
         };
-        initial_index_html.push_str(&format!(
+        html.push_str(&format!(
             r#"<div class="conv-empty">
   <div class="conv-empty-title">No conventions defined yet</div>
   <p class="small muted">Shared notation lives in <code>conventions.toml</code> and thread-local overrides live in <code>threads/{slug}/conventions.toml</code>.</p>
   {empty_cta}
 </div>"#
         ));
-    } else {
-        initial_index_html.push_str(&format!(
-            r#"<div class="conv-index-head">
+        return html;
+    }
+
+    html.push_str(&format!(
+        r#"<div class="conv-index-head">
   <div>
     <h1>Index of notation</h1>
     <p class="small muted">Effective vocabulary for <code>{slug}</code>. Thread overrides supersede <code>conventions.toml</code>.</p>
   </div>
 </div>"#
-        ));
-        if !local_items.is_empty() {
-            let rows: String = local_items
-                .iter()
-                .map(|it| render_initial_row(it, Some(it.key.as_str()) == first_selected_key))
-                .collect();
-            initial_index_html.push_str(&format!(
-                r#"<section class="conv-group">
+    ));
+    if !local_items.is_empty() {
+        let rows: String = local_items
+            .iter()
+            .map(|it| render_initial_row(it, Some(it.key.as_str()) == first_selected_key))
+            .collect();
+        html.push_str(&format!(
+            r#"<section class="conv-group">
   <div class="conv-group-head">
     <h2>Thread-local &amp; overrides</h2>
     <span class="conv-group-path">threads/{slug}/conventions.toml</span>
   </div>
   <div class="conv-group-list">{rows}</div>
 </section>"#
-            ));
-        }
-        if !shared_items.is_empty() {
-            let rows: String = shared_items
-                .iter()
-                .map(|it| render_initial_row(it, Some(it.key.as_str()) == first_selected_key))
-                .collect();
-            initial_index_html.push_str(&format!(
-                r#"<section class="conv-group">
+        ));
+    }
+    if !shared_items.is_empty() {
+        let rows: String = shared_items
+            .iter()
+            .map(|it| render_initial_row(it, Some(it.key.as_str()) == first_selected_key))
+            .collect();
+        html.push_str(&format!(
+            r#"<section class="conv-group">
   <div class="conv-group-head">
     <h2>Workspace shared</h2>
     <span class="conv-group-path">conventions.toml</span>
   </div>
   <div class="conv-group-list">{rows}</div>
 </section>"#
-            ));
-        }
+        ));
     }
+    html
+}
 
-    // Legacy thread-local `sources.toml`: hidden completely when empty
-    let legacy_sources_html = if td.sources.sources.is_empty() {
-        String::new()
-    } else {
-        let mut srows = String::new();
-        for (sid, s) in &td.sources.sources {
-            let bcls = if s.provenance.is_tainted() {
-                "warning"
+fn render_legacy_thread_sources(
+    td: &ThreadData,
+    slug: &str,
+    mode: super::shell::AccessMode,
+) -> String {
+    if td.sources.sources.is_empty() {
+        return String::new();
+    }
+    let mut srows = String::new();
+    for (sid, s) in &td.sources.sources {
+        let bcls = if s.provenance.is_tainted() {
+            "warning"
+        } else {
+            "muted"
+        };
+        let ref_html = if let Some(ref p) = s.path {
+            if !mode.static_omits_library_pdfs()
+                && std::path::Path::new(p)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            {
+                format!(
+                    r#"{} &middot; <a href="/t/{slug}/pdf/{p}" target="_blank">Open PDF</a>"#,
+                    escape_html(&s.ref_note),
+                    p = escape_html(p)
+                )
             } else {
-                "muted"
-            };
-            let ref_html = if let Some(ref p) = s.path {
-                if !mode.static_omits_library_pdfs()
-                    && std::path::Path::new(p)
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-                {
-                    format!(
-                        r#"{} &middot; <a href="/t/{slug}/pdf/{p}" target="_blank">Open PDF</a>"#,
-                        escape_html(&s.ref_note),
-                        p = escape_html(p)
-                    )
-                } else {
-                    format!(
-                        "{} (<code>{}</code>)",
-                        escape_html(&s.ref_note),
-                        escape_html(p)
-                    )
-                }
-            } else {
-                escape_html(&s.ref_note)
-            };
-            srows.push_str(&format!(
-                r#"<div class="conv-legacy-row">
+                format!(
+                    "{} (<code>{}</code>)",
+                    escape_html(&s.ref_note),
+                    escape_html(p)
+                )
+            }
+        } else {
+            escape_html(&s.ref_note)
+        };
+        srows.push_str(&format!(
+            r#"<div class="conv-legacy-row">
   <div class="conv-legacy-main"><code>{sid}</code> <span>{cit}</span></div>
   <div class="conv-legacy-meta"><span class="badge {bcls}">{prov}</span><span class="small muted">{ref_html}</span></div>
 </div>"#,
-                sid = escape_html(sid),
-                cit = escape_html(&s.citation),
-                prov = s.provenance.label(),
-            ));
-        }
-        let n = td.sources.sources.len();
-        let lib_href = if is_static {
-            "../../../library/index.html".to_string()
-        } else {
-            format!("/library?t={slug}")
-        };
-        format!(
-            r#"<details class="conv-legacy-wrap">
+            sid = escape_html(sid),
+            cit = escape_html(&s.citation),
+            prov = s.provenance.label(),
+        ));
+    }
+    let n = td.sources.sources.len();
+    let lib_href = if mode.is_static_export() {
+        "../../../library/index.html".to_string()
+    } else {
+        format!("/library?t={slug}")
+    };
+    format!(
+        r#"<details class="conv-legacy-wrap">
   <summary class="conv-legacy-sum">
     <span>Legacy thread sources (<code>threads/{slug}/sources.toml</code> &middot; {n} {lbl})</span>
     <span class="small muted">Manage papers in <a href="{lib_href}">Library</a></span>
   </summary>
   <div class="conv-legacy-list">{srows}</div>
 </details>"#,
-            lbl = if n == 1 { "entry" } else { "entries" },
-        )
-    };
+        lbl = if n == 1 { "entry" } else { "entries" },
+    )
+}
 
-    let mut flash_html = String::new();
-    if let Some(m) = flash.map(str::trim).filter(|s| !s.is_empty()) {
-        flash_html.push_str(&format!(
-            r#"<div class="conv-flash" id="conv-flash"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" onclick="this.parentElement.remove()" aria-label="Dismiss">&times;</button></div>"#,
-            escape_html(m)
-        ));
-    }
-    if let Some(e) = err_flash.map(str::trim).filter(|s| !s.is_empty()) {
-        flash_html.push_str(&format!(
-            r#"<div class="conv-flash err" id="conv-flash-err" role="alert"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" onclick="this.parentElement.remove()" aria-label="Dismiss">&times;</button></div>"#,
-            escape_html(e)
-        ));
-    }
-
-    let ov_btn = if override_count > 0 {
-        format!(
-            r#"<button type="button" class="btn btn-warn ctrl-sm" id="conv-attn-override" data-attn="override">{override_count} {}</button>"#,
-            if override_count == 1 {
-                "override"
-            } else {
-                "overrides"
-            }
-        )
-    } else {
-        String::new()
-    };
-    let flagged_has_err = items
-        .iter()
-        .any(|i| i.excerpts.iter().any(|e| e.status_tone == "err"));
-    let flag_btn = if flagged_count > 0 {
-        let cls = if flagged_has_err {
-            "btn btn-danger ctrl-sm"
-        } else {
-            "btn btn-warn ctrl-sm"
-        };
-        format!(
-            r#"<button type="button" class="{cls}" id="conv-attn-flagged" data-attn="flagged">{flagged_count} flagged SRC</button>"#
-        )
-    } else {
-        String::new()
-    };
-    let new_btn = if read_only {
-        String::new()
-    } else {
-        r#"<button type="button" class="btn primary ctrl-sm" id="conv-new-btn" title="Add convention (n)">+ New convention</button>"#.to_string()
-    };
-
-    let group_seg = if items.is_empty() {
-        String::new()
-    } else {
-        r#"<div class="seg conv-group-seg" id="conv-group-seg" role="group" aria-label="Group conventions">
-          <button type="button" class="active" data-group="scope">By scope</button>
-          <button type="button" data-group="source">By paper</button>
-        </div>"#
-            .to_string()
-    };
-
-    let edit_tab_btn = if read_only {
-        String::new()
-    } else {
-        r#"<button type="button" role="tab" class="rr-tab" data-conv-tab="edit" aria-selected="false" title="Edit selected convention (e)">Edit</button>"#.to_string()
-    };
-    let new_tab_btn = if read_only {
-        String::new()
-    } else {
-        r#"<button type="button" role="tab" class="rr-tab" data-conv-tab="new" aria-selected="false" hidden>New</button>"#.to_string()
-    };
-
-    // Real server-rendered POST forms (omitted completely in read-only mode to honor zero-POST-form invariant)
-    let mutation_forms_html = if read_only {
-        String::new()
-    } else {
-        format!(
-            r#"<div class="conv-panel" data-conv-panel="edit" hidden>
+fn render_ledger_mutation_forms(slug: &str, csrf: &str) -> String {
+    format!(
+        r#"<div class="conv-panel" data-conv-panel="edit" hidden>
   <div id="conv-edit-banner" class="conv-warn-strip" hidden></div>
   <form method="post" action="/t/{slug}/conventions/save" id="conv-edit-form" class="form-stack conv-form" data-save-form="1">
     <input type="hidden" name="csrf" value="{csrf}" />
@@ -697,7 +611,112 @@ pub fn render_ledger_page(
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="key" id="conv-promote-key" value="" />
 </form>"#
+    )
+}
+
+pub fn render_ledger_page(
+    ws: &Workspace,
+    td: &ThreadData,
+    flash: Option<&str>,
+    err_flash: Option<&str>,
+    chrome: PageChrome<'_>,
+) -> String {
+    let mode = chrome.mode;
+    let csrf_token = chrome.csrf_token;
+    let slug = escape_html(&td.slug);
+    let csrf = escape_html(csrf_token);
+    let read_only = mode.is_read_only();
+    let is_static = mode.is_static_export();
+
+    let (items, sources) = build_ledger_items_and_sources(ws, td, is_static);
+    let threads: Vec<String> = ws.threads.keys().cloned().collect();
+    let override_count = items.iter().filter(|i| i.scope == "override").count();
+    let flagged_count = items
+        .iter()
+        .filter(|i| {
+            i.excerpts
+                .iter()
+                .any(|e| e.status_tone == "err" || e.status_tone == "warn")
+        })
+        .count();
+    let macro_count = items.iter().filter(|i| i.macro_cmd.is_some()).count();
+
+    let initial_index_html = render_initial_ledger_index(&slug, &items, read_only);
+    let legacy_sources_html = render_legacy_thread_sources(td, &slug, mode);
+
+    let mut flash_html = String::new();
+    if let Some(m) = flash.map(str::trim).filter(|s| !s.is_empty()) {
+        flash_html.push_str(&format!(
+            r#"<div class="conv-flash" id="conv-flash"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" onclick="this.parentElement.remove()" aria-label="Dismiss">&times;</button></div>"#,
+            escape_html(m)
+        ));
+    }
+    if let Some(e) = err_flash.map(str::trim).filter(|s| !s.is_empty()) {
+        flash_html.push_str(&format!(
+            r#"<div class="conv-flash err" id="conv-flash-err" role="alert"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" onclick="this.parentElement.remove()" aria-label="Dismiss">&times;</button></div>"#,
+            escape_html(e)
+        ));
+    }
+
+    let ov_btn = if override_count > 0 {
+        format!(
+            r#"<button type="button" class="btn btn-warn ctrl-sm" id="conv-attn-override" data-attn="override">{override_count} {}</button>"#,
+            if override_count == 1 {
+                "override"
+            } else {
+                "overrides"
+            }
         )
+    } else {
+        String::new()
+    };
+    let flagged_has_err = items
+        .iter()
+        .any(|i| i.excerpts.iter().any(|e| e.status_tone == "err"));
+    let flag_btn = if flagged_count > 0 {
+        let cls = if flagged_has_err {
+            "btn btn-danger ctrl-sm"
+        } else {
+            "btn btn-warn ctrl-sm"
+        };
+        format!(
+            r#"<button type="button" class="{cls}" id="conv-attn-flagged" data-attn="flagged">{flagged_count} flagged SRC</button>"#
+        )
+    } else {
+        String::new()
+    };
+    let new_btn = if read_only {
+        String::new()
+    } else {
+        r#"<button type="button" class="btn primary ctrl-sm" id="conv-new-btn" title="Add convention (n)">+ New convention</button>"#.to_string()
+    };
+
+    let group_seg = if items.is_empty() {
+        String::new()
+    } else {
+        r#"<div class="seg conv-group-seg" id="conv-group-seg" role="group" aria-label="Group conventions">
+          <button type="button" class="active" data-group="scope">By scope</button>
+          <button type="button" data-group="source">By paper</button>
+        </div>"#
+            .to_string()
+    };
+
+    let edit_tab_btn = if read_only {
+        String::new()
+    } else {
+        r#"<button type="button" role="tab" class="rr-tab" data-conv-tab="edit" aria-selected="false" title="Edit selected convention (e)">Edit</button>"#.to_string()
+    };
+    let new_tab_btn = if read_only {
+        String::new()
+    } else {
+        r#"<button type="button" role="tab" class="rr-tab" data-conv-tab="new" aria-selected="false" hidden>New</button>"#.to_string()
+    };
+
+    // Real server-rendered POST forms (omitted completely in read-only mode to honor zero-POST-form invariant)
+    let mutation_forms_html = if read_only {
+        String::new()
+    } else {
+        render_ledger_mutation_forms(&slug, &csrf)
     };
 
     let payload = LedgerPayload {

@@ -1022,90 +1022,71 @@ pub fn render_source_preview_drawer(
     )
 }
 
-/// Optional live controls passed to the Crank Board in local-edit mode.
-pub struct GraphLiveControls<'a> {
-    pub drivers: &'a DriversFile,
-    pub active_referees: &'a BTreeMap<String, String>,
-    pub active_details: &'a BTreeMap<String, crate::web::state::ActiveJobInfo>,
-    pub swarm_snapshot: Option<&'a crate::swarm::SwarmRunSnapshot>,
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BoardNodeMeta<'a> {
+    kind: &'a str,
+    card_kind: Option<&'static str>,
+    card_key: Option<&'a str>,
+    can_referee: bool,
+    can_cook: bool,
+    is_non_frontier: bool,
+    open_upstream_deps: Vec<String>,
+    has_formal_proof: bool,
+    thread: &'a str,
+    slug: &'a str,
+    title: &'a str,
+    state: &'a str,
+    tone: &'static str,
+    status_tone: &'a str,
+    quiet_code: &'a str,
+    header_code: &'a str,
+    human_verified: bool,
+    foot_left: &'a str,
+    foot_right: &'a str,
+    source_id: &'a Option<String>,
+    excerpt_slug: &'a Option<String>,
+    source_citation: &'a Option<String>,
+    source_pages: &'a Option<String>,
+    source_blob: &'a Option<String>,
+    cite_count: usize,
+    href: &'a str,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    hash: &'a str,
+    locked: bool,
+    lock_broken: bool,
+    check_modified: bool,
+    unchanged_ref_blocked: bool,
+    is_suspect: bool,
+    needs_proof_work: bool,
+    frontier_rank: Option<usize>,
+    frontier_action: &'a Option<String>,
+    raw_priority: &'static str,
+    effective_priority: &'static str,
+    signoff_rank: Option<usize>,
+    direct_signoff: usize,
+    inherited_signoff: usize,
+    blockers: &'a [String],
+    upstream: Vec<String>,
+    downstream: Vec<String>,
+    blast_cards: usize,
 }
 
-/// Deterministic "Crank Board" layered topological DAG audit view (`/t/{thread}/graph` and `/graph`).
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
-)]
-pub fn render_graph_page(
-    ws: &Workspace,
-    active_thread: &ThreadData,
-    ws_eval: &WorkspaceEvaluation,
-    scope: GraphScope<'_>,
-    live: Option<GraphLiveControls<'_>>,
-    chrome: PageChrome<'_>,
-) -> String {
-    let mode = chrome.mode;
-    let csrf_token = chrome.csrf_token;
-    let layout = build_dag_layout(ws, ws_eval, scope);
-    let slug_esc = escape_html(&active_thread.slug);
-    let is_workspace = matches!(scope, GraphScope::Workspace);
-    let live_ctx = if mode.is_read_only() { None } else { live };
-    let runnable = live_ctx
-        .as_ref()
-        .map(|ctx| runnable_drivers(ctx.drivers))
-        .unwrap_or_default();
-    let eff_settings = if !mode.is_static_export() {
-        Some(crate::settings::load_effective_settings(ws))
-    } else {
-        None
-    };
-    let default_ref_driver = eff_settings
-        .as_ref()
-        .and_then(|s| s.default_referee_driver.clone());
-    let default_dev_driver = eff_settings
-        .as_ref()
-        .and_then(|s| s.default_dev_driver.clone());
-    let active_refs = live_ctx.as_ref().map(|ctx| ctx.active_referees);
-    let active_details = live_ctx.as_ref().map(|ctx| ctx.active_details);
-    let show_full_slugs = eff_settings
-        .as_ref()
-        .is_some_and(|s| s.show_full_model_slugs);
-    let board_group_sources = eff_settings
-        .as_ref()
-        .map(|s| s.board_group_sources)
-        .unwrap_or(true);
-    let board_preview_default_open = !mode.is_static_export()
-        && eff_settings
-            .as_ref()
-            .map(|s| s.board_preview_default_open)
-            .unwrap_or(true);
-    let cli_dev_drivers: Vec<(&str, &DriverConfig)> = runnable
-        .iter()
-        .copied()
-        .filter(|(_, cfg)| matches!(cfg, DriverConfig::Cli { .. }))
-        .collect();
+struct BoardNodesRender<'a> {
+    nodes_html: String,
+    meta_map: BTreeMap<String, serde_json::Value>,
+    frontier_claims: Vec<(&'a crate::graph::GraphNode, bool)>,
+    non_frontier_claims: Vec<(&'a crate::graph::GraphNode, Vec<String>, bool)>,
+}
 
-    // Compute positive stage coordinate shift so Layer -1 sources & top cycle arcs never clip.
-    let mut all_min_x = layout.min_x;
-    let mut all_min_y = layout.min_y;
-    let mut all_max_x = layout.max_x;
-    let mut all_max_y = layout.max_y;
-    for n in &layout.nodes {
-        all_min_x = all_min_x.min(n.x);
-        all_min_y = all_min_y.min(n.y);
-        all_max_x = all_max_x.max(n.x + n.w);
-        all_max_y = all_max_y.max(n.y + n.h);
-    }
-    let shift_x = -all_min_x + 72.0;
-    let shift_y = -all_min_y + 92.0;
-    let stage_w = (all_max_x - all_min_x + 144.0).max(800.0);
-    let stage_h = (all_max_y - all_min_y + 184.0).max(460.0);
-
-    let card_min_x = layout.min_x + shift_x;
-    let card_min_y = layout.min_y + shift_y;
-    let card_max_x = layout.max_x + shift_x;
-    let card_max_y = layout.max_y + shift_y;
-
-    // 1. Thread swimlanes (Workspace mode)
+fn render_board_lanes_and_edges(
+    layout: &crate::graph::DagLayout,
+    shift_x: f64,
+    shift_y: f64,
+) -> (String, String) {
     let mut lanes_html = String::new();
     for lane in &layout.lanes {
         lanes_html.push_str(&format!(
@@ -1128,7 +1109,6 @@ pub fn render_graph_page(
         ));
     }
 
-    // 2. SVG wires
     let mut edges_svg = String::new();
     for e in &layout.edges {
         let mut cls = format!("cb-edge {}", e.severity.css_class());
@@ -1157,64 +1137,28 @@ pub fn render_graph_page(
             d = e.path_d,
         ));
     }
+    (lanes_html, edges_svg)
+}
 
-    // 3. HTML cards & optional Layer -1 source provenance nodes
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct BoardNodeMeta<'a> {
-        kind: &'a str,
-        card_kind: Option<&'static str>,
-        card_key: Option<&'a str>,
-        can_referee: bool,
-        can_cook: bool,
-        is_non_frontier: bool,
-        open_upstream_deps: Vec<String>,
-        has_formal_proof: bool,
-        thread: &'a str,
-        slug: &'a str,
-        title: &'a str,
-        state: &'a str,
-        tone: &'static str,
-        status_tone: &'a str,
-        quiet_code: &'a str,
-        header_code: &'a str,
-        human_verified: bool,
-        foot_left: &'a str,
-        foot_right: &'a str,
-        source_id: &'a Option<String>,
-        excerpt_slug: &'a Option<String>,
-        source_citation: &'a Option<String>,
-        source_pages: &'a Option<String>,
-        source_blob: &'a Option<String>,
-        cite_count: usize,
-        href: &'a str,
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-        hash: &'a str,
-        locked: bool,
-        lock_broken: bool,
-        check_modified: bool,
-        unchanged_ref_blocked: bool,
-        is_suspect: bool,
-        needs_proof_work: bool,
-        frontier_rank: Option<usize>,
-        frontier_action: &'a Option<String>,
-        raw_priority: &'static str,
-        effective_priority: &'static str,
-        signoff_rank: Option<usize>,
-        direct_signoff: usize,
-        inherited_signoff: usize,
-        blockers: &'a [String],
-        upstream: Vec<String>,
-        downstream: Vec<String>,
-        blast_cards: usize,
-    }
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal board node HTML and metadata serializer"
+)]
+fn render_board_nodes_and_meta<'a>(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    layout: &'a crate::graph::DagLayout,
+    shift_x: f64,
+    shift_y: f64,
+    is_workspace: bool,
+    mode: AccessMode,
+    active_refs: Option<&BTreeMap<String, String>>,
+    active_details: Option<&BTreeMap<String, crate::web::state::ActiveJobInfo>>,
+    show_full_slugs: bool,
+) -> BoardNodesRender<'a> {
     let mut nodes_html = String::new();
     let mut meta_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    let card_ancestors = compute_card_ancestors(ws);
     let mut frontier_claims: Vec<(&crate::graph::GraphNode, bool)> = Vec::new();
     let mut non_frontier_claims: Vec<(&crate::graph::GraphNode, Vec<String>, bool)> = Vec::new();
 
@@ -1461,44 +1405,22 @@ pub fn render_graph_page(
         }
     }
 
-    let empty_refs: BTreeMap<String, String> = BTreeMap::new();
-    let initial_ref_details: BTreeMap<String, serde_json::Value> = active_details
-        .map(|m| {
-            m.iter()
-                .map(|(k, info)| {
-                    (
-                        k.clone(),
-                        serde_json::json!({
-                            "job_id": info.job_id,
-                            "stage_code": info.stage_code,
-                            "label": crate::settings::format_model_label(&info.model_raw, show_full_slugs),
-                            "full_label": info.model_raw,
-                            "started_ms": info.started_ms,
-                        }),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let signoff_scope_url = if is_workspace {
-        "/signoff-modal".to_string()
-    } else {
-        format!("/t/{slug_esc}/signoff-modal")
-    };
-    let source_edges_json: Vec<serde_json::Value> = layout
-        .edges
-        .iter()
-        .filter(|e| e.is_source)
-        .map(|e| {
-            serde_json::json!({
-                "from": e.from,
-                "to": e.to,
-                "severity": e.severity.css_class(),
-                "isSuspect": e.is_suspect_source,
-            })
-        })
-        .collect();
-    // Collect in-scope active DEAD cards for the Board Flush Nest overlay (default hidden)
+    BoardNodesRender {
+        nodes_html,
+        meta_map,
+        frontier_claims,
+        non_frontier_claims,
+    }
+}
+
+fn collect_board_dead_ends(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    scope: GraphScope<'_>,
+    mode: AccessMode,
+    meta_map: &mut BTreeMap<String, serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let is_workspace = matches!(scope, GraphScope::Workspace);
     let mut dead_ends_json: Vec<serde_json::Value> = Vec::new();
     let dead_thread_iter: Vec<(&String, &ThreadData)> = match scope {
         GraphScope::Workspace => ws.threads.iter().collect(),
@@ -1608,282 +1530,159 @@ pub fn render_graph_page(
             }));
         }
     }
-    let dead_end_count = dead_ends_json.len();
+    dead_ends_json
+}
 
-    let payload = serde_json::json!({
-        "nodes": meta_map,
-        "deadEnds": dead_ends_json,
-        "sourceEdges": source_edges_json,
-        "shiftX": shift_x,
-        "shiftY": shift_y,
-        "liveRef": live_ctx.is_some(),
-        "staticExport": mode.is_static_export(),
-        "hasRunnableDriver": !runnable.is_empty(),
-        "hasCliDevDriver": !cli_dev_drivers.is_empty(),
-        "isWorkspace": is_workspace,
-        "activeThread": active_thread.slug,
-        "cardAncestors": card_ancestors,
-        "frontierCount": frontier_claims.len(),
-        "nonFrontierCount": non_frontier_claims.len(),
-        "showFullModelSlugs": show_full_slugs,
-        "boardGroupSources": board_group_sources,
-        "boardPreviewDefaultOpen": board_preview_default_open,
-        "activeReferees": active_refs.unwrap_or(&empty_refs),
-        "activeRefDetails": initial_ref_details,
-        "swarmRun": live_ctx.as_ref().and_then(|ctx| ctx.swarm_snapshot),
-        "csrf": if live_ctx.is_some() { csrf_token } else { "" },
-        "signoffScopeUrl": signoff_scope_url,
-        "cardBounds": {
-            "minX": card_min_x,
-            "minY": card_min_y,
-            "maxX": card_max_x,
-            "maxY": card_max_y,
-        },
-        "allBounds": {
-            "minX": 72.0,
-            "minY": 92.0,
-            "maxX": stage_w - 72.0,
-            "maxY": stage_h - 92.0,
-        }
-    });
-    let payload_json = crate::web::state::json_for_script(&payload);
-
-    let ref_action_html = if live_ctx.is_some() {
-        if !runnable.is_empty() {
-            let ref_opts =
-                render_driver_options(&runnable, default_ref_driver.as_deref().unwrap_or(""));
-            format!(
-                r##"<div id="cb-insp-ref-wrap" class="cb-insp-ref-wrap" hidden>
-          <select id="cb-insp-driver" class="cb-insp-driver" aria-label="Referee driver">{ref_opts}</select>
-          <button type="button" id="cb-insp-ref-btn">Run referee</button>
-          <button type="button" id="cb-insp-ref-live" class="cb-insp-live-link" hidden><span class="cb-ref-light is-on" aria-hidden="true"></span><span class="cb-insp-live-lbl">Referee running &middot; Log</span></button>
-        </div>"##
-            )
-        } else {
-            r##"<div id="cb-insp-ref-wrap" class="cb-insp-ref-wrap" hidden>
-          <button type="button" id="cb-insp-copy-prompt" title="No runnable CLI or API driver configured; copy blind referee prompt">Copy referee prompt</button>
-          <button type="button" id="cb-insp-ref-live" class="cb-insp-live-link" hidden><span class="cb-ref-light is-on" aria-hidden="true"></span><span class="cb-insp-live-lbl">Referee running &middot; Log</span></button>
-        </div>"##
-                .to_string()
-        }
-    } else {
-        String::new()
-    };
-
-    let live_ref_legend = if live_ctx.is_some() {
-        r#"<span><i class="cb-ref-light is-on cb-legend-light" aria-hidden="true"></i>Referee running</span>"#
-    } else {
-        ""
-    };
-
-    frontier_claims.sort_by(|(a, _), (b, _)| {
-        a.frontier_rank
-            .unwrap_or(usize::MAX)
-            .cmp(&b.frontier_rank.unwrap_or(usize::MAX))
-            .then_with(|| {
-                a.effective_priority
-                    .rank()
-                    .cmp(&b.effective_priority.rank())
-            })
-            .then_with(|| a.thread.cmp(&b.thread))
-            .then_with(|| a.slug.cmp(&b.slug))
-    });
-    non_frontier_claims.sort_by(|(a, _, _), (b, _, _)| {
-        a.effective_priority
-            .rank()
-            .cmp(&b.effective_priority.rank())
-            .then_with(|| a.thread.cmp(&b.thread))
-            .then_with(|| a.slug.cmp(&b.slug))
-    });
-
-    let total_cookable = frontier_claims.len() + non_frontier_claims.len();
-    let swarm_active_now = live_ctx
-        .as_ref()
-        .and_then(|ctx| ctx.swarm_snapshot)
-        .is_some_and(|s| s.active);
-    let swarm_btn = if live_ctx.is_some() && !cli_dev_drivers.is_empty() && total_cookable > 0 {
-        let (btn_cls, tb_mode, idle_lbl, title_txt) = if !frontier_claims.is_empty() {
-            (
-                r#" class="primary""#,
-                "frontier",
-                format!("Cook ({})", frontier_claims.len()),
-                "Cook frontier claims in parallel isolated git worktrees",
-            )
-        } else {
-            (
-                "",
-                "non-frontier",
-                format!("Cook ({})", non_frontier_claims.len()),
-                "Cook selected non-frontier claims in isolated git worktrees (upstream deps open)",
-            )
-        };
-        let (dis_attr, lbl) = if swarm_active_now {
-            (" disabled", "Cooking…".to_string())
-        } else {
-            ("", idle_lbl.clone())
-        };
-        format!(
-            r#"<button type="button" id="cb-swarm-btn"{btn_cls} data-toolbar-mode="{tb_mode}" data-idle-label="{idle}" title="{title_txt}"{dis}>{lbl}</button>"#,
-            idle = escape_html(&idle_lbl),
-            dis = dis_attr,
-            lbl = escape_html(&lbl),
-        )
-    } else {
-        String::new()
-    };
-
-    let insp_cook_btn_html =
-        if live_ctx.is_some() && !cli_dev_drivers.is_empty() && total_cookable > 0 {
-            r#"<button type="button" id="cb-insp-cook-btn" hidden>Cook card</button>"#
-        } else {
+fn render_board_swarm_modal(
+    frontier_claims: &[(&crate::graph::GraphNode, bool)],
+    non_frontier_claims: &[(&crate::graph::GraphNode, Vec<String>, bool)],
+    cli_dev_drivers: &[(&str, &DriverConfig)],
+    runnable: &[(&str, &DriverConfig)],
+    eff_settings: Option<&crate::settings::EffectiveSettings>,
+) -> String {
+    let mut frontier_checklist_html = String::new();
+    for (fc, has_fp) in frontier_claims {
+        let ck = format!("{}/{}", fc.thread, fc.slug);
+        let fp_flag = if *has_fp { "1" } else { "0" };
+        let prio_str = fc.effective_priority.label();
+        let checked_attr = if fc.effective_priority == CardPriority::Low {
             ""
+        } else {
+            " checked"
         };
-
-    let swarm_modal_html = if live_ctx.is_some()
-        && !cli_dev_drivers.is_empty()
-        && total_cookable > 0
-    {
-        let mut frontier_checklist_html = String::new();
-        for (fc, has_fp) in &frontier_claims {
-            let ck = format!("{}/{}", fc.thread, fc.slug);
-            let fp_flag = if *has_fp { "1" } else { "0" };
-            let prio_str = fc.effective_priority.label();
-            let checked_attr = if fc.effective_priority == CardPriority::Low {
-                ""
-            } else {
-                " checked"
-            };
-            let prio_badge_raw = render_priority_badge(
-                fc.raw_priority,
-                fc.effective_priority,
-                "Low frontier priority (unchecked by default)",
-            );
-            let prio_badge = if prio_badge_raw.is_empty() {
-                String::new()
-            } else {
-                format!(" {prio_badge_raw}")
-            };
-            frontier_checklist_html.push_str(&format!(
-                r#"<label class="cb-swarm-check">
+        let prio_badge_raw = render_priority_badge(
+            fc.raw_priority,
+            fc.effective_priority,
+            "Low frontier priority (unchecked by default)",
+        );
+        let prio_badge = if prio_badge_raw.is_empty() {
+            String::new()
+        } else {
+            format!(" {prio_badge_raw}")
+        };
+        frontier_checklist_html.push_str(&format!(
+            r#"<label class="cb-swarm-check">
   <input type="checkbox" name="swarm_target" value="{ck_esc}" data-frontier="1" data-formal="{fp_flag}" data-priority="{prio_str}"{checked_attr} />
   <span class="cb-swarm-check-main">
     <span class="cb-swarm-check-title" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">{title}{prio_badge}</span>
     <span class="small muted"><code>{ck_esc}</code> &middot; {state_lbl}</span>
   </span>
 </label>"#,
-                ck_esc = escape_html(&ck),
-                title = escape_html(&fc.title),
-                state_lbl = escape_html(&fc.state_label),
-            ));
-        }
-        let frontier_section_html = if !frontier_claims.is_empty() {
-            format!(
-                r#"<div id="cb-swarm-frontier-sec" class="cb-modal-section">
+            ck_esc = escape_html(&ck),
+            title = escape_html(&fc.title),
+            state_lbl = escape_html(&fc.state_label),
+        ));
+    }
+    let frontier_section_html = if !frontier_claims.is_empty() {
+        format!(
+            r#"<div id="cb-swarm-frontier-sec" class="cb-modal-section">
       <div class="cb-modal-sec-head">Frontier claims <span class="tabular muted">({nf})</span></div>
       <div class="cb-swarm-checklist">{frontier_checklist_html}</div>
     </div>"#,
-                nf = frontier_claims.len(),
-            )
-        } else {
-            String::new()
-        };
+            nf = frontier_claims.len(),
+        )
+    } else {
+        String::new()
+    };
 
-        let mut nonfrontier_checklist_html = String::new();
-        for (nfc, open_up, has_fp) in &non_frontier_claims {
-            let ck = format!("{}/{}", nfc.thread, nfc.slug);
-            let fp_flag = if *has_fp { "1" } else { "0" };
-            let prio_str = nfc.effective_priority.label();
-            let prio_badge_raw = render_priority_badge(
-                nfc.raw_priority,
-                nfc.effective_priority,
-                "Low frontier priority",
-            );
-            let prio_badge = if prio_badge_raw.is_empty() {
-                String::new()
-            } else {
-                format!(" {prio_badge_raw}")
-            };
-            let up_note = if open_up.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " &middot; open upstream: {}",
-                    escape_html(&open_up.join(", "))
-                )
-            };
-            nonfrontier_checklist_html.push_str(&format!(
-                r#"<label class="cb-swarm-check">
+    let mut nonfrontier_checklist_html = String::new();
+    for (nfc, open_up, has_fp) in non_frontier_claims {
+        let ck = format!("{}/{}", nfc.thread, nfc.slug);
+        let fp_flag = if *has_fp { "1" } else { "0" };
+        let prio_str = nfc.effective_priority.label();
+        let prio_badge_raw = render_priority_badge(
+            nfc.raw_priority,
+            nfc.effective_priority,
+            "Low frontier priority",
+        );
+        let prio_badge = if prio_badge_raw.is_empty() {
+            String::new()
+        } else {
+            format!(" {prio_badge_raw}")
+        };
+        let up_note = if open_up.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " &middot; open upstream: {}",
+                escape_html(&open_up.join(", "))
+            )
+        };
+        nonfrontier_checklist_html.push_str(&format!(
+            r#"<label class="cb-swarm-check">
   <input type="checkbox" name="swarm_target" value="{ck_esc}" data-frontier="0" data-formal="{fp_flag}" data-priority="{prio_str}" />
   <span class="cb-swarm-check-main">
     <span class="cb-swarm-check-title" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">{title}{prio_badge}</span>
     <span class="small muted"><code>{ck_esc}</code> &middot; {state_lbl}{up_note}</span>
   </span>
 </label>"#,
-                ck_esc = escape_html(&ck),
-                title = escape_html(&nfc.title),
-                state_lbl = escape_html(&nfc.state_label),
-            ));
-        }
-        let nonfrontier_section_html = if !non_frontier_claims.is_empty() {
-            let open_attr = if frontier_claims.is_empty() {
-                " open"
-            } else {
-                ""
-            };
-            format!(
-                r#"<details id="cb-swarm-nonfrontier-wrap" class="cb-modal-section cb-modal-group"{open_attr}>
+            ck_esc = escape_html(&ck),
+            title = escape_html(&nfc.title),
+            state_lbl = escape_html(&nfc.state_label),
+        ));
+    }
+    let nonfrontier_section_html = if !non_frontier_claims.is_empty() {
+        let open_attr = if frontier_claims.is_empty() {
+            " open"
+        } else {
+            ""
+        };
+        format!(
+            r#"<details id="cb-swarm-nonfrontier-wrap" class="cb-modal-section cb-modal-group"{open_attr}>
       <summary class="cb-modal-sec-head"><span>Non-frontier claims &middot; upstream deps open</span><span class="tabular muted">({nnf})</span></summary>
       <div class="cb-swarm-checklist">{nonfrontier_checklist_html}</div>
     </details>"#,
-                nnf = non_frontier_claims.len(),
-            )
-        } else {
-            String::new()
-        };
+            nnf = non_frontier_claims.len(),
+        )
+    } else {
+        String::new()
+    };
 
-        let def_dev = default_dev_driver.as_deref().unwrap_or("");
-        let mut dev_opts = String::new();
-        for (name, _) in &cli_dev_drivers {
-            let sel = if *name == def_dev { " selected" } else { "" };
-            dev_opts.push_str(&format!(
-                r#"<option value="{n}"{sel}>{n} (CLI)</option>"#,
-                n = escape_html(name)
-            ));
-        }
-        let def_ref = default_ref_driver.as_deref().unwrap_or("");
-        let ref_opts_sw = render_driver_options(&runnable, def_ref);
-        let so_opts_sw = format!(
-            r#"<option value="" selected>Disabled (primary referee only)</option>{}"#,
-            render_driver_options(&runnable, "")
-        );
-        let effort_opts = |sel_eff: crate::model::EffortLevel| -> String {
-            let cur = sel_eff.as_str();
-            ["low", "medium", "high", "max"]
-                .iter()
-                .map(|e| {
-                    let s = if *e == cur { " selected" } else { "" };
-                    format!(r#"<option value="{e}"{s}>{e}</option>"#)
-                })
-                .collect()
-        };
-        let def_dev_eff = eff_settings
-            .as_ref()
-            .map(|s| s.default_dev_effort)
-            .unwrap_or(crate::model::EffortLevel::High);
-        let def_ref_eff = eff_settings
-            .as_ref()
-            .map(|s| s.default_referee_effort)
-            .unwrap_or(crate::model::EffortLevel::High);
-        let dev_eff_opts = effort_opts(def_dev_eff);
-        let ref_eff_opts = effort_opts(def_ref_eff);
-        let (init_title, init_submit) = if !frontier_claims.is_empty() {
-            ("Cook the frontier", "Start cooking")
-        } else {
-            ("Cook non-frontier claims", "Start cooking")
-        };
+    let def_dev = eff_settings
+        .and_then(|s| s.default_dev_driver.as_deref())
+        .unwrap_or("");
+    let mut dev_opts = String::new();
+    for (name, _) in cli_dev_drivers {
+        let sel = if *name == def_dev { " selected" } else { "" };
+        dev_opts.push_str(&format!(
+            r#"<option value="{n}"{sel}>{n} (CLI)</option>"#,
+            n = escape_html(name)
+        ));
+    }
+    let def_ref = eff_settings
+        .and_then(|s| s.default_referee_driver.as_deref())
+        .unwrap_or("");
+    let ref_opts_sw = render_driver_options(runnable, def_ref);
+    let so_opts_sw = format!(
+        r#"<option value="" selected>Disabled (primary referee only)</option>{}"#,
+        render_driver_options(runnable, "")
+    );
+    let effort_opts = |sel_eff: crate::model::EffortLevel| -> String {
+        let cur = sel_eff.as_str();
+        ["low", "medium", "high", "max"]
+            .iter()
+            .map(|e| {
+                let s = if *e == cur { " selected" } else { "" };
+                format!(r#"<option value="{e}"{s}>{e}</option>"#)
+            })
+            .collect()
+    };
+    let def_dev_eff = eff_settings
+        .map(|s| s.default_dev_effort)
+        .unwrap_or(crate::model::EffortLevel::High);
+    let def_ref_eff = eff_settings
+        .map(|s| s.default_referee_effort)
+        .unwrap_or(crate::model::EffortLevel::High);
+    let dev_eff_opts = effort_opts(def_dev_eff);
+    let ref_eff_opts = effort_opts(def_ref_eff);
+    let (init_title, init_submit) = if !frontier_claims.is_empty() {
+        ("Cook the frontier", "Start cooking")
+    } else {
+        ("Cook non-frontier claims", "Start cooking")
+    };
 
-        format!(
-            r#"<dialog id="cb-swarm-modal" class="cb-modal cb-swarm-modal" aria-labelledby="cb-swarm-modal-title">
+    format!(
+        r#"<dialog id="cb-swarm-modal" class="cb-modal cb-swarm-modal" aria-labelledby="cb-swarm-modal-title">
   <div class="cb-modal-head">
     <h2 id="cb-swarm-modal-title">{init_title}</h2>
     <button type="button" id="cb-swarm-modal-close" class="cb-modal-close" aria-label="Close">&times;</button>
@@ -1974,17 +1773,88 @@ pub fn render_graph_page(
     </div>
   </form>
 </dialog>"#,
-        )
+    )
+}
+
+fn render_board_datalist_opts(
+    layout: &crate::graph::DagLayout,
+    dead_ends_json: &[serde_json::Value],
+) -> String {
+    let mut datalist_opts: String = layout
+        .nodes
+        .iter()
+        .filter(|n| n.node_kind == "card")
+        .map(|n| {
+            format!(
+                r#"<option value="{t} ({th}/{sl})"></option>"#,
+                t = escape_html(&n.title),
+                th = escape_html(&n.thread),
+                sl = escape_html(&n.slug),
+            )
+        })
+        .collect();
+    for d in dead_ends_json {
+        if let (Some(t), Some(th), Some(sl)) = (
+            d.get("title").and_then(|v| v.as_str()),
+            d.get("thread").and_then(|v| v.as_str()),
+            d.get("slug").and_then(|v| v.as_str()),
+        ) {
+            datalist_opts.push_str(&format!(
+                r#"<option value="[DEAD] {t} ({th}/{sl})"></option>"#,
+                t = escape_html(t),
+                th = escape_html(th),
+                sl = escape_html(sl),
+            ));
+        }
+    }
+    datalist_opts
+}
+
+fn render_board_footer_and_modals(
+    has_live: bool,
+    mode: AccessMode,
+    runnable: &[(&str, &DriverConfig)],
+    default_ref_driver: Option<&str>,
+    has_cookable_cli: bool,
+    swarm_modal_html: &str,
+) -> String {
+    let ref_action_html = if has_live {
+        if !runnable.is_empty() {
+            let ref_opts = render_driver_options(runnable, default_ref_driver.unwrap_or(""));
+            format!(
+                r##"<div id="cb-insp-ref-wrap" class="cb-insp-ref-wrap" hidden>
+          <select id="cb-insp-driver" class="cb-insp-driver" aria-label="Referee driver">{ref_opts}</select>
+          <button type="button" id="cb-insp-ref-btn">Run referee</button>
+          <button type="button" id="cb-insp-ref-live" class="cb-insp-live-link" hidden><span class="cb-ref-light is-on" aria-hidden="true"></span><span class="cb-insp-live-lbl">Referee running &middot; Log</span></button>
+        </div>"##
+            )
+        } else {
+            r##"<div id="cb-insp-ref-wrap" class="cb-insp-ref-wrap" hidden>
+          <button type="button" id="cb-insp-copy-prompt" title="No runnable CLI or API driver configured; copy blind referee prompt">Copy referee prompt</button>
+          <button type="button" id="cb-insp-ref-live" class="cb-insp-live-link" hidden><span class="cb-ref-light is-on" aria-hidden="true"></span><span class="cb-insp-live-lbl">Referee running &middot; Log</span></button>
+        </div>"##
+                .to_string()
+        }
     } else {
         String::new()
     };
 
-    let footer_tabs_html = if live_ctx.is_some() {
+    let live_ref_legend = if has_live {
+        r#"<span><i class="cb-ref-light is-on cb-legend-light" aria-hidden="true"></i>Referee running</span>"#
+    } else {
+        ""
+    };
+    let insp_cook_btn_html = if has_cookable_cli {
+        r#"<button type="button" id="cb-insp-cook-btn" hidden>Cook card</button>"#
+    } else {
+        ""
+    };
+    let footer_tabs_html = if has_live {
         r#"<div id="cb-footer-tabs" class="cb-footer-tabs" role="tablist" aria-label="Bottom panel view" hidden><button type="button" id="cb-tab-preview" class="cb-footer-tab active" role="tab" aria-selected="true" data-bottom-tab="preview">Info</button><button type="button" id="cb-tab-logs" class="cb-footer-tab" role="tab" aria-selected="false" data-bottom-tab="logs"><span id="cb-tab-logs-dot" class="cb-tab-dot" aria-hidden="true"></span><span>Logs</span><span id="cb-tab-logs-count" class="cb-tab-count"></span></button></div>"#
     } else {
         ""
     };
-    let swarm_bar_meta_html = if live_ctx.is_some() {
+    let swarm_bar_meta_html = if has_live {
         r#"<div id="cb-swarm-bar-meta" class="cb-swarm-bar-meta" hidden>
       <div class="cb-swarm-bar-meta-left">
         <span id="cb-swarm-log-card" class="cb-swarm-bar-title"></span>
@@ -1998,7 +1868,7 @@ pub fn render_graph_page(
     } else {
         ""
     };
-    let swarm_drawer_html = if live_ctx.is_some() {
+    let swarm_drawer_html = if has_live {
         r#"<div id="cb-swarm-drawer" class="cb-swarm-drawer" role="tabpanel" aria-label="Cook logs" hidden>
   <div id="cb-swarm-log-pane" class="cb-swarm-log-pane">
     <div id="cb-swarm-drawer-err" class="cb-swarm-drawer-err small t-err" role="alert" hidden></div>
@@ -2027,54 +1897,6 @@ pub fn render_graph_page(
 </div>"#
     } else {
         ""
-    };
-
-    let scope_thread_cls = if !is_workspace { " active" } else { "" };
-    let scope_all_cls = if is_workspace { " active" } else { "" };
-    let signoff_btn = if layout.signoff_count > 0 && !mode.is_static_export() {
-        format!(
-            r#"<button type="button" id="cb-signoff-btn" class="btn-warn" title="Open human sign-off queue (V)"><span class="st-dot warn" aria-hidden="true"></span><span>Sign-off ({})</span></button>"#,
-            layout.signoff_count
-        )
-    } else {
-        String::new()
-    };
-    let toolbar_sep = if !signoff_btn.is_empty() || !swarm_btn.is_empty() {
-        r#"<div class="vsep" aria-hidden="true"></div>"#
-    } else {
-        ""
-    };
-    let src_hud_btn = if layout.source_count > 0 {
-        let lbl = if layout.suspect_source_count > 0 {
-            format!(
-                r#"<span class="hk">S</span>ources ({} &middot; {} susp)"#,
-                layout.source_count, layout.suspect_source_count
-            )
-        } else {
-            format!(
-                r#"<span class="hk">S</span>ources ({})"#,
-                layout.source_count
-            )
-        };
-        format!(
-            r#"<button type="button" id="cb-sources-btn" class="cb-hud-btn" aria-pressed="false" title="Toggle Layer -1 library SRC excerpts (S, or hold Shift to peek)"><span class="hud-led" aria-hidden="true"></span><span>{lbl}</span></button>"#,
-        )
-    } else {
-        String::new()
-    };
-    let dead_hud_btn = if dead_end_count > 0 {
-        format!(
-            r#"<button type="button" id="cb-dead-btn" class="cb-hud-btn" aria-pressed="false" title="Toggle pruned dead-end approaches (D)"><span class="hud-led" aria-hidden="true"></span><span><span class="hk">D</span>ead ends ({dead_end_count})</span></button>"#,
-        )
-    } else {
-        String::new()
-    };
-    let extra_stats = {
-        let mut s = String::new();
-        if layout.signoff_count > 0 {
-            s.push_str(&format!(" &middot; {} sign-off", layout.signoff_count));
-        }
-        s
     };
     let insp_signoff_btn_html = if mode.is_static_export() {
         ""
@@ -2107,7 +1929,7 @@ pub fn render_graph_page(
     <div id="cb-modal-body" class="cb-modal-body"></div>
   </dialog>"#
     };
-    let ref_log_modal_html = if live_ctx.is_some() {
+    let ref_log_modal_html = if has_live {
         r##"<dialog id="cb-ref-log-modal" class="cb-modal cb-ref-log-modal" aria-labelledby="cb-ref-log-title">
     <div class="cb-modal-head">
       <div class="cb-ref-log-head-main">
@@ -2125,104 +1947,8 @@ pub fn render_graph_page(
         ""
     };
 
-    let empty_hint = if layout.card_count == 0 {
-        r#"<div class="cb-empty">No active cards in this view yet. Add a card from the Workbench or CLI (<code>autocrank new-card</code>).</div>"#
-    } else {
-        ""
-    };
-    let mut datalist_opts: String = layout
-        .nodes
-        .iter()
-        .filter(|n| n.node_kind == "card")
-        .map(|n| {
-            format!(
-                r#"<option value="{t} ({th}/{sl})"></option>"#,
-                t = escape_html(&n.title),
-                th = escape_html(&n.thread),
-                sl = escape_html(&n.slug),
-            )
-        })
-        .collect();
-    for d in &dead_ends_json {
-        if let (Some(t), Some(th), Some(sl)) = (
-            d.get("title").and_then(|v| v.as_str()),
-            d.get("thread").and_then(|v| v.as_str()),
-            d.get("slug").and_then(|v| v.as_str()),
-        ) {
-            datalist_opts.push_str(&format!(
-                r#"<option value="[DEAD] {t} ({th}/{sl})"></option>"#,
-                t = escape_html(t),
-                th = escape_html(th),
-                sl = escape_html(sl),
-            ));
-        }
-    }
-
-    let board_swarm_tag = if mode.is_read_only() {
-        ""
-    } else {
-        "\n<script src=\"/assets/js/board-swarm.js\" defer></script>"
-    };
-    let body_inner = format!(
-        r##"<div class="cb-shell">
-  <div class="cb-toolbar">
-    <div class="cb-toolbar-left">
-      <div class="seg" role="group" aria-label="Board scope">
-        <a href="/t/{slug_esc}/graph" class="seg-link{scope_thread_cls}">This thread</a>
-        <a href="/graph" class="seg-link{scope_all_cls}">All threads ({n_threads})</a>
-      </div>
-      <span class="small muted tabular cb-stats">{cc} cards &middot; {ec} deps &middot; {bc} with blockers &middot; {fc} on frontier{extra_stats}</span>
-    </div>
-    <div class="cb-toolbar-right">
-      <input type="search" id="cb-find" class="cb-find" list="cb-card-list" placeholder="Jump to card... (/)" aria-label="Jump to card" />
-      <datalist id="cb-card-list">{datalist_opts}</datalist>
-      {toolbar_sep}
-      {signoff_btn}
-      {swarm_btn}
-    </div>
-  </div>
-  <div id="cb-viewport" class="cb-viewport" data-show-sources="0" data-peek-sources="0" data-show-dead="0">
-    {empty_hint}
-    <div id="cb-stage" class="cb-stage" style="width:{stage_w:.1}px;height:{stage_h:.1}px">
-      {lanes_html}
-      <svg class="cb-svg" width="{stage_w:.1}" height="{stage_h:.1}" viewBox="0 0 {stage_w:.1} {stage_h:.1}" aria-hidden="true">
-        <defs>
-          <marker id="cb-arr-blocker" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
-            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-blocker" />
-          </marker>
-          <marker id="cb-arr-clean" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
-            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-clean" />
-          </marker>
-          <marker id="cb-arr-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
-            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-warn" />
-          </marker>
-          <marker id="cb-arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
-            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-muted" />
-          </marker>
-        </defs>
-        <g id="cb-static-edges" transform="translate({shift_x:.1} {shift_y:.1})">
-          {edges_svg}
-        </g>
-        <g id="cb-stack-edges"></g>
-      </svg>
-      <div id="cb-src-frames" class="cb-src-frames"></div>
-      <div class="cb-nodes">{nodes_html}</div>
-      <div id="cb-dead-layer" class="cb-dead-layer"></div>
-    </div>
-    <div id="cb-dead-unattached" class="cb-dead-unattached" hidden></div>
-    <div id="cb-canvas-hud" class="cb-canvas-hud" role="toolbar" aria-label="Canvas display controls">
-      <button type="button" id="cb-frontier-btn" class="cb-hud-btn" aria-pressed="false" title="Highlight &amp; frame unblocked next-step frontier (F, or hold Ctrl to peek)"><span class="hud-led" aria-hidden="true"></span><span><span class="hk">F</span>rontier ({fc})</span></button>
-      {src_hud_btn}
-      {dead_hud_btn}
-      <div class="vsep" style="height:14px" aria-hidden="true"></div>
-      <div class="cb-hud-zoom" role="group" aria-label="Zoom controls">
-        <button type="button" id="cb-zoom-out" title="Zoom out">&minus;</button>
-        <button type="button" id="cb-zoom-fit" title="Fit board to view (0)"><span id="cb-zoom-pct" class="mono">100%</span></button>
-        <button type="button" id="cb-zoom-in" title="Zoom in">+</button>
-      </div>
-    </div>
-  </div>
-  <div class="cb-footer-wrap">
+    format!(
+        r##"  <div class="cb-footer-wrap">
     {drawer_sash_html}
     <div id="cb-inspector" class="cb-inspector">
       {preview_btn_html}
@@ -2267,15 +1993,422 @@ pub fn render_graph_page(
   </div>
   {signoff_modal_html}
   {ref_log_modal_html}
-  {swarm_modal_html}
-</div>
-<script type="application/json" id="cb-board-data">{payload_json}</script>
-<script src="/assets/js/board.js" defer></script>{board_swarm_tag}"##,
+  {swarm_modal_html}"##
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal board toolbar and canvas HUD renderer"
+)]
+fn render_board_toolbar_and_hud(
+    ws: &Workspace,
+    slug_esc: &str,
+    is_workspace: bool,
+    mode: AccessMode,
+    layout: &crate::graph::DagLayout,
+    dead_ends_json: &[serde_json::Value],
+    has_cookable_cli: bool,
+    frontier_count_cookable: usize,
+    non_frontier_count_cookable: usize,
+    swarm_active_now: bool,
+) -> (String, String) {
+    let swarm_btn = if has_cookable_cli {
+        let (btn_cls, tb_mode, idle_lbl, title_txt) = if frontier_count_cookable > 0 {
+            (
+                r#" class="primary""#,
+                "frontier",
+                format!("Cook ({frontier_count_cookable})"),
+                "Cook frontier claims in parallel isolated git worktrees",
+            )
+        } else {
+            (
+                "",
+                "non-frontier",
+                format!("Cook ({non_frontier_count_cookable})"),
+                "Cook selected non-frontier claims in isolated git worktrees (upstream deps open)",
+            )
+        };
+        let (dis_attr, lbl) = if swarm_active_now {
+            (" disabled", "Cooking…".to_string())
+        } else {
+            ("", idle_lbl.clone())
+        };
+        format!(
+            r#"<button type="button" id="cb-swarm-btn"{btn_cls} data-toolbar-mode="{tb_mode}" data-idle-label="{idle}" title="{title_txt}"{dis}>{lbl}</button>"#,
+            idle = escape_html(&idle_lbl),
+            dis = dis_attr,
+            lbl = escape_html(&lbl),
+        )
+    } else {
+        String::new()
+    };
+
+    let scope_thread_cls = if !is_workspace { " active" } else { "" };
+    let scope_all_cls = if is_workspace { " active" } else { "" };
+    let signoff_btn = if layout.signoff_count > 0 && !mode.is_static_export() {
+        format!(
+            r#"<button type="button" id="cb-signoff-btn" class="btn-warn" title="Open human sign-off queue (V)"><span class="st-dot warn" aria-hidden="true"></span><span>Sign-off ({})</span></button>"#,
+            layout.signoff_count
+        )
+    } else {
+        String::new()
+    };
+    let toolbar_sep = if !signoff_btn.is_empty() || !swarm_btn.is_empty() {
+        r#"<div class="vsep" aria-hidden="true"></div>"#
+    } else {
+        ""
+    };
+    let extra_stats = if layout.signoff_count > 0 {
+        format!(" &middot; {} sign-off", layout.signoff_count)
+    } else {
+        String::new()
+    };
+    let datalist_opts = render_board_datalist_opts(layout, dead_ends_json);
+    let toolbar_html = format!(
+        r#"  <div class="cb-toolbar">
+    <div class="cb-toolbar-left">
+      <div class="seg" role="group" aria-label="Board scope">
+        <a href="/t/{slug_esc}/graph" class="seg-link{scope_thread_cls}">This thread</a>
+        <a href="/graph" class="seg-link{scope_all_cls}">All threads ({n_threads})</a>
+      </div>
+      <span class="small muted tabular cb-stats">{cc} cards &middot; {ec} deps &middot; {bc} with blockers &middot; {fc} on frontier{extra_stats}</span>
+    </div>
+    <div class="cb-toolbar-right">
+      <input type="search" id="cb-find" class="cb-find" list="cb-card-list" placeholder="Jump to card... (/)" aria-label="Jump to card" />
+      <datalist id="cb-card-list">{datalist_opts}</datalist>
+      {toolbar_sep}
+      {signoff_btn}
+      {swarm_btn}
+    </div>
+  </div>"#,
         n_threads = ws.threads.len(),
         cc = layout.card_count,
         ec = layout.edge_count,
         bc = layout.blocker_count,
         fc = layout.frontier_count,
+    );
+
+    let src_hud_btn = if layout.source_count > 0 {
+        let lbl = if layout.suspect_source_count > 0 {
+            format!(
+                r#"<span class="hk">S</span>ources ({} &middot; {} susp)"#,
+                layout.source_count, layout.suspect_source_count
+            )
+        } else {
+            format!(
+                r#"<span class="hk">S</span>ources ({})"#,
+                layout.source_count
+            )
+        };
+        format!(
+            r#"<button type="button" id="cb-sources-btn" class="cb-hud-btn" aria-pressed="false" title="Toggle Layer -1 library SRC excerpts (S, or hold Shift to peek)"><span class="hud-led" aria-hidden="true"></span><span>{lbl}</span></button>"#,
+        )
+    } else {
+        String::new()
+    };
+    let dead_hud_btn = if !dead_ends_json.is_empty() {
+        format!(
+            r#"<button type="button" id="cb-dead-btn" class="cb-hud-btn" aria-pressed="false" title="Toggle pruned dead-end approaches (D)"><span class="hud-led" aria-hidden="true"></span><span><span class="hk">D</span>ead ends ({})</span></button>"#,
+            dead_ends_json.len(),
+        )
+    } else {
+        String::new()
+    };
+    let hud_html = format!(
+        r#"    <div id="cb-canvas-hud" class="cb-canvas-hud" role="toolbar" aria-label="Canvas display controls">
+      <button type="button" id="cb-frontier-btn" class="cb-hud-btn" aria-pressed="false" title="Highlight &amp; frame unblocked next-step frontier (F, or hold Ctrl to peek)"><span class="hud-led" aria-hidden="true"></span><span><span class="hk">F</span>rontier ({fc})</span></button>
+      {src_hud_btn}
+      {dead_hud_btn}
+      <div class="vsep" style="height:14px" aria-hidden="true"></div>
+      <div class="cb-hud-zoom" role="group" aria-label="Zoom controls">
+        <button type="button" id="cb-zoom-out" title="Zoom out">&minus;</button>
+        <button type="button" id="cb-zoom-fit" title="Fit board to view (0)"><span id="cb-zoom-pct" class="mono">100%</span></button>
+        <button type="button" id="cb-zoom-in" title="Zoom in">+</button>
+      </div>
+    </div>"#,
+        fc = layout.frontier_count,
+    );
+
+    (toolbar_html, hud_html)
+}
+
+/// Optional live controls passed to the Crank Board in local-edit mode.
+pub struct GraphLiveControls<'a> {
+    pub drivers: &'a DriversFile,
+    pub active_referees: &'a BTreeMap<String, String>,
+    pub active_details: &'a BTreeMap<String, crate::web::state::ActiveJobInfo>,
+    pub swarm_snapshot: Option<&'a crate::swarm::SwarmRunSnapshot>,
+}
+
+/// Deterministic "Crank Board" layered topological DAG audit view (`/t/{thread}/graph` and `/graph`).
+pub fn render_graph_page(
+    ws: &Workspace,
+    active_thread: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    scope: GraphScope<'_>,
+    live: Option<GraphLiveControls<'_>>,
+    chrome: PageChrome<'_>,
+) -> String {
+    let mode = chrome.mode;
+    let csrf_token = chrome.csrf_token;
+    let layout = build_dag_layout(ws, ws_eval, scope);
+    let slug_esc = escape_html(&active_thread.slug);
+    let is_workspace = matches!(scope, GraphScope::Workspace);
+    let live_ctx = if mode.is_read_only() { None } else { live };
+    let runnable = live_ctx
+        .as_ref()
+        .map(|ctx| runnable_drivers(ctx.drivers))
+        .unwrap_or_default();
+    let eff_settings = if !mode.is_static_export() {
+        Some(crate::settings::load_effective_settings(ws))
+    } else {
+        None
+    };
+    let default_ref_driver = eff_settings
+        .as_ref()
+        .and_then(|s| s.default_referee_driver.clone());
+    let active_refs = live_ctx.as_ref().map(|ctx| ctx.active_referees);
+    let active_details = live_ctx.as_ref().map(|ctx| ctx.active_details);
+    let show_full_slugs = eff_settings
+        .as_ref()
+        .is_some_and(|s| s.show_full_model_slugs);
+    let board_group_sources = eff_settings
+        .as_ref()
+        .map(|s| s.board_group_sources)
+        .unwrap_or(true);
+    let board_preview_default_open = !mode.is_static_export()
+        && eff_settings
+            .as_ref()
+            .map(|s| s.board_preview_default_open)
+            .unwrap_or(true);
+    let cli_dev_drivers: Vec<(&str, &DriverConfig)> = runnable
+        .iter()
+        .copied()
+        .filter(|(_, cfg)| matches!(cfg, DriverConfig::Cli { .. }))
+        .collect();
+
+    // Compute positive stage coordinate shift so Layer -1 sources & top cycle arcs never clip.
+    let mut all_min_x = layout.min_x;
+    let mut all_min_y = layout.min_y;
+    let mut all_max_x = layout.max_x;
+    let mut all_max_y = layout.max_y;
+    for n in &layout.nodes {
+        all_min_x = all_min_x.min(n.x);
+        all_min_y = all_min_y.min(n.y);
+        all_max_x = all_max_x.max(n.x + n.w);
+        all_max_y = all_max_y.max(n.y + n.h);
+    }
+    let shift_x = -all_min_x + 72.0;
+    let shift_y = -all_min_y + 92.0;
+    let stage_w = (all_max_x - all_min_x + 144.0).max(800.0);
+    let stage_h = (all_max_y - all_min_y + 184.0).max(460.0);
+
+    let (lanes_html, edges_svg) = render_board_lanes_and_edges(&layout, shift_x, shift_y);
+    let BoardNodesRender {
+        nodes_html,
+        mut meta_map,
+        mut frontier_claims,
+        mut non_frontier_claims,
+    } = render_board_nodes_and_meta(
+        ws,
+        active_thread,
+        ws_eval,
+        &layout,
+        shift_x,
+        shift_y,
+        is_workspace,
+        mode,
+        active_refs,
+        active_details,
+        show_full_slugs,
+    );
+    let card_ancestors = compute_card_ancestors(ws);
+    let dead_ends_json = collect_board_dead_ends(ws, ws_eval, scope, mode, &mut meta_map);
+
+    let empty_refs: BTreeMap<String, String> = BTreeMap::new();
+    let initial_ref_details: BTreeMap<String, serde_json::Value> = active_details
+        .map(|m| {
+            m.iter()
+                .map(|(k, info)| {
+                    (
+                        k.clone(),
+                        serde_json::json!({
+                            "job_id": info.job_id,
+                            "stage_code": info.stage_code,
+                            "label": crate::settings::format_model_label(&info.model_raw, show_full_slugs),
+                            "full_label": info.model_raw,
+                            "started_ms": info.started_ms,
+                        }),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let signoff_scope_url = if is_workspace {
+        "/signoff-modal".to_string()
+    } else {
+        format!("/t/{slug_esc}/signoff-modal")
+    };
+    let source_edges_json: Vec<serde_json::Value> = layout
+        .edges
+        .iter()
+        .filter(|e| e.is_source)
+        .map(|e| {
+            serde_json::json!({
+                "from": e.from,
+                "to": e.to,
+                "severity": e.severity.css_class(),
+                "isSuspect": e.is_suspect_source,
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "nodes": meta_map,
+        "deadEnds": dead_ends_json,
+        "sourceEdges": source_edges_json,
+        "shiftX": shift_x,
+        "shiftY": shift_y,
+        "liveRef": live_ctx.is_some(),
+        "staticExport": mode.is_static_export(),
+        "hasRunnableDriver": !runnable.is_empty(),
+        "hasCliDevDriver": !cli_dev_drivers.is_empty(),
+        "isWorkspace": is_workspace,
+        "activeThread": active_thread.slug,
+        "cardAncestors": card_ancestors,
+        "frontierCount": frontier_claims.len(),
+        "nonFrontierCount": non_frontier_claims.len(),
+        "showFullModelSlugs": show_full_slugs,
+        "boardGroupSources": board_group_sources,
+        "boardPreviewDefaultOpen": board_preview_default_open,
+        "activeReferees": active_refs.unwrap_or(&empty_refs),
+        "activeRefDetails": initial_ref_details,
+        "swarmRun": live_ctx.as_ref().and_then(|ctx| ctx.swarm_snapshot),
+        "csrf": if live_ctx.is_some() { csrf_token } else { "" },
+        "signoffScopeUrl": signoff_scope_url,
+        "cardBounds": {
+            "minX": layout.min_x + shift_x,
+            "minY": layout.min_y + shift_y,
+            "maxX": layout.max_x + shift_x,
+            "maxY": layout.max_y + shift_y,
+        },
+        "allBounds": {
+            "minX": 72.0,
+            "minY": 92.0,
+            "maxX": stage_w - 72.0,
+            "maxY": stage_h - 92.0,
+        }
+    });
+    let payload_json = crate::web::state::json_for_script(&payload);
+
+    frontier_claims.sort_by(|(a, _), (b, _)| {
+        a.frontier_rank
+            .unwrap_or(usize::MAX)
+            .cmp(&b.frontier_rank.unwrap_or(usize::MAX))
+            .then_with(|| {
+                a.effective_priority
+                    .rank()
+                    .cmp(&b.effective_priority.rank())
+            })
+            .then_with(|| a.thread.cmp(&b.thread))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    non_frontier_claims.sort_by(|(a, _, _), (b, _, _)| {
+        a.effective_priority
+            .rank()
+            .cmp(&b.effective_priority.rank())
+            .then_with(|| a.thread.cmp(&b.thread))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+
+    let total_cookable = frontier_claims.len() + non_frontier_claims.len();
+    let has_cookable_cli = live_ctx.is_some() && !cli_dev_drivers.is_empty() && total_cookable > 0;
+    let swarm_active_now = live_ctx
+        .as_ref()
+        .and_then(|ctx| ctx.swarm_snapshot)
+        .is_some_and(|s| s.active);
+    let (toolbar_html, hud_html) = render_board_toolbar_and_hud(
+        ws,
+        &slug_esc,
+        is_workspace,
+        mode,
+        &layout,
+        &dead_ends_json,
+        has_cookable_cli,
+        frontier_claims.len(),
+        non_frontier_claims.len(),
+        swarm_active_now,
+    );
+
+    let swarm_modal_html = if has_cookable_cli {
+        render_board_swarm_modal(
+            &frontier_claims,
+            &non_frontier_claims,
+            &cli_dev_drivers,
+            &runnable,
+            eff_settings.as_ref(),
+        )
+    } else {
+        String::new()
+    };
+    let footer_and_modals_html = render_board_footer_and_modals(
+        live_ctx.is_some(),
+        mode,
+        &runnable,
+        default_ref_driver.as_deref(),
+        has_cookable_cli,
+        &swarm_modal_html,
+    );
+
+    let empty_hint = if layout.card_count == 0 {
+        r#"<div class="cb-empty">No active cards in this view yet. Add a card from the Workbench or CLI (<code>autocrank new-card</code>).</div>"#
+    } else {
+        ""
+    };
+    let board_swarm_tag = if mode.is_read_only() {
+        ""
+    } else {
+        "\n<script src=\"/assets/js/board-swarm.js\" defer></script>"
+    };
+    let body_inner = format!(
+        r##"<div class="cb-shell">
+{toolbar_html}
+  <div id="cb-viewport" class="cb-viewport" data-show-sources="0" data-peek-sources="0" data-show-dead="0">
+    {empty_hint}
+    <div id="cb-stage" class="cb-stage" style="width:{stage_w:.1}px;height:{stage_h:.1}px">
+      {lanes_html}
+      <svg class="cb-svg" width="{stage_w:.1}" height="{stage_h:.1}" viewBox="0 0 {stage_w:.1} {stage_h:.1}" aria-hidden="true">
+        <defs>
+          <marker id="cb-arr-blocker" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-blocker" />
+          </marker>
+          <marker id="cb-arr-clean" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-clean" />
+          </marker>
+          <marker id="cb-arr-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-warn" />
+          </marker>
+          <marker id="cb-arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+            <path d="M 0 1.8 L 9 5 L 0 8.2 z" class="cb-arr-muted" />
+          </marker>
+        </defs>
+        <g id="cb-static-edges" transform="translate({shift_x:.1} {shift_y:.1})">
+          {edges_svg}
+        </g>
+        <g id="cb-stack-edges"></g>
+      </svg>
+      <div id="cb-src-frames" class="cb-src-frames"></div>
+      <div class="cb-nodes">{nodes_html}</div>
+      <div id="cb-dead-layer" class="cb-dead-layer"></div>
+    </div>
+    <div id="cb-dead-unattached" class="cb-dead-unattached" hidden></div>
+{hud_html}
+  </div>
+{footer_and_modals_html}
+</div>
+<script type="application/json" id="cb-board-data">{payload_json}</script>
+<script src="/assets/js/board.js" defer></script>{board_swarm_tag}"##,
     );
 
     let title = if is_workspace {

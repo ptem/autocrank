@@ -7,11 +7,12 @@ use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::library::parse_source_ref;
 use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::merkle::{
-    CardKey, WorkspaceEvaluation, current_check_file_hashes, is_check_receipt_current_for_state,
-    parse_card_ref, sha256_bytes,
+    CardKey, ThreadEvaluation, WorkspaceEvaluation, current_check_file_hashes,
+    is_check_receipt_current_for_state, parse_card_ref, sha256_bytes,
 };
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
+use crate::settings::EffectiveSettings;
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +23,161 @@ pub struct ClaimPanes {
     pub card_id: String,
     pub center_html: String,
     pub right_html: String,
+}
+
+struct ClaimPaneCtx<'a> {
+    ws: &'a Workspace,
+    td: &'a ThreadData,
+    ws_eval: &'a WorkspaceEvaluation,
+    eval: &'a ThreadEvaluation,
+    drivers: &'a DriversFile,
+    cid_raw: &'a str,
+    doc: &'a ClaimDoc,
+    st: &'a DerivedClaimState,
+    ev: Option<&'a EvidenceFile>,
+    slug: String,
+    cid: String,
+    mode: AccessMode,
+    csrf_esc: String,
+    effective_settings: Option<EffectiveSettings>,
+    effective_ref_driver: Option<String>,
+    runnable: Vec<(&'a str, &'a DriverConfig)>,
+}
+
+impl<'a> ClaimPaneCtx<'a> {
+    fn new(
+        ws: &'a Workspace,
+        td: &'a ThreadData,
+        ws_eval: &'a WorkspaceEvaluation,
+        drivers: &'a DriversFile,
+        cid_raw: &'a str,
+        mode: AccessMode,
+        csrf_token: &'a str,
+    ) -> Self {
+        let eval = &ws_eval.threads[&td.slug];
+        let doc = &td.claims[cid_raw];
+        let st = &eval.states[cid_raw];
+        let ev = td.evidence.get(cid_raw);
+        let effective_settings = if mode.is_read_only() {
+            None
+        } else {
+            Some(crate::settings::load_effective_settings(ws))
+        };
+        let effective_ref_driver = effective_settings.as_ref().map_or_else(
+            || ws.config.default_referee_driver.clone(),
+            |s| s.default_referee_driver.clone(),
+        );
+        let runnable = if mode.is_read_only() {
+            Vec::new()
+        } else {
+            runnable_drivers(drivers)
+        };
+        Self {
+            ws,
+            td,
+            ws_eval,
+            eval,
+            drivers,
+            cid_raw,
+            doc,
+            st,
+            ev,
+            slug: escape_html(&td.slug),
+            cid: escape_html(cid_raw),
+            mode,
+            csrf_esc: escape_html(csrf_token),
+            effective_settings,
+            effective_ref_driver,
+            runnable,
+        }
+    }
+
+    fn ref_rec(&self) -> Option<&'a RefereeRecord> {
+        self.ev.and_then(|e| e.referee.as_ref())
+    }
+
+    fn lib_thread_query(&self) -> String {
+        if self.mode.is_static_export() {
+            String::new()
+        } else {
+            format!("?t={}", self.slug)
+        }
+    }
+
+    fn unlink_form(&self, field: &str, val: &str, kind_lbl: &str, display_lbl: &str) -> String {
+        if self.mode.is_read_only() {
+            return String::new();
+        }
+        format!(
+            r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="unlink-form rr-inline-form" data-unlink-kind="{kind}" data-unlink-label="{disp}">
+  <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="field" value="{field}" />
+  <input type="hidden" name="value" value="{v}" />
+  <input type="hidden" name="op" value="remove" />
+  <button type="submit" class="btn-unlink">Unlink</button>
+</form>"#,
+            slug = self.slug,
+            cid = self.cid,
+            csrf_esc = self.csrf_esc,
+            kind = escape_html(kind_lbl),
+            disp = escape_html(display_lbl),
+            v = escape_html(val),
+        )
+    }
+
+    fn dead_end_capture_form(
+        &self,
+        check_id: &str,
+        exit_code: i32,
+        stmt_tag: &str,
+        output_opt: Option<&str>,
+        axioms_opt: Option<&[String]>,
+    ) -> String {
+        if self.mode.is_read_only() || self.doc.frontmatter.kind == CardKind::DeadEnd {
+            return String::new();
+        }
+        let default_title = format!("Counterexample from {check_id}");
+        let approach = format!("Tested statement ({stmt_tag}) with bound check `{check_id}`.");
+        let obstruction = match output_opt {
+            Some(txt) if !txt.trim().is_empty() => format!(
+                "Check `{check_id}` failed (exit {exit_code}).\n\n{}",
+                fence_markdown_block("text", txt)
+            ),
+            _ => match axioms_opt {
+                Some(ax) if !ax.is_empty() => format!(
+                    "Check `{check_id}` failed (exit {exit_code}; axioms: `{}`).",
+                    ax.join(", ")
+                ),
+                _ => format!(
+                    "Check `{check_id}` failed (exit {exit_code}; no stdout/stderr captured)."
+                ),
+            },
+        };
+        format!(
+            r#"<form method="post" action="/t/{slug}/cards/new-dead-end" class="rr-cx-capture">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="source_card" value="{cid}" />
+  <input type="hidden" name="relation" value="target" />
+  <input type="hidden" name="approach" value="{approach}" />
+  <input type="hidden" name="obstruction" value="{obstruction}" />
+  <input type="text" name="title" value="{default_title}" aria-label="Dead-end title" required />
+  <button type="submit">Log dead end</button>
+</form>"#,
+            slug = self.slug,
+            cid = self.cid,
+            csrf = self.csrf_esc,
+            approach = escape_html(&approach),
+            obstruction = escape_html(&obstruction),
+            default_title = escape_html(&default_title),
+        )
+    }
+}
+
+struct LeanPaneRender {
+    html: String,
+    has_pane: bool,
+    file_idx_by_canon: BTreeMap<std::path::PathBuf, usize>,
+    target_line_by_check: BTreeMap<String, usize>,
 }
 
 fn render_lock_statement_forms(
@@ -78,35 +234,17 @@ fn render_lock_statement_forms(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal workbench section helper unifying LocalEdit, ReadOnly, and StaticExport fidelity UI"
-)]
-fn render_fidelity_section(
-    ws: &Workspace,
-    td: &ThreadData,
-    doc: &ClaimDoc,
-    cid_raw: &str,
-    slug: &str,
-    cid: &str,
-    st: &DerivedClaimState,
-    ev: Option<&EvidenceFile>,
-    runnable: &[(&str, &DriverConfig)],
-    effective_ref_driver: Option<&str>,
-    fid_prompt_url: &str,
-    mode: AccessMode,
-    csrf_token: &str,
-) -> String {
-    if doc.frontmatter.kind == CardKind::DeadEnd {
+fn render_fidelity_section(ctx: &ClaimPaneCtx<'_>, fid_prompt_url: &str) -> String {
+    if ctx.doc.frontmatter.kind == CardKind::DeadEnd {
         return String::new();
     }
-    let latest_fid = ev.and_then(|e| {
+    let latest_fid = ctx.ev.and_then(|e| {
         e.statement_history
             .iter()
             .rev()
             .find(|h| {
                 h.action == StatementAction::FidelityCheck
-                    && h.to_statement_hash == st.statement_hash
+                    && h.to_statement_hash == ctx.st.statement_hash
             })
             .or_else(|| {
                 e.statement_history
@@ -115,14 +253,14 @@ fn render_fidelity_section(
                     .find(|h| h.action == StatementAction::FidelityCheck)
             })
     });
-    let is_cur = latest_fid.is_some_and(|h| h.to_statement_hash == st.statement_hash);
+    let is_cur = latest_fid.is_some_and(|h| h.to_statement_hash == ctx.st.statement_hash);
     let fid_tone_cls = |verdict: &str| match verdict.trim().to_ascii_lowercase().as_str() {
         "equivalent" => "muted",
         "stronger" | "abstain" => "t-warn",
         _ => "t-err",
     };
 
-    if mode.is_static_export() {
+    if ctx.mode.is_static_export() {
         let Some(h) = latest_fid else {
             return String::new();
         };
@@ -171,9 +309,9 @@ fn render_fidelity_section(
         .unwrap_or_default();
 
     let auto_baseline = crate::referee::resolve_fidelity_baseline(
-        ws,
-        &td.slug,
-        cid_raw,
+        ctx.ws,
+        &ctx.td.slug,
+        ctx.cid_raw,
         &crate::referee::FidelityTarget::Auto,
         15,
     )
@@ -199,13 +337,13 @@ fn render_fidelity_section(
     let has_auto_attr = if has_auto { "1" } else { "0" };
     let init_dis = if has_auto { "" } else { " disabled" };
     let init_hint_hidden = if has_auto { " hidden" } else { "" };
-    let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
+    let excerpt_opt = if ctx.doc.frontmatter.audited_excerpt.is_some() {
         r#"<option value="excerpt">Audited excerpt</option>"#
     } else {
         ""
     };
 
-    if mode.is_read_only() {
+    if ctx.mode.is_read_only() {
         let init_hint_txt = if has_auto {
             ""
         } else {
@@ -233,8 +371,11 @@ fn render_fidelity_section(
         } else {
             "No prior statement edit or audited excerpt to compare yet. Edit the statement or select Specific git ref."
         };
-        let fid_form_inner = if !runnable.is_empty() {
-            let f_opts = render_driver_options(runnable, effective_ref_driver.unwrap_or(""));
+        let fid_form_inner = if !ctx.runnable.is_empty() {
+            let f_opts = render_driver_options(
+                &ctx.runnable,
+                ctx.effective_ref_driver.as_deref().unwrap_or(""),
+            );
             format!(
                 r#"<form method="post" action="/t/{slug}/c/{cid}/run-fidelity" class="form-stack">
     <input type="hidden" name="csrf" value="{csrf}" />
@@ -247,7 +388,9 @@ fn render_fidelity_section(
     <select name="driver" aria-label="Fidelity driver">{f_opts}</select>
     <button id="wb-fid-run" type="submit"{init_dis}>Run fidelity check</button>
   </form>"#,
-                csrf = escape_html(csrf_token),
+                slug = ctx.slug,
+                cid = ctx.cid,
+                csrf = ctx.csrf_esc,
             )
         } else {
             format!(
@@ -275,42 +418,483 @@ fn render_fidelity_section(
     }
 }
 
-/// Renders only the inner HTML for `#wb-center` and `#wb-right` so full SSR and
-/// in-place partial card swaps share one single rendering path.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "workbench SSR pane renderer; consolidate into view context struct in P2-21"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy view monolith; split into pane builders and assets/js in P2-21"
-)]
-pub fn render_claim_panes(
-    ws: &Workspace,
-    td: &ThreadData,
-    ws_eval: &WorkspaceEvaluation,
-    drivers: &DriversFile,
-    cid_raw: &str,
+fn render_pdf_drawer(ctx: &ClaimPaneCtx<'_>) -> String {
+    let pf_phys: Option<&str> = ctx
+        .doc
+        .frontmatter
+        .proof_file
+        .as_deref()
+        .map(|pf| crate::proof_file::proof_file_path_str(Some(&ctx.td.dir), pf));
+    let tex_source: Option<String> = pf_phys
+        .filter(|pf| {
+            std::path::Path::new(pf)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("typ"))
+        })
+        .map(str::to_string);
+    let pdf_rel: Option<String> = ctx.doc.frontmatter.pdf_file.clone().or_else(|| {
+        tex_source.as_deref().map(|ts| {
+            std::path::Path::new(ts)
+                .with_extension("pdf")
+                .to_string_lossy()
+                .to_string()
+        })
+    });
+    let Some(prel) = pdf_rel else {
+        return String::new();
+    };
+    let pdf_exists = {
+        let clean = prel.trim_start_matches('/');
+        crate::workspace::safe_join(&ctx.td.dir, clean)
+            .ok()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                crate::workspace::safe_join(&ctx.ws.root, clean)
+                    .ok()
+                    .filter(|p| p.is_file())
+            })
+            .is_some()
+    };
+    let prel_esc = escape_html(&prel);
+    let slug = &ctx.slug;
+    let compile_btn = if !ctx.mode.is_read_only() {
+        if let Some(ref ts) = tex_source {
+            let vals_json =
+                serde_json::to_string(&serde_json::json!({ "source": ts })).unwrap_or_default();
+            let vals_esc = escape_html(&vals_json);
+            format!(
+                r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#pdf-compile-msg" hx-disabled-elt="this" data-compile-pdf-btn="1">Compile TeX / Typst</button>"##
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    if !pdf_exists && compile_btn.is_empty() {
+        return String::new();
+    }
+    let raw_link = if pdf_exists {
+        format!(
+            r#"<a class="btn" href="/t/{slug}/pdf/{prel_esc}" target="_blank" data-pdf-raw-link="1">Open raw PDF</a>"#
+        )
+    } else {
+        format!(
+            r#"<a class="btn" href="/t/{slug}/pdf/{prel_esc}" target="_blank" data-pdf-raw-link="1" hidden>Open raw PDF</a>"#
+        )
+    };
+    let pdf_body = if pdf_exists {
+        format!(
+            r#"<iframe class="pdf-frame" data-pdf-deferred="1" data-pdf-src="/t/{slug}/pdf/{prel_esc}#navpanes=0&amp;pagemode=none" title="PDF preview"></iframe>"#
+        )
+    } else {
+        format!(
+            r#"<div class="pdf-drawer-empty small muted" style="padding:14px 16px">No compiled PDF yet. Click <strong>Compile TeX / Typst</strong> to build <code>{prel_esc}</code>.</div>"#
+        )
+    };
+    format!(
+        r#"<details class="pdf-drawer">
+  <summary class="col-bar" style="cursor:pointer">
+    <span>PDF preview: <code>{prel_esc}</code></span>
+    <span>Expand in browser</span>
+  </summary>
+  <div style="padding:8px 16px;display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--border)">
+    {compile_btn}
+    {raw_link}
+    <span id="pdf-compile-msg" class="small muted"></span>
+  </div>
+  {pdf_body}
+</details>"#
+    )
+}
+
+fn render_head_flag_meta(st: &DerivedClaimState) -> String {
+    if st.taint_entries.is_empty() {
+        return String::new();
+    }
+    let mut suspect_n = 0usize;
+    let mut broken_n = 0usize;
+    let mut gap_n = 0usize;
+    let mut formal_n = 0usize;
+    let mut upstream_n = 0usize;
+    let mut signoff_n = 0usize;
+    let mut caveat_n = 0usize;
+    for te in &st.taint_entries {
+        match te.category {
+            TaintCategory::SuspectSource => suspect_n += 1,
+            TaintCategory::HumanSignoff => signoff_n += 1,
+            TaintCategory::Caveat => caveat_n += 1,
+            TaintCategory::Structural => {
+                if !te.direct {
+                    upstream_n += 1;
+                } else {
+                    match te.kind {
+                        TaintKind::OpenRefereeGap => gap_n += 1,
+                        TaintKind::MissingFormalCheck => formal_n += 1,
+                        TaintKind::BrokenProofFile
+                        | TaintKind::BrokenReference
+                        | TaintKind::DeadDep
+                        | TaintKind::DuplicateCheckId
+                        | TaintKind::CorruptEvidence => broken_n += 1,
+                        TaintKind::StatementLockBroken
+                        | TaintKind::DependencyCycle
+                        | TaintKind::FormalCheckModified
+                        | TaintKind::AbstainSignoffNoteRequired => {}
+                        _ => upstream_n += 1,
+                    }
+                }
+            }
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if suspect_n > 0 {
+        parts.push(format!("{suspect_n} suspect"));
+    }
+    if broken_n > 0 {
+        parts.push(if broken_n == 1 {
+            "1 broken ref".to_string()
+        } else {
+            format!("{broken_n} broken refs")
+        });
+    }
+    if gap_n > 0 {
+        parts.push(format!("{gap_n} open gap"));
+    }
+    if formal_n > 0 {
+        parts.push("missing Lean".to_string());
+    }
+    if upstream_n > 0 {
+        parts.push(format!("{upstream_n} upstream"));
+    }
+    if signoff_n > 0 {
+        parts.push(format!("{signoff_n} sign-off"));
+    }
+    if caveat_n > 0 {
+        parts.push(if caveat_n == 1 {
+            "1 source caveat".to_string()
+        } else {
+            format!("{caveat_n} source caveats")
+        });
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    let tone_cls = if suspect_n > 0 || broken_n > 0 || gap_n > 0 {
+        "t-err"
+    } else {
+        "t-warn"
+    };
+    format!(
+        r#"<span class="meta-sep">|</span><span class="mono {tone_cls}">{}</span>"#,
+        escape_html(&parts.join(" · "))
+    )
+}
+
+fn render_lean_imports_bar(
+    ctx: &ClaimPaneCtx<'_>,
+    decl_index: &crate::lean::LeanDeclIndex,
+    advisories: &[crate::lean::LeanAdvisory],
+    idx: usize,
+    abs_path: &std::path::Path,
+    mod_opt: Option<&str>,
+) -> String {
+    let closure =
+        crate::lean::resolve_local_lean_imports(&ctx.ws.root, &ctx.td.dir, abs_path, mod_opt);
+    let show_advisories = idx == 0 && !advisories.is_empty();
+    if closure.imports.is_empty() && !show_advisories {
+        return String::new();
+    }
+    let mut list_items = String::new();
+    for imp_rel in closure.imports.keys() {
+        let owners_html = decl_index
+            .by_file
+            .get(imp_rel)
+            .map(|rows| {
+                let mut seen_cards: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut links = Vec::new();
+                for (_, owner) in rows {
+                    if seen_cards.insert((owner.thread.clone(), owner.card_id.clone())) {
+                        links.push(format!(
+                            r#"<a href="/t/{ot}/c/{oc}">{ot}/{oc}</a>"#,
+                            ot = escape_html(&owner.thread),
+                            oc = escape_html(&owner.card_id),
+                        ));
+                    }
+                }
+                if links.is_empty() {
+                    String::new()
+                } else {
+                    format!(" &rarr; {}", links.join(", "))
+                }
+            })
+            .unwrap_or_default();
+        list_items.push_str(&format!(
+            r#"<li><code>{}</code>{owners_html}</li>"#,
+            escape_html(imp_rel)
+        ));
+    }
+    if closure.truncated {
+        list_items.push_str(r#"<li class="t-warn">Import scan reached 256-file cap.</li>"#);
+    }
+    if show_advisories {
+        for adv in advisories {
+            list_items.push_str(&format!(
+                r#"<li class="t-warn"><strong>{}</strong>: {}</li>"#,
+                escape_html(adv.code),
+                escape_html(&adv.message),
+            ));
+        }
+    }
+    let mut sum_parts = Vec::new();
+    if !closure.imports.is_empty() {
+        sum_parts.push(format!("Local imports ({})", closure.imports.len()));
+    }
+    if show_advisories {
+        sum_parts.push(format!("{} advisory", advisories.len()));
+    }
+    format!(
+        r#"<details class="lean-imports-bar"><summary>{}</summary><ul class="lean-imports-list">{list_items}</ul></details>"#,
+        sum_parts.join(" &middot; ")
+    )
+}
+
+fn render_lean_column(ctx: &ClaimPaneCtx<'_>) -> LeanPaneRender {
+    let bound_lean_files = crate::lean::card_bound_lean_files(ctx.ws, &ctx.td.slug, ctx.cid_raw);
+    let mut file_idx_by_canon: BTreeMap<std::path::PathBuf, usize> = BTreeMap::new();
+    let mut target_line_by_check: BTreeMap<String, usize> = BTreeMap::new();
+    if bound_lean_files.is_empty() {
+        return LeanPaneRender {
+            html: String::new(),
+            has_pane: false,
+            file_idx_by_canon,
+            target_line_by_check,
+        };
+    }
+
+    const MAX_LEAN_VIEW_BYTES: usize = 256 * 1024;
+    let decl_index = crate::lean::LeanDeclIndex::build(ctx.ws);
+    let advisories =
+        crate::lean::collect_card_lean_advisories(ctx.ws, &decl_index, &ctx.td.slug, ctx.cid_raw);
+    let mut file_opts = String::new();
+    let mut panels_html = String::new();
+    let mut any_target_line = false;
+
+    for (idx, (rel_path, abs_path, mod_opt)) in bound_lean_files.iter().enumerate() {
+        let canon_key = abs_path.canonicalize().unwrap_or_else(|_| abs_path.clone());
+        file_idx_by_canon.insert(canon_key.clone(), idx);
+        file_opts.push_str(&format!(
+            r#"<option value="{idx}">{p}</option>"#,
+            p = escape_html(rel_path)
+        ));
+
+        let raw_opt = std::fs::read_to_string(abs_path).ok();
+        let decls = raw_opt
+            .as_deref()
+            .map(crate::lean::extract_lean_declarations)
+            .unwrap_or_default();
+
+        let mut file_targets: Vec<(String, Option<usize>)> = Vec::new();
+        let mut seen_t: BTreeSet<String> = BTreeSet::new();
+        let mut matching_checks: Vec<&CheckSpec> = Vec::new();
+        for ch in &ctx.doc.frontmatter.checks {
+            if ch.kind == CheckKind::FormalProof
+                && let Ok(p) = crate::workspace::safe_join(&ctx.td.dir, &ch.path)
+                && p.canonicalize().unwrap_or(p) == canon_key
+            {
+                matching_checks.push(ch);
+                if let Some(ref t) = ch.target {
+                    let ln = crate::lean::find_decl_line(&decls, t);
+                    if let Some(l) = ln {
+                        target_line_by_check.insert(ch.id.clone(), l);
+                    }
+                    if seen_t.insert(t.clone()) {
+                        file_targets.push((t.clone(), ln));
+                    }
+                }
+            }
+        }
+        let is_primary_lean_file = ctx
+            .doc
+            .frontmatter
+            .lean_file
+            .as_deref()
+            .and_then(|lf| crate::workspace::safe_join(&ctx.td.dir, lf).ok())
+            .is_some_and(|p| p.canonicalize().unwrap_or(p) == canon_key)
+            || idx == 0;
+        if is_primary_lean_file {
+            for ld in &ctx.doc.frontmatter.lean_decls {
+                if seen_t.insert(ld.clone()) {
+                    let ln = crate::lean::find_decl_line(&decls, ld);
+                    file_targets.push((ld.clone(), ln));
+                }
+            }
+        }
+
+        let target_lines: BTreeSet<usize> = file_targets.iter().filter_map(|(_, l)| *l).collect();
+        let first_target_line = file_targets.iter().find_map(|(_, l)| *l).unwrap_or(0);
+        if first_target_line > 0 {
+            any_target_line = true;
+        }
+
+        let mut meta_parts: Vec<String> = Vec::new();
+        for (t_name, ln_opt) in &file_targets {
+            if let Some(ln) = ln_opt {
+                meta_parts.push(format!(
+                    r#"<button type="button" class="btn-link" onclick="jumpToLeanLine({idx}, {ln})"><code>{t}</code> (L{ln})</button>"#,
+                    t = escape_html(t_name),
+                ));
+            } else {
+                meta_parts.push(format!(r#"<code>{}</code>"#, escape_html(t_name)));
+            }
+        }
+        for ch in &matching_checks {
+            let rec = ctx.ev.and_then(|e| e.checks.get(&ch.id));
+            let (cls, lbl) = match rec {
+                None => ("muted", "Unrun"),
+                Some(r) if !is_check_receipt_current_for_state(ctx.td, ch, r, ctx.st) => (
+                    "warning",
+                    if r.passed {
+                        "Stale (pass)"
+                    } else {
+                        "Stale (fail)"
+                    },
+                ),
+                Some(r) if r.passed => ("success", "PASS"),
+                Some(_) => ("error", "FAIL"),
+            };
+            let ax_tag = rec
+                .and_then(|r| r.lean_axioms.as_ref())
+                .map(|ax| {
+                    let non_std = ax.iter().any(|a| {
+                        !matches!(a.as_str(), "propext" | "Classical.choice" | "Quot.sound")
+                    });
+                    if non_std {
+                        format!(
+                            r#" · <span class="t-err">axioms: {}</span>"#,
+                            escape_html(&ax.join(", "))
+                        )
+                    } else {
+                        " · 0 custom axioms".to_string()
+                    }
+                })
+                .unwrap_or_default();
+            meta_parts.push(format!(
+                r#"<span class="rr-status-inline {cls}"><span class="rr-dot {cls}"></span>{lbl}</span>{ax_tag}"#
+            ));
+        }
+        let meta_strip = if meta_parts.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="lean-meta-strip">{}</div>"#,
+                meta_parts.join(r#"<span class="meta-sep">|</span>"#)
+            )
+        };
+
+        let imports_bar = render_lean_imports_bar(
+            ctx,
+            &decl_index,
+            &advisories,
+            idx,
+            abs_path,
+            mod_opt.as_deref(),
+        );
+
+        let code_html = match raw_opt {
+            None => format!(
+                r#"<div class="small t-err" style="padding:14px">Bound Lean file <code>{}</code> was not found on disk.</div>"#,
+                escape_html(rel_path)
+            ),
+            Some(raw) => {
+                let (shown, truncated) = if raw.len() > MAX_LEAN_VIEW_BYTES {
+                    let mut cut = MAX_LEAN_VIEW_BYTES;
+                    while cut > 0 && !raw.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    (&raw[..cut], true)
+                } else {
+                    (raw.as_str(), false)
+                };
+                let mut lines_buf = String::with_capacity(shown.len() + 512);
+                for (z, line) in shown.lines().enumerate() {
+                    let lno = z + 1;
+                    let tgt_cls = if target_lines.contains(&lno) {
+                        " is-target"
+                    } else {
+                        ""
+                    };
+                    lines_buf.push_str(&format!(
+                        r#"<span class="lean-line{tgt_cls}" data-lean-line="{lno}"><span class="lean-ln">{lno}</span>{}</span>"#,
+                        escape_html(line)
+                    ));
+                    lines_buf.push('\n');
+                }
+                let trunc_note = if truncated {
+                    r#"<div class="small muted" style="padding:8px 14px">Display capped at 256 KB (full file is still verified on disk).</div>"#
+                } else {
+                    ""
+                };
+                format!(r#"<pre class="lean-code"><code>{lines_buf}</code></pre>{trunc_note}"#)
+            }
+        };
+
+        let hidden_attr = if idx == 0 { "" } else { " hidden" };
+        panels_html.push_str(&format!(
+            r#"<div class="lean-file-panel" data-lean-file-idx="{idx}" data-target-line="{first_target_line}"{hidden_attr}>
+  {meta_strip}{imports_bar}
+  <div class="lean-code-wrap">{code_html}</div>
+</div>"#
+        ));
+    }
+
+    let header_left = if bound_lean_files.len() > 1 {
+        format!(
+            r#"<select id="wb-lean-file-sel" class="lean-file-sel" aria-label="Bound Lean file" onchange="selectLeanFile(this.value)">{file_opts}</select>"#
+        )
+    } else {
+        format!(r#"<code>{}</code>"#, escape_html(&bound_lean_files[0].0))
+    };
+    let jump_btn = if any_target_line {
+        r#"<button type="button" class="rr-btn-compact" onclick="jumpToLeanTarget()">Jump to target</button>"#
+    } else {
+        ""
+    };
+    let html = format!(
+        r#"<div class="ws-lean-col">
+  <div class="col-bar">
+    <span>{header_left}</span>
+    {jump_btn}
+  </div>
+  {panels_html}
+</div>"#
+    );
+
+    LeanPaneRender {
+        html,
+        has_pane: true,
+        file_idx_by_canon,
+        target_line_by_check,
+    }
+}
+
+fn render_center_pane(
+    ctx: &ClaimPaneCtx<'_>,
     flash: Option<&str>,
     err_flash: Option<&str>,
     active_job: Option<(&str, bool)>,
-    mode: AccessMode,
-    csrf_token: &str,
-) -> ClaimPanes {
-    let eval = &ws_eval.threads[&td.slug];
-    let doc = &td.claims[cid_raw];
-    let st = &eval.states[cid_raw];
-    let ev = td.evidence.get(cid_raw);
-    let slug = escape_html(&td.slug);
-    let cid = escape_html(cid_raw);
-    let raw_sha = sha256_bytes(doc.raw_text.as_bytes());
-    let rendered_body = render_markdown_in_workspace(&doc.body, ws, &td.slug);
+    lean: &LeanPaneRender,
+) -> String {
+    let slug = &ctx.slug;
+    let cid = &ctx.cid;
+    let raw_sha = sha256_bytes(ctx.doc.raw_text.as_bytes());
+    let rendered_body = render_markdown_in_workspace(&ctx.doc.body, ctx.ws, &ctx.td.slug);
 
     let mut diags_html = String::new();
-    if !eval.diagnostics.is_empty() {
+    if !ctx.eval.diagnostics.is_empty() {
         diags_html
             .push_str(r#"<div class="alert warning"><strong>Workspace diagnostics:</strong> "#);
-        diags_html.push_str(&escape_html(&eval.diagnostics.join(" | ")));
+        diags_html.push_str(&escape_html(&ctx.eval.diagnostics.join(" | ")));
         diags_html.push_str("</div>");
     }
 
@@ -336,8 +920,8 @@ pub fn render_claim_panes(
         ));
         let card_url = escape_html(&format!(
             "/t/{}/c/{}",
-            crate::web::state::percent_encode_query(&td.slug),
-            crate::web::state::percent_encode_query(cid_raw)
+            crate::web::state::percent_encode_query(&ctx.td.slug),
+            crate::web::state::percent_encode_query(ctx.cid_raw)
         ));
         let auto_refresh_attr = if auto_refresh { "1" } else { "0" };
         format!(
@@ -356,192 +940,22 @@ pub fn render_claim_panes(
         String::new()
     };
 
-    // Opt-in PDF drawer (for explicit pdf_file or proof_file .tex/.typ, stripping any `#label` fragment)
-    let pf_phys: Option<&str> = doc
-        .frontmatter
-        .proof_file
-        .as_deref()
-        .map(|pf| crate::proof_file::proof_file_path_str(Some(&td.dir), pf));
-    let tex_source: Option<String> = pf_phys
-        .filter(|pf| {
-            std::path::Path::new(pf)
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("typ"))
-        })
-        .map(|s| s.to_string());
-    let pdf_rel: Option<String> = doc.frontmatter.pdf_file.clone().or_else(|| {
-        tex_source.as_deref().map(|ts| {
-            std::path::Path::new(ts)
-                .with_extension("pdf")
-                .to_string_lossy()
-                .to_string()
-        })
-    });
-    let pdf_exists = pdf_rel.as_deref().is_some_and(|prel| {
-        let clean = prel.trim_start_matches('/');
-        crate::workspace::safe_join(&td.dir, clean)
-            .ok()
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                crate::workspace::safe_join(&ws.root, clean)
-                    .ok()
-                    .filter(|p| p.is_file())
-            })
-            .is_some()
-    });
-
-    let pdf_drawer = if let Some(ref prel) = pdf_rel {
-        let prel_esc = escape_html(prel);
-        let compile_btn = if !mode.is_read_only() {
-            if let Some(ref ts) = tex_source {
-                let vals_json =
-                    serde_json::to_string(&serde_json::json!({ "source": ts })).unwrap_or_default();
-                let vals_esc = escape_html(&vals_json);
-                format!(
-                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#pdf-compile-msg" hx-disabled-elt="this" data-compile-pdf-btn="1">Compile TeX / Typst</button>"##
-                )
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        if !pdf_exists && compile_btn.is_empty() {
-            String::new()
-        } else {
-            let raw_link = if pdf_exists {
-                format!(
-                    r#"<a class="btn" href="/t/{slug}/pdf/{prel_esc}" target="_blank" data-pdf-raw-link="1">Open raw PDF</a>"#
-                )
-            } else {
-                format!(
-                    r#"<a class="btn" href="/t/{slug}/pdf/{prel_esc}" target="_blank" data-pdf-raw-link="1" hidden>Open raw PDF</a>"#
-                )
-            };
-            let pdf_body = if pdf_exists {
-                format!(
-                    r#"<iframe class="pdf-frame" data-pdf-deferred="1" data-pdf-src="/t/{slug}/pdf/{prel_esc}#navpanes=0&amp;pagemode=none" title="PDF preview"></iframe>"#
-                )
-            } else {
-                format!(
-                    r#"<div class="pdf-drawer-empty small muted" style="padding:14px 16px">No compiled PDF yet. Click <strong>Compile TeX / Typst</strong> to build <code>{prel_esc}</code>.</div>"#
-                )
-            };
-            format!(
-                r#"<details class="pdf-drawer">
-  <summary class="col-bar" style="cursor:pointer">
-    <span>PDF preview: <code>{prel_esc}</code></span>
-    <span>Expand in browser</span>
-  </summary>
-  <div style="padding:8px 16px;display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--border)">
-    {compile_btn}
-    {raw_link}
-    <span id="pdf-compile-msg" class="small muted"></span>
-  </div>
-  {pdf_body}
-</details>"#
-            )
-        }
-    } else {
-        String::new()
-    };
-
-    let glyph = crate::graph::card_status_glyph(st);
-    let head_kind_code = card_kind_code(doc.frontmatter.kind);
+    let pdf_drawer = render_pdf_drawer(ctx);
+    let glyph = crate::graph::card_status_glyph(ctx.st);
+    let head_kind_code = card_kind_code(ctx.doc.frontmatter.kind);
     let head_status_chip = render_status_chip(glyph.tone, glyph.header_code, glyph.human_verified);
-    let direct_uses = crate::graph::count_direct_card_uses(ws, &td.slug, cid_raw);
-    let blocker_ct = crate::graph::card_blockers(st, ev).len();
+    let direct_uses = crate::graph::count_direct_card_uses(ctx.ws, &ctx.td.slug, ctx.cid_raw);
+    let blocker_ct = crate::graph::card_blockers(ctx.st, ctx.ev).len();
     let (tele_left, tele_right, _, tele_right_tone) =
-        crate::graph::card_slot_telemetry(td, doc, st, ev, direct_uses, blocker_ct);
-    let head_lock_meta = if st.statement_lock_broken {
+        crate::graph::card_slot_telemetry(ctx.td, ctx.doc, ctx.st, ctx.ev, direct_uses, blocker_ct);
+    let head_lock_meta = if ctx.st.statement_lock_broken {
         r#"<span class="meta-sep">|</span><span class="mono t-err" style="font-weight:600">LOCK! broken</span>"#
-    } else if st.statement_locked {
+    } else if ctx.st.statement_locked {
         r#"<span class="meta-sep">|</span><span class="mono t-sub">Statement locked</span>"#
     } else {
         ""
     };
-    let head_flag_meta = if st.taint_entries.is_empty() {
-        String::new()
-    } else {
-        let mut suspect_n = 0usize;
-        let mut broken_n = 0usize;
-        let mut gap_n = 0usize;
-        let mut formal_n = 0usize;
-        let mut upstream_n = 0usize;
-        let mut signoff_n = 0usize;
-        let mut caveat_n = 0usize;
-        for te in &st.taint_entries {
-            match te.category {
-                TaintCategory::SuspectSource => suspect_n += 1,
-                TaintCategory::HumanSignoff => signoff_n += 1,
-                TaintCategory::Caveat => caveat_n += 1,
-                TaintCategory::Structural => {
-                    if !te.direct {
-                        upstream_n += 1;
-                    } else {
-                        match te.kind {
-                            TaintKind::OpenRefereeGap => gap_n += 1,
-                            TaintKind::MissingFormalCheck => formal_n += 1,
-                            TaintKind::BrokenProofFile
-                            | TaintKind::BrokenReference
-                            | TaintKind::DeadDep
-                            | TaintKind::DuplicateCheckId
-                            | TaintKind::CorruptEvidence => broken_n += 1,
-                            TaintKind::StatementLockBroken
-                            | TaintKind::DependencyCycle
-                            | TaintKind::FormalCheckModified
-                            | TaintKind::AbstainSignoffNoteRequired => {}
-                            _ => upstream_n += 1,
-                        }
-                    }
-                }
-            }
-        }
-        let mut parts: Vec<String> = Vec::new();
-        if suspect_n > 0 {
-            parts.push(format!("{suspect_n} suspect"));
-        }
-        if broken_n > 0 {
-            parts.push(if broken_n == 1 {
-                "1 broken ref".to_string()
-            } else {
-                format!("{broken_n} broken refs")
-            });
-        }
-        if gap_n > 0 {
-            parts.push(format!("{gap_n} open gap"));
-        }
-        if formal_n > 0 {
-            parts.push("missing Lean".to_string());
-        }
-        if upstream_n > 0 {
-            parts.push(format!("{upstream_n} upstream"));
-        }
-        if signoff_n > 0 {
-            parts.push(format!("{signoff_n} sign-off"));
-        }
-        if caveat_n > 0 {
-            parts.push(if caveat_n == 1 {
-                "1 source caveat".to_string()
-            } else {
-                format!("{caveat_n} source caveats")
-            });
-        }
-        if parts.is_empty() {
-            String::new()
-        } else {
-            let tone_cls = if suspect_n > 0 || broken_n > 0 || gap_n > 0 {
-                "t-err"
-            } else {
-                "t-warn"
-            };
-            format!(
-                r#"<span class="meta-sep">|</span><span class="mono {tone_cls}">{}</span>"#,
-                escape_html(&parts.join(" · "))
-            )
-        }
-    };
+    let head_flag_meta = render_head_flag_meta(ctx.st);
     let head_tele_right = if tele_right.is_empty() {
         String::new()
     } else {
@@ -551,272 +965,8 @@ pub fn render_claim_panes(
         )
     };
 
-    let bound_lean_files = crate::lean::card_bound_lean_files(ws, &td.slug, cid_raw);
-    let has_lean_pane = !bound_lean_files.is_empty();
-    let mut lean_file_idx_by_canon: BTreeMap<std::path::PathBuf, usize> = BTreeMap::new();
-    let mut lean_target_line_by_check: BTreeMap<String, usize> = BTreeMap::new();
-    let lean_col = if has_lean_pane {
-        const MAX_LEAN_VIEW_BYTES: usize = 256 * 1024;
-        let decl_index = crate::lean::LeanDeclIndex::build(ws);
-        let advisories =
-            crate::lean::collect_card_lean_advisories(ws, &decl_index, &td.slug, cid_raw);
-        let mut file_opts = String::new();
-        let mut panels_html = String::new();
-        let mut any_target_line = false;
-
-        for (idx, (rel_path, abs_path, mod_opt)) in bound_lean_files.iter().enumerate() {
-            let canon_key = abs_path.canonicalize().unwrap_or_else(|_| abs_path.clone());
-            lean_file_idx_by_canon.insert(canon_key.clone(), idx);
-            file_opts.push_str(&format!(
-                r#"<option value="{idx}">{p}</option>"#,
-                p = escape_html(rel_path)
-            ));
-
-            let raw_opt = std::fs::read_to_string(abs_path).ok();
-            let decls = raw_opt
-                .as_deref()
-                .map(crate::lean::extract_lean_declarations)
-                .unwrap_or_default();
-
-            // Collect targets/decls tied to this file from FormalProof checks + frontmatter.lean_decls
-            let mut file_targets: Vec<(String, Option<usize>)> = Vec::new();
-            let mut seen_t: BTreeSet<String> = BTreeSet::new();
-            let mut matching_checks: Vec<&CheckSpec> = Vec::new();
-            for ch in &doc.frontmatter.checks {
-                if ch.kind == CheckKind::FormalProof
-                    && let Ok(p) = crate::workspace::safe_join(&td.dir, &ch.path)
-                    && p.canonicalize().unwrap_or(p) == canon_key
-                {
-                    matching_checks.push(ch);
-                    if let Some(ref t) = ch.target {
-                        let ln = crate::lean::find_decl_line(&decls, t);
-                        if let Some(l) = ln {
-                            lean_target_line_by_check.insert(ch.id.clone(), l);
-                        }
-                        if seen_t.insert(t.clone()) {
-                            file_targets.push((t.clone(), ln));
-                        }
-                    }
-                }
-            }
-            let is_primary_lean_file = doc
-                .frontmatter
-                .lean_file
-                .as_deref()
-                .and_then(|lf| crate::workspace::safe_join(&td.dir, lf).ok())
-                .is_some_and(|p| p.canonicalize().unwrap_or(p) == canon_key)
-                || idx == 0;
-            if is_primary_lean_file {
-                for ld in &doc.frontmatter.lean_decls {
-                    if seen_t.insert(ld.clone()) {
-                        let ln = crate::lean::find_decl_line(&decls, ld);
-                        file_targets.push((ld.clone(), ln));
-                    }
-                }
-            }
-
-            let target_lines: BTreeSet<usize> =
-                file_targets.iter().filter_map(|(_, l)| *l).collect();
-            let first_target_line = file_targets.iter().find_map(|(_, l)| *l).unwrap_or(0);
-            if first_target_line > 0 {
-                any_target_line = true;
-            }
-
-            let mut meta_parts: Vec<String> = Vec::new();
-            for (t_name, ln_opt) in &file_targets {
-                if let Some(ln) = ln_opt {
-                    meta_parts.push(format!(
-                        r#"<button type="button" class="btn-link" onclick="jumpToLeanLine({idx}, {ln})"><code>{t}</code> (L{ln})</button>"#,
-                        t = escape_html(t_name),
-                    ));
-                } else {
-                    meta_parts.push(format!(r#"<code>{}</code>"#, escape_html(t_name)));
-                }
-            }
-            for ch in &matching_checks {
-                let rec = ev.and_then(|e| e.checks.get(&ch.id));
-                let (cls, lbl) = match rec {
-                    None => ("muted", "Unrun"),
-                    Some(r) if !is_check_receipt_current_for_state(td, ch, r, st) => (
-                        "warning",
-                        if r.passed {
-                            "Stale (pass)"
-                        } else {
-                            "Stale (fail)"
-                        },
-                    ),
-                    Some(r) if r.passed => ("success", "PASS"),
-                    Some(_) => ("error", "FAIL"),
-                };
-                let ax_tag = rec
-                    .and_then(|r| r.lean_axioms.as_ref())
-                    .map(|ax| {
-                        let non_std = ax.iter().any(|a| {
-                            !matches!(a.as_str(), "propext" | "Classical.choice" | "Quot.sound")
-                        });
-                        if non_std {
-                            format!(
-                                r#" · <span class="t-err">axioms: {}</span>"#,
-                                escape_html(&ax.join(", "))
-                            )
-                        } else {
-                            " · 0 custom axioms".to_string()
-                        }
-                    })
-                    .unwrap_or_default();
-                meta_parts.push(format!(
-                    r#"<span class="rr-status-inline {cls}"><span class="rr-dot {cls}"></span>{lbl}</span>{ax_tag}"#
-                ));
-            }
-            let meta_strip = if meta_parts.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    r#"<div class="lean-meta-strip">{}</div>"#,
-                    meta_parts.join(r#"<span class="meta-sep">|</span>"#)
-                )
-            };
-
-            let closure = crate::lean::resolve_local_lean_imports(
-                &ws.root,
-                &td.dir,
-                abs_path,
-                mod_opt.as_deref(),
-            );
-            let show_advisories = idx == 0 && !advisories.is_empty();
-            let imports_bar = if !closure.imports.is_empty() || show_advisories {
-                let mut list_items = String::new();
-                for imp_rel in closure.imports.keys() {
-                    let owners_html = decl_index
-                        .by_file
-                        .get(imp_rel)
-                        .map(|rows| {
-                            let mut seen_cards: BTreeSet<(String, String)> = BTreeSet::new();
-                            let mut links = Vec::new();
-                            for (_, owner) in rows {
-                                if seen_cards.insert((owner.thread.clone(), owner.card_id.clone()))
-                                {
-                                    links.push(format!(
-                                        r#"<a href="/t/{ot}/c/{oc}">{ot}/{oc}</a>"#,
-                                        ot = escape_html(&owner.thread),
-                                        oc = escape_html(&owner.card_id),
-                                    ));
-                                }
-                            }
-                            if links.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" &rarr; {}", links.join(", "))
-                            }
-                        })
-                        .unwrap_or_default();
-                    list_items.push_str(&format!(
-                        r#"<li><code>{}</code>{owners_html}</li>"#,
-                        escape_html(imp_rel)
-                    ));
-                }
-                if closure.truncated {
-                    list_items
-                        .push_str(r#"<li class="t-warn">Import scan reached 256-file cap.</li>"#);
-                }
-                if show_advisories {
-                    for adv in &advisories {
-                        list_items.push_str(&format!(
-                            r#"<li class="t-warn"><strong>{}</strong>: {}</li>"#,
-                            escape_html(adv.code),
-                            escape_html(&adv.message),
-                        ));
-                    }
-                }
-                let mut sum_parts = Vec::new();
-                if !closure.imports.is_empty() {
-                    sum_parts.push(format!("Local imports ({})", closure.imports.len()));
-                }
-                if show_advisories {
-                    sum_parts.push(format!("{} advisory", advisories.len()));
-                }
-                format!(
-                    r#"<details class="lean-imports-bar"><summary>{}</summary><ul class="lean-imports-list">{list_items}</ul></details>"#,
-                    sum_parts.join(" &middot; ")
-                )
-            } else {
-                String::new()
-            };
-
-            let code_html = match raw_opt {
-                None => format!(
-                    r#"<div class="small t-err" style="padding:14px">Bound Lean file <code>{}</code> was not found on disk.</div>"#,
-                    escape_html(rel_path)
-                ),
-                Some(raw) => {
-                    let (shown, truncated) = if raw.len() > MAX_LEAN_VIEW_BYTES {
-                        let mut cut = MAX_LEAN_VIEW_BYTES;
-                        while cut > 0 && !raw.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        (&raw[..cut], true)
-                    } else {
-                        (raw.as_str(), false)
-                    };
-                    let mut lines_buf = String::with_capacity(shown.len() + 512);
-                    for (z, line) in shown.lines().enumerate() {
-                        let lno = z + 1;
-                        let tgt_cls = if target_lines.contains(&lno) {
-                            " is-target"
-                        } else {
-                            ""
-                        };
-                        lines_buf.push_str(&format!(
-                            r#"<span class="lean-line{tgt_cls}" data-lean-line="{lno}"><span class="lean-ln">{lno}</span>{}</span>"#,
-                            escape_html(line)
-                        ));
-                        lines_buf.push('\n');
-                    }
-                    let trunc_note = if truncated {
-                        r#"<div class="small muted" style="padding:8px 14px">Display capped at 256 KB (full file is still verified on disk).</div>"#
-                    } else {
-                        ""
-                    };
-                    format!(r#"<pre class="lean-code"><code>{lines_buf}</code></pre>{trunc_note}"#)
-                }
-            };
-
-            let hidden_attr = if idx == 0 { "" } else { " hidden" };
-            panels_html.push_str(&format!(
-                r#"<div class="lean-file-panel" data-lean-file-idx="{idx}" data-target-line="{first_target_line}"{hidden_attr}>
-  {meta_strip}{imports_bar}
-  <div class="lean-code-wrap">{code_html}</div>
-</div>"#
-            ));
-        }
-
-        let header_left = if bound_lean_files.len() > 1 {
-            format!(
-                r#"<select id="wb-lean-file-sel" class="lean-file-sel" aria-label="Bound Lean file" onchange="selectLeanFile(this.value)">{file_opts}</select>"#
-            )
-        } else {
-            format!(r#"<code>{}</code>"#, escape_html(&bound_lean_files[0].0))
-        };
-        let jump_btn = if any_target_line {
-            r#"<button type="button" class="rr-btn-compact" onclick="jumpToLeanTarget()">Jump to target</button>"#
-        } else {
-            ""
-        };
-        format!(
-            r#"<div class="ws-lean-col">
-  <div class="col-bar">
-    <span>{header_left}</span>
-    {jump_btn}
-  </div>
-  {panels_html}
-</div>"#
-        )
-    } else {
-        String::new()
-    };
-
-    let lean_mode_btn = if has_lean_pane {
-        if mode.is_read_only() {
+    let lean_mode_btn = if lean.has_pane {
+        if ctx.mode.is_read_only() {
             r#"
     <button type="button" data-mode-btn="lean" onclick="setViewMode('lean', false)">Lean</button>"#
         } else {
@@ -827,8 +977,8 @@ pub fn render_claim_panes(
         ""
     };
 
-    let view_toggle = if mode.is_static_export() {
-        if has_lean_pane {
+    let view_toggle = if ctx.mode.is_static_export() {
+        if lean.has_pane {
             format!(
                 r##"<div class="head-controls">
   <div class="seg" aria-label="View mode">
@@ -839,7 +989,7 @@ pub fn render_claim_panes(
         } else {
             String::new()
         }
-    } else if mode.is_read_only() {
+    } else if ctx.mode.is_read_only() {
         format!(
             r##"<div class="head-controls">
   <div class="seg" aria-label="View mode">
@@ -861,7 +1011,8 @@ pub fn render_claim_panes(
         )
     };
 
-    let split_area = if mode.is_read_only() {
+    let lean_col = &lean.html;
+    let split_area = if ctx.mode.is_read_only() {
         format!(
             r#"<div id="split-ws" class="split-workspace" data-view-mode="preview" data-readonly="1">
   <div class="ws-preview-col"><div class="prose">{rendered_body}</div></div>
@@ -895,15 +1046,16 @@ pub fn render_claim_panes(
   </div>
   {lean_col}
 </div>"##,
-            csrf = escape_html(csrf_token),
+            csrf = ctx.csrf_esc,
             raw_sha = raw_sha,
-            raw_esc = escape_html(&doc.raw_text),
+            raw_esc = escape_html(&ctx.doc.raw_text),
             rendered_body = rendered_body,
         )
     };
 
-    let revisit_strip = if doc.frontmatter.kind == CardKind::DeadEnd {
-        doc.frontmatter
+    let revisit_strip = if ctx.doc.frontmatter.kind == CardKind::DeadEnd {
+        ctx.doc
+            .frontmatter
             .revisit_when
             .as_deref()
             .map(str::trim)
@@ -919,7 +1071,7 @@ pub fn render_claim_panes(
         String::new()
     };
 
-    let center_html = format!(
+    format!(
         r#"  <div class="center-head st-{hdr_tone}">
     <div class="center-head-row">
       <h1>{title}</h1>
@@ -943,25 +1095,132 @@ pub fn render_claim_panes(
   {pdf_drawer}
   <div class="center-body">{split_area}</div>"#,
         hdr_tone = glyph.tone,
-        dead_kind_cls = if doc.frontmatter.kind == CardKind::DeadEnd {
+        dead_kind_cls = if ctx.doc.frontmatter.kind == CardKind::DeadEnd {
             " is-dead"
         } else {
             ""
         },
-        label = escape_html(&st.label),
+        label = escape_html(&ctx.st.label),
         tele_left_esc = escape_html(&tele_left),
-        short_hash = escape_html(&st.short_hash),
-        lc = doc.frontmatter.lifecycle,
-        pf_meta = doc
+        short_hash = escape_html(&ctx.st.short_hash),
+        lc = ctx.doc.frontmatter.lifecycle,
+        pf_meta = ctx
+            .doc
             .frontmatter
             .proof_file
             .as_ref()
             .map(|p| format!(" &middot; <code>{}</code>", escape_html(p)))
             .unwrap_or_default(),
-        title = escape_html(&doc.frontmatter.title),
-    );
+        title = escape_html(&ctx.doc.frontmatter.title),
+    )
+}
 
-    // ---------- Right Rail: Blockers (if any), Actions, Checks, Referee/Sign-off, Premises & Impact ----------
+fn format_taint_entry_html(ctx: &ClaimPaneCtx<'_>, entry: &TaintEntry) -> String {
+    if let Some((ref sid, ref ex)) = entry.excerpt_ref {
+        let ex_ref = format!("{sid}#{ex}");
+        let via_tag = if !entry.direct {
+            entry
+                .origin
+                .as_deref()
+                .map(|o| {
+                    format!(
+                        r#" <span class="muted">(via <code>{}</code>)</span>"#,
+                        escape_html(o)
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let lib_t_q = ctx.lib_thread_query();
+        if entry.category == TaintCategory::Structural {
+            let href = if ctx.ws.library.index.sources.contains_key(sid.as_str()) {
+                format!("/library/{}{lib_t_q}", escape_html(sid))
+            } else {
+                format!("/library{lib_t_q}")
+            };
+            format!(
+                r#"Missing excerpt: <a href="{href}">{r}</a>{via_tag}"#,
+                r = escape_html(&ex_ref)
+            )
+        } else if entry.category == TaintCategory::SuspectSource {
+            format!(
+                r#"<strong>Suspect excerpt:</strong> <a href="/library/{s}/e/{e}{lib_t_q}">{r}</a>{via_tag}"#,
+                s = escape_html(sid),
+                e = escape_html(ex),
+                r = escape_html(&ex_ref)
+            )
+        } else {
+            let kind_lbl = match ctx.ws.library.effective_excerpt_status(sid, ex) {
+                crate::library::EffectiveExcerptStatus::UnreadableReceipt => {
+                    "Invalid excerpt receipt"
+                }
+                crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => "Modified excerpt",
+                crate::library::EffectiveExcerptStatus::MissingReceipt => "Unreceipted excerpt",
+                crate::library::EffectiveExcerptStatus::OcrUnverified => "OCR excerpt",
+                crate::library::EffectiveExcerptStatus::Draft
+                | crate::library::EffectiveExcerptStatus::Missing
+                | crate::library::EffectiveExcerptStatus::Verified => "Draft excerpt",
+            };
+            format!(
+                r#"{kind_lbl}: <a href="/library/{s}/e/{e}{lib_t_q}">{r}</a>{via_tag}"#,
+                s = escape_html(sid),
+                e = escape_html(ex),
+                r = escape_html(&ex_ref)
+            )
+        }
+    } else if entry.kind == TaintKind::UpstreamStatus
+        && let Some(rest) = entry.message.strip_prefix("upstream ")
+    {
+        let dep_raw = rest.split_whitespace().next().unwrap_or("");
+        let (dep_t, dep_c) = entry
+            .origin
+            .as_deref()
+            .map(|o| parse_card_ref(&ctx.td.slug, o))
+            .unwrap_or_else(|| parse_card_ref(&ctx.td.slug, dep_raw));
+        let dep_title = ctx
+            .ws
+            .threads
+            .get(dep_t)
+            .and_then(|ot| ot.claims.get(dep_c))
+            .map_or(dep_raw, |c| c.frontmatter.title.as_str());
+        let prefix = if dep_t != ctx.td.slug {
+            format!("<code>{}/</code> ", escape_html(dep_t))
+        } else {
+            String::new()
+        };
+        let reason_raw = rest.trim_start_matches(dep_raw).trim();
+        let reason_inner = reason_raw
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(reason_raw);
+        format!(
+            r#"Upstream: {prefix}<a href="/t/{dt_slug}/c/{did}">{dt}</a> ({reason})"#,
+            dt_slug = escape_html(dep_t),
+            did = escape_html(dep_c),
+            dt = escape_html(dep_title),
+            reason = escape_html(reason_inner)
+        )
+    } else if let Some((prefix, sid)) = entry.message.split_once(" source: ") {
+        let lib_t_q = ctx.lib_thread_query();
+        let href = if ctx.ws.library.index.sources.contains_key(sid) {
+            format!("/library/{}{lib_t_q}", escape_html(sid))
+        } else {
+            format!("/t/{}/ledger", ctx.slug)
+        };
+        format!(
+            r#"{p} source: <a href="{href}">{s}</a>"#,
+            p = escape_html(prefix),
+            s = escape_html(sid)
+        )
+    } else {
+        escape_html(&entry.message)
+    }
+}
+
+fn render_blockers_and_signoffs(ctx: &ClaimPaneCtx<'_>) -> (String, usize) {
+    let st = ctx.st;
+    let ref_rec = ctx.ref_rec();
     let mut blocker_items: Vec<(bool, String)> = Vec::new();
     if st.statement_lock_broken {
         blocker_items.push((
@@ -970,13 +1229,6 @@ pub fn render_claim_panes(
                 .into(),
         ));
     }
-    let ref_rec = ev.and_then(|e| e.referee.as_ref());
-    let unchanged_ref_blocked = st.referee_current
-        && !st.check_modified_since_referee
-        && matches!(
-            st.state,
-            EpistemicState::RefereeGap | EpistemicState::RefereeAbstain | EpistemicState::Falsified
-        );
     if st.state == EpistemicState::Falsified {
         if st.referee_current
             && let Some(r) = ref_rec
@@ -1007,7 +1259,7 @@ pub fn render_claim_panes(
             "Check script modified since last blind referee pass — re-audit check script.".into(),
         ));
     }
-    if doc.frontmatter.kind == CardKind::Claim {
+    if ctx.doc.frontmatter.kind == CardKind::Claim {
         if st.state == EpistemicState::Stale {
             blocker_items.push((
                 false,
@@ -1065,6 +1317,7 @@ pub fn render_claim_panes(
             blocker_items.push((false, "No referee pass on the current revision yet.".into()));
         }
     }
+
     let mut signoff_items: Vec<String> = Vec::new();
     let mut caveat_items: Vec<String> = Vec::new();
     for entry in &st.taint_entries {
@@ -1076,116 +1329,7 @@ pub fn render_claim_panes(
         {
             continue;
         }
-        let html = if let Some((ref sid, ref ex)) = entry.excerpt_ref {
-            let ex_ref = format!("{sid}#{ex}");
-            let via_tag = if !entry.direct {
-                entry
-                    .origin
-                    .as_deref()
-                    .map(|o| {
-                        format!(
-                            r#" <span class="muted">(via <code>{}</code>)</span>"#,
-                            escape_html(o)
-                        )
-                    })
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let lib_t_q = if mode.is_static_export() {
-                String::new()
-            } else {
-                format!("?t={slug}")
-            };
-            if entry.category == TaintCategory::Structural {
-                let href = if ws.library.index.sources.contains_key(sid.as_str()) {
-                    format!("/library/{}{lib_t_q}", escape_html(sid))
-                } else {
-                    format!("/library{lib_t_q}")
-                };
-                format!(
-                    r#"Missing excerpt: <a href="{href}">{r}</a>{via_tag}"#,
-                    r = escape_html(&ex_ref)
-                )
-            } else if entry.category == TaintCategory::SuspectSource {
-                format!(
-                    r#"<strong>Suspect excerpt:</strong> <a href="/library/{s}/e/{e}{lib_t_q}">{r}</a>{via_tag}"#,
-                    s = escape_html(sid),
-                    e = escape_html(ex),
-                    r = escape_html(&ex_ref)
-                )
-            } else {
-                let kind_lbl = match ws.library.effective_excerpt_status(sid, ex) {
-                    crate::library::EffectiveExcerptStatus::UnreadableReceipt => {
-                        "Invalid excerpt receipt"
-                    }
-                    crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => {
-                        "Modified excerpt"
-                    }
-                    crate::library::EffectiveExcerptStatus::MissingReceipt => "Unreceipted excerpt",
-                    crate::library::EffectiveExcerptStatus::OcrUnverified => "OCR excerpt",
-                    crate::library::EffectiveExcerptStatus::Draft
-                    | crate::library::EffectiveExcerptStatus::Missing
-                    | crate::library::EffectiveExcerptStatus::Verified => "Draft excerpt",
-                };
-                format!(
-                    r#"{kind_lbl}: <a href="/library/{s}/e/{e}{lib_t_q}">{r}</a>{via_tag}"#,
-                    s = escape_html(sid),
-                    e = escape_html(ex),
-                    r = escape_html(&ex_ref)
-                )
-            }
-        } else if entry.kind == TaintKind::UpstreamStatus
-            && let Some(rest) = entry.message.strip_prefix("upstream ")
-        {
-            let dep_raw = rest.split_whitespace().next().unwrap_or("");
-            let (dep_t, dep_c) = entry
-                .origin
-                .as_deref()
-                .map(|o| parse_card_ref(&td.slug, o))
-                .unwrap_or_else(|| parse_card_ref(&td.slug, dep_raw));
-            let dep_title = ws
-                .threads
-                .get(dep_t)
-                .and_then(|ot| ot.claims.get(dep_c))
-                .map_or(dep_raw, |c| c.frontmatter.title.as_str());
-            let prefix = if dep_t != td.slug {
-                format!("<code>{}/</code> ", escape_html(dep_t))
-            } else {
-                String::new()
-            };
-            let reason_raw = rest.trim_start_matches(dep_raw).trim();
-            let reason_inner = reason_raw
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-                .unwrap_or(reason_raw);
-            format!(
-                r#"Upstream: {prefix}<a href="/t/{dt_slug}/c/{did}">{dt}</a> ({reason})"#,
-                dt_slug = escape_html(dep_t),
-                did = escape_html(dep_c),
-                dt = escape_html(dep_title),
-                reason = escape_html(reason_inner)
-            )
-        } else if let Some((prefix, sid)) = entry.message.split_once(" source: ") {
-            let lib_t_q = if mode.is_static_export() {
-                String::new()
-            } else {
-                format!("?t={slug}")
-            };
-            let href = if ws.library.index.sources.contains_key(sid) {
-                format!("/library/{}{lib_t_q}", escape_html(sid))
-            } else {
-                format!("/t/{slug}/ledger")
-            };
-            format!(
-                r#"{p} source: <a href="{href}">{s}</a>"#,
-                p = escape_html(prefix),
-                s = escape_html(sid)
-            )
-        } else {
-            escape_html(&entry.message)
-        };
-
+        let html = format_taint_entry_html(ctx, entry);
         match entry.category {
             TaintCategory::Structural => {
                 let is_err = entry.message.starts_with("missing ")
@@ -1254,48 +1398,38 @@ pub fn render_claim_panes(
             n = caveat_items.len(),
         ));
     }
-    let blockers_block = if blockers_block.is_empty() {
+    let wrapped = if blockers_block.is_empty() {
         String::new()
     } else {
         format!(r#"<div class="rr-pinned-stack">{blockers_block}</div>"#)
     };
+    (wrapped, blocker_items.len())
+}
 
-    let mut actions_block = String::new();
-    let effective_settings = if mode.is_read_only() {
-        None
-    } else {
-        Some(crate::settings::load_effective_settings(ws))
-    };
-    let effective_ref_driver = effective_settings.as_ref().map_or_else(
-        || ws.config.default_referee_driver.clone(),
-        |s| s.default_referee_driver.clone(),
-    );
-    let runnable = if mode.is_read_only() {
-        Vec::new()
-    } else {
-        runnable_drivers(drivers)
-    };
-    let slug_pct = crate::web::state::percent_encode_query(&td.slug);
-    let cid_pct = crate::web::state::percent_encode_query(cid_raw);
-    let ctx_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/context-prompt"));
-    let ref_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/referee-prompt"));
-    let fid_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/fidelity-prompt"));
+fn render_right_rail_actions(
+    ctx: &ClaimPaneCtx<'_>,
+    unchanged_ref_blocked: bool,
+    ctx_prompt_url: &str,
+    ref_prompt_url: &str,
+) -> String {
     let copy_context_btn = format!(
         r#"<button type="button" class="btn-link" data-copy-prompt-url="{ctx_prompt_url}" data-copy-prompt-label="Copied context">Copy card context</button>"#
     );
-    if !mode.is_read_only() {
-        let csrf_e = escape_html(csrf_token);
+    let slug = &ctx.slug;
+    let cid = &ctx.cid;
+    if !ctx.mode.is_read_only() {
+        let csrf_e = &ctx.csrf_esc;
         let lock_inline_html = render_lock_statement_forms(
-            &slug,
-            &cid,
-            &csrf_e,
-            st.statement_locked,
-            st.statement_lock_broken,
+            slug,
+            cid,
+            csrf_e,
+            ctx.st.statement_locked,
+            ctx.st.statement_lock_broken,
             false,
         );
 
-        if doc.frontmatter.kind == CardKind::DeadEnd {
-            actions_block.push_str(&format!(
+        if ctx.doc.frontmatter.kind == CardKind::DeadEnd {
+            format!(
                 r#"<div class="rr-actions">
   <div class="rr-actions-meta">
     <span class="muted">Dead end &middot; pruned approach</span>
@@ -1309,17 +1443,17 @@ pub fn render_claim_panes(
     {copy_context_btn}
   </div>
 </div>"#
-            ));
-        } else if doc.frontmatter.kind == CardKind::Definition {
+            )
+        } else if ctx.doc.frontmatter.kind == CardKind::Definition {
             let lock_btn_html = render_lock_statement_forms(
-                &slug,
-                &cid,
-                &csrf_e,
-                st.statement_locked,
-                st.statement_lock_broken,
+                slug,
+                cid,
+                csrf_e,
+                ctx.st.statement_locked,
+                ctx.st.statement_lock_broken,
                 true,
             );
-            actions_block.push_str(&format!(
+            format!(
                 r#"<div class="rr-actions">
   <div class="rr-actions-meta">
     <span class="muted">Definition &middot; no proof required</span>
@@ -1329,22 +1463,23 @@ pub fn render_claim_panes(
     {copy_context_btn}
   </div>
 </div>"#
-            ));
-        } else {
-            if !runnable.is_empty() {
-                let ref_opts =
-                    render_driver_options(&runnable, effective_ref_driver.as_deref().unwrap_or(""));
-                let (ref_btn_cls, ref_btn_lbl, ref_btn_title) = if unchanged_ref_blocked {
-                    (
-                        "",
-                        "Re-run referee",
-                        r#" title="Current revision already has a referee verdict — expand ## Proof, split a helper lemma, or pin a verified #excerpt before re-running""#,
-                    )
-                } else {
-                    (r#" class="primary""#, "Run referee", "")
-                };
-                actions_block.push_str(&format!(
-                    r#"<div class="rr-actions">
+            )
+        } else if !ctx.runnable.is_empty() {
+            let ref_opts = render_driver_options(
+                &ctx.runnable,
+                ctx.effective_ref_driver.as_deref().unwrap_or(""),
+            );
+            let (ref_btn_cls, ref_btn_lbl, ref_btn_title) = if unchanged_ref_blocked {
+                (
+                    "",
+                    "Re-run referee",
+                    r#" title="Current revision already has a referee verdict — expand ## Proof, split a helper lemma, or pin a verified #excerpt before re-running""#,
+                )
+            } else {
+                (r#" class="primary""#, "Run referee", "")
+            };
+            format!(
+                r#"<div class="rr-actions">
   <form method="post" action="/t/{slug}/c/{cid}/run-referee" class="rr-actions-row">
     <input type="hidden" name="csrf" value="{csrf_e}" />
     <select name="driver" aria-label="Referee driver">{ref_opts}</select>
@@ -1358,105 +1493,159 @@ pub fn render_claim_panes(
     <button type="button" class="btn-link" data-copy-prompt-url="{ref_prompt_url}" data-copy-prompt-label="Copied blind prompt">Copy blind referee prompt</button>
   </div>
 </div>"#
-                ));
+            )
+        } else {
+            let copy_btn_cls = if unchanged_ref_blocked {
+                ""
             } else {
-                let copy_btn_cls = if unchanged_ref_blocked {
-                    ""
-                } else {
-                    r#" class="primary""#
-                };
-                actions_block.push_str(&format!(
-                    r#"<div class="rr-actions">
+                r#" class="primary""#
+            };
+            format!(
+                r#"<div class="rr-actions">
   <button type="button"{copy_btn_cls} data-copy-prompt-url="{ref_prompt_url}" data-copy-prompt-label="Copied blind prompt">Copy blind referee prompt</button>
   <div class="rr-actions-meta">
     {copy_context_btn}
     {lock_inline_html}
   </div>
 </div>"#
-                ));
-            }
+            )
         }
-    } else if !mode.is_static_export() {
+    } else if !ctx.mode.is_static_export() {
         // Live `--read-only` server: keep zero mutating forms while letting readers copy
         // card context (and blind referee prompt on Claim/Example cards) for external chats.
-        if doc.frontmatter.kind == CardKind::DeadEnd {
-            actions_block.push_str(&format!(
+        if ctx.doc.frontmatter.kind == CardKind::DeadEnd {
+            format!(
                 r#"<div class="rr-actions">
   <div class="rr-actions-meta">
     <span class="muted">Dead end &middot; pruned approach</span>
     {copy_context_btn}
   </div>
 </div>"#
-            ));
-        } else if doc.frontmatter.kind == CardKind::Definition {
-            actions_block.push_str(&format!(
+            )
+        } else if ctx.doc.frontmatter.kind == CardKind::Definition {
+            format!(
                 r#"<div class="rr-actions">
   <div class="rr-actions-meta">
     <span class="muted">Definition &middot; no proof required</span>
     {copy_context_btn}
   </div>
 </div>"#
-            ));
+            )
         } else {
-            actions_block.push_str(&format!(
+            format!(
                 r#"<div class="rr-actions">
   <div class="rr-actions-meta">
     {copy_context_btn}
     <button type="button" class="btn-link" data-copy-prompt-url="{ref_prompt_url}" data-copy-prompt-label="Copied blind prompt">Copy blind referee prompt</button>
   </div>
 </div>"#
-            ));
+            )
         }
+    } else {
+        String::new()
     }
+}
 
-    // Tab 1: Audit (Bound checks + Referee & sign-off + Lifecycle)
-    let make_dead_end_capture_form = |check_id: &str,
-                                      exit_code: i32,
-                                      stmt_tag: &str,
-                                      output_opt: Option<&str>,
-                                      axioms_opt: Option<&[String]>|
-     -> String {
-        if mode.is_read_only() || doc.frontmatter.kind == CardKind::DeadEnd {
-            return String::new();
-        }
-        let default_title = format!("Counterexample from {check_id}");
-        let approach = format!("Tested statement ({stmt_tag}) with bound check `{check_id}`.");
-        let obstruction = match output_opt {
-            Some(txt) if !txt.trim().is_empty() => format!(
-                "Check `{check_id}` failed (exit {exit_code}).\n\n{}",
-                fence_markdown_block("text", txt)
-            ),
-            _ => match axioms_opt {
-                Some(ax) if !ax.is_empty() => format!(
-                    "Check `{check_id}` failed (exit {exit_code}; axioms: `{}`).",
-                    ax.join(", ")
-                ),
-                _ => format!(
-                    "Check `{check_id}` failed (exit {exit_code}; no stdout/stderr captured)."
-                ),
-            },
-        };
-        format!(
-            r#"<form method="post" action="/t/{slug}/cards/new-dead-end" class="rr-cx-capture">
-  <input type="hidden" name="csrf" value="{csrf}" />
-  <input type="hidden" name="source_card" value="{cid}" />
-  <input type="hidden" name="relation" value="target" />
-  <input type="hidden" name="approach" value="{approach}" />
-  <input type="hidden" name="obstruction" value="{obstruction}" />
-  <input type="text" name="title" value="{default_title}" aria-label="Dead-end title" required />
-  <button type="submit">Log dead end</button>
-</form>"#,
-            csrf = escape_html(csrf_token),
-            approach = escape_html(&approach),
-            obstruction = escape_html(&obstruction),
-            default_title = escape_html(&default_title),
-        )
+fn render_prior_check_failures(
+    ctx: &ClaimPaneCtx<'_>,
+    shown_failing_receipts: &[&CheckReceipt],
+) -> String {
+    let Some(ev_doc) = ctx.ev else {
+        return String::new();
     };
+    const MAX_WB_CHECK_FAILURES: usize = 20;
+    let prior_failures: Vec<&CheckFailureEntry> = ev_doc
+        .check_failure_history
+        .iter()
+        .rev()
+        .filter(|entry| {
+            !shown_failing_receipts
+                .iter()
+                .any(|r| entry.matches_receipt(r))
+        })
+        .collect();
+    if prior_failures.is_empty() {
+        return String::new();
+    }
+    let mut hist_items = String::new();
+    for entry in prior_failures.iter().take(MAX_WB_CHECK_FAILURES) {
+        let stmt_lbl = match entry.statement_hash.as_deref() {
+            Some(s) if s == ctx.st.statement_hash => "current stmt".to_string(),
+            Some(s) => {
+                let short: String = s.chars().take(7).collect();
+                format!("prior stmt {short}")
+            }
+            None => "stmt unknown".to_string(),
+        };
+        let git_lbl = entry
+            .git_sha
+            .as_deref()
+            .map(|g| {
+                let short: String = g.chars().take(7).collect();
+                format!(" &middot; git {}", escape_html(&short))
+            })
+            .unwrap_or_default();
+        let ax_html = entry
+            .lean_axioms
+            .as_ref()
+            .map(|ax| {
+                let disp = if ax.is_empty() {
+                    "none".to_string()
+                } else {
+                    ax.join(", ")
+                };
+                format!(
+                    r#"<div class="rr-check-path">Axioms: <code>{}</code></div>"#,
+                    escape_html(&disp)
+                )
+            })
+            .unwrap_or_default();
+        let out_opt = format_check_output_tails(&entry.stdout_tail, &entry.stderr_tail);
+        let pre_html = match out_opt.as_deref() {
+            Some(txt) => format!(r#"<pre class="rr-code-pre">{}</pre>"#, escape_html(txt)),
+            None => r#"<div class="small muted" style="margin-top:4px">(no stdout/stderr captured)</div>"#
+                .to_string(),
+        };
+        let capture_html = ctx.dead_end_capture_form(
+            &entry.check_id,
+            entry.exit_code,
+            &stmt_lbl,
+            out_opt.as_deref(),
+            entry.lean_axioms.as_deref(),
+        );
+        hist_items.push_str(&format!(
+            r#"<div class="rr-cx-item">
+  <div class="rr-cx-head"><strong><code>{cid_e}</code></strong> <span class="small muted">({kind} &middot; exit {exit} &middot; {ran_at} &middot; {stmt}{git})</span></div>
+  {ax_html}{pre_html}{capture_html}
+</div>"#,
+            cid_e = escape_html(&entry.check_id),
+            kind = escape_html(entry.kind.label()),
+            exit = entry.exit_code,
+            ran_at = escape_html(&entry.ran_at.format("%Y-%m-%d %H:%M UTC").to_string()),
+            stmt = escape_html(&stmt_lbl),
+            git = git_lbl,
+        ));
+    }
+    if prior_failures.len() > MAX_WB_CHECK_FAILURES {
+        hist_items.push_str(&format!(
+            r#"<div class="small muted" style="margin-top:6px">Showing newest {MAX_WB_CHECK_FAILURES} of {} recorded failures (full history in <code>.evidence/</code>).</div>"#,
+            prior_failures.len()
+        ));
+    }
+    format!(
+        r#"<details class="rr-subform" id="rr-check-failure-history">
+  <summary class="small muted">Prior check failures ({})</summary>
+  {hist_items}
+</details>"#,
+        prior_failures.len()
+    )
+}
 
+fn render_bound_checks_section(ctx: &ClaimPaneCtx<'_>, lean: &LeanPaneRender) -> String {
     let mut checks_html = String::new();
     let mut shown_failing_receipts: Vec<&CheckReceipt> = Vec::new();
-    for ch in &doc.frontmatter.checks {
-        let rec = ev.and_then(|e| e.checks.get(&ch.id));
+    for ch in &ctx.doc.frontmatter.checks {
+        let rec = ctx.ev.and_then(|e| e.checks.get(&ch.id));
         let kind_label = match ch.kind {
             CheckKind::Falsification => "Falsification",
             CheckKind::Sanity => "Sanity (non-proving)",
@@ -1464,9 +1653,10 @@ pub fn render_claim_panes(
         };
         let (st_cls, st_txt) = match rec {
             None => ("muted", "Unrun".to_string()),
-            Some(r) if !is_check_receipt_current_for_state(td, ch, r, st) => (
+            Some(r) if !is_check_receipt_current_for_state(ctx.td, ch, r, ctx.st) => (
                 "warning",
-                if doc.frontmatter.kind == CardKind::DeadEnd && ch.kind == CheckKind::Falsification
+                if ctx.doc.frontmatter.kind == CardKind::DeadEnd
+                    && ch.kind == CheckKind::Falsification
                 {
                     format!("Stale ({})", if !r.passed { "cx" } else { "no cx" })
                 } else {
@@ -1474,7 +1664,7 @@ pub fn render_claim_panes(
                 },
             ),
             Some(r)
-                if doc.frontmatter.kind == CardKind::DeadEnd
+                if ctx.doc.frontmatter.kind == CardKind::DeadEnd
                     && ch.kind == CheckKind::Falsification =>
             {
                 if !r.passed {
@@ -1489,7 +1679,7 @@ pub fn render_claim_panes(
         let status_html = format!(
             r#"<span class="rr-status-inline {st_cls}"><span class="rr-dot {st_cls}"></span>{st_txt}</span>"#
         );
-        let run_btn = if mode.is_read_only() {
+        let run_btn = if ctx.mode.is_read_only() {
             String::new()
         } else {
             format!(
@@ -1498,7 +1688,9 @@ pub fn render_claim_panes(
   <input type="hidden" name="check_id" value="{chid}" />
   <button type="submit" class="rr-btn-compact">Run</button>
 </form>"#,
-                csrf = escape_html(csrf_token),
+                slug = ctx.slug,
+                cid = ctx.cid,
+                csrf = ctx.csrf_esc,
                 chid = escape_html(&ch.id)
             )
         };
@@ -1532,30 +1724,28 @@ pub fn render_claim_panes(
             .and_then(|r| {
                 let out_opt = format_check_output_tails(&r.stdout_tail, &r.stderr_tail);
                 let is_non_cx_fail =
-                    !r.passed && !is_dead_end_cx_witness(doc.frontmatter.kind, r.kind);
+                    !r.passed && !is_dead_end_cx_witness(ctx.doc.frontmatter.kind, r.kind);
                 if is_non_cx_fail {
                     shown_failing_receipts.push(r);
                 }
                 let show_capture = is_non_cx_fail
-                    && !mode.is_read_only()
-                    && doc.frontmatter.kind != CardKind::DeadEnd;
+                    && !ctx.mode.is_read_only()
+                    && ctx.doc.frontmatter.kind != CardKind::DeadEnd;
                 if out_opt.is_none() && !show_capture {
                     return None;
                 }
                 let body_html = match out_opt.as_deref() {
                     Some(txt) => format!(r#"<pre class="rr-code-pre">{}</pre>"#, escape_html(txt)),
-                    None => {
-                        r#"<div class="small muted" style="margin-top:6px">(no stdout/stderr captured)</div>"#
-                            .to_string()
-                    }
+                    None => r#"<div class="small muted" style="margin-top:6px">(no stdout/stderr captured)</div>"#
+                        .to_string(),
                 };
                 let capture_html = if show_capture {
-                    let stmt_tag = if is_check_receipt_current_for_state(td, ch, r, st) {
+                    let stmt_tag = if is_check_receipt_current_for_state(ctx.td, ch, r, ctx.st) {
                         "current stmt"
                     } else {
                         "prior/stale check"
                     };
-                    make_dead_end_capture_form(
+                    ctx.dead_end_capture_form(
                         &r.check_id,
                         r.exit_code,
                         stmt_tag,
@@ -1573,10 +1763,10 @@ pub fn render_claim_panes(
             .unwrap_or_default();
 
         let inspect_lean_btn = if ch.kind == CheckKind::FormalProof
-            && let Ok(p) = crate::workspace::safe_join(&td.dir, &ch.path)
-            && let Some(&fidx) = lean_file_idx_by_canon.get(&p.canonicalize().unwrap_or(p))
+            && let Ok(p) = crate::workspace::safe_join(&ctx.td.dir, &ch.path)
+            && let Some(&fidx) = lean.file_idx_by_canon.get(&p.canonicalize().unwrap_or(p))
         {
-            let tline = lean_target_line_by_check.get(&ch.id).copied().unwrap_or(0);
+            let tline = lean.target_line_by_check.get(&ch.id).copied().unwrap_or(0);
             format!(
                 r#" <span class="meta-sep">&middot;</span><button type="button" class="btn-link lean-inspect-btn" onclick="inspectLeanCheck({fidx}, {tline})">Inspect Lean</button>"#
             )
@@ -1585,14 +1775,14 @@ pub fn render_claim_panes(
         };
         let changed_imports_note = if ch.kind == CheckKind::FormalProof
             && let Some(r) = rec
-            && !is_check_receipt_current_for_state(td, ch, r, st)
-            && st.matches_receipt_hash(&r.claim_hash)
-            && let Ok(p) = crate::workspace::safe_join(&td.dir, &ch.path)
+            && !is_check_receipt_current_for_state(ctx.td, ch, r, ctx.st)
+            && ctx.st.matches_receipt_hash(&r.claim_hash)
+            && let Ok(p) = crate::workspace::safe_join(&ctx.td.dir, &ch.path)
             && p.is_file()
         {
             let closure = crate::lean::resolve_local_lean_imports(
-                &ws.root,
-                &td.dir,
+                &ctx.ws.root,
+                &ctx.td.dir,
                 &p,
                 ch.module.as_deref(),
             );
@@ -1651,100 +1841,298 @@ pub fn render_claim_panes(
     if checks_html.is_empty() {
         checks_html.push_str(r#"<div class="small muted">No checks bound in frontmatter.</div>"#);
     }
+    checks_html.push_str(&render_prior_check_failures(ctx, &shown_failing_receipts));
+    checks_html
+}
 
-    if let Some(ev_doc) = ev {
-        const MAX_WB_CHECK_FAILURES: usize = 20;
-        let prior_failures: Vec<&CheckFailureEntry> = ev_doc
-            .check_failure_history
-            .iter()
-            .rev()
-            .filter(|entry| {
-                !shown_failing_receipts
-                    .iter()
-                    .any(|r| entry.matches_receipt(r))
-            })
-            .collect();
-        if !prior_failures.is_empty() {
-            let mut hist_items = String::new();
-            for entry in prior_failures.iter().take(MAX_WB_CHECK_FAILURES) {
-                let stmt_lbl = match entry.statement_hash.as_deref() {
-                    Some(s) if s == st.statement_hash => "current stmt".to_string(),
-                    Some(s) => {
-                        let short: String = s.chars().take(7).collect();
-                        format!("prior stmt {short}")
-                    }
-                    None => "stmt unknown".to_string(),
-                };
-                let git_lbl = entry
-                    .git_sha
-                    .as_deref()
-                    .map(|g| {
-                        let short: String = g.chars().take(7).collect();
-                        format!(" &middot; git {}", escape_html(&short))
-                    })
-                    .unwrap_or_default();
-                let ax_html = entry
-                    .lean_axioms
-                    .as_ref()
-                    .map(|ax| {
-                        let disp = if ax.is_empty() {
-                            "none".to_string()
-                        } else {
-                            ax.join(", ")
-                        };
-                        format!(
-                            r#"<div class="rr-check-path">Axioms: <code>{}</code></div>"#,
-                            escape_html(&disp)
-                        )
-                    })
-                    .unwrap_or_default();
-                let out_opt = format_check_output_tails(&entry.stdout_tail, &entry.stderr_tail);
-                let pre_html = match out_opt.as_deref() {
-                    Some(txt) => format!(r#"<pre class="rr-code-pre">{}</pre>"#, escape_html(txt)),
-                    None => {
-                        r#"<div class="small muted" style="margin-top:4px">(no stdout/stderr captured)</div>"#
-                            .to_string()
-                    }
-                };
-                let capture_html = make_dead_end_capture_form(
-                    &entry.check_id,
-                    entry.exit_code,
-                    &stmt_lbl,
-                    out_opt.as_deref(),
-                    entry.lean_axioms.as_deref(),
-                );
-                hist_items.push_str(&format!(
-                    r#"<div class="rr-cx-item">
-  <div class="rr-cx-head"><strong><code>{cid_e}</code></strong> <span class="small muted">({kind} &middot; exit {exit} &middot; {ran_at} &middot; {stmt}{git})</span></div>
-  {ax_html}{pre_html}{capture_html}
-</div>"#,
-                    cid_e = escape_html(&entry.check_id),
-                    kind = escape_html(entry.kind.label()),
-                    exit = entry.exit_code,
-                    ran_at = escape_html(&entry.ran_at.format("%Y-%m-%d %H:%M UTC").to_string()),
-                    stmt = escape_html(&stmt_lbl),
-                    git = git_lbl,
-                ));
-            }
-            if prior_failures.len() > MAX_WB_CHECK_FAILURES {
-                hist_items.push_str(&format!(
-                    r#"<div class="small muted" style="margin-top:6px">Showing newest {MAX_WB_CHECK_FAILURES} of {} recorded failures (full history in <code>.evidence/</code>).</div>"#,
-                    prior_failures.len()
-                ));
-            }
-            checks_html.push_str(&format!(
-                r#"<details class="rr-subform" id="rr-check-failure-history">
-  <summary class="small muted">Prior check failures ({})</summary>
-  {hist_items}
-</details>"#,
-                prior_failures.len()
-            ));
-        }
+fn render_claim_verify_and_manual_forms(ctx: &ClaimPaneCtx<'_>) -> String {
+    let ref_rec = ctx.ref_rec();
+    let st = ctx.st;
+    let slug = &ctx.slug;
+    let cid = &ctx.cid;
+    let csrf = &ctx.csrf_esc;
+
+    let has_current_fail =
+        st.referee_current && ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Fail);
+    let has_open_gap = st.referee_current
+        && ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Gap)
+        && !st.referee_gap_waived;
+    let mut other_warns = Vec::new();
+    if !st.referee_current {
+        other_warns.push("no current referee pass");
+    } else if ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Abstain) {
+        other_warns.push("referee abstained on current hash");
     }
+    if st.has_failed_check {
+        other_warns.push("a bound check failed");
+    }
+    if st.check_modified_since_referee {
+        other_warns.push("check script modified since last referee pass");
+    }
+    if ctx.td.config.mode == VerificationMode::Formal && !st.has_passed_formal {
+        other_warns.push("formal thread missing passing formal_proof check");
+    }
+    if st
+        .taint_entries
+        .iter()
+        .any(|te| te.kind != TaintKind::OpenRefereeGap)
+    {
+        other_warns.push("upstream or source flags present");
+    }
+    let warn_box = if has_open_gap && other_warns.is_empty() {
+        r#"<div class="rr-blocker-line">Open referee gap on this revision. Check the box below with a reason to waive it and unblock downstream cards.</div>"#.to_string()
+    } else if has_open_gap {
+        format!(
+            r#"<div class="rr-blocker-line">Open referee gap plus {}. Waiving clears only the gap; other flags stay until resolved.</div>"#,
+            other_warns.join(", ")
+        )
+    } else if !other_warns.is_empty() {
+        format!(
+            r#"<div class="rr-blocker-line">Override: {}. Card stays flagged until cleared.</div>"#,
+            other_warns.join(", ")
+        )
+    } else {
+        String::new()
+    };
+    let waive_checkbox = if has_open_gap {
+        format!(
+            r#"<label class="rr-check-opt"><input type="checkbox" name="waive_gap" value="1" /><span>Waive open referee gap on <code>{}</code> (requires reason below)</span></label>"#,
+            escape_html(&st.short_hash)
+        )
+    } else {
+        String::new()
+    };
+    let note_required = has_open_gap || !other_warns.is_empty();
+    let note_ph = if has_open_gap {
+        "Reason for waiving/accepting gap (required)"
+    } else if !other_warns.is_empty() {
+        "Override reason (required)"
+    } else {
+        "Optional sign-off note"
+    };
+    let second_opinion_html = if st.referee_current && !ctx.runnable.is_empty() {
+        let last_drv = ref_rec
+            .and_then(|r| r.driver.as_deref())
+            .or(ctx.effective_ref_driver.as_deref())
+            .unwrap_or("");
+        let last_fam = ref_rec.and_then(|r| {
+            crate::drivers::resolve_record_model_family(
+                r.model_family.as_deref(),
+                r.driver.as_deref(),
+                r.model.as_deref(),
+                ctx.drivers,
+            )
+        });
+        let preferred_alt = ctx
+            .runnable
+            .iter()
+            .find(|(n, cfg)| {
+                *n != last_drv
+                    && last_fam.as_deref().is_some_and(|lf| {
+                        crate::drivers::infer_model_family(None, Some(cfg)).is_some_and(|f| f != lf)
+                    })
+            })
+            .or_else(|| ctx.runnable.iter().find(|(n, _)| *n != last_drv))
+            .map(|(n, _)| *n)
+            .unwrap_or(last_drv);
+        let so_opts = render_driver_options(&ctx.runnable, preferred_alt);
+        let def_eff = ctx
+            .effective_settings
+            .as_ref()
+            .map_or(EffortLevel::High, |s| s.default_referee_effort);
+        format!(
+            r#"<details class="rr-subform">
+  <summary>Get second opinion</summary>
+  <form method="post" action="/t/{slug}/c/{cid}/run-referee" class="form-stack">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select name="driver" aria-label="Second opinion driver">{so_opts}</select>
+    <input type="text" name="model" placeholder="Model override (optional, e.g. opus, o3)" />
+    <select name="effort" aria-label="Second opinion effort">
+      <option value="">Effort: default ({def_eff})</option>
+      <option value="low">low</option>
+      <option value="medium">medium</option>
+      <option value="high">high</option>
+      <option value="max">max</option>
+    </select>
+    <button type="submit">Run second opinion</button>
+  </form>
+</details>"#,
+        )
+    } else {
+        String::new()
+    };
+    let verify_section_html = if has_current_fail {
+        r#"<div class="rr-blocker-line">Current referee verdict is FAIL — human sign-off is blocked until the error is fixed and re-refereed.</div>"#.to_string()
+    } else {
+        format!(
+            r#"{warn_box}
+  <form method="post" action="/t/{slug}/c/{cid}/verify" class="form-stack">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    {waive_checkbox}
+    <input type="text" name="note" placeholder="{note_ph}" {req_attr} />
+    <button type="submit" class="primary">Stamp sign-off ({h})</button>
+  </form>"#,
+            h = escape_html(&st.short_hash),
+            req_attr = if note_required { "required" } else { "" },
+        )
+    };
+    format!(
+        r#"{second_opinion_html}<details class="rr-subform">
+  <summary><strong>Verify (human sign-off)</strong></summary>
+  {verify_section_html}
+</details>
+<details class="rr-subform">
+  <summary class="muted">Record manual referee verdict</summary>
+  <form method="post" action="/t/{slug}/c/{cid}/referee" class="form-stack">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select name="verdict">
+      <option value="PASS">PASS</option>
+      <option value="GAP">GAP</option>
+      <option value="ABSTAIN">ABSTAIN</option>
+      <option value="FAIL">FAIL</option>
+      <option value="AUTO">Auto-parse pasted verdict</option>
+    </select>
+    <input type="text" name="reviewer" value="human" required />
+    <textarea name="notes" rows="3" required placeholder="Findings..."></textarea>
+    <button type="submit">Record verdict</button>
+  </form>
+</details>"#,
+    )
+}
 
+fn render_card_lifecycle_controls(ctx: &ClaimPaneCtx<'_>) -> String {
+    let slug = &ctx.slug;
+    let cid = &ctx.cid;
+    let csrf = &ctx.csrf_esc;
+    let kind_disabled = if ctx.st.statement_locked {
+        " disabled"
+    } else {
+        ""
+    };
+    let kind_title = if ctx.st.statement_locked {
+        r#" title="Unlock statement before changing card kind""#
+    } else {
+        ""
+    };
+    let kind_extra = if ctx.st.statement_locked {
+        r#"<div class="small muted" style="margin-top:4px">Unlock statement to change card kind.</div>"#
+            .to_string()
+    } else if ctx.doc.frontmatter.kind == CardKind::Claim
+        && crate::workspace::has_substantive_proof(ctx.doc)
+    {
+        r#"<label class="rr-check-opt" style="margin-top:4px"><input type="checkbox" name="force" value="1" form="wb-kind-form" /><span>Keep existing proof when converting off claim</span></label>"#
+            .to_string()
+    } else {
+        String::new()
+    };
+    let prio_row = if ctx.doc.frontmatter.kind == CardKind::Claim {
+        format!(
+            r#"
+<div class="rr-lifecycle-row">
+  <span class="muted">Priority</span>
+  <form method="post" action="/t/{slug}/c/{cid}/priority">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select name="priority" aria-label="Frontier priority">
+      <option value="high"{p_hi}>high</option>
+      <option value="normal"{p_nm}>normal</option>
+      <option value="low"{p_lo}>low</option>
+    </select>
+    <button type="submit" class="rr-btn-compact">Update</button>
+  </form>
+</div>"#,
+            p_hi = if ctx.doc.frontmatter.priority == CardPriority::High {
+                " selected"
+            } else {
+                ""
+            },
+            p_nm = if ctx.doc.frontmatter.priority == CardPriority::Normal {
+                " selected"
+            } else {
+                ""
+            },
+            p_lo = if ctx.doc.frontmatter.priority == CardPriority::Low {
+                " selected"
+            } else {
+                ""
+            },
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<div class="rr-lifecycle-row"{kind_title}>
+  <span class="muted">Kind</span>
+  <form id="wb-kind-form" method="post" action="/t/{slug}/c/{cid}/kind">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select name="kind" aria-label="Card kind"{kind_disabled}>
+      <option value="claim"{k_clm}>claim</option>
+      <option value="definition"{k_def}>definition</option>
+      <option value="example"{k_ex}>example</option>
+      <option value="dead_end"{k_dead}>dead_end</option>
+    </select>
+    <button type="submit" class="rr-btn-compact"{kind_disabled}>Update</button>
+  </form>
+</div>{kind_extra}
+<div class="rr-lifecycle-row">
+  <span class="muted">Lifecycle</span>
+  <form method="post" action="/t/{slug}/c/{cid}/lifecycle">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select name="lifecycle" aria-label="Claim lifecycle">
+      <option value="active"{lc_act}>active</option>
+      <option value="parked"{lc_prk}>parked</option>
+      <option value="superseded"{lc_sup}>superseded</option>
+      <option value="abandoned"{lc_abn}>abandoned</option>
+    </select>
+    <button type="submit" class="rr-btn-compact">Update</button>
+  </form>
+</div>{prio_row}"#,
+        k_clm = if ctx.doc.frontmatter.kind == CardKind::Claim {
+            " selected"
+        } else {
+            ""
+        },
+        k_def = if ctx.doc.frontmatter.kind == CardKind::Definition {
+            " selected"
+        } else {
+            ""
+        },
+        k_ex = if ctx.doc.frontmatter.kind == CardKind::Example {
+            " selected"
+        } else {
+            ""
+        },
+        k_dead = if ctx.doc.frontmatter.kind == CardKind::DeadEnd {
+            " selected"
+        } else {
+            ""
+        },
+        lc_act = if ctx.doc.frontmatter.lifecycle == Lifecycle::Active {
+            " selected"
+        } else {
+            ""
+        },
+        lc_prk = if ctx.doc.frontmatter.lifecycle == Lifecycle::Parked {
+            " selected"
+        } else {
+            ""
+        },
+        lc_sup = if ctx.doc.frontmatter.lifecycle == Lifecycle::Superseded {
+            " selected"
+        } else {
+            ""
+        },
+        lc_abn = if ctx.doc.frontmatter.lifecycle == Lifecycle::Abandoned {
+            " selected"
+        } else {
+            ""
+        },
+    )
+}
+
+fn render_referee_and_signoff_section(ctx: &ClaimPaneCtx<'_>, fid_prompt_url: &str) -> String {
     let mut ref_html = String::new();
-    if doc.frontmatter.kind == CardKind::Claim {
-        let precheck = run_referee_prechecks(ws, td, eval, cid_raw);
+    if ctx.doc.frontmatter.kind == CardKind::Claim {
+        let precheck = run_referee_prechecks(ctx.ws, ctx.td, ctx.eval, ctx.cid_raw);
         if !precheck.blockers.is_empty() || !precheck.warnings.is_empty() {
             let mut items = String::new();
             for b in &precheck.blockers {
@@ -1773,8 +2161,8 @@ pub fn render_claim_panes(
             ));
         }
     }
-    if doc.frontmatter.kind != CardKind::Claim {
-        let msg = match doc.frontmatter.kind {
+    if ctx.doc.frontmatter.kind != CardKind::Claim {
+        let msg = match ctx.doc.frontmatter.kind {
             CardKind::Definition => "Definitions do not require a referee pass.",
             CardKind::Example => "Examples do not require a referee pass.",
             CardKind::DeadEnd => {
@@ -1783,7 +2171,7 @@ pub fn render_claim_panes(
             CardKind::Claim => "",
         };
         ref_html.push_str(&format!(r#"<div class="small muted">{msg}</div>"#));
-        if let Some(r) = ev.and_then(|e| e.referee.as_ref()) {
+        if let Some(r) = ctx.ref_rec() {
             ref_html.push_str(&format!(
                 r#"<details class="rr-subform">
   <summary class="small muted">Prior claim referee record ({v}, historical)</summary>
@@ -1793,13 +2181,13 @@ pub fn render_claim_panes(
                 notes = escape_html(&r.notes),
             ));
         }
-    } else if let Some(r) = ev.and_then(|e| e.referee.as_ref()) {
-        if st.referee_stale {
+    } else if let Some(r) = ctx.ref_rec() {
+        if ctx.st.referee_stale {
             let short_ref_hash: String = r.claim_hash.chars().take(7).collect();
             ref_html.push_str(&format!(
                 r#"<div class="rr-blocker-line">Outdated: bound to <code>{}</code>, current hash is <code>{}</code>.</div>"#,
                 escape_html(&short_ref_hash),
-                escape_html(&st.short_hash)
+                escape_html(&ctx.st.short_hash)
             ));
         }
         let v_cls = match r.verdict {
@@ -1807,14 +2195,14 @@ pub fn render_claim_panes(
             RefereeVerdict::Gap | RefereeVerdict::Abstain => "warning",
             RefereeVerdict::Fail => "error",
         };
-        let passes = ev.map(|e| e.all_referee_passes()).unwrap_or_default();
+        let passes = ctx.ev.map(|e| e.all_referee_passes()).unwrap_or_default();
         let verdict_heading = if r.is_precheck() {
-            if st.referee_gap_waived {
+            if ctx.st.referee_gap_waived {
                 "Pre-check blocked (waived)".to_string()
             } else {
                 "Pre-check blocked".to_string()
             }
-        } else if st.referee_gap_waived {
+        } else if ctx.st.referee_gap_waived {
             format!("Verdict: {} (waived)", r.verdict)
         } else if passes.len() > 1 {
             format!("Governing: {} ({} passes)", r.verdict, passes.len())
@@ -1873,11 +2261,11 @@ pub fn render_claim_panes(
         ref_html.push_str(r#"<div class="small muted">No referee record yet.</div>"#);
     }
 
-    if doc.frontmatter.kind == CardKind::Claim
-        && let Some(e) = ev
+    if ctx.doc.frontmatter.kind == CardKind::Claim
+        && let Some(e) = ctx.ev
     {
-        let cur_check_hashes = current_check_file_hashes(td, doc);
-        let summary = summarize_card_referee_audit(e, st, &cur_check_hashes, drivers);
+        let cur_check_hashes = current_check_file_hashes(ctx.td, ctx.doc);
+        let summary = summarize_card_referee_audit(e, ctx.st, &cur_check_hashes, ctx.drivers);
         if summary.attempt_count > 0 {
             let prior_rejections = summary.prior_gap_count + summary.prior_fail_count;
             let attempts_lbl = if summary.attempt_count == 1 {
@@ -1924,8 +2312,8 @@ pub fn render_claim_panes(
         }
     }
 
-    if doc.frontmatter.kind == CardKind::Claim
-        && let Some(hs) = ev.and_then(|e| e.human_signoff.as_ref())
+    if ctx.doc.frontmatter.kind == CardKind::Claim
+        && let Some(hs) = ctx.ev.and_then(|e| e.human_signoff.as_ref())
     {
         let by_html = hs
             .signed_by
@@ -1933,15 +2321,15 @@ pub fn render_claim_panes(
             .filter(|s| !s.trim().is_empty())
             .map(|s| format!(" by {}", escape_html(s.trim())))
             .unwrap_or_default();
-        let hs_label = if st.human_current && st.referee_gap_waived {
+        let hs_label = if ctx.st.human_current && ctx.st.referee_gap_waived {
             format!(
                 "Signed on <code>{}</code>{by_html} &middot; waived referee gap",
-                escape_html(&st.short_hash)
+                escape_html(&ctx.st.short_hash)
             )
-        } else if st.human_current {
+        } else if ctx.st.human_current {
             format!(
                 "Signed on <code>{}</code>{by_html}",
-                escape_html(&st.short_hash)
+                escape_html(&ctx.st.short_hash)
             )
         } else if !by_html.is_empty() {
             format!("Invalidated by edit (prior sign-off{by_html})")
@@ -1958,350 +2346,38 @@ pub fn render_claim_panes(
         ));
     }
 
-    if !mode.is_read_only() {
-        if doc.frontmatter.kind == CardKind::Claim {
-            let has_current_fail =
-                st.referee_current && ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Fail);
-            let has_open_gap = st.referee_current
-                && ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Gap)
-                && !st.referee_gap_waived;
-            let mut other_warns = Vec::new();
-            if !st.referee_current {
-                other_warns.push("no current referee pass");
-            } else if ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Abstain) {
-                other_warns.push("referee abstained on current hash");
-            }
-            if st.has_failed_check {
-                other_warns.push("a bound check failed");
-            }
-            if st.check_modified_since_referee {
-                other_warns.push("check script modified since last referee pass");
-            }
-            if td.config.mode == VerificationMode::Formal && !st.has_passed_formal {
-                other_warns.push("formal thread missing passing formal_proof check");
-            }
-            if st
-                .taint_entries
-                .iter()
-                .any(|te| te.kind != TaintKind::OpenRefereeGap)
-            {
-                other_warns.push("upstream or source flags present");
-            }
-            let warn_box = if has_open_gap && other_warns.is_empty() {
-                r#"<div class="rr-blocker-line">Open referee gap on this revision. Check the box below with a reason to waive it and unblock downstream cards.</div>"#.to_string()
-            } else if has_open_gap {
-                format!(
-                    r#"<div class="rr-blocker-line">Open referee gap plus {}. Waiving clears only the gap; other flags stay until resolved.</div>"#,
-                    other_warns.join(", ")
-                )
-            } else if !other_warns.is_empty() {
-                format!(
-                    r#"<div class="rr-blocker-line">Override: {}. Card stays flagged until cleared.</div>"#,
-                    other_warns.join(", ")
-                )
-            } else {
-                String::new()
-            };
-            let waive_checkbox = if has_open_gap {
-                format!(
-                    r#"<label class="rr-check-opt"><input type="checkbox" name="waive_gap" value="1" /><span>Waive open referee gap on <code>{}</code> (requires reason below)</span></label>"#,
-                    escape_html(&st.short_hash)
-                )
-            } else {
-                String::new()
-            };
-            let note_required = has_open_gap || !other_warns.is_empty();
-            let note_ph = if has_open_gap {
-                "Reason for waiving/accepting gap (required)"
-            } else if !other_warns.is_empty() {
-                "Override reason (required)"
-            } else {
-                "Optional sign-off note"
-            };
-            let second_opinion_html = if st.referee_current && !runnable.is_empty() {
-                let last_drv = ref_rec
-                    .and_then(|r| r.driver.as_deref())
-                    .or(effective_ref_driver.as_deref())
-                    .unwrap_or("");
-                let last_fam = ref_rec.and_then(|r| {
-                    crate::drivers::resolve_record_model_family(
-                        r.model_family.as_deref(),
-                        r.driver.as_deref(),
-                        r.model.as_deref(),
-                        drivers,
-                    )
-                });
-                let preferred_alt = runnable
-                    .iter()
-                    .find(|(n, cfg)| {
-                        *n != last_drv
-                            && last_fam.as_deref().is_some_and(|lf| {
-                                crate::drivers::infer_model_family(None, Some(cfg))
-                                    .is_some_and(|f| f != lf)
-                            })
-                    })
-                    .or_else(|| runnable.iter().find(|(n, _)| *n != last_drv))
-                    .map(|(n, _)| *n)
-                    .unwrap_or(last_drv);
-                let so_opts = render_driver_options(&runnable, preferred_alt);
-                let def_eff = effective_settings
-                    .as_ref()
-                    .map_or(EffortLevel::High, |s| s.default_referee_effort);
-                format!(
-                    r#"<details class="rr-subform">
-  <summary>Get second opinion</summary>
-  <form method="post" action="/t/{slug}/c/{cid}/run-referee" class="form-stack">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <select name="driver" aria-label="Second opinion driver">{so_opts}</select>
-    <input type="text" name="model" placeholder="Model override (optional, e.g. opus, o3)" />
-    <select name="effort" aria-label="Second opinion effort">
-      <option value="">Effort: default ({def_eff})</option>
-      <option value="low">low</option>
-      <option value="medium">medium</option>
-      <option value="high">high</option>
-      <option value="max">max</option>
-    </select>
-    <button type="submit">Run second opinion</button>
-  </form>
-</details>"#,
-                    csrf = escape_html(csrf_token),
-                )
-            } else {
-                String::new()
-            };
-            let verify_section_html = if has_current_fail {
-                r#"<div class="rr-blocker-line">Current referee verdict is FAIL — human sign-off is blocked until the error is fixed and re-refereed.</div>"#.to_string()
-            } else {
-                format!(
-                    r#"{warn_box}
-  <form method="post" action="/t/{slug}/c/{cid}/verify" class="form-stack">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    {waive_checkbox}
-    <input type="text" name="note" placeholder="{note_ph}" {req_attr} />
-    <button type="submit" class="primary">Stamp sign-off ({h})</button>
-  </form>"#,
-                    csrf = escape_html(csrf_token),
-                    h = escape_html(&st.short_hash),
-                    req_attr = if note_required { "required" } else { "" },
-                )
-            };
-            ref_html.push_str(&format!(
-                r#"{second_opinion_html}<details class="rr-subform">
-  <summary><strong>Verify (human sign-off)</strong></summary>
-  {verify_section_html}
-</details>
-<details class="rr-subform">
-  <summary class="muted">Record manual referee verdict</summary>
-  <form method="post" action="/t/{slug}/c/{cid}/referee" class="form-stack">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <select name="verdict">
-      <option value="PASS">PASS</option>
-      <option value="GAP">GAP</option>
-      <option value="ABSTAIN">ABSTAIN</option>
-      <option value="FAIL">FAIL</option>
-      <option value="AUTO">Auto-parse pasted verdict</option>
-    </select>
-    <input type="text" name="reviewer" value="human" required />
-    <textarea name="notes" rows="3" required placeholder="Findings..."></textarea>
-    <button type="submit">Record verdict</button>
-  </form>
-</details>"#,
-                csrf = escape_html(csrf_token),
-            ));
-        }
-
-        // Compact opt-in Statement Fidelity Check subform (collapsed by default; omitted on DEAD cards;
-        // shared with ReadOnly/StaticExport via `render_fidelity_section`).
-        ref_html.push_str(&render_fidelity_section(
-            ws,
-            td,
-            doc,
-            cid_raw,
-            &slug,
-            &cid,
-            st,
-            ev,
-            &runnable,
-            effective_ref_driver.as_deref(),
-            &fid_prompt_url,
-            mode,
-            csrf_token,
-        ));
-
-        let kind_disabled = if st.statement_locked { " disabled" } else { "" };
-        let kind_title = if st.statement_locked {
-            r#" title="Unlock statement before changing card kind""#
-        } else {
-            ""
-        };
-        let kind_extra = if st.statement_locked {
-            r#"<div class="small muted" style="margin-top:4px">Unlock statement to change card kind.</div>"#.to_string()
-        } else if doc.frontmatter.kind == CardKind::Claim
-            && crate::workspace::has_substantive_proof(doc)
-        {
-            r#"<label class="rr-check-opt" style="margin-top:4px"><input type="checkbox" name="force" value="1" form="wb-kind-form" /><span>Keep existing proof when converting off claim</span></label>"#.to_string()
-        } else {
-            String::new()
-        };
-        let prio_row = if doc.frontmatter.kind == CardKind::Claim {
-            format!(
-                r#"
-<div class="rr-lifecycle-row">
-  <span class="muted">Priority</span>
-  <form method="post" action="/t/{slug}/c/{cid}/priority">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <select name="priority" aria-label="Frontier priority">
-      <option value="high"{p_hi}>high</option>
-      <option value="normal"{p_nm}>normal</option>
-      <option value="low"{p_lo}>low</option>
-    </select>
-    <button type="submit" class="rr-btn-compact">Update</button>
-  </form>
-</div>"#,
-                csrf = escape_html(csrf_token),
-                p_hi = if doc.frontmatter.priority == CardPriority::High {
-                    " selected"
-                } else {
-                    ""
-                },
-                p_nm = if doc.frontmatter.priority == CardPriority::Normal {
-                    " selected"
-                } else {
-                    ""
-                },
-                p_lo = if doc.frontmatter.priority == CardPriority::Low {
-                    " selected"
-                } else {
-                    ""
-                },
-            )
-        } else {
-            String::new()
-        };
-        ref_html.push_str(&format!(
-            r#"<div class="rr-lifecycle-row"{kind_title}>
-  <span class="muted">Kind</span>
-  <form id="wb-kind-form" method="post" action="/t/{slug}/c/{cid}/kind">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <select name="kind" aria-label="Card kind"{kind_disabled}>
-      <option value="claim"{k_clm}>claim</option>
-      <option value="definition"{k_def}>definition</option>
-      <option value="example"{k_ex}>example</option>
-      <option value="dead_end"{k_dead}>dead_end</option>
-    </select>
-    <button type="submit" class="rr-btn-compact"{kind_disabled}>Update</button>
-  </form>
-</div>{kind_extra}
-<div class="rr-lifecycle-row">
-  <span class="muted">Lifecycle</span>
-  <form method="post" action="/t/{slug}/c/{cid}/lifecycle">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <select name="lifecycle" aria-label="Claim lifecycle">
-      <option value="active"{lc_act}>active</option>
-      <option value="parked"{lc_prk}>parked</option>
-      <option value="superseded"{lc_sup}>superseded</option>
-      <option value="abandoned"{lc_abn}>abandoned</option>
-    </select>
-    <button type="submit" class="rr-btn-compact">Update</button>
-  </form>
-</div>{prio_row}"#,
-            csrf = escape_html(csrf_token),
-            k_clm = if doc.frontmatter.kind == CardKind::Claim {
-                " selected"
-            } else {
-                ""
-            },
-            k_def = if doc.frontmatter.kind == CardKind::Definition {
-                " selected"
-            } else {
-                ""
-            },
-            k_ex = if doc.frontmatter.kind == CardKind::Example {
-                " selected"
-            } else {
-                ""
-            },
-            k_dead = if doc.frontmatter.kind == CardKind::DeadEnd {
-                " selected"
-            } else {
-                ""
-            },
-            lc_act = if doc.frontmatter.lifecycle == Lifecycle::Active {
-                " selected"
-            } else {
-                ""
-            },
-            lc_prk = if doc.frontmatter.lifecycle == Lifecycle::Parked {
-                " selected"
-            } else {
-                ""
-            },
-            lc_sup = if doc.frontmatter.lifecycle == Lifecycle::Superseded {
-                " selected"
-            } else {
-                ""
-            },
-            lc_abn = if doc.frontmatter.lifecycle == Lifecycle::Abandoned {
-                " selected"
-            } else {
-                ""
-            },
-        ));
-    } else {
-        ref_html.push_str(&render_fidelity_section(
-            ws,
-            td,
-            doc,
-            cid_raw,
-            &slug,
-            &cid,
-            st,
-            ev,
-            &[],
-            effective_ref_driver.as_deref(),
-            &fid_prompt_url,
-            mode,
-            csrf_token,
-        ));
+    if !ctx.mode.is_read_only() && ctx.doc.frontmatter.kind == CardKind::Claim {
+        ref_html.push_str(&render_claim_verify_and_manual_forms(ctx));
     }
 
-    // Shared Unlink helper (modal-confirmed via shell.rs)
-    let csrf_esc = escape_html(csrf_token);
-    let make_unlink_form = |field: &str, val: &str, kind_lbl: &str, display_lbl: &str| -> String {
-        if mode.is_read_only() {
-            return String::new();
-        }
-        format!(
-            r#"<form method="post" action="/t/{slug}/c/{cid}/links" class="unlink-form rr-inline-form" data-unlink-kind="{kind}" data-unlink-label="{disp}">
-  <input type="hidden" name="csrf" value="{csrf_esc}" />
-  <input type="hidden" name="field" value="{field}" />
-  <input type="hidden" name="value" value="{v}" />
-  <input type="hidden" name="op" value="remove" />
-  <button type="submit" class="btn-unlink">Unlink</button>
-</form>"#,
-            kind = escape_html(kind_lbl),
-            disp = escape_html(display_lbl),
-            v = escape_html(val),
-        )
-    };
+    // Compact opt-in Statement Fidelity Check subform (collapsed by default; omitted on DEAD cards;
+    // shared across LocalEdit, ReadOnly, and StaticExport).
+    ref_html.push_str(&render_fidelity_section(ctx, fid_prompt_url));
 
-    // Tab 2: Premises (Upstream cards + Cited sources/excerpts + Downstream Used by + Link picker)
+    if !ctx.mode.is_read_only() {
+        ref_html.push_str(&render_card_lifecycle_controls(ctx));
+    }
+
+    ref_html
+}
+
+fn render_upstream_cards(ctx: &ClaimPaneCtx<'_>) -> String {
     let mut upstream_html = String::new();
-    for d in &doc.frontmatter.deps {
-        let (dep_t, dep_c) = parse_card_ref(&td.slug, d);
-        if let (Some(dc), Some(dst)) = (ws.card(dep_t, dep_c), ws_eval.card(dep_t, dep_c)) {
-            let disp_title = if dep_t != td.slug {
+    for d in &ctx.doc.frontmatter.deps {
+        let (dep_t, dep_c) = parse_card_ref(&ctx.td.slug, d);
+        if let (Some(dc), Some(dst)) = (ctx.ws.card(dep_t, dep_c), ctx.ws_eval.card(dep_t, dep_c)) {
+            let disp_title = if dep_t != ctx.td.slug {
                 format!("{dep_t}: {}", dc.frontmatter.title)
             } else {
                 dc.frontmatter.title.clone()
             };
-            let unlink = make_unlink_form("deps", d, "upstream card", &disp_title);
+            let unlink = ctx.unlink_form("deps", d, "upstream card", &disp_title);
             let foot = if unlink.is_empty() {
                 String::new()
             } else {
                 format!(r#"<div class="premise-foot">{unlink}</div>"#)
             };
-            let thread_prefix = if dep_t != td.slug {
+            let thread_prefix = if dep_t != ctx.td.slug {
                 format!(
                     r#"<span class="rr-tag-prefix">{}/</span>"#,
                     escape_html(dep_t)
@@ -2330,7 +2406,7 @@ pub fn render_claim_panes(
                 lbl = escape_html(&dst.label),
             ));
         } else {
-            let unlink = make_unlink_form("deps", d, "upstream card", d);
+            let unlink = ctx.unlink_form("deps", d, "upstream card", d);
             let foot = if unlink.is_empty() {
                 String::new()
             } else {
@@ -2345,13 +2421,17 @@ pub fn render_claim_panes(
     if upstream_html.is_empty() {
         upstream_html.push_str(r#"<div class="small muted">No upstream cards linked.</div>"#);
     }
+    upstream_html
+}
 
+fn render_cited_sources(ctx: &ClaimPaneCtx<'_>) -> String {
     let mut sources_html = String::new();
-    for raw_ref in &doc.frontmatter.sources {
+    let lib_t_q = ctx.lib_thread_query();
+    for raw_ref in &ctx.doc.frontmatter.sources {
         let (sid, ex_opt) = parse_source_ref(raw_ref);
         if let Some(ex) = ex_opt {
-            if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                let glyph = crate::graph::excerpt_status_glyph(&ws.library, sid, ex, ex_doc);
+            if let Some(ex_doc) = ctx.ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+                let glyph = crate::graph::excerpt_status_glyph(&ctx.ws.library, sid, ex, ex_doc);
                 let bcls = match glyph.tone {
                     "ok" => "success",
                     "warn" => "warning",
@@ -2361,10 +2441,13 @@ pub fn render_claim_panes(
                 let status_label = if ex_doc.frontmatter.suspect {
                     "suspect"
                 } else {
-                    ws.library.effective_excerpt_status(sid, ex).short_label()
+                    ctx.ws
+                        .library
+                        .effective_excerpt_status(sid, ex)
+                        .short_label()
                 };
-                let ex_rendered = render_markdown_in_workspace(&ex_doc.body, ws, &td.slug);
-                let src_entry = ws.library.index.sources.get(sid);
+                let ex_rendered = render_markdown_in_workspace(&ex_doc.body, ctx.ws, &ctx.td.slug);
+                let src_entry = ctx.ws.library.index.sources.get(sid);
                 let src_cit = src_entry.map_or(sid, |s| s.citation.as_str());
                 let loc_suffix = ex_doc
                     .frontmatter
@@ -2376,17 +2459,12 @@ pub fn render_claim_panes(
                 } else {
                     "Open excerpt verifier"
                 };
-                let unlink = make_unlink_form(
+                let unlink = ctx.unlink_form(
                     "sources",
                     raw_ref,
                     "cited excerpt",
                     &ex_doc.frontmatter.title,
                 );
-                let lib_t_q = if mode.is_static_export() {
-                    String::new()
-                } else {
-                    format!("?t={slug}")
-                };
                 sources_html.push_str(&format!(
                     r#"<div class="premise-item">
   <div class="link-row">
@@ -2411,7 +2489,7 @@ pub fn render_claim_panes(
                     cit = escape_html(src_cit),
                 ));
             } else {
-                let unlink = make_unlink_form("sources", raw_ref, "cited excerpt", raw_ref);
+                let unlink = ctx.unlink_form("sources", raw_ref, "cited excerpt", raw_ref);
                 let foot = if unlink.is_empty() {
                     String::new()
                 } else {
@@ -2422,13 +2500,13 @@ pub fn render_claim_panes(
                     escape_html(raw_ref)
                 ));
             }
-        } else if let Some(resolved) = ws.resolve_source(&td.slug, sid) {
+        } else if let Some(resolved) = ctx.ws.resolve_source(&ctx.td.slug, sid) {
             let bcls = if resolved.provenance().is_tainted() {
                 "warning"
             } else {
                 "muted"
             };
-            let unlink = make_unlink_form("sources", raw_ref, "cited source", resolved.citation());
+            let unlink = ctx.unlink_form("sources", raw_ref, "cited source", resolved.citation());
             let foot = if unlink.is_empty() {
                 String::new()
             } else {
@@ -2436,14 +2514,9 @@ pub fn render_claim_panes(
             };
             let href = match resolved {
                 crate::workspace::ResolvedSource::ThreadLocal(_) => {
-                    format!("/t/{slug}/ledger")
+                    format!("/t/{}/ledger", ctx.slug)
                 }
                 crate::workspace::ResolvedSource::Library(_) => {
-                    let lib_t_q = if mode.is_static_export() {
-                        String::new()
-                    } else {
-                        format!("?t={slug}")
-                    };
                     format!("/library/{}{lib_t_q}", escape_html(sid))
                 }
             };
@@ -2459,7 +2532,7 @@ pub fn render_claim_panes(
                 prov = resolved.provenance().label(),
             ));
         } else {
-            let unlink = make_unlink_form("sources", raw_ref, "cited source", raw_ref);
+            let unlink = ctx.unlink_form("sources", raw_ref, "cited source", raw_ref);
             let foot = if unlink.is_empty() {
                 String::new()
             } else {
@@ -2474,77 +2547,79 @@ pub fn render_claim_panes(
     if sources_html.is_empty() {
         sources_html.push_str(r#"<div class="small muted">No sources or excerpts linked.</div>"#);
     }
+    sources_html
+}
 
-    let is_dead_end = doc.frontmatter.kind == CardKind::DeadEnd;
-
-    let mut targets_section = String::new();
-    if is_dead_end {
-        let mut t_html = String::new();
-        for t_raw in &doc.frontmatter.targets {
-            let (tgt_t, tgt_c) = parse_card_ref(&td.slug, t_raw);
-            if let (Some(tc), Some(tst)) = (ws.card(tgt_t, tgt_c), ws_eval.card(tgt_t, tgt_c)) {
-                let disp_title = if tgt_t != td.slug {
-                    format!("{tgt_t}: {}", tc.frontmatter.title)
-                } else {
-                    tc.frontmatter.title.clone()
-                };
-                let unlink = make_unlink_form("targets", t_raw, "target claim", &disp_title);
-                let foot = if unlink.is_empty() {
-                    String::new()
-                } else {
-                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
-                };
-                let thread_prefix = if tgt_t != td.slug {
-                    format!(
-                        r#"<span class="rr-tag-prefix">{}/</span>"#,
-                        escape_html(tgt_t)
-                    )
-                } else {
-                    String::new()
-                };
-                let bcls = badge_class(tst.tone);
-                t_html.push_str(&format!(
-                    r#"<div class="premise-item">
+fn render_dead_end_targets(ctx: &ClaimPaneCtx<'_>) -> String {
+    if ctx.doc.frontmatter.kind != CardKind::DeadEnd {
+        return String::new();
+    }
+    let mut t_html = String::new();
+    for t_raw in &ctx.doc.frontmatter.targets {
+        let (tgt_t, tgt_c) = parse_card_ref(&ctx.td.slug, t_raw);
+        if let (Some(tc), Some(tst)) = (ctx.ws.card(tgt_t, tgt_c), ctx.ws_eval.card(tgt_t, tgt_c)) {
+            let disp_title = if tgt_t != ctx.td.slug {
+                format!("{tgt_t}: {}", tc.frontmatter.title)
+            } else {
+                tc.frontmatter.title.clone()
+            };
+            let unlink = ctx.unlink_form("targets", t_raw, "target claim", &disp_title);
+            let foot = if unlink.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="premise-foot">{unlink}</div>"#)
+            };
+            let thread_prefix = if tgt_t != ctx.td.slug {
+                format!(
+                    r#"<span class="rr-tag-prefix">{}/</span>"#,
+                    escape_html(tgt_t)
+                )
+            } else {
+                String::new()
+            };
+            let bcls = badge_class(tst.tone);
+            t_html.push_str(&format!(
+                r#"<div class="premise-item">
   <div class="link-row">
     <a href="/t/{tt}/c/{tc}">{thread_prefix}{title}</a>
     <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{lbl}</span>
   </div>
   {foot}
 </div>"#,
-                    tt = escape_html(tgt_t),
-                    tc = escape_html(tgt_c),
-                    title = escape_html(&tc.frontmatter.title),
-                    lbl = escape_html(&tst.label),
-                ));
+                tt = escape_html(tgt_t),
+                tc = escape_html(tgt_c),
+                title = escape_html(&tc.frontmatter.title),
+                lbl = escape_html(&tst.label),
+            ));
+        } else {
+            let unlink = ctx.unlink_form("targets", t_raw, "target claim", t_raw);
+            let foot = if unlink.is_empty() {
+                String::new()
             } else {
-                let unlink = make_unlink_form("targets", t_raw, "target claim", t_raw);
-                let foot = if unlink.is_empty() {
-                    String::new()
-                } else {
-                    format!(r#"<div class="premise-foot">{unlink}</div>"#)
-                };
-                t_html.push_str(&format!(
-                    r#"<div class="premise-item"><div class="link-row"><span class="rr-status-inline warning"><code>{}</code> (missing target)</span></div>{foot}</div>"#,
-                    escape_html(t_raw)
-                ));
-            }
+                format!(r#"<div class="premise-foot">{unlink}</div>"#)
+            };
+            t_html.push_str(&format!(
+                r#"<div class="premise-item"><div class="link-row"><span class="rr-status-inline warning"><code>{}</code> (missing target)</span></div>{foot}</div>"#,
+                escape_html(t_raw)
+            ));
         }
-        if t_html.is_empty() {
-            t_html.push_str(
-                r#"<div class="small muted">Thread-wide (no specific target claim).</div>"#,
-            );
-        }
-        targets_section = format!(
-            r#"<div class="rr-section">
+    }
+    if t_html.is_empty() {
+        t_html
+            .push_str(r#"<div class="small muted">Thread-wide (no specific target claim).</div>"#);
+    }
+    format!(
+        r#"<div class="rr-section">
         <div class="rr-head-row"><h2>Targets (attacked claims)</h2><span class="tabular">{nt}</span></div>
         {t_html}
       </div>"#,
-            nt = doc.frontmatter.targets.len(),
-        );
-    }
+        nt = ctx.doc.frontmatter.targets.len(),
+    )
+}
 
+fn render_downstream_users(ctx: &ClaimPaneCtx<'_>) -> (String, usize) {
     let mut downstream: Vec<(&str, &str, &ClaimDoc)> = Vec::new();
-    for (ot_slug, otd) in &ws.threads {
+    for (ot_slug, otd) in &ctx.ws.threads {
         for (oid, other) in &otd.claims {
             if other.frontmatter.kind == CardKind::DeadEnd {
                 continue;
@@ -2553,16 +2628,20 @@ pub fn render_claim_panes(
                 .frontmatter
                 .deps
                 .iter()
-                .any(|x| parse_card_ref(ot_slug, x) == (td.slug.as_str(), cid_raw))
+                .any(|x| parse_card_ref(ot_slug, x) == (ctx.td.slug.as_str(), ctx.cid_raw))
             {
                 downstream.push((ot_slug.as_str(), oid.as_str(), other));
             }
         }
     }
     let downstream_count = downstream.len();
+    let is_dead_end = ctx.doc.frontmatter.kind == CardKind::DeadEnd;
+    if is_dead_end && downstream_count == 0 {
+        return (String::new(), 0);
+    }
     let mut downstream_html = String::new();
     for (ot_slug, oid, odoc) in downstream {
-        let prefix = if ot_slug != td.slug {
+        let prefix = if ot_slug != ctx.td.slug {
             format!(
                 r#"<span class="rr-tag-prefix">{}/</span>"#,
                 escape_html(ot_slug)
@@ -2581,63 +2660,78 @@ pub fn render_claim_panes(
         downstream_html
             .push_str(r#"<div class="small muted">Nothing depends on this card yet.</div>"#);
     }
+    let heading = if is_dead_end {
+        "Used by (blocked — active cards depend on this DEAD card)"
+    } else {
+        "Used by (staled on edit)"
+    };
+    let section = format!(
+        r#"<div class="rr-section">
+        <div class="rr-head-row"><h2>{heading}</h2><span class="tabular">{nu}</span></div>
+        {downstream_html}
+      </div>"#,
+        nu = downstream_count,
+    );
+    (section, downstream_count)
+}
 
-    // Pruned approaches attached to this live card (hidden from blind referee)
-    let mut pruned_section = String::new();
-    if !is_dead_end {
-        let mut seen_dead: std::collections::BTreeSet<(String, String)> =
-            std::collections::BTreeSet::new();
-        let mut pruned_rows: Vec<(String, String, &'static str, &ClaimDoc)> = Vec::new();
-        for (dt, dc, ddoc) in ws.dead_ends_targeting(&td.slug, cid_raw) {
-            if seen_dead.insert((dt.to_string(), dc.to_string())) {
-                pruned_rows.push((dt.to_string(), dc.to_string(), "×", ddoc));
-            }
+fn render_pruned_approaches(ctx: &ClaimPaneCtx<'_>) -> String {
+    if ctx.doc.frontmatter.kind == CardKind::DeadEnd {
+        return String::new();
+    }
+    let mut seen_dead: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut pruned_rows: Vec<(String, String, &'static str, &ClaimDoc)> = Vec::new();
+    for (dt, dc, ddoc) in ctx.ws.dead_ends_targeting(&ctx.td.slug, ctx.cid_raw) {
+        if seen_dead.insert((dt.to_string(), dc.to_string())) {
+            pruned_rows.push((dt.to_string(), dc.to_string(), "×", ddoc));
         }
-        for (dt, dc, ddoc) in ws.dead_ends_branching_from(&td.slug, cid_raw) {
-            if seen_dead.insert((dt.to_string(), dc.to_string())) {
-                pruned_rows.push((dt.to_string(), dc.to_string(), "↘", ddoc));
-            }
+    }
+    for (dt, dc, ddoc) in ctx.ws.dead_ends_branching_from(&ctx.td.slug, ctx.cid_raw) {
+        if seen_dead.insert((dt.to_string(), dc.to_string())) {
+            pruned_rows.push((dt.to_string(), dc.to_string(), "↘", ddoc));
         }
-        let mut pruned_list_html = String::new();
-        for (dt, dc, role_glyph, ddoc) in &pruned_rows {
-            let prefix = if dt != &td.slug {
-                format!(r#"<span class="rr-tag-prefix">{}/</span>"#, escape_html(dt))
-            } else {
-                String::new()
-            };
-            let cx_tag = ws_eval
-                .card(dt, dc)
-                .map(|dst| crate::graph::card_status_glyph(dst).quiet_code)
-                .filter(|c| !c.is_empty())
-                .map(|c| format!(r#"<span class="mono t-mute dead-cx-tag">{c}</span>"#))
-                .unwrap_or_default();
-            let role_title = if *role_glyph == "×" {
-                "Failed attack targeting this card"
-            } else {
-                "Failed branch depending on this card"
-            };
-            pruned_list_html.push_str(&format!(
-                r#"<div class="premise-item premise-dead-row">
+    }
+    let mut pruned_list_html = String::new();
+    for (dt, dc, role_glyph, ddoc) in &pruned_rows {
+        let prefix = if dt != &ctx.td.slug {
+            format!(r#"<span class="rr-tag-prefix">{}/</span>"#, escape_html(dt))
+        } else {
+            String::new()
+        };
+        let cx_tag = ctx
+            .ws_eval
+            .card(dt, dc)
+            .map(|dst| crate::graph::card_status_glyph(dst).quiet_code)
+            .filter(|c| !c.is_empty())
+            .map(|c| format!(r#"<span class="mono t-mute dead-cx-tag">{c}</span>"#))
+            .unwrap_or_default();
+        let role_title = if *role_glyph == "×" {
+            "Failed attack targeting this card"
+        } else {
+            "Failed branch depending on this card"
+        };
+        pruned_list_html.push_str(&format!(
+            r#"<div class="premise-item premise-dead-row">
   <div class="link-row">
     <a href="/t/{dt_e}/c/{dc_e}"><span class="mono t-mute dead-role-glyph" title="{role_title}">{role_glyph}</span>{prefix}{title}</a>
     {cx_tag}
   </div>
 </div>"#,
-                dt_e = escape_html(dt),
-                dc_e = escape_html(dc),
-                title = escape_html(&ddoc.frontmatter.title),
-            ));
-        }
-        if pruned_list_html.is_empty() {
-            pruned_list_html.push_str(
-                r#"<div class="small muted">No pruned approaches logged for this card.</div>"#,
-            );
-        }
-        let log_dead_form = if mode.is_read_only() {
-            String::new()
-        } else {
-            format!(
-                r#"<details class="rr-subform rr-dead-add">
+            dt_e = escape_html(dt),
+            dc_e = escape_html(dc),
+            title = escape_html(&ddoc.frontmatter.title),
+        ));
+    }
+    if pruned_list_html.is_empty() {
+        pruned_list_html.push_str(
+            r#"<div class="small muted">No pruned approaches logged for this card.</div>"#,
+        );
+    }
+    let log_dead_form = if ctx.mode.is_read_only() {
+        String::new()
+    } else {
+        format!(
+            r#"<details class="rr-subform rr-dead-add">
   <summary class="small"><a>+ Log dead end</a></summary>
   <form method="post" action="/t/{slug}/cards/new-dead-end" class="form-stack" style="margin-top:6px">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
@@ -2651,28 +2745,253 @@ pub fn render_claim_panes(
     <input type="text" name="revisit_when" placeholder="Revisit when... (optional)" />
     <button type="submit" class="rr-btn-compact">Log dead end</button>
   </form>
-</details>"#
-            )
-        };
-        pruned_section = format!(
-            r#"<div class="rr-section">
+</details>"#,
+            slug = ctx.slug,
+            cid = ctx.cid,
+            csrf_esc = ctx.csrf_esc,
+        )
+    };
+    format!(
+        r#"<div class="rr-section">
         <div class="rr-head-row"><h2>Pruned approaches</h2><span class="small muted">hidden from referee &middot; <span class="tabular">{np}</span></span></div>
         {pruned_list_html}
         {log_dead_form}
       </div>"#,
-            np = pruned_rows.len(),
-        );
+        np = pruned_rows.len(),
+    )
+}
+
+fn render_audited_excerpt_section(ctx: &ClaimPaneCtx<'_>) -> String {
+    let Some(ref raw_ae) = ctx.doc.frontmatter.audited_excerpt else {
+        return String::new();
+    };
+    let (ae_sid, ae_ex_opt) = parse_source_ref(raw_ae);
+    let resolved_ex = ae_ex_opt.and_then(|ex_slug| {
+        if ctx.ws.library.index.sources.contains_key(ae_sid) {
+            ctx.ws
+                .library
+                .excerpts
+                .get(ae_sid)
+                .and_then(|m| m.get(ex_slug))
+                .map(|ex_doc| (ex_slug, ex_doc))
+        } else {
+            None
+        }
+    });
+    let lib_t_q = ctx.lib_thread_query();
+    let inner = if let Some((ex_slug, ex_doc)) = resolved_ex {
+        format!(
+            r#"<div class="premise-item"><div class="link-row"><a href="/library/{s}/e/{e}{lib_t_q}">{t}</a><span class="small muted"><code>{s}#{e}</code></span></div></div>"#,
+            s = escape_html(ae_sid),
+            e = escape_html(ex_slug),
+            t = escape_html(&ex_doc.frontmatter.title),
+        )
+    } else {
+        format!(
+            r#"<div class="premise-item"><div class="link-row"><span class="rr-status-inline error"><code>{}</code> (missing excerpt)</span></div></div>"#,
+            escape_html(raw_ae),
+        )
+    };
+    format!(
+        r#"<div class="rr-section">
+        <div class="rr-head-row"><h2>Audited excerpt</h2></div>
+        {inner}
+      </div>"#
+    )
+}
+
+fn render_premise_link_picker(ctx: &ClaimPaneCtx<'_>) -> String {
+    if ctx.mode.is_read_only() {
+        return String::new();
+    }
+    let is_dead_end = ctx.doc.frontmatter.kind == CardKind::DeadEnd;
+    let mut premise_optgroups = String::new();
+    let existing_deps: BTreeSet<CardKey> = ctx
+        .doc
+        .frontmatter
+        .deps
+        .iter()
+        .map(|raw| {
+            let (dt, dc) = parse_card_ref(&ctx.td.slug, raw);
+            CardKey::new(dt, dc)
+        })
+        .collect();
+    if is_dead_end {
+        let existing_targets: BTreeSet<CardKey> = ctx
+            .doc
+            .frontmatter
+            .targets
+            .iter()
+            .map(|raw| {
+                let (tt, tc) = parse_card_ref(&ctx.td.slug, raw);
+                CardKey::new(tt, tc)
+            })
+            .collect();
+        let mut tgt_opts: String = ctx
+            .td
+            .claims
+            .iter()
+            .filter(|(k, c)| {
+                k.as_str() != ctx.cid_raw
+                    && c.frontmatter.kind != CardKind::DeadEnd
+                    && !existing_targets.contains(&CardKey::new(&ctx.td.slug, k.as_str()))
+            })
+            .map(|(k, c)| {
+                format!(
+                    r#"<option value="targets:{k}">{t}</option>"#,
+                    k = escape_html(k),
+                    t = escape_html(&c.frontmatter.title)
+                )
+            })
+            .collect();
+        for (ot_slug, otd) in &ctx.ws.threads {
+            if ot_slug == &ctx.td.slug {
+                continue;
+            }
+            for (ok, oc) in &otd.claims {
+                if oc.frontmatter.kind != CardKind::DeadEnd
+                    && !existing_targets.contains(&CardKey::new(ot_slug.as_str(), ok.as_str()))
+                {
+                    tgt_opts.push_str(&format!(
+                        r#"<option value="targets:{ot}/{ok}">{ot}: {t}</option>"#,
+                        ot = escape_html(ot_slug),
+                        ok = escape_html(ok),
+                        t = escape_html(&oc.frontmatter.title)
+                    ));
+                }
+            }
+        }
+        if !tgt_opts.is_empty() {
+            premise_optgroups.push_str(&format!(
+                r#"<optgroup label="Target claims (attacked)">{tgt_opts}</optgroup>"#
+            ));
+        }
+    }
+    let dep_opts: String = ctx
+        .td
+        .claims
+        .iter()
+        .filter(|(k, c)| {
+            k.as_str() != ctx.cid_raw
+                && c.frontmatter.kind != CardKind::DeadEnd
+                && !existing_deps.contains(&CardKey::new(&ctx.td.slug, k.as_str()))
+        })
+        .map(|(k, c)| {
+            format!(
+                r#"<option value="deps:{k}">{t}</option>"#,
+                k = escape_html(k),
+                t = escape_html(&c.frontmatter.title)
+            )
+        })
+        .collect();
+    if !dep_opts.is_empty() {
+        premise_optgroups.push_str(&format!(
+            r#"<optgroup label="Upstream cards (this thread)">{dep_opts}</optgroup>"#
+        ));
     }
 
-    // Tab 3: Notation (Promoted out of Premises into its own 1-click tab)
+    let mut xdep_opts = String::new();
+    for (ot_slug, otd) in &ctx.ws.threads {
+        if ot_slug == &ctx.td.slug {
+            continue;
+        }
+        for (ok, oc) in &otd.claims {
+            if oc.frontmatter.kind != CardKind::DeadEnd
+                && !existing_deps.contains(&CardKey::new(ot_slug.as_str(), ok.as_str()))
+            {
+                xdep_opts.push_str(&format!(
+                    r#"<option value="deps:{ot}/{ok}">{ot}: {t}</option>"#,
+                    ot = escape_html(ot_slug),
+                    ok = escape_html(ok),
+                    t = escape_html(&oc.frontmatter.title)
+                ));
+            }
+        }
+    }
+    if !xdep_opts.is_empty() {
+        premise_optgroups.push_str(&format!(
+            r#"<optgroup label="Upstream cards (other threads)">{xdep_opts}</optgroup>"#
+        ));
+    }
+
+    let mut src_opts = String::new();
+    for (sid, s) in &ctx.td.sources.sources {
+        if !ctx.doc.frontmatter.sources.contains(sid) {
+            src_opts.push_str(&format!(
+                r#"<option value="sources:{sid}">{sid} — {cit}</option>"#,
+                sid = escape_html(sid),
+                cit = escape_html(&s.citation)
+            ));
+        }
+    }
+    let audited_pair = ctx
+        .doc
+        .frontmatter
+        .audited_excerpt
+        .as_deref()
+        .and_then(|ae| {
+            let (s, e) = parse_source_ref(ae);
+            e.map(|ex| (s, ex))
+        });
+    for (sid, ls) in &ctx.ws.library.index.sources {
+        if let Some(ex_map) = ctx.ws.library.excerpts.get(sid) {
+            for (ex, ex_doc) in ex_map {
+                let full = format!("{sid}#{ex}");
+                let is_audited_self = audited_pair == Some((sid.as_str(), ex.as_str()));
+                if !is_audited_self && !ctx.doc.frontmatter.sources.contains(&full) {
+                    src_opts.push_str(&format!(
+                        r#"<option value="sources:{full}">{full} — {t}</option>"#,
+                        full = escape_html(&full),
+                        t = escape_html(&ex_doc.frontmatter.title)
+                    ));
+                }
+            }
+        }
+        if !ctx.doc.frontmatter.sources.contains(sid) && !ctx.td.sources.sources.contains_key(sid) {
+            src_opts.push_str(&format!(
+                r#"<option value="sources:{sid}">{sid} — {cit}</option>"#,
+                sid = escape_html(sid),
+                cit = escape_html(&ls.citation)
+            ));
+        }
+    }
+    if !src_opts.is_empty() {
+        premise_optgroups.push_str(&format!(
+            r#"<optgroup label="Excerpts &amp; sources">{src_opts}</optgroup>"#
+        ));
+    }
+
+    if premise_optgroups.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"<div class="rr-section">
+  <details>
+    <summary class="small"><a>+ Link premise or source</a></summary>
+    <form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
+      <input type="hidden" name="csrf" value="{csrf_esc}" />
+      <input type="hidden" name="op" value="add" />
+      <select name="packed" aria-label="Link premise">{premise_optgroups}</select>
+      <button type="submit">Add</button>
+    </form>
+  </details>
+</div>"#,
+        slug = ctx.slug,
+        cid = ctx.cid,
+        csrf_esc = ctx.csrf_esc,
+    )
+}
+
+fn render_notation_tab(ctx: &ClaimPaneCtx<'_>) -> (String, String) {
+    let slug = &ctx.slug;
     let mut notation_html = String::new();
-    if !doc.frontmatter.conventions.is_empty() {
+    if !ctx.doc.frontmatter.conventions.is_empty() {
         notation_html.push_str(r#"<div class="conv-list">"#);
-        for k in &doc.frontmatter.conventions {
+        for k in &ctx.doc.frontmatter.conventions {
             let k_esc = escape_html(k);
-            let unlink_form = make_unlink_form("conventions", k, "convention", k);
-            if let Some((cv, is_shared)) = ws.resolve_convention(&td.slug, k) {
-                let def_html = render_markdown_in_workspace(&cv.definition, ws, &td.slug);
+            let unlink_form = ctx.unlink_form("conventions", k, "convention", k);
+            if let Some((cv, is_shared)) = ctx.ws.resolve_convention(&ctx.td.slug, k) {
+                let def_html = render_markdown_in_workspace(&cv.definition, ctx.ws, &ctx.td.slug);
                 let src_html = cv
                     .source_notation
                     .as_deref()
@@ -2680,7 +2999,7 @@ pub fn render_claim_panes(
                     .map(|sn| {
                         format!(
                             r#"<div class="conv-src">Source: {}</div>"#,
-                            render_markdown_in_workspace(sn.trim(), ws, &td.slug)
+                            render_markdown_in_workspace(sn.trim(), ctx.ws, &ctx.td.slug)
                         )
                     })
                     .unwrap_or_default();
@@ -2730,177 +3049,14 @@ pub fn render_claim_panes(
         notation_html.push_str(r#"<div class="small muted">No conventions linked yet.</div>"#);
     }
 
-    // Separate link pickers: premises/sources inside Premises tab, conventions inside Notation tab
-    let mut link_premise_section = String::new();
-    let mut link_conv_section = String::new();
-    if !mode.is_read_only() {
-        let mut premise_optgroups = String::new();
-        let existing_deps: std::collections::BTreeSet<CardKey> = doc
-            .frontmatter
-            .deps
-            .iter()
-            .map(|raw| {
-                let (dt, dc) = parse_card_ref(&td.slug, raw);
-                CardKey::new(dt, dc)
-            })
-            .collect();
-        if is_dead_end {
-            let existing_targets: std::collections::BTreeSet<CardKey> = doc
-                .frontmatter
-                .targets
-                .iter()
-                .map(|raw| {
-                    let (tt, tc) = parse_card_ref(&td.slug, raw);
-                    CardKey::new(tt, tc)
-                })
-                .collect();
-            let mut tgt_opts: String = td
-                .claims
-                .iter()
-                .filter(|(k, c)| {
-                    k.as_str() != cid_raw
-                        && c.frontmatter.kind != CardKind::DeadEnd
-                        && !existing_targets.contains(&CardKey::new(&td.slug, k.as_str()))
-                })
-                .map(|(k, c)| {
-                    format!(
-                        r#"<option value="targets:{k}">{t}</option>"#,
-                        k = escape_html(k),
-                        t = escape_html(&c.frontmatter.title)
-                    )
-                })
-                .collect();
-            for (ot_slug, otd) in &ws.threads {
-                if ot_slug == &td.slug {
-                    continue;
-                }
-                for (ok, oc) in &otd.claims {
-                    if oc.frontmatter.kind != CardKind::DeadEnd
-                        && !existing_targets.contains(&CardKey::new(ot_slug.as_str(), ok.as_str()))
-                    {
-                        tgt_opts.push_str(&format!(
-                            r#"<option value="targets:{ot}/{ok}">{ot}: {t}</option>"#,
-                            ot = escape_html(ot_slug),
-                            ok = escape_html(ok),
-                            t = escape_html(&oc.frontmatter.title)
-                        ));
-                    }
-                }
-            }
-            if !tgt_opts.is_empty() {
-                premise_optgroups.push_str(&format!(
-                    r#"<optgroup label="Target claims (attacked)">{tgt_opts}</optgroup>"#
-                ));
-            }
-        }
-        let dep_opts: String = td
-            .claims
-            .iter()
-            .filter(|(k, c)| {
-                k.as_str() != cid_raw
-                    && c.frontmatter.kind != CardKind::DeadEnd
-                    && !existing_deps.contains(&CardKey::new(&td.slug, k.as_str()))
-            })
-            .map(|(k, c)| {
-                format!(
-                    r#"<option value="deps:{k}">{t}</option>"#,
-                    k = escape_html(k),
-                    t = escape_html(&c.frontmatter.title)
-                )
-            })
-            .collect();
-        if !dep_opts.is_empty() {
-            premise_optgroups.push_str(&format!(
-                r#"<optgroup label="Upstream cards (this thread)">{dep_opts}</optgroup>"#
-            ));
-        }
-
-        let mut xdep_opts = String::new();
-        for (ot_slug, otd) in &ws.threads {
-            if ot_slug == &td.slug {
-                continue;
-            }
-            for (ok, oc) in &otd.claims {
-                if oc.frontmatter.kind != CardKind::DeadEnd
-                    && !existing_deps.contains(&CardKey::new(ot_slug.as_str(), ok.as_str()))
-                {
-                    xdep_opts.push_str(&format!(
-                        r#"<option value="deps:{ot}/{ok}">{ot}: {t}</option>"#,
-                        ot = escape_html(ot_slug),
-                        ok = escape_html(ok),
-                        t = escape_html(&oc.frontmatter.title)
-                    ));
-                }
-            }
-        }
-        if !xdep_opts.is_empty() {
-            premise_optgroups.push_str(&format!(
-                r#"<optgroup label="Upstream cards (other threads)">{xdep_opts}</optgroup>"#
-            ));
-        }
-
-        let mut src_opts = String::new();
-        for (sid, s) in &td.sources.sources {
-            if !doc.frontmatter.sources.contains(sid) {
-                src_opts.push_str(&format!(
-                    r#"<option value="sources:{sid}">{sid} — {cit}</option>"#,
-                    sid = escape_html(sid),
-                    cit = escape_html(&s.citation)
-                ));
-            }
-        }
-        let audited_pair = doc.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
-            let (s, e) = parse_source_ref(ae);
-            e.map(|ex| (s, ex))
-        });
-        for (sid, ls) in &ws.library.index.sources {
-            if let Some(ex_map) = ws.library.excerpts.get(sid) {
-                for (ex, ex_doc) in ex_map {
-                    let full = format!("{sid}#{ex}");
-                    let is_audited_self = audited_pair == Some((sid.as_str(), ex.as_str()));
-                    if !is_audited_self && !doc.frontmatter.sources.contains(&full) {
-                        src_opts.push_str(&format!(
-                            r#"<option value="sources:{full}">{full} — {t}</option>"#,
-                            full = escape_html(&full),
-                            t = escape_html(&ex_doc.frontmatter.title)
-                        ));
-                    }
-                }
-            }
-            if !doc.frontmatter.sources.contains(sid) && !td.sources.sources.contains_key(sid) {
-                src_opts.push_str(&format!(
-                    r#"<option value="sources:{sid}">{sid} — {cit}</option>"#,
-                    sid = escape_html(sid),
-                    cit = escape_html(&ls.citation)
-                ));
-            }
-        }
-        if !src_opts.is_empty() {
-            premise_optgroups.push_str(&format!(
-                r#"<optgroup label="Excerpts &amp; sources">{src_opts}</optgroup>"#
-            ));
-        }
-
-        if !premise_optgroups.is_empty() {
-            link_premise_section = format!(
-                r#"<div class="rr-section">
-  <details>
-    <summary class="small"><a>+ Link premise or source</a></summary>
-    <form method="post" action="/t/{slug}/c/{cid}/links" class="inline-picker">
-      <input type="hidden" name="csrf" value="{csrf_esc}" />
-      <input type="hidden" name="op" value="add" />
-      <select name="packed" aria-label="Link premise">{premise_optgroups}</select>
-      <button type="submit">Add</button>
-    </form>
-  </details>
-</div>"#
-            );
-        }
-
-        let conv_opts: String = ws
-            .effective_conventions(&td.slug)
+    let link_conv_section = if ctx.mode.is_read_only() {
+        String::new()
+    } else {
+        let conv_opts: String = ctx
+            .ws
+            .effective_conventions(&ctx.td.slug)
             .into_iter()
-            .filter(|(k, _)| !doc.frontmatter.conventions.contains(k))
+            .filter(|(k, _)| !ctx.doc.frontmatter.conventions.contains(k))
             .map(|(k, (cv, is_shared, _))| {
                 let lbl = if is_shared {
                     format!("{} — {k} [shared]", cv.symbol)
@@ -2914,8 +3070,10 @@ pub fn render_claim_panes(
                 )
             })
             .collect();
-        if !conv_opts.is_empty() {
-            link_conv_section = format!(
+        if conv_opts.is_empty() {
+            String::new()
+        } else {
+            format!(
                 r#"<div class="rr-section">
   <details>
     <summary class="small"><a>+ Link convention</a></summary>
@@ -2926,88 +3084,106 @@ pub fn render_claim_panes(
       <button type="submit">Add</button>
     </form>
   </details>
-</div>"#
-            );
+</div>"#,
+                cid = ctx.cid,
+                csrf_esc = ctx.csrf_esc,
+            )
         }
-    }
-
-    let audited_excerpt_section = if let Some(ref raw_ae) = doc.frontmatter.audited_excerpt {
-        let (ae_sid, ae_ex_opt) = parse_source_ref(raw_ae);
-        let resolved_ex = ae_ex_opt.and_then(|ex_slug| {
-            if ws.library.index.sources.contains_key(ae_sid) {
-                ws.library
-                    .excerpts
-                    .get(ae_sid)
-                    .and_then(|m| m.get(ex_slug))
-                    .map(|ex_doc| (ex_slug, ex_doc))
-            } else {
-                None
-            }
-        });
-        let lib_t_q = if mode.is_static_export() {
-            String::new()
-        } else {
-            format!("?t={slug}")
-        };
-        let inner = if let Some((ex_slug, ex_doc)) = resolved_ex {
-            format!(
-                r#"<div class="premise-item"><div class="link-row"><a href="/library/{s}/e/{e}{lib_t_q}">{t}</a><span class="small muted"><code>{s}#{e}</code></span></div></div>"#,
-                s = escape_html(ae_sid),
-                e = escape_html(ex_slug),
-                t = escape_html(&ex_doc.frontmatter.title),
-            )
-        } else {
-            format!(
-                r#"<div class="premise-item"><div class="link-row"><span class="rr-status-inline error"><code>{}</code> (missing excerpt)</span></div></div>"#,
-                escape_html(raw_ae),
-            )
-        };
-        format!(
-            r#"<div class="rr-section">
-        <div class="rr-head-row"><h2>Audited excerpt</h2></div>
-        {inner}
-      </div>"#
-        )
-    } else {
-        String::new()
     };
+    (notation_html, link_conv_section)
+}
 
-    let is_claim = doc.frontmatter.kind == CardKind::Claim;
-    let audit_count = doc.frontmatter.checks.len()
-        + usize::from(is_claim && ev.and_then(|e| e.referee.as_ref()).is_some());
-    let premises_count = doc.frontmatter.deps.len()
-        + doc.frontmatter.sources.len()
+/// Renders only the inner HTML for `#wb-center` and `#wb-right` so full SSR and
+/// in-place partial card swaps share one single rendering path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "workbench SSR pane renderer accepting explicit workspace, eval, flash, job, and mode parameters"
+)]
+pub fn render_claim_panes(
+    ws: &Workspace,
+    td: &ThreadData,
+    ws_eval: &WorkspaceEvaluation,
+    drivers: &DriversFile,
+    cid_raw: &str,
+    flash: Option<&str>,
+    err_flash: Option<&str>,
+    active_job: Option<(&str, bool)>,
+    mode: AccessMode,
+    csrf_token: &str,
+) -> ClaimPanes {
+    let ctx = ClaimPaneCtx::new(ws, td, ws_eval, drivers, cid_raw, mode, csrf_token);
+    let lean = render_lean_column(&ctx);
+    let center_html = render_center_pane(&ctx, flash, err_flash, active_job, &lean);
+
+    let (blockers_block, blocker_count) = render_blockers_and_signoffs(&ctx);
+    let unchanged_ref_blocked = ctx.st.referee_current
+        && !ctx.st.check_modified_since_referee
+        && matches!(
+            ctx.st.state,
+            EpistemicState::RefereeGap | EpistemicState::RefereeAbstain | EpistemicState::Falsified
+        );
+    let slug_pct = crate::web::state::percent_encode_query(&td.slug);
+    let cid_pct = crate::web::state::percent_encode_query(cid_raw);
+    let ctx_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/context-prompt"));
+    let ref_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/referee-prompt"));
+    let fid_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/fidelity-prompt"));
+
+    let actions_block = render_right_rail_actions(
+        &ctx,
+        unchanged_ref_blocked,
+        &ctx_prompt_url,
+        &ref_prompt_url,
+    );
+    let checks_html = render_bound_checks_section(&ctx, &lean);
+    let ref_html = render_referee_and_signoff_section(&ctx, &fid_prompt_url);
+
+    let upstream_html = render_upstream_cards(&ctx);
+    let sources_html = render_cited_sources(&ctx);
+    let targets_section = render_dead_end_targets(&ctx);
+    let (downstream_section, downstream_count) = render_downstream_users(&ctx);
+    let pruned_section = render_pruned_approaches(&ctx);
+    let audited_excerpt_section = render_audited_excerpt_section(&ctx);
+    let link_premise_section = render_premise_link_picker(&ctx);
+    let (notation_html, link_conv_section) = render_notation_tab(&ctx);
+
+    let is_claim = ctx.doc.frontmatter.kind == CardKind::Claim;
+    let is_dead_end = ctx.doc.frontmatter.kind == CardKind::DeadEnd;
+    let audit_count =
+        ctx.doc.frontmatter.checks.len() + usize::from(is_claim && ctx.ref_rec().is_some());
+    let premises_count = ctx.doc.frontmatter.deps.len()
+        + ctx.doc.frontmatter.sources.len()
         + downstream_count
         + if is_dead_end {
-            doc.frontmatter.targets.len()
+            ctx.doc.frontmatter.targets.len()
         } else {
             0
         };
-    let notation_count = doc.frontmatter.conventions.len();
+    let notation_count = ctx.doc.frontmatter.conventions.len();
     let dead_has_non_cx_fail = is_dead_end
-        && doc.frontmatter.checks.iter().any(|ch| {
+        && ctx.doc.frontmatter.checks.iter().any(|ch| {
             ch.kind != CheckKind::Falsification
-                && ev
+                && ctx
+                    .ev
                     .and_then(|e| e.checks.get(&ch.id))
                     .is_some_and(|r| !r.passed)
         });
-    let audit_dot = if (!is_dead_end && st.has_failed_check)
+    let audit_dot = if (!is_dead_end && ctx.st.has_failed_check)
         || dead_has_non_cx_fail
-        || st.statement_lock_broken
+        || ctx.st.statement_lock_broken
         || (is_claim
-            && ev.and_then(|e| e.referee.as_ref()).is_some_and(|r| {
+            && ctx.ref_rec().is_some_and(|r| {
                 r.verdict == RefereeVerdict::Fail || r.verdict == RefereeVerdict::Gap
             })) {
         r#"<span class="rr-dot error"></span>"#
-    } else if !blocker_items.is_empty() || (is_claim && st.referee_stale) {
+    } else if blocker_count > 0 || (is_claim && ctx.st.referee_stale) {
         r#"<span class="rr-dot warning"></span>"#
     } else {
         ""
     };
     let default_tab = if matches!(
-        doc.frontmatter.kind,
+        ctx.doc.frontmatter.kind,
         CardKind::Definition | CardKind::DeadEnd
-    ) && doc.frontmatter.checks.is_empty()
+    ) && ctx.doc.frontmatter.checks.is_empty()
     {
         "premises"
     } else {
@@ -3017,22 +3193,6 @@ pub fn render_claim_panes(
         "Branched from (upstream deps)"
     } else {
         "Upstream cards"
-    };
-    let downstream_section = if is_dead_end && downstream_count == 0 {
-        String::new()
-    } else {
-        let heading = if is_dead_end {
-            "Used by (blocked — active cards depend on this DEAD card)"
-        } else {
-            "Used by (staled on edit)"
-        };
-        format!(
-            r#"<div class="rr-section">
-        <div class="rr-head-row"><h2>{heading}</h2><span class="tabular">{nu}</span></div>
-        {downstream_html}
-      </div>"#,
-            nu = downstream_count,
-        )
     };
     let audit_active = if default_tab == "audit" {
         " active"
@@ -3092,7 +3252,8 @@ pub fn render_claim_panes(
       {link_conv_section}
     </div>
   </div>"#,
-        kind = doc.frontmatter.kind,
+        slug = ctx.slug,
+        kind = ctx.doc.frontmatter.kind,
         audit_sel = if default_tab == "audit" {
             "true"
         } else {
@@ -3103,13 +3264,13 @@ pub fn render_claim_panes(
         } else {
             "false"
         },
-        nc = doc.frontmatter.checks.len(),
-        nd = doc.frontmatter.deps.len(),
-        ns = doc.frontmatter.sources.len(),
+        nc = ctx.doc.frontmatter.checks.len(),
+        nd = ctx.doc.frontmatter.deps.len(),
+        ns = ctx.doc.frontmatter.sources.len(),
     );
 
     ClaimPanes {
-        title: format!("{} — {} — autocrank", doc.frontmatter.title, td.slug),
+        title: format!("{} — {} — autocrank", ctx.doc.frontmatter.title, td.slug),
         thread: td.slug.clone(),
         card_id: cid_raw.to_string(),
         center_html,
@@ -3120,7 +3281,7 @@ pub fn render_claim_panes(
 /// Full 16:9 three-column card workbench (direct actions in right rail, workspace-wide Merkle DAG).
 #[expect(
     clippy::too_many_arguments,
-    reason = "workbench SSR page renderer; consolidate into view context struct in P2-21"
+    reason = "workbench SSR page renderer accepting explicit workspace, thread, filter, flash, and chrome context"
 )]
 pub fn render_claim_workbench(
     ws: &Workspace,

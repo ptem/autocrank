@@ -1,20 +1,286 @@
-use super::shell::{PageChrome, page_shell, render_left_rail};
+use super::shell::{AccessMode, PageChrome, page_shell, render_left_rail};
 use crate::drivers::{DriversFile, runnable_drivers};
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_for_path,
 };
 use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::merkle::{WorkspaceEvaluation, sha256_file};
+use crate::model::NoteDoc;
 use crate::workspace::{ThreadData, Workspace};
+
+fn render_note_center_main(
+    ws: &Workspace,
+    td: &ThreadData,
+    active_note: Option<&NoteDoc>,
+    slug: &str,
+    mode: AccessMode,
+    csrf_token: &str,
+) -> (String, String) {
+    let Some(note) = active_note else {
+        return (
+            "Notes".to_string(),
+            r#"<div style="padding:28px" class="muted">No notes in this thread yet.</div>"#
+                .to_string(),
+        );
+    };
+    let f_esc = escape_html(&note.slug);
+    let raw_sha = crate::merkle::sha256_bytes(note.raw_text.as_bytes());
+    if note.is_manuscript() {
+        let is_typ = note.is_typ();
+        let compile_label = if is_typ {
+            "Compile Typst"
+        } else {
+            "Compile TeX"
+        };
+        let save_label = if is_typ { "Save .typ" } else { "Save .tex" };
+        let iframe_title = if is_typ {
+            "Typst PDF preview"
+        } else {
+            "LaTeX PDF preview"
+        };
+        let pdf_rel = format!(
+            "notes/{}",
+            std::path::Path::new(&note.slug)
+                .with_extension("pdf")
+                .to_string_lossy()
+        );
+        let pdf_esc = escape_html(&pdf_rel);
+        let compile_btn = if mode.is_read_only() {
+            String::new()
+        } else {
+            let src_rel = format!("notes/{}", note.slug);
+            let vals_json = serde_json::to_string(&serde_json::json!({ "source": src_rel }))
+                .unwrap_or_default();
+            let vals_esc = escape_html(&vals_json);
+            format!(
+                r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#note-pdf-msg" hx-disabled-elt="this" data-compile-pdf-btn="1" data-compile-warn-dirty="1">{compile_label}</button>"##
+            )
+        };
+        let editor_col = if mode.is_read_only() {
+            format!(
+                r#"<div class="ws-editor-col"><pre class="log-out">{}</pre></div>"#,
+                escape_html(&note.raw_text)
+            )
+        } else {
+            format!(
+                r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col" data-save-form="1" data-inline-save="1">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="file" value="{f_esc}" />
+  <input type="hidden" name="expected_sha256" value="{raw_sha}" />
+  <div class="col-bar">
+    <span><code>notes/{f_esc}</code></span>
+    <div style="display:flex;gap:6px">{compile_btn}<button type="submit" class="primary">{save_label}</button></div>
+  </div>
+  <textarea name="raw_text" class="code-ed" spellcheck="false">{raw}</textarea>
+</form>"#,
+                csrf = escape_html(csrf_token),
+                raw = escape_html(&note.raw_text)
+            )
+        };
+        let pdf_exists = td.dir.join(&pdf_rel).is_file();
+        let pdf_view = if pdf_exists {
+            format!(
+                r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/t/{slug}/pdf/{pdf_esc}#navpanes=0&amp;pagemode=none" title="{iframe_title}"></iframe>"#
+            )
+        } else {
+            format!(
+                r#"<div class="note-pdf-empty" style="flex:1;display:flex;align-items:center;justify-content:center;padding:32px;background:var(--bg)">
+  <div style="max-width:420px;text-align:center">
+    <div style="font-weight:600;margin-bottom:6px">No compiled PDF yet</div>
+    <div class="small muted">Click <strong>{compile_label}</strong> to build <code>{pdf_esc}</code> (requires <code>pdflatex</code> or <code>typst</code> in PATH, e.g. inside <code>nix develop</code>).</div>
+  </div>
+</div>"#
+            )
+        };
+        return (
+            note.slug.clone(),
+            format!(
+                r#"<div class="split-workspace">
+  {editor_col}
+  <div id="note-pdf-wrap" data-pdf-title="{iframe_title}" style="display:flex;flex-direction:column;min-width:0">
+    <div class="col-bar"><span>PDF preview</span><span id="note-pdf-msg" class="small"></span></div>
+    {pdf_view}
+  </div>
+</div>"#
+            ),
+        );
+    }
+
+    let rendered = render_markdown_in_workspace(&note.raw_text, ws, &td.slug);
+    let body = if mode.is_read_only() {
+        format!(
+            r#"<div id="split-ws" class="split-workspace" data-view-mode="preview" data-readonly="1">
+  <div class="ws-preview-col"><div class="prose">{rendered}</div></div>
+</div>"#
+        )
+    } else {
+        format!(
+            r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="split" data-keep-editor="1" data-save-form="1" data-inline-save="1">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="file" value="{f_esc}" />
+  <input type="hidden" name="expected_sha256" value="{raw_sha}" />
+  <div class="ws-editor-col">
+    <div class="col-bar"><span><code>notes/{f_esc}</code></span><button type="submit" class="primary">Save</button></div>
+    <textarea name="raw_text" class="code-ed" spellcheck="false"
+      hx-post="/t/{slug}/api/preview-md"
+      hx-trigger="keyup changed delay:250ms"
+      hx-target="#note-preview-body"
+      hx-swap="innerHTML">{raw}</textarea>
+  </div>
+  <div class="ws-preview-col"><div id="note-preview-body" class="prose">{rendered}</div></div>
+</form>"##,
+            csrf = escape_html(csrf_token),
+            raw = escape_html(&note.raw_text),
+        )
+    };
+    (note.slug.clone(), body)
+}
+
+fn render_manuscript_audit_block(
+    ws: &Workspace,
+    td: &ThreadData,
+    drivers: &DriversFile,
+    note: &NoteDoc,
+    slug: &str,
+    mode: AccessMode,
+    csrf_token: &str,
+) -> String {
+    let rel_path = format!("notes/{}", note.slug);
+    let cur_hash = sha256_file(&td.dir.join(&rel_path));
+    let pre = run_manuscript_prechecks_for_path(&note.raw_text, &rel_path, Some(td));
+    let mut status_html = String::new();
+    if pre.has_blockers() {
+        let blist: String = pre
+            .blockers
+            .iter()
+            .map(|b| {
+                format!(
+                    "<li><code>{}</code>: {}</li>",
+                    escape_html(&b.code),
+                    escape_html(&b.message)
+                )
+            })
+            .collect();
+        status_html.push_str(&format!(
+            r#"<div class="alert inline error" style="margin-bottom:8px"><strong>Pre-check blockers:</strong><ul style="margin:4px 0 0 16px;padding:0">{blist}</ul></div>"#
+        ));
+    } else if !pre.warnings.is_empty() {
+        let wlist: String = pre
+            .warnings
+            .iter()
+            .map(|w| format!("<li>{}</li>", escape_html(&w.message)))
+            .collect();
+        status_html.push_str(&format!(
+            r#"<div class="alert inline warning" style="margin-bottom:8px"><strong>Pre-check warnings:</strong><ul style="margin:4px 0 0 16px;padding:0">{wlist}</ul></div>"#
+        ));
+    }
+
+    if let Some(rec) = load_manuscript_receipt(&ws.root, &td.slug, &rel_path) {
+        let fresh = cur_hash
+            .as_deref()
+            .is_some_and(|h| !h.is_empty() && rec.file_hash == h);
+        let bcls = if !fresh {
+            "warning"
+        } else {
+            match rec.verdict {
+                ManuscriptVerdict::Pass => "success",
+                ManuscriptVerdict::NeedsRevision => "warning",
+                ManuscriptVerdict::Fail => "error",
+            }
+        };
+        let lbl = if fresh {
+            rec.verdict.to_string()
+        } else {
+            format!("Stale ({})", rec.verdict)
+        };
+        status_html.push_str(&format!(
+            r#"<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+  <span class="badge {bcls}">{lbl}</span>
+  <span class="small muted">{rev}</span>
+</div>"#,
+            rev = escape_html(&rec.reviewer)
+        ));
+        if !rec.must_fix.is_empty() {
+            let items: String = rec
+                .must_fix
+                .iter()
+                .map(|m| format!("<li>{}</li>", escape_html(m)))
+                .collect();
+            status_html.push_str(&format!(
+                r#"<div class="small" style="color:var(--error);margin-bottom:6px"><strong>Must fix ({})</strong><ul style="margin:3px 0 0 16px;padding:0">{items}</ul></div>"#,
+                rec.must_fix.len()
+            ));
+        }
+        if !rec.ignorable.is_empty() {
+            let items: String = rec
+                .ignorable
+                .iter()
+                .map(|m| format!("<li>{}</li>", escape_html(m)))
+                .collect();
+            status_html.push_str(&format!(
+                r#"<details style="margin-bottom:6px"><summary class="small muted" style="cursor:pointer">Ignorable notes ({})</summary><ul class="small muted" style="margin:4px 0 0 16px;padding:0">{items}</ul></details>"#,
+                rec.ignorable.len()
+            ));
+        }
+    } else {
+        status_html.push_str(
+            r#"<div class="small muted" style="margin-bottom:8px">No whole-manuscript seam audit yet.</div>"#,
+        );
+    }
+
+    let verify_form = if mode.is_read_only() {
+        String::new()
+    } else {
+        let runnable = runnable_drivers(drivers);
+        if runnable.is_empty() {
+            format!(
+                r#"<div class="small muted" style="margin-top:8px">No runnable CLI or API driver detected. Run <code>autocrank manuscript verify {slug} notes/{f} --driver &lt;driver&gt;</code> or check <code>autocrank doctor</code>.</div>"#,
+                f = escape_html(&note.slug),
+            )
+        } else {
+            let eff = crate::settings::load_effective_settings(ws);
+            let default_ref = eff.default_referee_driver.as_deref().unwrap_or("");
+            let opts: String = runnable
+                .iter()
+                .map(|(name, _)| {
+                    let sel = if *name == default_ref {
+                        " selected"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        r#"<option value="{n}"{sel}>{n}</option>"#,
+                        n = escape_html(name)
+                    )
+                })
+                .collect();
+            format!(
+                r#"<form method="post" action="/t/{slug}/manuscript/verify" style="display:flex;gap:6px;margin-top:8px">
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <input type="hidden" name="file" value="{f}" />
+  <select name="driver" style="flex:1;min-width:0">{opts}</select>
+  <button type="submit" class="primary">Verify seams</button>
+</form>"#,
+                csrf = escape_html(csrf_token),
+                f = escape_html(&note.slug),
+            )
+        }
+    };
+
+    format!(
+        r#"<div class="rail-block">
+  <h2>Manuscript seam audit</h2>
+  <div class="small muted" style="margin-bottom:8px">Standalone whole-document check (no claim-card side context).</div>
+  {status_html}
+  {verify_form}
+</div>"#
+    )
+}
 
 /// Note / Scratch editor inside the exact same 16:9 left-rail shell.
 #[expect(
     clippy::too_many_arguments,
-    reason = "notes workbench SSR renderer; consolidate into view context struct later"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
+    reason = "notes workbench SSR renderer accepting explicit workspace, eval, selection, flash, job, and chrome parameters"
 )]
 pub fn render_notes_workbench(
     ws: &Workspace,
@@ -89,258 +355,12 @@ pub fn render_notes_workbench(
         })
         .unwrap_or_default();
 
-    let (title_str, center_main) = if let Some(note) = active_note {
-        let f_esc = escape_html(&note.slug);
-        let raw_sha = crate::merkle::sha256_bytes(note.raw_text.as_bytes());
-        if note.is_manuscript() {
-            let is_typ = note.is_typ();
-            let compile_label = if is_typ {
-                "Compile Typst"
-            } else {
-                "Compile TeX"
-            };
-            let save_label = if is_typ { "Save .typ" } else { "Save .tex" };
-            let iframe_title = if is_typ {
-                "Typst PDF preview"
-            } else {
-                "LaTeX PDF preview"
-            };
-            let pdf_rel = format!(
-                "notes/{}",
-                std::path::Path::new(&note.slug)
-                    .with_extension("pdf")
-                    .to_string_lossy()
-            );
-            let pdf_esc = escape_html(&pdf_rel);
-            let compile_btn = if mode.is_read_only() {
-                String::new()
-            } else {
-                let src_rel = format!("notes/{}", note.slug);
-                let vals_json = serde_json::to_string(&serde_json::json!({ "source": src_rel }))
-                    .unwrap_or_default();
-                let vals_esc = escape_html(&vals_json);
-                format!(
-                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#note-pdf-msg" hx-disabled-elt="this" data-compile-pdf-btn="1" data-compile-warn-dirty="1">{compile_label}</button>"##
-                )
-            };
-            let editor_col = if mode.is_read_only() {
-                format!(
-                    r#"<div class="ws-editor-col"><pre class="log-out">{}</pre></div>"#,
-                    escape_html(&note.raw_text)
-                )
-            } else {
-                format!(
-                    r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col" data-save-form="1" data-inline-save="1">
-  <input type="hidden" name="csrf" value="{csrf}" />
-  <input type="hidden" name="file" value="{f_esc}" />
-  <input type="hidden" name="expected_sha256" value="{raw_sha}" />
-  <div class="col-bar">
-    <span><code>notes/{f_esc}</code></span>
-    <div style="display:flex;gap:6px">{compile_btn}<button type="submit" class="primary">{save_label}</button></div>
-  </div>
-  <textarea name="raw_text" class="code-ed" spellcheck="false">{raw}</textarea>
-</form>"#,
-                    csrf = escape_html(csrf_token),
-                    raw = escape_html(&note.raw_text)
-                )
-            };
-            let pdf_exists = td.dir.join(&pdf_rel).is_file();
-            let pdf_view = if pdf_exists {
-                format!(
-                    r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/t/{slug}/pdf/{pdf_esc}#navpanes=0&amp;pagemode=none" title="{iframe_title}"></iframe>"#
-                )
-            } else {
-                format!(
-                    r#"<div class="note-pdf-empty" style="flex:1;display:flex;align-items:center;justify-content:center;padding:32px;background:var(--bg)">
-  <div style="max-width:420px;text-align:center">
-    <div style="font-weight:600;margin-bottom:6px">No compiled PDF yet</div>
-    <div class="small muted">Click <strong>{compile_label}</strong> to build <code>{pdf_esc}</code> (requires <code>pdflatex</code> or <code>typst</code> in PATH, e.g. inside <code>nix develop</code>).</div>
-  </div>
-</div>"#
-                )
-            };
-            (
-                note.slug.clone(),
-                format!(
-                    r#"<div class="split-workspace">
-  {editor_col}
-  <div id="note-pdf-wrap" data-pdf-title="{iframe_title}" style="display:flex;flex-direction:column;min-width:0">
-    <div class="col-bar"><span>PDF preview</span><span id="note-pdf-msg" class="small"></span></div>
-    {pdf_view}
-  </div>
-</div>"#
-                ),
-            )
-        } else {
-            let rendered = render_markdown_in_workspace(&note.raw_text, ws, &td.slug);
-            let body = if mode.is_read_only() {
-                format!(
-                    r#"<div id="split-ws" class="split-workspace" data-view-mode="preview" data-readonly="1">
-  <div class="ws-preview-col"><div class="prose">{rendered}</div></div>
-</div>"#
-                )
-            } else {
-                format!(
-                    r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="split" data-keep-editor="1" data-save-form="1" data-inline-save="1">
-  <input type="hidden" name="csrf" value="{csrf}" />
-  <input type="hidden" name="file" value="{f_esc}" />
-  <input type="hidden" name="expected_sha256" value="{raw_sha}" />
-  <div class="ws-editor-col">
-    <div class="col-bar"><span><code>notes/{f_esc}</code></span><button type="submit" class="primary">Save</button></div>
-    <textarea name="raw_text" class="code-ed" spellcheck="false"
-      hx-post="/t/{slug}/api/preview-md"
-      hx-trigger="keyup changed delay:250ms"
-      hx-target="#note-preview-body"
-      hx-swap="innerHTML">{raw}</textarea>
-  </div>
-  <div class="ws-preview-col"><div id="note-preview-body" class="prose">{rendered}</div></div>
-</form>"##,
-                    csrf = escape_html(csrf_token),
-                    raw = escape_html(&note.raw_text),
-                )
-            };
-            (note.slug.clone(), body)
-        }
-    } else {
-        (
-            "Notes".to_string(),
-            r#"<div style="padding:28px" class="muted">No notes in this thread yet.</div>"#
-                .to_string(),
-        )
-    };
-
-    let manuscript_block = if let Some(note) = active_note.filter(|n| n.is_manuscript()) {
-        let rel_path = format!("notes/{}", note.slug);
-        let cur_hash = sha256_file(&td.dir.join(&rel_path));
-        let pre = run_manuscript_prechecks_for_path(&note.raw_text, &rel_path, Some(td));
-        let mut status_html = String::new();
-        if pre.has_blockers() {
-            let blist: String = pre
-                .blockers
-                .iter()
-                .map(|b| {
-                    format!(
-                        "<li><code>{}</code>: {}</li>",
-                        escape_html(&b.code),
-                        escape_html(&b.message)
-                    )
-                })
-                .collect();
-            status_html.push_str(&format!(
-                r#"<div class="alert inline error" style="margin-bottom:8px"><strong>Pre-check blockers:</strong><ul style="margin:4px 0 0 16px;padding:0">{blist}</ul></div>"#
-            ));
-        } else if !pre.warnings.is_empty() {
-            let wlist: String = pre
-                .warnings
-                .iter()
-                .map(|w| format!("<li>{}</li>", escape_html(&w.message)))
-                .collect();
-            status_html.push_str(&format!(
-                r#"<div class="alert inline warning" style="margin-bottom:8px"><strong>Pre-check warnings:</strong><ul style="margin:4px 0 0 16px;padding:0">{wlist}</ul></div>"#
-            ));
-        }
-
-        if let Some(rec) = load_manuscript_receipt(&ws.root, &td.slug, &rel_path) {
-            let fresh = cur_hash
-                .as_deref()
-                .is_some_and(|h| !h.is_empty() && rec.file_hash == h);
-            let bcls = if !fresh {
-                "warning"
-            } else {
-                match rec.verdict {
-                    ManuscriptVerdict::Pass => "success",
-                    ManuscriptVerdict::NeedsRevision => "warning",
-                    ManuscriptVerdict::Fail => "error",
-                }
-            };
-            let lbl = if fresh {
-                rec.verdict.to_string()
-            } else {
-                format!("Stale ({})", rec.verdict)
-            };
-            status_html.push_str(&format!(
-                r#"<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-  <span class="badge {bcls}">{lbl}</span>
-  <span class="small muted">{rev}</span>
-</div>"#,
-                rev = escape_html(&rec.reviewer)
-            ));
-            if !rec.must_fix.is_empty() {
-                let items: String = rec
-                    .must_fix
-                    .iter()
-                    .map(|m| format!("<li>{}</li>", escape_html(m)))
-                    .collect();
-                status_html.push_str(&format!(
-                    r#"<div class="small" style="color:var(--error);margin-bottom:6px"><strong>Must fix ({})</strong><ul style="margin:3px 0 0 16px;padding:0">{items}</ul></div>"#,
-                    rec.must_fix.len()
-                ));
-            }
-            if !rec.ignorable.is_empty() {
-                let items: String = rec
-                    .ignorable
-                    .iter()
-                    .map(|m| format!("<li>{}</li>", escape_html(m)))
-                    .collect();
-                status_html.push_str(&format!(
-                    r#"<details style="margin-bottom:6px"><summary class="small muted" style="cursor:pointer">Ignorable notes ({})</summary><ul class="small muted" style="margin:4px 0 0 16px;padding:0">{items}</ul></details>"#,
-                    rec.ignorable.len()
-                ));
-            }
-        } else {
-            status_html.push_str(r#"<div class="small muted" style="margin-bottom:8px">No whole-manuscript seam audit yet.</div>"#);
-        }
-
-        let verify_form = if mode.is_read_only() {
-            String::new()
-        } else {
-            let runnable = runnable_drivers(drivers);
-            if runnable.is_empty() {
-                format!(
-                    r#"<div class="small muted" style="margin-top:8px">No runnable CLI or API driver detected. Run <code>autocrank manuscript verify {slug} notes/{f} --driver &lt;driver&gt;</code> or check <code>autocrank doctor</code>.</div>"#,
-                    f = escape_html(&note.slug),
-                )
-            } else {
-                let eff = crate::settings::load_effective_settings(ws);
-                let default_ref = eff.default_referee_driver.as_deref().unwrap_or("");
-                let opts: String = runnable
-                    .iter()
-                    .map(|(name, _)| {
-                        let sel = if *name == default_ref {
-                            " selected"
-                        } else {
-                            ""
-                        };
-                        format!(
-                            r#"<option value="{n}"{sel}>{n}</option>"#,
-                            n = escape_html(name)
-                        )
-                    })
-                    .collect();
-                format!(
-                    r#"<form method="post" action="/t/{slug}/manuscript/verify" style="display:flex;gap:6px;margin-top:8px">
-  <input type="hidden" name="csrf" value="{csrf}" />
-  <input type="hidden" name="file" value="{f}" />
-  <select name="driver" style="flex:1;min-width:0">{opts}</select>
-  <button type="submit" class="primary">Verify seams</button>
-</form>"#,
-                    csrf = escape_html(csrf_token),
-                    f = escape_html(&note.slug),
-                )
-            }
-        };
-
-        format!(
-            r#"<div class="rail-block">
-  <h2>Manuscript seam audit</h2>
-  <div class="small muted" style="margin-bottom:8px">Standalone whole-document check (no claim-card side context).</div>
-  {status_html}
-  {verify_form}
-</div>"#
-        )
-    } else {
-        String::new()
-    };
+    let (title_str, center_main) =
+        render_note_center_main(ws, td, active_note, &slug, mode, csrf_token);
+    let manuscript_block = active_note
+        .filter(|n| n.is_manuscript())
+        .map(|note| render_manuscript_audit_block(ws, td, drivers, note, &slug, mode, csrf_token))
+        .unwrap_or_default();
 
     let promote_block = if mode.is_read_only() {
         String::new()

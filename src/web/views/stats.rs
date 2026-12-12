@@ -58,11 +58,7 @@ fn render_outcome_dots(outcomes: &BTreeMap<String, usize>) -> String {
     parts.join(" ")
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy view monolith; split incrementally"
-)]
-fn render_advanced_sections(
+fn render_advanced_rigor_section(
     ws_stats: &WorkspaceProgressStats,
     advanced: &AdvancedLedgerStats,
     total_runs: usize,
@@ -209,7 +205,7 @@ fn render_advanced_sections(
             .join("\n")
     };
 
-    let mut html = format!(
+    format!(
         r#"<div class="stats-section">
   <div class="stats-sec-head">
     <h2>Verification rigor &amp; provenance</h2>
@@ -226,7 +222,15 @@ fn render_advanced_sections(
 </div>"#,
         left = render_kv(&left_rows),
         right = render_kv(&right_rows),
-    );
+    )
+}
+
+fn render_advanced_sections(
+    ws_stats: &WorkspaceProgressStats,
+    advanced: &AdvancedLedgerStats,
+    total_runs: usize,
+) -> String {
+    let mut html = render_advanced_rigor_section(ws_stats, advanced, total_runs);
 
     if ws_stats.per_thread.len() > 1 {
         let mut trows = String::new();
@@ -451,10 +455,259 @@ fn render_advanced_sections(
     html
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy view monolith; split incrementally"
-)]
+fn render_stats_ledger_section(
+    summary: &crate::ledger::LedgerSummary,
+    advanced: &AdvancedLedgerStats,
+    date_span: &str,
+) -> String {
+    if summary.total_runs == 0 {
+        return r#"<div class="stats-section">
+  <div class="stats-sec-head">
+    <h2>Driver &amp; token ledger</h2>
+    <span class="small muted">.ledger/runs/ (local · gitignored)</span>
+  </div>
+  <div class="stats-empty">
+    <p>No local driver runs recorded for this scope yet.</p>
+    <p class="small muted">Runs from <code>autocrank referee run</code>, Workbench <strong>Run referee</strong>, <code>autocrank cook</code>, and <code>autocrank manuscript verify</code> log raw token counts here automatically (no dollar-cost assumptions).</p>
+  </div>
+</div>"#
+            .to_string();
+    }
+    let cache_denom = summary.total_input_tokens + summary.total_cache_read_tokens;
+    let cache_sub = if summary.total_cache_read_tokens > 0 && cache_denom > 0 {
+        let pct = (summary.total_cache_read_tokens as f64 * 100.0) / cache_denom as f64;
+        format!("{pct:.0}% of prompt")
+    } else {
+        "uncached".to_string()
+    };
+    let mut total_outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    for b in &summary.buckets {
+        for (k, v) in &b.outcomes {
+            *total_outcomes.entry(k.clone()).or_insert(0) += *v;
+        }
+    }
+    let total_outcomes_html = render_outcome_dots(&total_outcomes);
+
+    let mut rows_html = String::new();
+    for b in &summary.buckets {
+        let b_avg = if b.runs > 0 {
+            b.total_wall_ms / b.runs as u64
+        } else {
+            0
+        };
+        rows_html.push_str(&format!(
+            r#"<tr>
+  <td>{task}</td>
+  <td><code>{model}</code></td>
+  <td>{effort}</td>
+  <td class="num">{runs}</td>
+  <td class="num">{reqs}</td>
+  <td class="num">{inp}</td>
+  <td class="num">{cw}</td>
+  <td class="num">{cr}</td>
+  <td class="num">{out}</td>
+  <td class="num">{avg}</td>
+  <td>{outcomes}</td>
+</tr>"#,
+            task = escape_html(&b.task_type),
+            model = escape_html(&b.model),
+            effort = escape_html(&b.effort),
+            runs = b.runs,
+            reqs = b.requests,
+            inp = format_tokens(b.input_tokens),
+            cw = format_tokens(b.cache_write_tokens),
+            cr = format_tokens(b.cache_read_tokens),
+            out = format_tokens(b.output_tokens),
+            avg = format_duration_ms(b_avg),
+            outcomes = render_outcome_dots(&b.outcomes),
+        ));
+    }
+
+    format!(
+        r#"<div class="stats-section">
+  <div class="stats-sec-head">
+    <h2>Driver &amp; token ledger</h2>
+    <span class="small muted">{date_span}</span>
+  </div>
+  <div class="stats-kpi-grid">
+    <div class="stats-kpi">
+      <div class="stats-kpi-lbl">Runs</div>
+      <div class="stats-kpi-val tabular">{runs}</div>
+      <div class="stats-kpi-sub tabular">{reqs} reqs · p50 {p50}</div>
+    </div>
+    <div class="stats-kpi">
+      <div class="stats-kpi-lbl">Input tokens</div>
+      <div class="stats-kpi-val tabular">{inp}</div>
+      <div class="stats-kpi-sub">non-cached prompt</div>
+    </div>
+    <div class="stats-kpi">
+      <div class="stats-kpi-lbl">Cache write</div>
+      <div class="stats-kpi-val tabular">{cw}</div>
+      <div class="stats-kpi-sub">cache creation</div>
+    </div>
+    <div class="stats-kpi">
+      <div class="stats-kpi-lbl">Cache read</div>
+      <div class="stats-kpi-val tabular">{cr}</div>
+      <div class="stats-kpi-sub tabular">{cache_sub}</div>
+    </div>
+    <div class="stats-kpi">
+      <div class="stats-kpi-lbl">Output tokens</div>
+      <div class="stats-kpi-val tabular">{out}</div>
+      <div class="stats-kpi-sub">generated</div>
+    </div>
+    <div class="stats-kpi">
+      <div class="stats-kpi-lbl">Outcomes</div>
+      <div class="stats-kpi-outcomes">{total_outcomes_html}</div>
+      <div class="stats-kpi-sub">across all tasks</div>
+    </div>
+  </div>
+  <div class="stats-table-wrap">
+    <table class="stats-table">
+      <thead>
+        <tr>
+          <th>Task</th>
+          <th>Model</th>
+          <th>Effort</th>
+          <th class="num">Runs</th>
+          <th class="num">Reqs</th>
+          <th class="num">Input</th>
+          <th class="num">Cache W</th>
+          <th class="num">Cache R</th>
+          <th class="num">Output</th>
+          <th class="num">Avg</th>
+          <th>Outcomes</th>
+        </tr>
+      </thead>
+      <tbody>{rows_html}</tbody>
+    </table>
+  </div>
+</div>"#,
+        runs = summary.total_runs,
+        reqs = summary.total_requests,
+        p50 = format_duration_ms(advanced.latency.p50_wall_ms),
+        inp = format_tokens(summary.total_input_tokens),
+        cw = format_tokens(summary.total_cache_write_tokens),
+        cr = format_tokens(summary.total_cache_read_tokens),
+        out = format_tokens(summary.total_output_tokens),
+    )
+}
+
+fn render_stats_recent_runs(entries: &[crate::ledger::RunLedgerEntry]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut rrows = String::new();
+    for e in entries.iter().rev().take(25) {
+        let mut inp = 0u64;
+        let mut cr = 0u64;
+        let mut out = 0u64;
+        for req in &e.requests {
+            inp += req.input_tokens;
+            cr += req.cache_read_tokens;
+            out += req.output_tokens;
+        }
+        let target = match e.card.as_deref() {
+            Some(c) => format!("{}/{c}", e.thread),
+            None => e.thread.clone(),
+        };
+        let model_disp = e
+            .model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("driver:{}", e.driver));
+        let tone = outcome_tone(&e.raw_outcome);
+        rrows.push_str(&format!(
+            r#"<tr>
+  <td class="tabular muted">{ts}</td>
+  <td>{task}</td>
+  <td><code>{target}</code></td>
+  <td><code>{model}</code></td>
+  <td>{effort}</td>
+  <td class="num">{inp}</td>
+  <td class="num">{cr}</td>
+  <td class="num">{out}</td>
+  <td class="num">{wall}</td>
+  <td><span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>{outcome}</span></td>
+</tr>"#,
+            ts = e.recorded_at.format("%m-%d %H:%M"),
+            task = escape_html(&e.task_type),
+            target = escape_html(&target),
+            model = escape_html(&model_disp),
+            effort = escape_html(e.effort.as_deref().unwrap_or("default")),
+            inp = format_tokens(inp),
+            cr = format_tokens(cr),
+            out = format_tokens(out),
+            wall = format_duration_ms(e.wall_ms),
+            outcome = escape_html(&e.raw_outcome),
+        ));
+    }
+    format!(
+        r#"<details class="stats-recent">
+  <summary>Recent runs (showing latest {} of {})</summary>
+  <div class="stats-table-wrap">
+    <table class="stats-table">
+      <thead>
+        <tr>
+          <th>Time (UTC)</th>
+          <th>Task</th>
+          <th>Target</th>
+          <th>Model</th>
+          <th>Effort</th>
+          <th class="num">Input</th>
+          <th class="num">Cache R</th>
+          <th class="num">Output</th>
+          <th class="num">Wall</th>
+          <th>Outcome</th>
+        </tr>
+      </thead>
+      <tbody>{rrows}</tbody>
+    </table>
+  </div>
+</details>"#,
+        entries.len().min(25),
+        entries.len(),
+    )
+}
+
+fn render_stats_audit_bar(audit_report: Option<&AuditReport>) -> (String, String) {
+    let Some(rep) = audit_report else {
+        return (String::new(), String::new());
+    };
+    let audit_md = render_audit_markdown(rep);
+    let audit_md_payload = json_for_script(&audit_md);
+    let audit_json_payload =
+        escape_json_for_script(&serde_json::to_string_pretty(rep).unwrap_or_else(|_| "{}".into()));
+    let blocker_ct = rep.integrity_errors.len() + rep.open_blockers.len();
+    let status_tone = if blocker_ct > 0 { "warning" } else { "success" };
+    let blocker_lbl = if blocker_ct == 1 {
+        "1 open blocker".to_string()
+    } else {
+        format!("{blocker_ct} open blockers")
+    };
+    let bar = format!(
+        r#"<div class="stats-audit-bar" aria-label="Hand-off audit dossier">
+      <div class="stats-audit-meta">
+        <span class="rr-status-inline {status_tone}"><span class="rr-dot {status_tone}"></span>Hand-off audit</span>
+        <span class="small muted tabular">{hv}/{total} human-verified &middot; {blocker_lbl} &middot; commit <code>{git}</code> &middot; root <code>{root}</code></span>
+      </div>
+      <div class="stats-actions">
+        <button type="button" title="Copy Merkle-bound hand-off audit dossier (Markdown)" onclick="copyStatsPayload(this, 'stats-audit-md-payload', true)">Copy Audit Markdown</button>
+        <button type="button" title="Copy Merkle-bound hand-off audit dossier (JSON)" onclick="copyStatsPayload(this, 'stats-audit-json-payload', false)">Copy Audit JSON</button>
+      </div>
+    </div>"#,
+        hv = rep.counts.tier_2_clean_human_verified,
+        total = rep.counts.total_active_claims,
+        git = escape_html(&rep.git.summary),
+        root = escape_html(&rep.short_math_root),
+    );
+    let scripts = format!(
+        r#"<script type="application/json" id="stats-audit-md-payload">{audit_md_payload}</script>
+  <script type="application/json" id="stats-audit-json-payload">{audit_json_payload}</script>"#
+    );
+    (bar, scripts)
+}
+
 pub fn render_stats_page(
     ws: &Workspace,
     td: &ThreadData,
@@ -573,7 +826,6 @@ pub fn render_stats_page(
     let falsified_count = ws_stats.falsified;
     let falsified_tone = if falsified_count > 0 { "error" } else { "" };
     let queue_count = ws_stats.stale + ws_stats.untested + ws_stats.needs_referee;
-
     let falsified_sub = "falsified or cycle".to_string();
 
     let cards_sub = if ws_stats.dead_ends > 0 {
@@ -612,145 +864,12 @@ pub fn render_stats_page(
         (format!("{} locked", ws_stats.locked_statements), "")
     };
 
-    // Driver & token ledger section
-    let ledger_section = if summary.total_runs == 0 {
-        r#"<div class="stats-section">
-  <div class="stats-sec-head">
-    <h2>Driver &amp; token ledger</h2>
-    <span class="small muted">.ledger/runs/ (local · gitignored)</span>
-  </div>
-  <div class="stats-empty">
-    <p>No local driver runs recorded for this scope yet.</p>
-    <p class="small muted">Runs from <code>autocrank referee run</code>, Workbench <strong>Run referee</strong>, <code>autocrank cook</code>, and <code>autocrank manuscript verify</code> log raw token counts here automatically (no dollar-cost assumptions).</p>
-  </div>
-</div>"#
-            .to_string()
-    } else {
-        let cache_denom = summary.total_input_tokens + summary.total_cache_read_tokens;
-        let cache_sub = if summary.total_cache_read_tokens > 0 && cache_denom > 0 {
-            let pct = (summary.total_cache_read_tokens as f64 * 100.0) / cache_denom as f64;
-            format!("{pct:.0}% of prompt")
-        } else {
-            "uncached".to_string()
-        };
-        let mut total_outcomes: BTreeMap<String, usize> = BTreeMap::new();
-        for b in &summary.buckets {
-            for (k, v) in &b.outcomes {
-                *total_outcomes.entry(k.clone()).or_insert(0) += *v;
-            }
-        }
-        let total_outcomes_html = render_outcome_dots(&total_outcomes);
-
-        let mut rows_html = String::new();
-        for b in &summary.buckets {
-            let b_avg = if b.runs > 0 {
-                b.total_wall_ms / b.runs as u64
-            } else {
-                0
-            };
-            rows_html.push_str(&format!(
-                r#"<tr>
-  <td>{task}</td>
-  <td><code>{model}</code></td>
-  <td>{effort}</td>
-  <td class="num">{runs}</td>
-  <td class="num">{reqs}</td>
-  <td class="num">{inp}</td>
-  <td class="num">{cw}</td>
-  <td class="num">{cr}</td>
-  <td class="num">{out}</td>
-  <td class="num">{avg}</td>
-  <td>{outcomes}</td>
-</tr>"#,
-                task = escape_html(&b.task_type),
-                model = escape_html(&b.model),
-                effort = escape_html(&b.effort),
-                runs = b.runs,
-                reqs = b.requests,
-                inp = format_tokens(b.input_tokens),
-                cw = format_tokens(b.cache_write_tokens),
-                cr = format_tokens(b.cache_read_tokens),
-                out = format_tokens(b.output_tokens),
-                avg = format_duration_ms(b_avg),
-                outcomes = render_outcome_dots(&b.outcomes),
-            ));
-        }
-
-        format!(
-            r#"<div class="stats-section">
-  <div class="stats-sec-head">
-    <h2>Driver &amp; token ledger</h2>
-    <span class="small muted">{date_span}</span>
-  </div>
-  <div class="stats-kpi-grid">
-    <div class="stats-kpi">
-      <div class="stats-kpi-lbl">Runs</div>
-      <div class="stats-kpi-val tabular">{runs}</div>
-      <div class="stats-kpi-sub tabular">{reqs} reqs · p50 {p50}</div>
-    </div>
-    <div class="stats-kpi">
-      <div class="stats-kpi-lbl">Input tokens</div>
-      <div class="stats-kpi-val tabular">{inp}</div>
-      <div class="stats-kpi-sub">non-cached prompt</div>
-    </div>
-    <div class="stats-kpi">
-      <div class="stats-kpi-lbl">Cache write</div>
-      <div class="stats-kpi-val tabular">{cw}</div>
-      <div class="stats-kpi-sub">cache creation</div>
-    </div>
-    <div class="stats-kpi">
-      <div class="stats-kpi-lbl">Cache read</div>
-      <div class="stats-kpi-val tabular">{cr}</div>
-      <div class="stats-kpi-sub tabular">{cache_sub}</div>
-    </div>
-    <div class="stats-kpi">
-      <div class="stats-kpi-lbl">Output tokens</div>
-      <div class="stats-kpi-val tabular">{out}</div>
-      <div class="stats-kpi-sub">generated</div>
-    </div>
-    <div class="stats-kpi">
-      <div class="stats-kpi-lbl">Outcomes</div>
-      <div class="stats-kpi-outcomes">{total_outcomes_html}</div>
-      <div class="stats-kpi-sub">across all tasks</div>
-    </div>
-  </div>
-  <div class="stats-table-wrap">
-    <table class="stats-table">
-      <thead>
-        <tr>
-          <th>Task</th>
-          <th>Model</th>
-          <th>Effort</th>
-          <th class="num">Runs</th>
-          <th class="num">Reqs</th>
-          <th class="num">Input</th>
-          <th class="num">Cache W</th>
-          <th class="num">Cache R</th>
-          <th class="num">Output</th>
-          <th class="num">Avg</th>
-          <th>Outcomes</th>
-        </tr>
-      </thead>
-      <tbody>{rows_html}</tbody>
-    </table>
-  </div>
-</div>"#,
-            runs = summary.total_runs,
-            reqs = summary.total_requests,
-            p50 = format_duration_ms(advanced.latency.p50_wall_ms),
-            inp = format_tokens(summary.total_input_tokens),
-            cw = format_tokens(summary.total_cache_write_tokens),
-            cr = format_tokens(summary.total_cache_read_tokens),
-            out = format_tokens(summary.total_output_tokens),
-        )
-    };
-
+    let ledger_section = render_stats_ledger_section(&summary, &advanced, &date_span);
     let advanced_html = if detailed_view {
         render_advanced_sections(&ws_stats, &advanced, summary.total_runs)
     } else {
         String::new()
     };
-
     let copy_hint = if detailed_view {
         String::new()
     } else {
@@ -758,122 +877,8 @@ pub fn render_stats_page(
             r#"<p class="stats-copy-hint small muted">Copy Markdown and Copy JSON include all advanced metrics (check scopes, multi-pass depth, latency percentiles, and card hotspots). <a href="/stats?t={slug_esc}&amp;scope={scope_param}&amp;detail=full">Show Detailed view</a>.</p>"#
         )
     };
-
-    // Collapsible recent runs table BELOW the screenshot share frame
-    let recent_html = if entries.is_empty() {
-        String::new()
-    } else {
-        let mut rrows = String::new();
-        for e in entries.iter().rev().take(25) {
-            let mut inp = 0u64;
-            let mut cr = 0u64;
-            let mut out = 0u64;
-            for req in &e.requests {
-                inp += req.input_tokens;
-                cr += req.cache_read_tokens;
-                out += req.output_tokens;
-            }
-            let target = match e.card.as_deref() {
-                Some(c) => format!("{}/{c}", e.thread),
-                None => e.thread.clone(),
-            };
-            let model_disp = e
-                .model
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("driver:{}", e.driver));
-            let tone = outcome_tone(&e.raw_outcome);
-            rrows.push_str(&format!(
-                r#"<tr>
-  <td class="tabular muted">{ts}</td>
-  <td>{task}</td>
-  <td><code>{target}</code></td>
-  <td><code>{model}</code></td>
-  <td>{effort}</td>
-  <td class="num">{inp}</td>
-  <td class="num">{cr}</td>
-  <td class="num">{out}</td>
-  <td class="num">{wall}</td>
-  <td><span class="rr-status-inline {tone}"><span class="rr-dot {tone}"></span>{outcome}</span></td>
-</tr>"#,
-                ts = e.recorded_at.format("%m-%d %H:%M"),
-                task = escape_html(&e.task_type),
-                target = escape_html(&target),
-                model = escape_html(&model_disp),
-                effort = escape_html(e.effort.as_deref().unwrap_or("default")),
-                inp = format_tokens(inp),
-                cr = format_tokens(cr),
-                out = format_tokens(out),
-                wall = format_duration_ms(e.wall_ms),
-                outcome = escape_html(&e.raw_outcome),
-            ));
-        }
-        format!(
-            r#"<details class="stats-recent">
-  <summary>Recent runs (showing latest {} of {})</summary>
-  <div class="stats-table-wrap">
-    <table class="stats-table">
-      <thead>
-        <tr>
-          <th>Time (UTC)</th>
-          <th>Task</th>
-          <th>Target</th>
-          <th>Model</th>
-          <th>Effort</th>
-          <th class="num">Input</th>
-          <th class="num">Cache R</th>
-          <th class="num">Output</th>
-          <th class="num">Wall</th>
-          <th>Outcome</th>
-        </tr>
-      </thead>
-      <tbody>{rrows}</tbody>
-    </table>
-  </div>
-</details>"#,
-            entries.len().min(25),
-            entries.len(),
-        )
-    };
-
-    let (audit_bar_html, audit_scripts_html) = if let Some(rep) = audit_report {
-        let audit_md = render_audit_markdown(rep);
-        let audit_md_payload = json_for_script(&audit_md);
-        let audit_json_payload = escape_json_for_script(
-            &serde_json::to_string_pretty(rep).unwrap_or_else(|_| "{}".into()),
-        );
-        let blocker_ct = rep.integrity_errors.len() + rep.open_blockers.len();
-        let status_tone = if blocker_ct > 0 { "warning" } else { "success" };
-        let blocker_lbl = if blocker_ct == 1 {
-            "1 open blocker".to_string()
-        } else {
-            format!("{blocker_ct} open blockers")
-        };
-        let bar = format!(
-            r#"<div class="stats-audit-bar" aria-label="Hand-off audit dossier">
-      <div class="stats-audit-meta">
-        <span class="rr-status-inline {status_tone}"><span class="rr-dot {status_tone}"></span>Hand-off audit</span>
-        <span class="small muted tabular">{hv}/{total} human-verified &middot; {blocker_lbl} &middot; commit <code>{git}</code> &middot; root <code>{root}</code></span>
-      </div>
-      <div class="stats-actions">
-        <button type="button" title="Copy Merkle-bound hand-off audit dossier (Markdown)" onclick="copyStatsPayload(this, 'stats-audit-md-payload', true)">Copy Audit Markdown</button>
-        <button type="button" title="Copy Merkle-bound hand-off audit dossier (JSON)" onclick="copyStatsPayload(this, 'stats-audit-json-payload', false)">Copy Audit JSON</button>
-      </div>
-    </div>"#,
-            hv = rep.counts.tier_2_clean_human_verified,
-            total = rep.counts.total_active_claims,
-            git = escape_html(&rep.git.summary),
-            root = escape_html(&rep.short_math_root),
-        );
-        let scripts = format!(
-            r#"<script type="application/json" id="stats-audit-md-payload">{audit_md_payload}</script>
-  <script type="application/json" id="stats-audit-json-payload">{audit_json_payload}</script>"#
-        );
-        (bar, scripts)
-    } else {
-        (String::new(), String::new())
-    };
+    let recent_html = render_stats_recent_runs(&entries);
+    let (audit_bar_html, audit_scripts_html) = render_stats_audit_bar(audit_report);
 
     let body = format!(
         r#"<main class="stats-shell">

@@ -247,40 +247,14 @@ fn render_diff_pane_lines(
 }
 
 /// Conflict-safe `/sync` page. Renders inside the full `page_shell` whenever `Workspace::load`
-/// succeeds (keeping every topbar tab intact with `/api/version` polling disabled), and falls
-/// back cleanly to a minimal shell if `project.toml` or `thread.toml` fails to parse during a
-/// merge conflict.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "conflict-safe sync page SSR renderer; consolidate into view struct later"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
-)]
-pub fn render_sync_page(
-    ws_ctx: Option<(&Workspace, &ThreadData)>,
-    project_name: &str,
-    fallback_eff: &crate::settings::EffectiveSettings,
+fn render_sync_bar(
     status: &crate::sync::SyncStatus,
     conflict_views: &[SyncConflictView],
     broken_locks: &[String],
     last_probe: Option<&crate::sync::UpstreamProbe>,
-    last_report: Option<&SyncWebReport>,
-    flash: Option<&str>,
-    auto_check_needed: bool,
-    csrf_token: &str,
+    csrf_esc: &str,
+    thread_hidden: &str,
 ) -> String {
-    let csrf_esc = escape_html(csrf_token);
-    let active_slug = ws_ctx.map(|(_, td)| td.slug.as_str()).unwrap_or("");
-    let thread_hidden = if active_slug.is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<input type="hidden" name="t" value="{}" />"#,
-            escape_html(active_slug)
-        )
-    };
     let br_raw = status.branch.as_deref().unwrap_or("(detached)");
     let br = escape_html(br_raw);
     let def_br_raw = status.default_branch.as_deref().unwrap_or("main");
@@ -352,7 +326,6 @@ pub fn render_sync_page(
         }
     }
 
-    // Right-side header controls
     let bar_actions = if !status.is_git_repo {
         String::new()
     } else if status.in_merge_conflict {
@@ -399,7 +372,7 @@ pub fn render_sync_page(
         )
     };
 
-    let sync_bar = format!(
+    format!(
         r#"<div class="sync-bar">
   <div class="sync-bar-left">
     <h1 class="sync-title">Sync</h1>
@@ -412,9 +385,16 @@ pub fn render_sync_page(
   {bar_actions}
 </div>"#,
         meta_parts.join(r#" <span class="sync-sep" aria-hidden="true">&middot;</span> "#)
-    );
+    )
+}
 
-    // Flush contextual bands (flash, auth error, just-synced math changelog) — zero cards!
+fn render_sync_bands(
+    status: &crate::sync::SyncStatus,
+    last_probe: Option<&crate::sync::UpstreamProbe>,
+    last_report: Option<&SyncWebReport>,
+    flash: Option<&str>,
+    suppress_duplicate_pause_report: bool,
+) -> String {
     let mut bands = String::new();
     if let Some(m) = flash.filter(|s| !s.trim().is_empty()) {
         bands.push_str(&format!(
@@ -448,11 +428,6 @@ pub fn render_sync_page(
             escape_html(&probe.summary)
         ));
     }
-
-    let suppress_duplicate_pause_report = status.in_merge_conflict
-        && last_report
-            .map(|r| !r.ok && r.headline.starts_with("Sync paused on "))
-            .unwrap_or(false);
 
     if let Some(rep) = last_report.filter(|_| !suppress_duplicate_pause_report) {
         let band_cls = if rep.ok {
@@ -577,68 +552,68 @@ pub fn render_sync_page(
         ));
     }
 
-    // Main architectural body below `.sync-bar` + `.sync-band`
-    let main_body = if !status.is_git_repo {
-        r#"<div class="sync-empty-full">
-  <h2 style="margin:0 0 6px;font-size:15px">Git not initialized</h2>
-  <p class="small muted" style="margin:0 0 12px;max-width:58ch">Initialize a Git repository and link a remote once to sync with collaborators.</p>
-  <pre class="sync-cmd-pre">git init -b main
-git remote add origin &lt;repo-url&gt;
-git push -u origin main</pre>
-</div>"#
-            .to_string()
-    } else if status.in_merge_conflict {
-        let mut pause_extra = String::new();
-        if let Some(rep) = last_report.filter(|_| suppress_duplicate_pause_report) {
-            if !rep.auto_resolved.is_empty() {
-                pause_extra.push_str(&format!(
-                    r#"<div class="small muted" style="margin-top:4px">Auto-merged bookkeeping files: <code>{}</code></div>"#,
-                    escape_html(&rep.auto_resolved.join(", "))
-                ));
-            }
-            if !rep.skipped_files.is_empty() {
-                let sk: Vec<String> = rep
-                    .skipped_files
-                    .iter()
-                    .take(8)
-                    .map(|(p, why)| {
-                        format!(
-                            "<code>{}</code> ({})",
-                            escape_html(p),
-                            render_inline_code(why)
-                        )
-                    })
-                    .collect();
-                pause_extra.push_str(&format!(
-                    r#"<div class="small muted" style="margin-top:4px">Kept local: {}</div>"#,
-                    sk.join(" &middot; ")
-                ));
-            }
+    bands
+}
+
+fn render_sync_conflicts_body(
+    br: &str,
+    conflict_views: &[SyncConflictView],
+    last_report: Option<&SyncWebReport>,
+    suppress_duplicate_pause_report: bool,
+    csrf_esc: &str,
+    thread_hidden: &str,
+) -> String {
+    let mut pause_extra = String::new();
+    if let Some(rep) = last_report.filter(|_| suppress_duplicate_pause_report) {
+        if !rep.auto_resolved.is_empty() {
+            pause_extra.push_str(&format!(
+                r#"<div class="small muted" style="margin-top:4px">Auto-merged bookkeeping files: <code>{}</code></div>"#,
+                escape_html(&rep.auto_resolved.join(", "))
+            ));
         }
-        let guidance = if conflict_views.is_empty() {
-            r#"<div class="small sync-txt-ok">All file conflicts are staged. Click <strong>Finish sync &amp; push</strong> above to complete the merge.</div>"#
+        if !rep.skipped_files.is_empty() {
+            let sk: Vec<String> = rep
+                .skipped_files
+                .iter()
+                .take(8)
+                .map(|(p, why)| {
+                    format!(
+                        "<code>{}</code> ({})",
+                        escape_html(p),
+                        render_inline_code(why)
+                    )
+                })
+                .collect();
+            pause_extra.push_str(&format!(
+                r#"<div class="small muted" style="margin-top:4px">Kept local: {}</div>"#,
+                sk.join(" &middot; ")
+            ));
+        }
+    }
+    let guidance = if conflict_views.is_empty() {
+        r#"<div class="small sync-txt-ok">All file conflicts are staged. Click <strong>Finish sync &amp; push</strong> above to complete the merge.</div>"#
+    } else {
+        r#"<div class="small muted">Choose <strong>Keep mine</strong> or <strong>Keep theirs</strong> per file, or ask Claude / Codex to combine both proofs on disk, then click <strong>Finish sync &amp; push</strong>. Nothing has been pushed.</div>"#
+    };
+    let mut files_html = String::new();
+    for c in conflict_views {
+        let p_esc = escape_html(&c.path);
+        let r_esc = escape_html(&c.reason);
+        let mine_lbl = if c.has_ours {
+            "Keep mine"
         } else {
-            r#"<div class="small muted">Choose <strong>Keep mine</strong> or <strong>Keep theirs</strong> per file, or ask Claude / Codex to combine both proofs on disk, then click <strong>Finish sync &amp; push</strong>. Nothing has been pushed.</div>"#
+            "Keep my deletion"
         };
-        let mut files_html = String::new();
-        for c in conflict_views {
-            let p_esc = escape_html(&c.path);
-            let r_esc = escape_html(&c.reason);
-            let mine_lbl = if c.has_ours {
-                "Keep mine"
-            } else {
-                "Keep my deletion"
-            };
-            let theirs_lbl = if c.has_theirs {
-                "Keep theirs"
-            } else {
-                "Accept deletion"
-            };
-            let action_btns = if c.path.starts_with('(') {
-                String::new()
-            } else {
-                format!(
-                    r#"<div class="sync-conflict-actions">
+        let theirs_lbl = if c.has_theirs {
+            "Keep theirs"
+        } else {
+            "Accept deletion"
+        };
+        let action_btns = if c.path.starts_with('(') {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="sync-conflict-actions">
   <form method="post" action="/sync/resolve" style="display:inline">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
     {thread_hidden}
@@ -654,36 +629,36 @@ git push -u origin main</pre>
     <button type="submit">{theirs_lbl}</button>
   </form>
 </div>"#
-                )
-            };
-            let diff_split = if c.path.starts_with('(') {
-                String::new()
-            } else {
-                let ours_lines: Vec<&str> = c
-                    .ours_text
-                    .as_deref()
-                    .map(|t| t.lines().take(140).collect())
-                    .unwrap_or_default();
-                let theirs_lines: Vec<&str> = c
-                    .theirs_text
-                    .as_deref()
-                    .map(|t| t.lines().take(140).collect())
-                    .unwrap_or_default();
-                let (ours_flags, theirs_flags) = diff_line_flags(&ours_lines, &theirs_lines);
-                let ours_html = render_diff_pane_lines(
-                    c.ours_text.as_deref(),
-                    &ours_flags,
-                    "ours",
-                    "(deleted in your branch)",
-                );
-                let theirs_html = render_diff_pane_lines(
-                    c.theirs_text.as_deref(),
-                    &theirs_flags,
-                    "theirs",
-                    "(deleted in collaborator branch)",
-                );
-                format!(
-                    r#"<div class="sync-diff-split">
+            )
+        };
+        let diff_split = if c.path.starts_with('(') {
+            String::new()
+        } else {
+            let ours_lines: Vec<&str> = c
+                .ours_text
+                .as_deref()
+                .map(|t| t.lines().take(140).collect())
+                .unwrap_or_default();
+            let theirs_lines: Vec<&str> = c
+                .theirs_text
+                .as_deref()
+                .map(|t| t.lines().take(140).collect())
+                .unwrap_or_default();
+            let (ours_flags, theirs_flags) = diff_line_flags(&ours_lines, &theirs_lines);
+            let ours_html = render_diff_pane_lines(
+                c.ours_text.as_deref(),
+                &ours_flags,
+                "ours",
+                "(deleted in your branch)",
+            );
+            let theirs_html = render_diff_pane_lines(
+                c.theirs_text.as_deref(),
+                &theirs_flags,
+                "theirs",
+                "(deleted in collaborator branch)",
+            );
+            format!(
+                r#"<div class="sync-diff-split">
   <div class="sync-diff-col">
     <div class="sync-diff-col-head small muted">Yours (local)</div>
     <div class="sync-diff-code">{ours_html}</div>
@@ -693,208 +668,220 @@ git push -u origin main</pre>
     <div class="sync-diff-code">{theirs_html}</div>
   </div>
 </div>"#
-                )
-            };
-            files_html.push_str(&format!(
-                r#"<section class="sync-diff-file">
+            )
+        };
+        files_html.push_str(&format!(
+            r#"<section class="sync-diff-file">
   <div class="sync-diff-file-head">
     <div class="sync-diff-file-meta"><code>{p_esc}</code> <span class="small muted">&mdash; {r_esc}</span></div>
     {action_btns}
   </div>
   {diff_split}
 </section>"#
-            ));
-        }
-        format!(
-            r#"<div class="sync-conflicts-scroll">
+        ));
+    }
+    format!(
+        r#"<div class="sync-conflicts-scroll">
   <div class="sync-band sync-band-err">
     {guidance}
     {pause_extra}
   </div>
   {files_html}
 </div>"#
-        )
-    } else {
-        // ---- Left pane: Local (yours) ----
-        let mut local_summary_parts = Vec::new();
-        if status.ahead_count > 0 {
-            local_summary_parts.push(format!("{} unpushed", status.ahead_count));
-        }
-        if !status.dirty_paths.is_empty() {
-            local_summary_parts.push(format!("{} modified", status.dirty_paths.len()));
-        }
-        let local_summary = if local_summary_parts.is_empty() {
-            "Clean".to_string()
-        } else {
-            local_summary_parts.join(" · ")
-        };
+    )
+}
 
-        let mut local_rows = String::new();
-        if status.git_user_name.is_none() || status.git_user_email.is_none() {
-            local_rows.push_str(
-                r#"<div class="sync-notice warn">
+fn render_sync_local_pane(
+    status: &crate::sync::SyncStatus,
+    broken_locks: &[String],
+    br: &str,
+) -> (String, String) {
+    let mut local_summary_parts = Vec::new();
+    if status.ahead_count > 0 {
+        local_summary_parts.push(format!("{} unpushed", status.ahead_count));
+    }
+    if !status.dirty_paths.is_empty() {
+        local_summary_parts.push(format!("{} modified", status.dirty_paths.len()));
+    }
+    let local_summary = if local_summary_parts.is_empty() {
+        "Clean".to_string()
+    } else {
+        local_summary_parts.join(" · ")
+    };
+
+    let mut local_rows = String::new();
+    if status.git_user_name.is_none() || status.git_user_email.is_none() {
+        local_rows.push_str(
+            r#"<div class="sync-notice warn">
   <div class="small">Git identity is not configured. Run <code>git config user.name "Your Name"</code> and <code>git config user.email "you@example.org"</code> before syncing.</div>
 </div>"#,
-            );
-        }
-        for c in &status.unpushed_commits {
-            let touched = summarize_commit_files(&c.files);
-            let meta = if touched.is_empty() {
-                format!(
-                    "<code>{}</code> · {}",
-                    escape_html(&c.short_sha),
-                    escape_html(&c.relative_time)
-                )
-            } else {
-                format!(
-                    "<code>{}</code> · {} · {}",
-                    escape_html(&c.short_sha),
-                    escape_html(&touched),
-                    escape_html(&c.relative_time)
-                )
-            };
-            local_rows.push_str(&format!(
-                r#"<div class="sync-row">
+        );
+    }
+    for c in &status.unpushed_commits {
+        let touched = summarize_commit_files(&c.files);
+        let meta = if touched.is_empty() {
+            format!(
+                "<code>{}</code> · {}",
+                escape_html(&c.short_sha),
+                escape_html(&c.relative_time)
+            )
+        } else {
+            format!(
+                "<code>{}</code> · {} · {}",
+                escape_html(&c.short_sha),
+                escape_html(&touched),
+                escape_html(&c.relative_time)
+            )
+        };
+        local_rows.push_str(&format!(
+            r#"<div class="sync-row">
   <div class="sync-row-main">
     <div class="sync-row-title">{}</div>
     <div class="sync-row-sub small muted tabular">{meta}</div>
   </div>
   <span class="sync-row-role small muted">unpushed</span>
 </div>"#,
-                escape_html(&c.subject)
-            ));
-        }
+            escape_html(&c.subject)
+        ));
+    }
 
-        // Group dirty paths semantically, collapsing `.evidence/*.json` into one clean row
-        let mut evidence_count = 0usize;
-        let mut other_dirty: Vec<&str> = Vec::new();
-        for p in &status.dirty_paths {
-            if p.starts_with(".evidence/") {
-                evidence_count += 1;
-            } else {
-                other_dirty.push(p.as_str());
-            }
+    let mut evidence_count = 0usize;
+    let mut other_dirty: Vec<&str> = Vec::new();
+    for p in &status.dirty_paths {
+        if p.starts_with(".evidence/") {
+            evidence_count += 1;
+        } else {
+            other_dirty.push(p.as_str());
         }
-        for p in other_dirty.iter().take(25) {
-            let (label_html, role, note_opt) = sync_path_label(p);
-            let note_html = note_opt
-                .map(|n| format!(r#" <span class="small muted">&middot; {n}</span>"#))
-                .unwrap_or_default();
-            local_rows.push_str(&format!(
-                r#"<div class="sync-row">
+    }
+    for p in other_dirty.iter().take(25) {
+        let (label_html, role, note_opt) = sync_path_label(p);
+        let note_html = note_opt
+            .map(|n| format!(r#" <span class="small muted">&middot; {n}</span>"#))
+            .unwrap_or_default();
+        local_rows.push_str(&format!(
+            r#"<div class="sync-row">
   <div class="sync-row-main">{label_html}{note_html}</div>
   <span class="sync-row-role small muted">{role}</span>
 </div>"#
-            ));
-        }
-        if other_dirty.len() > 25 {
-            local_rows.push_str(&format!(
-                r#"<div class="sync-row"><span class="small muted">… (+{} more files)</span></div>"#,
-                other_dirty.len() - 25
-            ));
-        }
-        if evidence_count > 0 {
-            let lbl = if evidence_count == 1 {
-                "1 check or referee receipt".to_string()
-            } else {
-                format!("{evidence_count} check &amp; referee receipts")
-            };
-            local_rows.push_str(&format!(
-                r#"<div class="sync-row">
+        ));
+    }
+    if other_dirty.len() > 25 {
+        local_rows.push_str(&format!(
+            r#"<div class="sync-row"><span class="small muted">… (+{} more files)</span></div>"#,
+            other_dirty.len() - 25
+        ));
+    }
+    if evidence_count > 0 {
+        let lbl = if evidence_count == 1 {
+            "1 check or referee receipt".to_string()
+        } else {
+            format!("{evidence_count} check &amp; referee receipts")
+        };
+        local_rows.push_str(&format!(
+            r#"<div class="sync-row">
   <div class="sync-row-main"><span>{lbl}</span> <span class="small muted">&middot; auto-merges by hash</span></div>
   <span class="sync-row-role small muted">evidence</span>
 </div>"#
-            ));
-        }
-        if status.unpushed_commits.is_empty() && status.dirty_paths.is_empty() {
-            let msg = if status.has_remote_branch {
-                format!("Working tree is clean with no unpushed commits on <code>{br}</code>.")
-            } else {
-                format!("Working tree is clean on <code>{br}</code>.")
-            };
-            local_rows.push_str(&format!(r#"<p class="sync-empty small muted">{msg}</p>"#));
-        }
+        ));
+    }
+    if status.unpushed_commits.is_empty() && status.dirty_paths.is_empty() {
+        let msg = if status.has_remote_branch {
+            format!("Working tree is clean with no unpushed commits on <code>{br}</code>.")
+        } else {
+            format!("Working tree is clean on <code>{br}</code>.")
+        };
+        local_rows.push_str(&format!(r#"<p class="sync-empty small muted">{msg}</p>"#));
+    }
 
-        if !broken_locks.is_empty() {
-            let links: Vec<String> = broken_locks
-                .iter()
-                .map(|tc| {
-                    if let Some(href) = sync_card_href(tc) {
-                        format!(
-                            r#"<a href="{href}" class="sync-mono-link">{}</a>"#,
-                            escape_html(tc)
-                        )
-                    } else {
-                        format!("<code>{}</code>", escape_html(tc))
-                    }
-                })
-                .collect();
-            local_rows.push_str(&format!(
-                r#"<div class="sync-notice warn">
+    if !broken_locks.is_empty() {
+        let links: Vec<String> = broken_locks
+            .iter()
+            .map(|tc| {
+                if let Some(href) = sync_card_href(tc) {
+                    format!(
+                        r#"<a href="{href}" class="sync-mono-link">{}</a>"#,
+                        escape_html(tc)
+                    )
+                } else {
+                    format!("<code>{}</code>", escape_html(tc))
+                }
+            })
+            .collect();
+        local_rows.push_str(&format!(
+            r#"<div class="sync-notice warn">
   <div class="small sync-txt-warn">{} broken statement lock(s): {}</div>
   <label class="sync-opt small" style="margin-top:6px">
     <input type="checkbox" name="allow_broken_lock" value="1" form="sync-run-form" />
     <span>Override broken lock and record in commit message</span>
   </label>
 </div>"#,
-                broken_locks.len(),
-                links.join(", ")
-            ));
-        }
+            broken_locks.len(),
+            links.join(", ")
+        ));
+    }
 
-        if !status.skipped_paths.is_empty() {
-            let sk_rows: String = status
-                .skipped_paths
-                .iter()
-                .take(15)
-                .map(|(p, why)| {
-                    format!(
-                        r#"<div class="sync-skipped-item"><code>{}</code> <span class="muted">&mdash; {}</span></div>"#,
-                        escape_html(p),
-                        render_inline_code(why)
-                    )
-                })
-                .collect();
-            local_rows.push_str(&format!(
-                r#"<details class="sync-skipped small">
+    if !status.skipped_paths.is_empty() {
+        let sk_rows: String = status
+            .skipped_paths
+            .iter()
+            .take(15)
+            .map(|(p, why)| {
+                format!(
+                    r#"<div class="sync-skipped-item"><code>{}</code> <span class="muted">&mdash; {}</span></div>"#,
+                    escape_html(p),
+                    render_inline_code(why)
+                )
+            })
+            .collect();
+        local_rows.push_str(&format!(
+            r#"<details class="sync-skipped small">
   <summary class="muted">{} file(s) kept local (never auto-staged)</summary>
   <div class="sync-skipped-list">{sk_rows}</div>
 </details>"#,
-                status.skipped_paths.len()
-            ));
-        }
+            status.skipped_paths.len()
+        ));
+    }
 
-        // ---- Right pane: Upstream ----
-        let total_incoming = status.behind_count + status.default_behind_count;
-        let upstream_title = if status.has_origin {
-            format!(r#"Upstream <code class="small muted">origin/{br}</code>"#)
-        } else {
-            "Upstream".to_string()
-        };
-        let upstream_summary = if !status.has_origin {
-            "Not linked".to_string()
-        } else if probe_failed {
-            "Check failed".to_string()
-        } else if !status.has_remote_branch {
-            "New branch".to_string()
-        } else if total_incoming == 0 {
-            "Up to date".to_string()
-        } else if !status.overlap_paths.is_empty() {
-            format!(
-                r#"<span class="sync-txt-warn">{total_incoming} incoming &middot; {} overlap</span>"#,
-                status.overlap_paths.len()
-            )
-        } else {
-            format!("{total_incoming} incoming")
-        };
+    (local_summary, local_rows)
+}
 
-        let mut upstream_body = String::new();
-        if !status.has_origin {
-            let setup_cmd =
-                format!("git remote add origin <repo-url>\ngit push -u origin {br_raw}");
-            let setup_esc = escape_html(&setup_cmd);
-            upstream_body.push_str(&format!(
-                r#"<div class="sync-setup">
+fn render_sync_upstream_pane(
+    status: &crate::sync::SyncStatus,
+    br_raw: &str,
+    br: &str,
+    def_br: &str,
+    probe_failed: bool,
+) -> (String, String, String) {
+    let total_incoming = status.behind_count + status.default_behind_count;
+    let upstream_title = if status.has_origin {
+        format!(r#"Upstream <code class="small muted">origin/{br}</code>"#)
+    } else {
+        "Upstream".to_string()
+    };
+    let upstream_summary = if !status.has_origin {
+        "Not linked".to_string()
+    } else if probe_failed {
+        "Check failed".to_string()
+    } else if !status.has_remote_branch {
+        "New branch".to_string()
+    } else if total_incoming == 0 {
+        "Up to date".to_string()
+    } else if !status.overlap_paths.is_empty() {
+        format!(
+            r#"<span class="sync-txt-warn">{total_incoming} incoming &middot; {} overlap</span>"#,
+            status.overlap_paths.len()
+        )
+    } else {
+        format!("{total_incoming} incoming")
+    };
+
+    let mut upstream_body = String::new();
+    if !status.has_origin {
+        let setup_cmd = format!("git remote add origin <repo-url>\ngit push -u origin {br_raw}");
+        let setup_esc = escape_html(&setup_cmd);
+        upstream_body.push_str(&format!(
+            r#"<div class="sync-setup">
   <p class="small muted" style="margin:0 0 10px;max-width:56ch">This repository is local-only. Link a GitHub or Git remote once to sync with collaborators:</p>
   <pre class="sync-cmd-pre">{setup_esc}</pre>
   <div style="margin-top:8px;display:flex;align-items:center;gap:12px">
@@ -902,99 +889,216 @@ git push -u origin main</pre>
     <span class="small muted">Then reload this page.</span>
   </div>
 </div>"#
-            ));
-        } else {
-            if !status.overlap_paths.is_empty() {
-                let items: Vec<String> = status
-                    .overlap_paths
-                    .iter()
-                    .map(|p| sync_path_label(p).0)
-                    .collect();
-                upstream_body.push_str(&format!(
-                    r#"<div class="sync-notice warn">
+        ));
+    } else {
+        if !status.overlap_paths.is_empty() {
+            let items: Vec<String> = status
+                .overlap_paths
+                .iter()
+                .map(|p| sync_path_label(p).0)
+                .collect();
+            upstream_body.push_str(&format!(
+                r#"<div class="sync-notice warn">
   <div class="small"><span class="sync-txt-warn" style="font-weight:600">Overlap detected:</span> {} also edited locally. Clicking <strong>Sync now</strong> will pause for side-by-side review before pushing.</div>
 </div>"#,
-                    items.join(", ")
-                ));
-            }
-            if !status.incoming_commits.is_empty() {
-                for c in &status.incoming_commits {
-                    let touched = summarize_commit_files(&c.files);
-                    let meta = if touched.is_empty() {
-                        escape_html(&c.author)
-                    } else {
-                        format!(
-                            "{} &middot; {}",
-                            escape_html(&c.author),
-                            escape_html(&touched)
-                        )
-                    };
-                    upstream_body.push_str(&format!(
-                        r#"<div class="sync-row">
-  <div class="sync-row-main">
-    <div class="sync-row-title">{}</div>
-    <div class="sync-row-sub small muted">{meta}</div>
-  </div>
-  <span class="sync-row-role small muted tabular">{}</span>
-</div>"#,
-                        escape_html(&c.subject),
-                        escape_html(&c.relative_time)
-                    ));
-                }
-            }
-            if !status.default_incoming_commits.is_empty() {
-                upstream_body.push_str(&format!(
-                    r#"<div class="sync-subhead small muted">Also incoming from <code>origin/{def_br}</code></div>"#
-                ));
-                for c in &status.default_incoming_commits {
-                    let touched = summarize_commit_files(&c.files);
-                    let meta = if touched.is_empty() {
-                        escape_html(&c.author)
-                    } else {
-                        format!(
-                            "{} &middot; {}",
-                            escape_html(&c.author),
-                            escape_html(&touched)
-                        )
-                    };
-                    upstream_body.push_str(&format!(
-                        r#"<div class="sync-row">
-  <div class="sync-row-main">
-    <div class="sync-row-title">{}</div>
-    <div class="sync-row-sub small muted">{meta}</div>
-  </div>
-  <span class="sync-row-role small muted tabular">{}</span>
-</div>"#,
-                        escape_html(&c.subject),
-                        escape_html(&c.relative_time)
-                    ));
-                }
-            }
-            if status.incoming_commits.is_empty() && status.default_incoming_commits.is_empty() {
-                if !status.has_remote_branch {
-                    upstream_body.push_str(&format!(
-                        r#"<p class="sync-empty small muted">Branch <code>{br}</code> is not on <code>origin</code> yet. Clicking <strong>Sync now</strong> will publish <code>origin/{br}</code>.</p>"#
-                    ));
+                items.join(", ")
+            ));
+        }
+        let append_commits = |out: &mut String, commits: &[crate::sync::CommitBrief]| {
+            for c in commits {
+                let touched = summarize_commit_files(&c.files);
+                let meta = if touched.is_empty() {
+                    escape_html(&c.author)
                 } else {
-                    let latest_line = status
-                        .latest_remote_commit
-                        .as_ref()
-                        .map(|c| {
-                            format!(
-                                r#"<div class="small muted" style="margin-top:8px">Latest on <code>origin/{br}</code>: <span style="color:var(--fg)">{}</span> &middot; {} &middot; {}</div>"#,
-                                escape_html(&c.subject),
-                                escape_html(&c.author),
-                                escape_html(&c.relative_time)
-                            )
-                        })
-                        .unwrap_or_default();
-                    upstream_body.push_str(&format!(
-                        r#"<div class="sync-empty"><p class="small muted" style="margin:0">Up to date with <code>origin/{br}</code>.</p>{latest_line}</div>"#
-                    ));
-                }
+                    format!(
+                        "{} &middot; {}",
+                        escape_html(&c.author),
+                        escape_html(&touched)
+                    )
+                };
+                out.push_str(&format!(
+                    r#"<div class="sync-row">
+  <div class="sync-row-main">
+    <div class="sync-row-title">{}</div>
+    <div class="sync-row-sub small muted">{meta}</div>
+  </div>
+  <span class="sync-row-role small muted tabular">{}</span>
+</div>"#,
+                    escape_html(&c.subject),
+                    escape_html(&c.relative_time)
+                ));
+            }
+        };
+        append_commits(&mut upstream_body, &status.incoming_commits);
+        if !status.default_incoming_commits.is_empty() {
+            upstream_body.push_str(&format!(
+                r#"<div class="sync-subhead small muted">Also incoming from <code>origin/{def_br}</code></div>"#
+            ));
+            append_commits(&mut upstream_body, &status.default_incoming_commits);
+        }
+        if status.incoming_commits.is_empty() && status.default_incoming_commits.is_empty() {
+            if !status.has_remote_branch {
+                upstream_body.push_str(&format!(
+                    r#"<p class="sync-empty small muted">Branch <code>{br}</code> is not on <code>origin</code> yet. Clicking <strong>Sync now</strong> will publish <code>origin/{br}</code>.</p>"#
+                ));
+            } else {
+                let latest_line = status
+                    .latest_remote_commit
+                    .as_ref()
+                    .map(|c| {
+                        format!(
+                            r#"<div class="small muted" style="margin-top:8px">Latest on <code>origin/{br}</code>: <span style="color:var(--fg)">{}</span> &middot; {} &middot; {}</div>"#,
+                            escape_html(&c.subject),
+                            escape_html(&c.author),
+                            escape_html(&c.relative_time)
+                        )
+                    })
+                    .unwrap_or_default();
+                upstream_body.push_str(&format!(
+                    r#"<div class="sync-empty"><p class="small muted" style="margin:0">Up to date with <code>origin/{br}</code>.</p>{latest_line}</div>"#
+                ));
             }
         }
+    }
 
+    (upstream_title, upstream_summary, upstream_body)
+}
+
+fn render_sync_fallback_shell(
+    project_name: &str,
+    fallback_eff: &crate::settings::EffectiveSettings,
+    in_merge_conflict: bool,
+    body_inner: &str,
+) -> String {
+    let sync_dot = if in_merge_conflict {
+        r#"<span class="sync-nav-dot err" title="Sync paused with conflict"></span>"#
+    } else {
+        ""
+    };
+    let eff_theme = escape_html(&fallback_eff.theme);
+    let eff_scheme = fallback_eff.color_scheme.as_str();
+    let custom_theme_style = if fallback_eff.theme == "custom" {
+        fallback_eff.custom_theme.to_inline_css()
+    } else {
+        String::new()
+    };
+    let wordmark_svg = inline_wordmark_svg();
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en" data-theme="{eff_theme}" data-color-scheme="{eff_scheme}">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sync — {proj} — autocrank</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/assets/app.css" />
+  {custom_theme_style}
+</head>
+<body>
+  <div class="app-frame">
+    <header class="topbar">
+      <div class="topbar-left">
+        <a href="/" class="brand" aria-label="autocrank">{wordmark_svg}</a>
+        <span class="vsep"></span>
+        <nav class="nav" aria-label="Main navigation">
+          <a href="/">Workbench</a>
+          <a href="/graph">Board</a>
+          <a href="/library">Library</a>
+          <a href="/sync" class="active sync-nav-link">Sync{sync_dot}</a>
+        </nav>
+      </div>
+      <div class="topbar-right small muted tabular">
+        <span class="topbar-meta"><span>{proj}</span><span>&middot;</span><span>local</span></span>
+        <a href="/settings" class="settings-nav-link" title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg><span class="settings-nav-label">Settings</span></a>
+      </div>
+    </header>
+    {body_inner}
+  </div>
+</body>
+</html>"#,
+        proj = escape_html(project_name),
+    )
+}
+
+/// Renders the `/sync` page. Uses the standard `page_shell` whenever `Workspace::load`
+/// succeeds (keeping every topbar tab intact with `/api/version` polling disabled), and falls
+/// back cleanly to a minimal shell if `project.toml` or `thread.toml` fails to parse during a
+/// merge conflict.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "conflict-safe sync page SSR renderer accepting optional workspace context, git status, conflicts, probe, and flash"
+)]
+pub fn render_sync_page(
+    ws_ctx: Option<(&Workspace, &ThreadData)>,
+    project_name: &str,
+    fallback_eff: &crate::settings::EffectiveSettings,
+    status: &crate::sync::SyncStatus,
+    conflict_views: &[SyncConflictView],
+    broken_locks: &[String],
+    last_probe: Option<&crate::sync::UpstreamProbe>,
+    last_report: Option<&SyncWebReport>,
+    flash: Option<&str>,
+    auto_check_needed: bool,
+    csrf_token: &str,
+) -> String {
+    let csrf_esc = escape_html(csrf_token);
+    let active_slug = ws_ctx.map(|(_, td)| td.slug.as_str()).unwrap_or("");
+    let thread_hidden = if active_slug.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<input type="hidden" name="t" value="{}" />"#,
+            escape_html(active_slug)
+        )
+    };
+    let br_raw = status.branch.as_deref().unwrap_or("(detached)");
+    let br = escape_html(br_raw);
+    let def_br = escape_html(status.default_branch.as_deref().unwrap_or("main"));
+    let probe_failed = last_probe.map(|p| !p.ok).unwrap_or(false);
+
+    let sync_bar = render_sync_bar(
+        status,
+        conflict_views,
+        broken_locks,
+        last_probe,
+        &csrf_esc,
+        &thread_hidden,
+    );
+    let suppress_duplicate_pause_report = status.in_merge_conflict
+        && last_report
+            .map(|r| !r.ok && r.headline.starts_with("Sync paused on "))
+            .unwrap_or(false);
+    let bands = render_sync_bands(
+        status,
+        last_probe,
+        last_report,
+        flash,
+        suppress_duplicate_pause_report,
+    );
+
+    let main_body = if !status.is_git_repo {
+        r#"<div class="sync-empty-full">
+  <h2 style="margin:0 0 6px;font-size:15px">Git not initialized</h2>
+  <p class="small muted" style="margin:0 0 12px;max-width:58ch">Initialize a Git repository and link a remote once to sync with collaborators.</p>
+  <pre class="sync-cmd-pre">git init -b main
+git remote add origin &lt;repo-url&gt;
+git push -u origin main</pre>
+</div>"#
+            .to_string()
+    } else if status.in_merge_conflict {
+        render_sync_conflicts_body(
+            &br,
+            conflict_views,
+            last_report,
+            suppress_duplicate_pause_report,
+            &csrf_esc,
+            &thread_hidden,
+        )
+    } else {
+        let (local_summary, local_rows) = render_sync_local_pane(status, broken_locks, &br);
+        let (upstream_title, upstream_summary, upstream_body) =
+            render_sync_upstream_pane(status, br_raw, &br, &def_br, probe_failed);
         format!(
             r#"<div class="sync-split">
   <section class="sync-pane sync-pane-local">
@@ -1052,53 +1156,10 @@ git push -u origin main</pre>
         );
     }
 
-    let sync_dot = if status.in_merge_conflict {
-        r#"<span class="sync-nav-dot err" title="Sync paused with conflict"></span>"#
-    } else {
-        ""
-    };
-    let eff_theme = escape_html(&fallback_eff.theme);
-    let eff_scheme = fallback_eff.color_scheme.as_str();
-    let custom_theme_style = if fallback_eff.theme == "custom" {
-        fallback_eff.custom_theme.to_inline_css()
-    } else {
-        String::new()
-    };
-    let wordmark_svg = inline_wordmark_svg();
-
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="en" data-theme="{eff_theme}" data-color-scheme="{eff_scheme}">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Sync — {proj} — autocrank</title>
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <link rel="stylesheet" href="/assets/app.css" />
-  {custom_theme_style}
-</head>
-<body>
-  <div class="app-frame">
-    <header class="topbar">
-      <div class="topbar-left">
-        <a href="/" class="brand" aria-label="autocrank">{wordmark_svg}</a>
-        <span class="vsep"></span>
-        <nav class="nav" aria-label="Main navigation">
-          <a href="/">Workbench</a>
-          <a href="/graph">Board</a>
-          <a href="/library">Library</a>
-          <a href="/sync" class="active sync-nav-link">Sync{sync_dot}</a>
-        </nav>
-      </div>
-      <div class="topbar-right small muted tabular">
-        <span class="topbar-meta"><span>{proj}</span><span>&middot;</span><span>local</span></span>
-        <a href="/settings" class="settings-nav-link" title="Settings" aria-label="Settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg><span class="settings-nav-label">Settings</span></a>
-      </div>
-    </header>
-    {body_inner}
-  </div>
-</body>
-</html>"#,
-        proj = escape_html(project_name),
+    render_sync_fallback_shell(
+        project_name,
+        fallback_eff,
+        status.in_merge_conflict,
+        &body_inner,
     )
 }

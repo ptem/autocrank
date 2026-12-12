@@ -407,14 +407,198 @@ pub fn page_shell(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal left-rail card list renderer"
+)]
+fn render_left_rail_claim_items(
+    ws: &Workspace,
+    td: &ThreadData,
+    eval: &crate::merkle::ThreadEvaluation,
+    ordered_ids: &[(String, Option<usize>)],
+    frontier_rank_map: &BTreeMap<String, usize>,
+    frontier_prio_map: &BTreeMap<String, CardPriority>,
+    active_claim: Option<&str>,
+    slug: &str,
+    filter: &str,
+    inact_q: &str,
+    mode: AccessMode,
+) -> String {
+    let mut claim_items = String::new();
+    for (id, explicit_rank) in ordered_ids {
+        let Some(doc) = td.claims.get(id) else {
+            continue;
+        };
+        let st = &eval.states[id];
+        let is_act = active_claim == Some(id.as_str());
+        let act_cls = if is_act { " active" } else { "" };
+        let claim_href = if mode.is_static_export() {
+            format!("/t/{slug}/c/{cid}", cid = escape_html(id))
+        } else {
+            format!(
+                "/t/{slug}/c/{cid}?filter={f}{inact_q}",
+                cid = escape_html(id),
+                f = escape_html(filter)
+            )
+        };
+        let frontier_rank = explicit_rank.or_else(|| frontier_rank_map.get(id).copied());
+        let rank_tag = frontier_rank
+            .map(|r| format!(r#"<span class="rail-frontier-rank">#{r}</span>"#))
+            .unwrap_or_default();
+        let kind_lbl = card_kind_code(doc.frontmatter.kind);
+        let eff_prio = frontier_prio_map
+            .get(id)
+            .copied()
+            .unwrap_or(doc.frontmatter.priority);
+        let prio_tag =
+            render_priority_badge(doc.frontmatter.priority, eff_prio, "Low frontier priority");
+        let lock_tag = if st.statement_lock_broken {
+            r#"<span class="c-lock is-err" title="Statement lock broken" aria-label="Statement lock broken">&#x1F513;</span>"#
+        } else if st.statement_locked {
+            r#"<span class="c-lock" title="Statement locked" aria-label="Statement locked">&#x1F512;</span>"#
+        } else {
+            ""
+        };
+        let glyph = crate::graph::card_status_glyph(st);
+        let blocker_ct = crate::graph::card_blockers(st, td.evidence.get(id)).len();
+        let direct_uses = crate::graph::count_direct_card_uses(ws, &td.slug, id);
+        let (foot_left, foot_right, foot_left_err, foot_right_tone) =
+            crate::graph::card_slot_telemetry(
+                td,
+                doc,
+                st,
+                td.evidence.get(id),
+                direct_uses,
+                blocker_ct,
+            );
+        let status_html = render_status_chip(glyph.tone, glyph.quiet_code, glyph.human_verified);
+        let card_key_esc = escape_html(&format!("{}/{id}", td.slug));
+        let fl_cls = if foot_left_err { "t-err" } else { "t-sub" };
+        let fl_err_flag = if foot_left_err { "1" } else { "0" };
+
+        claim_items.push_str(&format!(
+            r#"<a href="{claim_href}" class="scard ws-card st-{st_tone}{act_cls}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{fl_esc}" data-foot-left-err="{fl_err_flag}" data-foot-right="{fr_esc}" data-foot-right-tone="{fr_tone}" title="{title_esc} — {state_lbl}">
+  <div class="top-sweep" aria-hidden="true"></div>
+  <div class="slot-top">
+    <span class="slot-top-left"><span class="c-kind">{kind_lbl}</span>{rank_tag}{prio_tag}{lock_tag}</span>
+    <span class="slot-status-wrap">{status_html}</span>
+  </div>
+  <div class="slot-title-2">{title_esc}</div>
+  <div class="slot-foot">
+    <span class="slot-foot-left mono {fl_cls}">{fl_esc}</span>
+    <span class="slot-foot-right mono {fr_tone}">{fr_esc}</span>
+  </div>
+</a>"#,
+            st_tone = glyph.tone,
+            fl_esc = escape_html(&foot_left),
+            fr_esc = escape_html(&foot_right),
+            fr_tone = foot_right_tone,
+            title_esc = escape_html(&doc.frontmatter.title),
+            state_lbl = escape_html(&st.label),
+        ));
+    }
+    if claim_items.is_empty() {
+        claim_items.push_str(
+            r#"<div class="small muted" style="padding:6px 4px">No matching cards.</div>"#,
+        );
+    }
+    claim_items
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal left-rail dead-end collapsible section renderer"
+)]
+fn render_left_rail_dead_section(
+    td: &ThreadData,
+    eval: &crate::merkle::ThreadEvaluation,
+    dead_ids: &[&String],
+    active_claim: Option<&str>,
+    slug: &str,
+    filter: &str,
+    inact_q: &str,
+    mode: AccessMode,
+) -> String {
+    if dead_ids.is_empty() {
+        return String::new();
+    }
+    let active_is_dead = active_claim.is_some_and(|ac| dead_ids.iter().any(|id| id.as_str() == ac));
+    let open_attr = if active_is_dead { " open" } else { "" };
+    let mut dead_items = String::new();
+    for id in dead_ids {
+        let Some(doc) = td.claims.get(*id) else {
+            continue;
+        };
+        let st = &eval.states[*id];
+        let is_act = active_claim == Some(id.as_str());
+        let act_cls = if is_act { " active" } else { "" };
+        let dead_href = if mode.is_static_export() {
+            format!("/t/{slug}/c/{cid}", cid = escape_html(id))
+        } else {
+            format!(
+                "/t/{slug}/c/{cid}?filter={f}{inact_q}",
+                cid = escape_html(id),
+                f = escape_html(filter)
+            )
+        };
+        let card_key_esc = escape_html(&format!("{}/{id}", td.slug));
+        let glyph = crate::graph::card_status_glyph(st);
+        let cx_chip = if !glyph.quiet_code.is_empty() {
+            format!(
+                r#"<span class="mono t-mute dead-cx-tag">{}</span>"#,
+                escape_html(glyph.quiet_code)
+            )
+        } else {
+            String::new()
+        };
+        let rel_hint = if !doc.frontmatter.targets.is_empty() {
+            let first = &doc.frontmatter.targets[0];
+            if doc.frontmatter.targets.len() > 1 {
+                format!("× {first} +{}", doc.frontmatter.targets.len() - 1)
+            } else {
+                format!("× {first}")
+            }
+        } else if !doc.frontmatter.deps.is_empty() {
+            let first = &doc.frontmatter.deps[0];
+            if doc.frontmatter.deps.len() > 1 {
+                format!("↘ {first} +{}", doc.frontmatter.deps.len() - 1)
+            } else {
+                format!("↘ {first}")
+            }
+        } else {
+            "thread-wide".to_string()
+        };
+        dead_items.push_str(&format!(
+            r#"<a href="{dead_href}" class="scard scard-dead st-mute{act_cls}" data-card-key="{card_key_esc}" data-static-tone="st-mute" title="{title_esc} — {state_lbl}">
+  <div class="slot-top">
+    <span class="slot-top-left"><span class="c-kind is-dead">DEAD</span>{cx_chip}</span>
+    <span class="mono t-sub dead-rel-hint">{rel_esc}</span>
+  </div>
+  <div class="slot-title-2">{title_esc}</div>
+</a>"#,
+            rel_esc = escape_html(&rel_hint),
+            title_esc = escape_html(&doc.frontmatter.title),
+            state_lbl = escape_html(&st.label),
+        ));
+    }
+    format!(
+        r#"<div class="rail-section wb-dead-section">
+    <details class="wb-dead-details"{open_attr}>
+      <summary class="rail-head wb-dead-summary">
+        <span>Dead ends ({n})</span>
+        <span class="wb-dead-chev" aria-hidden="true">&#x25B8;</span>
+      </summary>
+      <div class="rail-list wb-dead-list">{dead_items}</div>
+    </details>
+  </div>"#,
+        n = dead_ids.len(),
+    )
+}
+
 /// Shared left rail: filterable claims list + notes/scratch list, always visible in 16:9 Workbench.
 #[expect(
     clippy::too_many_arguments,
-    reason = "left-rail SSR renderer; consolidate into view context struct later"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy view monolith; split incrementally"
+    reason = "shared left-rail SSR renderer accepting workspace, thread, filter, and mode parameters"
 )]
 pub(super) fn render_left_rail(
     ws: &Workspace,
@@ -504,84 +688,19 @@ pub(super) fn render_left_rail(
         .map(|item| (item.card.clone(), item.priority))
         .collect();
 
-    let mut claim_items = String::new();
-    for (id, explicit_rank) in &ordered_ids {
-        let Some(doc) = td.claims.get(id) else {
-            continue;
-        };
-        let st = &eval.states[id];
-        let is_act = active_claim == Some(id.as_str());
-        let act_cls = if is_act { " active" } else { "" };
-        let claim_href = if mode.is_static_export() {
-            format!("/t/{slug}/c/{cid}", cid = escape_html(id))
-        } else {
-            format!(
-                "/t/{slug}/c/{cid}?filter={f}{inact_q}",
-                cid = escape_html(id),
-                f = escape_html(filter)
-            )
-        };
-        let frontier_rank = explicit_rank.or_else(|| frontier_rank_map.get(id).copied());
-        let rank_tag = frontier_rank
-            .map(|r| format!(r#"<span class="rail-frontier-rank">#{r}</span>"#))
-            .unwrap_or_default();
-        let kind_lbl = card_kind_code(doc.frontmatter.kind);
-        let eff_prio = frontier_prio_map
-            .get(id)
-            .copied()
-            .unwrap_or(doc.frontmatter.priority);
-        let prio_tag =
-            render_priority_badge(doc.frontmatter.priority, eff_prio, "Low frontier priority");
-        let lock_tag = if st.statement_lock_broken {
-            r#"<span class="c-lock is-err" title="Statement lock broken" aria-label="Statement lock broken">&#x1F513;</span>"#
-        } else if st.statement_locked {
-            r#"<span class="c-lock" title="Statement locked" aria-label="Statement locked">&#x1F512;</span>"#
-        } else {
-            ""
-        };
-        let glyph = crate::graph::card_status_glyph(st);
-        let blocker_ct = crate::graph::card_blockers(st, td.evidence.get(id)).len();
-        let direct_uses = crate::graph::count_direct_card_uses(ws, &td.slug, id);
-        let (foot_left, foot_right, foot_left_err, foot_right_tone) =
-            crate::graph::card_slot_telemetry(
-                td,
-                doc,
-                st,
-                td.evidence.get(id),
-                direct_uses,
-                blocker_ct,
-            );
-        let status_html = render_status_chip(glyph.tone, glyph.quiet_code, glyph.human_verified);
-        let card_key_esc = escape_html(&format!("{}/{id}", td.slug));
-        let fl_cls = if foot_left_err { "t-err" } else { "t-sub" };
-        let fl_err_flag = if foot_left_err { "1" } else { "0" };
-
-        claim_items.push_str(&format!(
-            r#"<a href="{claim_href}" class="scard ws-card st-{st_tone}{act_cls}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{fl_esc}" data-foot-left-err="{fl_err_flag}" data-foot-right="{fr_esc}" data-foot-right-tone="{fr_tone}" title="{title_esc} — {state_lbl}">
-  <div class="top-sweep" aria-hidden="true"></div>
-  <div class="slot-top">
-    <span class="slot-top-left"><span class="c-kind">{kind_lbl}</span>{rank_tag}{prio_tag}{lock_tag}</span>
-    <span class="slot-status-wrap">{status_html}</span>
-  </div>
-  <div class="slot-title-2">{title_esc}</div>
-  <div class="slot-foot">
-    <span class="slot-foot-left mono {fl_cls}">{fl_esc}</span>
-    <span class="slot-foot-right mono {fr_tone}">{fr_esc}</span>
-  </div>
-</a>"#,
-            st_tone = glyph.tone,
-            fl_esc = escape_html(&foot_left),
-            fr_esc = escape_html(&foot_right),
-            fr_tone = foot_right_tone,
-            title_esc = escape_html(&doc.frontmatter.title),
-            state_lbl = escape_html(&st.label),
-        ));
-    }
-    if claim_items.is_empty() {
-        claim_items.push_str(
-            r#"<div class="small muted" style="padding:6px 4px">No matching cards.</div>"#,
-        );
-    }
+    let claim_items = render_left_rail_claim_items(
+        ws,
+        td,
+        eval,
+        &ordered_ids,
+        &frontier_rank_map,
+        &frontier_prio_map,
+        active_claim,
+        &slug,
+        filter,
+        inact_q,
+        mode,
+    );
 
     let new_claim_form = if mode.is_read_only() {
         String::new()
@@ -602,82 +721,16 @@ pub(super) fn render_left_rail(
         )
     };
 
-    let dead_section_html = if dead_ids.is_empty() {
-        String::new()
-    } else {
-        let active_is_dead =
-            active_claim.is_some_and(|ac| dead_ids.iter().any(|id| id.as_str() == ac));
-        let open_attr = if active_is_dead { " open" } else { "" };
-        let mut dead_items = String::new();
-        for id in &dead_ids {
-            let Some(doc) = td.claims.get(*id) else {
-                continue;
-            };
-            let st = &eval.states[*id];
-            let is_act = active_claim == Some(id.as_str());
-            let act_cls = if is_act { " active" } else { "" };
-            let dead_href = if mode.is_static_export() {
-                format!("/t/{slug}/c/{cid}", cid = escape_html(id))
-            } else {
-                format!(
-                    "/t/{slug}/c/{cid}?filter={f}{inact_q}",
-                    cid = escape_html(id),
-                    f = escape_html(filter)
-                )
-            };
-            let card_key_esc = escape_html(&format!("{}/{id}", td.slug));
-            let glyph = crate::graph::card_status_glyph(st);
-            let cx_chip = if !glyph.quiet_code.is_empty() {
-                format!(
-                    r#"<span class="mono t-mute dead-cx-tag">{}</span>"#,
-                    escape_html(glyph.quiet_code)
-                )
-            } else {
-                String::new()
-            };
-            let rel_hint = if !doc.frontmatter.targets.is_empty() {
-                let first = &doc.frontmatter.targets[0];
-                if doc.frontmatter.targets.len() > 1 {
-                    format!("× {first} +{}", doc.frontmatter.targets.len() - 1)
-                } else {
-                    format!("× {first}")
-                }
-            } else if !doc.frontmatter.deps.is_empty() {
-                let first = &doc.frontmatter.deps[0];
-                if doc.frontmatter.deps.len() > 1 {
-                    format!("↘ {first} +{}", doc.frontmatter.deps.len() - 1)
-                } else {
-                    format!("↘ {first}")
-                }
-            } else {
-                "thread-wide".to_string()
-            };
-            dead_items.push_str(&format!(
-                r#"<a href="{dead_href}" class="scard scard-dead st-mute{act_cls}" data-card-key="{card_key_esc}" data-static-tone="st-mute" title="{title_esc} — {state_lbl}">
-  <div class="slot-top">
-    <span class="slot-top-left"><span class="c-kind is-dead">DEAD</span>{cx_chip}</span>
-    <span class="mono t-sub dead-rel-hint">{rel_esc}</span>
-  </div>
-  <div class="slot-title-2">{title_esc}</div>
-</a>"#,
-                rel_esc = escape_html(&rel_hint),
-                title_esc = escape_html(&doc.frontmatter.title),
-                state_lbl = escape_html(&st.label),
-            ));
-        }
-        format!(
-            r#"<div class="rail-section wb-dead-section">
-    <details class="wb-dead-details"{open_attr}>
-      <summary class="rail-head wb-dead-summary">
-        <span>Dead ends ({n})</span>
-        <span class="wb-dead-chev" aria-hidden="true">&#x25B8;</span>
-      </summary>
-      <div class="rail-list wb-dead-list">{dead_items}</div>
-    </details>
-  </div>"#,
-            n = dead_ids.len(),
-        )
-    };
+    let dead_section_html = render_left_rail_dead_section(
+        td,
+        eval,
+        &dead_ids,
+        active_claim,
+        &slug,
+        filter,
+        inact_q,
+        mode,
+    );
 
     let mut note_items = String::new();
     for n in &td.notes {
