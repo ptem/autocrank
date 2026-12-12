@@ -1,0 +1,44 @@
+name: Nix Flake Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "templates/**"
+      - "Cargo.toml"
+      - "src/workspace.rs"
+      - ".github/workflows/nix-check.yml"
+  pull_request:
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "templates/**"
+      - "Cargo.toml"
+      - "src/workspace.rs"
+      - ".github/workflows/nix-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nix-eval:
+    name: Evaluate flake & templates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Check root flake across all systems
+        run: nix flake check --no-build --all-systems
+      - name: Evaluate template devShells across all systems
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tpl in python hybrid formal; do
+            echo "==> Checking templates/${tpl}"
+            nix flake check --no-build --all-systems --no-write-lock-file \
+              --override-input autocrank "git+file://${PWD}" \
+              "path:${PWD}/templates/${tpl}"
+          done

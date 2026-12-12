@@ -125,17 +125,24 @@ jobs:
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/autocrank"
           file "$bin"
+          smoketest_bin() (
+            smoke_dir=$(mktemp -d)
+            trap 'rm -rf "$smoke_dir"' EXIT
+            "$@" --version
+            "$@" init --no-nix --no-git "$smoke_dir/ws"
+            "$@" --root "$smoke_dir/ws" check
+          )
           if [ "${{ matrix.kind }}" = "linux-musl" ]; then
             ldd_out=$(ldd "$bin" 2>&1 || true)
             echo "$ldd_out"
             echo "$ldd_out" | grep -Eq 'not a dynamic executable|statically linked'
-            "$bin" --version
+            smoketest_bin "$bin"
           elif [ "${{ matrix.kind }}" = "darwin-native" ]; then
-            "$bin" --version
+            smoketest_bin "$bin"
           elif [ "${{ matrix.kind }}" = "darwin-cross" ]; then
             file "$bin" | grep -q 'x86_64'
             if arch -x86_64 /usr/bin/true 2>/dev/null; then
-              arch -x86_64 "$bin" --version
+              smoketest_bin arch -x86_64 "$bin"
             else
               echo "Rosetta 2 unavailable on runner; verified Mach-O x86_64 header."
             fi

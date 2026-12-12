@@ -27,6 +27,15 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run unit and E2E tests
         run: cargo test --locked
+      - name: Run E2E tests under symlinked temp root
+        shell: bash
+        run: |
+          set -euo pipefail
+          real_tmp=$(mktemp -d)
+          sym_tmp="${real_tmp}-sym"
+          trap 'rm -rf "$sym_tmp" "$real_tmp"' EXIT
+          ln -s "$real_tmp" "$sym_tmp"
+          TMPDIR="$sym_tmp" cargo test --locked --test e2e_workflows
       - name: Verify non-test binary build
         run: cargo build --locked
       - name: Validate shell and Python scripts
