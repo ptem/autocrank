@@ -36,6 +36,7 @@ from _cdp_qa import (  # noqa: E402
     drain_cdp_errors,
     eval_js,
     find_chromium,
+    format_exception_details,
     launch_chromium,
     navigate_and_wait,
     resolve_and_ensure_binary,
@@ -217,6 +218,34 @@ def main() -> int:
 
         failures: list[str] = []
         captured: list[str] = []
+
+        # 0. V8 syntax/parse check over every first-party JS asset under assets/js/
+        js_dir = repo_root / "assets" / "js"
+        js_files = sorted(js_dir.glob("*.js")) if js_dir.is_dir() else []
+        if not js_files:
+            failures.append("js-compile-check: no files found under assets/js/*.js")
+            print("[FAIL] js-compile-check                   -> no files found under assets/js/*.js")
+        else:
+            js_compile_errs: list[str] = []
+            for js_file in js_files:
+                res = cdp.call(
+                    "Runtime.compileScript",
+                    {
+                        "expression": js_file.read_text(encoding="utf-8"),
+                        "sourceURL": f"assets/js/{js_file.name}",
+                        "persistScript": False,
+                    },
+                )
+                if "exceptionDetails" in res:
+                    msg = format_exception_details(res["exceptionDetails"])
+                    js_compile_errs.append(f"{js_file.name}: {msg}")
+            if js_compile_errs:
+                for err in js_compile_errs:
+                    failures.append(f"js-compile-check: {err}")
+                    print(f"[FAIL] js-compile-check                   -> {err}")
+            else:
+                print(f"[PASS] js-compile-check                   -> compiled {len(js_files)} assets/js/*.js file(s) with 0 syntax errors")
+
         snap_views = {
             "workbench",
             "workbench-abstain",
@@ -845,6 +874,56 @@ def main() -> int:
                     print(f"[FAIL] static-export-ledger               -> {export_res!r}")
                 elif not suite8_errs:
                     print(f"[PASS] static-export-ledger               -> {export_res['entries']} entries, 0 root-absolute links, 0 duplicate IDs in By paper mode")
+
+                # 8b. Static export Board over file://: verify assets/js/board.js boots without board-swarm.js
+                board_file = export_dir / "t" / "spectral-gap" / "graph" / "index.html"
+                board_url = board_file.as_uri()
+                b_loaded = navigate_and_wait(cdp, board_url)
+                b_ready = wait_until(
+                    cdp,
+                    "document.querySelectorAll('.cb-node[data-role=\"card\"]').length >= 2 && document.querySelector('#cb-board-data') !== null",
+                )
+                board_export_res = eval_js(
+                    cdp,
+                    """(() => {
+                          const cards = Array.from(document.querySelectorAll('.cb-node[data-role="card"]'));
+                          const titleBtn = cards[0]?.querySelector('.cb-card-title');
+                          if (titleBtn) titleBtn.click();
+                          const selected = !!(cards[0] && cards[0].classList.contains('is-selected'));
+                          const inspVisible = !document.getElementById('cb-insp-detail')?.hidden;
+                          const hasSwarmScript = !!document.querySelector('script[src*="board-swarm.js"]');
+                          const rootLinks = Array.from(document.querySelectorAll('a[href^="/"]')).map(a => a.getAttribute('href'));
+                          return {
+                            cardCount: cards.length,
+                            selected,
+                            inspVisible,
+                            hasSwarmScript,
+                            rootLinks,
+                          };
+                        })()""",
+                ) or {}
+                suite8b_net, suite8b_js = drain_cdp_errors(cdp, export_dir.as_uri())
+                suite8b_errs: list[str] = []
+                if not b_loaded or not b_ready:
+                    suite8b_errs.append(f"load failed (loaded={b_loaded}, ready={b_ready})")
+                if suite8b_net:
+                    suite8b_errs.append(f"network errors: {suite8b_net}")
+                if suite8b_js:
+                    suite8b_errs.append(f"js errors: {suite8b_js}")
+                for msg in suite8b_errs:
+                    failures.append(f"static-export-board: {msg}")
+                    print(f"[FAIL] static-export-board                -> {msg}")
+                if (
+                    board_export_res.get("cardCount", 0) < 2
+                    or not board_export_res.get("selected")
+                    or not board_export_res.get("inspVisible")
+                    or board_export_res.get("hasSwarmScript")
+                    or board_export_res.get("rootLinks")
+                ):
+                    failures.append(f"static-export-board: {board_export_res!r}")
+                    print(f"[FAIL] static-export-board                -> {board_export_res!r}")
+                elif not suite8b_errs:
+                    print(f"[PASS] static-export-board                -> {board_export_res['cardCount']} cards over file://, selection + inspector ok, 0 root-absolute links")
 
             # 9. Narrow 760x900 responsive stacking, right-rail clamp, and keyboard :focus-visible outline
             navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")

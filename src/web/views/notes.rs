@@ -69,7 +69,7 @@ pub fn render_notes_workbench(
     };
     let job_stream_html = active_job
         .map(|jid| {
-            let stream_url_js = crate::web::state::json_for_script(&format!(
+            let stream_url = escape_html(&format!(
                 "/api/jobs/{}/stream",
                 crate::web::state::percent_encode_query(jid)
             ));
@@ -82,37 +82,7 @@ pub fn render_notes_workbench(
       <a id="note-job-refresh" class="btn ctrl-sm" href="{refresh_href}" hidden>Refresh</a>
     </span>
   </div>
-  <pre id="note-job-log" class="log-out" style="max-height:220px;border:1px solid var(--border);border-radius:4px">Streaming...</pre>
-  <script>
-    (function () {{
-      var pre = document.getElementById("note-job-log");
-      var st = document.getElementById("note-job-status");
-      var refBtn = document.getElementById("note-job-refresh");
-      var firstMsg = true;
-      var es = new EventSource({stream_url_js});
-      window.__autocrankJobES = es;
-      es.onmessage = function (e) {{
-        if (firstMsg) {{ pre.textContent = ""; firstMsg = false; }}
-        pre.textContent += e.data + "\n";
-        pre.scrollTop = pre.scrollHeight;
-        if (e.data.indexOf("[done]") === 0) {{
-          if (st) st.textContent = "Finished";
-          if (refBtn) refBtn.hidden = false;
-          es.close();
-        }} else if (e.data.indexOf("[error]") === 0) {{
-          if (st) st.textContent = "Failed";
-          if (refBtn) refBtn.hidden = false;
-          es.close();
-        }}
-      }};
-      es.onerror = function () {{
-        es.close();
-        if (firstMsg) pre.textContent = "Stream unavailable or expired.\n";
-        if (st && st.textContent === "Running…") st.textContent = "Stream closed";
-        if (refBtn) refBtn.hidden = false;
-      }};
-    }})();
-  </script>
+  <pre id="note-job-log" class="log-out" style="max-height:220px;border:1px solid var(--border);border-radius:4px" data-job-stream-url="{stream_url}" data-job-clear-placeholder="1">Streaming...</pre>
 </div>"#,
                 refresh_href = escape_html(&note_refresh_href),
             )
@@ -396,48 +366,8 @@ pub fn render_notes_workbench(
     </div>
     <button type="submit" class="primary">Create card</button>
   </form>
-  <script>
-  (function () {{
-    var form = document.getElementById("note-promote-form");
-    var seedEl = document.getElementById("note-promote-seed");
-    var lbl = document.getElementById("note-promote-label");
-    var clr = document.getElementById("note-promote-clear");
-    if (!form || !seedEl || !lbl) return;
-    var editor = document.querySelector('.split-workspace textarea[name="raw_text"]');
-    var defaultText = editor ? "Highlight text in editor to seed card body." : "Creates a new blank card in this thread.";
-    lbl.textContent = defaultText;
-    function setCaptured(text) {{
-      seedEl.value = text;
-      if (text) {{
-        var lines = text.split(/\r?\n/).length;
-        lbl.textContent = "Seeding " + lines + (lines === 1 ? " line" : " lines") + " (" + text.length + " chars)";
-        lbl.title = text.slice(0, 240);
-        if (clr) clr.hidden = false;
-      }} else {{
-        lbl.textContent = defaultText;
-        lbl.title = "";
-        if (clr) clr.hidden = true;
-      }}
-    }}
-    if (editor) {{
-      function captureFromEditor() {{
-        var s = editor.selectionStart;
-        var e = editor.selectionEnd;
-        if (typeof s === "number" && typeof e === "number" && e > s) {{
-          var picked = editor.value.slice(s, e).trim();
-          if (picked.length > 0) setCaptured(picked);
-        }}
-      }}
-      editor.addEventListener("select", captureFromEditor);
-      editor.addEventListener("mouseup", captureFromEditor);
-      editor.addEventListener("keyup", captureFromEditor);
-    }}
-    if (clr) {{
-      clr.addEventListener("click", function () {{ setCaptured(""); }});
-    }}
-  }})();
-  </script>
-</div>"#,
+</div>
+<script src="/assets/js/notes.js" defer></script>"#,
             csrf = escape_html(csrf_token),
             note_slug = escape_html(active_note_slug),
         )

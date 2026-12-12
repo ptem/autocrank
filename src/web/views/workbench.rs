@@ -330,16 +330,16 @@ pub fn render_claim_panes(
 
     let job_stream_html = if let Some((jid, auto_refresh)) = active_job {
         let jid_esc = escape_html(&jid.replace(['\r', '\n'], " "));
-        let stream_url_js = crate::web::state::json_for_script(&format!(
+        let stream_url = escape_html(&format!(
             "/api/jobs/{}/stream",
             crate::web::state::percent_encode_query(jid)
         ));
-        let card_url_js = crate::web::state::json_for_script(&format!(
+        let card_url = escape_html(&format!(
             "/t/{}/c/{}",
             crate::web::state::percent_encode_query(&td.slug),
             crate::web::state::percent_encode_query(cid_raw)
         ));
-        let auto_refresh_js = if auto_refresh { "true" } else { "false" };
+        let auto_refresh_attr = if auto_refresh { "1" } else { "0" };
         format!(
             r#"<div style="flex:0 0 auto;border-bottom:1px solid var(--border);background:var(--surface)">
   <div class="col-bar">
@@ -349,52 +349,8 @@ pub fn render_claim_panes(
       <a id="job-live-refresh" class="btn ctrl-sm" href="/t/{slug}/c/{cid}" hidden>Refresh card</a>
     </span>
   </div>
-  <pre id="job-live-log" class="log-out" style="min-height:80px;max-height:220px"></pre>
-</div>
-<script>
-  (function () {{
-    var pre = document.getElementById("job-live-log");
-    var st = document.getElementById("job-live-status");
-    var refBtn = document.getElementById("job-live-refresh");
-    var autoRefresh = {auto_refresh_js};
-    var es = new EventSource({stream_url_js});
-    window.__autocrankJobES = es;
-    es.onmessage = function (e) {{
-      pre.textContent += e.data + "\n";
-      pre.scrollTop = pre.scrollHeight;
-      if (e.data.indexOf("[done]") === 0) {{
-        es.close();
-        if (refBtn) refBtn.hidden = false;
-        if (autoRefresh) {{
-          if (window.AUTOCRANK_DIRTY) {{
-            st.textContent = "Finished (unsaved edits — refresh when ready)";
-          }} else {{
-            st.textContent = "Finished — refreshing...";
-            window.__autocrankJobRedirectTimer = setTimeout(function () {{
-              window.__autocrankJobRedirectTimer = null;
-              if (window.AUTOCRANK_DIRTY) {{
-                if (st) st.textContent = "Finished (unsaved edits — refresh when ready)";
-                return;
-              }}
-              window.location = {card_url_js};
-            }}, 800);
-          }}
-        }} else {{
-          st.textContent = "Finished";
-        }}
-      }} else if (e.data.indexOf("[error]") === 0) {{
-        st.textContent = "Failed";
-        if (refBtn) refBtn.hidden = false;
-        es.close();
-      }}
-    }};
-    es.onerror = function () {{
-      es.close();
-      if (st && st.textContent === "Running...") st.textContent = "Stream closed";
-      if (refBtn) refBtn.hidden = false;
-    }};
-  }})();
-</script>"#
+  <pre id="job-live-log" class="log-out" style="min-height:80px;max-height:220px" data-job-stream-url="{stream_url}" data-job-auto-refresh="{auto_refresh_attr}" data-job-redirect-url="{card_url}"></pre>
+</div>"#
         )
     } else {
         String::new()

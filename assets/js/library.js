@@ -1,0 +1,336 @@
+(function () {
+  var addDlg = document.getElementById("lib-add-dialog");
+  var addClose = document.getElementById("lib-add-close");
+  var editDlg = document.getElementById("lib-edit-dialog");
+  var editClose = document.getElementById("lib-edit-close");
+  var editCancel = document.getElementById("lib-edit-cancel");
+  var editForm = document.getElementById("lib-edit-form");
+  var editCit = document.getElementById("lib-edit-citation");
+  var editWarn = document.getElementById("lib-edit-blast-warn");
+  var editEx = document.getElementById("lib-edit-excerpt");
+  var suspDlg = document.getElementById("lib-suspect-dialog");
+  var suspClose = document.getElementById("lib-suspect-close");
+  var suspCancel = document.getElementById("lib-suspect-cancel");
+  var suspForm = document.getElementById("lib-suspect-form");
+  var suspRef = document.getElementById("lib-suspect-ex-ref");
+  var suspReason = document.getElementById("lib-suspect-reason");
+  var editOrigCit = "";
+  var editDirect = 0;
+  var editTotal = 0;
+
+  function looksLikeBibtex(raw) {
+    if (!raw) return false;
+    var lines = String(raw).replace(/^\uFEFF/, "").split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var t = lines[i].trim();
+      if (!t || t.charAt(0) === "%") continue;
+      return /^@\s*[A-Za-z]+\s*[{(]/.test(t);
+    }
+    return false;
+  }
+
+  function activateAddTab(name) {
+    if (!addDlg) return;
+    addDlg.querySelectorAll("[data-lib-add-tab]").forEach(function (b) {
+      var on = b.getAttribute("data-lib-add-tab") === name;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    addDlg.querySelectorAll("[data-lib-add-panel]").forEach(function (p) {
+      var on = p.getAttribute("data-lib-add-panel") === name;
+      p.hidden = !on;
+      if (on) {
+        var first = p.querySelector("input[type='text'], textarea");
+        if (first) setTimeout(function () { try { first.focus(); } catch (_) {} }, 0);
+      }
+    });
+  }
+
+  function updateEditBlastWarn() {
+    if (!editWarn || !editCit) return;
+    var changed = editCit.value.trim() !== editOrigCit.trim();
+    if (changed && editTotal > 0) {
+      editWarn.textContent = "Changing citation recomputes Merkle hashes and can stale receipts on "
+        + editTotal + " active card(s) (" + editDirect + " direct).";
+      editWarn.hidden = false;
+    } else {
+      editWarn.textContent = "";
+      editWarn.hidden = true;
+    }
+  }
+
+  if (addDlg) {
+    if (addClose) addClose.addEventListener("click", function () { addDlg.close(); });
+    addDlg.addEventListener("click", function (ev) { if (ev.target === addDlg) addDlg.close(); });
+    addDlg.querySelectorAll("[data-lib-add-tab]").forEach(function (t) {
+      t.addEventListener("click", function () {
+        activateAddTab(t.getAttribute("data-lib-add-tab") || "quick");
+      });
+    });
+    var quickInput = document.getElementById("lib-add-quick-input");
+    var bibArea = addDlg.querySelector('form[data-lib-add-panel="bibtex"] textarea[name="bibtex"]');
+    if (quickInput && bibArea) {
+      quickInput.addEventListener("paste", function (ev) {
+        var cd = ev.clipboardData || window.clipboardData;
+        var text = cd ? cd.getData("text/plain") : "";
+        if (looksLikeBibtex(text)) {
+          ev.preventDefault();
+          bibArea.value = text.replace(/^\uFEFF/, "").trim();
+          activateAddTab("bibtex");
+        }
+      });
+    }
+  }
+
+  if (editDlg) {
+    if (editClose) editClose.addEventListener("click", function () { editDlg.close(); });
+    if (editCancel) editCancel.addEventListener("click", function () { editDlg.close(); });
+    editDlg.addEventListener("click", function (ev) { if (ev.target === editDlg) editDlg.close(); });
+    if (editCit) editCit.addEventListener("input", updateEditBlastWarn);
+  }
+
+  if (suspDlg) {
+    if (suspClose) suspClose.addEventListener("click", function () { suspDlg.close(); });
+    if (suspCancel) suspCancel.addEventListener("click", function () { suspDlg.close(); });
+    suspDlg.addEventListener("click", function (ev) { if (ev.target === suspDlg) suspDlg.close(); });
+  }
+
+  document.addEventListener("click", function (ev) {
+    var addBtn = ev.target && ev.target.closest ? ev.target.closest("[data-lib-add-open]") : null;
+    if (addBtn && addDlg) {
+      activateAddTab("quick");
+      if (typeof addDlg.showModal === "function") addDlg.showModal();
+      var qi = document.getElementById("lib-add-quick-input");
+      if (qi) setTimeout(function () { try { qi.focus(); } catch (_) {} }, 0);
+      return;
+    }
+    var suspBtn = ev.target && ev.target.closest ? ev.target.closest("[data-lib-suspect-open]") : null;
+    if (suspBtn && suspDlg && suspForm) {
+      var ssid = suspBtn.getAttribute("data-src-id") || "";
+      var sex = suspBtn.getAttribute("data-ex-slug") || "";
+      suspForm.action = "/library/" + encodeURIComponent(ssid) + "/e/" + encodeURIComponent(sex) + "/suspect";
+      if (suspRef) suspRef.textContent = ssid + "#" + sex;
+      if (suspReason) suspReason.value = "";
+      if (typeof window.autocrankSyncLibraryThread === "function") {
+        window.autocrankSyncLibraryThread();
+      }
+      if (typeof suspDlg.showModal === "function") suspDlg.showModal();
+      if (suspReason) setTimeout(function () { try { suspReason.focus(); } catch (_) {} }, 0);
+      return;
+    }
+    var editBtn = ev.target && ev.target.closest ? ev.target.closest("[data-lib-edit-open]") : null;
+    if (editBtn && editDlg && editForm) {
+      var sid = editBtn.getAttribute("data-src-id") || "";
+      editForm.action = "/library/" + encodeURIComponent(sid) + "/edit";
+      var idEl = document.getElementById("lib-edit-src-id");
+      if (idEl) idEl.textContent = sid;
+      if (editEx) editEx.value = editBtn.getAttribute("data-src-excerpt") || "";
+      editOrigCit = editBtn.getAttribute("data-src-citation") || "";
+      editDirect = parseInt(editBtn.getAttribute("data-src-direct") || "0", 10) || 0;
+      editTotal = parseInt(editBtn.getAttribute("data-src-total") || "0", 10) || 0;
+      if (editCit) editCit.value = editOrigCit;
+      var kEl = document.getElementById("lib-edit-kind");
+      if (kEl) kEl.value = editBtn.getAttribute("data-src-kind") || "reference";
+      var dEl = document.getElementById("lib-edit-doi");
+      if (dEl) dEl.value = editBtn.getAttribute("data-src-doi") || "";
+      var uEl = document.getElementById("lib-edit-url");
+      if (uEl) uEl.value = editBtn.getAttribute("data-src-url") || "";
+      var iEl = document.getElementById("lib-edit-identifier");
+      if (iEl) iEl.value = editBtn.getAttribute("data-src-identifier") || "";
+      var nEl = document.getElementById("lib-edit-note");
+      if (nEl) nEl.value = editBtn.getAttribute("data-src-note") || "";
+      updateEditBlastWarn();
+      if (typeof window.autocrankSyncLibraryThread === "function") {
+        window.autocrankSyncLibraryThread();
+      }
+      if (typeof editDlg.showModal === "function") editDlg.showModal();
+      if (editCit) setTimeout(function () { try { editCit.focus(); } catch (_) {} }, 0);
+    }
+  });
+
+  document.addEventListener("submit", function (ev) {
+    if (ev.defaultPrevented) return;
+    var form = ev.target;
+    if (!form || !form.getAttribute || form.getAttribute("data-lib-dirty-guard") !== "1") return;
+    if (form === editForm && editCit && editTotal > 0 && editCit.value.trim() !== editOrigCit.trim()) {
+      if (!confirm("Changing citation recomputes Merkle hashes and can stale receipts on "
+        + editTotal + " active card(s) (" + editDirect + " direct). Continue?")) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      }
+    }
+  });
+})();
+
+(function () {
+  var tree = document.getElementById("lib-tree");
+  var groupsWrap = document.getElementById("lib-tree-groups");
+  var filterBtns = Array.from(document.querySelectorAll("[data-lib-filter]"));
+  var curFilter = "all";
+  var OPEN_KEY = "autocrank_lib_open";
+  var FILTER_KEY = "autocrank_lib_filter";
+  function readOpenMap() {
+    try { return JSON.parse(sessionStorage.getItem(OPEN_KEY) || "{}") || {}; } catch (_) { return {}; }
+  }
+  function saveOpenMap(m) {
+    try { sessionStorage.setItem(OPEN_KEY, JSON.stringify(m)); } catch (_) {}
+  }
+  function captureDomOpenMap() {
+    var m = readOpenMap();
+    if (!tree) return m;
+    tree.querySelectorAll("[data-lib-toggle]").forEach(function (btn) {
+      var sid = btn.getAttribute("data-lib-toggle");
+      if (sid) m[sid] = btn.classList.contains("is-open");
+    });
+    return m;
+  }
+  function setGroupOpen(sid, open, persist) {
+    if (!tree) return;
+    var escSid = (window.CSS && typeof CSS.escape === "function")
+      ? CSS.escape(sid)
+      : String(sid).replace(/["\\]/g, "\\$&");
+    var ch = tree.querySelector('[data-lib-children="' + escSid + '"]');
+    var btn = tree.querySelector('[data-lib-toggle="' + escSid + '"]');
+    if (ch) ch.classList.toggle("is-closed", !open);
+    if (btn) {
+      btn.classList.toggle("is-open", open);
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+    if (persist) {
+      var m = readOpenMap();
+      m[sid] = open;
+      saveOpenMap(m);
+    }
+  }
+  function restoreGroupStates(openMap, forceOpenActive) {
+    if (!tree) return;
+    tree.querySelectorAll("[data-lib-group]").forEach(function (g) {
+      var sid = g.getAttribute("data-lib-group");
+      var hasAct = !!g.querySelector(".active");
+      if (typeof openMap[sid] === "boolean") {
+        if (!forceOpenActive || !hasAct) {
+          setGroupOpen(sid, openMap[sid], false);
+        }
+      }
+    });
+  }
+  restoreGroupStates(readOpenMap(), true);
+  if (tree) {
+    tree.addEventListener("click", function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest("[data-lib-toggle]") : null;
+      if (!btn || !tree.contains(btn)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      var sid = btn.getAttribute("data-lib-toggle");
+      var isOpen = btn.classList.contains("is-open");
+      setGroupOpen(sid, !isOpen, true);
+    });
+  }
+  function applyLibFilter(f, persist) {
+    curFilter = f;
+    if (persist !== false) {
+      try { sessionStorage.setItem(FILTER_KEY, f); } catch (_) {}
+    }
+    filterBtns.forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-lib-filter") === f);
+    });
+    if (!tree) return;
+    var visibleGroups = 0;
+    tree.querySelectorAll("[data-lib-group]").forEach(function (g) {
+      var sid = g.getAttribute("data-lib-group");
+      var exs = Array.from(g.querySelectorAll("[data-lib-ex]"));
+      if (f === "all") {
+        g.hidden = false;
+        exs.forEach(function (e) { e.hidden = false; });
+        visibleGroups++;
+        return;
+      }
+      var matched = 0;
+      exs.forEach(function (e) {
+        var ok = e.getAttribute("data-bucket") === f;
+        e.hidden = !ok;
+        if (ok) matched++;
+      });
+      g.hidden = matched === 0;
+      if (matched > 0) {
+        visibleGroups++;
+        setGroupOpen(sid, true, false);
+      }
+    });
+    var emptyMsg = document.getElementById("lib-filter-empty");
+    if (emptyMsg) emptyMsg.hidden = visibleGroups > 0;
+  }
+  filterBtns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      applyLibFilter(b.getAttribute("data-lib-filter") || "all", true);
+    });
+  });
+  try {
+    var savedFilter = sessionStorage.getItem(FILTER_KEY);
+    if (savedFilter && savedFilter !== "all" && filterBtns.some(function (b) { return b.getAttribute("data-lib-filter") === savedFilter; })) {
+      applyLibFilter(savedFilter, false);
+      var activeCard = tree ? tree.querySelector(".lib-ex-card.active, .lib-src-card.active") : null;
+      var activeGroup = activeCard ? activeCard.closest("[data-lib-group]") : null;
+      var activeHidden = !!(activeCard && (activeCard.hidden || (activeGroup && activeGroup.hidden)));
+      var anyVisible = tree ? !!tree.querySelector("[data-lib-group]:not([hidden])") : true;
+      var justActed = /[?&]msg=/.test(location.search);
+      if (!anyVisible || (activeHidden && !justActed)) {
+        applyLibFilter("all", true);
+      }
+    }
+  } catch (_) {}
+  window.autocrankSetLibActive = function (sid, ex, opts) {
+    if (!tree) return;
+    var preserve = !!(opts && opts.preserveScroll);
+    tree.querySelectorAll(".lib-src-card.active, .lib-ex-card.active").forEach(function (el) {
+      el.classList.remove("active");
+    });
+    if (!sid) return;
+    if (!preserve) {
+      setGroupOpen(sid, true, false);
+    }
+    var target = null;
+    if (ex) {
+      tree.querySelectorAll(".lib-ex-card[data-lib-source]").forEach(function (el) {
+        if (el.getAttribute("data-lib-source") === sid && el.getAttribute("data-lib-excerpt") === ex) {
+          target = el;
+        }
+      });
+    } else {
+      tree.querySelectorAll(".lib-src-card[data-lib-source]").forEach(function (el) {
+        if (el.getAttribute("data-lib-source") === sid) target = el;
+      });
+    }
+    if (target) {
+      if (!preserve) {
+        var targetGroup = target.closest("[data-lib-group]");
+        if (target.hidden || (targetGroup && targetGroup.hidden)) {
+          applyLibFilter("all", true);
+          setGroupOpen(sid, true, false);
+        }
+      }
+      target.classList.add("active");
+      if (!preserve) {
+        try { target.scrollIntoView({ block: "nearest" }); } catch (_) {}
+      }
+    }
+  };
+  window.autocrankRefreshLibTree = function (treeHtml, srcCount, exCount, activeSrc, activeEx, opts) {
+    if (!tree || !groupsWrap || typeof treeHtml !== "string") return;
+    var preserve = !!(opts && opts.preserveScroll);
+    var prevScroll = tree.scrollTop;
+    var domOpenMap = captureDomOpenMap();
+    groupsWrap.innerHTML = treeHtml;
+    var titleEl = document.querySelector(".lib-rail-title");
+    if (titleEl && typeof srcCount === "number" && typeof exCount === "number") {
+      titleEl.textContent = "Library (" + srcCount + " \u00b7 " + exCount + " ex)";
+      titleEl.title = "Library (" + srcCount + " sources \u00b7 " + exCount + " excerpts)";
+    }
+    restoreGroupStates(domOpenMap, !preserve);
+    if (curFilter && curFilter !== "all") {
+      applyLibFilter(curFilter, false);
+    }
+    window.autocrankSetLibActive(activeSrc, activeEx, opts);
+    tree.scrollTop = prevScroll;
+  };
+})();

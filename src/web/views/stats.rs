@@ -955,19 +955,6 @@ pub fn render_stats_page(
   <script type="application/json" id="stats-md-payload">{md_script_payload}</script>
   <script type="application/json" id="stats-json-payload">{json_script_payload}</script>
   {audit_scripts_html}
-  <script>
-    function copyStatsPayload(btn, id, unwrapJsonString) {{
-      var el = document.getElementById(id);
-      if (!el) return;
-      var text = el.textContent || "";
-      if (unwrapJsonString) {{
-        try {{ text = JSON.parse(text); }} catch (_) {{}}
-      }}
-      if (typeof window.autocrankCopyText === "function") {{
-        window.autocrankCopyText(btn, text, "Copied", 1600);
-      }}
-    }}
-  </script>
 </main>"#,
         n_threads = ws.threads.len(),
         proj = escape_html(&ws.config.name),

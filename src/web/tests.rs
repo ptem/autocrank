@@ -306,6 +306,16 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         ("/assets/swarm-icon.svg", "image/svg+xml"),
         ("/assets/htmx.min.js", "application/javascript"),
         ("/assets/katex.min.js", "application/javascript"),
+        ("/assets/js/core.js", "application/javascript"),
+        ("/assets/js/nav.js", "application/javascript"),
+        ("/assets/js/cook-pan.js", "application/javascript"),
+        ("/assets/js/board.js", "application/javascript"),
+        ("/assets/js/board-swarm.js", "application/javascript"),
+        ("/assets/js/ledger.js", "application/javascript"),
+        ("/assets/js/library.js", "application/javascript"),
+        ("/assets/js/notes.js", "application/javascript"),
+        ("/assets/js/settings.js", "application/javascript"),
+        ("/assets/js/sync.js", "application/javascript"),
         ("/assets/katex.min.css", "text/css"),
         ("/assets/fonts/KaTeX_Main-Regular.woff2", "font/woff2"),
     ] {
@@ -1771,9 +1781,10 @@ async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workb
     .unwrap();
     assert!(healthy_html.contains("Board"));
     assert!(healthy_html.contains("Conventions"));
+    assert!(healthy_html.contains("Library"));
     assert!(!healthy_html.contains("/t/t1/routes"));
-    assert!(healthy_html.contains("Cook"));
     assert!(healthy_html.contains("Select thread"));
+    assert!(healthy_html.contains(r#""liveSync":false"#));
     assert!(!healthy_html.contains("/api/version"));
 
     // Simulate MERGE_HEAD with corrupted thread.toml (would otherwise HTTP 500 `load_ws`).
@@ -1880,6 +1891,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
                 .to_vec(),
         )
         .unwrap();
+        assert!(html.contains(r#""liveSync":false"#));
         assert!(!html.contains("/api/version"));
     }
 
@@ -3804,8 +3816,11 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     assert!(board_html.contains(r#"id="cb-swarm-ref-model""#));
     assert!(board_html.contains(r#"id="cb-swarm-commit-ws""#));
     assert!(board_html.contains(r#"id="cb-swarm-drawer""#));
+    assert!(board_html.contains(r#"src="/assets/js/nav.js""#));
     assert!(
-        board_html.contains(r#"document.querySelector("dialog[open]")"#),
+        crate::web::assets::app_js("nav.js")
+            .unwrap()
+            .contains(r#"document.querySelector("dialog[open]")"#),
         "live workspace reload must defer while a <dialog open> modal is active"
     );
 
@@ -7081,7 +7096,8 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
         "<form method=\"post\" action=\"/t/t1/c/c1/save\" class=\"ws-editor-col\" data-save-form=\"1\" data-inline-save=\"1\">"
     ));
     assert!(c1_html.contains("class=\"ws-lean-col\""));
-    assert!(c1_html.contains(
+    assert!(c1_html.contains(r#"src="/assets/js/core.js""#));
+    assert!(crate::web::assets::app_js("core.js").unwrap().contains(
         "ignoredClasses: [\"ws-lean-col\", \"ws-diff-col\", \"diff-view\", \"sync-diff-code\"]"
     ));
     assert!(c1_html.contains("class=\"lean-line is-target\" data-lean-line=\"3\""));
@@ -8446,8 +8462,11 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
     let exp_dir2 = tempfile::tempdir().unwrap();
     crate::export::export_static_site(root, exp_dir2.path(), false).unwrap();
     let exp_graph = std::fs::read_to_string(exp_dir2.path().join("t/t2/graph/index.html")).unwrap();
+    let exp_board_js = std::fs::read_to_string(exp_dir2.path().join("assets/js/board.js")).unwrap();
+    assert!(exp_graph.contains(r#"src="../../../assets/js/board.js""#));
+    assert!(!exp_graph.contains("board-swarm.js"));
     assert!(
-        exp_graph.contains("var href = domHref || info.href;"),
+        exp_board_js.contains("var href = domHref || info.href;"),
         "exported Board Inspector must prefer rewritten DOM href before raw info.href"
     );
 }
@@ -8988,7 +9007,9 @@ async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
     assert!(!wb_html.contains("\nalert(1)"));
     let script_part = wb_html.split("<script>").nth(1).unwrap_or("");
     assert!(!script_part.contains("\nalert(1)"));
-    assert!(wb_html.contains(r#"new EventSource("/api/jobs/bad%22%0Aalert%281%29%2F%2F/stream")"#));
+    assert!(
+        wb_html.contains(r#"data-job-stream-url="/api/jobs/bad%22%0Aalert%281%29%2F%2F/stream""#)
+    );
 
     let bad_lib = app
         .clone()
@@ -9503,13 +9524,13 @@ async fn merge_head_returns_303_on_post_409_on_api_and_jobs_have_unique_ids_caps
             append_job_line(&app.state, &cap_id, format!("line {i}"));
         }
         append_job_line(&app.state, &cap_id, "[done] ok".into());
-        // While running, Workbench renders `autoRefresh = true` (even for fast <300ms jobs!).
+        // While running, Workbench renders `data-job-auto-refresh="1"` (even for fast <300ms jobs!).
         let running_html = app.get_ok(&format!("/t/t1/c/c1?job={cap_id}")).await;
-        assert!(running_html.contains("var autoRefresh = true;"));
+        assert!(running_html.contains(r#"data-job-auto-refresh="1""#));
         assert!(!running_html.contains("Date.now() - openedAt >= 300"));
     }
     // After JobFinishGuard drops: buffer is capped, terminal `[done]` is preserved, and revisiting
-    // the finished `?job=` URL renders `autoRefresh = false` so it never reload-loops.
+    // the finished `?job=` URL renders `data-job-auto-refresh="0"` so it never reload-loops.
     {
         let guard = lock_jobs(&app.state);
         let rec = &guard.1[&cap_id];
@@ -9518,7 +9539,7 @@ async fn merge_head_returns_303_on_post_409_on_api_and_jobs_have_unique_ids_caps
         assert_eq!(rec.lines.last().map(String::as_str), Some("[done] ok"));
     }
     let done_html = app.get_ok(&format!("/t/t1/c/c1?job={cap_id}")).await;
-    assert!(done_html.contains("var autoRefresh = false;"));
+    assert!(done_html.contains(r#"data-job-auto-refresh="0""#));
 
     // 3. Invalid `{thread}` on `/t/{thread}/manuscript/verify` returns `400 Bad Request`.
     let bad_ms = app
@@ -9695,7 +9716,12 @@ async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
 
     // 1. Rendered pages expose global `htmx:responseError` handler and `expected_sha256` on notes & excerpts.
     let wb_html = app.get_ok("/t/t1/c/c1").await;
-    assert!(wb_html.contains("htmx:responseError"));
+    assert!(wb_html.contains(r#"src="/assets/js/core.js""#));
+    assert!(
+        crate::web::assets::app_js("core.js")
+            .unwrap()
+            .contains("htmx:responseError")
+    );
     let notes_md_html = app.get_ok("/t/t1/notes?file=scratch.md").await;
     assert!(notes_md_html.contains(r#"name="expected_sha256""#));
     let notes_tex_html = app.get_ok("/t/t1/notes?file=paper.tex").await;
@@ -10450,10 +10476,12 @@ async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
 
     // 1. KaTeX auto-render excludes raw diff views; Ctrl/Cmd+S targets `data-save-form="1"` only.
     let wb_html = app.get_ok("/t/t1/c/c1").await;
-    assert!(wb_html.contains(
+    let core_js = crate::web::assets::app_js("core.js").unwrap();
+    assert!(wb_html.contains(r#"src="/assets/js/core.js""#));
+    assert!(core_js.contains(
         "ignoredClasses: [\"ws-lean-col\", \"ws-diff-col\", \"diff-view\", \"sync-diff-code\"]"
     ));
-    assert!(wb_html.contains("form[data-save-form=\"1\"]"));
+    assert!(core_js.contains("form[data-save-form=\"1\"]"));
     assert!(
         wb_html.contains("action=\"/t/t1/c/c1/save\" class=\"ws-editor-col\" data-save-form=\"1\"")
     );
@@ -10781,7 +10809,12 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
             1,
             "{path} should render exactly one #sync-banner"
         );
-        assert!(html.contains("addEventListener(\"beforeunload\""));
+        assert!(html.contains(r#"src="/assets/js/core.js""#));
+        assert!(
+            crate::web::assets::app_js("core.js")
+                .unwrap()
+                .contains("addEventListener(\"beforeunload\"")
+        );
         assert!(html.contains("action=\"/threads/new\" class=\"form-stack\" data-no-dirty=\"1\""));
     }
     let wb_html = app.get_ok("/t/t1/c/c1").await;
@@ -10793,8 +10826,10 @@ async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() 
     assert!(notes_html.contains("data-compile-warn-dirty=\"1\""));
     assert!(notes_html.contains("id=\"note-pdf-wrap\""));
     let ledger_html = app.get_ok("/t/t1/ledger").await;
-    assert!(ledger_html.contains("confirmDiscardConvEdits"));
-    assert!(ledger_html.contains("dbtn.textContent = \"Confirm delete\""));
+    let ledger_js = crate::web::assets::app_js("ledger.js").unwrap();
+    assert!(ledger_html.contains(r#"src="/assets/js/ledger.js""#));
+    assert!(ledger_js.contains("confirmDiscardConvEdits"));
+    assert!(ledger_js.contains("dbtn.textContent = \"Confirm delete\""));
 }
 
 #[tokio::test]
@@ -10844,28 +10879,37 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
     assert!(board.contains("role=\"group\" data-id=\"card:t1/c1\""));
     assert!(board.contains("<button type=\"button\" class=\"cb-card-title slot-title-2\" aria-pressed=\"false\">Claim 1</button>"));
     assert!(board.contains("<button type=\"button\" class=\"cb-card-title slot-title-1\" aria-pressed=\"false\">Theorem 1</button>"));
-    assert!(
-        board.contains("button type=\"button\" class=\"cb-src-group-bar\" aria-expanded=\"true\"")
-    );
+    let board_js = crate::web::assets::app_js("board.js").unwrap();
+    assert!(board.contains(r#"id="cb-board-data""#));
+    assert!(board.contains(r#"src="/assets/js/board.js""#));
+    assert!(board.contains(r#"src="/assets/js/board-swarm.js""#));
     assert!(board.contains("data-static-chip=\""));
-    assert!(board.contains("function ensureLiveChip(sw, stageCode)"));
-    assert!(board.contains("setInterval(tickLiveElapsed, 1000)"));
-    assert!(board.contains("function syncNodeAriaPressed()"));
-    assert!(board.contains("function ensureNodeInView(el)"));
+    assert!(
+        board_js
+            .contains("button type=\"button\" class=\"cb-src-group-bar\" aria-expanded=\"true\"")
+    );
+    assert!(board_js.contains("function ensureLiveChip(sw, stageCode)"));
+    assert!(board_js.contains("setInterval(tickLiveElapsed, 1000)"));
+    assert!(board_js.contains("function syncNodeAriaPressed()"));
+    assert!(board_js.contains("function ensureNodeInView(el)"));
 
     let wb = app.get_ok("/t/t1/c/c1").await;
+    let core_js = crate::web::assets::app_js("core.js").unwrap();
+    let nav_js = crate::web::assets::app_js("nav.js").unwrap();
     assert!(wb.contains("data-foot-left-err=\""));
-    assert!(wb.contains("function ensureRailLiveChip(sw, code)"));
-    assert!(wb.contains("setInterval(tickRailElapsed, 1000)"));
-    assert!(wb.contains("applyResponsiveViewMode(true)"));
-    assert!(wb.contains("window.__autocrankJobRedirectTimer"));
-    assert!(wb.contains("window.autocrankEnsureLiveSync"));
-    assert!(wb.contains("function getJobLogEl()"));
-    assert!(wb.contains("var lastPathSearch = location.pathname + location.search;"));
-    assert!(wb.contains("var swarmPollGen = 0;"));
+    assert!(wb.contains(r#"data-live-rail="1""#));
+    assert!(core_js.contains("function ensureRailLiveChip(sw, code)"));
+    assert!(core_js.contains("setInterval(tickRailElapsed, 1000)"));
+    assert!(nav_js.contains("applyResponsiveViewMode(true)"));
+    assert!(core_js.contains("window.__autocrankJobRedirectTimer"));
+    assert!(nav_js.contains("window.autocrankEnsureLiveSync"));
+    assert!(nav_js.contains("function getJobLogEl()"));
+    assert!(nav_js.contains("var lastPathSearch = location.pathname + location.search;"));
+    assert!(core_js.contains("var swarmPollGen = 0;"));
 
     let notes_job = app.get_ok("/t/t1/notes?file=paper.tex&job=j1").await;
-    assert!(notes_job.contains("window.__autocrankJobES = es;"));
+    assert!(notes_job.contains(r#"data-job-stream-url="/api/jobs/j1/stream""#));
+    assert!(core_js.contains("window.__autocrankJobES = es;"));
 }
 
 #[tokio::test]
@@ -11353,8 +11397,16 @@ async fn stats_script_json_escapes_html5_comment_and_workbench_handles_non_ascii
     // Crank Board renders dedicated `#cb-swarm-drawer-err` alert strip inside `#cb-swarm-log-pane`.
     let board_html = app.get_ok("/t/t1/graph").await;
     assert!(board_html.contains(r#"id="cb-swarm-drawer-err""#));
-    assert!(board_html.contains("var signoffSeq = 0;"));
-    assert!(board_html.contains("var preflightSeq = 0;"));
+    assert!(
+        crate::web::assets::app_js("board.js")
+            .unwrap()
+            .contains("var signoffSeq = 0;")
+    );
+    assert!(
+        crate::web::assets::app_js("board-swarm.js")
+            .unwrap()
+            .contains("var preflightSeq = 0;")
+    );
 }
 
 #[tokio::test]
@@ -11514,19 +11566,13 @@ async fn dual_custom_theme_palettes_and_wcag_warnings_work() {
         .await;
     assert_eq!(resp_ok.status(), StatusCode::SEE_OTHER);
     let clean_html = app.get_ok("/settings?t=t1&section=local&scope=repo").await;
-    let panel_start = clean_html
-        .find(r#"id="settings-custom-theme""#)
-        .expect("settings-custom-theme panel present");
-    let panel_end = clean_html[panel_start..]
-        .find("<script>")
-        .expect("settings script tag present after custom theme panel");
-    let clean_panel = &clean_html[panel_start..panel_start + panel_end];
+    assert!(clean_html.contains(r#"src="/assets/js/settings.js""#));
     assert!(
-        !clean_panel.contains(":1 low"),
+        !clean_html.contains(":1 low"),
         "passing custom hues must stay quiet in rendered SSR markup"
     );
     assert!(
-        clean_panel.contains(
+        clean_html.contains(
             r#"id="settings-contrast-summary" class="settings-contrast-summary small t-warn" role="status" hidden></div>"#
         ),
         "contrast summary must be hidden when all hues pass"

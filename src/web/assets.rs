@@ -23,6 +23,28 @@ pub const KATEX_JS: &[u8] = include_bytes!("../../assets/vendor/katex.min.js");
 pub const KATEX_CSS: &[u8] = include_bytes!("../../assets/vendor/katex.min.css");
 pub const KATEX_AUTORENDER_JS: &[u8] = include_bytes!("../../assets/vendor/auto-render.min.js");
 
+pub const APP_JS_FILES: &[(&str, &str)] = &[
+    ("core.js", include_str!("../../assets/js/core.js")),
+    ("nav.js", include_str!("../../assets/js/nav.js")),
+    ("cook-pan.js", include_str!("../../assets/js/cook-pan.js")),
+    ("board.js", include_str!("../../assets/js/board.js")),
+    (
+        "board-swarm.js",
+        include_str!("../../assets/js/board-swarm.js"),
+    ),
+    ("ledger.js", include_str!("../../assets/js/ledger.js")),
+    ("library.js", include_str!("../../assets/js/library.js")),
+    ("notes.js", include_str!("../../assets/js/notes.js")),
+    ("settings.js", include_str!("../../assets/js/settings.js")),
+    ("sync.js", include_str!("../../assets/js/sync.js")),
+];
+
+pub fn app_js(name: &str) -> Option<&'static str> {
+    APP_JS_FILES
+        .iter()
+        .find_map(|(k, src)| (*k == name).then_some(*src))
+}
+
 pub const KATEX_FONT_NAMES: &[&str] = &[
     "KaTeX_AMS-Regular.woff2",
     "KaTeX_Caligraphic-Bold.woff2",
@@ -146,6 +168,47 @@ pub(super) async fn serve_app_css(headers: HeaderMap) -> Response {
         HeaderValue::from_static("text/css; charset=utf-8"),
     );
     (hdrs, APP_CSS).into_response()
+}
+
+fn app_js_etags() -> &'static std::collections::BTreeMap<&'static str, String> {
+    static ETAGS: OnceLock<std::collections::BTreeMap<&'static str, String>> = OnceLock::new();
+    ETAGS.get_or_init(|| {
+        APP_JS_FILES
+            .iter()
+            .map(|(name, src)| {
+                let h = crate::merkle::sha256_bytes(src.as_bytes());
+                (*name, format!("\"{}\"", &h[..16]))
+            })
+            .collect()
+    })
+}
+
+pub(super) async fn serve_app_js(AxPath(name): AxPath<String>, headers: HeaderMap) -> Response {
+    let Some(src) = app_js(&name) else {
+        return (StatusCode::NOT_FOUND, "script not found").into_response();
+    };
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, no-cache"),
+    );
+    if let Some(etag) = app_js_etags().get(name.as_str()) {
+        if let Ok(v) = HeaderValue::from_str(etag) {
+            hdrs.insert(header::ETAG, v);
+        }
+        if headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|inm| super::etag_matches(inm, etag))
+        {
+            return (StatusCode::NOT_MODIFIED, hdrs).into_response();
+        }
+    }
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    (hdrs, src).into_response()
 }
 pub(super) async fn serve_favicon_svg() -> impl IntoResponse {
     (

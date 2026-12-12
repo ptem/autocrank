@@ -221,7 +221,9 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
 fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {
     let assets_dir = out_dir.join("assets");
     let fonts_dir = assets_dir.join("fonts");
+    let js_dir = assets_dir.join("js");
     fs::create_dir_all(&fonts_dir)?;
+    fs::create_dir_all(&js_dir)?;
 
     let files: &[(&str, &[u8])] = &[
         ("favicon.svg", assets::FAVICON_SVG),
@@ -238,6 +240,10 @@ fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {
     ];
     for (rel, bytes) in files {
         fs::write(out_dir.join(rel), bytes)?;
+        stats.assets += 1;
+    }
+    for (name, src) in assets::APP_JS_FILES {
+        fs::write(js_dir.join(name), src.as_bytes())?;
         stats.assets += 1;
     }
     for font in assets::KATEX_FONT_NAMES {
@@ -482,6 +488,26 @@ pub(crate) fn assert_static_export_valid(out_dir: &Path) {
             "exported {} still includes global /api/swarm/status poller",
             f.display()
         );
+        if let Some(after) = html
+            .split(r#"<script type="application/json" id="autocrank-shell-config">"#)
+            .nth(1)
+        {
+            let raw = after.split("</script>").next().unwrap_or("");
+            let cfg: serde_json::Value = serde_json::from_str(raw)
+                .unwrap_or_else(|e| panic!("invalid shell config JSON in {}: {e}", f.display()));
+            assert_eq!(
+                cfg["liveSync"],
+                serde_json::Value::Bool(false),
+                "exported {} must disable liveSync",
+                f.display()
+            );
+            assert_eq!(
+                cfg["swarmPoll"],
+                serde_json::Value::Bool(false),
+                "exported {} must disable swarmPoll",
+                f.display()
+            );
+        }
 
         let base = f.parent().unwrap();
         for pat in ["href=\"", "src=\"", "data-pdf-src=\""] {

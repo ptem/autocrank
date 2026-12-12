@@ -655,6 +655,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/assets/swarm-icon.svg", get(assets::serve_swarm_icon_svg))
         .route("/assets/babel.jpg", get(assets::serve_babel_jpg))
         .route("/assets/app.css", get(assets::serve_app_css))
+        .route("/assets/js/{name}", get(assets::serve_app_js))
         .route("/assets/htmx.min.js", get(assets::serve_htmx))
         .route("/assets/katex.min.js", get(assets::serve_katex_js))
         .route("/assets/katex.min.css", get(assets::serve_katex_css))
