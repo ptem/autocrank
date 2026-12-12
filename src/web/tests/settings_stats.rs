@@ -692,11 +692,16 @@ async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
     let root = dir.path();
     init_workspace(root, "contracts", "t1", VerificationMode::Informal).unwrap();
     create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
-    let mut cfg = fs::read_to_string(root.join("project.toml")).unwrap();
-    cfg.push_str(
-        "\npdf_compiler = [\"sh\", \"-c\", \"printf '%PDF-1.4\\n' > \\\"${1%.tex}.pdf\\\"\", \"--\"]\n",
-    );
-    fs::write(root.join("project.toml"), cfg).unwrap();
+    let thread_toml_path = root.join("threads/t1/thread.toml");
+    let mut tc: crate::model::ThreadConfig =
+        toml::from_str(&fs::read_to_string(&thread_toml_path).unwrap()).unwrap();
+    tc.pdf_compiler = Some(vec![
+        "sh".into(),
+        "-c".into(),
+        "printf '%s\\n' '%PDF-1.4' > \"${1%.tex}.pdf\"".into(),
+        "--".into(),
+    ]);
+    fs::write(&thread_toml_path, toml::to_string_pretty(&tc).unwrap()).unwrap();
     fs::write(
         root.join("threads/t1/notes/paper.tex"),
         "\\documentclass{article}\n\\begin{document}Hi\\end{document}\n",

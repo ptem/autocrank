@@ -4049,7 +4049,7 @@ mod tests {
 
             run_git_ok(
                 tmp.path(),
-                &["init", "--bare", origin.to_str().unwrap()],
+                &["init", "--bare", "-b", "main", origin.to_str().unwrap()],
                 None,
             )
             .await

@@ -3187,12 +3187,13 @@ fn e2e_cli_export_digest_harness_source_compile_sync_and_cook_merge() {
         "#!/bin/sh\nset -e\nout=\"$(basename \"$1\" .tex).pdf\"\nprintf '%%PDF-1.4\\n%%%%EOF\\n' > \"$out\"\n",
     );
     let thread_toml_path = root.join("threads/main/thread.toml");
-    let mut thread_toml = fs::read_to_string(&thread_toml_path).unwrap();
-    thread_toml.push_str(&format!(
-        "\npdf_compiler = [\"{}\"]\n",
-        stub_pdf_compiler.display()
-    ));
-    fs::write(&thread_toml_path, thread_toml).unwrap();
+    let orig_thread_toml = fs::read_to_string(&thread_toml_path).unwrap();
+    let updated_thread_toml = format!(
+        "pdf_compiler = [\"{}\"]\n{}",
+        stub_pdf_compiler.display(),
+        orig_thread_toml
+    );
+    fs::write(&thread_toml_path, updated_thread_toml).unwrap();
     fs::create_dir_all(root.join("threads/main/notes")).unwrap();
     fs::write(
         root.join("threads/main/notes/draft.tex"),

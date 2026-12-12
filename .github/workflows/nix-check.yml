@@ -8,7 +8,7 @@ on:
       - "flake.lock"
       - "templates/**"
       - "Cargo.toml"
-      - "src/workspace.rs"
+      - "src/workspace/**"
       - ".github/workflows/nix-check.yml"
   pull_request:
     paths:
@@ -16,7 +16,7 @@ on:
       - "flake.lock"
       - "templates/**"
       - "Cargo.toml"
-      - "src/workspace.rs"
+      - "src/workspace/**"
       - ".github/workflows/nix-check.yml"
   workflow_dispatch:
 
@@ -39,6 +39,6 @@ jobs:
           for tpl in python hybrid formal; do
             echo "==> Checking templates/${tpl}"
             nix flake check --no-build --all-systems --no-write-lock-file \
-              --override-input autocrank "git+file://${PWD}" \
+              --override-input autocrank "path:${PWD}" \
               "path:${PWD}/templates/${tpl}"
           done
