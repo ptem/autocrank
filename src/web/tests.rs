@@ -816,6 +816,7 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/threads/new",
         "/library/add-source",
         "/library/add-arxiv",
+        "/library/book-1990/edit",
         "/library/book-1990/excerpts/new",
         "/library/book-1990/e/theorem-1/save",
         "/library/book-1990/e/theorem-1/verify",
@@ -829,6 +830,7 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/t/t1/conventions/promote",
         "/t/t1/c/c1/save",
         "/t/t1/c/c1/lifecycle",
+        "/t/t1/c/c1/priority",
         "/t/t1/c/c1/kind",
         "/t/t1/c/c1/lock-statement",
         "/t/t1/c/c1/links",
@@ -7585,4 +7587,264 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
     let created_card = std::fs::read_to_string(root.join("threads/t2/cards/ex-a.md")).unwrap();
     assert!(created_card.contains("### Notes from excerpt"));
     assert!(created_card.contains("verify boundary case"));
+}
+
+#[tokio::test]
+async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priority_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(
+        root,
+        "ux-polish",
+        "t1",
+        crate::model::VerificationMode::Informal,
+    )
+    .unwrap();
+    let csrf = "test-csrf";
+    let mk_router = |mode: AccessMode| {
+        build_router(Arc::new(AppState::new(
+            root.canonicalize().unwrap(),
+            mode,
+            csrf.into(),
+            vec!["127.0.0.1:8765".into()],
+        )))
+    };
+    let app = mk_router(AccessMode::LocalEdit);
+    let ro_app = mk_router(AccessMode::ReadOnly);
+
+    let http_get = |router: &axum::Router, uri: &str| {
+        let r = router.clone();
+        let u = uri.to_string();
+        async move {
+            let resp = r
+                .oneshot(
+                    Request::builder()
+                        .uri(&u)
+                        .header(header::HOST, "127.0.0.1:8765")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = String::from_utf8(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            (status, body)
+        }
+    };
+    let http_post_form = |router: &axum::Router, uri: &str, payload: &str| {
+        let r = router.clone();
+        let u = uri.to_string();
+        let p = payload.to_string();
+        async move {
+            r.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&u)
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header(header::ORIGIN, "http://127.0.0.1:8765")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(p))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Empty Library landing shows header `+ Add source`, landing CTA, 3-tab dialog (`quick` default),
+    // and ZERO `.lib-bottom-add` footer.
+    let (st_empty, empty_html) = http_get(&app, "/library").await;
+    assert_eq!(st_empty, StatusCode::OK);
+    assert!(!empty_html.contains("lib-bottom-add"));
+    assert!(empty_html.contains("data-lib-add-open=\"1\""));
+    assert!(empty_html.contains("id=\"lib-add-dialog\""));
+    assert!(empty_html.contains("id=\"lib-edit-dialog\""));
+    assert!(empty_html.contains("data-lib-add-tab=\"quick\" role=\"tab\" aria-selected=\"true\""));
+    assert!(empty_html.contains("data-lib-add-tab=\"manual\""));
+    assert!(empty_html.contains("data-lib-add-tab=\"bibtex\""));
+
+    // 2. Seed a reference source, a local PDF source, and a transcript-backed source + citing card
+    crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("hartshorne"),
+            kind: crate::model::SourceKind::Book,
+            citation: "R. Hartshorne, Algebraic Geometry (1977)",
+            doi: None,
+            url: Some("https://example.org/hartshorne"),
+            identifier: None,
+            ref_note: Some("GTM 52"),
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    let pdf_path = root.join("paper.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4\nbody").unwrap();
+    crate::library::add_local_pdf(
+        root,
+        &pdf_path,
+        Some("Local Paper (2025)"),
+        Some("local-p"),
+        false,
+    )
+    .await
+    .unwrap();
+    let tr_src = root.join("lec.md");
+    std::fs::write(&tr_src, "# Lecture 1\nNotes here.\n").unwrap();
+    crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("lec1"),
+            kind: crate::model::SourceKind::Notes,
+            citation: "Sasha Lecture 1",
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: Some(tr_src.as_path()),
+        },
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Target Claim\"\nsources = [\"hartshorne\"]\n+++\n\n## Statement\n\nStatement.\n\n## Proof\n\nProof.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/d1.md"),
+        "+++\ntitle = \"Helper Def\"\nkind = \"definition\"\n+++\n\n## Definition\n\nSetup.\n",
+    )
+    .unwrap();
+
+    // `Edit metadata` button appears in `#lib-head-slot` for Reference, PDF, AND Transcript sources!
+    for sid in ["hartshorne", "local-p", "lec1"] {
+        let (st, html) = http_get(&app, &format!("/library/{sid}?t=t1")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            html.contains(&format!("data-lib-edit-open=\"1\" data-src-id=\"{sid}\"")),
+            "Edit metadata button missing on source `{sid}`"
+        );
+    }
+    let (_, hart_html) = http_get(&app, "/library/hartshorne?t=t1").await;
+    assert!(
+        hart_html.contains("data-src-direct=\"1\" data-src-total=\"1\""),
+        "citation blast radius attributes missing on hartshorne"
+    );
+
+    // 3. Valid `POST /library/hartshorne/edit` updates metadata and preserves `?t=t1`;
+    // invalid URL redirects back to `/library/hartshorne?err=...&t=t1` (never `/library?err=...`)
+    let resp_edit = http_post_form(
+        &app,
+        "/library/hartshorne/edit",
+        "csrf=test-csrf&t=t1&citation=R.+Hartshorne%2C+Algebraic+Geometry+2nd+ed.&kind=book&doi=10.1007%2F978-1-4757-3849-0&url=https%3A%2F%2Fexample.org%2Fgtm52&identifier=ISBN-0-387-90244-9&ref_note=Classic+GTM+52",
+    )
+    .await;
+    assert_eq!(resp_edit.status(), StatusCode::SEE_OTHER);
+    let loc_ok = resp_edit
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        loc_ok.starts_with("/library/hartshorne?msg=") && loc_ok.contains("&t=t1"),
+        "unexpected edit redirect: {loc_ok}"
+    );
+    let lib_after = crate::library::load_library(root);
+    let h_src = &lib_after.index.sources["hartshorne"];
+    assert_eq!(h_src.citation, "R. Hartshorne, Algebraic Geometry 2nd ed.");
+    assert_eq!(h_src.doi.as_deref(), Some("10.1007/978-1-4757-3849-0"));
+    assert_eq!(h_src.identifier.as_deref(), Some("ISBN-0-387-90244-9"));
+
+    let resp_bad = http_post_form(
+        &app,
+        "/library/hartshorne/edit",
+        "csrf=test-csrf&t=t1&citation=Still+Valid&kind=book&url=javascript%3Aalert(1)",
+    )
+    .await;
+    assert_eq!(resp_bad.status(), StatusCode::SEE_OTHER);
+    let loc_err = resp_bad
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        loc_err.starts_with("/library/hartshorne?err=") && loc_err.contains("&t=t1"),
+        "edit error must stay on source page: {loc_err}"
+    );
+
+    // 4. Notes page exposes `dead_end` + selection seed promotion (`POST /t/t1/cards/new` with seed_body & source_note)
+    let (st_notes, notes_html) = http_get(&app, "/t/t1/notes?file=scratch.md").await;
+    assert_eq!(st_notes, StatusCode::OK);
+    assert!(notes_html.contains("value=\"dead_end\""));
+    assert!(notes_html.contains("id=\"note-promote-seed\""));
+    assert!(notes_html.contains("data-no-dirty=\"1\""));
+
+    let resp_seed = http_post_form(
+        &app,
+        "/t/t1/cards/new",
+        "csrf=test-csrf&kind=dead_end&title=Scratch+Dead+End&source_note=scratch.md&seed_body=Direct+bound+fails.%0A%60%60%60python%0Ax+%3D+1",
+    )
+    .await;
+    assert_eq!(resp_seed.status(), StatusCode::SEE_OTHER);
+    let dead_raw =
+        std::fs::read_to_string(root.join("threads/t1/cards/scratch-dead-end.md")).unwrap();
+    let dead_doc = crate::workspace::parse_claim_file(&dead_raw).unwrap();
+    let (_, _, dead_notes) = crate::workspace::split_body_sections(&dead_doc.body);
+    assert_eq!(dead_doc.frontmatter.kind, crate::model::CardKind::DeadEnd);
+    assert!(dead_doc.statement_section.contains("Direct bound fails."));
+    assert!(dead_notes.contains("Promoted from `notes/scratch.md`."));
+
+    // 5. Workbench priority UI + `POST /t/t1/c/c1/priority` (Claim only, hidden on Definition & read-only)
+    let (st_c1, c1_html) = http_get(&app, "/t/t1/c/c1").await;
+    assert_eq!(st_c1, StatusCode::OK);
+    assert!(c1_html.contains("action=\"/t/t1/c/c1/priority\""));
+
+    let (st_d1, d1_html) = http_get(&app, "/t/t1/c/d1").await;
+    assert_eq!(st_d1, StatusCode::OK);
+    assert!(
+        !d1_html.contains("/priority\""),
+        "Definition cards must not show Frontier priority selector"
+    );
+
+    let resp_prio =
+        http_post_form(&app, "/t/t1/c/c1/priority", "csrf=test-csrf&priority=high").await;
+    assert_eq!(resp_prio.status(), StatusCode::SEE_OTHER);
+    let (_, c1_hi_html) = http_get(&app, "/t/t1/c/c1").await;
+    assert!(c1_hi_html.contains("rail-prio is-high"));
+    assert!(c1_hi_html.contains(">HIGH</span>"));
+
+    // 6. Read-only mode & static export strip all add/edit dialogs and priority POST forms
+    let (_, ro_lib) = http_get(&ro_app, "/library/hartshorne").await;
+    assert!(!ro_lib.contains("id=\"lib-add-dialog\""));
+    assert!(!ro_lib.contains("id=\"lib-edit-dialog\""));
+    assert!(!ro_lib.contains("data-lib-add-open"));
+    assert!(!ro_lib.contains("data-lib-edit-open"));
+    let (_, ro_c1) = http_get(&ro_app, "/t/t1/c/c1").await;
+    assert!(!ro_c1.contains("/priority\""));
+    assert!(ro_c1.contains("rail-prio is-high"));
+
+    let out_dir = tempfile::tempdir().unwrap();
+    crate::export::export_static_site(root, out_dir.path(), false).unwrap();
+    let exp_lib =
+        std::fs::read_to_string(out_dir.path().join("library/hartshorne/index.html")).unwrap();
+    assert!(!exp_lib.contains("id=\"lib-edit-dialog\""));
+    assert!(!exp_lib.contains("data-lib-edit-open"));
+    let exp_c1 = std::fs::read_to_string(out_dir.path().join("t/t1/c/c1/index.html")).unwrap();
+    assert!(!exp_c1.contains("/priority\""));
 }

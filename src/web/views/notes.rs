@@ -333,21 +333,79 @@ pub fn render_notes_workbench(
     let promote_block = if mode.is_read_only() {
         String::new()
     } else {
+        let active_note_slug = active_note.map(|n| n.slug.as_str()).unwrap_or("");
         format!(
             r#"<div class="rail-block">
   <h2>Promote to card</h2>
-  <form method="post" action="/t/{slug}/cards/new" class="form-stack">
+  <form id="note-promote-form" method="post" action="/t/{slug}/cards/new" class="form-stack" data-no-dirty="1">
     <input type="hidden" name="csrf" value="{csrf}" />
+    <input type="hidden" name="seed_body" id="note-promote-seed" value="" />
+    <input type="hidden" name="source_note" value="{note_slug}" />
     <select name="kind" aria-label="Card kind">
       <option value="claim">Claim (theorem / lemma)</option>
       <option value="definition">Definition (setup / construction)</option>
       <option value="example">Example (worked case / script)</option>
+      <option value="dead_end">Dead end (failed approach / obstruction)</option>
     </select>
     <input type="text" name="title" placeholder="Card title..." required />
+    <div id="note-promote-hint" class="small muted" style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+      <span id="note-promote-label" class="truncate" style="min-width:0">Highlight text in editor to seed card body.</span>
+      <button type="button" id="note-promote-clear" class="ctrl-sm" style="flex:0 0 auto" hidden>Clear</button>
+    </div>
     <button type="submit" class="primary">Create card</button>
   </form>
+  <script>
+  (function () {{
+    var form = document.getElementById("note-promote-form");
+    var seedEl = document.getElementById("note-promote-seed");
+    var lbl = document.getElementById("note-promote-label");
+    var clr = document.getElementById("note-promote-clear");
+    if (!form || !seedEl || !lbl) return;
+    var editor = document.querySelector('.split-workspace textarea[name="raw_text"]');
+    var defaultText = editor ? "Highlight text in editor to seed card body." : "Creates a new blank card in this thread.";
+    lbl.textContent = defaultText;
+    function setCaptured(text) {{
+      seedEl.value = text;
+      if (text) {{
+        var lines = text.split(/\r?\n/).length;
+        lbl.textContent = "Seeding " + lines + (lines === 1 ? " line" : " lines") + " (" + text.length + " chars)";
+        lbl.title = text.slice(0, 240);
+        if (clr) clr.hidden = false;
+      }} else {{
+        lbl.textContent = defaultText;
+        lbl.title = "";
+        if (clr) clr.hidden = true;
+      }}
+    }}
+    if (editor) {{
+      function captureFromEditor() {{
+        var s = editor.selectionStart;
+        var e = editor.selectionEnd;
+        if (typeof s === "number" && typeof e === "number" && e > s) {{
+          var picked = editor.value.slice(s, e).trim();
+          if (picked.length > 0) setCaptured(picked);
+        }}
+      }}
+      editor.addEventListener("select", captureFromEditor);
+      editor.addEventListener("mouseup", captureFromEditor);
+      editor.addEventListener("keyup", captureFromEditor);
+    }}
+    if (clr) {{
+      clr.addEventListener("click", function () {{ setCaptured(""); }});
+    }}
+    form.addEventListener("submit", function (ev) {{
+      if (window.AUTOCRANK_DIRTY) {{
+        if (!confirm("You have unsaved edits in this note. Creating a card will navigate away and discard unsaved note edits. Continue?")) {{
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+        }}
+      }}
+    }}, true);
+  }})();
+  </script>
 </div>"#,
-            csrf = escape_html(csrf_token)
+            csrf = escape_html(csrf_token),
+            note_slug = escape_html(active_note_slug),
         )
     };
 

@@ -374,7 +374,11 @@ pub fn save_library_index(root: &Path, index: &LibraryIndex) -> Result<()> {
     let lib_dir = root.join("library");
     fs::create_dir_all(&lib_dir)?;
     let p = lib_dir.join("index.toml");
-    let tmp = p.with_extension("toml.tmp");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = lib_dir.join(format!("index.toml.{}.{nanos}.tmp", std::process::id()));
     fs::write(&tmp, toml::to_string_pretty(index)?)?;
     fs::rename(&tmp, &p)?;
     Ok(())
@@ -1664,6 +1668,123 @@ fn validate_opt_http_url(raw: Option<&str>) -> Result<Option<String>> {
         );
     }
     Ok(Some(u.to_string()))
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct EditSourceOpts<'a> {
+    pub citation: Option<&'a str>,
+    pub kind: Option<SourceKind>,
+    pub doi: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub identifier: Option<&'a str>,
+    pub ref_note: Option<&'a str>,
+}
+
+/// Safely update editable metadata fields on an existing `LibrarySource` in `library/index.toml`.
+/// Never alters `provenance`, `pdf_blob`, `sha256`, `arxiv_id`, `tex_dir`, `text_cache`,
+/// `transcript`, or `bibtex`. Migrates legacy `downloadable_pdf_url()` into `pdf_url` before
+/// changing `kind`, `doi`, or `url`, and guards canonical hosts on grouped Stacks/Kerodon/Mathlib sources.
+pub fn edit_library_source(
+    root: &Path,
+    source_id: &str,
+    opts: &EditSourceOpts<'_>,
+) -> Result<(LibrarySource, bool)> {
+    if !is_valid_slug(source_id) {
+        bail!("invalid source id `{source_id}`");
+    }
+    let mut data = load_library(root);
+    if !data.parse_errors.is_empty() {
+        bail!(
+            "refusing to edit `library/index.toml` while parse errors exist: {}",
+            data.parse_errors.join("; ")
+        );
+    }
+    let Some(mut src) = data.index.sources.get(source_id).cloned() else {
+        bail!("unknown library source `{source_id}`");
+    };
+
+    let was_stacks = source_id == "stacks-project" || is_stacks_source(&src);
+    let was_kerodon = source_id == "kerodon" || is_kerodon_source(&src);
+    let was_mathlib = source_id == "mathlib4" || is_mathlib_source(&src);
+
+    // Preserve legacy URL-downloaded PDF hydration before changing kind/doi/url.
+    if (opts.kind.is_some() || opts.doi.is_some() || opts.url.is_some())
+        && src.pdf_url.is_none()
+        && let Some(legacy_pdf) = src.downloadable_pdf_url()
+    {
+        src.pdf_url = Some(legacy_pdf.to_string());
+    }
+
+    let mut citation_changed = false;
+    if let Some(raw_cit) = opts.citation {
+        let cit = raw_cit.trim();
+        if cit.is_empty() {
+            bail!("citation cannot be empty");
+        }
+        if crate::merkle::canonicalize_text(&src.citation) != crate::merkle::canonicalize_text(cit)
+        {
+            citation_changed = true;
+        }
+        src.citation = cit.to_string();
+    }
+    if let Some(k) = opts.kind {
+        src.kind = Some(k);
+    }
+    if let Some(raw_doi) = opts.doi {
+        let t = raw_doi.trim();
+        src.doi =
+            if t.is_empty() {
+                None
+            } else {
+                Some(normalize_doi(t).ok_or_else(|| {
+                    anyhow!("invalid DOI `{t}` (expected `10.<prefix>/<suffix>`)")
+                })?)
+            };
+    }
+    if let Some(raw_url) = opts.url {
+        let next_url = validate_opt_http_url(Some(raw_url))?;
+        if was_stacks
+            && !next_url
+                .as_deref()
+                .is_some_and(|u| u.to_ascii_lowercase().contains("stacks.math.columbia.edu"))
+        {
+            bail!(
+                "Stacks Project source URL must retain host `stacks.math.columbia.edu` so tag links and locators stay intact"
+            );
+        }
+        if was_kerodon
+            && !next_url
+                .as_deref()
+                .is_some_and(|u| u.to_ascii_lowercase().contains("kerodon.net"))
+        {
+            bail!(
+                "Kerodon source URL must retain host `kerodon.net` so tag links and locators stay intact"
+            );
+        }
+        if was_mathlib
+            && !next_url
+                .as_deref()
+                .is_some_and(|u| u.to_ascii_lowercase().contains("mathlib4_docs"))
+        {
+            bail!(
+                "Mathlib source URL must retain `mathlib4_docs` so declaration links stay intact"
+            );
+        }
+        src.url = next_url;
+    }
+    if let Some(raw_id) = opts.identifier {
+        let t = raw_id.trim();
+        src.identifier = (!t.is_empty()).then(|| t.to_string());
+    }
+    if let Some(raw_note) = opts.ref_note {
+        src.ref_note = raw_note.trim().to_string();
+    }
+
+    data.index
+        .sources
+        .insert(source_id.to_string(), src.clone());
+    save_library_index(root, &data.index)?;
+    Ok((src, citation_changed))
 }
 
 /// Register a reference-only source (book, journal paper, notes, formal reference) without requiring a PDF.
@@ -4627,5 +4748,147 @@ mod tests {
             hit_code.hits[0].location, "Cohomology Overview",
             "comment inside fenced code block must not override current Markdown heading"
         );
+    }
+
+    #[test]
+    fn edit_library_source_migrates_legacy_pdf_url_guards_hosts_and_parse_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "lib-edit", "t1", VerificationMode::Informal)
+            .unwrap();
+
+        // 1. Seed a legacy URL-downloaded PDF source (`kind = None`, `doi = None`, `pdf_url = None`)
+        //    where `url` holds the PDF link; editing `kind`, `doi`, and `url` must migrate `pdf_url` first.
+        let mut idx = LibraryIndex::default();
+        idx.sources.insert(
+            "legacy-pdf".to_string(),
+            LibrarySource {
+                provenance: SourceProvenance::LocalPdf,
+                kind: None,
+                citation: "Old Citation (2020)".to_string(),
+                arxiv_id: None,
+                doi: None,
+                url: Some("https://example.org/paper.pdf".to_string()),
+                pdf_url: None,
+                identifier: Some("ISBN-OLD".to_string()),
+                pdf_blob: Some("blobs/legacy-pdf.pdf".to_string()),
+                sha256: Some("deadbeef".to_string()),
+                tex_dir: None,
+                text_cache: None,
+                transcript: Some("transcripts/legacy-pdf.md".to_string()),
+                bibtex: None,
+                ref_note: "old note".to_string(),
+            },
+        );
+        save_library_index(root, &idx).unwrap();
+
+        let (updated, cit_changed) = edit_library_source(
+            root,
+            "legacy-pdf",
+            &EditSourceOpts {
+                citation: Some("Updated Citation (2025)"),
+                kind: Some(SourceKind::Book),
+                doi: Some("10.1007/978-1-4757-3849-0"),
+                url: Some("https://example.org/landing"),
+                identifier: Some(""),
+                ref_note: Some("revised edition"),
+            },
+        )
+        .unwrap();
+        assert!(cit_changed);
+        assert_eq!(updated.citation, "Updated Citation (2025)");
+        assert_eq!(updated.kind, Some(SourceKind::Book));
+        assert_eq!(updated.doi.as_deref(), Some("10.1007/978-1-4757-3849-0"));
+        assert_eq!(
+            updated.identifier, None,
+            "blank identifier should clear to None"
+        );
+        assert_eq!(updated.url.as_deref(), Some("https://example.org/landing"));
+        assert_eq!(
+            updated.pdf_url.as_deref(),
+            Some("https://example.org/paper.pdf"),
+            "legacy PDF download URL must migrate to pdf_url before url/kind/doi change"
+        );
+        // Blank DOI clears back to None without losing migrated `pdf_url`
+        let (cleared, cit_changed_2) = edit_library_source(
+            root,
+            "legacy-pdf",
+            &EditSourceOpts {
+                doi: Some("  "),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!cit_changed_2);
+        assert_eq!(cleared.doi, None, "blank DOI should clear to None");
+        assert_eq!(
+            cleared.pdf_url.as_deref(),
+            Some("https://example.org/paper.pdf")
+        );
+        assert_eq!(updated.provenance, SourceProvenance::LocalPdf);
+        assert_eq!(updated.sha256.as_deref(), Some("deadbeef"));
+        assert_eq!(updated.pdf_blob.as_deref(), Some("blobs/legacy-pdf.pdf"));
+        assert_eq!(
+            updated.transcript.as_deref(),
+            Some("transcripts/legacy-pdf.md")
+        );
+
+        // Reject unsafe URL schemes
+        let xss_err = edit_library_source(
+            root,
+            "legacy-pdf",
+            &EditSourceOpts {
+                url: Some("javascript:alert(1)"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(xss_err.to_string().contains("http"));
+
+        // 2. Canonical host guard on Stacks Project grouped source
+        add_grouped_reference_excerpt(
+            root,
+            &GroupedRefTarget::Stacks {
+                tag: "004Z".to_string(),
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let host_err = edit_library_source(
+            root,
+            "stacks-project",
+            &EditSourceOpts {
+                url: Some("https://example.org/not-stacks"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(host_err.to_string().contains("stacks.math.columbia.edu"));
+        let (st_ok, cit_ch2) = edit_library_source(
+            root,
+            "stacks-project",
+            &EditSourceOpts {
+                ref_note: Some("Standard reference"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!cit_ch2);
+        assert_eq!(st_ok.ref_note, "Standard reference");
+
+        // 3. Refuse editing when `library/index.toml` has parse errors
+        fs::write(root.join("library/index.toml"), "not valid = [ toml").unwrap();
+        let parse_err = edit_library_source(
+            root,
+            "legacy-pdf",
+            &EditSourceOpts {
+                ref_note: Some("should fail"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(parse_err.to_string().contains("parse errors"));
     }
 }

@@ -40,21 +40,23 @@ use crate::drivers::{
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
-    GroupedRefTarget, ManualSourceOpts, PdfAddOptions, add_arxiv_source, add_doi_source,
-    add_grouped_reference_excerpt, add_local_pdf_with_options, add_reference_source,
-    add_url_pdf_with_options, attach_local_pdf, attach_transcript, backfill_excerpt_receipts,
-    check_human_excerpt_verify_gate, check_human_only_gate, collect_pdf_files,
-    create_excerpt_with_meta, hydrate_arxiv_source, hydrate_local_pdfs_from_paths, hydrate_url_pdf,
-    import_bibtex_str, load_library, normalize_arxiv_id, normalize_doi, parse_kerodon_tag,
-    parse_mathlib_ref, parse_stacks_tag, render_pdf_pages, search_library_detailed,
-    set_excerpt_status, set_excerpt_suspect, verify_all_source_excerpts,
+    EditSourceOpts, GroupedRefTarget, ManualSourceOpts, PdfAddOptions, add_arxiv_source,
+    add_doi_source, add_grouped_reference_excerpt, add_local_pdf_with_options,
+    add_reference_source, add_url_pdf_with_options, attach_local_pdf, attach_transcript,
+    backfill_excerpt_receipts, check_human_excerpt_verify_gate, check_human_only_gate,
+    collect_pdf_files, create_excerpt_with_meta, edit_library_source, hydrate_arxiv_source,
+    hydrate_local_pdfs_from_paths, hydrate_url_pdf, import_bibtex_str, load_library,
+    normalize_arxiv_id, normalize_doi, parse_kerodon_tag, parse_mathlib_ref, parse_stacks_tag,
+    render_pdf_pages, search_library_detailed, set_excerpt_status, set_excerpt_suspect,
+    verify_all_source_excerpts,
 };
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_in_thread,
     verify_manuscript,
 };
 use crate::merkle::{
-    compute_next_frontier, compute_signoff_queue, evaluate_workspace, sha256_file,
+    CardKey, compute_next_frontier_for, compute_signoff_queue_for, evaluate_workspace, sha256_file,
+    source_citation_blast_radius,
 };
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
@@ -71,7 +73,8 @@ use crate::workspace::{
     create_card_from_excerpt, create_card_from_title, create_dead_end_card, create_thread,
     detect_default_drivers, find_executable, init_workspace_with_options, is_valid_slug,
     lock_card_statement, migrate_routes, parse_claim_file, render_thread_context, set_card_kind,
-    set_claim_lifecycle, slugify, unique_slug_in, update_claim_link, update_route,
+    set_claim_lifecycle, set_claim_priority, slugify, unique_slug_in, update_claim_link,
+    update_route,
 };
 
 #[derive(Parser)]
@@ -188,9 +191,12 @@ enum Commands {
     },
     /// Show the deterministic bottom-up frontier of unblocked cards to work on next
     Next {
-        /// Optional single thread filter
+        /// Optional single thread filter (ignored for upstream cone lookup when `--for` is cross-thread)
         #[arg(long)]
         thread: Option<String>,
+        /// Restrict the frontier to the upstream dependency cone of `<thread>/<card>` (or `<card>`)
+        #[arg(long = "for")]
+        for_card: Option<String>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -637,6 +643,32 @@ enum SourceAction {
         /// Path to Markdown or plain-text transcript file
         path: PathBuf,
     },
+    /// Edit bibliographic metadata on an existing library source without replacing blobs or provenance
+    Edit {
+        /// Existing source ID from `library/index.toml`
+        id: String,
+        /// Updated citation string (merkle-hashed into citing cards; requires `--force` if receipts exist)
+        #[arg(long)]
+        citation: Option<String>,
+        /// Document category: book | paper | notes | formal | reference | pdf | arxiv
+        #[arg(long)]
+        kind: Option<String>,
+        /// DOI (empty string clears)
+        #[arg(long)]
+        doi: Option<String>,
+        /// Canonical reference URL (`https://...`; empty string clears except on canonical hosts)
+        #[arg(long)]
+        url: Option<String>,
+        /// Structured identifier such as ISBN or tag (empty string clears)
+        #[arg(long)]
+        identifier: Option<String>,
+        /// Unhashed reference note in `library/index.toml` (empty string clears)
+        #[arg(long)]
+        note: Option<String>,
+        /// Confirm changing `citation` even when citing cards already hold current receipts
+        #[arg(long)]
+        force: bool,
+    },
     /// List registered library sources and excerpts
     List,
 }
@@ -750,6 +782,13 @@ enum ClaimAction {
         claim: String,
         /// active | parked | superseded | abandoned
         lifecycle: String,
+    },
+    /// Set unhashed frontier scheduling priority (`high`, `normal`, `low`)
+    SetPriority {
+        thread: String,
+        claim: String,
+        /// high | normal | low
+        priority: String,
     },
     /// Convert a card between `claim`, `definition`, `example`, and `dead_end`
     SetKind {
@@ -1065,7 +1104,11 @@ async fn main() -> Result<()> {
                 None => println!("Unlocked statement on `{thread}/{card}`"),
             }
         }
-        Commands::Next { thread, json } => {
+        Commands::Next {
+            thread,
+            for_card,
+            json,
+        } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
             if let Some(ref tf) = thread
@@ -1073,23 +1116,86 @@ async fn main() -> Result<()> {
             {
                 bail!("unknown thread `{tf}`");
             }
+            let for_target: Option<CardKey> = if let Some(ref raw) = for_card {
+                let raw_t = raw.trim();
+                if let Some((t_part, c_part)) = raw_t.split_once('/') {
+                    let Some(td) = ws.threads.get(t_part) else {
+                        bail!("unknown thread `{t_part}` in `--for {raw_t}`");
+                    };
+                    if !td.claims.contains_key(c_part) {
+                        bail!("unknown card `{t_part}/{c_part}`");
+                    }
+                    Some(CardKey::new(t_part, c_part))
+                } else if let Some(ref tf) = thread {
+                    let td = &ws.threads[tf];
+                    if !td.claims.contains_key(raw_t) {
+                        bail!("unknown card `{tf}/{raw_t}`");
+                    }
+                    Some(CardKey::new(tf, raw_t))
+                } else {
+                    let matches: Vec<CardKey> = ws
+                        .threads
+                        .iter()
+                        .filter(|(_, td)| td.claims.contains_key(raw_t))
+                        .map(|(t_slug, _)| CardKey::new(t_slug, raw_t))
+                        .collect();
+                    match matches.as_slice() {
+                        [only] => Some(only.clone()),
+                        [] => bail!("unknown card `{raw_t}`"),
+                        many => {
+                            let list: Vec<String> = many
+                                .iter()
+                                .map(|k| format!("{}/{}", k.thread, k.card))
+                                .collect();
+                            bail!(
+                                "ambiguous card `{raw_t}` (matches: {}); specify `<thread>/{raw_t}`",
+                                list.join(", ")
+                            );
+                        }
+                    }
+                }
+            } else {
+                None
+            };
             let ws_eval = evaluate_workspace(&ws);
-            let frontier = compute_next_frontier(&ws, &ws_eval, thread.as_deref());
+            let frontier =
+                compute_next_frontier_for(&ws, &ws_eval, thread.as_deref(), for_target.as_ref());
             if json {
                 println!("{}", serde_json::to_string_pretty(&frontier)?);
             } else {
                 if frontier.is_empty() {
-                    println!("No unblocked active cards need attention.");
+                    if let Some(ref tk) = for_target {
+                        println!(
+                            "No unblocked active cards need attention in cone of `{}/{}`.",
+                            tk.thread, tk.card
+                        );
+                    } else {
+                        println!("No unblocked active cards need attention.");
+                    }
                 } else {
-                    println!("== Next unblocked frontier ({} card(s)) ==", frontier.len());
+                    if let Some(ref tk) = for_target {
+                        println!(
+                            "== Next unblocked frontier for {}/{} ({} card(s)) ==",
+                            tk.thread,
+                            tk.card,
+                            frontier.len()
+                        );
+                    } else {
+                        println!("== Next unblocked frontier ({} card(s)) ==", frontier.len());
+                    }
                     for (i, item) in frontier.iter().enumerate() {
+                        let prio = match item.priority {
+                            CardPriority::High => " [HIGH]",
+                            CardPriority::Low => " [LOW]",
+                            CardPriority::Normal => "",
+                        };
                         let unb = if item.unblocks_count > 0 {
                             format!(" | unblocks {}", item.unblocks_count)
                         } else {
                             String::new()
                         };
                         println!(
-                            "  {}. [{}] {}/{} ({}) [{}]{unb}",
+                            "  {}. [{}]{prio} {}/{} ({}) [{}]{unb}",
                             i + 1,
                             item.reason.label(),
                             item.thread,
@@ -1100,7 +1206,12 @@ async fn main() -> Result<()> {
                         println!("     -> {}", item.suggested_action);
                     }
                 }
-                let signoff = compute_signoff_queue(&ws, &ws_eval, thread.as_deref());
+                let signoff = compute_signoff_queue_for(
+                    &ws,
+                    &ws_eval,
+                    thread.as_deref(),
+                    for_target.as_ref(),
+                );
                 if !signoff.is_empty() {
                     println!(
                         "\n== Human sign-off queue ({} root card(s)) ==",
@@ -2052,6 +2163,23 @@ async fn main() -> Result<()> {
                     }
                 }
                 println!("Updated `{thread}/{claim}` lifecycle -> {lc}");
+            }
+            ClaimAction::SetPriority {
+                thread,
+                claim,
+                priority,
+            } => {
+                if is_cook_worker_env() {
+                    bail!(
+                        "refusing to run `autocrank card set-priority` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
+                    );
+                }
+                let root = resolve_root(cli.root)?;
+                let prio = CardPriority::parse(&priority).ok_or_else(|| {
+                    anyhow!("invalid priority `{priority}` (expected high | normal | low)")
+                })?;
+                set_claim_priority(&root, &thread, &claim, prio)?;
+                println!("Updated `{thread}/{claim}` priority -> {prio}");
             }
             ClaimAction::SetKind {
                 thread,
@@ -3240,6 +3368,83 @@ async fn main() -> Result<()> {
                 let root = resolve_root(cli.root)?;
                 let dest = attach_transcript(&root, &id, &path)?;
                 println!("Attached transcript for `{id}` at {}", dest.display());
+            }
+            SourceAction::Edit {
+                id,
+                citation,
+                kind,
+                doi,
+                url,
+                identifier,
+                note,
+                force,
+            } => {
+                if is_cook_worker_env() {
+                    bail!(
+                        "refusing to run `autocrank source edit` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
+                    );
+                }
+                if citation.is_none()
+                    && kind.is_none()
+                    && doi.is_none()
+                    && url.is_none()
+                    && identifier.is_none()
+                    && note.is_none()
+                {
+                    bail!(
+                        "no metadata fields specified; pass at least one of --citation, --kind, --doi, --url, --identifier, --note"
+                    );
+                }
+                let parsed_kind = match kind.as_deref() {
+                    Some(raw_k) => Some(SourceKind::parse(raw_k).ok_or_else(|| {
+                        anyhow!(
+                            "invalid source kind `{raw_k}` (expected book | paper | notes | formal | reference | pdf | arxiv)"
+                        )
+                    })?),
+                    None => None,
+                };
+                let root = resolve_root(cli.root)?;
+                let mut blast_note: Option<(usize, usize)> = None;
+                if let Some(ref new_cit) = citation {
+                    let lib = load_library(&root);
+                    if let Some(existing) = lib.index.sources.get(&id)
+                        && crate::merkle::canonicalize_text(&existing.citation)
+                            != crate::merkle::canonicalize_text(new_cit.trim())
+                        && let Ok(ws) = Workspace::load(&root)
+                    {
+                        let (direct, total, has_receipts) = source_citation_blast_radius(&ws, &id);
+                        if has_receipts && !force {
+                            bail!(
+                                "editing `citation` on `{id}` changes Merkle hashes for {total} card(s) ({direct} direct) with existing receipts; re-run with `--force` to confirm"
+                            );
+                        }
+                        if total > 0 {
+                            blast_note = Some((direct, total));
+                        }
+                    }
+                }
+                let (updated, citation_changed) = edit_library_source(
+                    &root,
+                    &id,
+                    &EditSourceOpts {
+                        citation: citation.as_deref(),
+                        kind: parsed_kind,
+                        doi: doi.as_deref(),
+                        url: url.as_deref(),
+                        identifier: identifier.as_deref(),
+                        ref_note: note.as_deref(),
+                    },
+                )?;
+                println!(
+                    "Updated `{id}` [{}] — {}",
+                    updated.provenance.label(),
+                    updated.citation
+                );
+                if citation_changed && let Some((direct, total)) = blast_note {
+                    eprintln!(
+                        "[note] `citation` changed on `{id}`; {total} citing card(s) ({direct} direct) will recompute Merkle hashes."
+                    );
+                }
             }
             SourceAction::List => {
                 let root = resolve_root(cli.root)?;

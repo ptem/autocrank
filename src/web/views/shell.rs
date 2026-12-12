@@ -1879,6 +1879,15 @@ pub(super) fn render_left_rail(
             .map(|r| format!(r#"<span class="rail-frontier-rank">#{r}</span>"#))
             .unwrap_or_default();
         let kind_lbl = card_kind_code(doc.frontmatter.kind);
+        let prio_tag = match doc.frontmatter.priority {
+            CardPriority::High => {
+                r#"<span class="rail-prio is-high" title="High frontier priority">HIGH</span>"#
+            }
+            CardPriority::Low => {
+                r#"<span class="rail-prio is-low" title="Low frontier priority">LOW</span>"#
+            }
+            CardPriority::Normal => "",
+        };
         let lock_tag = if st.statement_lock_broken {
             r#"<span class="c-lock is-err" title="Statement lock broken" aria-label="Statement lock broken">&#x1F513;</span>"#
         } else if st.statement_locked {
@@ -1925,7 +1934,7 @@ pub(super) fn render_left_rail(
             r#"<a href="{claim_href}" class="scard ws-card st-{st_tone}{act_cls}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{fl_esc}" data-foot-right="{fr_esc}" data-foot-right-tone="{fr_tone}" title="{title_esc} — {state_lbl}">
   <div class="top-sweep" aria-hidden="true"></div>
   <div class="slot-top">
-    <span class="slot-top-left"><span class="c-kind">{kind_lbl}</span>{rank_tag}{lock_tag}</span>
+    <span class="slot-top-left"><span class="c-kind">{kind_lbl}</span>{rank_tag}{prio_tag}{lock_tag}</span>
     <span class="slot-status-wrap">{status_html}</span>
   </div>
   <div class="slot-title-2">{title_esc}</div>

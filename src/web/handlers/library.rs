@@ -1,8 +1,8 @@
 use crate::library::{
-    GroupedRefTarget, ManualSourceOpts, add_arxiv_source, add_doi_source,
+    EditSourceOpts, GroupedRefTarget, ManualSourceOpts, add_arxiv_source, add_doi_source,
     add_grouped_reference_excerpt, add_reference_source, add_url_pdf, create_excerpt_with_meta,
-    excerpt_matches_source_tex, import_bibtex_str, normalize_arxiv_id, normalize_doi,
-    parse_kerodon_tag, parse_locator_input, parse_mathlib_ref, parse_stacks_tag,
+    edit_library_source, excerpt_matches_source_tex, import_bibtex_str, normalize_arxiv_id,
+    normalize_doi, parse_kerodon_tag, parse_locator_input, parse_mathlib_ref, parse_stacks_tag,
     remove_excerpt_verify_receipt, search_library_in_data, set_excerpt_status, set_excerpt_suspect,
     split_excerpt_body, split_excerpt_frontmatter, verify_all_source_excerpts,
     write_excerpt_verify_receipt,
@@ -74,6 +74,31 @@ fn encode_query_val(s: &str) -> String {
 fn redirect_lib_err(msg: &str) -> Response {
     let clipped: String = msg.chars().take(280).collect();
     Redirect::to(&format!("/library?err={}", encode_query_val(&clipped))).into_response()
+}
+
+fn redirect_lib_err_t(msg: &str, t: Option<&str>, root: &std::path::Path) -> Response {
+    let clipped: String = msg.chars().take(280).collect();
+    let url = append_thread_param(
+        &format!("/library?err={}", encode_query_val(&clipped)),
+        t,
+        root,
+    );
+    Redirect::to(&url).into_response()
+}
+
+fn redirect_source_err(
+    source: &str,
+    msg: &str,
+    t: Option<&str>,
+    root: &std::path::Path,
+) -> Response {
+    let clipped: String = msg.chars().take(280).collect();
+    let url = append_thread_param(
+        &format!("/library/{source}?err={}", encode_query_val(&clipped)),
+        t,
+        root,
+    );
+    Redirect::to(&url).into_response()
 }
 
 pub async fn library_index_handler(
@@ -429,7 +454,7 @@ async fn handle_quick_source_target(root: &std::path::Path, raw_target: &str) ->
         };
     }
     redirect_lib_err(
-        "Unrecognized target. Enter an arXiv ID, DOI (`10.xxxx/...`), `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, direct PDF URL, or paste BibTeX (`@...`). For manual books or notes click `···`.",
+        "Unrecognized target. Enter an arXiv ID, DOI (`10.xxxx/...`), `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, direct PDF URL, or paste BibTeX (`@...`). For manual books or notes switch to Manual reference in `+ Add source`.",
     )
 }
 
@@ -475,6 +500,8 @@ pub struct AddSourceForm {
     unrefereed: Option<String>,
     #[serde(default)]
     bibtex: String,
+    #[serde(default)]
+    t: Option<String>,
 }
 
 pub async fn library_add_source_handler(
@@ -493,6 +520,7 @@ pub async fn library_add_source_handler(
             .as_deref(),
         Some("1" | "true" | "on" | "yes")
     );
+    let t_opt = form.t.as_deref();
     match form.mode.trim() {
         "manual" => {
             let kind = SourceKind::parse(&form.kind).unwrap_or(SourceKind::Reference);
@@ -516,10 +544,14 @@ pub async fn library_add_source_handler(
                 },
             ) {
                 Ok((slug, _)) => {
-                    Redirect::to(&format!("/library/{slug}?msg=Added%20reference%20source"))
-                        .into_response()
+                    let url = append_thread_param(
+                        &format!("/library/{slug}?msg=Added%20reference%20source"),
+                        t_opt,
+                        &state.root,
+                    );
+                    Redirect::to(&url).into_response()
                 }
-                Err(e) => redirect_lib_err(&e.to_string()),
+                Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, &state.root),
             }
         }
         "bibtex" => match import_bibtex_str(&state.root, &form.bibtex, None, None, None, unref) {
@@ -531,23 +563,115 @@ pub async fn library_add_source_handler(
                         format!(" ({} skipped)", rep.skipped.len())
                     };
                     let msg = format!("Imported {} BibTeX source(s){skip_part}", rep.added.len());
-                    Redirect::to(&format!(
-                        "/library/{first_slug}?msg={}",
-                        encode_query_val(&msg)
-                    ))
-                    .into_response()
+                    let url = append_thread_param(
+                        &format!("/library/{first_slug}?msg={}", encode_query_val(&msg)),
+                        t_opt,
+                        &state.root,
+                    );
+                    Redirect::to(&url).into_response()
                 } else {
                     let reason = rep
                         .skipped
                         .first()
                         .map(|(k, r)| format!("Skipped `{k}` ({r})"))
                         .unwrap_or_else(|| "No new BibTeX entries imported.".to_string());
-                    redirect_lib_err(&reason)
+                    redirect_lib_err_t(&reason, t_opt, &state.root)
                 }
             }
-            Err(e) => redirect_lib_err(&e.to_string()),
+            Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, &state.root),
         },
-        _ => handle_quick_source_target(&state.root, &form.target).await,
+        _ => {
+            let mut resp = handle_quick_source_target(&state.root, &form.target).await;
+            if let Some(t_val) = t_opt
+                && let Some(loc) = resp
+                    .headers()
+                    .get(axum::http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            {
+                let with_t = append_thread_param(&loc, Some(t_val), &state.root);
+                if let Ok(hv) = axum::http::HeaderValue::from_str(&with_t) {
+                    resp.headers_mut().insert(axum::http::header::LOCATION, hv);
+                }
+            }
+            resp
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct EditSourceForm {
+    csrf: String,
+    #[serde(default)]
+    citation: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    doi: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    identifier: String,
+    #[serde(default)]
+    ref_note: String,
+    #[serde(default)]
+    t: Option<String>,
+}
+
+pub async fn library_edit_source_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(source): AxPath<String>,
+    Form(form): Form<EditSourceForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    if !is_valid_slug(&source) {
+        return (StatusCode::BAD_REQUEST, "Invalid source slug").into_response();
+    }
+    let t_opt = form.t.as_deref();
+    let parsed_kind = if form.kind.trim().is_empty() {
+        None
+    } else {
+        match SourceKind::parse(&form.kind) {
+            Some(k) => Some(k),
+            None => {
+                return redirect_source_err(
+                    &source,
+                    &format!("Invalid source kind `{}`", form.kind.trim()),
+                    t_opt,
+                    &state.root,
+                );
+            }
+        }
+    };
+    match edit_library_source(
+        &state.root,
+        &source,
+        &EditSourceOpts {
+            citation: Some(&form.citation),
+            kind: parsed_kind,
+            doi: Some(&form.doi),
+            url: Some(&form.url),
+            identifier: Some(&form.identifier),
+            ref_note: Some(&form.ref_note),
+        },
+    ) {
+        Ok((_, citation_changed)) => {
+            let msg = if citation_changed {
+                "Updated source metadata (citation changed; citing card hashes recomputed)"
+            } else {
+                "Updated source metadata"
+            };
+            let url = append_thread_param(
+                &format!("/library/{source}?msg={}", encode_query_val(msg)),
+                t_opt,
+                &state.root,
+            );
+            Redirect::to(&url).into_response()
+        }
+        Err(e) => redirect_source_err(&source, &e.to_string(), t_opt, &state.root),
     }
 }
 

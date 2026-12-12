@@ -1998,6 +1998,41 @@ pub fn render_claim_panes(
         } else {
             String::new()
         };
+        let prio_row = if doc.frontmatter.kind == CardKind::Claim {
+            format!(
+                r#"
+<div class="rr-lifecycle-row">
+  <span class="muted">Priority</span>
+  <form method="post" action="/t/{slug}/c/{cid}/priority">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select name="priority" aria-label="Frontier priority">
+      <option value="high"{p_hi}>high</option>
+      <option value="normal"{p_nm}>normal</option>
+      <option value="low"{p_lo}>low</option>
+    </select>
+    <button type="submit" class="rr-btn-compact">Update</button>
+  </form>
+</div>"#,
+                csrf = escape_html(csrf_token),
+                p_hi = if doc.frontmatter.priority == CardPriority::High {
+                    " selected"
+                } else {
+                    ""
+                },
+                p_nm = if doc.frontmatter.priority == CardPriority::Normal {
+                    " selected"
+                } else {
+                    ""
+                },
+                p_lo = if doc.frontmatter.priority == CardPriority::Low {
+                    " selected"
+                } else {
+                    ""
+                },
+            )
+        } else {
+            String::new()
+        };
         ref_html.push_str(&format!(
             r#"<div class="rr-lifecycle-row"{kind_title}>
   <span class="muted">Kind</span>
@@ -2024,7 +2059,7 @@ pub fn render_claim_panes(
     </select>
     <button type="submit" class="rr-btn-compact">Update</button>
   </form>
-</div>"#,
+</div>{prio_row}"#,
             csrf = escape_html(csrf_token),
             k_clm = if doc.frontmatter.kind == CardKind::Claim {
                 " selected"

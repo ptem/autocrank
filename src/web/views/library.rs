@@ -2,6 +2,7 @@ use super::shell::{AccessMode, page_shell, render_status_chip};
 use crate::graph::excerpt_status_glyph;
 use crate::library::{MAX_TRANSCRIPT_BYTES, SearchReport, excerpt_canonical_url, parse_source_ref};
 use crate::markdown::{escape_html, render_markdown_in_workspace};
+use crate::merkle::source_citation_blast_radius;
 use crate::model::{ExcerptFrontmatter, LibrarySource};
 use crate::workspace::{ThreadData, Workspace, safe_join};
 use std::collections::BTreeMap;
@@ -752,15 +753,30 @@ pub fn render_library_partial(
                 .filter(|slug| !lib.is_excerpt_verified(sid, slug))
                 .count()
         });
-        let verify_all_btn = if !mode.is_read_only() && unverified_count > 0 {
-            format!(
-                r#"<div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center">
-  <form method="post" action="/library/{sid_esc}/excerpts/verify-all" style="display:inline"
+        let head_actions = if !mode.is_read_only() {
+            let (direct_cites, total_blast, _) = source_citation_blast_radius(ws, sid);
+            let edit_btn = format!(
+                r#"<button type="button" data-lib-edit-open="1" data-src-id="{sid_esc}" data-src-citation="{cit_attr}" data-src-kind="{kind_attr}" data-src-doi="{doi_attr}" data-src-url="{url_attr}" data-src-identifier="{ident_attr}" data-src-note="{note_attr}" data-src-direct="{direct_cites}" data-src-total="{total_blast}">Edit metadata</button>"#,
+                cit_attr = escape_html(&src.citation),
+                kind_attr = escape_html(src.effective_kind().label()),
+                doi_attr = escape_html(src.doi.as_deref().unwrap_or("")),
+                url_attr = escape_html(src.url.as_deref().unwrap_or("")),
+                ident_attr = escape_html(src.identifier.as_deref().unwrap_or("")),
+                note_attr = escape_html(&src.ref_note),
+            );
+            let verify_form = if unverified_count > 0 {
+                format!(
+                    r#"<form method="post" action="/library/{sid_esc}/excerpts/verify-all" style="display:inline"
         onsubmit="return confirm('Mark all {unverified_count} unverified excerpt(s) on {sid_esc} as human-verified? Existing card receipts will stay valid.')">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
     <button type="submit" class="primary">Verify all draft excerpts ({unverified_count})</button>
-  </form>
-</div>"#
+  </form>"#
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                r#"<div style="position:relative;z-index:1;display:flex;gap:8px;align-items:center;flex-shrink:0">{edit_btn}{verify_form}</div>"#
             )
         } else {
             String::new()
@@ -790,7 +806,7 @@ pub fn render_library_partial(
     <h1>{cit}</h1>
     <div class="small muted" style="margin-top:2px">{note}</div>
   </div>
-  {verify_all_btn}
+  {head_actions}
 </div>
 {flash_html}"#,
             prov = src.provenance.label(),
@@ -822,15 +838,23 @@ pub fn render_library_partial(
         };
     }
 
-    let landing_html = r#"<div class="lib-landing" style="padding:36px 28px;flex:1">
+    let landing_cta = if mode.is_read_only() {
+        String::new()
+    } else {
+        r#"<p style="margin-top:16px"><button type="button" class="primary" data-lib-add-open="1">+ Add source</button></p>"#.to_string()
+    };
+    let landing_html = format!(
+        r#"<div class="lib-landing" style="padding:36px 28px;flex:1">
   <img class="lib-babel-art" src="/assets/babel.jpg" alt="" aria-hidden="true" />
   <div class="prose" style="margin:0 auto;position:relative;z-index:1">
     <h1>Reference library</h1>
-    <p>Add arXiv papers, DOIs (<code>10.xxxx/...</code>), Stacks Project tags (<code>stacks:004Z</code>), Kerodon tags (<code>kerodon:0003</code>), Mathlib declarations (<code>mathlib:Nat.prime_def_lt</code>), BibTeX entries, or manual book citations from the bottom of the left rail.</p>
+    <p>Add arXiv papers, DOIs (<code>10.xxxx/...</code>), Stacks Project tags (<code>stacks:004Z</code>), Kerodon tags (<code>kerodon:0003</code>), Mathlib declarations (<code>mathlib:Nat.prime_def_lt</code>), BibTeX entries, or manual book citations via <strong>+ Add source</strong> in the Library header.</p>
     <p>For local PDFs, scanned notes, or transcripts, use the CLI: <code>autocrank source add ./book.pdf [--scanned]</code>, <code>autocrank source attach &lt;id&gt; ./file.pdf</code>, or <code>autocrank source attach-transcript &lt;id&gt; ./notes.md</code>.</p>
     <p>Pin load-bearing theorem statements as excerpts under their source, verify them against the source PDF or reference, and cite them as <code>source#excerpt</code> in any card.</p>
+    {landing_cta}
   </div>
-</div>"#.to_string();
+</div>"#
+    );
     LibraryPartial {
         title: "Library — autocrank".into(),
         mode: "other",
@@ -1064,26 +1088,17 @@ pub fn render_library_page(
     }
     if tree_groups.is_empty() {
         tree_groups.push_str(
-            r#"<div class="small muted" style="padding:10px 6px">No sources registered yet. Add an arXiv ID below or run <code>autocrank source add ./book.pdf</code>.</div>"#,
+            r#"<div class="small muted" style="padding:10px 6px">No sources registered yet. Click <strong>+ Add source</strong> above or run <code>autocrank source add ./book.pdf</code>.</div>"#,
         );
     }
 
-    let add_arxiv_footer = if mode.is_read_only() {
+    let t_slug_esc = escape_html(&active_thread.slug);
+    let add_header_btn = if mode.is_read_only() {
         String::new()
     } else {
-        format!(
-            r#"<div class="lib-bottom-add">
-  <form method="post" action="/library/add-source" class="quick-add" data-no-dirty="1" style="margin-top:0">
-    <input type="hidden" name="csrf" value="{csrf_esc}" />
-    <input type="hidden" name="mode" value="quick" />
-    <input type="text" name="target" placeholder="arXiv, DOI, stacks:, mathlib:, @bib..." required style="min-width:0" />
-    <button type="submit" class="ctrl-sm" style="width:28px;flex:0 0 28px;padding:0" title="Import source">+</button>
-    <button type="button" class="ctrl-sm" id="lib-add-more-btn" style="width:28px;flex:0 0 28px;padding:0" title="Add manual reference or paste BibTeX">&middot;&middot;&middot;</button>
-  </form>
-</div>"#
-        )
+        r#"<button type="button" class="ctrl-sm" style="flex:0 0 auto;white-space:nowrap" data-lib-add-open="1">+ Add source</button>"#.to_string()
     };
-    let add_source_dialog = if mode.is_read_only() {
+    let lib_dialogs = if mode.is_read_only() {
         String::new()
     } else {
         format!(
@@ -1093,13 +1108,27 @@ pub fn render_library_page(
     <button type="button" id="lib-add-close" class="ctrl-sm">Close</button>
   </div>
   <div class="lib-dialog-tabs" role="tablist">
-    <button type="button" class="ctrl-sm active" data-lib-add-tab="manual" role="tab" aria-selected="true">Manual reference</button>
+    <button type="button" class="ctrl-sm active" data-lib-add-tab="quick" role="tab" aria-selected="true">Quick import</button>
+    <button type="button" class="ctrl-sm" data-lib-add-tab="manual" role="tab" aria-selected="false">Manual reference</button>
     <button type="button" class="ctrl-sm" data-lib-add-tab="bibtex" role="tab" aria-selected="false">Paste BibTeX</button>
   </div>
   <div class="lib-add-dialog-body">
-    <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="manual" data-no-dirty="1">
+    <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="quick" data-no-dirty="1" data-lib-dirty-guard="1">
+      <input type="hidden" name="csrf" value="{csrf_esc}" />
+      <input type="hidden" name="mode" value="quick" />
+      <input type="hidden" name="t" value="{t_slug_esc}" />
+      <label>Identifier, URL, or single BibTeX entry
+        <input type="text" name="target" id="lib-add-quick-input" placeholder="arXiv ID, DOI (10.xxxx/...), stacks:004Z, kerodon:0003, mathlib:Decl, PDF URL..." required />
+      </label>
+      <div class="small muted">Auto-detects arXiv IDs/URLs, DOIs, Stacks/Kerodon tags, Mathlib declarations, direct PDF URLs, and pasted BibTeX.</div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button type="submit" class="primary">Import source</button>
+      </div>
+    </form>
+    <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="manual" data-no-dirty="1" data-lib-dirty-guard="1" hidden>
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="mode" value="manual" />
+      <input type="hidden" name="t" value="{t_slug_esc}" />
       <label>Citation
         <input type="text" name="citation" placeholder="e.g. R. Hartshorne, Algebraic Geometry, GTM 52, Springer (1977)" required />
       </label>
@@ -1141,9 +1170,10 @@ pub fn render_library_page(
         <button type="submit" class="primary">Add reference</button>
       </div>
     </form>
-    <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="bibtex" data-no-dirty="1" hidden>
+    <form method="post" action="/library/add-source" class="form-stack" data-lib-add-panel="bibtex" data-no-dirty="1" data-lib-dirty-guard="1" hidden>
       <input type="hidden" name="csrf" value="{csrf_esc}" />
       <input type="hidden" name="mode" value="bibtex" />
+      <input type="hidden" name="t" value="{t_slug_esc}" />
       <label>BibTeX entries (one or more)
         <textarea name="bibtex" rows="8" class="code-ed" style="border:1px solid var(--border);border-radius:var(--radius);padding:10px;min-height:160px" placeholder="@book{{Hartshorne1977,&#10;  author = {{Robin Hartshorne}},&#10;  title = {{Algebraic Geometry}},&#10;  publisher = {{Springer}},&#10;  year = {{1977}}&#10;}}" required></textarea>
       </label>
@@ -1160,34 +1190,173 @@ pub fn render_library_page(
     Local PDFs, slides, or transcripts: run <code>autocrank source add ./file.pdf [--scanned]</code> or <code>autocrank source attach-transcript &lt;id&gt; ./notes.md</code>.
   </div>
 </dialog>
+<dialog id="lib-edit-dialog" class="confirm-dialog lib-add-dialog" aria-labelledby="lib-edit-dialog-title">
+  <div class="lib-add-dialog-head">
+    <div style="display:flex;align-items:baseline;gap:8px;min-width:0">
+      <h2 id="lib-edit-dialog-title">Edit source metadata</h2>
+      <code id="lib-edit-src-id" class="mono small muted truncate"></code>
+    </div>
+    <button type="button" id="lib-edit-close" class="ctrl-sm">Close</button>
+  </div>
+  <div class="lib-add-dialog-body">
+    <form id="lib-edit-form" method="post" action="" class="form-stack" data-no-dirty="1" data-lib-dirty-guard="1">
+      <input type="hidden" name="csrf" value="{csrf_esc}" />
+      <input type="hidden" name="t" value="{t_slug_esc}" />
+      <label>Citation
+        <input type="text" name="citation" id="lib-edit-citation" required />
+      </label>
+      <div id="lib-edit-blast-warn" class="lib-edit-warn" hidden></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label>Kind
+          <select name="kind" id="lib-edit-kind">
+            <option value="book">book</option>
+            <option value="paper">paper</option>
+            <option value="reference">reference</option>
+            <option value="notes">notes</option>
+            <option value="formal">formal</option>
+            <option value="pdf">pdf</option>
+            <option value="arxiv">arxiv</option>
+          </select>
+        </label>
+        <label>DOI (optional)
+          <input type="text" name="doi" id="lib-edit-doi" placeholder="10.1007/978-1-4757-3849-0" />
+        </label>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label>URL (optional)
+          <input type="text" name="url" id="lib-edit-url" placeholder="https://..." />
+        </label>
+        <label>Identifier (optional)
+          <input type="text" name="identifier" id="lib-edit-identifier" placeholder="ISBN, tag, or module" />
+        </label>
+      </div>
+      <label>Note (optional, unhashed)
+        <input type="text" name="ref_note" id="lib-edit-note" placeholder="Edition, errata, or context" />
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+        <button type="button" id="lib-edit-cancel">Cancel</button>
+        <button type="submit" class="primary">Save metadata</button>
+      </div>
+    </form>
+  </div>
+  <div class="lib-add-dialog-foot">
+    Provenance, PDF blobs, SHA-256, and attached transcripts stay intact; edit blobs or transcripts via CLI.
+  </div>
+</dialog>
 <script>
 (function () {{
-  var dlg = document.getElementById("lib-add-dialog");
-  var openBtn = document.getElementById("lib-add-more-btn");
-  var closeBtn = document.getElementById("lib-add-close");
-  if (!dlg || !openBtn) return;
-  openBtn.addEventListener("click", function () {{
-    if (typeof dlg.showModal === "function") dlg.showModal();
-  }});
-  if (closeBtn) closeBtn.addEventListener("click", function () {{ dlg.close(); }});
-  dlg.addEventListener("click", function (ev) {{
-    if (ev.target === dlg) dlg.close();
-  }});
-  var tabs = Array.from(dlg.querySelectorAll("[data-lib-add-tab]"));
-  var panels = Array.from(dlg.querySelectorAll("[data-lib-add-panel]"));
-  tabs.forEach(function (t) {{
-    t.addEventListener("click", function () {{
-      var name = t.getAttribute("data-lib-add-tab");
-      tabs.forEach(function (b) {{
-        var on = b === t;
-        b.classList.toggle("active", on);
-        b.setAttribute("aria-selected", on ? "true" : "false");
-      }});
-      panels.forEach(function (p) {{
-        p.hidden = p.getAttribute("data-lib-add-panel") !== name;
+  var addDlg = document.getElementById("lib-add-dialog");
+  var addClose = document.getElementById("lib-add-close");
+  var editDlg = document.getElementById("lib-edit-dialog");
+  var editClose = document.getElementById("lib-edit-close");
+  var editCancel = document.getElementById("lib-edit-cancel");
+  var editForm = document.getElementById("lib-edit-form");
+  var editCit = document.getElementById("lib-edit-citation");
+  var editWarn = document.getElementById("lib-edit-blast-warn");
+  var editOrigCit = "";
+  var editDirect = 0;
+  var editTotal = 0;
+
+  function activateAddTab(name) {{
+    if (!addDlg) return;
+    addDlg.querySelectorAll("[data-lib-add-tab]").forEach(function (b) {{
+      var on = b.getAttribute("data-lib-add-tab") === name;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    }});
+    addDlg.querySelectorAll("[data-lib-add-panel]").forEach(function (p) {{
+      var on = p.getAttribute("data-lib-add-panel") === name;
+      p.hidden = !on;
+      if (on) {{
+        var first = p.querySelector("input[type='text'], textarea");
+        if (first) setTimeout(function () {{ try {{ first.focus(); }} catch (_) {{}} }}, 0);
+      }}
+    }});
+  }}
+
+  function updateEditBlastWarn() {{
+    if (!editWarn || !editCit) return;
+    var changed = editCit.value.trim() !== editOrigCit.trim();
+    if (changed && editTotal > 0) {{
+      editWarn.textContent = "Changing citation recomputes Merkle hashes and can stale receipts on "
+        + editTotal + " active card(s) (" + editDirect + " direct).";
+      editWarn.hidden = false;
+    }} else {{
+      editWarn.textContent = "";
+      editWarn.hidden = true;
+    }}
+  }}
+
+  if (addDlg) {{
+    if (addClose) addClose.addEventListener("click", function () {{ addDlg.close(); }});
+    addDlg.addEventListener("click", function (ev) {{ if (ev.target === addDlg) addDlg.close(); }});
+    addDlg.querySelectorAll("[data-lib-add-tab]").forEach(function (t) {{
+      t.addEventListener("click", function () {{
+        activateAddTab(t.getAttribute("data-lib-add-tab") || "quick");
       }});
     }});
+  }}
+
+  if (editDlg) {{
+    if (editClose) editClose.addEventListener("click", function () {{ editDlg.close(); }});
+    if (editCancel) editCancel.addEventListener("click", function () {{ editDlg.close(); }});
+    editDlg.addEventListener("click", function (ev) {{ if (ev.target === editDlg) editDlg.close(); }});
+    if (editCit) editCit.addEventListener("input", updateEditBlastWarn);
+  }}
+
+  document.addEventListener("click", function (ev) {{
+    var addBtn = ev.target && ev.target.closest ? ev.target.closest("[data-lib-add-open]") : null;
+    if (addBtn && addDlg) {{
+      activateAddTab("quick");
+      if (typeof addDlg.showModal === "function") addDlg.showModal();
+      var qi = document.getElementById("lib-add-quick-input");
+      if (qi) setTimeout(function () {{ try {{ qi.focus(); }} catch (_) {{}} }}, 0);
+      return;
+    }}
+    var editBtn = ev.target && ev.target.closest ? ev.target.closest("[data-lib-edit-open]") : null;
+    if (editBtn && editDlg && editForm) {{
+      var sid = editBtn.getAttribute("data-src-id") || "";
+      editForm.action = "/library/" + encodeURIComponent(sid) + "/edit";
+      var idEl = document.getElementById("lib-edit-src-id");
+      if (idEl) idEl.textContent = sid;
+      editOrigCit = editBtn.getAttribute("data-src-citation") || "";
+      editDirect = parseInt(editBtn.getAttribute("data-src-direct") || "0", 10) || 0;
+      editTotal = parseInt(editBtn.getAttribute("data-src-total") || "0", 10) || 0;
+      if (editCit) editCit.value = editOrigCit;
+      var kEl = document.getElementById("lib-edit-kind");
+      if (kEl) kEl.value = editBtn.getAttribute("data-src-kind") || "reference";
+      var dEl = document.getElementById("lib-edit-doi");
+      if (dEl) dEl.value = editBtn.getAttribute("data-src-doi") || "";
+      var uEl = document.getElementById("lib-edit-url");
+      if (uEl) uEl.value = editBtn.getAttribute("data-src-url") || "";
+      var iEl = document.getElementById("lib-edit-identifier");
+      if (iEl) iEl.value = editBtn.getAttribute("data-src-identifier") || "";
+      var nEl = document.getElementById("lib-edit-note");
+      if (nEl) nEl.value = editBtn.getAttribute("data-src-note") || "";
+      updateEditBlastWarn();
+      if (typeof editDlg.showModal === "function") editDlg.showModal();
+      if (editCit) setTimeout(function () {{ try {{ editCit.focus(); }} catch (_) {{}} }}, 0);
+    }}
   }});
+
+  document.addEventListener("submit", function (ev) {{
+    var form = ev.target;
+    if (!form || !form.getAttribute || form.getAttribute("data-lib-dirty-guard") !== "1") return;
+    if (window.AUTOCRANK_DIRTY) {{
+      if (!confirm("You have unsaved edits on this page. Submitting will discard them. Continue?")) {{
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        return;
+      }}
+    }}
+    if (form === editForm && editCit && editTotal > 0 && editCit.value.trim() !== editOrigCit.trim()) {{
+      if (!confirm("Changing citation recomputes Merkle hashes and can stale receipts on "
+        + editTotal + " active card(s) (" + editDirect + " direct). Continue?")) {{
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      }}
+    }}
+  }}, true);
 }})();
 </script>"#
         )
@@ -1342,8 +1511,8 @@ pub fn render_library_page(
   {search_box}
   <div class="lib-filter-box">
     <div class="rail-head" style="margin-bottom:6px">
-      <span>Library ({cnt} &middot; {total_excerpts} ex)</span>
-      <span class="mono slot-sub">Grouped</span>
+      <span class="lib-rail-title" title="Library ({cnt} sources &middot; {total_excerpts} excerpts)">Library ({cnt} &middot; {total_excerpts} ex)</span>
+      {add_header_btn}
     </div>
     <div class="rail-filters" style="margin-bottom:0" role="group" aria-label="Filter library excerpts">
       <button type="button" class="active" data-lib-filter="all">All</button>
@@ -1356,7 +1525,6 @@ pub fn render_library_page(
     {tree_groups}
     <div id="lib-filter-empty" class="small muted" style="padding:14px 6px;text-align:center" hidden>No matching excerpts.</div>
   </div>
-  {add_arxiv_footer}
   {lib_tree_script}
 </aside>"#,
         cnt = lib.index.sources.len(),
@@ -1428,7 +1596,7 @@ pub fn render_library_page(
     );
 
     let body_inner = format!(
-        r#"<div class="shell-lib">{left_rail}<div class="sash" data-sash="lib" role="separator" aria-orientation="vertical" aria-label="Resize library sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{main_html}</div>{add_source_dialog}"#
+        r#"<div class="shell-lib">{left_rail}<div class="sash" data-sash="lib" role="separator" aria-orientation="vertical" aria-label="Resize library sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{main_html}</div>{lib_dialogs}"#
     );
     page_shell(
         ws,

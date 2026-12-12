@@ -387,6 +387,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 post(library::library_add_source_handler),
             )
             .route(
+                "/library/{source}/edit",
+                post(library::library_edit_source_handler),
+            )
+            .route(
                 "/library/{source}/excerpts/new",
                 post(library::library_new_excerpt_handler),
             )
@@ -435,6 +439,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route(
                 "/t/{thread}/c/{claim}/lifecycle",
                 post(workbench::set_claim_lifecycle_handler),
+            )
+            .route(
+                "/t/{thread}/c/{claim}/priority",
+                post(workbench::set_priority_handler),
             )
             .route(
                 "/t/{thread}/c/{claim}/kind",

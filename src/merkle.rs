@@ -1478,14 +1478,83 @@ pub struct FrontierItem {
     pub card: String,
     pub title: String,
     pub kind: CardKind,
+    /// Effective steering priority (`high` inherits upward from active downstream dependents;
+    /// `low` stays direct so a `normal` dependent does not erase explicit `low`).
+    #[serde(default)]
+    pub priority: crate::model::CardPriority,
     pub reason: FrontierReason,
     pub state: EpistemicState,
     pub label: String,
     pub short_hash: String,
-    /// Number of unique active downstream cards across the workspace that transitively depend on this card.
+    /// Number of unique active downstream cards that transitively depend on this card
+    /// (in-cone count when scoped by `--for <card>`, workspace-wide otherwise).
     pub unblocks_count: usize,
     pub detail: String,
     pub suggested_action: String,
+}
+
+/// Collect the upstream dependency cone of `target` (inclusive of `target`), cycle-safe and
+/// cross-thread aware. Traversal stops at inactive (`parked`/`superseded`/`abandoned`) or
+/// `dead_end` cards so broken active dependents are surfaced without surfacing parked subtrees.
+pub fn collect_upstream_cone(ws: &Workspace, target: &CardKey) -> BTreeSet<CardKey> {
+    let mut cone = BTreeSet::new();
+    let mut q = VecDeque::new();
+    if cone.insert(target.clone()) {
+        q.push_back(target.clone());
+    }
+    while let Some(cur) = q.pop_front() {
+        let Some(doc) = ws.card(&cur.thread, &cur.card) else {
+            continue;
+        };
+        if cur != *target
+            && (doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind == CardKind::DeadEnd)
+        {
+            continue;
+        }
+        for raw_dep in &doc.frontmatter.deps {
+            let (dt, dc) = parse_card_ref(&cur.thread, raw_dep);
+            let dk = CardKey::new(dt, dc);
+            if cone.insert(dk.clone()) {
+                q.push_back(dk);
+            }
+        }
+    }
+    cone
+}
+
+/// Count `(direct_active_citers, total_affected_active_cards)` across direct citers and their
+/// transitive active downstream `deps` cone for a Library source `source_id`, plus whether any
+/// affected card currently holds check, referee, or human sign-off receipts that would stale on
+/// a `citation` change.
+pub fn source_citation_blast_radius(ws: &Workspace, source_id: &str) -> (usize, usize, bool) {
+    let rev_adj = build_reverse_adjacency(ws);
+    let mut direct: BTreeSet<CardKey> = BTreeSet::new();
+    for (t_slug, td) in &ws.threads {
+        for (c_id, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != Lifecycle::Active {
+                continue;
+            }
+            let cites = doc.frontmatter.sources.iter().any(|raw| {
+                let (sid, _) = parse_source_ref(raw);
+                sid == source_id
+            });
+            if cites {
+                direct.insert(CardKey::new(t_slug, c_id));
+            }
+        }
+    }
+    let mut all = direct.clone();
+    all.extend(collect_downstream_cards(&rev_adj, direct.iter().cloned()));
+    let has_receipts = all.iter().any(|k| {
+        ws.threads
+            .get(&k.thread)
+            .and_then(|td| td.evidence.get(&k.card))
+            .is_some_and(|ev| {
+                !ev.checks.is_empty() || ev.referee.is_some() || ev.human_signoff.is_some()
+            })
+    });
+    (direct.len(), all.len(), has_receipts)
 }
 
 /// Build workspace-wide reverse dependency adjacency map (`upstream -> [active downstream cards]`).
@@ -1540,16 +1609,56 @@ pub fn collect_downstream_cards(
 
 /// Compute the deterministic bottom-up actionable frontier across the workspace (or a single thread).
 /// Priority: Broken > Unblocked RefereeGap > Unblocked Stale > Unblocked NeedsReferee > Unblocked Untested.
-/// Ties break by transitive downstream `unblocks_count` descending, then `(thread, card)` ascending.
+/// Ties break by effective priority (`High` inherits upward from active dependents; `Low` stays direct),
+/// then transitive downstream `unblocks_count` descending, then `(thread, card)` ascending.
 pub fn compute_next_frontier(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
     thread_filter: Option<&str>,
 ) -> Vec<FrontierItem> {
-    // 1. Build reverse adjacency across the whole workspace for transitive unblocks_count.
+    compute_next_frontier_for(ws, eval, thread_filter, None)
+}
+
+/// Cone-aware variant of `compute_next_frontier`. When `target` is `Some`, restricts the frontier
+/// to `collect_upstream_cone(ws, target)` across threads (ignoring `thread_filter` so cross-thread
+/// upstream blockers are never hidden) and ranks ties by in-cone downstream count.
+pub fn compute_next_frontier_for(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread_filter: Option<&str>,
+    target: Option<&CardKey>,
+) -> Vec<FrontierItem> {
+    // 1. Build reverse adjacency across the whole workspace for downstream counts and High inheritance.
     let rev_adj = build_reverse_adjacency(ws);
-    let count_downstream =
-        |start: &CardKey| -> usize { collect_downstream_cards(&rev_adj, [start.clone()]).len() };
+    let cone: Option<BTreeSet<CardKey>> = target.map(|t| collect_upstream_cone(ws, t));
+    let count_downstream = |start: &CardKey| -> usize {
+        let ds = collect_downstream_cards(&rev_adj, [start.clone()]);
+        match cone {
+            Some(ref c) => ds.iter().filter(|k| c.contains(*k)).count(),
+            None => ds.len(),
+        }
+    };
+    let effective_priority =
+        |key: &CardKey, own: crate::model::CardPriority| -> crate::model::CardPriority {
+            if own == crate::model::CardPriority::High {
+                return crate::model::CardPriority::High;
+            }
+            let ds = collect_downstream_cards(&rev_adj, [key.clone()]);
+            let inherited_high = ds.iter().any(|dk| {
+                if let Some(ref c) = cone
+                    && !c.contains(dk)
+                {
+                    return false;
+                }
+                ws.card(&dk.thread, &dk.card)
+                    .is_some_and(|d| d.frontmatter.priority == crate::model::CardPriority::High)
+            });
+            if inherited_high {
+                crate::model::CardPriority::High
+            } else {
+                own
+            }
+        };
 
     // Helper: is an upstream card (and its own ancestors) ready so downstream claims are unblocked?
     fn is_upstream_tree_ready(
@@ -1609,7 +1718,8 @@ pub fn compute_next_frontier(
     let mut items = Vec::new();
 
     for (t_slug, td) in &ws.threads {
-        if let Some(tf) = thread_filter
+        if cone.is_none()
+            && let Some(tf) = thread_filter
             && t_slug != tf
         {
             continue;
@@ -1620,10 +1730,16 @@ pub fn compute_next_frontier(
             {
                 continue;
             }
+            let key = CardKey::new(t_slug, c_id);
+            if let Some(ref c) = cone
+                && !c.contains(&key)
+            {
+                continue;
+            }
             let Some(st) = eval.card(t_slug, c_id) else {
                 continue;
             };
-            let key = CardKey::new(t_slug, c_id);
+            let eff_prio = effective_priority(&key, doc.frontmatter.priority);
 
             // Check broken conditions first (apply to ALL CardKinds including Definition & Example)
             let missing_dep = doc.frontmatter.deps.iter().find_map(|raw| {
@@ -1669,6 +1785,7 @@ pub fn compute_next_frontier(
                     card: c_id.clone(),
                     title: doc.frontmatter.title.clone(),
                     kind: doc.frontmatter.kind,
+                    priority: eff_prio,
                     reason: FrontierReason::Broken,
                     state: st.state,
                     label: st.label.clone(),
@@ -1687,6 +1804,7 @@ pub fn compute_next_frontier(
                     card: c_id.clone(),
                     title: doc.frontmatter.title.clone(),
                     kind: doc.frontmatter.kind,
+                    priority: eff_prio,
                     reason: FrontierReason::Broken,
                     state: st.state,
                     label: st.label.clone(),
@@ -1703,6 +1821,7 @@ pub fn compute_next_frontier(
                     card: c_id.clone(),
                     title: doc.frontmatter.title.clone(),
                     kind: doc.frontmatter.kind,
+                    priority: eff_prio,
                     reason: FrontierReason::Broken,
                     state: st.state,
                     label: st.label.clone(),
@@ -1721,6 +1840,7 @@ pub fn compute_next_frontier(
                     card: c_id.clone(),
                     title: doc.frontmatter.title.clone(),
                     kind: doc.frontmatter.kind,
+                    priority: eff_prio,
                     reason: FrontierReason::Broken,
                     state: st.state,
                     label: st.label.clone(),
@@ -1737,6 +1857,7 @@ pub fn compute_next_frontier(
                     card: c_id.clone(),
                     title: doc.frontmatter.title.clone(),
                     kind: doc.frontmatter.kind,
+                    priority: eff_prio,
                     reason: FrontierReason::Broken,
                     state: st.state,
                     label: st.label.clone(),
@@ -1755,6 +1876,7 @@ pub fn compute_next_frontier(
                     card: c_id.clone(),
                     title: doc.frontmatter.title.clone(),
                     kind: doc.frontmatter.kind,
+                    priority: eff_prio,
                     reason: FrontierReason::Broken,
                     state: st.state,
                     label: st.label.clone(),
@@ -1779,6 +1901,7 @@ pub fn compute_next_frontier(
                     card: c_id.clone(),
                     title: doc.frontmatter.title.clone(),
                     kind: doc.frontmatter.kind,
+                    priority: eff_prio,
                     reason: FrontierReason::Broken,
                     state: st.state,
                     label: st.label.clone(),
@@ -1824,6 +1947,7 @@ pub fn compute_next_frontier(
                         card: c_id.clone(),
                         title: doc.frontmatter.title.clone(),
                         kind: doc.frontmatter.kind,
+                        priority: eff_prio,
                         reason: if is_ref_missing {
                             FrontierReason::Broken
                         } else if direct_struct.message.contains("open referee gap") {
@@ -1906,6 +2030,7 @@ pub fn compute_next_frontier(
                 card: c_id.clone(),
                 title: doc.frontmatter.title.clone(),
                 kind: doc.frontmatter.kind,
+                priority: eff_prio,
                 reason,
                 state: st.state,
                 label: st.label.clone(),
@@ -1920,6 +2045,7 @@ pub fn compute_next_frontier(
     items.sort_by(|a, b| {
         a.reason
             .cmp(&b.reason)
+            .then_with(|| a.priority.cmp(&b.priority))
             .then_with(|| b.unblocks_count.cmp(&a.unblocks_count))
             .then_with(|| a.thread.cmp(&b.thread))
             .then_with(|| a.card.cmp(&b.card))
@@ -2143,19 +2269,42 @@ pub fn compute_signoff_queue(
     eval: &WorkspaceEvaluation,
     thread_filter: Option<&str>,
 ) -> Vec<SignoffItem> {
+    compute_signoff_queue_for(ws, eval, thread_filter, None)
+}
+
+/// Cone-aware variant of `compute_signoff_queue` (used by `autocrank next --for <card>`).
+pub fn compute_signoff_queue_for(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread_filter: Option<&str>,
+    target: Option<&CardKey>,
+) -> Vec<SignoffItem> {
     let rev_adj = build_reverse_adjacency(ws);
-    let count_downstream =
-        |start: &CardKey| -> usize { collect_downstream_cards(&rev_adj, [start.clone()]).len() };
+    let cone: Option<BTreeSet<CardKey>> = target.map(|t| collect_upstream_cone(ws, t));
+    let count_downstream = |start: &CardKey| -> usize {
+        let ds = collect_downstream_cards(&rev_adj, [start.clone()]);
+        match cone {
+            Some(ref c) => ds.iter().filter(|k| c.contains(*k)).count(),
+            None => ds.len(),
+        }
+    };
 
     let mut items = Vec::new();
     for (t_slug, td) in &ws.threads {
-        if let Some(tf) = thread_filter
+        if cone.is_none()
+            && let Some(tf) = thread_filter
             && t_slug != tf
         {
             continue;
         }
         for (c_id, doc) in &td.claims {
             if doc.frontmatter.lifecycle != Lifecycle::Active {
+                continue;
+            }
+            let key = CardKey::new(t_slug, c_id);
+            if let Some(ref c) = cone
+                && !c.contains(&key)
+            {
                 continue;
             }
             let Some(st) = eval.card(t_slug, c_id) else {
@@ -3703,5 +3852,160 @@ mod tests {
             bare2.merkle_hash, bare1_hash,
             "bare source citation still hashes raw provenance"
         );
+    }
+
+    #[test]
+    fn cone_frontier_high_inheritance_in_cone_unblocks_and_citation_blast_radius() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "cone-prio", "t1", VerificationMode::Informal)
+            .unwrap();
+        crate::workspace::create_thread(
+            root,
+            "t2",
+            "Thread Two",
+            "Cone goal",
+            VerificationMode::Informal,
+        )
+        .unwrap();
+
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("serre"),
+                kind: SourceKind::Book,
+                citation: "J.-P. Serre, FAC (1955)",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        crate::library::create_excerpt_with_meta(
+            root,
+            "serre",
+            "Thm 1",
+            None,
+            None,
+            Some("§1"),
+            ExcerptStatus::Draft,
+            Some("Serre statement."),
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        // Cross-thread cone into `t2/goal`:
+        // - `t1/root-a` has 4 workspace-wide downstream active cards (mid-a, goal, side1, side2)
+        //   but only 2 inside `t2/goal`'s cone (mid-a, goal).
+        // - `t1/root-b` has 3 downstream active cards ALL inside `t2/goal`'s cone (mid-b1, mid-b2, goal).
+        fs::write(
+            root.join("threads/t1/cards/root-a.md"),
+            "+++\ntitle = \"Root A\"\nsources = [\"serre#thm-1\"]\n+++\n\n## Statement\n\nRoot A.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/mid-a.md"),
+            "+++\ntitle = \"Mid A\"\ndeps = [\"root-a\"]\n+++\n\n## Statement\n\nMid A.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/root-b.md"),
+            "+++\ntitle = \"Root B\"\n+++\n\n## Statement\n\nRoot B.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/mid-b1.md"),
+            "+++\ntitle = \"Mid B1\"\ndeps = [\"root-b\"]\n+++\n\n## Statement\n\nMid B1.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/mid-b2.md"),
+            "+++\ntitle = \"Mid B2\"\ndeps = [\"root-b\"]\n+++\n\n## Statement\n\nMid B2.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t2/cards/goal.md"),
+            "+++\ntitle = \"Main Goal\"\npriority = \"high\"\ndeps = [\"t1/mid-a\", \"t1/mid-b1\", \"t1/mid-b2\"]\n+++\n\n## Statement\n\nGoal.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        // Two off-cone cards depending on `t1/root-a` to inflate its workspace-wide unblocks count
+        fs::write(
+            root.join("threads/t2/cards/side1.md"),
+            "+++\ntitle = \"Side 1\"\ndeps = [\"t1/root-a\"]\n+++\n\n## Statement\n\nSide 1.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t2/cards/side2.md"),
+            "+++\ntitle = \"Side 2\"\ndeps = [\"t1/root-a\"]\n+++\n\n## Statement\n\nSide 2.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        // Off-cone high-priority card + off-cone draft-excerpt signoff card
+        fs::write(
+            root.join("threads/t2/cards/off-cone.md"),
+            "+++\ntitle = \"Off Cone\"\npriority = \"high\"\nsources = [\"serre#thm-1\"]\n+++\n\n## Statement\n\nOff cone.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        // Low-priority leaf depended on ONLY by a Normal parent must STAY Low (not clobbered to Normal)
+        fs::write(
+            root.join("threads/t1/cards/low-leaf.md"),
+            "+++\ntitle = \"Low Leaf\"\npriority = \"low\"\n+++\n\n## Statement\n\nLow leaf.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/normal-parent.md"),
+            "+++\ntitle = \"Normal Parent\"\ndeps = [\"low-leaf\"]\n+++\n\n## Statement\n\nParent.\n\n## Proof\n\nTODO.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+
+        // 1. Workspace-wide frontier: `root-a` and `root-b` both inherit High from `t2/goal`,
+        // `root-a` beats `root-b` workspace-wide (4 vs 3), and `low-leaf` stays Low (last).
+        let ws_frontier = compute_next_frontier(&ws, &eval, None);
+        let root_a_ws = ws_frontier.iter().find(|f| f.card == "root-a").unwrap();
+        let root_b_ws = ws_frontier.iter().find(|f| f.card == "root-b").unwrap();
+        let low_ws = ws_frontier.iter().find(|f| f.card == "low-leaf").unwrap();
+        assert_eq!(root_a_ws.priority, CardPriority::High);
+        assert_eq!(root_b_ws.priority, CardPriority::High);
+        assert_eq!(root_a_ws.unblocks_count, 4);
+        assert_eq!(root_b_ws.unblocks_count, 3);
+        assert_eq!(
+            low_ws.priority,
+            CardPriority::Low,
+            "Normal dependent must not erase explicit Low priority"
+        );
+        let pos_a_ws = ws_frontier.iter().position(|f| f.card == "root-a").unwrap();
+        let pos_b_ws = ws_frontier.iter().position(|f| f.card == "root-b").unwrap();
+        let pos_low_ws = ws_frontier
+            .iter()
+            .position(|f| f.card == "low-leaf")
+            .unwrap();
+        assert!(pos_a_ws < pos_b_ws && pos_b_ws < pos_low_ws);
+
+        // 2. Cone-scoped frontier for `t2/goal` even with `thread_filter = Some("t2")` must include
+        // cross-thread `t1/root-b` and `t1/root-a`, exclude `t2/off-cone` and `t1/low-leaf`, and
+        // rank `t1/root-b` BEFORE `t1/root-a` by in-cone unblocks (3 > 2)!
+        let target = CardKey::new("t2", "goal");
+        let cone_frontier = compute_next_frontier_for(&ws, &eval, Some("t2"), Some(&target));
+        let cone_ids: Vec<&str> = cone_frontier.iter().map(|f| f.card.as_str()).collect();
+        assert_eq!(cone_ids, vec!["root-b", "root-a"]);
+        assert_eq!(cone_frontier[0].unblocks_count, 3);
+        assert_eq!(cone_frontier[1].unblocks_count, 2);
+
+        // 3. Sign-off queue scoped to `t2/goal` includes `t1/root-a` and excludes `t2/off-cone`
+        let cone_signoff = compute_signoff_queue_for(&ws, &eval, Some("t2"), Some(&target));
+        assert!(cone_signoff.iter().any(|s| s.card == "root-a"));
+        assert!(!cone_signoff.iter().any(|s| s.card == "off-cone"));
+
+        // 4. Citation blast radius on `serre`: direct citers = 2 (`root-a`, `off-cone`),
+        // total active affected = 6 (`root-a`, `mid-a`, `goal`, `side1`, `side2`, `off-cone`), no receipts yet.
+        let (direct, total, has_receipts) = source_citation_blast_radius(&ws, "serre");
+        assert_eq!((direct, total, has_receipts), (2, 6, false));
     }
 }

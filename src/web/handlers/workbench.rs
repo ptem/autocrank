@@ -17,9 +17,9 @@ use crate::web::{
     snapshot_active_referee_details, snapshot_active_referees, verify_mutation,
 };
 use crate::workspace::{
-    Workspace, create_card_from_title, create_dead_end_card, create_thread, is_valid_slug,
-    lock_card_statement, set_card_kind, set_claim_lifecycle, slugify, split_frontmatter,
-    unique_slug_in, update_claim_link,
+    Workspace, create_card_with_seed, create_dead_end_card, create_thread, is_valid_slug,
+    lock_card_statement, set_card_kind, set_claim_lifecycle, set_claim_priority, slugify,
+    split_frontmatter, unique_slug_in, update_claim_link,
 };
 use axum::{
     Form,
@@ -725,6 +725,39 @@ pub async fn set_claim_lifecycle_handler(
 }
 
 #[derive(Deserialize)]
+pub struct SetPriorityForm {
+    csrf: String,
+    priority: String,
+}
+
+pub async fn set_priority_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath((thread, claim)): AxPath<(String, String)>,
+    Form(form): Form<SetPriorityForm>,
+) -> Response {
+    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return e.into_response();
+    }
+    let Some(prio) = CardPriority::parse(&form.priority) else {
+        let err_enc = crate::web::percent_encode_query(&format!(
+            "Invalid priority `{}`",
+            form.priority.trim()
+        ));
+        return Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response();
+    };
+    match set_claim_priority(&state.root, &thread, &claim, prio) {
+        Ok(()) => {
+            Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Priority%20updated")).into_response()
+        }
+        Err(e) => {
+            let err_enc = crate::web::percent_encode_query(&e.to_string());
+            Redirect::to(&format!("/t/{thread}/c/{claim}?err={err_enc}")).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
 pub struct SetCardKindForm {
     csrf: String,
     kind: String,
@@ -788,6 +821,10 @@ pub struct NewClaimForm {
     #[serde(default)]
     kind: String,
     title: String,
+    #[serde(default)]
+    seed_body: String,
+    #[serde(default)]
+    source_note: String,
 }
 
 pub async fn new_claim_handler(
@@ -810,12 +847,16 @@ pub async fn new_claim_handler(
             None => return (StatusCode::BAD_REQUEST, "Invalid card kind").into_response(),
         }
     };
-    match create_card_from_title(
+    let seed = (!form.seed_body.trim().is_empty()).then_some(form.seed_body.as_str());
+    let src_note = (!form.source_note.trim().is_empty()).then_some(form.source_note.as_str());
+    match create_card_with_seed(
         &state.root,
         &thread,
         form.title.trim(),
         kind,
         form.slug.as_deref(),
+        seed,
+        src_note,
     ) {
         Ok((slug, _)) => Redirect::to(&format!("/t/{thread}/c/{slug}")).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),

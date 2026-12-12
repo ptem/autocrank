@@ -190,6 +190,9 @@ impl FenceState {
 /// Returns `(prefix_before_keyword, matched_keyword, suffix_after_keyword)`.
 fn match_h2_keyword<'a>(line: &'a str, keywords: &[&str]) -> Option<(&'a str, &'a str, &'a str)> {
     let lead_ws = line.len() - line.trim_start().len();
+    if lead_ws > 3 {
+        return None;
+    }
     let rest = &line[lead_ws..];
     let after_hashes = rest.strip_prefix("## ")?;
     let ws_after = after_hashes.len() - after_hashes.trim_start().len();
@@ -245,9 +248,12 @@ pub fn split_body_sections(body: &str) -> (String, String, String) {
             } else if match_h2_keyword(line, &["notes"]).is_some() {
                 cur = Sec::Notes;
                 continue;
-            } else if cur == Sec::Notes && line.trim_start().starts_with("## ") {
-                // Any non-Notes heading after `## Notes` is treated as mathematical content.
-                cur = Sec::Proof;
+            } else if cur == Sec::Notes {
+                let lead_ws = line.len() - line.trim_start().len();
+                if lead_ws <= 3 && line[lead_ws..].starts_with("## ") {
+                    // Any non-Notes top-level heading after `## Notes` is treated as mathematical content.
+                    cur = Sec::Proof;
+                }
             }
         }
         match cur {
@@ -1304,6 +1310,33 @@ pub fn create_dead_end_card(
     targets: Vec<String>,
     explicit_slug: Option<&str>,
 ) -> Result<(String, PathBuf)> {
+    create_dead_end_card_with_notes(
+        root,
+        thread,
+        title,
+        approach,
+        obstruction,
+        revisit_when,
+        deps,
+        targets,
+        explicit_slug,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_dead_end_card_with_notes(
+    root: &Path,
+    thread: &str,
+    title: &str,
+    approach: &str,
+    obstruction: &str,
+    revisit_when: Option<&str>,
+    deps: Vec<String>,
+    targets: Vec<String>,
+    explicit_slug: Option<&str>,
+    notes: Option<&str>,
+) -> Result<(String, PathBuf)> {
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
     }
@@ -1357,6 +1390,7 @@ pub fn create_dead_end_card(
         title: title.trim().to_string(),
         kind: CardKind::DeadEnd,
         lifecycle: Lifecycle::Active,
+        priority: crate::model::CardPriority::Normal,
         superseded_by: None,
         deps: clean_refs(deps)?,
         targets: clean_refs(targets)?,
@@ -1375,23 +1409,46 @@ pub fn create_dead_end_card(
     };
     let app_norm = approach.replace("\r\n", "\n");
     let app_txt = if app_norm.trim().is_empty() {
-        "Describe the strategy or branch attempted here."
+        "Describe the strategy or branch attempted here.".to_string()
     } else {
-        app_norm.trim()
+        demote_h2_outside_fences(app_norm.trim())
     };
     let obs_norm = obstruction.replace("\r\n", "\n");
     let obs_txt = if obs_norm.trim().is_empty() {
-        "Record the concrete obstruction or counterexample here."
+        "Record the concrete obstruction or counterexample here.".to_string()
     } else {
-        obs_norm.trim()
+        demote_h2_outside_fences(obs_norm.trim())
     };
+    let notes_txt = notes
+        .map(|s| s.replace("\r\n", "\n"))
+        .map(|s| demote_h2_outside_fences(s.trim()))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("{s}\n"))
+        .unwrap_or_default();
     let content = format!(
-        "+++\n{}+++\n\n## Approach\n\n{app_txt}\n\n## Obstruction\n\n{obs_txt}\n\n## Notes\n\n",
+        "+++\n{}+++\n\n## Approach\n\n{app_txt}\n\n## Obstruction\n\n{obs_txt}\n\n## Notes\n\n{notes_txt}",
         toml::to_string_pretty(&fm)?
     );
     let path = cards_dir.join(format!("{slug}.md"));
     fs::write(&path, content)?;
     Ok((slug, path))
+}
+
+/// Validate a flat single-segment note filename inside `threads/<thread>/notes/` so provenance
+/// references written into `## Notes` cannot inject paths, backticks, or Markdown headings.
+fn sanitize_flat_note_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('`')
+        || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+    {
+        bail!("invalid source note filename `{trimmed}`");
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Create a card from just a title, auto-deriving a unique slug. Returns `(slug, path)`.
@@ -1402,16 +1459,158 @@ pub fn create_card_from_title(
     kind: CardKind,
     explicit_slug: Option<&str>,
 ) -> Result<(String, PathBuf)> {
+    create_card_with_seed(root, thread, title, kind, explicit_slug, None, None)
+}
+
+/// Create a card with optional scratch-note `seed_body` (demoting `## ` headings and closing
+/// any unclosed code fence) and optional flat `source_note` provenance recorded under `## Notes`.
+pub fn create_card_with_seed(
+    root: &Path,
+    thread: &str,
+    title: &str,
+    kind: CardKind,
+    explicit_slug: Option<&str>,
+    seed_body: Option<&str>,
+    source_note: Option<&str>,
+) -> Result<(String, PathBuf)> {
+    const MAX_SEED_BYTES: usize = 64 * 1024;
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
     }
-    let cards_dir = root.join("threads").join(thread).join("cards");
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        bail!("card title cannot be empty");
+    }
+    let tdir = root.join("threads").join(thread);
+    if !tdir.join("thread.toml").is_file() {
+        bail!("unknown thread `{thread}`");
+    }
+    let clean_seed = match seed_body {
+        Some(raw) => {
+            if raw.len() > MAX_SEED_BYTES {
+                bail!("seed body exceeds 64 KB limit");
+            }
+            let norm = raw.replace("\r\n", "\n");
+            let t = norm.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(demote_h2_outside_fences(t))
+            }
+        }
+        None => None,
+    };
+    let note_prov = match source_note.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sn) => {
+            let safe = sanitize_flat_note_name(sn)?;
+            Some(format!("Promoted from `notes/{safe}`."))
+        }
+        None => None,
+    };
+
+    if kind == CardKind::DeadEnd {
+        return create_dead_end_card_with_notes(
+            root,
+            thread,
+            clean_title,
+            clean_seed.as_deref().unwrap_or(""),
+            "",
+            None,
+            Vec::new(),
+            Vec::new(),
+            explicit_slug,
+            note_prov.as_deref(),
+        );
+    }
+
+    let cards_dir = tdir.join("cards");
     fs::create_dir_all(&cards_dir)?;
     let slug = match explicit_slug {
         Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => unique_slug_in(&cards_dir, &slugify(title), ".md"),
+        _ => unique_slug_in(&cards_dir, &slugify(clean_title), ".md"),
     };
-    let path = create_card(root, thread, &slug, title, kind)?;
+    if clean_seed.is_none() && note_prov.is_none() {
+        let path = create_card(root, thread, &slug, clean_title, kind)?;
+        return Ok((slug, path));
+    }
+    if !is_valid_slug(&slug) {
+        bail!("invalid card slug `{slug}`");
+    }
+    let path = cards_dir.join(format!("{slug}.md"));
+    if path.exists() {
+        bail!("card `{thread}/{slug}` already exists");
+    }
+    let prov_line = note_prov.map(|p| format!("{p}\n")).unwrap_or_default();
+    let content = match kind {
+        CardKind::Claim => {
+            let stmt = clean_seed.as_deref().unwrap_or(
+                "State the precise claim, objects, maps, and reduction to the known classical case.",
+            );
+            format!(
+                "+++\n\
+                 title = {clean_title:?}\n\
+                 lifecycle = \"active\"\n\
+                 deps = []\n\
+                 conventions = []\n\
+                 sources = []\n\
+                 checks = []\n\
+                 +++\n\n\
+                 ## Statement\n\n\
+                 {stmt}\n\n\
+                 ## Proof\n\n\
+                 Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
+                 ## Notes\n\n\
+                 {prov_line}Working notes, cheapest falsification idea, and most likely failure mode.\n\
+                 Edits under `## Notes` do not invalidate the Merkle hash.\n"
+            )
+        }
+        CardKind::Definition => {
+            let def_body = clean_seed.as_deref().unwrap_or(
+                "Give the precise setup, objects, assumptions, and constructions here.\n\
+                 Downstream cards referencing this card in `deps` hash this section into their Merkle hash.",
+            );
+            format!(
+                "+++\n\
+                 title = {clean_title:?}\n\
+                 kind = \"definition\"\n\
+                 lifecycle = \"active\"\n\
+                 deps = []\n\
+                 conventions = []\n\
+                 sources = []\n\
+                 checks = []\n\
+                 +++\n\n\
+                 ## Definition\n\n\
+                 {def_body}\n\n\
+                 ## Notes\n\n\
+                 {prov_line}Motivation, source notation comparisons, and edge cases.\n\
+                 Edits under `## Notes` do not invalidate the Merkle hash.\n"
+            )
+        }
+        CardKind::Example => {
+            let ex_body = clean_seed.as_deref().unwrap_or(
+                "Describe the worked example, toy model, or computational experiment here.\n\
+                 Bind scripts under `[[checks]]` to reproduce explicit cases or numerical tables.",
+            );
+            format!(
+                "+++\n\
+                 title = {clean_title:?}\n\
+                 kind = \"example\"\n\
+                 lifecycle = \"active\"\n\
+                 deps = []\n\
+                 conventions = []\n\
+                 sources = []\n\
+                 checks = []\n\
+                 +++\n\n\
+                 ## Example\n\n\
+                 {ex_body}\n\n\
+                 ## Notes\n\n\
+                 {prov_line}Observations, parameter regimes, and follow-up experiments.\n\
+                 Edits under `## Notes` do not invalidate the Merkle hash.\n"
+            )
+        }
+        CardKind::DeadEnd => unreachable!(),
+    };
+    fs::write(&path, content)?;
     Ok((slug, path))
 }
 
@@ -2543,6 +2742,15 @@ pub(crate) fn demote_h2_outside_fences(raw: &str) -> String {
         }
         out.push_str(raw_line);
     }
+    // Close any unclosed fenced code block so appended `## Proof` / `## Notes` headings stay parsed.
+    if let Some((fch, flen)) = fence.active {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        for _ in 0..flen {
+            out.push(fch as char);
+        }
+    }
     out
 }
 
@@ -2840,6 +3048,7 @@ pub fn create_card_from_excerpt(
         title,
         kind: CardKind::Claim,
         lifecycle: Lifecycle::Active,
+        priority: crate::model::CardPriority::Normal,
         superseded_by: None,
         deps: Vec::new(),
         targets: Vec::new(),
@@ -2934,6 +3143,29 @@ pub fn set_claim_lifecycle(
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let (mut fm, body) = split_frontmatter(&raw)?;
     fm.lifecycle = lifecycle;
+    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
+    fs::write(&path, updated)?;
+    Ok(())
+}
+
+/// Update unhashed `priority` (`high` | `normal` | `low`) on a card without altering its Merkle hash.
+pub fn set_claim_priority(
+    root: &Path,
+    thread: &str,
+    claim_id: &str,
+    priority: crate::model::CardPriority,
+) -> Result<()> {
+    if !is_valid_slug(thread) || !is_valid_slug(claim_id) {
+        bail!("invalid thread or card slug");
+    }
+    let path = root
+        .join("threads")
+        .join(thread)
+        .join("cards")
+        .join(format!("{claim_id}.md"));
+    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let (mut fm, body) = split_frontmatter(&raw)?;
+    fm.priority = priority;
     let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
     fs::write(&path, updated)?;
     Ok(())
@@ -4866,5 +5098,113 @@ Actual notes section.
         assert!(prompt.contains("Serre FAC §2"));
         assert!(prompt.contains("## Notes (unhashed)"));
         assert!(prompt.contains("verify finiteness assumption"));
+    }
+
+    #[test]
+    fn seed_promotion_fence_hardening_dead_end_and_priority_preserve_merkle_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "seed-prio", "t1", VerificationMode::Informal).unwrap();
+
+        // 1. Unclosed code fence + 4-space indented heading in seed body must NOT swallow `## Proof` or split sections
+        let tricky_seed =
+            "Let $x > 0$.\n## Injected Section\n    ## Notes\n```python\nprint('unclosed')\n";
+        let (slug_claim, p_claim) = create_card_with_seed(
+            root,
+            "t1",
+            "Seeded Claim",
+            CardKind::Claim,
+            None,
+            Some(tricky_seed),
+            Some("scratch.md"),
+        )
+        .unwrap();
+        let raw_claim = fs::read_to_string(&p_claim).unwrap();
+        let parsed = parse_claim_file(&raw_claim).unwrap();
+        let (_, _, notes_claim) = split_body_sections(&parsed.body);
+        assert!(
+            parsed.statement_section.contains("### Injected Section"),
+            "H2 inside seed must be demoted:\n{}",
+            parsed.statement_section
+        );
+        assert!(
+            parsed.statement_section.trim_end().ends_with("```"),
+            "unclosed code fence must be closed at end of seeded statement:\n{}",
+            parsed.statement_section
+        );
+        assert!(
+            parsed.proof_section.contains("Write the proof here"),
+            "## Proof section must stay intact after unclosed fence:\n{}",
+            parsed.proof_section
+        );
+        assert!(
+            notes_claim.contains("Promoted from `notes/scratch.md`."),
+            "provenance note must land in unhashed ## Notes:\n{notes_claim}",
+        );
+
+        // 2. Dead-end seed promotion + invalid source_note / oversized seed rejection
+        let (slug_dead, p_dead) = create_card_with_seed(
+            root,
+            "t1",
+            "Broken Route",
+            CardKind::DeadEnd,
+            None,
+            Some("Attempted direct Cauchy-Schwarz.\n## Notes\nfake note"),
+            Some("scratch.md"),
+        )
+        .unwrap();
+        let raw_dead = fs::read_to_string(&p_dead).unwrap();
+        let doc_dead = parse_claim_file(&raw_dead).unwrap();
+        let (_, _, notes_dead) = split_body_sections(&doc_dead.body);
+        assert_eq!(doc_dead.frontmatter.kind, CardKind::DeadEnd);
+        assert!(doc_dead.statement_section.contains("### Notes"));
+        assert!(notes_dead.contains("Promoted from `notes/scratch.md`."));
+        assert_eq!(slug_dead, "broken-route");
+
+        let err_note = create_card_with_seed(
+            root,
+            "t1",
+            "Bad Note Name",
+            CardKind::Claim,
+            None,
+            Some("Body"),
+            Some("../escape.md"),
+        )
+        .unwrap_err();
+        assert!(err_note.to_string().contains("invalid source note"));
+
+        let huge = "a".repeat(70 * 1024);
+        let err_big = create_card_with_seed(
+            root,
+            "t1",
+            "Too Big",
+            CardKind::Claim,
+            None,
+            Some(&huge),
+            None,
+        )
+        .unwrap_err();
+        assert!(err_big.to_string().contains("64 KB"));
+
+        // 3. `set_claim_priority` is strictly unhashed and omits `priority` when set back to Normal
+        let ws0 = Workspace::load(root).unwrap();
+        let ev0 = crate::merkle::evaluate_workspace(&ws0);
+        let h0 = ev0.card("t1", &slug_claim).unwrap().merkle_hash.clone();
+        let s0 = ev0.card("t1", &slug_claim).unwrap().statement_hash.clone();
+
+        set_claim_priority(root, "t1", &slug_claim, CardPriority::High).unwrap();
+        let raw_hi = fs::read_to_string(&p_claim).unwrap();
+        assert!(raw_hi.contains("priority = \"high\""));
+        let ws1 = Workspace::load(root).unwrap();
+        let ev1 = crate::merkle::evaluate_workspace(&ws1);
+        assert_eq!(ev1.card("t1", &slug_claim).unwrap().merkle_hash, h0);
+        assert_eq!(ev1.card("t1", &slug_claim).unwrap().statement_hash, s0);
+
+        set_claim_priority(root, "t1", &slug_claim, CardPriority::Normal).unwrap();
+        let raw_norm = fs::read_to_string(&p_claim).unwrap();
+        assert!(
+            !raw_norm.contains("priority ="),
+            "default normal priority should be omitted from frontmatter:\n{raw_norm}"
+        );
     }
 }

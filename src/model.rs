@@ -778,6 +778,67 @@ pub struct CheckSpec {
     pub description: String,
 }
 
+/// Unhashed human steering priority for Frontier ordering (`high`, `normal`, `low`).
+/// Excluded from `merkle_hash`, `statement_hash`, and blind referee prompts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardPriority {
+    High,
+    Low,
+    #[default]
+    #[serde(other)]
+    Normal,
+}
+
+impl CardPriority {
+    pub fn rank(self) -> u8 {
+        match self {
+            CardPriority::High => 0,
+            CardPriority::Normal => 1,
+            CardPriority::Low => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CardPriority::High => "high",
+            CardPriority::Normal => "normal",
+            CardPriority::Low => "low",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "high" | "h" => Some(CardPriority::High),
+            "normal" | "n" | "default" => Some(CardPriority::Normal),
+            "low" | "l" => Some(CardPriority::Low),
+            _ => None,
+        }
+    }
+}
+
+impl PartialOrd for CardPriority {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CardPriority {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl std::fmt::Display for CardPriority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+fn is_default_priority(p: &CardPriority) -> bool {
+    *p == CardPriority::Normal
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimFrontmatter {
     pub title: String,
@@ -785,6 +846,9 @@ pub struct ClaimFrontmatter {
     pub kind: CardKind,
     #[serde(default)]
     pub lifecycle: Lifecycle,
+    /// Optional unhashed steering priority (`high` | `normal` | `low`).
+    #[serde(default, skip_serializing_if = "is_default_priority")]
+    pub priority: CardPriority,
     #[serde(default)]
     pub superseded_by: Option<String>,
     #[serde(default)]

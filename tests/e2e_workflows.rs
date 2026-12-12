@@ -2505,3 +2505,180 @@ fn e2e_non_arxiv_library_sources_transcript_and_locators() {
         String::from_utf8_lossy(&fetch.stderr)
     );
 }
+
+#[test]
+fn e2e_next_for_cone_priority_and_source_edit_cli() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let init = Command::new(bin_path())
+        .args([
+            "init", "--name", "e2e-cone", "--thread", "main", "--mode", "informal", "--no-nix",
+            "--no-git",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init failed:\n{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // Add a second thread + a book source + 3 cards (cross-thread cone + off-cone card)
+    assert!(
+        run_ac(root, &["new-thread", "Thread Two", "--slug", "t2"])
+            .status
+            .success()
+    );
+    assert!(
+        run_ac(
+            root,
+            &[
+                "source",
+                "add",
+                "--kind",
+                "book",
+                "--id",
+                "hartshorne",
+                "--citation",
+                "R. Hartshorne, Algebraic Geometry (1977)",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    fs::write(
+        root.join("threads/main/cards/leaf.md"),
+        "+++\ntitle = \"Leaf Lemma\"\nsources = [\"hartshorne\"]\n+++\n\n## Statement\n\n$1 + 1 = 2$.\n\n## Proof\n\nDirect computation.\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("threads/t2/cards/goal.md"),
+        "+++\ntitle = \"Target Theorem\"\ndeps = [\"main/leaf\"]\n+++\n\n## Statement\n\nUses leaf.\n\n## Proof\n\nBy leaf.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t2/cards/unrelated.md"),
+        "+++\ntitle = \"Unrelated High\"\npriority = \"high\"\n+++\n\n## Statement\n\nOff cone.\n\n## Proof\n\nTODO.\n",
+    )
+    .unwrap();
+
+    // 1. `card set-priority` updates frontmatter & is refused inside cook worker
+    let sp = run_ac(root, &["card", "set-priority", "t2", "goal", "high"]);
+    assert!(
+        sp.status.success(),
+        "set-priority failed:\n{}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
+    let sp_worker = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(["card", "set-priority", "t2", "goal", "low"])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !sp_worker.status.success(),
+        "cook worker must not run card set-priority"
+    );
+
+    // 2. `next --for t2/goal --json` returns only `main/leaf` with inherited `high` priority
+    let nxt = run_ac(root, &["next", "--for", "t2/goal", "--json"]);
+    assert!(
+        nxt.status.success(),
+        "next --for failed:\n{}",
+        String::from_utf8_lossy(&nxt.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&nxt.stdout).unwrap();
+    let arr = parsed.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "expected only main/leaf in cone: {parsed}");
+    assert_eq!(arr[0]["thread"], "main");
+    assert_eq!(arr[0]["card"], "leaf");
+    assert_eq!(arr[0]["priority"], "high");
+
+    // 3. Record a referee receipt on `main/leaf`, then test `source edit` blast-radius guard
+    let rc = run_ac(
+        root,
+        &[
+            "referee",
+            "record",
+            "main",
+            "leaf",
+            "--verdict",
+            "PASS",
+            "--reviewer",
+            "e2e-ref",
+            "--notes",
+            "Verified.",
+        ],
+    );
+    assert!(
+        rc.status.success(),
+        "referee record failed:\n{}",
+        String::from_utf8_lossy(&rc.stderr)
+    );
+
+    // Non-citation metadata edit succeeds without `--force`
+    let ed_note = run_ac(root, &["source", "edit", "hartshorne", "--note", "GTM 52"]);
+    assert!(
+        ed_note.status.success(),
+        "source edit --note failed:\n{}",
+        String::from_utf8_lossy(&ed_note.stderr)
+    );
+
+    // Citation edit fails without `--force` when citing card has receipts, then succeeds with `--force`
+    let ed_cit_block = run_ac(
+        root,
+        &[
+            "source",
+            "edit",
+            "hartshorne",
+            "--citation",
+            "R. Hartshorne, Algebraic Geometry, GTM 52 (1977)",
+        ],
+    );
+    assert!(
+        !ed_cit_block.status.success(),
+        "citation edit with existing receipts must require --force"
+    );
+    assert!(
+        String::from_utf8_lossy(&ed_cit_block.stderr).contains("--force"),
+        "expected --force hint:\n{}",
+        String::from_utf8_lossy(&ed_cit_block.stderr)
+    );
+
+    let ed_cit_force = run_ac(
+        root,
+        &[
+            "source",
+            "edit",
+            "hartshorne",
+            "--citation",
+            "R. Hartshorne, Algebraic Geometry, GTM 52 (1977)",
+            "--force",
+        ],
+    );
+    assert!(
+        ed_cit_force.status.success(),
+        "source edit --citation --force failed:\n{}",
+        String::from_utf8_lossy(&ed_cit_force.stderr)
+    );
+
+    // Cook worker refused on `source edit`
+    let ed_worker = Command::new(bin_path())
+        .arg("--root")
+        .arg(root)
+        .args(["source", "edit", "hartshorne", "--note", "blocked"])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !ed_worker.status.success(),
+        "cook worker must not run source edit"
+    );
+}
