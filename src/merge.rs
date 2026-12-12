@@ -139,10 +139,19 @@ pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
     }
     if let Some(rest) = p.strip_prefix(".evidence/") {
         let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() == 3 && parts[0] == "_excerpts" && parts[2].ends_with(".json") {
+        if parts.len() == 3
+            && parts[0] == "_excerpts"
+            && Path::new(parts[2])
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
             return Some(StructuredFileKind::ExcerptReceiptJson);
         }
-        if parts.len() == 2 && parts[1].ends_with(".json") {
+        if parts.len() == 2
+            && Path::new(parts[1])
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
             if parts[1].starts_with("manuscript-") {
                 return Some(StructuredFileKind::ManuscriptReceiptJson);
             }

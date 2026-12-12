@@ -154,7 +154,9 @@ pub fn strip_lean_comments(src: &str) -> String {
         }
 
         if let Some(hashes) = raw_str_hashes {
-            let ch = src[i..].chars().next().unwrap();
+            let Some(ch) = src[i..].chars().next() else {
+                break;
+            };
             if ch == '"' {
                 let mut k = 0usize;
                 while i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'#' && k < hashes {
@@ -178,7 +180,9 @@ pub fn strip_lean_comments(src: &str) -> String {
         }
 
         if in_guillemet {
-            let ch = src[i..].chars().next().unwrap();
+            let Some(ch) = src[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
             if ch == '»' {
@@ -189,12 +193,13 @@ pub fn strip_lean_comments(src: &str) -> String {
         }
 
         if in_str {
-            let ch = src[i..].chars().next().unwrap();
+            let Some(ch) = src[i..].chars().next() else {
+                break;
+            };
             if ch == '\\' {
                 out.push('\\');
                 i += 1;
-                if i < bytes.len() {
-                    let esc = src[i..].chars().next().unwrap();
+                if let Some(esc) = src[i..].chars().next() {
                     out.push(esc);
                     i += esc.len_utf8();
                 }
@@ -210,7 +215,9 @@ pub fn strip_lean_comments(src: &str) -> String {
             continue;
         }
 
-        let ch = src[i..].chars().next().unwrap();
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
 
         // Lean 4 raw string literal: `r#"..."#` (only when `r` is not continuing an identifier)
         if ch == 'r' && !prev_ident_char && i + 2 < bytes.len() && bytes[i + 1] == b'#' {
@@ -236,17 +243,20 @@ pub fn strip_lean_comments(src: &str) -> String {
             let mut j = i + 1;
             if bytes[j] == b'\\' {
                 j += 1;
-                if j < bytes.len() {
-                    let esc = src[j..].chars().next().unwrap();
+                if let Some(esc) = src[j..].chars().next() {
                     j += esc.len_utf8();
                     // Handle hex/unicode escape bodies like `\x41` or `\u{...}` up to closing `'` on same line
                     while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' && j - i <= 16 {
-                        let c2 = src[j..].chars().next().unwrap();
+                        let Some(c2) = src[j..].chars().next() else {
+                            break;
+                        };
                         j += c2.len_utf8();
                     }
                 }
-            } else if bytes[j] != b'\n' && bytes[j] != b'\'' {
-                let lit = src[j..].chars().next().unwrap();
+            } else if bytes[j] != b'\n'
+                && bytes[j] != b'\''
+                && let Some(lit) = src[j..].chars().next()
+            {
                 j += lit.len_utf8();
             }
             if j < bytes.len() && bytes[j] == b'\'' {
@@ -875,7 +885,9 @@ fn parse_decl_ident(rest: &str) -> Option<&str> {
     let mut i = 0usize;
     let mut in_guillemet = false;
     while i < bytes.len() {
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         if in_guillemet {
             i += ch.len_utf8();
             if ch == '»' {
@@ -1202,12 +1214,16 @@ fn collect_lean_ident_tokens(cleaned: &str) -> BTreeSet<String> {
     let bytes = cleaned.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        let ch = cleaned[i..].chars().next().unwrap();
+        let Some(ch) = cleaned[i..].chars().next() else {
+            break;
+        };
         if is_lean_ident_char(ch) || ch == '«' {
             let start = i;
             let mut in_g = false;
             while i < bytes.len() {
-                let c = cleaned[i..].chars().next().unwrap();
+                let Some(c) = cleaned[i..].chars().next() else {
+                    break;
+                };
                 if in_g {
                     i += c.len_utf8();
                     if c == '»' {

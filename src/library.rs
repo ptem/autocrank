@@ -915,10 +915,15 @@ fn is_safe_public_https_url(u: &url::Url) -> bool {
     match u.host() {
         Some(url::Host::Domain(dom)) => {
             let low = dom.trim_end_matches('.').to_ascii_lowercase();
+            #[expect(
+                clippy::case_sensitive_file_extension_comparisons,
+                reason = "lowercased DNS domain suffix, not a file extension"
+            )]
+            let is_local_domain = low.ends_with(".local");
             !(low.is_empty()
                 || low == "localhost"
                 || low.ends_with(".localhost")
-                || low.ends_with(".local")
+                || is_local_domain
                 || low.ends_with(".internal")
                 || low.ends_with(".home.arpa"))
         }
@@ -2900,7 +2905,9 @@ fn strip_tex_labels(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -3226,7 +3233,10 @@ pub fn create_excerpt_with_body(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public excerpt creation helper; refactor into options struct later"
+)]
 pub fn create_excerpt_with_meta(
     root: &Path,
     source_id: &str,

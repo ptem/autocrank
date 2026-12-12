@@ -84,7 +84,12 @@ fn summarize_commit_files(files: &[String]) -> String {
     let mut library = false;
     let mut other = 0usize;
     for p in files {
-        if p.starts_with("threads/") && p.contains("/cards/") && p.ends_with(".md") {
+        if p.starts_with("threads/")
+            && p.contains("/cards/")
+            && std::path::Path::new(p)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
             cards += 1;
         } else if p.starts_with(".evidence/") {
             receipts += 1;
@@ -128,10 +133,17 @@ fn summarize_commit_files(files: &[String]) -> String {
 }
 
 fn sync_path_label(path: &str) -> (String, &'static str, Option<&'static str>) {
-    if path.starts_with("threads/") && path.ends_with(".md") {
+    if path.starts_with("threads/")
+        && std::path::Path::new(path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
         let parts: Vec<&str> = path.split('/').collect();
         if parts.len() == 4 && parts[2] == "cards" {
-            let slug = parts[3].trim_end_matches(".md");
+            let slug = std::path::Path::new(parts[3])
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(parts[3]);
             let tc = format!("{}/{slug}", parts[1]);
             let html = if let Some(href) = sync_card_href(&tc) {
                 format!(
@@ -247,7 +259,14 @@ fn render_diff_pane_lines(
 /// succeeds (keeping every topbar tab intact with `/api/version` polling disabled), and falls
 /// back cleanly to a minimal shell if `project.toml` or `thread.toml` fails to parse during a
 /// merge conflict.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "conflict-safe sync page SSR renderer; consolidate into view struct later"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
+)]
 pub fn render_sync_page(
     ws_ctx: Option<(&Workspace, &ThreadData)>,
     project_name: &str,

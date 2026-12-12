@@ -167,6 +167,10 @@ pub(crate) fn percent_encode_query(s: &str) -> String {
 
 pub fn generate_csrf_token() -> String {
     let mut buf = [0u8; 24];
+    #[expect(
+        clippy::expect_used,
+        reason = "cannot safely mint CSRF tokens if OS CSPRNG fails"
+    )]
     getrandom::fill(&mut buf).expect("OS RNG failed");
     hex::encode(buf)
 }
@@ -553,7 +557,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     router
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            Arc::clone(&state),
             security_headers_middleware,
         ))
         .with_state(state)

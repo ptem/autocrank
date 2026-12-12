@@ -1323,7 +1323,7 @@ impl StreamSummarizer {
 
         // Claude Code (`claude -p --output-format stream-json --verbose`) NDJSON schema
         if let Some(ty) = v.get("type").and_then(|t| t.as_str()) {
-            return self.summarize_claude_event(ty, &v);
+            return Self::summarize_claude_event(ty, &v);
         }
 
         Vec::new()
@@ -1521,7 +1521,7 @@ impl StreamSummarizer {
         out
     }
 
-    fn summarize_claude_event(&mut self, ty: &str, v: &serde_json::Value) -> Vec<String> {
+    fn summarize_claude_event(ty: &str, v: &serde_json::Value) -> Vec<String> {
         let mut out = Vec::new();
         match ty {
             "system" if v.get("subtype").and_then(|s| s.as_str()) == Some("init") => {
@@ -1664,6 +1664,10 @@ pub async fn invoke_driver_with_options(
 #[cfg(test)]
 static LAST_TEST_RAW_STDOUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub async fn invoke_driver_with_options_streaming(
     driver: &DriverConfig,
     prompt: &str,
@@ -2594,6 +2598,10 @@ pub async fn probe_driver_catalog(
     probe_driver_catalog_optional_ws(Some(ws_root), drivers, cooldowns).await
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub async fn probe_driver_catalog_optional_ws(
     ws_root: Option<&Path>,
     drivers: &DriversFile,
@@ -4425,7 +4433,7 @@ mod tests {
     /// Tier 2 (0 tokens): verify every flag emitted by `prepare_cli_invocation` exists in the
     /// real installed `claude --help` / `agy --help`, and verify `claude auth status --json`
     /// and `agy models` parse cleanly with autocrank's real parsers.
-    #[ignore]
+    #[ignore = "requires locally installed claude/agy CLIs; run via scripts/cli-contract-check.sh"]
     #[tokio::test]
     async fn live_cli_contract_zero_token() {
         let (want_claude, want_agy, explicit) = selected_contract_drivers();
@@ -4565,7 +4573,7 @@ mod tests {
     /// Tier 3 (opt-in ~50-100 tokens): run a minimal 1-turn canary through autocrank's real
     /// streaming driver invoker against installed `claude` / `agy`, and optionally record
     /// redacted golden cassettes into `tests/fixtures/cli-cassettes/` (`AUTOCRANK_RECORD_CASSETTES=1`).
-    #[ignore]
+    #[ignore = "opt-in live LLM canary spending ~50-100 tokens; run via scripts/cli-contract-check.sh --live"]
     #[tokio::test]
     async fn live_cli_canary_one_turn() {
         assert_eq!(

@@ -545,7 +545,9 @@ fn scan_markdown_math_spans(
             }
         }
 
-        let ch = src[i..].chars().next().unwrap();
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
         i += ch.len_utf8();
     }
 
@@ -639,7 +641,9 @@ fn protect_math_and_wikilinks(
             }
         }
 
-        let ch = src[i..].chars().next().unwrap();
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -913,6 +917,10 @@ pub fn lint_katex_math_expr(
     warnings
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 fn lint_math_slice(
     expr: &str,
     display_mode: bool,
@@ -1088,53 +1096,53 @@ fn lint_math_slice(
                 }
                 continue;
             }
-            if bytes[j] == b'\\' {
-                if let Some((arg_cs, mut after_arg_cs)) = parse_math_cs(expr, j) {
-                    if arg_cs == "\\sqrt" {
-                        let k = skip_ascii_ws(bytes, after_arg_cs);
-                        if k < n
-                            && bytes[k] == b'['
-                            && let Some(be) = find_balanced_brackets_in_math(expr, k)
-                        {
-                            after_arg_cs = be;
-                        }
+            if bytes[j] == b'\\'
+                && let Some((arg_cs, mut after_arg_cs)) = parse_math_cs(expr, j)
+            {
+                if arg_cs == "\\sqrt" {
+                    let k = skip_ascii_ws(bytes, after_arg_cs);
+                    if k < n
+                        && bytes[k] == b'['
+                        && let Some(be) = find_balanced_brackets_in_math(expr, k)
+                    {
+                        after_arg_cs = be;
                     }
-                    if is_single_braced_arg_math_cmd(arg_cs) {
+                }
+                if is_single_braced_arg_math_cmd(arg_cs) {
+                    let k = skip_ascii_ws(bytes, after_arg_cs);
+                    if k < n
+                        && bytes[k] == b'{'
+                        && let Some(ge) = find_balanced_braces_in_math(expr, k)
+                    {
+                        if !is_text_mode_command(arg_cs) {
+                            lint_math_slice(
+                                &expr[k + 1..ge - 1],
+                                display_mode,
+                                line_at(k),
+                                warnings,
+                            );
+                        }
+                        after_arg_cs = ge;
+                    }
+                } else if is_two_braced_arg_math_cmd(arg_cs) {
+                    for _ in 0..2 {
                         let k = skip_ascii_ws(bytes, after_arg_cs);
                         if k < n
                             && bytes[k] == b'{'
                             && let Some(ge) = find_balanced_braces_in_math(expr, k)
                         {
-                            if !is_text_mode_command(arg_cs) {
-                                lint_math_slice(
-                                    &expr[k + 1..ge - 1],
-                                    display_mode,
-                                    line_at(k),
-                                    warnings,
-                                );
-                            }
+                            lint_math_slice(
+                                &expr[k + 1..ge - 1],
+                                display_mode,
+                                line_at(k),
+                                warnings,
+                            );
                             after_arg_cs = ge;
                         }
-                    } else if is_two_braced_arg_math_cmd(arg_cs) {
-                        for _ in 0..2 {
-                            let k = skip_ascii_ws(bytes, after_arg_cs);
-                            if k < n
-                                && bytes[k] == b'{'
-                                && let Some(ge) = find_balanced_braces_in_math(expr, k)
-                            {
-                                lint_math_slice(
-                                    &expr[k + 1..ge - 1],
-                                    display_mode,
-                                    line_at(k),
-                                    warnings,
-                                );
-                                after_arg_cs = ge;
-                            }
-                        }
                     }
-                    i = after_arg_cs;
-                    continue;
                 }
+                i = after_arg_cs;
+                continue;
             }
             // Single non-whitespace character argument (e.g. `a^2`, `x_i`)
             let ch_len = expr[j..].chars().next().map_or(1, char::len_utf8);
@@ -1435,13 +1443,14 @@ fn lint_nested_math_in_text(text: &str, base_line: usize, warnings: &mut Vec<Kat
     let n = bytes.len();
     let mut i = 0usize;
     while i < n {
-        if bytes[i] == b'$' && !is_escaped_backslash_parity(bytes, i) {
-            if let Some(close) = find_auto_render_close(text, i + 1, "$", false) {
-                let inner_line = base_line + bytes[..i].iter().filter(|&&b| b == b'\n').count();
-                lint_math_slice(&text[i + 1..close], false, inner_line, warnings);
-                i = close + 1;
-                continue;
-            }
+        if bytes[i] == b'$'
+            && !is_escaped_backslash_parity(bytes, i)
+            && let Some(close) = find_auto_render_close(text, i + 1, "$", false)
+        {
+            let inner_line = base_line + bytes[..i].iter().filter(|&&b| b == b'\n').count();
+            lint_math_slice(&text[i + 1..close], false, inner_line, warnings);
+            i = close + 1;
+            continue;
         }
         let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;

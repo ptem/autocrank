@@ -43,7 +43,7 @@ Then activate the project's isolated shell:
 
 ### From source (Cargo)
 
-Requires Rust 1.87+ (2024 edition) via [rustup.rs](https://rustup.rs):
+Requires Rust 1.88+ (2024 edition) via [rustup.rs](https://rustup.rs):
 
 ```bash
 cargo install --git https://github.com/ptem/autocrank --locked

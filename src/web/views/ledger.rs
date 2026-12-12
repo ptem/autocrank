@@ -228,6 +228,10 @@ fn render_initial_row(it: &ConvItemPayload, is_selected: bool) -> String {
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
+)]
 pub fn render_ledger_page(
     ws: &Workspace,
     td: &ThreadData,
@@ -473,7 +477,10 @@ pub fn render_ledger_page(
                 "muted"
             };
             let ref_html = if let Some(ref p) = s.path {
-                if p.ends_with(".pdf") {
+                if std::path::Path::new(p)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                {
                     format!(
                         r#"{} &middot; <a href="/t/{slug}/pdf/{p}" target="_blank">Open PDF</a>"#,
                         escape_html(&s.ref_note),

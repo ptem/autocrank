@@ -1162,7 +1162,7 @@ pub async fn run_referee_handler(
         let eff_settings = crate::settings::load_effective_settings(&ws);
         let eff_level = effort_bg.unwrap_or(eff_settings.default_referee_effort);
         let (ref_tx, mut ref_rx) = tokio::sync::broadcast::channel::<String>(256);
-        let state_stream = state_bg.clone();
+        let state_stream = Arc::clone(&state_bg);
         let jid_stream = jid_bg.clone();
         let stream_pump = tokio::spawn(async move {
             loop {
@@ -1428,7 +1428,7 @@ pub async fn run_fidelity_handler(
         let eff_settings = crate::settings::load_effective_settings(&ws);
         let eff_level = effort_bg.unwrap_or(eff_settings.default_referee_effort);
         let (fid_tx, mut fid_rx) = tokio::sync::broadcast::channel::<String>(256);
-        let state_stream = state_bg.clone();
+        let state_stream = Arc::clone(&state_bg);
         let jid_stream = jid_bg.clone();
         let stream_pump = tokio::spawn(async move {
             loop {

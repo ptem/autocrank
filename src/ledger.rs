@@ -52,7 +52,10 @@ pub struct RunLedgerEntry {
     pub policy_flags: Vec<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ledger entry builder; consolidate into params struct in P2-12"
+)]
 pub fn build_ledger_entry(
     task_type: &str,
     role: &str,

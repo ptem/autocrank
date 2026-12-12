@@ -25,7 +25,14 @@ pub struct ClaimPanes {
 
 /// Renders only the inner HTML for `#wb-center` and `#wb-right` so full SSR and
 /// in-place partial card swaps share one single rendering path.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "workbench SSR pane renderer; consolidate into view context struct in P2-21"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; split into pane builders and assets/js in P2-21"
+)]
 pub fn render_claim_panes(
     ws: &Workspace,
     td: &ThreadData,
@@ -135,7 +142,12 @@ pub fn render_claim_panes(
         })
     });
     let tex_source: Option<String> = pf_phys
-        .filter(|pf| pf.ends_with(".tex") || pf.ends_with(".typ"))
+        .filter(|pf| {
+            std::path::Path::new(pf)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("typ"))
+        })
         .map(|s| s.to_string());
 
     let pdf_drawer = if let Some(ref prel) = pdf_rel {
@@ -3129,7 +3141,10 @@ pub fn render_claim_panes(
 }
 
 /// Full 16:9 three-column card workbench (direct actions in right rail, workspace-wide Merkle DAG).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "workbench SSR page renderer; consolidate into view context struct in P2-21"
+)]
 pub fn render_claim_workbench(
     ws: &Workspace,
     td: &ThreadData,

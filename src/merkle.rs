@@ -750,6 +750,10 @@ fn flagged_reason_and_tone(
     ("source caveat", BadgeTone::Warning)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 fn derive_card(
     ws: &Workspace,
     key: &CardKey,
@@ -843,21 +847,21 @@ fn derive_card(
     }
 
     // Check missing files, broken `#label` fragments, or references
-    if let Some(ref pf) = claim.frontmatter.proof_file {
-        if let Err(err) = crate::proof_file::resolve_proof_file(&thread.dir, pf) {
-            let msg = err.to_string();
-            diagnostics.push(msg.clone());
-            push_taint_entry(
-                &mut taint_entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    message: msg,
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: None,
-                },
-            );
-        }
+    if let Some(ref pf) = claim.frontmatter.proof_file
+        && let Err(err) = crate::proof_file::resolve_proof_file(&thread.dir, pf)
+    {
+        let msg = err.to_string();
+        diagnostics.push(msg.clone());
+        push_taint_entry(
+            &mut taint_entries,
+            TaintEntry {
+                category: TaintCategory::Structural,
+                message: msg,
+                direct: true,
+                origin: None,
+                excerpt_ref: None,
+            },
+        );
     }
     for cid in &claim.frontmatter.conventions {
         if ws.resolve_convention(&key.thread, cid).is_none() {
@@ -1698,6 +1702,10 @@ pub fn compute_effective_priorities(
 /// Cone-aware variant of `compute_next_frontier`. When `target` is `Some`, restricts the frontier
 /// to `collect_upstream_cone(ws, target)` across threads (ignoring `thread_filter` so cross-thread
 /// upstream blockers are never hidden) and ranks ties by in-cone downstream count.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub fn compute_next_frontier_for(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,

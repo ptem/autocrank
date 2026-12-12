@@ -1082,7 +1082,7 @@ pub async fn commit_workspace_changes_for_swarm(
         );
     }
 
-    let (hard_errs, _) = crate::sync::check_structural_gate(ws_root, &BTreeSet::new(), false)?;
+    let (hard_errs, _) = crate::sync::check_structural_gate(ws_root, &BTreeSet::new(), false);
     if !hard_errs.is_empty() {
         bail!(
             "Cannot commit due to workspace structural error(s):\n  - {}",
@@ -1450,6 +1450,10 @@ impl SwarmManager {
 
     /// Launch a single bounded frontier swarm wave. Returns the initial snapshot immediately
     /// while cards run asynchronously in isolated git worktrees.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy monolith; split incrementally"
+    )]
     pub async fn start_wave(
         self: &Arc<Self>,
         ws_root: PathBuf,
@@ -2113,7 +2117,10 @@ impl SwarmManager {
         Ok(initial_snap)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fidelity dispatch helper; consolidate override args later"
+    )]
     pub async fn check_card_fidelity(
         self: &Arc<Self>,
         ws_root: &Path,
@@ -2747,6 +2754,10 @@ pub async fn land_branch_into_workspace(
     land_branch_into_workspace_with_options(ws_root, branch, worktree, false).await
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub async fn land_branch_into_workspace_with_options(
     ws_root: &Path,
     branch: &str,
@@ -4072,7 +4083,7 @@ EOF
         let snap = mgr
             .start_wave(
                 root.to_path_buf(),
-                sync_lock.clone(),
+                Arc::clone(&sync_lock),
                 SwarmConfig {
                     targets: vec![SwarmTarget {
                         thread: "t1".into(),
@@ -4326,7 +4337,7 @@ EOF
             concurrency: 1,
             auto_land: true,
         };
-        mgr.start_wave(root.to_path_buf(), lock.clone(), cfg.clone())
+        mgr.start_wave(root.to_path_buf(), Arc::clone(&lock), cfg.clone())
             .await
             .unwrap();
         for _ in 0..100 {

@@ -27,7 +27,9 @@ pub fn validate_lean_ident(raw: &str, field: &str) -> Result<()> {
             bail!("invalid Lean {field} `{raw}`: empty identifier segment");
         }
         let mut chars = seg.chars();
-        let first = chars.next().unwrap();
+        let Some(first) = chars.next() else {
+            bail!("invalid Lean {field} `{raw}`: empty identifier segment");
+        };
         if !(first.is_ascii_alphabetic() || first == '_') {
             bail!("invalid Lean {field} `{raw}`: segment `{seg}` must start with a letter or `_`");
         }

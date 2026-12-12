@@ -577,7 +577,12 @@ fn is_card_path(rel: &Path) -> bool {
             _ => None,
         })
         .collect();
-    comps.len() == 4 && comps[0] == "threads" && comps[2] == "cards" && comps[3].ends_with(".md")
+    comps.len() == 4
+        && comps[0] == "threads"
+        && comps[2] == "cards"
+        && Path::new(comps[3])
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
 /// Simulate applying a Claude `Write` / `Edit` / `MultiEdit` payload onto `existing_disk`
@@ -1767,6 +1772,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy integration test; split incrementally"
+    )]
     fn hooks_block_evidence_edits_and_surface_check_errors() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "hook-demo", "main", VerificationMode::Hybrid).unwrap();

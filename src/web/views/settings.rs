@@ -70,7 +70,10 @@ fn radio_opt(name: &str, value: &str, label: &str, checked: bool) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
+)]
 pub fn render_settings_page(
     ws: &Workspace,
     td: &ThreadData,

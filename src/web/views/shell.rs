@@ -775,6 +775,10 @@ const SOFT_NAV_SCRIPT: &str = r##"
     })();
 "##;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
+)]
 pub fn page_shell(
     ws: &Workspace,
     active_thread: &ThreadData,
@@ -2208,7 +2212,14 @@ pub fn page_shell(
 }
 
 /// Shared left rail: filterable claims list + notes/scratch list, always visible in 16:9 Workbench.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "left-rail SSR renderer; consolidate into view context struct later"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; split incrementally"
+)]
 pub(super) fn render_left_rail(
     ws: &Workspace,
     td: &ThreadData,

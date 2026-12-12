@@ -253,30 +253,40 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
     let norm = norm.trim_start_matches("./");
     let parts: Vec<&str> = norm.split('/').collect();
     let file_name = parts.last().copied().unwrap_or("");
+    let file_name_lower = file_name.to_ascii_lowercase();
+    let ext_lower = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
 
     // 1. Hard blocklist (secrets, local caches, machine configs, build artifacts)
     if norm.starts_with(".autocrank/")
         || norm.starts_with(".ledger/")
-        || file_name == ".env"
-        || file_name.starts_with(".env.")
-        || file_name == "drivers.toml"
-        || file_name == ".DS_Store"
-        || file_name == "Thumbs.db"
-        || file_name == "result"
-        || file_name.starts_with("result-")
-        || file_name.ends_with(".key")
-        || file_name.ends_with(".pem")
-        || file_name.ends_with(".p12")
-        || file_name.ends_with(".tmp")
-        || file_name.ends_with(".pyc")
-        || file_name.ends_with(".aux")
-        || file_name.ends_with(".log")
-        || file_name.ends_with(".fls")
-        || file_name.ends_with(".fdb_latexmk")
-        || file_name.ends_with(".synctex.gz")
-        || file_name.ends_with(".toc")
-        || file_name.ends_with(".bbl")
-        || file_name.ends_with(".blg")
+        || file_name_lower == ".env"
+        || file_name_lower.starts_with(".env.")
+        || file_name_lower == "drivers.toml"
+        || file_name_lower == ".ds_store"
+        || file_name_lower == "thumbs.db"
+        || file_name_lower == "result"
+        || file_name_lower.starts_with("result-")
+        || file_name_lower.ends_with(".synctex.gz")
+        || matches!(
+            ext_lower.as_deref(),
+            Some(
+                "key"
+                    | "pem"
+                    | "p12"
+                    | "tmp"
+                    | "pyc"
+                    | "aux"
+                    | "log"
+                    | "fls"
+                    | "fdb_latexmk"
+                    | "toc"
+                    | "bbl"
+                    | "blg"
+            )
+        )
     {
         return Err("blocked local/secret/build file".into());
     }
@@ -1170,8 +1180,16 @@ pub(crate) fn generate_math_commit_message(
     for p in changes.stage_add.iter().chain(changes.stage_rm.iter()) {
         if let Some(rest) = p.strip_prefix("threads/") {
             let parts: Vec<&str> = rest.split('/').collect();
-            if parts.len() >= 3 && parts[1] == "cards" && parts[2].ends_with(".md") {
-                let cid = parts[2].trim_end_matches(".md");
+            if parts.len() >= 3
+                && parts[1] == "cards"
+                && Path::new(parts[2])
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                let cid = Path::new(parts[2])
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(parts[2]);
                 cards.insert(format!("{}/{cid}", parts[0]));
             } else if parts.len() == 2 && parts[1] == "conventions.toml" {
                 convs += 1;
@@ -1191,7 +1209,11 @@ pub(crate) fn generate_math_commit_message(
             || p.starts_with("library/transcripts/")
         {
             sources += 1;
-        } else if p.starts_with(".evidence/") && p.ends_with(".json") {
+        } else if p.starts_with(".evidence/")
+            && Path::new(p)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
             check_receipts += 1;
         }
     }
@@ -1334,7 +1356,7 @@ pub(crate) fn check_structural_gate(
     root: &Path,
     remote_broken_locks: &BTreeSet<String>,
     allow_broken_lock: bool,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> (Vec<String>, Vec<String>) {
     let mut hard_errors = Vec::new();
     for cf in scan_workspace_conflict_markers(root) {
         hard_errors.push(format!("{cf}: unresolved Git conflict markers (`<<<<<<<`)"));
@@ -1343,7 +1365,7 @@ pub(crate) fn check_structural_gate(
         Ok(w) => w,
         Err(e) => {
             hard_errors.push(format!("workspace parse failed: {e:#}"));
-            return Ok((hard_errors, Vec::new()));
+            return (hard_errors, Vec::new());
         }
     };
     let eval = evaluate_workspace(&ws);
@@ -1380,7 +1402,7 @@ pub(crate) fn check_structural_gate(
             ));
         }
     }
-    Ok((hard_errors, local_broken_locks))
+    (hard_errors, local_broken_locks)
 }
 
 /// Determine which cards on a remote ref ALREADY had a broken statement lock by comparing
@@ -1401,7 +1423,12 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
             continue;
         };
         let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() != 2 || !parts[1].ends_with(".json") || parts[1].starts_with("manuscript-") {
+        if parts.len() != 2
+            || !Path::new(parts[1])
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            || parts[1].starts_with("manuscript-")
+        {
             continue;
         }
         let thread = parts[0];
@@ -1849,7 +1876,11 @@ fn extract_card_hashes_for_evidence(
         return (None, None, BTreeMap::new(), None);
     };
     let parts: Vec<&str> = rest.split('/').collect();
-    if parts.len() != 2 || !parts[1].ends_with(".json") {
+    if parts.len() != 2
+        || !Path::new(parts[1])
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
         return (None, None, BTreeMap::new(), None);
     }
     let thread = parts[0];
@@ -1949,6 +1980,10 @@ async fn verify_git_prereqs(root: &Path) -> Result<(String, String)> {
 /// Execute `autocrank sync`: safe fetch-first, allowlist auto-commit, structured 3-way TOML/evidence
 /// merging, structural gate with scoped `--allow-broken-lock`, push (with 1 race retry), read-only
 /// source hydration, and a mathematician's changelog.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
     let (branch, _) = verify_git_prereqs(root).await?;
     let mut auto_resolved: Vec<String> = Vec::new();
@@ -2028,7 +2063,11 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
                         still_conflicted.push(sc.clone());
                         continue;
                     }
-                    if sc.path.ends_with(".toml") && toml::from_str::<toml::Value>(&txt).is_err() {
+                    if Path::new(&sc.path)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                        && toml::from_str::<toml::Value>(&txt).is_err()
+                    {
                         still_conflicted.push(SyncConflict {
                             path: sc.path.clone(),
                             reason: "edited TOML still fails to parse cleanly".into(),
@@ -2131,7 +2170,7 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
         let allow_override =
             opts.allow_broken_lock || saved.as_ref().is_some_and(|s| s.allow_broken_lock);
         let (hard_errs, override_cards) =
-            check_structural_gate(root, &remote_broken, allow_override)?;
+            check_structural_gate(root, &remote_broken, allow_override);
         if !hard_errs.is_empty() {
             bail!(
                 "resolved files still have structural errors:\n  - {}",
@@ -2208,7 +2247,7 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
 
     // 2c. Preflight structural check on current working tree BEFORE auto-committing.
     let (hard_errs, local_broken_override_cards) =
-        check_structural_gate(root, &remote_broken, opts.allow_broken_lock)?;
+        check_structural_gate(root, &remote_broken, opts.allow_broken_lock);
     if !hard_errs.is_empty() {
         bail!(
             "cannot sync due to structural workspace error(s):\n  - {}",
@@ -2313,7 +2352,7 @@ pub async fn run_sync(root: &Path, opts: &SyncOptions) -> Result<SyncOutcome> {
             if created_merge_head && root.join(".git/MERGE_HEAD").is_file() {
                 // Full post-merge structural check BEFORE finalizing the merge commit!
                 let (post_errs, post_override_cards) =
-                    check_structural_gate(root, &remote_broken, opts.allow_broken_lock)?;
+                    check_structural_gate(root, &remote_broken, opts.allow_broken_lock);
                 if !post_errs.is_empty() {
                     // Leave MERGE_HEAD paused cleanly with actionable state so the user can fix or --abort.
                     let synth_conflicts: Vec<SyncConflict> = post_errs
@@ -3273,5 +3312,25 @@ mod tests {
                 "expected clean sync after resolving stage-0 conflict, got {third:?}"
             );
         });
+    }
+
+    #[test]
+    fn secret_blocklist_is_case_insensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in [
+            "threads/main/notes/SECRET.KEY",
+            "threads/main/notes/CERT.PEM",
+            "threads/main/notes/KEYSTORE.P12",
+            "threads/main/notes/.ENV",
+            "threads/main/notes/.ENV.LOCAL",
+            "DRIVERS.TOML",
+            "threads/main/notes/BUILD.LOG",
+        ] {
+            assert!(
+                check_stageable_path(root, rel, true).is_err(),
+                "expected {rel} to be blocked regardless of case"
+            );
+        }
     }
 }

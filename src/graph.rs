@@ -617,6 +617,10 @@ fn bezier_path(from: &GraphNode, to: &GraphNode, is_cycle: bool) -> String {
 
 /// Build a deterministic, crossing-minimized layered topological DAG layout for the Crank Board.
 /// Pure Rust, zero external JS layout dependencies; identical layout in live server & static exports.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub fn build_dag_layout(
     ws: &Workspace,
     ws_eval: &WorkspaceEvaluation,

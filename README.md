@@ -48,7 +48,7 @@ direnv allow          # or: nix develop
 autocrank serve
 ```
 
-To build from source instead (requires Rust 1.87+), run `cargo install --git https://github.com/ptem/autocrank --locked`. Run `autocrank doctor` (or `autocrank doctor --probe` to check live CLI auth and models) anytime to see OS-specific install commands for optional PDF, Python, Sage, PARI/GP, or Lean 4 tools.
+To build from source instead (requires Rust 1.88+), run `cargo install --git https://github.com/ptem/autocrank --locked`. Run `autocrank doctor` (or `autocrank doctor --probe` to check live CLI auth and models) anytime to see OS-specific install commands for optional PDF, Python, Sage, PARI/GP, or Lean 4 tools.
 
 Open `http://127.0.0.1:8765`, pull in a paper or create a card, and work by hand, with a web chatbot, or with a coding agent:
 

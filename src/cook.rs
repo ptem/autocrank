@@ -125,6 +125,10 @@ pub async fn detect_card_integrity_drift(
 
 /// Inspect a git range (`base_ref..target_ref`) inside `repo_dir` for security-sensitive drift on
 /// `(thread, claim)` without requiring a checked-out worktree.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub async fn detect_card_integrity_drift_between(
     repo_dir: &Path,
     base_ref: &str,
@@ -398,7 +402,14 @@ pub async fn detect_card_integrity_drift_between(
                         "New helper/script `{primary}` was added alongside pre-existing checks"
                     ));
                 }
-            } else if !is_added && (path1.ends_with(".lean") || primary.ends_with(".lean")) {
+            } else if !is_added
+                && (Path::new(path1)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
+                    || Path::new(primary)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lean")))
+            {
                 reasons.push(format!(
                     "Pre-existing shared Lean file `{path1}` was modified or removed"
                 ));
@@ -725,7 +736,10 @@ async fn verify_no_evidence_tampering(worktree: &Path, before_sha: &str) -> Resu
 async fn verify_no_excerpt_self_verification(worktree: &Path, before_sha: &str) -> Result<()> {
     let touched = touched_paths_under(worktree, before_sha, "library/excerpts").await;
     for rel in touched {
-        if !rel.ends_with(".md") {
+        if !Path::new(&rel)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
             continue;
         }
         let abs = worktree.join(&rel);
@@ -802,7 +816,11 @@ async fn verify_no_excerpt_self_verification(worktree: &Path, before_sha: &str) 
 async fn verify_no_role_or_provenance_tampering(worktree: &Path, before_sha: &str) -> Result<()> {
     let touched_cards = touched_paths_under(worktree, before_sha, "threads").await;
     for rel in touched_cards {
-        if !rel.contains("/cards/") || !rel.ends_with(".md") {
+        if !rel.contains("/cards/")
+            || !Path::new(&rel)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
             continue;
         }
         let Ok(old_raw) =
@@ -1032,7 +1050,10 @@ async fn list_porcelain_paths(worktree: &Path) -> Vec<String> {
 /// remain unstaged on disk, while out-of-scope tracked/staged edits (including renames from
 /// out-of-scope paths) are unstaged and reverted to `HEAD` so they neither enter the commit
 /// nor poison subsequent `Workspace::load` / Merkle / blind-referee steps.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cook helper; consolidate into options struct during cook refactor"
+)]
 async fn stage_and_commit_worker_changes(
     wt_dir: &Path,
     thread: &str,
@@ -1297,6 +1318,10 @@ fn notify_phase(cb: &Option<CookPhaseCallback>, phase: CookPhase, step: usize, m
 }
 
 /// Like `run_cook`, with optional custom branch name, structured phase callbacks, and cancellation.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub async fn run_cook_with_hooks(
     ws_root: &Path,
     opts: CookOptions,
@@ -2809,7 +2834,9 @@ pub async fn detect_unauthorized_evidence_tampering(
             continue;
         }
         if let Some(rest) = rel.strip_prefix(".evidence/_excerpts/")
-            && rest.ends_with(".json")
+            && Path::new(rest)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
             let base_raw = run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])
                 .await
@@ -2850,7 +2877,9 @@ pub async fn detect_unauthorized_evidence_tampering(
         }
         if let Some(rest) = rel.strip_prefix(".evidence/")
             && !rest.starts_with('_')
-            && rest.ends_with(".json")
+            && Path::new(rest)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
             let base_ev: EvidenceFile =
                 run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])

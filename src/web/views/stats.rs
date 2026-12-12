@@ -61,6 +61,10 @@ fn safe_script_json(raw: &str) -> String {
     raw.replace("</", "<\\/")
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; split incrementally"
+)]
 fn render_advanced_sections(
     ws_stats: &WorkspaceProgressStats,
     advanced: &AdvancedLedgerStats,
@@ -450,6 +454,10 @@ fn render_advanced_sections(
     html
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; split incrementally"
+)]
 pub fn render_stats_page(
     ws: &Workspace,
     td: &ThreadData,

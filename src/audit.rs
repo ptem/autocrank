@@ -925,6 +925,10 @@ fn compute_math_merkle_root(
 
 /// Build the complete deterministic hand-off audit report for either the whole workspace or a
 /// single validated thread slug.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub fn build_audit_report(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,

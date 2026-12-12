@@ -675,7 +675,9 @@ pub fn clean_tex_text(raw: &str) -> String {
                         if braced && k < chars.len() && chars[k] == '}' {
                             k += 1;
                         }
-                        if let Some(ch) = apply_tex_accent(cmd.chars().next().unwrap(), base) {
+                        if let Some(accent) = cmd.chars().next()
+                            && let Some(ch) = apply_tex_accent(accent, base)
+                        {
                             out.push(ch);
                             i = k;
                             continue;

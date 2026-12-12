@@ -8,7 +8,14 @@ use crate::merkle::{WorkspaceEvaluation, sha256_file};
 use crate::workspace::{ThreadData, Workspace};
 
 /// Note / Scratch editor inside the exact same 16:9 left-rail shell.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "notes workbench SSR renderer; consolidate into view context struct later"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
+)]
 pub fn render_notes_workbench(
     ws: &Workspace,
     td: &ThreadData,
@@ -208,9 +215,12 @@ pub fn render_notes_workbench(
         )
     };
 
-    let manuscript_block = if let Some(note) =
-        active_note.filter(|n| n.is_tex || n.slug.ends_with(".typ"))
-    {
+    let manuscript_block = if let Some(note) = active_note.filter(|n| {
+        n.is_tex
+            || std::path::Path::new(&n.slug)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
+    }) {
         let rel_path = format!("notes/{}", note.slug);
         let cur_hash = sha256_file(&td.dir.join(&rel_path)).unwrap_or_default();
         let pre = run_manuscript_prechecks_in_thread(&note.raw_text, Some(td));

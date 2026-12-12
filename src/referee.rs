@@ -717,6 +717,10 @@ fn push_anchored_bullet(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 fn compose_prompt_with_corpus(
     ws: &Workspace,
     thread_slug: &str,
@@ -1847,7 +1851,10 @@ fn merge_retry_invocation(base: &mut DriverInvocation, retry: DriverInvocation) 
 /// `cancel_rx`, managing `step_timeout` internally so a timed-out `quote_retry` never discards
 /// an already-parsed Call #1 verdict, and sharing a strict 1-retry budget between `parse_retry`
 /// and `quote_retry` (both executed at `EffortLevel::Low`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "referee retry orchestration helper; consolidate into params struct in P2-09"
+)]
 pub async fn invoke_referee_with_retry_streaming(
     driver: &DriverConfig,
     prompt: &str,

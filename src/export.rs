@@ -289,7 +289,9 @@ fn copy_thread_pdfs(
 
     for src in td.sources.sources.values() {
         if let Some(ref rel) = src.path
-            && rel.ends_with(".pdf")
+            && Path::new(rel)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
             && copied.insert(rel.clone())
             && let Ok(src_path) = safe_join(&td.dir, rel)
             && src_path.is_file()
@@ -403,7 +405,9 @@ pub fn rewrite_html_links(html: &str, depth: usize) -> String {
             }
         }
 
-        let ch = step1[i..].chars().next().unwrap();
+        let Some(ch) = step1[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

@@ -464,7 +464,14 @@ fn render_library_tree(
 
 /// Renders only the main Library pane slots (`#lib-head-slot`, `#lib-left-slot`, `#lib-tree-groups`,
 /// and PDF metadata) so initial SSR and `X-Autocrank-Partial: 1` swaps share one single rendering path.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "library SSR partial renderer; consolidate into view context struct later"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; split incrementally"
+)]
 pub fn render_library_partial(
     ws: &Workspace,
     active_thread: &ThreadData,
@@ -1151,7 +1158,14 @@ pub fn render_library_partial(
 }
 
 /// Full-bleed 16:9 Library & Side-by-Side Excerpt Verifier.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "library SSR page renderer; consolidate into view context struct later"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
+)]
 pub fn render_library_page(
     ws: &Workspace,
     active_thread: &ThreadData,

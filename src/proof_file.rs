@@ -306,16 +306,18 @@ pub fn resolve_proof_file_from_text(
         });
     };
 
-    let lower = path_str.to_ascii_lowercase();
-    if lower.ends_with(".tex") {
-        extract_tex_fragment(path_str, file_path, content, frag, thread_dir)
-    } else if lower.ends_with(".typ") {
-        extract_typst_fragment(path_str, file_path, content, frag)
-    } else {
-        Err(ProofFileError::UnsupportedFragmentFormat {
+    match Path::new(path_str)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("tex") => extract_tex_fragment(path_str, file_path, content, frag, thread_dir),
+        Some("typ") => extract_typst_fragment(path_str, file_path, content, frag),
+        _ => Err(ProofFileError::UnsupportedFragmentFormat {
             path: path_str.to_string(),
             label: frag.to_string(),
-        })
+        }),
     }
 }
 
@@ -433,24 +435,25 @@ pub(crate) fn mask_tex_comments(src: &str) -> String {
                     while j < len && matches!(bytes[j], b' ' | b'\t') {
                         j += 1;
                     }
-                    if j < len && bytes[j] == b'{' {
-                        if let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}') {
-                            let env = src[j + 1..close_excl - 1].trim();
-                            if matches!(env, "verbatim" | "verbatim*" | "comment" | "lstlisting") {
-                                let end_pat = format!("\\end{{{env}}}");
-                                let body_start = close_excl;
-                                let body_end = src[body_start..]
-                                    .find(&end_pat)
-                                    .map(|rel| body_start + rel)
-                                    .unwrap_or(len);
-                                for b in &mut out[body_start..body_end] {
-                                    if *b != b'\n' {
-                                        *b = b' ';
-                                    }
+                    if j < len
+                        && bytes[j] == b'{'
+                        && let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}')
+                    {
+                        let env = src[j + 1..close_excl - 1].trim();
+                        if matches!(env, "verbatim" | "verbatim*" | "comment" | "lstlisting") {
+                            let end_pat = format!("\\end{{{env}}}");
+                            let body_start = close_excl;
+                            let body_end = src[body_start..]
+                                .find(&end_pat)
+                                .map(|rel| body_start + rel)
+                                .unwrap_or(len);
+                            for b in &mut out[body_start..body_end] {
+                                if *b != b'\n' {
+                                    *b = b' ';
                                 }
-                                i = (body_end + end_pat.len()).min(len);
-                                continue;
                             }
+                            i = (body_end + end_pat.len()).min(len);
+                            continue;
                         }
                     }
                 }
@@ -459,6 +462,10 @@ pub(crate) fn mask_tex_comments(src: &str) -> String {
         i += 1;
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "only ASCII comment bytes are replaced with ASCII spaces"
+    )]
     String::from_utf8(out).expect("mask_tex_comments preserves valid UTF-8")
 }
 
@@ -536,30 +543,31 @@ fn collect_tex_envs(masked: &str) -> Vec<TexEnvSpan> {
     let mut spans: Vec<TexEnvSpan> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && !is_escaped_by_backslashes(bytes, i) {
-            if let Some((cs, after_cs)) = parse_tex_cs(masked, i) {
-                if cs == "\\begin" || cs == "\\end" {
-                    let j = skip_ws(bytes, after_cs);
-                    if let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}') {
-                        let name = masked[j + 1..close_excl - 1].trim().to_string();
-                        if cs == "\\begin" {
-                            stack.push((name, i, close_excl));
-                        } else if let Some(pos) = stack.iter().rposition(|(n, _, _)| n == &name) {
-                            let (env_name, start, inner_start) = stack.remove(pos);
-                            spans.push(TexEnvSpan {
-                                name: env_name,
-                                start,
-                                inner_start,
-                                end: close_excl,
-                            });
-                        }
-                        i = close_excl;
-                        continue;
+        if bytes[i] == b'\\'
+            && !is_escaped_by_backslashes(bytes, i)
+            && let Some((cs, after_cs)) = parse_tex_cs(masked, i)
+        {
+            if cs == "\\begin" || cs == "\\end" {
+                let j = skip_ws(bytes, after_cs);
+                if let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}') {
+                    let name = masked[j + 1..close_excl - 1].trim().to_string();
+                    if cs == "\\begin" {
+                        stack.push((name, i, close_excl));
+                    } else if let Some(pos) = stack.iter().rposition(|(n, _, _)| n == &name) {
+                        let (env_name, start, inner_start) = stack.remove(pos);
+                        spans.push(TexEnvSpan {
+                            name: env_name,
+                            start,
+                            inner_start,
+                            end: close_excl,
+                        });
                     }
+                    i = close_excl;
+                    continue;
                 }
-                i = after_cs;
-                continue;
             }
+            i = after_cs;
+            continue;
         }
         i += 1;
     }
@@ -592,31 +600,33 @@ fn collect_tex_sections(masked: &str) -> Vec<TexSectionHeading> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && !is_escaped_by_backslashes(bytes, i) {
-            if let Some((cs, mut j)) = parse_tex_cs(masked, i) {
-                if let Some(level) = tex_section_level(cs) {
-                    j = skip_ws(bytes, j);
-                    if j < bytes.len() && bytes[j] == b'*' {
-                        j = skip_ws(bytes, j + 1);
-                    }
-                    if j < bytes.len() && bytes[j] == b'[' {
-                        if let Some((_, opt_end)) = parse_balanced_group(bytes, j, b'[', b']') {
-                            j = skip_ws(bytes, opt_end);
-                        }
-                    }
-                    if let Some((_, title_end)) = parse_balanced_group(bytes, j, b'{', b'}') {
-                        out.push(TexSectionHeading {
-                            level,
-                            start: i,
-                            end: title_end,
-                        });
-                        i = title_end;
-                        continue;
-                    }
+        if bytes[i] == b'\\'
+            && !is_escaped_by_backslashes(bytes, i)
+            && let Some((cs, mut j)) = parse_tex_cs(masked, i)
+        {
+            if let Some(level) = tex_section_level(cs) {
+                j = skip_ws(bytes, j);
+                if j < bytes.len() && bytes[j] == b'*' {
+                    j = skip_ws(bytes, j + 1);
                 }
-                i = j;
-                continue;
+                if j < bytes.len()
+                    && bytes[j] == b'['
+                    && let Some((_, opt_end)) = parse_balanced_group(bytes, j, b'[', b']')
+                {
+                    j = skip_ws(bytes, opt_end);
+                }
+                if let Some((_, title_end)) = parse_balanced_group(bytes, j, b'{', b'}') {
+                    out.push(TexSectionHeading {
+                        level,
+                        start: i,
+                        end: title_end,
+                    });
+                    i = title_end;
+                    continue;
+                }
             }
+            i = j;
+            continue;
         }
         i += 1;
     }
@@ -628,22 +638,23 @@ fn find_tex_labels(masked: &str, target_label: &str) -> Vec<(usize, usize)> {
     let mut matches = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && !is_escaped_by_backslashes(bytes, i) {
-            if let Some((cs, after_cs)) = parse_tex_cs(masked, i) {
-                if cs == "\\label" {
-                    let j = skip_ws(bytes, after_cs);
-                    if let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}') {
-                        let lbl = masked[j + 1..close_excl - 1].trim();
-                        if lbl == target_label {
-                            matches.push((i, close_excl));
-                        }
-                        i = close_excl;
-                        continue;
+        if bytes[i] == b'\\'
+            && !is_escaped_by_backslashes(bytes, i)
+            && let Some((cs, after_cs)) = parse_tex_cs(masked, i)
+        {
+            if cs == "\\label" {
+                let j = skip_ws(bytes, after_cs);
+                if let Some((_, close_excl)) = parse_balanced_group(bytes, j, b'{', b'}') {
+                    let lbl = masked[j + 1..close_excl - 1].trim();
+                    if lbl == target_label {
+                        matches.push((i, close_excl));
                     }
+                    i = close_excl;
+                    continue;
                 }
-                i = after_cs;
-                continue;
             }
+            i = after_cs;
+            continue;
         }
         i += 1;
     }
@@ -693,40 +704,35 @@ fn proof_header_refs_label(masked: &str, span: &TexEnvSpan, target_label: &str) 
     let hbytes = header.as_bytes();
     let mut i = 0usize;
     while i < hbytes.len() {
-        if hbytes[i] == b'\\' && !is_escaped_by_backslashes(hbytes, i) {
-            if let Some((cs, after_cs)) = parse_tex_cs(header, i) {
-                if matches!(
-                    cs,
-                    "\\ref"
-                        | "\\eqref"
-                        | "\\cref"
-                        | "\\Cref"
-                        | "\\autoref"
-                        | "\\nameref"
-                        | "\\pageref"
-                ) {
-                    let k = skip_ws(hbytes, after_cs);
-                    if let Some((_, close_excl)) = parse_balanced_group(hbytes, k, b'{', b'}') {
-                        let inner = header[k + 1..close_excl - 1].trim();
-                        if inner.split(',').any(|part| part.trim() == target_label) {
-                            return true;
-                        }
-                        i = close_excl;
-                        continue;
+        if hbytes[i] == b'\\'
+            && !is_escaped_by_backslashes(hbytes, i)
+            && let Some((cs, after_cs)) = parse_tex_cs(header, i)
+        {
+            if matches!(
+                cs,
+                "\\ref" | "\\eqref" | "\\cref" | "\\Cref" | "\\autoref" | "\\nameref" | "\\pageref"
+            ) {
+                let k = skip_ws(hbytes, after_cs);
+                if let Some((_, close_excl)) = parse_balanced_group(hbytes, k, b'{', b'}') {
+                    let inner = header[k + 1..close_excl - 1].trim();
+                    if inner.split(',').any(|part| part.trim() == target_label) {
+                        return true;
                     }
-                } else if cs == "\\hyperref" {
-                    let k = skip_ws(hbytes, after_cs);
-                    if let Some((_, close_excl)) = parse_balanced_group(hbytes, k, b'[', b']') {
-                        if header[k + 1..close_excl - 1].trim() == target_label {
-                            return true;
-                        }
-                        i = close_excl;
-                        continue;
-                    }
+                    i = close_excl;
+                    continue;
                 }
-                i = after_cs;
-                continue;
+            } else if cs == "\\hyperref" {
+                let k = skip_ws(hbytes, after_cs);
+                if let Some((_, close_excl)) = parse_balanced_group(hbytes, k, b'[', b']') {
+                    if header[k + 1..close_excl - 1].trim() == target_label {
+                        return true;
+                    }
+                    i = close_excl;
+                    continue;
+                }
             }
+            i = after_cs;
+            continue;
         }
         i += 1;
     }
@@ -761,7 +767,10 @@ fn parse_tex_macro_name_arg(masked: &str, start: usize) -> Option<(String, usize
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive TeX macro collector carries shared traversal state"
+)]
 fn collect_tex_macros_recursive(
     src: &str,
     masked: &str,
@@ -1066,12 +1075,13 @@ fn scan_tex_control_sequences(masked: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && !is_escaped_by_backslashes(bytes, i) {
-            if let Some((cs, end)) = parse_tex_cs(masked, i) {
-                out.push(cs.to_string());
-                i = end;
-                continue;
-            }
+        if bytes[i] == b'\\'
+            && !is_escaped_by_backslashes(bytes, i)
+            && let Some((cs, end)) = parse_tex_cs(masked, i)
+        {
+            out.push(cs.to_string());
+            i = end;
+            continue;
         }
         i += 1;
     }
@@ -1366,6 +1376,10 @@ pub(crate) fn mask_typst_comments(src: &str) -> String {
         i += 1;
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "only ASCII comment bytes are replaced with ASCII spaces"
+    )]
     String::from_utf8(out).expect("mask_typst_comments preserves valid UTF-8")
 }
 
@@ -1509,11 +1523,10 @@ fn collect_typst_defs(src: &str, masked: &str, limit: usize) -> Vec<TypstDef> {
                         .get(i + 7)
                         .is_some_and(|c| c.is_ascii_whitespace())
                 {
-                    if let Some((def, end)) = parse_typst_import(src, masked, i, limit) {
-                        defs.push(def);
-                        i = end;
-                        continue;
-                    }
+                    let (def, end) = parse_typst_import(src, masked, i, limit);
+                    defs.push(def);
+                    i = end;
+                    continue;
                 }
             }
         }
@@ -1587,12 +1600,7 @@ fn parse_typst_let(
     ))
 }
 
-fn parse_typst_import(
-    src: &str,
-    masked: &str,
-    start: usize,
-    limit: usize,
-) -> Option<(TypstDef, usize)> {
+fn parse_typst_import(src: &str, masked: &str, start: usize, limit: usize) -> (TypstDef, usize) {
     let bytes = masked.as_bytes();
     let end = scan_typst_stmt_end(bytes, start, limit);
     let raw = src[start..end].trim().to_string();
@@ -1600,7 +1608,7 @@ fn parse_typst_import(
     if let Some((_, after_colon)) = masked_stmt.split_once(':') {
         let items = after_colon.trim().trim_end_matches(';');
         if items.contains('*') {
-            return Some((
+            return (
                 TypstDef {
                     names: Vec::new(),
                     always_include: true,
@@ -1608,7 +1616,7 @@ fn parse_typst_import(
                     dep_scan: String::new(),
                 },
                 end,
-            ));
+            );
         }
         let mut names = Vec::new();
         for part in items.split(',') {
@@ -1618,7 +1626,7 @@ fn parse_typst_import(
                 names.push(alias.to_string());
             }
         }
-        return Some((
+        return (
             TypstDef {
                 names,
                 always_include: false,
@@ -1626,7 +1634,7 @@ fn parse_typst_import(
                 dep_scan: String::new(),
             },
             end,
-        ));
+        );
     }
     // Module import `#import "foo.typ"` or `#import "foo.typ" as bar`
     let mut names = Vec::new();
@@ -1644,7 +1652,7 @@ fn parse_typst_import(
         }
     }
     let always_include = names.is_empty();
-    Some((
+    (
         TypstDef {
             names,
             always_include,
@@ -1652,7 +1660,7 @@ fn parse_typst_import(
             dep_scan: String::new(),
         },
         end,
-    ))
+    )
 }
 
 fn scan_typst_identifiers(masked: &str) -> Vec<String> {
@@ -1792,7 +1800,12 @@ fn extract_typst_fragment(
             cursor -= 1;
         }
         let call_name = masked[cursor..ident_end].trim();
-        if call_name == "proof" || call_name.ends_with(".proof") {
+        #[expect(
+            clippy::case_sensitive_file_extension_comparisons,
+            reason = "Typst qualified function name, not a file extension"
+        )]
+        let is_qualified_proof = call_name.ends_with(".proof");
+        if call_name == "proof" || is_qualified_proof {
             is_proof_call = true;
         }
         if cursor > 0 && bytes[cursor - 1] == b'#' {

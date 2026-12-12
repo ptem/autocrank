@@ -1299,7 +1299,10 @@ pub fn create_card(
 
 /// Create a populated `kind = "dead_end"` card with approach, obstruction, optional `revisit_when`,
 /// premise `deps` (branched from), and `targets` (claims attacked). Returns `(slug, path)`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public card creation helper; refactor into options struct later"
+)]
 pub fn create_dead_end_card(
     root: &Path,
     thread: &str,
@@ -1325,7 +1328,10 @@ pub fn create_dead_end_card(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public card creation helper; refactor into options struct later"
+)]
 pub fn create_dead_end_card_with_notes(
     root: &Path,
     thread: &str,
@@ -2790,7 +2796,6 @@ pub struct FromExcerptOutcome {
 /// `conventions` (warning on thread-local shadows), and links canonicalized prerequisite `context`
 /// excerpts (excluding the audited excerpt itself) in `sources`.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub fn create_card_from_excerpt(
     root: &Path,
     thread: &str,
@@ -2814,7 +2819,14 @@ pub fn create_card_from_excerpt(
 
 /// Same as `create_card_from_excerpt`, with an opt-in `rewire` flag that rewrites every direct
 /// active non-`DeadEnd` citer from `sources = ["<source>#<excerpt>"]` to `deps = ["<card>"]`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public excerpt-promotion helper; refactor into options struct later"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub fn create_card_from_excerpt_with_rewire(
     root: &Path,
     thread: &str,
@@ -3278,8 +3290,8 @@ pub fn set_claim_priority(
 /// Resolve a claim reference by exact slug first, or unique case-insensitive substring on slug/title.
 pub fn resolve_claim_ref<'a>(td: &'a ThreadData, query: &str) -> Result<&'a str> {
     let q = query.trim();
-    if td.claims.contains_key(q) {
-        return Ok(td.claims.get_key_value(q).unwrap().0.as_str());
+    if let Some((k, _)) = td.claims.get_key_value(q) {
+        return Ok(k.as_str());
     }
     let ql = q.to_ascii_lowercase();
     let matches: Vec<(&str, &str)> = td
@@ -3309,6 +3321,10 @@ pub fn resolve_claim_ref<'a>(td: &'a ThreadData, query: &str) -> Result<&'a str>
 }
 
 /// Render a compact, token-budgeted orientation dump for an agent chat (thread overview or expanded single card).
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
 pub fn render_thread_context(
     ws: &Workspace,
     thread_slug: &str,

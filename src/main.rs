@@ -900,6 +900,10 @@ fn resolve_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy CLI dispatch monolith; split incrementally in P2-16"
+)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -4040,6 +4044,10 @@ async fn main() -> Result<()> {
                 eprint!("{}", out.stderr);
             }
             if out.exit_code != 0 {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "hook subcommand returns exact agent hook exit code"
+                )]
                 std::process::exit(out.exit_code);
             }
         }

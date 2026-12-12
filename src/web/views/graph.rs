@@ -1046,6 +1046,10 @@ pub struct GraphLiveControls<'a> {
 }
 
 /// Deterministic "Crank Board" layered topological DAG audit view (`/t/{thread}/graph` and `/graph`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy view monolith; shrinks once inline JS moves to assets/js in P2-21"
+)]
 pub fn render_graph_page(
     ws: &Workspace,
     active_thread: &ThreadData,

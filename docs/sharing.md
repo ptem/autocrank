@@ -72,7 +72,7 @@ Clone your team's math repository directly (not `ptem/autocrank`).
    ```bash
    curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/main/install.sh | sh
    ```
-   *(To build from source instead, run `cargo install --git https://github.com/ptem/autocrank --locked` with Rust 1.87+.)*
+   *(To build from source instead, run `cargo install --git https://github.com/ptem/autocrank --locked` with Rust 1.88+.)*
 2. Clone the math repo, check optional tools, and re-hydrate its sources:
    ```bash
    git clone git@github.com:<org>/my-math-project.git

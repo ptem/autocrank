@@ -28,7 +28,7 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         last_sync: Mutex::new(None),
         last_probe: Mutex::new(None),
     });
-    let app = build_router(st.clone());
+    let app = build_router(Arc::clone(&st));
 
     let req = Request::builder()
         .method("POST")
@@ -2888,6 +2888,10 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy web integration test; split into src/web/tests/ submodules in P2-25"
+)]
 async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_work() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -3402,6 +3406,10 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy web integration test; split into src/web/tests/ submodules in P2-25"
+)]
 async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -4410,7 +4418,7 @@ async fn settings_driver_persists_model_family_preserves_fields_and_invalidates_
         "tok".into(),
         vec!["127.0.0.1:8765".into()],
     ));
-    let app = build_router(state.clone());
+    let app = build_router(Arc::clone(&state));
     state.swarm.store_driver_catalog(Vec::new());
     assert!(
         state
@@ -4713,7 +4721,7 @@ async fn verify_blocks_empty_note_on_abstain_and_surfaces_abstain_across_views()
         "tok".into(),
         vec!["127.0.0.1:8765".into()],
     ));
-    let app = build_router(state.clone());
+    let app = build_router(Arc::clone(&state));
 
     // 1. Workbench renders Referee ABSTAIN blocker, Sign-off tab includes c1, preview drawer shows ABSTAIN.
     let wb_html = String::from_utf8(
@@ -4895,7 +4903,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
         "csrf-kind".into(),
         vec!["127.0.0.1:8765".into()],
     ));
-    let app = build_router(state.clone());
+    let app = build_router(Arc::clone(&state));
 
     // 1. Locked card refuses kind change and redirects with ?err=...
     let r_locked = app
@@ -5904,6 +5912,10 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy web integration test; split into src/web/tests/ submodules in P2-25"
+)]
 async fn dead_end_cards_morphing_migration_merkle_referee_board_and_stats() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -6791,6 +6803,10 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy web integration test; split into src/web/tests/ submodules in P2-25"
+)]
 async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -7655,6 +7671,10 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy web integration test; split into src/web/tests/ submodules in P2-25"
+)]
 async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priority_ui() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
