@@ -373,9 +373,11 @@ pub async fn swarm_fidelity_handler(
             &run_id,
             &thread,
             &card,
-            req.driver,
-            req.model,
-            effort,
+            crate::swarm::FidelityOverride {
+                driver: req.driver,
+                model: req.model,
+                effort,
+            },
         )
         .await
     {

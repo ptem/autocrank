@@ -1315,15 +1315,17 @@ pub async fn execute_fidelity_pass(
 
     let log_fidelity_ledger = |outcome: &str, invocation: &DriverInvocation| {
         let ledger_entry = crate::ledger::build_ledger_entry(
-            "fidelity_check",
-            "fidelity",
-            &prepared.baseline.thread,
-            Some(&prepared.baseline.card),
-            Some(&prepared.baseline.from_statement_hash),
-            Some(&prepared.baseline.to_statement_hash),
-            opts.driver_name,
-            Some(opts.effort.as_str()),
-            outcome,
+            crate::ledger::LedgerEntryInput {
+                task_type: "fidelity_check",
+                role: "fidelity",
+                thread: &prepared.baseline.thread,
+                card: Some(&prepared.baseline.card),
+                claim_hash_before: Some(&prepared.baseline.from_statement_hash),
+                claim_hash_after: Some(&prepared.baseline.to_statement_hash),
+                driver: opts.driver_name,
+                effort: Some(opts.effort.as_str()),
+                raw_outcome: outcome,
+            },
             invocation,
         );
         crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);

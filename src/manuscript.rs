@@ -784,15 +784,17 @@ pub async fn verify_manuscript_with_lock(
     let parsed = parse_manuscript_verdict(&inv.text)?;
     let verdict_str = parsed.verdict.to_string();
     let ledger_entry = crate::ledger::build_ledger_entry(
-        "manuscript_verify",
-        "referee",
-        thread_slug,
-        Some(rel_path),
-        Some(&file_hash),
-        Some(&file_hash),
-        driver_name,
-        Some(effort.as_str()),
-        &verdict_str,
+        crate::ledger::LedgerEntryInput {
+            task_type: "manuscript_verify",
+            role: "referee",
+            thread: thread_slug,
+            card: Some(rel_path),
+            claim_hash_before: Some(&file_hash),
+            claim_hash_after: Some(&file_hash),
+            driver: driver_name,
+            effort: Some(effort.as_str()),
+            raw_outcome: &verdict_str,
+        },
         &inv,
     );
     crate::ledger::record_run_ledger_best_effort(&ws.root, &ledger_entry);

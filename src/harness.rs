@@ -856,7 +856,11 @@ fn check_pre_card_kind_violation(v: &Value, abs_target: &Path) -> Option<String>
     None
 }
 
-fn check_post_excerpt_integrity(ws_root: &Path, rel: &Path) -> Option<String> {
+fn check_post_excerpt_integrity(
+    ws_root: &Path,
+    rel: &Path,
+    loaded_lib: Option<&crate::library::LibraryData>,
+) -> Option<String> {
     if !is_excerpt_path(rel) {
         return None;
     }
@@ -864,7 +868,14 @@ fn check_post_excerpt_integrity(ws_root: &Path, rel: &Path) -> Option<String> {
     let rest = rel_str.strip_prefix("library/excerpts/")?;
     let (src_id, fname) = rest.split_once('/')?;
     let ex_slug = fname.strip_suffix(".md")?;
-    let lib = crate::library::load_library(ws_root);
+    let owned_lib;
+    let lib = match loaded_lib {
+        Some(l) => l,
+        None => {
+            owned_lib = crate::library::load_library(ws_root);
+            &owned_lib
+        }
+    };
     let doc = lib.excerpts.get(src_id)?.get(ex_slug)?;
     match lib.effective_excerpt_status(src_id, ex_slug) {
         crate::library::EffectiveExcerptStatus::UnreadableReceipt => Some(format!(
@@ -1233,89 +1244,61 @@ fn is_in_git_merge(ws_root: &Path) -> bool {
     crate::git::is_git_merge_in_progress(ws_root)
 }
 
-fn collect_check_errors(ws_root: &Path, edited_rel: &Path) -> Vec<String> {
-    let in_merge = is_in_git_merge(ws_root);
-    if in_merge {
-        // While resolving a multi-file merge conflict one file at a time, only validate that
-        // the file just edited no longer contains raw Git conflict markers.
-        let p = ws_root.join(edited_rel);
-        if p.is_file()
-            && let Ok(text) = fs::read_to_string(&p)
-            && crate::merge::has_conflict_markers(&text)
-        {
-            return vec![format!(
-                "{}: still contains unresolved Git conflict markers (`<<<<<<<`)",
-                edited_rel.display()
-            )];
-        }
-        return Vec::new();
+fn format_stale_preview(prefix: &str, cards: &[String], max_show: usize) -> Option<String> {
+    if cards.is_empty() {
+        return None;
     }
-    let mut errs: Vec<String> = crate::merge::scan_workspace_conflict_markers(ws_root)
-        .into_iter()
-        .map(|f| format!("{f}: unresolved Git conflict markers (`<<<<<<<`)"))
-        .collect();
-    let ws = match Workspace::load(ws_root) {
-        Ok(w) => w,
-        Err(e) => {
-            errs.push(format!("workspace load failed: {e:#}"));
-            return errs;
-        }
+    let preview: Vec<&str> = cards.iter().take(max_show).map(|s| s.as_str()).collect();
+    let extra = cards.len().saturating_sub(preview.len());
+    let tail = if extra > 0 {
+        format!(" (+{extra} more)")
+    } else {
+        String::new()
     };
-    let ws_eval = evaluate_workspace(&ws);
-    errs.extend(ws_eval.diagnostics.clone());
-    for (slug, te) in &ws_eval.threads {
-        for (cid, st) in &te.states {
-            if st.state == EpistemicState::Cycle {
-                errs.push(format!("{slug}/{cid}: dependency cycle"));
-            }
-        }
-    }
-    errs
+    Some(format!("{prefix}: {}{tail}", preview.join(", ")))
 }
 
-fn collect_scoped_post_warnings(ws_root: &Path, edited_rel: &Path) -> Vec<String> {
-    if is_in_git_merge(ws_root) {
-        return Vec::new();
-    }
+fn collect_katex_post_warnings(ws_root: &Path, edited_rel: &Path, rel_str: &str) -> Vec<String> {
     let mut warnings = Vec::new();
-    let rel_str = edited_rel.to_string_lossy().replace('\\', "/");
     let abs_path = ws_root.join(edited_rel);
-
-    // 1. KaTeX syntax lint scoped strictly to the edited KaTeX-rendered file
-    if abs_path.is_file() {
-        if rel_str == "conventions.toml"
-            || (rel_str.starts_with("threads/") && rel_str.ends_with("/conventions.toml"))
+    if !abs_path.is_file() {
+        return warnings;
+    }
+    if rel_str == "conventions.toml"
+        || (rel_str.starts_with("threads/") && rel_str.ends_with("/conventions.toml"))
+    {
+        if let Ok(raw) = fs::read_to_string(&abs_path)
+            && let Ok(conv) = toml::from_str::<crate::model::ConventionsFile>(&raw)
         {
-            if let Ok(raw) = fs::read_to_string(&abs_path)
-                && let Ok(conv) = toml::from_str::<crate::model::ConventionsFile>(&raw)
-            {
-                for w in crate::markdown::lint_katex_conventions(&conv) {
-                    warnings.push(format!("{rel_str}: {w}"));
-                }
+            for w in crate::markdown::lint_katex_conventions(&conv) {
+                warnings.push(format!("{rel_str}: {w}"));
             }
-        } else if is_card_path(edited_rel) {
-            if let Ok(raw) = fs::read_to_string(&abs_path) {
-                for w in crate::markdown::lint_card_markdown_file(&raw) {
-                    warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
-                }
-            }
-        } else if rel_str.starts_with("threads/")
-            && rel_str.contains("/notes/")
-            && rel_str.to_ascii_lowercase().ends_with(".md")
-            && let Ok(raw) = fs::read_to_string(&abs_path)
-        {
-            for w in crate::markdown::lint_katex_markdown(&raw) {
+        }
+    } else if is_card_path(edited_rel) {
+        if let Ok(raw) = fs::read_to_string(&abs_path) {
+            for w in crate::markdown::lint_card_markdown_file(&raw) {
                 warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
             }
         }
+    } else if rel_str.starts_with("threads/")
+        && rel_str.contains("/notes/")
+        && rel_str.to_ascii_lowercase().ends_with(".md")
+        && let Ok(raw) = fs::read_to_string(&abs_path)
+    {
+        for w in crate::markdown::lint_katex_markdown(&raw) {
+            warnings.push(format!("{rel_str}:L{}: [{}] {}", w.line, w.code, w.message));
+        }
     }
+    warnings
+}
 
-    // 2. Stale-receipt / modified-check warnings scoped strictly to directly affected cards
-    let Ok(ws) = Workspace::load(ws_root) else {
-        return warnings;
-    };
-    let ws_eval = evaluate_workspace(&ws);
-
+fn collect_stale_post_warnings(
+    ws: &Workspace,
+    ws_eval: &crate::merkle::WorkspaceEvaluation,
+    edited_rel: &Path,
+    rel_str: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
     let comps: Vec<String> = edited_rel
         .components()
         .filter_map(|c| match c {
@@ -1362,18 +1345,10 @@ fn collect_scoped_post_warnings(ws_root: &Path, edited_rel: &Path) -> Vec<String
                 }
             }
         }
-        if !stale_deps.is_empty() {
-            let preview: Vec<&str> = stale_deps.iter().take(3).map(|s| s.as_str()).collect();
-            let extra = stale_deps.len().saturating_sub(preview.len());
-            let tail = if extra > 0 {
-                format!(" (+{extra} more)")
-            } else {
-                String::new()
-            };
-            warnings.push(format!(
-                "direct dependent card(s) now stale: {}{tail}",
-                preview.join(", ")
-            ));
+        if let Some(msg) =
+            format_stale_preview("direct dependent card(s) now stale", &stale_deps, 3)
+        {
+            warnings.push(msg);
         }
     } else if comps.len() >= 3 && comps[0] == "threads" {
         let th_slug = comps[1].as_str();
@@ -1390,19 +1365,10 @@ fn collect_scoped_post_warnings(ws_root: &Path, edited_rel: &Path) -> Vec<String
                         stale_cards.push(format!("{th_slug}/{cid}"));
                     }
                 }
-                if !stale_cards.is_empty() {
-                    let preview: Vec<&str> =
-                        stale_cards.iter().take(4).map(|s| s.as_str()).collect();
-                    let extra = stale_cards.len().saturating_sub(preview.len());
-                    let tail = if extra > 0 {
-                        format!(" (+{extra} more)")
-                    } else {
-                        String::new()
-                    };
-                    warnings.push(format!(
-                        "card(s) linking conventions now stale: {}{tail}",
-                        preview.join(", ")
-                    ));
+                if let Some(msg) =
+                    format_stale_preview("card(s) linking conventions now stale", &stale_cards, 4)
+                {
+                    warnings.push(msg);
                 }
             } else {
                 for (cid, doc) in &td.claims {
@@ -1450,22 +1416,74 @@ fn collect_scoped_post_warnings(ws_root: &Path, edited_rel: &Path) -> Vec<String
                 }
             }
         }
-        if !stale_cards.is_empty() {
-            let preview: Vec<&str> = stale_cards.iter().take(4).map(|s| s.as_str()).collect();
-            let extra = stale_cards.len().saturating_sub(preview.len());
-            let tail = if extra > 0 {
-                format!(" (+{extra} more)")
-            } else {
-                String::new()
-            };
-            warnings.push(format!(
-                "card(s) linking shared conventions now stale: {}{tail}",
-                preview.join(", ")
-            ));
+        if let Some(msg) = format_stale_preview(
+            "card(s) linking shared conventions now stale",
+            &stale_cards,
+            4,
+        ) {
+            warnings.push(msg);
         }
     }
 
     warnings
+}
+
+fn collect_post_edit_feedback(ws_root: &Path, edited_rel: &Path) -> (Vec<String>, Vec<String>) {
+    if is_in_git_merge(ws_root) {
+        // While resolving a multi-file merge conflict one file at a time, only validate that
+        // the file just edited no longer contains raw Git conflict markers (plus excerpt integrity).
+        let mut errs = Vec::new();
+        let p = ws_root.join(edited_rel);
+        if p.is_file()
+            && let Ok(text) = fs::read_to_string(&p)
+            && crate::merge::has_conflict_markers(&text)
+        {
+            errs.push(format!(
+                "{}: still contains unresolved Git conflict markers (`<<<<<<<`)",
+                edited_rel.display()
+            ));
+        }
+        if let Some(ex_err) = check_post_excerpt_integrity(ws_root, edited_rel, None) {
+            errs.insert(0, ex_err);
+        }
+        return (errs, Vec::new());
+    }
+
+    let rel_str = edited_rel.to_string_lossy().replace('\\', "/");
+    let mut warnings = collect_katex_post_warnings(ws_root, edited_rel, &rel_str);
+    let mut errs: Vec<String> = crate::merge::scan_workspace_conflict_markers(ws_root)
+        .into_iter()
+        .map(|f| format!("{f}: unresolved Git conflict markers (`<<<<<<<`)"))
+        .collect();
+
+    let ws = match Workspace::load(ws_root) {
+        Ok(w) => w,
+        Err(e) => {
+            errs.push(format!("workspace load failed: {e:#}"));
+            if let Some(ex_err) = check_post_excerpt_integrity(ws_root, edited_rel, None) {
+                errs.insert(0, ex_err);
+            }
+            return (errs, warnings);
+        }
+    };
+
+    let ws_eval = evaluate_workspace(&ws);
+    errs.extend(ws_eval.diagnostics.clone());
+    for (slug, te) in &ws_eval.threads {
+        for (cid, st) in &te.states {
+            if st.state == EpistemicState::Cycle {
+                errs.push(format!("{slug}/{cid}: dependency cycle"));
+            }
+        }
+    }
+    if let Some(ex_err) = check_post_excerpt_integrity(ws_root, edited_rel, Some(&ws.library)) {
+        errs.insert(0, ex_err);
+    }
+
+    warnings.extend(collect_stale_post_warnings(
+        &ws, &ws_eval, edited_rel, &rel_str,
+    ));
+    (errs, warnings)
 }
 
 fn agy_hook_payload_has_error(parsed: &Value) -> bool {
@@ -1601,11 +1619,7 @@ pub fn evaluate_hook(
             if !is_checked_workspace_path(&rel) {
                 return ok_noop(event);
             }
-            let mut errs = collect_check_errors(&ws_root, &rel);
-            if let Some(ex_err) = check_post_excerpt_integrity(&ws_root, &rel) {
-                errs.insert(0, ex_err);
-            }
-            let warnings = collect_scoped_post_warnings(&ws_root, &rel);
+            let (errs, warnings) = collect_post_edit_feedback(&ws_root, &rel);
             if !errs.is_empty() {
                 let mut msg = format!(
                     "autocrank check failed after editing `{}`:\n",
@@ -1663,11 +1677,7 @@ pub fn evaluate_hook(
             if !is_checked_workspace_path(&rel) {
                 return ok_noop(event);
             }
-            let mut errs = collect_check_errors(&ws_root, &rel);
-            if let Some(ex_err) = check_post_excerpt_integrity(&ws_root, &rel) {
-                errs.insert(0, ex_err);
-            }
-            let warnings = collect_scoped_post_warnings(&ws_root, &rel);
+            let (errs, warnings) = collect_post_edit_feedback(&ws_root, &rel);
             if !errs.is_empty() {
                 let mut lines: Vec<String> =
                     errs.iter().take(12).map(|e| format!("- {e}")).collect();

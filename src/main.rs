@@ -38,7 +38,7 @@ use crate::cook::{
 };
 use crate::digest::render_digest;
 use crate::drivers::{
-    COOK_WORKER_ENV, DriverConfig, detect_cli_family, is_cook_worker_env, load_drivers,
+    COOK_WORKER_ENV, CliFamily, DriverConfig, detect_cli_family, is_cook_worker_env, load_drivers,
     load_drivers_optional_ws, probe_driver_catalog_optional_ws,
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
@@ -2581,7 +2581,7 @@ async fn main() -> Result<()> {
                                         println!(
                                             "  [ok]      {role} = `{name}` (CLI `{bin}` found)"
                                         );
-                                        if detect_cli_family(bin) == "claude"
+                                        if detect_cli_family(bin) == CliFamily::Claude
                                             && std::env::var("ANTHROPIC_API_KEY")
                                                 .is_ok_and(|v| !v.trim().is_empty())
                                         {

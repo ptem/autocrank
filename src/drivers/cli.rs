@@ -1,0 +1,1558 @@
+use super::{
+    COOK_WORKER_ENV, DriverConfig, DriverInvocation, DriverRole, InvokeOptions, TokenUsage,
+    child_path_with_current_exe, effective_system_prompt,
+};
+use crate::model::*;
+use crate::subprocess::{
+    POST_EXIT_PIPE_GRACE, ProcessGroupGuard, configure_process_group, wait_for_cancel,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{broadcast, watch};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedCli {
+    pub bin: String,
+    pub args: Vec<String>,
+    pub env_overrides: Vec<(String, String)>,
+    pub harness: String,
+    pub warnings: Vec<String>,
+    pub policy_flags: Vec<String>,
+    pub stdin_prompt: bool,
+    pub stdin_stream_json: bool,
+    pub expects_json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliFamily {
+    Claude,
+    Codex,
+    Gemini,
+    Agy,
+    Custom,
+}
+
+impl CliFamily {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+            Self::Agy => "agy",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl std::fmt::Display for CliFamily {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub fn detect_cli_family(bin: &str) -> CliFamily {
+    let base = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    match stem {
+        "claude" => CliFamily::Claude,
+        "codex" => CliFamily::Codex,
+        "gemini" => CliFamily::Gemini,
+        "agy" => CliFamily::Agy,
+        _ => CliFamily::Custom,
+    }
+}
+
+fn has_cli_flag(args: &[String], flag: &str) -> bool {
+    let eq_prefix = format!("{flag}=");
+    args.iter().any(|a| a == flag || a.starts_with(&eq_prefix))
+}
+
+pub(super) fn cli_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let eq_prefix = format!("{flag}=");
+    for (i, a) in args.iter().enumerate() {
+        if let Some(rest) = a.strip_prefix(&eq_prefix) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        } else if a == flag
+            && let Some(next) = args.get(i + 1)
+        {
+            let trimmed = next.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when an `agy` model ID already encodes its thinking tier as a suffix
+/// (e.g. `gemini-4-neon-xhigh`, `gemini-3.8-flash-low`), so passing a separate `--effort` flag
+/// would conflict with or silently downgrade the user's chosen model variant.
+pub fn agy_model_has_baked_effort(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    ["-low", "-medium", "-high", "-xhigh", "-max"]
+        .iter()
+        .any(|suf| low.ends_with(suf))
+}
+
+/// Returns `true` when `agy` rejects a separate `--effort` flag for `model` — either because
+/// the slug already bakes its effort tier (`*-low`, `*-high`, `*-xhigh`, etc.) or because the
+/// model family (`*-flash`, `*orchestrator*`) does not expose a configurable `--effort` knob.
+pub fn agy_model_disallows_effort_flag(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    agy_model_has_baked_effort(&low) || low.ends_with("-flash") || low.contains("orchestrator")
+}
+
+fn insert_before_trailing_dash(args: &mut Vec<String>, extra: &[String]) {
+    if args.last().is_some_and(|a| a == "-") {
+        let pos = args.len() - 1;
+        for (i, item) in extra.iter().enumerate() {
+            args.insert(pos + i, item.clone());
+        }
+    } else {
+        args.extend(extra.iter().cloned());
+    }
+}
+
+/// Returns a concise description of the non-interactive permission flag `autocrank` will inject
+/// for `cfg` in `DriverRole::Dev` mode, or `None` when the driver does not receive an auto-injected
+/// permission flag (HTTP APIs, generic/custom scripts, or CLIs where the user already pinned
+/// explicit permission flags in `drivers.toml`).
+pub fn dev_driver_unattended_flag_description(cfg: &DriverConfig) -> Option<&'static str> {
+    let DriverConfig::Cli { cmd, .. } = cfg else {
+        return None;
+    };
+    let (bin, base_args) = cmd.split_first()?;
+    let args: Vec<String> = base_args.to_vec();
+    match detect_cli_family(bin) {
+        CliFamily::Claude => {
+            if has_cli_flag(&args, "--dangerously-skip-permissions")
+                || has_cli_flag(&args, "--permission-mode")
+                || has_cli_flag(&args, "--allowedTools")
+                || has_cli_flag(&args, "--allowed-tools")
+            {
+                None
+            } else {
+                Some("claude --dangerously-skip-permissions")
+            }
+        }
+        CliFamily::Agy => {
+            if has_cli_flag(&args, "--dangerously-skip-permissions")
+                || has_cli_flag(&args, "--mode")
+            {
+                None
+            } else {
+                Some("agy --dangerously-skip-permissions")
+            }
+        }
+        CliFamily::Codex => {
+            if has_cli_flag(&args, "--sandbox")
+                || has_cli_flag(&args, "-s")
+                || has_cli_flag(&args, "--full-auto")
+                || has_cli_flag(&args, "--dangerously-bypass-approvals-and-sandbox")
+            {
+                None
+            } else {
+                Some("codex --sandbox workspace-write")
+            }
+        }
+        CliFamily::Gemini => {
+            if has_cli_flag(&args, "--approval-mode")
+                || has_cli_flag(&args, "--yolo")
+                || has_cli_flag(&args, "-y")
+            {
+                None
+            } else {
+                Some("gemini --approval-mode yolo")
+            }
+        }
+        CliFamily::Custom => None,
+    }
+}
+
+/// Build the exact CLI argv, environment overrides, warnings, and policy flags for a driver call.
+/// Keeps Claude Code referees locked down (zero tools, strict MCP, no setting sources, short
+/// system prompt, JSON output, `DISABLE_PROMPT_CACHING=1`) while keeping dev/fixer sessions
+/// tool-enabled and prompt-cached. Never passes `--bare` (which breaks Pro/Max OAuth subscriptions).
+pub fn prepare_cli_invocation(
+    cmd: &[String],
+    stdin_prompt: bool,
+    opts: &InvokeOptions,
+    anthropic_api_key_set: bool,
+) -> Result<PreparedCli> {
+    let (bin, base_args) = cmd
+        .split_first()
+        .ok_or_else(|| anyhow!("driver CLI command is empty"))?;
+    let family = detect_cli_family(bin);
+    let mut args: Vec<String> = base_args.to_vec();
+    let mut env_overrides: Vec<(String, String)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut policy_flags: Vec<String> = Vec::new();
+    let mut stdin_stream_json = false;
+
+    match family {
+        CliFamily::Claude => {
+            if anthropic_api_key_set {
+                warnings.push(
+                    "ANTHROPIC_API_KEY is exported in this shell — `claude` will bill your Anthropic API key instead of your Claude Pro/Max subscription. Unset ANTHROPIC_API_KEY to use subscription OAuth.".into(),
+                );
+                policy_flags.push("anthropic_api_key_env_set".into());
+            }
+            match opts.role {
+                DriverRole::Referee => {
+                    if !has_cli_flag(&args, "-p") && !has_cli_flag(&args, "--print") {
+                        args.push("-p".into());
+                    }
+                    if !has_cli_flag(&args, "--tools") {
+                        args.push("--tools".into());
+                        args.push(String::new());
+                        policy_flags.push("tools_disabled".into());
+                    }
+                    if !has_cli_flag(&args, "--strict-mcp-config") {
+                        args.push("--strict-mcp-config".into());
+                        policy_flags.push("strict_mcp".into());
+                    }
+                    if !has_cli_flag(&args, "--disable-slash-commands") {
+                        args.push("--disable-slash-commands".into());
+                        policy_flags.push("slash_commands_disabled".into());
+                    }
+                    if !has_cli_flag(&args, "--setting-sources") {
+                        args.push("--setting-sources".into());
+                        args.push(String::new());
+                        policy_flags.push("setting_sources_empty".into());
+                    }
+                    if !has_cli_flag(&args, "--system-prompt")
+                        && let Some(sp) = effective_system_prompt(opts)
+                    {
+                        args.push("--system-prompt".into());
+                        args.push(sp.into());
+                        if opts
+                            .system_prompt
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            policy_flags.push("custom_system_prompt".into());
+                        }
+                    }
+                    if !has_cli_flag(&args, "--output-format") {
+                        args.push("--output-format".into());
+                        args.push("json".into());
+                    }
+                    if opts.no_session_persistence
+                        && !has_cli_flag(&args, "--no-session-persistence")
+                    {
+                        args.push("--no-session-persistence".into());
+                        policy_flags.push("no_session_persistence".into());
+                    }
+                    env_overrides.push(("DISABLE_PROMPT_CACHING".into(), "1".into()));
+                    policy_flags.push("disable_prompt_caching".into());
+                    policy_flags.push("locked_down_referee".into());
+                }
+                DriverRole::Dev => {
+                    if !has_cli_flag(&args, "-p") && !has_cli_flag(&args, "--print") {
+                        args.push("-p".into());
+                    }
+                    if !has_cli_flag(&args, "--strict-mcp-config") {
+                        args.push("--strict-mcp-config".into());
+                        policy_flags.push("strict_mcp".into());
+                    }
+                    if !has_cli_flag(&args, "--dangerously-skip-permissions")
+                        && !has_cli_flag(&args, "--permission-mode")
+                        && !has_cli_flag(&args, "--allowedTools")
+                        && !has_cli_flag(&args, "--allowed-tools")
+                    {
+                        args.push("--dangerously-skip-permissions".into());
+                        policy_flags.push("dangerously_skip_permissions".into());
+                    }
+                    if !has_cli_flag(&args, "--output-format") {
+                        args.push("--output-format".into());
+                        args.push("stream-json".into());
+                        if !has_cli_flag(&args, "--verbose") {
+                            args.push("--verbose".into());
+                        }
+                    }
+                }
+                DriverRole::Other => {}
+            }
+            if let Some(ref m) = opts.model
+                && !m.trim().is_empty()
+                && !has_cli_flag(&args, "--model")
+            {
+                args.push("--model".into());
+                args.push(m.trim().to_string());
+            }
+            if let Some(e) = opts.effort
+                && !has_cli_flag(&args, "--effort")
+            {
+                args.push("--effort".into());
+                args.push(e.as_str().into());
+            }
+        }
+        CliFamily::Codex => {
+            if opts.role == DriverRole::Referee {
+                if !has_cli_flag(&args, "--sandbox") && !has_cli_flag(&args, "-s") {
+                    insert_before_trailing_dash(
+                        &mut args,
+                        &["--sandbox".into(), "read-only".into()],
+                    );
+                    policy_flags.push("sandbox_read_only".into());
+                }
+                if !has_cli_flag(&args, "--skip-git-repo-check") {
+                    insert_before_trailing_dash(&mut args, &["--skip-git-repo-check".into()]);
+                    policy_flags.push("skip_git_repo_check".into());
+                }
+            } else if opts.role == DriverRole::Dev
+                && !has_cli_flag(&args, "--sandbox")
+                && !has_cli_flag(&args, "-s")
+                && !has_cli_flag(&args, "--full-auto")
+                && !has_cli_flag(&args, "--dangerously-bypass-approvals-and-sandbox")
+            {
+                insert_before_trailing_dash(
+                    &mut args,
+                    &["--sandbox".into(), "workspace-write".into()],
+                );
+                policy_flags.push("sandbox_workspace_write".into());
+            }
+            if let Some(ref m) = opts.model
+                && !m.trim().is_empty()
+                && !has_cli_flag(&args, "-m")
+                && !has_cli_flag(&args, "--model")
+            {
+                insert_before_trailing_dash(&mut args, &["-m".into(), m.trim().to_string()]);
+            }
+            if let Some(e) = opts.effort
+                && !args.iter().any(|a| a.contains("model_reasoning_effort"))
+            {
+                let val = match e {
+                    EffortLevel::Low => "low",
+                    EffortLevel::Medium => "medium",
+                    EffortLevel::High | EffortLevel::Max => "high",
+                };
+                insert_before_trailing_dash(
+                    &mut args,
+                    &["-c".into(), format!("model_reasoning_effort=\"{val}\"")],
+                );
+            }
+        }
+        CliFamily::Gemini => {
+            if let Some(ref m) = opts.model
+                && !m.trim().is_empty()
+                && !has_cli_flag(&args, "-m")
+                && !has_cli_flag(&args, "--model")
+            {
+                args.push("-m".into());
+                args.push(m.trim().to_string());
+            }
+            if opts.role == DriverRole::Referee && !has_cli_flag(&args, "--output-format") {
+                args.push("--output-format".into());
+                args.push("json".into());
+                policy_flags.push("json_output".into());
+            } else if opts.role == DriverRole::Dev
+                && !has_cli_flag(&args, "--approval-mode")
+                && !has_cli_flag(&args, "--yolo")
+                && !has_cli_flag(&args, "-y")
+            {
+                args.push("--approval-mode".into());
+                args.push("yolo".into());
+                policy_flags.push("approval_mode_yolo".into());
+            }
+        }
+        CliFamily::Agy => {
+            // Backward compatibility: older drivers.toml configs used `["agy", "-p"]` with
+            // `stdin_prompt = true`, but `agy -p` requires a prompt argument. Strip a bare
+            // trailing `-p`/`--print`/`--prompt` and switch to documented NDJSON stdin mode.
+            if stdin_prompt
+                && args
+                    .last()
+                    .is_some_and(|a| matches!(a.as_str(), "-p" | "--print" | "--prompt"))
+            {
+                args.pop();
+            }
+            if stdin_prompt {
+                if !has_cli_flag(&args, "--input-format") {
+                    args.push("--input-format".into());
+                    args.push("stream-json".into());
+                }
+                if !has_cli_flag(&args, "--output-format") {
+                    args.push("--output-format".into());
+                    args.push("stream-json".into());
+                }
+                if args
+                    .windows(2)
+                    .any(|w| w[0] == "--input-format" && w[1] == "stream-json")
+                    || args.iter().any(|a| a == "--input-format=stream-json")
+                {
+                    stdin_stream_json = true;
+                    policy_flags.push("stream_json_io".into());
+                }
+            }
+            match opts.role {
+                DriverRole::Referee => {
+                    if !has_cli_flag(&args, "--disable-slash-commands") {
+                        args.push("--disable-slash-commands".into());
+                        policy_flags.push("slash_commands_disabled".into());
+                    }
+                    if !has_cli_flag(&args, "--sandbox") {
+                        args.push("--sandbox".into());
+                        policy_flags.push("sandbox_enabled".into());
+                    }
+                }
+                DriverRole::Dev => {
+                    if !has_cli_flag(&args, "--dangerously-skip-permissions")
+                        && !has_cli_flag(&args, "--mode")
+                    {
+                        args.push("--dangerously-skip-permissions".into());
+                        policy_flags.push("dangerously_skip_permissions".into());
+                    }
+                }
+                DriverRole::Other => {}
+            }
+            if let Some(ref m) = opts.model
+                && !m.trim().is_empty()
+                && !has_cli_flag(&args, "--model")
+            {
+                args.push("--model".into());
+                args.push(m.trim().to_string());
+            }
+            let effective_model = opts
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| cli_flag_value(&args, "--model"));
+            if let Some(e) = opts.effort
+                && !has_cli_flag(&args, "--effort")
+                && !effective_model.is_some_and(agy_model_disallows_effort_flag)
+            {
+                args.push("--effort".into());
+                args.push(e.as_str().into());
+            }
+        }
+        CliFamily::Custom => {}
+    }
+
+    if opts.cook_worker {
+        env_overrides.push((COOK_WORKER_ENV.into(), "1".into()));
+        policy_flags.push("cook_worker_env".into());
+    }
+
+    let expects_json = cli_flag_value(&args, "--output-format")
+        .is_some_and(|v| v.eq_ignore_ascii_case("json") || v.eq_ignore_ascii_case("stream-json"));
+
+    Ok(PreparedCli {
+        bin: bin.clone(),
+        args,
+        env_overrides,
+        harness: format!("cli:{family}"),
+        warnings,
+        policy_flags,
+        stdin_prompt,
+        stdin_stream_json,
+        expects_json,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCliOutput {
+    pub text: String,
+    pub usage: Option<TokenUsage>,
+    pub model: Option<String>,
+}
+
+pub(super) fn extract_claude_usage(v: &serde_json::Value) -> Option<TokenUsage> {
+    if let Some(u) = v.get("usage").and_then(|x| x.as_object()) {
+        let usage = TokenUsage {
+            input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+            cache_write_tokens: u
+                .get("cache_creation_input_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            cache_read_tokens: u
+                .get("cache_read_input_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            output_tokens: u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        };
+        if !usage.is_zero() {
+            return Some(usage);
+        }
+    }
+    if let Some(mu) = v.get("modelUsage").and_then(|x| x.as_object()) {
+        let mut total = TokenUsage::default();
+        for entry in mu.values() {
+            total.input_tokens += entry
+                .get("inputTokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            total.cache_write_tokens += entry
+                .get("cacheCreationInputTokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            total.cache_read_tokens += entry
+                .get("cacheReadInputTokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            total.output_tokens += entry
+                .get("outputTokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+        }
+        if !total.is_zero() {
+            return Some(total);
+        }
+    }
+    None
+}
+
+fn extract_gemini_usage(v: &serde_json::Value) -> (Option<TokenUsage>, Option<String>) {
+    let Some(models) = v
+        .get("stats")
+        .and_then(|s| s.get("models"))
+        .and_then(|m| m.as_object())
+    else {
+        return (None, None);
+    };
+    let mut total = TokenUsage::default();
+    let mut first_model = None;
+    for (name, entry) in models {
+        if first_model.is_none() {
+            first_model = Some(name.clone());
+        }
+        if let Some(toks) = entry.get("tokens") {
+            let prompt = toks.get("prompt").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cached = toks.get("cached").and_then(|x| x.as_u64()).unwrap_or(0);
+            let out = toks.get("candidates").and_then(|x| x.as_u64()).unwrap_or(0)
+                + toks.get("thoughts").and_then(|x| x.as_u64()).unwrap_or(0);
+            total.input_tokens += prompt.saturating_sub(cached);
+            total.cache_read_tokens += cached;
+            total.output_tokens += out;
+        }
+    }
+    let usage = if total.is_zero() { None } else { Some(total) };
+    (usage, first_model)
+}
+
+fn extract_agy_usage(v: &serde_json::Value) -> Option<TokenUsage> {
+    let u = v.get("usage")?;
+    let input = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    let cache_write = u
+        .get("cache_write_tokens")
+        .or_else(|| u.get("cache_creation_input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cache_read = u
+        .get("cache_read_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    // `agy` reports `input_tokens` already excluding `cache_read_tokens` (verified: on cached
+    // turns `input_tokens < cache_read_tokens` and `input_tokens + output_tokens == total_tokens`),
+    // and already includes `thinking_tokens` inside `output_tokens`.
+    let output = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    let usage = TokenUsage {
+        input_tokens: input,
+        cache_write_tokens: cache_write,
+        cache_read_tokens: cache_read,
+        output_tokens: output,
+    };
+    if usage.is_zero() { None } else { Some(usage) }
+}
+
+fn extract_stream_error_message(v: &serde_json::Value) -> String {
+    if let Some(err_obj) = v.get("error").and_then(|x| x.as_object())
+        && let Some(msg) = err_obj
+            .get("message")
+            .and_then(|x| x.as_str())
+            .or_else(|| err_obj.get("detail").and_then(|x| x.as_str()))
+    {
+        return msg.to_string();
+    }
+    if let Some(msg) = v
+        .get("error")
+        .and_then(|x| x.as_str())
+        .or_else(|| v.get("message").and_then(|x| x.as_str()))
+        .or_else(|| v.get("detail").and_then(|x| x.as_str()))
+    {
+        return msg.to_string();
+    }
+    v.to_string()
+}
+
+fn is_known_stream_json_frame(v: &serde_json::Value) -> bool {
+    v.get("event").and_then(|e| e.as_str()).is_some_and(|ev| {
+        matches!(
+            ev,
+            "init"
+                | "step_update"
+                | "turn"
+                | "message"
+                | "assistant"
+                | "thinking"
+                | "content_block_delta"
+                | "result"
+                | "error"
+        )
+    }) || v.get("type").and_then(|t| t.as_str()).is_some_and(|ty| {
+        matches!(
+            ty,
+            "system" | "assistant" | "user" | "stream_event" | "result" | "error"
+        )
+    })
+}
+
+/// Parse structured JSON stdout from `claude -p --output-format json`, `gemini --output-format json`,
+/// or `agy --output-format stream-json|json`, falling back seamlessly to plain raw stdout for other
+/// CLIs or custom mock scripts.
+#[cfg(test)]
+pub fn parse_cli_json_output(raw: &str) -> Result<ParsedCliOutput> {
+    parse_cli_json_output_with_mode(raw, true)
+}
+
+/// Like `parse_cli_json_output`, with an explicit `expects_json` mode derived from whether the CLI
+/// was invoked with `--output-format json|stream-json`. When `expects_json == false`, mixed plain
+/// text that happens to quote a standalone JSON line is returned verbatim instead of being misparsed.
+pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<ParsedCliOutput> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ParsedCliOutput {
+            text: raw.to_string(),
+            usage: None,
+            model: None,
+        });
+    }
+
+    let whole_obj = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .filter(|v| v.is_object());
+    let non_empty_lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let parsed_lines: Vec<serde_json::Value> = non_empty_lines
+        .iter()
+        .filter_map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .filter(|v| v.is_object())
+        })
+        .collect();
+    let all_lines_json = !non_empty_lines.is_empty() && parsed_lines.len() == non_empty_lines.len();
+
+    if !expects_json && whole_obj.is_none() && !all_lines_json {
+        return Ok(ParsedCliOutput {
+            text: raw.to_string(),
+            usage: None,
+            model: None,
+        });
+    }
+
+    if let Some(err_frame) = parsed_lines.iter().rev().find(|v| {
+        v.get("event").and_then(|e| e.as_str()) == Some("error")
+            || v.get("type").and_then(|t| t.as_str()) == Some("error")
+    }) {
+        bail!(
+            "CLI driver stream returned error: {}",
+            extract_stream_error_message(err_frame)
+        );
+    }
+
+    let candidate = whole_obj.or_else(|| {
+        parsed_lines
+            .iter()
+            .rev()
+            .find(|v| {
+                v.get("event").and_then(|e| e.as_str()) == Some("result")
+                    || v.get("result").is_some()
+                    || v.get("response").is_some()
+            })
+            .cloned()
+    });
+
+    if let Some(v) = candidate {
+        if v.get("is_error").and_then(|x| x.as_bool()) == Some(true) {
+            let msg = v
+                .get("result")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown CLI JSON error");
+            bail!("CLI driver returned error: {msg}");
+        }
+        // Antigravity (`agy --output-format stream-json`) terminal event:
+        // {"event":"result","result":{"status":"SUCCESS","response":"...","usage":{...}}}
+        if let Some(res_obj) = v.get("result").and_then(|x| x.as_object()) {
+            if let Some(status) = res_obj.get("status").and_then(|x| x.as_str())
+                && !status.eq_ignore_ascii_case("SUCCESS")
+            {
+                let msg = res_obj
+                    .get("error")
+                    .and_then(|x| x.as_str())
+                    .or_else(|| res_obj.get("response").and_then(|x| x.as_str()))
+                    .unwrap_or("unknown agy CLI error");
+                bail!("CLI driver returned error ({status}): {msg}");
+            }
+            if let Some(resp_text) = res_obj.get("response").and_then(|x| x.as_str()) {
+                let res_val = serde_json::Value::Object(res_obj.clone());
+                let usage = extract_agy_usage(&res_val);
+                let model = res_obj
+                    .get("model")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        parsed_lines.iter().find_map(|ln| {
+                            ln.get("init")
+                                .and_then(|i| i.get("model"))
+                                .and_then(|m| m.as_str())
+                                .or_else(|| ln.get("model").and_then(|m| m.as_str()))
+                                .map(|s| s.to_string())
+                        })
+                    });
+                return Ok(ParsedCliOutput {
+                    text: resp_text.to_string(),
+                    usage,
+                    model,
+                });
+            }
+        }
+        if let Some(res_text) = v.get("result").and_then(|x| x.as_str()) {
+            let model = v
+                .get("modelUsage")
+                .and_then(|x| x.as_object())
+                .and_then(|m| m.keys().next().cloned())
+                .or_else(|| {
+                    parsed_lines.iter().find_map(|ln| {
+                        ln.get("model")
+                            .and_then(|m| m.as_str())
+                            .map(|s| s.to_string())
+                    })
+                });
+            let usage = extract_claude_usage(&v);
+            return Ok(ParsedCliOutput {
+                text: res_text.to_string(),
+                usage,
+                model,
+            });
+        }
+        if let Some(status) = v.get("status").and_then(|x| x.as_str())
+            && !status.eq_ignore_ascii_case("SUCCESS")
+        {
+            let msg = v
+                .get("error")
+                .and_then(|x| x.as_str())
+                .or_else(|| v.get("response").and_then(|x| x.as_str()))
+                .unwrap_or("unknown CLI JSON error");
+            bail!("CLI driver returned error ({status}): {msg}");
+        }
+        if let Some(resp_text) = v.get("response").and_then(|x| x.as_str()) {
+            let (gem_usage, gem_model) = extract_gemini_usage(&v);
+            let usage = gem_usage.or_else(|| extract_agy_usage(&v));
+            let model = gem_model.or_else(|| {
+                v.get("model")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
+            });
+            return Ok(ParsedCliOutput {
+                text: resp_text.to_string(),
+                usage,
+                model,
+            });
+        }
+    } else if all_lines_json && parsed_lines.iter().any(is_known_stream_json_frame) {
+        bail!("CLI driver stream-json output truncated before terminal result frame");
+    }
+
+    Ok(ParsedCliOutput {
+        text: raw.to_string(),
+        usage: None,
+        model: None,
+    })
+}
+
+pub(super) fn truncate_one_line(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn first_non_empty_line(raw: &str, max_chars: usize) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(truncate_one_line(line, max_chars))
+}
+
+fn format_tok_count(n: u64) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+pub(super) fn format_usage_compact(u: &TokenUsage) -> String {
+    let mut parts = vec![format!("in={}", format_tok_count(u.input_tokens))];
+    if u.cache_read_tokens > 0 {
+        parts.push(format!("cached={}", format_tok_count(u.cache_read_tokens)));
+    }
+    if u.cache_write_tokens > 0 {
+        parts.push(format!("cwrite={}", format_tok_count(u.cache_write_tokens)));
+    }
+    parts.push(format!("out={}", format_tok_count(u.output_tokens)));
+    parts.join(" ")
+}
+
+fn extract_brief_tool_arg(params: &serde_json::Value) -> Option<String> {
+    let obj = params.as_object()?;
+    for key in [
+        "Path",
+        "path",
+        "file_path",
+        "TargetFile",
+        "CommandLine",
+        "command",
+        "cmd",
+        "Query",
+        "query",
+        "Pattern",
+        "pattern",
+        "SearchPath",
+        "DirectoryPath",
+        "Role",
+        "TypeName",
+        "description",
+    ] {
+        if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
+            let t = val.trim();
+            if !t.is_empty() {
+                return Some(truncate_one_line(t, 96));
+            }
+        }
+    }
+    None
+}
+
+fn extract_json_error_text(err: &serde_json::Value) -> Option<String> {
+    if err.is_null() {
+        return None;
+    }
+    if let Some(s) = err.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| truncate_one_line(t, 140));
+    }
+    if let Some(obj) = err.as_object() {
+        let ty = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let msg = obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("error").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim();
+        let combined = match (ty.is_empty(), msg.is_empty()) {
+            (false, false) => format!("{ty}: {msg}"),
+            (true, false) => msg.to_string(),
+            (false, true) => ty.to_string(),
+            (true, true) => err.to_string(),
+        };
+        return Some(truncate_one_line(&combined, 140));
+    }
+    Some(truncate_one_line(&err.to_string(), 140))
+}
+
+fn nonzero_command_exit_hint(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Command exited with code ") {
+            let code_str = rest.trim_end_matches('.');
+            if let Ok(code) = code_str.parse::<i32>()
+                && code != 0
+            {
+                return Some(format!("exit {code}"));
+            }
+        }
+    }
+    None
+}
+
+/// Stateful per-invocation summarizer turning CLI NDJSON (`agy`, `claude`) or plain stdout/stderr
+/// lines into compact, human-readable 1-line progress logs for the Swarm / Cook console.
+#[derive(Debug, Default)]
+pub struct StreamSummarizer {
+    seen_active_tools: HashSet<u64>,
+    seen_subagents: HashSet<(u64, String)>,
+    agent_text_buf: std::collections::HashMap<u64, String>,
+}
+
+impl StreamSummarizer {
+    pub fn summarize_stderr_line(line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(format!("[stderr] {}", truncate_one_line(trimmed, 200)))
+    }
+
+    pub fn summarize_stdout_line(&mut self, family: &str, line: &str) -> Vec<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return vec![format!("[{family}] {}", truncate_one_line(trimmed, 160))];
+        };
+
+        // Antigravity (`agy --output-format stream-json`) NDJSON schema
+        if let Some(ev) = v.get("event").and_then(|e| e.as_str()) {
+            return self.summarize_agy_event(ev, &v);
+        }
+
+        // Claude Code (`claude -p --output-format stream-json --verbose`) NDJSON schema
+        if let Some(ty) = v.get("type").and_then(|t| t.as_str()) {
+            return Self::summarize_claude_event(ty, &v);
+        }
+
+        Vec::new()
+    }
+
+    fn summarize_agy_event(&mut self, ev: &str, v: &serde_json::Value) -> Vec<String> {
+        let mut out = Vec::new();
+        match ev {
+            "init" => {
+                let mut parts = Vec::new();
+                if let Some(m) = v
+                    .get("init")
+                    .and_then(|i| i.get("model"))
+                    .and_then(|m| m.as_str())
+                    .or_else(|| v.get("model").and_then(|m| m.as_str()))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    parts.push(format!("model={}", m.trim()));
+                }
+                if let Some(cid) = v
+                    .get("conversation_id")
+                    .and_then(|c| c.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let short: String = cid.chars().take(8).collect();
+                    parts.push(format!("conv={short}"));
+                }
+                if parts.is_empty() {
+                    out.push("[agy] init".into());
+                } else {
+                    out.push(format!("[agy] init · {}", parts.join(" · ")));
+                }
+            }
+            "step_update" => {
+                let Some(su) = v.get("step_update") else {
+                    return out;
+                };
+                let idx = su.get("step_index").and_then(|n| n.as_u64());
+                let idx_tag = idx.map(|i| format!("#{i} ")).unwrap_or_default();
+                let state = su.get("state").and_then(|s| s.as_str()).unwrap_or("");
+                let stype = su.get("step_type").and_then(|s| s.as_str()).unwrap_or("");
+                let dur = su.get("duration_seconds").and_then(|d| d.as_f64());
+
+                if let Some(subs) = su
+                    .get("subagent_info")
+                    .and_then(|si| si.get("subagents"))
+                    .and_then(|a| a.as_array())
+                {
+                    for sub in subs {
+                        let tname = sub
+                            .get("type_name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("subagent");
+                        let role = sub.get("role").and_then(|s| s.as_str()).unwrap_or("");
+                        let key = (idx.unwrap_or(0), format!("{tname}:{role}"));
+                        if self.seen_subagents.insert(key) {
+                            if role.is_empty() {
+                                out.push(format!("[agy] {idx_tag}subagent {tname}"));
+                            } else {
+                                out.push(format!("[agy] {idx_tag}subagent {tname} ({role})"));
+                            }
+                        }
+                    }
+                }
+
+                let is_tool = stype == "tool"
+                    || su.get("tool_name").is_some()
+                    || su.get("tool_info").is_some();
+                if is_tool {
+                    let tinfo = su.get("tool_info");
+                    let name = su
+                        .get("tool_name")
+                        .and_then(|s| s.as_str())
+                        .or_else(|| tinfo.and_then(|ti| ti.get("name")).and_then(|s| s.as_str()))
+                        .unwrap_or("tool");
+                    let arg = tinfo
+                        .and_then(|ti| ti.get("parameters"))
+                        .and_then(extract_brief_tool_arg);
+                    let dur_tag = dur.map(|d| format!(" ({d:.1}s)")).unwrap_or_default();
+
+                    if state.eq_ignore_ascii_case("ACTIVE") {
+                        if idx.is_none_or(|i| self.seen_active_tools.insert(i)) {
+                            match arg {
+                                Some(a) => out.push(format!("[agy] {idx_tag}tool {name}: {a}")),
+                                None => out.push(format!("[agy] {idx_tag}tool {name}")),
+                            }
+                        }
+                    } else if state.eq_ignore_ascii_case("DONE") {
+                        if let Some(err_txt) = tinfo
+                            .and_then(|ti| ti.get("error"))
+                            .and_then(extract_json_error_text)
+                        {
+                            out.push(format!(
+                                "[agy] {idx_tag}tool {name} ERROR{dur_tag}: {err_txt}"
+                            ));
+                        } else if let Some(exit_hint) = tinfo
+                            .and_then(|ti| ti.get("output"))
+                            .and_then(|o| o.as_str())
+                            .and_then(nonzero_command_exit_hint)
+                        {
+                            out.push(format!(
+                                "[agy] {idx_tag}tool {name} ({exit_hint}{})",
+                                dur.map(|d| format!(", {d:.1}s")).unwrap_or_default()
+                            ));
+                        } else if idx.is_none_or(|i| !self.seen_active_tools.contains(&i)) {
+                            match arg {
+                                Some(a) => {
+                                    out.push(format!("[agy] {idx_tag}tool {name}: {a}{dur_tag}"))
+                                }
+                                None => out.push(format!("[agy] {idx_tag}tool {name}{dur_tag}")),
+                            }
+                        } else if dur.is_some_and(|d| d >= 1.0) {
+                            out.push(format!("[agy] {idx_tag}tool {name} done{dur_tag}"));
+                        }
+                    }
+                } else if stype == "agent_response" {
+                    let step_key = idx.unwrap_or(0);
+                    if let Some(delta) = su.get("text_delta").and_then(|s| s.as_str())
+                        && !delta.is_empty()
+                    {
+                        let buf = self.agent_text_buf.entry(step_key).or_default();
+                        for ch in delta.chars() {
+                            if buf.len() + ch.len_utf8() > 512 {
+                                break;
+                            }
+                            buf.push(ch);
+                        }
+                    }
+                    if state.eq_ignore_ascii_case("DONE") {
+                        let buffered = self.agent_text_buf.remove(&step_key);
+                        let mut meta = Vec::new();
+                        if let Some(d) = dur {
+                            meta.push(format!("{d:.1}s"));
+                        }
+                        if let Some(u) = extract_agy_usage(su) {
+                            meta.push(format_usage_compact(&u));
+                        }
+                        let meta_str = if meta.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", meta.join(", "))
+                        };
+                        let snippet = buffered
+                            .as_deref()
+                            .and_then(|s| first_non_empty_line(s, 110))
+                            .or_else(|| {
+                                su.get("text")
+                                    .or_else(|| su.get("response"))
+                                    .or_else(|| su.get("content"))
+                                    .and_then(|s| s.as_str())
+                                    .and_then(|s| first_non_empty_line(s, 110))
+                            });
+                        match snippet {
+                            Some(sn) => out.push(format!("[agy] {idx_tag}reply{meta_str}: {sn}")),
+                            None if !meta_str.is_empty() => {
+                                out.push(format!("[agy] {idx_tag}reply{meta_str}"))
+                            }
+                            None => {}
+                        }
+                    }
+                } else if let Some(err_txt) = su.get("error").and_then(extract_json_error_text) {
+                    out.push(format!("[agy] {idx_tag}error: {err_txt}"));
+                }
+            }
+            "result" => {
+                if let Some(r) = v.get("result") {
+                    let status = r.get("status").and_then(|s| s.as_str()).unwrap_or("DONE");
+                    let mut meta = Vec::new();
+                    if let Some(d) = r.get("duration_seconds").and_then(|d| d.as_f64()) {
+                        meta.push(format!("{d:.1}s"));
+                    }
+                    if let Some(n) = r.get("num_turns").and_then(|n| n.as_u64()) {
+                        meta.push(format!("{n} {}", if n == 1 { "turn" } else { "turns" }));
+                    }
+                    if let Some(u) = extract_agy_usage(r) {
+                        meta.push(format_usage_compact(&u));
+                    }
+                    if meta.is_empty() {
+                        out.push(format!("[agy] result {status}"));
+                    } else {
+                        out.push(format!("[agy] result {status} ({})", meta.join(", ")));
+                    }
+                }
+            }
+            "error" => {
+                let err_txt = v
+                    .get("error")
+                    .and_then(extract_json_error_text)
+                    .or_else(|| v.get("message").and_then(extract_json_error_text))
+                    .unwrap_or_else(|| truncate_one_line(&v.to_string(), 140));
+                out.push(format!("[agy] error: {err_txt}"));
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn summarize_claude_event(ty: &str, v: &serde_json::Value) -> Vec<String> {
+        let mut out = Vec::new();
+        match ty {
+            "system" if v.get("subtype").and_then(|s| s.as_str()) == Some("init") => {
+                let mut parts = Vec::new();
+                if let Some(m) = v
+                    .get("model")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    parts.push(format!("model={}", m.trim()));
+                }
+                if let Some(sid) = v
+                    .get("session_id")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let short: String = sid.chars().take(8).collect();
+                    parts.push(format!("session={short}"));
+                }
+                if parts.is_empty() {
+                    out.push("[claude] init".into());
+                } else {
+                    out.push(format!("[claude] init · {}", parts.join(" · ")));
+                }
+            }
+            "assistant" => {
+                if let Some(items) = v
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    for item in items {
+                        match item.get("type").and_then(|s| s.as_str()) {
+                            Some("tool_use") => {
+                                let name =
+                                    item.get("name").and_then(|s| s.as_str()).unwrap_or("tool");
+                                let arg = item.get("input").and_then(extract_brief_tool_arg);
+                                match arg {
+                                    Some(a) => out.push(format!("[claude] tool {name}: {a}")),
+                                    None => out.push(format!("[claude] tool {name}")),
+                                }
+                            }
+                            Some("text") => {
+                                if let Some(line) = item
+                                    .get("text")
+                                    .and_then(|s| s.as_str())
+                                    .and_then(|s| first_non_empty_line(s, 110))
+                                {
+                                    out.push(format!("[claude] {line}"));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "user" => {
+                if let Some(items) = v
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    for item in items {
+                        if item.get("type").and_then(|s| s.as_str()) == Some("tool_result")
+                            && item.get("is_error").and_then(|b| b.as_bool()) == Some(true)
+                        {
+                            let msg = item
+                                .get("content")
+                                .and_then(|c| {
+                                    c.as_str()
+                                        .and_then(|s| first_non_empty_line(s, 120))
+                                        .or_else(|| {
+                                            c.as_array().and_then(|arr| {
+                                                arr.iter().find_map(|x| {
+                                                    x.get("text")
+                                                        .and_then(|t| t.as_str())
+                                                        .and_then(|s| first_non_empty_line(s, 120))
+                                                })
+                                            })
+                                        })
+                                })
+                                .unwrap_or_else(|| "tool failed".into());
+                            out.push(format!("[claude] tool ERROR: {msg}"));
+                        }
+                    }
+                }
+            }
+            "result" => {
+                let status = if v.get("is_error").and_then(|b| b.as_bool()) == Some(true) {
+                    "error"
+                } else {
+                    v.get("subtype").and_then(|s| s.as_str()).unwrap_or("done")
+                };
+                let mut meta = Vec::new();
+                if let Some(ms) = v.get("duration_ms").and_then(|d| d.as_u64()) {
+                    meta.push(format!("{:.1}s", ms as f64 / 1000.0));
+                }
+                if let Some(n) = v.get("num_turns").and_then(|n| n.as_u64()) {
+                    meta.push(format!("{n} {}", if n == 1 { "turn" } else { "turns" }));
+                }
+                if let Some(u) = extract_claude_usage(v) {
+                    meta.push(format_usage_compact(&u));
+                }
+                if meta.is_empty() {
+                    out.push(format!("[claude] result {status}"));
+                } else {
+                    out.push(format!("[claude] result {status} ({})", meta.join(", ")));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+pub(super) struct CliCallParams<'a> {
+    pub cmd: &'a [String],
+    pub stdin_prompt: bool,
+    pub prompt: &'a str,
+    pub cwd: &'a Path,
+    pub opts: &'a InvokeOptions,
+}
+
+fn build_cli_effective_prompt(
+    family: CliFamily,
+    prompt: &str,
+    opts: &InvokeOptions,
+    policy_flags: &mut Vec<String>,
+) -> Option<String> {
+    if family == CliFamily::Claude {
+        return None;
+    }
+    let custom_sp = opts
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sp = if matches!(
+        family,
+        CliFamily::Agy | CliFamily::Codex | CliFamily::Gemini
+    ) {
+        effective_system_prompt(opts)
+    } else {
+        custom_sp
+    };
+    sp.map(|sp| {
+        if custom_sp.is_some() {
+            policy_flags.push("custom_system_prompt".into());
+        } else {
+            policy_flags.push("referee_system_prompt".into());
+        }
+        format!("[System instructions]\n{sp}\n\n{prompt}")
+    })
+}
+
+pub(super) async fn invoke_cli_driver_streaming(
+    params: CliCallParams<'_>,
+    log_tx: Option<&broadcast::Sender<String>>,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+    started: Instant,
+) -> Result<DriverInvocation> {
+    let CliCallParams {
+        cmd,
+        stdin_prompt,
+        prompt,
+        cwd,
+        opts,
+    } = params;
+    let anthropic_key_set = std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+    let mut prep = prepare_cli_invocation(cmd, stdin_prompt, opts, anthropic_key_set)?;
+    let family = detect_cli_family(&prep.bin);
+    let effective_prompt_owned =
+        build_cli_effective_prompt(family, prompt, opts, &mut prep.policy_flags);
+    let effective_prompt: &str = effective_prompt_owned.as_deref().unwrap_or(prompt);
+    // Isolate blind referees in an empty tempdir so tool-capable CLIs (`codex`, `gemini`,
+    // `agy`, etc.) cannot read workspace `## Notes`, `routes.toml`, or `.evidence/`.
+    // Declared before `child` so Rust drops `child` (`kill_on_drop`) before removing the dir.
+    let isolated_dir = if opts.role == DriverRole::Referee {
+        Some(
+            tempfile::Builder::new()
+                .prefix("autocrank-referee-")
+                .tempdir()
+                .context("failed to create isolated tempdir for blind referee")?,
+        )
+    } else {
+        None
+    };
+    let resolved_bin = {
+        let bp = Path::new(&prep.bin);
+        if isolated_dir.is_some() && bp.is_relative() && bp.components().count() > 1 {
+            cwd.join(bp)
+        } else {
+            bp.to_path_buf()
+        }
+    };
+    let effective_cwd = isolated_dir.as_ref().map(|d| d.path()).unwrap_or(cwd);
+    let mut command = Command::new(&resolved_bin);
+    command.args(&prep.args).current_dir(effective_cwd);
+    if isolated_dir.is_some() {
+        command
+            .env("PWD", effective_cwd)
+            .env_remove("OLDPWD")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE");
+    }
+    configure_process_group(&mut command);
+    if !prep.env_overrides.iter().any(|(k, _)| k == "PATH") {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        if let Some(new_path) =
+            child_path_with_current_exe(std::env::var_os("PATH").as_deref(), exe_dir.as_deref())
+        {
+            command.env("PATH", new_path);
+        }
+    }
+    for (k, v) in &prep.env_overrides {
+        command.env(k, v);
+    }
+    if prep.stdin_prompt {
+        command.stdin(Stdio::piped());
+    } else {
+        command.arg(effective_prompt).stdin(Stdio::null());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        bail!("CLI driver `{}` cancelled", prep.bin);
+    }
+
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("failed to spawn CLI driver `{}`", prep.bin))?;
+    let mut pg_guard = ProcessGroupGuard::new(&child);
+
+    let stdin_task = if prep.stdin_prompt {
+        child.stdin.take().map(|mut stdin| {
+            let payload = if prep.stdin_stream_json {
+                let line = serde_json::json!({
+                    "event": "user",
+                    "message": { "content": effective_prompt }
+                });
+                format!("{line}\n").into_bytes()
+            } else {
+                effective_prompt.as_bytes().to_vec()
+            };
+            let h = tokio::spawn(async move {
+                let res = stdin.write_all(&payload).await;
+                let _ = stdin.shutdown().await;
+                res
+            });
+            pg_guard.track_task(h.abort_handle());
+            h
+        })
+    } else {
+        None
+    };
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("missing piped stdout for CLI driver `{}`", prep.bin))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("missing piped stderr for CLI driver `{}`", prep.bin))?;
+
+    let out_tx = log_tx.cloned();
+    let family_str = family.as_str().to_string();
+    let stdout_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut raw = String::new();
+        let mut byte_buf: Vec<u8> = Vec::new();
+        let mut summarizer = StreamSummarizer::default();
+        loop {
+            byte_buf.clear();
+            match reader.read_until(b'\n', &mut byte_buf).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&byte_buf);
+                    raw.push_str(&line);
+                    if let Some(ref tx) = out_tx {
+                        for summary in summarizer.summarize_stdout_line(&family_str, &line) {
+                            let _ = tx.send(summary);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        raw
+    });
+    pg_guard.track_task(stdout_task.abort_handle());
+
+    let err_tx = log_tx.cloned();
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut raw = String::new();
+        let mut byte_buf: Vec<u8> = Vec::new();
+        loop {
+            byte_buf.clear();
+            match reader.read_until(b'\n', &mut byte_buf).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&byte_buf);
+                    raw.push_str(&line);
+                    if let Some(ref tx) = err_tx
+                        && let Some(summary) = StreamSummarizer::summarize_stderr_line(&line)
+                    {
+                        let _ = tx.send(summary);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        raw
+    });
+    pg_guard.track_task(stderr_task.abort_handle());
+
+    let status = if let Some(ref mut crx) = cancel_rx {
+        if *crx.borrow() {
+            pg_guard.kill_group_and_abort();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            pg_guard.disarm();
+            bail!("CLI driver `{}` cancelled", prep.bin);
+        }
+        tokio::select! {
+            res = child.wait() => res.with_context(|| format!("failed to wait on CLI driver `{}`", prep.bin))?,
+            _ = wait_for_cancel(crx) => {
+                pg_guard.kill_group_and_abort();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                pg_guard.disarm();
+                if let Some(tx) = log_tx {
+                    let _ = tx.send(format!("[{family}] cancelled; terminated `{}`.", prep.bin));
+                }
+                bail!("CLI driver `{}` cancelled", prep.bin);
+            }
+        }
+    } else {
+        child
+            .wait()
+            .await
+            .with_context(|| format!("failed to wait on CLI driver `{}`", prep.bin))?
+    };
+
+    // Drain stdout/stderr/stdin bounded by `POST_EXIT_PIPE_GRACE` and `cancel_rx` so a
+    // surviving grandchild that inherited pipes cannot hang post-exit collection.
+    let mut drain_fut = Box::pin(async {
+        let stdin_err = if let Some(st) = stdin_task {
+            match st.await {
+                Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => Some(e),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let raw_out = stdout_task.await.unwrap_or_default();
+        let raw_err = stderr_task.await.unwrap_or_default();
+        (stdin_err, raw_out, raw_err)
+    });
+
+    let drained = if let Some(ref mut crx) = cancel_rx {
+        tokio::select! {
+            res = &mut drain_fut => Some(res),
+            _ = tokio::time::sleep(POST_EXIT_PIPE_GRACE) => None,
+            _ = wait_for_cancel(crx) => {
+                pg_guard.kill_group_and_abort();
+                pg_guard.disarm();
+                if let Some(tx) = log_tx {
+                    let _ = tx.send(format!("[{family}] cancelled; terminated `{}`.", prep.bin));
+                }
+                bail!("CLI driver `{}` cancelled", prep.bin);
+            }
+        }
+    } else {
+        tokio::time::timeout(POST_EXIT_PIPE_GRACE, &mut drain_fut)
+            .await
+            .ok()
+    };
+
+    let (stdin_err, raw_stdout, raw_stderr) = match drained {
+        Some(res) => {
+            pg_guard.disarm();
+            res
+        }
+        None => {
+            pg_guard.kill_group_only();
+            let res = tokio::time::timeout(Duration::from_millis(250), &mut drain_fut)
+                .await
+                .unwrap_or_default();
+            pg_guard.kill_group_and_abort();
+            pg_guard.disarm();
+            res
+        }
+    };
+    if let Some(e) = stdin_err {
+        return Err(e).with_context(|| {
+            format!(
+                "failed writing prompt to stdin of CLI driver `{}`",
+                prep.bin
+            )
+        });
+    }
+
+    if !status.success() {
+        let err_detail = if !raw_stderr.trim().is_empty() {
+            raw_stderr
+        } else {
+            raw_stdout.chars().take(1500).collect()
+        };
+        bail!(
+            "CLI driver `{}` exited {:?}:\n{}",
+            prep.bin,
+            status.code(),
+            err_detail
+        );
+    }
+    let parsed = parse_cli_json_output_with_mode(&raw_stdout, prep.expects_json)?;
+    let requests = parsed.usage.into_iter().collect();
+    let model = parsed.model.or_else(|| opts.model.clone());
+    Ok(DriverInvocation {
+        text: parsed.text,
+        requests,
+        model,
+        harness: prep.harness,
+        wall_ms: started.elapsed().as_millis() as u64,
+        warnings: prep.warnings,
+        policy_flags: prep.policy_flags,
+        #[cfg(test)]
+        raw_stdout: Some(raw_stdout),
+    })
+}

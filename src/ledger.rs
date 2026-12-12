@@ -73,39 +73,37 @@ impl RunLedgerEntry {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "ledger entry builder; consolidate into params struct in P2-12"
-)]
-pub fn build_ledger_entry(
-    task_type: &str,
-    role: &str,
-    thread: &str,
-    card: Option<&str>,
-    claim_hash_before: Option<&str>,
-    claim_hash_after: Option<&str>,
-    driver: &str,
-    effort: Option<&str>,
-    raw_outcome: &str,
-    inv: &DriverInvocation,
-) -> RunLedgerEntry {
+#[derive(Debug, Clone, Copy)]
+pub struct LedgerEntryInput<'a> {
+    pub task_type: &'a str,
+    pub role: &'a str,
+    pub thread: &'a str,
+    pub card: Option<&'a str>,
+    pub claim_hash_before: Option<&'a str>,
+    pub claim_hash_after: Option<&'a str>,
+    pub driver: &'a str,
+    pub effort: Option<&'a str>,
+    pub raw_outcome: &'a str,
+}
+
+pub fn build_ledger_entry(input: LedgerEntryInput<'_>, inv: &DriverInvocation) -> RunLedgerEntry {
     RunLedgerEntry {
         schema_version: LEDGER_SCHEMA_VERSION,
         run_id: new_run_id(),
         recorded_at: Utc::now(),
-        task_type: task_type.to_string(),
-        role: role.to_string(),
-        thread: thread.to_string(),
-        card: card.map(|s| s.to_string()),
-        claim_hash_before: claim_hash_before.map(|s| s.to_string()),
-        claim_hash_after: claim_hash_after.map(|s| s.to_string()),
-        driver: driver.to_string(),
+        task_type: input.task_type.to_string(),
+        role: input.role.to_string(),
+        thread: input.thread.to_string(),
+        card: input.card.map(|s| s.to_string()),
+        claim_hash_before: input.claim_hash_before.map(|s| s.to_string()),
+        claim_hash_after: input.claim_hash_after.map(|s| s.to_string()),
+        driver: input.driver.to_string(),
         model: inv.model.clone(),
-        effort: effort.map(|s| s.to_string()),
+        effort: input.effort.map(|s| s.to_string()),
         harness: inv.harness.clone(),
         requests: inv.requests.clone(),
         wall_ms: inv.wall_ms,
-        raw_outcome: raw_outcome.to_string(),
+        raw_outcome: input.raw_outcome.to_string(),
         policy_flags: inv.policy_flags.clone(),
     }
 }
@@ -1313,15 +1311,17 @@ mod tests {
             raw_stdout: None,
         };
         let e1 = build_ledger_entry(
-            "referee",
-            "referee",
-            "t1",
-            Some("c1"),
-            Some("h1"),
-            Some("h1"),
-            "claude-code",
-            Some("high"),
-            "PASS",
+            LedgerEntryInput {
+                task_type: "referee",
+                role: "referee",
+                thread: "t1",
+                card: Some("c1"),
+                claim_hash_before: Some("h1"),
+                claim_hash_after: Some("h1"),
+                driver: "claude-code",
+                effort: Some("high"),
+                raw_outcome: "PASS",
+            },
             &inv1,
         );
         let p1 = write_run_ledger_entry(dir.path(), &e1).unwrap();
@@ -1355,15 +1355,17 @@ mod tests {
             raw_stdout: None,
         };
         let e2 = build_ledger_entry(
-            "referee",
-            "referee",
-            "t2",
-            Some("c2"),
-            Some("h2"),
-            Some("h2"),
-            "claude-code",
-            Some("high"),
-            "GAP",
+            LedgerEntryInput {
+                task_type: "referee",
+                role: "referee",
+                thread: "t2",
+                card: Some("c2"),
+                claim_hash_before: Some("h2"),
+                claim_hash_after: Some("h2"),
+                driver: "claude-code",
+                effort: Some("high"),
+                raw_outcome: "GAP",
+            },
             &inv2,
         );
         write_run_ledger_entry(dir.path(), &e2).unwrap();
@@ -1659,15 +1661,17 @@ mod tests {
                 raw_stdout: None,
             };
             let e = build_ledger_entry(
-                "referee",
-                "referee",
-                th,
-                Some(if th == "t1" { "c-fail" } else { "c-waived" }),
-                Some("h"),
-                Some("h"),
-                "codex-cli",
-                Some("high"),
-                outc,
+                LedgerEntryInput {
+                    task_type: "referee",
+                    role: "referee",
+                    thread: th,
+                    card: Some(if th == "t1" { "c-fail" } else { "c-waived" }),
+                    claim_hash_before: Some("h"),
+                    claim_hash_after: Some("h"),
+                    driver: "codex-cli",
+                    effort: Some("high"),
+                    raw_outcome: outc,
+                },
                 &inv,
             );
             write_run_ledger_entry(root, &e).unwrap();

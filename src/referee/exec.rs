@@ -802,15 +802,17 @@ pub async fn execute_prepared_referee_pass(
                 invocation,
             }) => {
                 let ledger_entry = crate::ledger::build_ledger_entry(
-                    "referee",
-                    "referee",
-                    &prepared.snapshot.thread,
-                    Some(&prepared.snapshot.claim),
-                    Some(&prepared.snapshot.claim_hash),
-                    Some(&prepared.snapshot.claim_hash),
-                    opts.driver_name,
-                    Some(opts.effort.as_str()),
-                    "parse_error",
+                    crate::ledger::LedgerEntryInput {
+                        task_type: "referee",
+                        role: "referee",
+                        thread: &prepared.snapshot.thread,
+                        card: Some(&prepared.snapshot.claim),
+                        claim_hash_before: Some(&prepared.snapshot.claim_hash),
+                        claim_hash_after: Some(&prepared.snapshot.claim_hash),
+                        driver: opts.driver_name,
+                        effort: Some(opts.effort.as_str()),
+                        raw_outcome: "parse_error",
+                    },
                     &invocation,
                 );
                 crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
@@ -832,15 +834,17 @@ pub async fn execute_prepared_referee_pass(
                     "retry_error"
                 };
                 let ledger_entry = crate::ledger::build_ledger_entry(
-                    "referee",
-                    "referee",
-                    &prepared.snapshot.thread,
-                    Some(&prepared.snapshot.claim),
-                    Some(&prepared.snapshot.claim_hash),
-                    Some(&prepared.snapshot.claim_hash),
-                    opts.driver_name,
-                    Some(opts.effort.as_str()),
-                    outcome,
+                    crate::ledger::LedgerEntryInput {
+                        task_type: "referee",
+                        role: "referee",
+                        thread: &prepared.snapshot.thread,
+                        card: Some(&prepared.snapshot.claim),
+                        claim_hash_before: Some(&prepared.snapshot.claim_hash),
+                        claim_hash_after: Some(&prepared.snapshot.claim_hash),
+                        driver: opts.driver_name,
+                        effort: Some(opts.effort.as_str()),
+                        raw_outcome: outcome,
+                    },
                     &invocation,
                 );
                 crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
@@ -857,15 +861,17 @@ pub async fn execute_prepared_referee_pass(
 
     let outcome_str = verdict.to_string();
     let ledger_entry = crate::ledger::build_ledger_entry(
-        "referee",
-        "referee",
-        &prepared.snapshot.thread,
-        Some(&prepared.snapshot.claim),
-        Some(&prepared.snapshot.claim_hash),
-        Some(&prepared.snapshot.claim_hash),
-        opts.driver_name,
-        Some(opts.effort.as_str()),
-        &outcome_str,
+        crate::ledger::LedgerEntryInput {
+            task_type: "referee",
+            role: "referee",
+            thread: &prepared.snapshot.thread,
+            card: Some(&prepared.snapshot.claim),
+            claim_hash_before: Some(&prepared.snapshot.claim_hash),
+            claim_hash_after: Some(&prepared.snapshot.claim_hash),
+            driver: opts.driver_name,
+            effort: Some(opts.effort.as_str()),
+            raw_outcome: &outcome_str,
+        },
         &inv,
     );
     crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
