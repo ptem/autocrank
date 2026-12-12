@@ -530,7 +530,7 @@ pub fn page_shell(
                 ""
             };
             format!(
-                r#"<option value="{s}"{sel}>{s} ({m})</option>"#,
+                r#"<option value="{s}" data-mode="{m}"{sel}>{s} ({m})</option>"#,
                 s = escape_html(slug),
                 m = td.config.mode
             )
@@ -1174,12 +1174,68 @@ pub fn page_shell(
         }}
       }});
     }};
+    window.autocrankSwitchThread = function (sel) {{
+      if (!sel || !sel.value) return;
+      var next = sel.value;
+      var enc = encodeURIComponent(next);
+      var activeTab = sel.getAttribute("data-active-tab") || "";
+      var isStatic = !!(document.body && document.body.hasAttribute("data-static-export")) || location.protocol === "file:";
+      var p = location.pathname || "";
+
+      if ((activeTab === "library" || /^\/library(\/|$)/.test(p)) && !isStatic && typeof window.autocrankSyncLibraryThread === "function") {{
+        try {{ sessionStorage.setItem("autocrank_last_thread", next); }} catch (_) {{}}
+        window.autocrankSyncLibraryThread();
+        return;
+      }}
+
+      if (window.AUTOCRANK_DIRTY && !window.confirm("You have unsaved edits. Discard them and switch threads?")) {{
+        var curOpt = sel.querySelector("option[selected]");
+        if (curOpt) sel.value = curOpt.value;
+        return;
+      }}
+
+      if (!isStatic) {{
+        try {{ sessionStorage.setItem("autocrank_last_thread", next); }} catch (_) {{}}
+      }}
+
+      var dest;
+      if (isStatic) {{
+        var pref = sel.getAttribute("data-static-prefix") || "";
+        if (activeTab === "graph") dest = pref + "t/" + enc + "/graph/index.html";
+        else if (activeTab === "ledger") dest = pref + "t/" + enc + "/ledger/index.html";
+        else if (/\/notes(\/|$)/.test(p)) dest = pref + "t/" + enc + "/notes/index.html";
+        else dest = pref + "t/" + enc + "/index.html";
+      }} else if (activeTab === "graph" || p === "/graph" || /^\/t\/[^\/]+\/graph\/?$/.test(p)) {{
+        dest = "/t/" + enc + "/graph";
+      }} else if (activeTab === "ledger" || /^\/t\/[^\/]+\/ledger\/?$/.test(p)) {{
+        dest = "/t/" + enc + "/ledger";
+      }} else if (/^\/t\/[^\/]+\/notes\/?$/.test(p)) {{
+        dest = "/t/" + enc + "/notes";
+      }} else if (/^\/t\/[^\/]+\/routes\/?$/.test(p)) {{
+        dest = "/t/" + enc + "/routes";
+      }} else if (activeTab === "settings" || activeTab === "stats" || activeTab === "sync" || /^\/(settings|stats|sync)\/?$/.test(p)) {{
+        var sp = new URLSearchParams(location.search || "");
+        sp.set("t", next);
+        sp.delete("msg");
+        sp.delete("err");
+        dest = p + "?" + sp.toString() + (location.hash || "");
+      }} else {{
+        dest = "/t/" + enc;
+      }}
+
+      if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+      window.location = dest;
+    }};
     document.addEventListener("DOMContentLoaded", function () {{
       if (document.body && !document.body.hasAttribute("data-static-export") && location.protocol !== "file:") {{
         var tm = location.pathname.match(/^\/t\/([^\/]+)/);
         if (tm && tm[1]) {{
           try {{ sessionStorage.setItem("autocrank_last_thread", decodeURIComponent(tm[1])); }} catch (_) {{}}
         }} else {{
+          var qt = new URLSearchParams(location.search || "").get("t");
+          if (qt) {{
+            try {{ sessionStorage.setItem("autocrank_last_thread", qt); }} catch (_) {{}}
+          }}
           window.autocrankSyncLibraryThread();
         }}
       }}
@@ -1771,7 +1827,7 @@ pub fn page_shell(
       <div class="topbar-left">
         <a href="/t/{slug_esc}" class="brand" aria-label="autocrank">{wordmark_svg}</a>
         <span class="vsep"></span>
-        <select aria-label="Select thread" onchange="if(window.autocrankBusyNav)window.autocrankBusyNav();window.location='/t/' + encodeURIComponent(this.value)">
+        <select aria-label="Select thread" data-active-tab="{active_tab_esc}" data-static-prefix="" onchange="window.autocrankSwitchThread(this)">
           {thread_opts}
         </select>
         {new_thread_pop}
@@ -1806,6 +1862,7 @@ pub fn page_shell(
             ""
         },
         slug_esc = slug_esc,
+        active_tab_esc = escape_html(active_tab),
         thread_opts = thread_opts,
         wb_cls = if active_tab == "workbench" {
             "active"
