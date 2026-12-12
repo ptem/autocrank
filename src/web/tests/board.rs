@@ -1135,34 +1135,42 @@ async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invaria
     assert!(board.contains("<button type=\"button\" class=\"cb-card-title slot-title-2\" aria-pressed=\"false\">Claim 1</button>"));
     assert!(board.contains("<button type=\"button\" class=\"cb-card-title slot-title-1\" aria-pressed=\"false\">Theorem 1</button>"));
     let board_js = crate::web::assets::app_js("board.js").unwrap();
+    let board_layers_js = crate::web::assets::app_js("board-layers.js").unwrap();
     assert!(board.contains(r#"id="cb-board-data""#));
+    assert!(board.contains(r#"src="/assets/js/board-layers.js""#));
+    assert!(board.contains(r#"src="/assets/js/board-overlays.js""#));
     assert!(board.contains(r#"src="/assets/js/board.js""#));
+    assert!(board.contains(r#"src="/assets/js/board-swarm-preflight.js""#));
     assert!(board.contains(r#"src="/assets/js/board-swarm.js""#));
     assert!(board.contains("data-static-chip=\""));
     assert!(
-        board_js
+        board_layers_js
             .contains("button type=\"button\" class=\"cb-src-group-bar\" aria-expanded=\"true\"")
     );
-    assert!(board_js.contains("function ensureLiveChip(sw, stageCode)"));
     assert!(board_js.contains("setInterval(tickLiveElapsed, 1000)"));
     assert!(board_js.contains("function syncNodeAriaPressed()"));
     assert!(board_js.contains("function ensureNodeInView(el)"));
 
     let wb = app.get_ok("/t/t1/c/c1").await;
     let core_js = crate::web::assets::app_js("core.js").unwrap();
+    let wb_js = crate::web::assets::app_js("workbench.js").unwrap();
+    let swarm_strip_js = crate::web::assets::app_js("swarm-strip.js").unwrap();
     let nav_js = crate::web::assets::app_js("nav.js").unwrap();
     assert!(wb.contains("data-foot-left-err=\""));
     assert!(wb.contains(r#"data-live-rail="1""#));
-    assert!(core_js.contains("function ensureRailLiveChip(sw, code)"));
-    assert!(core_js.contains("setInterval(tickRailElapsed, 1000)"));
+    assert!(wb.contains(r#"src="/assets/js/workbench.js""#));
+    assert!(wb.contains(r#"src="/assets/js/swarm-strip.js""#));
+    assert!(core_js.contains("window.autocrankEnsureLiveChip = function (sw, stageCode)"));
+    assert!(wb_js.contains("setInterval(tickRailElapsed, 1000)"));
     assert!(nav_js.contains("applyResponsiveViewMode(true)"));
-    assert!(core_js.contains("window.__autocrankJobRedirectTimer"));
+    assert!(wb_js.contains("window.__autocrankJobRedirectTimer"));
     assert!(nav_js.contains("window.autocrankEnsureLiveSync"));
     assert!(nav_js.contains("function getJobLogEl()"));
     assert!(nav_js.contains("var lastPathSearch = location.pathname + location.search;"));
-    assert!(core_js.contains("var swarmPollGen = 0;"));
+    assert!(swarm_strip_js.contains("var swarmPollGen = 0;"));
 
     let notes_job = app.get_ok("/t/t1/notes?file=paper.tex&job=j1").await;
+    assert!(notes_job.contains(r#"src="/assets/js/workbench.js""#));
     assert!(notes_job.contains(r#"data-job-stream-url="/api/jobs/j1/stream""#));
-    assert!(core_js.contains("window.__autocrankJobES = es;"));
+    assert!(wb_js.contains("window.__autocrankJobES = es;"));
 }

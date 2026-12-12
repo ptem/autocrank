@@ -2373,7 +2373,7 @@ pub fn render_graph_page(
     let board_swarm_tag = if mode.is_read_only() {
         ""
     } else {
-        "\n<script src=\"/assets/js/board-swarm.js\" defer></script>"
+        "\n<script src=\"/assets/js/board-swarm-preflight.js\" defer></script>\n<script src=\"/assets/js/board-swarm.js\" defer></script>"
     };
     let title = if is_workspace {
         format!("Crank Board — {} (all threads)", ws.config.name)
@@ -2419,6 +2419,8 @@ pub fn render_graph_page(
 {footer_and_modals_html}
 </main>
 <script type="application/json" id="cb-board-data">{payload_json}</script>
+<script src="/assets/js/board-layers.js" defer></script>
+<script src="/assets/js/board-overlays.js" defer></script>
 <script src="/assets/js/board.js" defer></script>{board_swarm_tag}"##,
     );
 

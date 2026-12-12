@@ -947,12 +947,12 @@ async fn stats_script_json_escapes_html5_comment_and_workbench_handles_non_ascii
     let board_html = app.get_ok("/t/t1/graph").await;
     assert!(board_html.contains(r#"id="cb-swarm-drawer-err""#));
     assert!(
-        crate::web::assets::app_js("board.js")
+        crate::web::assets::app_js("board-overlays.js")
             .unwrap()
             .contains("var signoffSeq = 0;")
     );
     assert!(
-        crate::web::assets::app_js("board-swarm.js")
+        crate::web::assets::app_js("board-swarm-preflight.js")
             .unwrap()
             .contains("var preflightSeq = 0;")
     );

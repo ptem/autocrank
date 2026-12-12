@@ -85,16 +85,6 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
         ("/assets/swarm-icon.svg", "image/svg+xml"),
         ("/assets/htmx.min.js", "application/javascript"),
         ("/assets/katex.min.js", "application/javascript"),
-        ("/assets/js/core.js", "application/javascript"),
-        ("/assets/js/nav.js", "application/javascript"),
-        ("/assets/js/cook-pan.js", "application/javascript"),
-        ("/assets/js/board.js", "application/javascript"),
-        ("/assets/js/board-swarm.js", "application/javascript"),
-        ("/assets/js/ledger.js", "application/javascript"),
-        ("/assets/js/library.js", "application/javascript"),
-        ("/assets/js/notes.js", "application/javascript"),
-        ("/assets/js/settings.js", "application/javascript"),
-        ("/assets/js/sync.js", "application/javascript"),
         ("/assets/katex.min.css", "text/css"),
         ("/assets/fonts/KaTeX_Main-Regular.woff2", "font/woff2"),
     ] {
@@ -111,6 +101,25 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
             .to_str()
             .unwrap();
         assert!(ct.contains(expected_ct), "unexpected ct for {uri}: {ct}");
+    }
+    for (js_name, _) in crate::web::assets::APP_JS_FILES {
+        let uri = format!("/assets/js/{js_name}");
+        let r = ro_app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "JS asset failed: {uri}");
+        let ct = r
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            ct.contains("application/javascript"),
+            "unexpected ct for {uri}: {ct}"
+        );
     }
 
     fs::write(

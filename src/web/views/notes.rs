@@ -436,7 +436,8 @@ pub fn render_notes_workbench(
       <div class="small muted">Use <code>notes/*.md</code> for scratch thoughts and reading summaries, or <code>notes/*.tex</code> for full LaTeX proofs linked via <code>proof_file</code>.</div>
     </div>
   </aside>
-</div>"#,
+</div>
+<script src="/assets/js/workbench.js" defer></script>"#,
         title_esc = escape_html(&title_str)
     );
 

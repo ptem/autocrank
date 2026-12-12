@@ -248,7 +248,7 @@ pub fn page_shell(
     let cook_pan_tag = if mode.is_read_only() {
         ""
     } else {
-        "\n  <script src=\"/assets/js/cook-pan.js\" defer></script>"
+        "\n  <script src=\"/assets/js/swarm-strip.js\" defer></script>\n  <script src=\"/assets/js/cook-pan.js\" defer></script>"
     };
     let (initial_theme, custom_theme_style, color_scheme, editor_default, preview_width) =
         if mode.is_read_only() {

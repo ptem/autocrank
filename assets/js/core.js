@@ -48,76 +48,6 @@ function renderAutocrankMath(root, extraMacros) {
   } catch (_) {}
 }
 
-window.AUTOCRANK_MANUAL_MODE = false;
-
-function setViewMode(mode, persist) {
-  var el = document.getElementById("split-ws");
-  if (!el) return;
-  if (mode === "lean" && !el.querySelector(".ws-lean-col")) {
-    mode = el.hasAttribute("data-readonly") ? "preview" : (window.innerWidth >= 1720 ? "split" : "preview");
-  }
-  el.setAttribute("data-view-mode", mode);
-  document.querySelectorAll("[data-mode-btn]").forEach(function (b) {
-    b.classList.toggle("active", b.getAttribute("data-mode-btn") === mode);
-  });
-  if (persist !== false) {
-    window.AUTOCRANK_MANUAL_MODE = true;
-  }
-}
-
-function selectLeanFile(idx) {
-  var targetIdx = String(idx);
-  var sel = document.getElementById("wb-lean-file-sel");
-  if (sel && sel.value !== targetIdx) sel.value = targetIdx;
-  document.querySelectorAll(".lean-file-panel").forEach(function (p) {
-    if (p.getAttribute("data-lean-file-idx") === targetIdx) p.removeAttribute("hidden");
-    else p.setAttribute("hidden", "");
-  });
-}
-
-function jumpToLeanLine(idx, line) {
-  selectLeanFile(idx);
-  if (!line || line <= 0) return;
-  var panel = document.querySelector('.lean-file-panel[data-lean-file-idx="' + String(idx) + '"]');
-  if (!panel) return;
-  var row = panel.querySelector('.lean-line[data-lean-line="' + String(line) + '"]');
-  if (!row) return;
-  row.scrollIntoView({ block: "center", behavior: "smooth" });
-  row.classList.add("is-flash");
-  setTimeout(function () { row.classList.remove("is-flash"); }, 1100);
-}
-
-function jumpToLeanTarget() {
-  var panel = document.querySelector(".lean-file-panel:not([hidden])");
-  if (!panel) return;
-  var idx = panel.getAttribute("data-lean-file-idx") || "0";
-  var line = parseInt(panel.getAttribute("data-target-line") || "0", 10);
-  if (line > 0) jumpToLeanLine(idx, line);
-}
-
-function inspectLeanCheck(idx, line) {
-  setViewMode("lean", true);
-  selectLeanFile(idx);
-  if (line && line > 0) {
-    requestAnimationFrame(function () { jumpToLeanLine(idx, line); });
-  }
-}
-
-function applyResponsiveViewMode(force) {
-  var ws = document.getElementById("split-ws");
-  if (!ws || ws.hasAttribute("data-readonly") || (!force && window.AUTOCRANK_MANUAL_MODE)) return;
-  if (ws.hasAttribute("data-keep-editor")) {
-    setViewMode(window.innerWidth >= 1100 ? "split" : "edit", false);
-    return;
-  }
-  var pref = document.documentElement.getAttribute("data-editor-default") || "auto";
-  if (pref === "preview" || pref === "split") {
-    setViewMode(pref, false);
-    return;
-  }
-  setViewMode(window.innerWidth >= 1720 ? "split" : "preview", false);
-}
-
 function applyRailState(side, hidden, persist) {
   var isLib = side === "lib";
   var shell = document.querySelector(isLib ? ".shell-lib" : ".shell-3col");
@@ -231,47 +161,6 @@ function initDragSashes() {
       setRailWidth(sp.side, sp.defW, true);
     });
   });
-}
-
-function setRightRailTab(tab, persist) {
-  var bar = document.querySelector(".rr-tabs");
-  if (!bar) return;
-  var target = document.querySelector(".rr-panel[data-rr-panel='" + tab + "']");
-  if (!target) return;
-  document.querySelectorAll(".rr-tab[data-rr-tab]").forEach(function (b) {
-    var active = b.getAttribute("data-rr-tab") === tab;
-    b.classList.toggle("active", active);
-    b.setAttribute("aria-selected", active ? "true" : "false");
-  });
-  document.querySelectorAll(".rr-panel[data-rr-panel]").forEach(function (p) {
-    p.classList.toggle("active", p.getAttribute("data-rr-panel") === tab);
-  });
-  if (persist !== false) {
-    try { sessionStorage.setItem("autocrank_rr_tab", tab); } catch (_) {}
-  }
-}
-
-function jumpToRefereeReport() {
-  setRightRailTab("audit", true);
-  var sec = document.getElementById("rr-referee-section");
-  if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-function initRightRailTabs() {
-  var bar = document.querySelector(".rr-tabs");
-  if (!bar) return;
-  var defTab = bar.getAttribute("data-default-tab") || "audit";
-  var cardKind = bar.getAttribute("data-card-kind") || "claim";
-  var chosen = defTab;
-  try {
-    var saved = sessionStorage.getItem("autocrank_rr_tab");
-    if (saved && document.querySelector(".rr-panel[data-rr-panel='" + saved + "']")) {
-      if (!(cardKind === "definition" && saved === "audit" && defTab !== "audit")) {
-        chosen = saved;
-      }
-    }
-  } catch (_) {}
-  setRightRailTab(chosen, false);
 }
 
 function toggleRail(side) {
@@ -418,48 +307,42 @@ document.addEventListener("click", function (ev) {
   }
 });
 
-function syncWorkbenchFidelityForm() {
-  var modeEl = document.getElementById("wb-fid-mode");
-  if (!modeEl) return;
-  var refEl = document.getElementById("wb-fid-ref");
-  var runBtn = document.getElementById("wb-fid-run");
-  var copyBtn = document.getElementById("wb-fid-copy");
-  var hintEl = document.getElementById("wb-fid-hint");
-  var errEl = document.getElementById("wb-fid-copy-err");
-  var mode = modeEl.value || "auto";
-  var hasAuto = modeEl.getAttribute("data-has-auto") === "1";
-  var canGit = modeEl.getAttribute("data-can-git") === "1";
-  if (refEl) refEl.hidden = (mode !== "git");
-  var refVal = refEl ? refEl.value.trim() : "";
-  var usable = mode === "auto" ? hasAuto : (mode === "git" ? refVal.length > 0 : true);
-  if (runBtn) runBtn.disabled = !usable;
-  if (copyBtn) copyBtn.disabled = !usable;
-  if (hintEl) {
-    if (!usable && mode === "auto") {
-      hintEl.textContent = canGit
-        ? "No prior statement edit or audited excerpt to compare yet. Edit the statement or select Specific git ref."
-        : "No prior statement edit or audited excerpt to compare yet.";
-      hintEl.hidden = false;
-    } else if (!usable && mode === "git") {
-      hintEl.textContent = "Enter a git revision (e.g. HEAD~1) to compare against.";
-      hintEl.hidden = false;
-    } else {
-      hintEl.textContent = "";
-      hintEl.hidden = true;
+window.autocrankParseJsonResponse = function (r) {
+  return r.text().then(function (txt) {
+    try {
+      return { ok: r.ok, status: r.status, body: txt ? JSON.parse(txt) : null };
+    } catch (_) {
+      var msg = (txt || "").trim();
+      if (r.status === 403 && /csrf/i.test(msg)) {
+        msg = "Session expired after server restart. Reload the page and try again.";
+      }
+      return { ok: r.ok, status: r.status, body: { error: msg || ("HTTP " + r.status) } };
     }
-  }
-  if (errEl) {
-    errEl.textContent = "";
-    errEl.hidden = true;
-  }
-}
+  });
+};
 
-document.addEventListener("change", function (ev) {
-  if (ev.target && ev.target.id === "wb-fid-mode") syncWorkbenchFidelityForm();
-});
-document.addEventListener("input", function (ev) {
-  if (ev.target && ev.target.id === "wb-fid-ref") syncWorkbenchFidelityForm();
-});
+window.autocrankFmtElapsed = function (ms) {
+  var s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  return s < 60 ? (s + "s") : (Math.floor(s / 60) + "m " + (s % 60) + "s");
+};
+
+window.autocrankEnsureLiveChip = function (sw, stageCode) {
+  if (!sw) return;
+  var stage = String(stageCode || "REF");
+  if (sw.getAttribute("data-live-stage") === stage && sw.querySelector(".cb-ref-light")) {
+    return;
+  }
+  var existingStage = sw.querySelector(".cb-ref-light .live-stage");
+  if (existingStage) {
+    existingStage.textContent = stage;
+    sw.setAttribute("data-live-stage", stage);
+    return;
+  }
+  sw.innerHTML = '<span class="st-chip t-live cb-ref-light is-on"><svg class="spin-arc" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="var(--live)" stroke-width="2" stroke-linecap="round"/></svg><span class="live-stage"></span></span>';
+  var lbl = sw.querySelector(".live-stage");
+  if (lbl) lbl.textContent = stage;
+  sw.setAttribute("data-live-stage", stage);
+};
 
 function reloadPreservingScroll() {
   try {
@@ -917,124 +800,6 @@ document.addEventListener("keydown", function (e) {
   });
 })();
 
-window.autocrankClassifySwarm = function (run) {
-  if (!run || !Array.isArray(run.cards) || !run.cards.length) return null;
-  var cards = run.cards;
-  var activeCt = 0, doneCt = 0, landedCt = 0, passedCt = 0, reviewCt = 0;
-  var gapCt = 0, abstainedCt = 0, conflictCt = 0, falsifiedCt = 0, failedCt = 0, cancelledCt = 0;
-  for (var i = 0; i < cards.length; i++) {
-    var p = cards[i] && cards[i].phase;
-    if (p === "queued" || p === "falsifying" || p === "developing" || p === "checking" || p === "refereeing") {
-      activeCt++;
-    } else {
-      doneCt++;
-      if (p === "landed") landedCt++;
-      else if (p === "passed") passedCt++;
-      else if (p === "review_required") reviewCt++;
-      else if (p === "gap") gapCt++;
-      else if (p === "abstained") abstainedCt++;
-      else if (p === "conflict") conflictCt++;
-      else if (p === "falsified") falsifiedCt++;
-      else if (p === "failed") failedCt++;
-      else if (p === "cancelled") cancelledCt++;
-    }
-  }
-  var isSingle = cards.length === 1;
-  var singleCard = isSingle ? (cards[0].card || cards[0].key || "card") : "";
-  var singleOpenUp = isSingle && Array.isArray(cards[0].open_upstream_deps) && cards[0].open_upstream_deps.length > 0;
-  if (run.active) {
-    var liveParts = [activeCt + " active", doneCt + "/" + cards.length + " done"];
-    if (run.dev_driver) liveParts.push(run.dev_driver);
-    return {
-      tone: "live",
-      churning: true,
-      title: isSingle ? ("Cooking " + singleCard) : "Cooking frontier",
-      meta: liveParts.join(" \u00b7 ")
-    };
-  }
-  var okCt = landedCt + passedCt;
-  if (okCt === cards.length) {
-    var okMeta = landedCt === cards.length
-      ? (singleOpenUp ? "landed (DEPS)" : (landedCt + "/" + cards.length + " landed"))
-      : (passedCt === cards.length
-          ? (singleOpenUp ? "passed (DEPS)" : (passedCt + "/" + cards.length + " passed"))
-          : (landedCt + " landed \u00b7 " + passedCt + " passed"));
-    return {
-      tone: "success",
-      churning: false,
-      title: isSingle ? ("Cook complete \u00b7 " + singleCard) : "Cook complete",
-      meta: okMeta
-    };
-  }
-  var summary = [];
-  if (landedCt > 0) summary.push(landedCt + " landed");
-  if (passedCt > 0) summary.push(passedCt + " passed");
-  if (reviewCt > 0) summary.push(reviewCt + " review");
-  if (falsifiedCt > 0) summary.push(falsifiedCt + " falsified");
-  if (failedCt > 0) summary.push(failedCt + " failed");
-  if (gapCt > 0) summary.push(gapCt + " gap");
-  if (abstainedCt > 0) summary.push(abstainedCt + " abstained");
-  if (conflictCt > 0) summary.push(conflictCt + " conflict");
-  if (cancelledCt > 0 && cancelledCt < cards.length) summary.push(cancelledCt + " cancelled");
-  if (failedCt > 0 || falsifiedCt > 0) {
-    return {
-      tone: "error",
-      churning: false,
-      title: isSingle ? ("Cook failed \u00b7 " + singleCard) : "Cook failed",
-      meta: summary.join(" \u00b7 ")
-    };
-  }
-  if (reviewCt > 0 || gapCt > 0 || abstainedCt > 0 || conflictCt > 0) {
-    var warnTitle = reviewCt > 0
-      ? "Cook finished \u00b7 review required"
-      : "Cook finished \u00b7 needs attention";
-    return { tone: "warning", churning: false, title: warnTitle, meta: summary.join(" \u00b7 ") };
-  }
-  return {
-    tone: "muted",
-    churning: false,
-    title: isSingle ? ("Cook cancelled \u00b7 " + singleCard) : "Cook cancelled",
-    meta: okCt + "/" + cards.length + " completed"
-  };
-};
-
-window.autocrankSyncSwarmIndicator = function (run) {
-  window.__autocrankLastSwarmRun = run || null;
-  var strip = document.getElementById("swarm-strip");
-  if (!strip) return;
-  var info = window.autocrankClassifySwarm(run);
-  if (!info) {
-    strip.hidden = true;
-    strip.className = "swarm-strip";
-    if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
-    return;
-  }
-  strip.className = "swarm-strip tone-" + info.tone + (info.churning ? " is-churning" : "");
-  var titleEl = document.getElementById("swarm-strip-title");
-  var metaEl = document.getElementById("swarm-strip-meta");
-  if (titleEl) titleEl.textContent = info.title;
-  if (metaEl) metaEl.textContent = info.meta;
-
-  var onBoard = !!document.getElementById("cb-swarm-drawer");
-  var cancelBtn = document.getElementById("swarm-strip-cancel");
-  var openBtn = document.getElementById("swarm-strip-open");
-  var logsBtn = document.getElementById("swarm-strip-logs");
-  var refreshBtn = document.getElementById("swarm-strip-refresh");
-  var dismissBtn = document.getElementById("swarm-strip-dismiss");
-  if (cancelBtn) cancelBtn.hidden = !info.churning;
-  if (openBtn) openBtn.hidden = onBoard;
-  if (logsBtn) {
-    logsBtn.hidden = !onBoard;
-    var logsOpen = onBoard && typeof window.autocrankBoardIsLogsOpen === "function" && window.autocrankBoardIsLogsOpen();
-    logsBtn.textContent = logsOpen ? "Hide logs" : "Open logs";
-    logsBtn.setAttribute("aria-expanded", logsOpen ? "true" : "false");
-  }
-  if (refreshBtn) refreshBtn.hidden = info.churning || !onBoard || info.tone === "muted";
-  if (dismissBtn) dismissBtn.hidden = info.churning;
-  strip.hidden = false;
-  if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
-};
-
 document.addEventListener("htmx:confirm", function (e) {
   var elt = e.detail && e.detail.elt;
   if (elt && elt.getAttribute && elt.getAttribute("data-compile-warn-dirty") === "1" && window.AUTOCRANK_DIRTY) {
@@ -1158,171 +923,8 @@ document.addEventListener("htmx:responseError", function (e) {
   }
 });
 
-function initJobLiveStream() {
-  var pre = document.getElementById("job-live-log") || document.getElementById("note-job-log");
-  if (!pre || typeof EventSource !== "function") return;
-  var streamUrl = pre.getAttribute("data-job-stream-url");
-  if (!streamUrl) return;
-  var isNote = pre.id === "note-job-log";
-  var st = document.getElementById(isNote ? "note-job-status" : "job-live-status");
-  var refBtn = document.getElementById(isNote ? "note-job-refresh" : "job-live-refresh");
-  var autoRefresh = pre.getAttribute("data-job-auto-refresh") === "1";
-  var redirectUrl = pre.getAttribute("data-job-redirect-url") || "";
-  var clearPlaceholder = pre.getAttribute("data-job-clear-placeholder") === "1";
-  var firstMsg = true;
-  var es = new EventSource(streamUrl);
-  window.__autocrankJobES = es;
-  es.onmessage = function (e) {
-    if (firstMsg && clearPlaceholder) pre.textContent = "";
-    firstMsg = false;
-    pre.textContent += e.data + "\n";
-    pre.scrollTop = pre.scrollHeight;
-    if (e.data.indexOf("[done]") === 0) {
-      es.close();
-      if (refBtn) refBtn.hidden = false;
-      if (autoRefresh && redirectUrl) {
-        if (window.AUTOCRANK_DIRTY) {
-          if (st) st.textContent = "Finished (unsaved edits \u2014 refresh when ready)";
-        } else {
-          if (st) st.textContent = "Finished \u2014 refreshing...";
-          window.__autocrankJobRedirectTimer = setTimeout(function () {
-            window.__autocrankJobRedirectTimer = null;
-            if (window.AUTOCRANK_DIRTY) {
-              if (st) st.textContent = "Finished (unsaved edits \u2014 refresh when ready)";
-              return;
-            }
-            window.location = redirectUrl;
-          }, 800);
-        }
-      } else {
-        if (st) st.textContent = "Finished";
-      }
-    } else if (e.data.indexOf("[error]") === 0) {
-      if (st) st.textContent = "Failed";
-      if (refBtn) refBtn.hidden = false;
-      es.close();
-    }
-  };
-  es.onerror = function () {
-    es.close();
-    if (firstMsg && clearPlaceholder) pre.textContent = "Stream unavailable or expired.\n";
-    if (st && (st.textContent === "Running..." || st.textContent === "Running\u2026")) {
-      st.textContent = "Stream closed";
-    }
-    if (refBtn) refBtn.hidden = false;
-  };
-}
-
-function initLeftRail() {
-  var activeCard = document.querySelector(".left-rail a.scard.active");
-  if (activeCard && activeCard.scrollIntoView) {
-    try { activeCard.scrollIntoView({ block: "nearest" }); } catch (_) {}
-  }
-  var liveRail = document.querySelector('.left-rail[data-live-rail="1"]');
-  if (!liveRail || typeof fetch !== "function") return;
-  var cards = Array.from(liveRail.querySelectorAll("a.scard[data-card-key]"));
-  if (!cards.length) return;
-  var origStatus = Object.create(null);
-  cards.forEach(function (el) {
-    var sw = el.querySelector(".slot-status-wrap");
-    origStatus[el.getAttribute("data-card-key")] = sw ? sw.innerHTML : "";
-  });
-  var activeDetails = Object.create(null);
-  function fmtElapsed(ms) {
-    var s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-    return s < 60 ? (s + "s") : (Math.floor(s / 60) + "m " + (s % 60) + "s");
-  }
-  function ensureRailLiveChip(sw, code) {
-    if (!sw) return;
-    var stage = String(code || "REF");
-    if (sw.getAttribute("data-live-stage") === stage && sw.querySelector(".cb-ref-light")) {
-      return;
-    }
-    var existingStage = sw.querySelector(".cb-ref-light .live-stage");
-    if (existingStage) {
-      existingStage.textContent = stage;
-      sw.setAttribute("data-live-stage", stage);
-      return;
-    }
-    sw.innerHTML = '<span class="st-chip t-live cb-ref-light is-on"><svg class="spin-arc" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="var(--live)" stroke-width="2" stroke-linecap="round"/></svg><span class="live-stage"></span></span>';
-    var lbl = sw.querySelector(".live-stage");
-    if (lbl) lbl.textContent = stage;
-    sw.setAttribute("data-live-stage", stage);
-  }
-  function paintLive() {
-    cards.forEach(function (el) {
-      var ck = el.getAttribute("data-card-key");
-      var info = activeDetails[ck];
-      var sw = el.querySelector(".slot-status-wrap");
-      var fl = el.querySelector(".slot-foot-left");
-      var fr = el.querySelector(".slot-foot-right");
-      var stTone = el.getAttribute("data-static-tone") || "st-mute";
-      if (info) {
-        el.classList.remove("st-ok", "st-warn", "st-err", "st-mute");
-        el.classList.add("st-live", "is-ref-running");
-        ensureRailLiveChip(sw, info.stage_code || "REF");
-        if (fl) {
-          fl.textContent = info.label || "referee";
-          fl.title = info.full_label || info.label || "";
-          fl.className = "slot-foot-left mono t-sub";
-        }
-        if (fr) {
-          fr.textContent = info.started_ms ? fmtElapsed(info.started_ms) : "live";
-          fr.className = "slot-foot-right mono t-live";
-        }
-      } else if (el.classList.contains("st-live") || (sw && sw.hasAttribute("data-live-stage"))) {
-        el.classList.remove("st-live", "is-ref-running");
-        el.classList.add(stTone);
-        if (sw) {
-          sw.removeAttribute("data-live-stage");
-          sw.innerHTML = origStatus[ck] || "";
-        }
-        if (fl) {
-          fl.textContent = el.getAttribute("data-foot-left") || "";
-          fl.className = "slot-foot-left mono " + (el.getAttribute("data-foot-left-err") === "1" ? "t-err" : "t-sub");
-          fl.removeAttribute("title");
-        }
-        if (fr) {
-          fr.textContent = el.getAttribute("data-foot-right") || "";
-          fr.className = "slot-foot-right mono " + (el.getAttribute("data-foot-right-tone") || "t-sub");
-        }
-      }
-    });
-  }
-  function tickRailElapsed() {
-    if (!Object.keys(activeDetails).length) return;
-    cards.forEach(function (el) {
-      var info = activeDetails[el.getAttribute("data-card-key")];
-      if (!info || !info.started_ms) return;
-      var fr = el.querySelector(".slot-foot-right");
-      if (fr) fr.textContent = fmtElapsed(info.started_ms);
-    });
-  }
-  function poll() {
-    if (document.hidden) return;
-    fetch("/api/referee-status", { cache: "no-store" })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (j) {
-        if (!j) return;
-        activeDetails = Object.create(null);
-        var det = j.details || {};
-        var run = j.running || {};
-        Object.keys(run).forEach(function (k) {
-          activeDetails[k] = det[k] || { job_id: run[k], stage_code: "REF", label: "referee", started_ms: Date.now() };
-        });
-        paintLive();
-      })
-      .catch(function () {});
-  }
-  poll();
-  setInterval(poll, 3500);
-  setInterval(tickRailElapsed, 1000);
-}
-
 document.addEventListener("DOMContentLoaded", function () {
-  var cfg = window.__autocrankShellConfig || {};
   renderAutocrankMath(document.body);
-  initRightRailTabs();
   initDragSashes();
   var isHalfScreen = window.innerWidth <= 1200 && window.innerWidth > 820;
   var shell = document.querySelector(".shell-3col");
@@ -1340,8 +942,6 @@ document.addEventListener("DOMContentLoaded", function () {
       }
     }
   }
-  applyResponsiveViewMode();
-  window.addEventListener("resize", function () { applyResponsiveViewMode(); });
   var dlg = document.getElementById("unlink-dialog");
   if (dlg) {
     var cancelBtn = document.getElementById("unlink-cancel");
@@ -1379,140 +979,4 @@ document.addEventListener("DOMContentLoaded", function () {
       }
     }
   } catch (_) {}
-
-  initJobLiveStream();
-  initLeftRail();
-
-  if (cfg.swarmPoll && typeof fetch === "function" && location.protocol !== "file:" && !document.getElementById("cb-swarm-drawer")) {
-    var stripSwarmTimer = null;
-    var swarmPollGen = 0;
-    function pollGlobalSwarm() {
-      var gen = ++swarmPollGen;
-      if (stripSwarmTimer) {
-        clearTimeout(stripSwarmTimer);
-        stripSwarmTimer = null;
-      }
-      if (document.visibilityState === "hidden") {
-        stripSwarmTimer = setTimeout(function () { if (gen === swarmPollGen) pollGlobalSwarm(); }, 6000);
-        return;
-      }
-      fetch("/api/swarm/status", { cache: "no-store" })
-        .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (data) {
-          if (gen !== swarmPollGen) return;
-          var run = data && data.run ? data.run : null;
-          window.autocrankSyncSwarmIndicator(run);
-          stripSwarmTimer = setTimeout(function () { if (gen === swarmPollGen) pollGlobalSwarm(); }, (run && run.active) ? 3000 : 10000);
-        })
-        .catch(function () {
-          if (gen !== swarmPollGen) return;
-          stripSwarmTimer = setTimeout(function () { if (gen === swarmPollGen) pollGlobalSwarm(); }, 10000);
-        });
-    }
-    pollGlobalSwarm();
-    document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState === "visible") {
-        pollGlobalSwarm();
-      }
-    });
-  }
-
-  var stripLogs = document.getElementById("swarm-strip-logs");
-  if (stripLogs) {
-    stripLogs.addEventListener("click", function () {
-      if (typeof window.autocrankBoardToggleLogs === "function") {
-        window.autocrankBoardToggleLogs();
-      }
-    });
-  }
-  function parseStripJson(r) {
-    return r.text().then(function (txt) {
-      try {
-        return { ok: r.ok, status: r.status, body: txt ? JSON.parse(txt) : null };
-      } catch (_) {
-        var msg = (txt || "").trim();
-        if (r.status === 403 && /csrf/i.test(msg)) {
-          msg = "Session expired after server restart. Reload the page and try again.";
-        }
-        return { ok: r.ok, status: r.status, body: { error: msg || ("HTTP " + r.status) } };
-      }
-    });
-  }
-  function showStripError(msg) {
-    var strip = document.getElementById("swarm-strip");
-    var metaEl = document.getElementById("swarm-strip-meta");
-    if (strip) {
-      strip.hidden = false;
-      strip.classList.add("tone-error");
-    }
-    if (metaEl) metaEl.textContent = msg || "Request failed.";
-  }
-  var stripCancel = document.getElementById("swarm-strip-cancel");
-  if (stripCancel) {
-    stripCancel.addEventListener("click", function () {
-      var run = window.__autocrankLastSwarmRun;
-      if (!run || !run.id) return;
-      stripCancel.disabled = true;
-      fetch("/api/swarm/" + encodeURIComponent(run.id) + "/cancel", {
-        method: "POST",
-        headers: { "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }
-      })
-        .then(parseStripJson)
-        .then(function (res) {
-          stripCancel.disabled = false;
-          if (!res.ok) {
-            showStripError((res.body && res.body.error) || ("Cancel failed (HTTP " + res.status + ")"));
-            return;
-          }
-          if (res.body) {
-            if (typeof window.autocrankBoardOnSwarmUpdate === "function") {
-              window.autocrankBoardOnSwarmUpdate(res.body);
-            } else {
-              window.autocrankSyncSwarmIndicator(res.body);
-            }
-          }
-        })
-        .catch(function (err) {
-          stripCancel.disabled = false;
-          showStripError("Cancel failed: " + err);
-        });
-    });
-  }
-  var stripRefresh = document.getElementById("swarm-strip-refresh");
-  if (stripRefresh) {
-    stripRefresh.addEventListener("click", function () {
-      if (typeof window.autocrankBoardSaveRestore === "function") {
-        window.autocrankBoardSaveRestore();
-      }
-      if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
-      window.location.reload();
-    });
-  }
-  var stripDismiss = document.getElementById("swarm-strip-dismiss");
-  if (stripDismiss) {
-    stripDismiss.addEventListener("click", function () {
-      stripDismiss.disabled = true;
-      fetch("/api/swarm/dismiss", {
-        method: "POST",
-        headers: { "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }
-      })
-        .then(parseStripJson)
-        .then(function (res) {
-          stripDismiss.disabled = false;
-          if (!res.ok) {
-            showStripError((res.body && res.body.error) || ("Dismiss failed (HTTP " + res.status + ")"));
-            return;
-          }
-          if (typeof window.autocrankBoardOnSwarmUpdate === "function") {
-            window.autocrankBoardOnSwarmUpdate(null);
-          } else {
-            window.autocrankSyncSwarmIndicator(null);
-          }
-        })
-        .catch(function (err) {
-          stripDismiss.disabled = false;
-          showStripError("Dismiss failed: " + err);
-        });
-    });
-  }
 });

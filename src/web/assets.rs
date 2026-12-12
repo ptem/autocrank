@@ -26,8 +26,25 @@ pub const KATEX_AUTORENDER_JS: &[u8] = include_bytes!("../../assets/vendor/auto-
 pub const APP_JS_FILES: &[(&str, &str)] = &[
     ("core.js", include_str!("../../assets/js/core.js")),
     ("nav.js", include_str!("../../assets/js/nav.js")),
+    ("workbench.js", include_str!("../../assets/js/workbench.js")),
+    (
+        "swarm-strip.js",
+        include_str!("../../assets/js/swarm-strip.js"),
+    ),
     ("cook-pan.js", include_str!("../../assets/js/cook-pan.js")),
+    (
+        "board-layers.js",
+        include_str!("../../assets/js/board-layers.js"),
+    ),
+    (
+        "board-overlays.js",
+        include_str!("../../assets/js/board-overlays.js"),
+    ),
     ("board.js", include_str!("../../assets/js/board.js")),
+    (
+        "board-swarm-preflight.js",
+        include_str!("../../assets/js/board-swarm-preflight.js"),
+    ),
     (
         "board-swarm.js",
         include_str!("../../assets/js/board-swarm.js"),
