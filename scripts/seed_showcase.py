@@ -2380,28 +2380,12 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
-    explicit_bin = args.bin or os.environ.get("AUTOCRANK_BIN")
-    if explicit_bin:
-        ac_bin = Path(explicit_bin)
-        if not (ac_bin.exists() and os.access(ac_bin, os.X_OK)):
-            raise SystemExit(f"error: specified autocrank binary is not executable: {ac_bin}")
-    else:
-        ac_bin = repo_root / "target" / "debug" / "autocrank"
-        needs_build = not (ac_bin.exists() and os.access(ac_bin, os.X_OK))
-        if not needs_build:
-            bin_mtime = ac_bin.stat().st_mtime
-            watch_files = [repo_root / "Cargo.toml", repo_root / "Cargo.lock"]
-            for d in (repo_root / "src", repo_root / "assets"):
-                if d.is_dir():
-                    watch_files.append(d)
-                    watch_files.extend(d.rglob("*"))
-            if any(p.exists() and p.stat().st_mtime > bin_mtime for p in watch_files):
-                needs_build = True
-        if needs_build:
-            subprocess.run(
-                ["cargo", "build", "--offline", "--manifest-path", str(repo_root / "Cargo.toml"), "--bin", "autocrank"],
-                check=True,
-            )
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from _cdp_qa import resolve_and_ensure_binary
+
+    ac_bin = resolve_and_ensure_binary(repo_root, explicit_bin=args.bin)
 
     target = Path(args.target)
     if args.kind == "stress":

@@ -13,8 +13,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import importlib.util
-import os
 import shutil
 import subprocess
 import sys
@@ -22,18 +20,24 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-def _load_module(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, str(path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+import seed_showcase as seeder  # noqa: E402
+from _cdp_qa import (  # noqa: E402
+    SimpleCDPClient,
+    find_chromium,
+    launch_chromium,
+    resolve_and_ensure_binary,
+    start_isolated_server,
+    stop_proc,
+    verify_view,
+)
 
 
 def _capture_view(
-    vqa: Any,
-    cdp: Any,
+    cdp: SimpleCDPClient,
     base_url: str,
     out_path: Path,
     url_path: str,
@@ -52,7 +56,7 @@ def _capture_view(
         "Emulation.setDeviceMetricsOverride",
         {"width": 1728, "height": 1080, "deviceScaleFactor": 1, "mobile": False},
     )
-    geom, errs = vqa.verify_view(
+    geom, errs = verify_view(
         cdp,
         base_url,
         url_path,
@@ -75,30 +79,22 @@ def _capture_view(
     return [f"{out_path.name}: {e}" for e in errs]
 
 
-def _stop_proc(proc: subprocess.Popen[Any] | None) -> None:
-    if proc is None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Capture all docs/images/*.png screenshots from showcase fixtures")
     parser.add_argument("--out-dir", default="docs/images", help="Output directory for PNGs (default: docs/images)")
     parser.add_argument("--only", default=None, help="Comma-separated image basenames (without .png) to capture")
     parser.add_argument("--no-build", action="store_true", help="Skip checking/building target/debug/autocrank")
+    parser.add_argument(
+        "--allow-mock-lean",
+        action="store_true",
+        help="Allow synthetic Lean 4 receipts when `lean` is absent from PATH",
+    )
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     out_dir = Path(args.out_dir)
     if not out_dir.is_absolute():
         out_dir = repo_root / out_dir
-
-    vqa = _load_module("visual_qa", repo_root / "scripts" / "visual-qa.py")
-    seeder = _load_module("seed_showcase", repo_root / "scripts" / "seed_showcase.py")
 
     only: set[str] | None = None
     if args.only:
@@ -107,38 +103,16 @@ def main() -> int:
     def want(name: str) -> bool:
         return only is None or name in only
 
-    ac_bin = os.environ.get("AUTOCRANK_BIN", str(repo_root / "target" / "debug" / "autocrank"))
-    if "AUTOCRANK_BIN" not in os.environ and not args.no_build:
-        vqa.ensure_binary_fresh(repo_root, Path(ac_bin))
+    ac_bin = resolve_and_ensure_binary(repo_root, no_build=args.no_build)
 
-    chromium_bin = vqa.find_chromium()
+    chromium_bin = find_chromium()
     tmp_dir = Path(tempfile.mkdtemp(prefix="autocrank-docs-shots-"))
     chrome_proc: subprocess.Popen[bytes] | None = None
     server_proc: subprocess.Popen[str] | None = None
     failures: list[str] = []
 
     try:
-        cdp_port = vqa.find_free_port()
-        profile_dir = tmp_dir / "chrome-profile"
-        chrome_proc = subprocess.Popen(
-            [
-                chromium_bin,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                f"--user-data-dir={profile_dir}",
-                f"--remote-debugging-port={cdp_port}",
-                "about:blank",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        ws_url = vqa.wait_cdp_target(cdp_port)
-        cdp = vqa.SimpleCDPClient(ws_url, timeout=20.0)
-        cdp.call("Page.enable")
-        cdp.call("Runtime.enable")
-        cdp.call("Network.enable")
+        chrome_proc, cdp = launch_chromium(chromium_bin, tmp_dir / "chrome-profile", timeout=20.0)
 
         # 1. Core showcase screenshots (14 images)
         # Note: Loaded card/dead-end/excerpt previews carry `.cb-preview-math-col.prose`;
@@ -255,14 +229,13 @@ def main() -> int:
 
         if any(want(s["name"]) for s in showcase_shots):
             ws_dir = tmp_dir / "showcase"
-            seeder.seed_showcase(ws_dir, Path(ac_bin))
-            server_proc, base_url = vqa.start_isolated_server(ac_bin, ws_dir, repo_root, tmp_dir / "srv-showcase")
+            seeder.seed_showcase(ws_dir, ac_bin, require_lean=not args.allow_mock_lean)
+            server_proc, base_url = start_isolated_server(ac_bin, ws_dir, repo_root, tmp_dir / "srv-showcase")
             for s in showcase_shots:
                 if not want(s["name"]):
                     continue
                 failures.extend(
                     _capture_view(
-                        vqa,
                         cdp,
                         base_url,
                         out_dir / f"{s['name']}.png",
@@ -273,17 +246,16 @@ def main() -> int:
                         extra_wait_s=s.get("extra_wait_s", 0.0),
                     )
                 )
-            _stop_proc(server_proc)
+            stop_proc(server_proc)
             server_proc = None
 
         # 2. 56-card, 5-thread Crank Board stress screenshot
         if want("crank-board-stress"):
             stress_dir = tmp_dir / "stress"
-            seeder.seed_stress_workspace(stress_dir, Path(ac_bin))
-            server_proc, base_url = vqa.start_isolated_server(ac_bin, stress_dir, repo_root, tmp_dir / "srv-stress")
+            seeder.seed_stress_workspace(stress_dir, ac_bin)
+            server_proc, base_url = start_isolated_server(ac_bin, stress_dir, repo_root, tmp_dir / "srv-stress")
             failures.extend(
                 _capture_view(
-                    vqa,
                     cdp,
                     base_url,
                     out_dir / "crank-board-stress.png",
@@ -296,17 +268,16 @@ def main() -> int:
                     ),
                 )
             )
-            _stop_proc(server_proc)
+            stop_proc(server_proc)
             server_proc = None
 
         # 3. Team Sync changelog and conflict screenshots
         if want("sync-changelog") or want("sync-conflict"):
-            cl_ws, cf_ws = seeder.seed_sync_fixtures(tmp_dir / "sync-fixtures", Path(ac_bin))
+            cl_ws, cf_ws = seeder.seed_sync_fixtures(tmp_dir / "sync-fixtures", ac_bin)
             if want("sync-changelog"):
-                server_proc, base_url = vqa.start_isolated_server(ac_bin, cl_ws, repo_root, tmp_dir / "srv-sync-cl")
+                server_proc, base_url = start_isolated_server(ac_bin, cl_ws, repo_root, tmp_dir / "srv-sync-cl")
                 failures.extend(
                     _capture_view(
-                        vqa,
                         cdp,
                         base_url,
                         out_dir / "sync-changelog.png",
@@ -316,23 +287,27 @@ def main() -> int:
                         expect_navigation=True,
                     )
                 )
-                _stop_proc(server_proc)
+                stop_proc(server_proc)
                 server_proc = None
             if want("sync-conflict"):
-                server_proc, base_url = vqa.start_isolated_server(ac_bin, cf_ws, repo_root, tmp_dir / "srv-sync-cf")
+                server_proc, base_url = start_isolated_server(ac_bin, cf_ws, repo_root, tmp_dir / "srv-sync-cf")
                 failures.extend(
                     _capture_view(
-                        vqa,
                         cdp,
                         base_url,
                         out_dir / "sync-conflict.png",
                         "/sync?t=spectral-gap",
                         after_js="document.querySelector('form[action=\"/sync/run\"] button[type=\"submit\"]').click();",
-                        ready_js="document.body.textContent.includes('Yours (local)') && document.querySelectorAll('.katex').length > 0",
+                        ready_js=(
+                            "document.body.textContent.includes('Yours (local)') && "
+                            "document.body.textContent.includes('Theirs (origin/main)') && "
+                            "document.querySelectorAll('.sync-diff-code').length >= 2 && "
+                            "document.querySelectorAll('.sync-diff-code .katex').length === 0"
+                        ),
                         expect_navigation=True,
                     )
                 )
-                _stop_proc(server_proc)
+                stop_proc(server_proc)
                 server_proc = None
 
         cdp.close()
@@ -342,8 +317,8 @@ def main() -> int:
         print(f"\nOK: captured screenshots into {out_dir}")
         return 0
     finally:
-        _stop_proc(chrome_proc)
-        _stop_proc(server_proc)
+        stop_proc(chrome_proc)
+        stop_proc(server_proc)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
