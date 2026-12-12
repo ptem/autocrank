@@ -175,16 +175,81 @@ pub fn generate_csrf_token() -> String {
     hex::encode(buf)
 }
 
+/// Escape serialized JSON for safe embedding inside `<script>` elements (blocking `</script>`,
+/// `<!--`, and ES5 line-separator syntax breaks).
+pub(crate) fn escape_json_for_script(raw: &str) -> String {
+    raw.replace('<', "\\u003c")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Serialize `value` as JSON safe for direct embedding inside `<script>` tags.
+pub(crate) fn json_for_script<T: serde::Serialize>(value: &T) -> String {
+    let raw = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
+    escape_json_for_script(&raw)
+}
+
+fn split_host_port(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        if let Some(close) = after_open.find(']') {
+            let host = &trimmed[..close + 2];
+            let port = after_open[close + 1..].strip_prefix(':');
+            return (host, port);
+        }
+        return (trimmed, None);
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':')
+        && !h.contains(':')
+        && !p.is_empty()
+        && p.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (h, Some(p));
+    }
+    (trimmed, None)
+}
+
 fn is_host_allowed(allowed_hosts: &[String], host: &str) -> bool {
     if allowed_hosts.is_empty() {
         return true;
     }
+    let (inc_host, inc_port) = split_host_port(host);
     allowed_hosts.iter().any(|a| {
-        a.eq_ignore_ascii_case(host)
-            || (!a.contains(':')
-                && (host.eq_ignore_ascii_case(&format!("{a}:80"))
-                    || host.eq_ignore_ascii_case(&format!("{a}:443"))))
+        if a.eq_ignore_ascii_case(host) {
+            return true;
+        }
+        let (al_host, al_port) = split_host_port(a);
+        if !al_host.eq_ignore_ascii_case(inc_host) {
+            return false;
+        }
+        match (al_port, inc_port) {
+            (None, Some("80" | "443")) | (Some("80" | "443"), None) => true,
+            (Some(ap), Some(ip)) => ap == ip,
+            (None, None) => true,
+            _ => false,
+        }
     })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn validate_serve_bind_policy(host: &str, mode: AccessMode) -> Result<()> {
+    if !mode.is_read_only() && !is_loopback_host(host) {
+        anyhow::bail!(
+            "refusing to bind LocalEdit server on non-loopback host `{host}` (LAN callers would have unauthenticated access to local commands). Bind a loopback address (`127.0.0.1`, `::1`, or `localhost`, with SSH port forwarding for remote editing) or pass `--read-only` for shared hosting."
+        );
+    }
+    Ok(())
 }
 
 async fn security_headers_middleware(
@@ -570,14 +635,28 @@ pub async fn serve(
     mode: AccessMode,
     extra_allow_hosts: &[String],
 ) -> Result<()> {
-    let bind_addr = format!("{host}:{port}");
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    validate_serve_bind_policy(host, mode)?;
+    let trimmed_host = host.trim();
+    let bare_host = trimmed_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed_host);
+    let listener = if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+        tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, port)).await?
+    } else {
+        tokio::net::TcpListener::bind((bare_host, port)).await?
+    };
     let actual_port = listener.local_addr()?.port();
     let csrf_token = generate_csrf_token();
+    let formatted_host = match bare_host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
+        _ => bare_host.to_string(),
+    };
     let mut allowed_hosts = vec![
-        format!("{host}:{actual_port}"),
+        format!("{formatted_host}:{actual_port}"),
         format!("localhost:{actual_port}"),
         format!("127.0.0.1:{actual_port}"),
+        format!("[::1]:{actual_port}"),
     ];
     for extra in extra_allow_hosts {
         let trimmed = extra.trim();
@@ -598,7 +677,7 @@ pub async fn serve(
 
     let app = build_router(state);
     println!(
-        "autocrank server listening on http://{host}:{actual_port} ({})",
+        "autocrank server listening on http://{formatted_host}:{actual_port} ({})",
         if mode.is_read_only() {
             "READ-ONLY"
         } else {

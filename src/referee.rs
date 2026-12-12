@@ -270,6 +270,9 @@ fn resolve_git_commit_oid(root: &Path, git_ref: &str) -> Result<String> {
 }
 
 fn git_show_file_bytes(root: &Path, git_ref: &str, rel_path: &str) -> Option<Vec<u8>> {
+    if !crate::workspace::is_safe_git_oid_or_head(git_ref) || rel_path.contains('\0') {
+        return None;
+    }
     if !is_inside_git_work_tree(root) {
         return None;
     }
@@ -277,7 +280,11 @@ fn git_show_file_bytes(root: &Path, git_ref: &str, rel_path: &str) -> Option<Vec
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["show", &format!("{git_ref}:./{rel_clean}")])
+        .args([
+            "show",
+            "--end-of-options",
+            &format!("{git_ref}:./{rel_clean}"),
+        ])
         .output()
         .ok()?;
     if out.status.success() {
@@ -518,7 +525,7 @@ fn render_check_modified_section(
         .into_iter()
         .flatten()
     {
-        if !r.is_empty() && !candidate_refs.contains(&r) {
+        if crate::workspace::is_safe_git_oid_or_head(r) && !candidate_refs.contains(&r) {
             candidate_refs.push(r);
         }
     }

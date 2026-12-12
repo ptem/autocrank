@@ -196,6 +196,9 @@ pub async fn library_source_handler(
     Query(q): Query<LibraryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
+    if !is_valid_slug(&source) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid source id").into_response());
+    }
     let ws = load_ws(&state)?;
     let td = resolve_library_thread(&ws, q.t.as_deref())?;
     if is_partial_request(&headers) {
@@ -233,6 +236,9 @@ pub async fn library_excerpt_handler(
     Query(q): Query<LibraryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
+    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
+    }
     let ws = load_ws(&state)?;
     let td = resolve_library_thread(&ws, q.t.as_deref())?;
     if is_partial_request(&headers) {
@@ -296,19 +302,12 @@ pub async fn library_pdf_handler(
         return Err((StatusCode::BAD_REQUEST, "Invalid source id").into_response());
     }
     let ws = load_ws(&state)?;
-    let Some(rel) = ws
-        .library
-        .index
-        .sources
-        .get(&source)
-        .and_then(|s| s.effective_pdf_blob(&source))
-    else {
+    let Some(src) = ws.library.index.sources.get(&source) else {
         return Err((StatusCode::NOT_FOUND, "No local PDF for this source").into_response());
     };
-    let lib_dir = state.root.join("library");
-    let path = match safe_join(&lib_dir, &rel) {
-        Ok(p) if p.is_file() => p,
-        _ => return Err((StatusCode::NOT_FOUND, "PDF blob missing on disk").into_response()),
+    let path = match crate::library::resolve_local_pdf_blob(&state.root, &source, src) {
+        Ok(p) => p,
+        Err(_) => return Err((StatusCode::NOT_FOUND, "PDF blob missing on disk").into_response()),
     };
     Ok(serve_pdf_file(&path, &headers, true))
 }
@@ -346,10 +345,16 @@ async fn handle_quick_source_target(root: &std::path::Path, raw_target: &str) ->
         return match add_arxiv_source(root, &aid, None).await {
             Ok((slug, _)) => {
                 if let Some(d) = normalize_doi(target) {
-                    let mut lib = crate::library::load_library(root);
-                    if let Some(s) = lib.index.sources.get_mut(&slug) {
-                        s.doi = Some(d);
-                        let _ = crate::library::save_library_index(root, &lib.index);
+                    match crate::library::load_library_index_strict(root) {
+                        Ok(mut idx) => {
+                            if let Some(s) = idx.sources.get_mut(&slug) {
+                                s.doi = Some(d);
+                                if let Err(e) = crate::library::save_library_index(root, &idx) {
+                                    return redirect_lib_err(&e.to_string());
+                                }
+                            }
+                        }
+                        Err(e) => return redirect_lib_err(&e.to_string()),
                     }
                 }
                 Redirect::to(&format!("/library/{slug}?msg=Added%20arXiv%20source")).into_response()

@@ -2156,9 +2156,7 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
     assert!(math_html.contains("jumpToRefereeReport()"));
     assert!(math_html.contains("Expand <code>## Proof</code>"));
     assert!(math_html.contains(r#"id="rr-referee-section""#));
-    assert!(
-        !math_html.contains(r#"<button type="button" class="primary" onclick="copyRefereePrompt"#)
-    );
+    assert!(!math_html.contains(r#"<button type="button" class="primary" data-copy-prompt-url="#));
 
     // 2. Deterministic pre-check GAP on Workbench: clearly distinguished from LLM critique
     let r_pre = app
@@ -3436,7 +3434,7 @@ async fn swarm_api_board_button_csrf_validation_and_readonly_isolation() {
     .unwrap();
     fs::write(
         root.join(".gitignore"),
-        "mock_cli.sh\n.autocrank-worktrees/\n",
+        "drivers.toml\nmock_cli.sh\n.autocrank-worktrees/\n",
     )
     .unwrap();
 
@@ -8554,4 +8552,128 @@ async fn run_check_does_not_hold_evidence_lock_across_subprocess() {
         .unwrap()
         .unwrap();
     assert!(ev.checks["slow"].passed);
+}
+
+#[tokio::test]
+async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
+    // 1. Non-loopback LocalEdit refused; ReadOnly and IPv6 loopback allowed.
+    assert!(validate_serve_bind_policy("0.0.0.0", AccessMode::LocalEdit).is_err());
+    assert!(validate_serve_bind_policy("::", AccessMode::LocalEdit).is_err());
+    assert!(validate_serve_bind_policy("192.168.1.5", AccessMode::LocalEdit).is_err());
+    assert!(validate_serve_bind_policy("0.0.0.0", AccessMode::ReadOnly).is_ok());
+    assert!(validate_serve_bind_policy("::", AccessMode::ReadOnly).is_ok());
+    assert!(validate_serve_bind_policy("127.0.0.1", AccessMode::LocalEdit).is_ok());
+    assert!(validate_serve_bind_policy("::1", AccessMode::LocalEdit).is_ok());
+    assert!(validate_serve_bind_policy("[::1]", AccessMode::LocalEdit).is_ok());
+    assert!(validate_serve_bind_policy("localhost", AccessMode::LocalEdit).is_ok());
+    assert!(is_host_allowed(&["[::1]:8765".into()], "[::1]:8765"));
+    assert!(is_host_allowed(&["localhost:80".into()], "localhost"));
+    assert!(is_host_allowed(
+        &["math.example.com:443".into()],
+        "math.example.com"
+    ));
+
+    // 2. /sync local-only view escapes hostile branch names into data-copy-cmd (no onclick).
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "xss-demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    let ws = Workspace::load(root).unwrap();
+    let td = &ws.threads["t1"];
+    let hostile_status = crate::sync::SyncStatus {
+        is_git_repo: true,
+        has_origin: false,
+        branch: Some("feat'><img src=x onerror=alert(1)>".into()),
+        default_branch: Some("main".into()),
+        origin_url: None,
+        origin_display: None,
+        origin_transport: None,
+        git_user_name: None,
+        git_user_email: None,
+        has_remote_branch: false,
+        ahead_count: 0,
+        behind_count: 0,
+        default_behind_count: 0,
+        unpushed_commits: Vec::new(),
+        incoming_commits: Vec::new(),
+        default_incoming_commits: Vec::new(),
+        latest_remote_commit: None,
+        overlap_paths: Vec::new(),
+        last_fetch_unix: None,
+        in_merge_conflict: false,
+        conflicts: Vec::new(),
+        dirty_paths: Vec::new(),
+        skipped_paths: Vec::new(),
+    };
+    let sync_html = views::render_sync_page(
+        Some((&ws, td)),
+        "xss-demo",
+        "dark",
+        &hostile_status,
+        &[],
+        &[],
+        None,
+        None,
+        None,
+        false,
+        "tok",
+    );
+    assert!(
+        !sync_html.contains("onclick='copySyncCmd"),
+        "sync view must not use single-quoted onclick JS interpolation"
+    );
+    assert!(
+        !sync_html.contains("<img src=x onerror=alert(1)>"),
+        "hostile branch name must be HTML-escaped in /sync"
+    );
+    assert!(sync_html.contains("data-copy-cmd="));
+
+    // 3. ?job= with newline/quote payload is JSON-escaped in Workbench & Notes, and invalid
+    //    Library slugs fail closed with 400 Bad Request.
+    let state = Arc::new(AppState::new(
+        root.to_path_buf(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(state);
+    let wb_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1?job=bad%22%0Aalert(1)//")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wb_resp.status(), StatusCode::OK);
+    let wb_html = String::from_utf8(
+        wb_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!wb_html.contains("\nalert(1)"));
+    let script_part = wb_html.split("<script>").nth(1).unwrap_or("");
+    assert!(!script_part.contains("\nalert(1)"));
+    assert!(wb_html.contains(r#"new EventSource("/api/jobs/bad%22%0Aalert%281%29%2F%2F/stream")"#));
+
+    let bad_lib = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library/bad'slug")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_lib.status(), StatusCode::BAD_REQUEST);
 }

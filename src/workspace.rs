@@ -73,50 +73,68 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Strictly confine a relative path inside `base` (blocks `..`, root paths, and symlink escapes).
+/// Validate that a Git ref passed to `git show` is strictly `"HEAD"` or a 7..=64 char ASCII hex OID,
+/// preventing Git option injection (e.g. `--output=...`) from untrusted `.evidence/` JSON fields.
+pub(crate) fn is_safe_git_oid_or_head(s: &str) -> bool {
+    s == "HEAD" || ((7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Strictly confine a relative path inside `base` (blocks `..`, root paths, live escaping symlinks,
+/// and dangling leaf or intermediate symlinks).
 pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() {
         bail!("absolute path is not allowed: {rel}");
     }
+    let mut normal_comps: Vec<&std::ffi::OsStr> = Vec::new();
     for comp in rel_path.components() {
         match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => normal_comps.push(seg),
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 bail!("path escapes workspace root: {rel}");
             }
-            _ => {}
         }
     }
-    let joined = base.join(rel_path);
-    // If target already exists, canonicalize and verify containment.
-    if joined.exists() {
-        let base_c = base
-            .canonicalize()
-            .with_context(|| format!("canonicalize base {}", base.display()))?;
-        let joined_c = joined
-            .canonicalize()
-            .with_context(|| format!("canonicalize {}", joined.display()))?;
-        if !joined_c.starts_with(&base_c) {
-            bail!("symlink escapes workspace root: {rel}");
-        }
-        return Ok(joined_c);
-    }
-    // Otherwise check nearest existing ancestor.
     let base_c = base
         .canonicalize()
         .with_context(|| format!("canonicalize base {}", base.display()))?;
-    let mut anc = joined.parent();
-    while let Some(p) = anc {
-        if p.exists() {
-            let p_c = p.canonicalize()?;
-            if !p_c.starts_with(&base_c) {
-                bail!("path ancestor escapes workspace root: {rel}");
-            }
-            break;
+    let mut cur = base_c.clone();
+    let mut missing_tail = false;
+    for seg in normal_comps {
+        cur.push(seg);
+        if missing_tail {
+            continue;
         }
-        anc = p.parent();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target_c = cur.canonicalize().map_err(|_| {
+                        anyhow!("dangling symlink is not allowed inside workspace: {rel}")
+                    })?;
+                    if !target_c.starts_with(&base_c) {
+                        bail!("symlink escapes workspace root: {rel}");
+                    }
+                    cur = target_c;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                missing_tail = true;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("inspect path component {}", cur.display()));
+            }
+        }
     }
-    Ok(joined)
+    if !cur.starts_with(&base_c) {
+        bail!("path escapes workspace root: {rel}");
+    }
+    Ok(cur)
 }
 
 /// Split TOML frontmatter delimited by `+++` (canonical) or `---` from markdown body.
@@ -5679,5 +5697,63 @@ Actual notes section.
             pos_local < pos_uncited,
             "thread-local scratch doubts must precede uncited workspace excerpts"
         );
+    }
+
+    #[test]
+    fn safe_join_blocks_dangling_and_escaping_symlinks_and_validates_git_oids() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("sub/ok.txt"), "hello").unwrap();
+
+        // Legitimate existing and non-existing paths inside ws succeed.
+        assert!(safe_join(&ws, "sub/ok.txt").is_ok());
+        assert!(safe_join(&ws, "sub/new_dir/new_file.txt").is_ok());
+        assert!(safe_join(&ws, "../escape.txt").is_err());
+        assert!(safe_join(&ws, "/etc/passwd").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // 1. Dangling leaf symlink pointing outside ws MUST fail closed.
+            let outside_new = outside.path().join("pwned.txt");
+            symlink(&outside_new, ws.join("sub/dangling_leaf.txt")).unwrap();
+            assert!(
+                safe_join(&ws, "sub/dangling_leaf.txt").is_err(),
+                "dangling leaf symlink must be rejected"
+            );
+
+            // 2. Dangling intermediate directory symlink pointing outside ws MUST fail closed.
+            let outside_dir = outside.path().join("nonexistent_dir");
+            symlink(&outside_dir, ws.join("dangling_dir")).unwrap();
+            assert!(
+                safe_join(&ws, "dangling_dir/child.txt").is_err(),
+                "dangling intermediate symlink must be rejected"
+            );
+
+            // 3. Live symlink escaping ws MUST fail closed (both leaf and intermediate).
+            let outside_live = outside.path().join("live_dir");
+            fs::create_dir_all(&outside_live).unwrap();
+            symlink(&outside_live, ws.join("live_escape")).unwrap();
+            assert!(safe_join(&ws, "live_escape/new.txt").is_err());
+
+            // 4. Valid in-workspace symlink stays allowed.
+            symlink(ws.join("sub"), ws.join("in_ws_link")).unwrap();
+            let resolved = safe_join(&ws, "in_ws_link/ok.txt").unwrap();
+            assert!(resolved.ends_with("sub/ok.txt"));
+        }
+
+        // Git ref validation blocks option injection while accepting HEAD and 7..=64 hex OIDs.
+        assert!(is_safe_git_oid_or_head("HEAD"));
+        assert!(is_safe_git_oid_or_head("deadbee"));
+        assert!(is_safe_git_oid_or_head(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
+        assert!(!is_safe_git_oid_or_head("--output=/tmp/pwn"));
+        assert!(!is_safe_git_oid_or_head("-p"));
+        assert!(!is_safe_git_oid_or_head("HEAD~1"));
+        assert!(!is_safe_git_oid_or_head("abc123")); // < 7 chars
+        assert!(!is_safe_git_oid_or_head(""));
     }
 }

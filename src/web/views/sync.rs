@@ -557,7 +557,7 @@ pub fn render_sync_page(
             }
             for m in &cl.missing_local_pdfs {
                 rows.push_str(&format!(
-                    r#"<div class="sync-cl-row"><span class="sync-cl-tag warn">pdf</span><span class="sync-cl-main">Missing local PDF {}</span><button type="button" class="sync-copy-link" onclick="copySyncCmd(this, 'autocrank source fetch --from <dir>')">Copy fetch command</button></div>"#,
+                    r#"<div class="sync-cl-row"><span class="sync-cl-tag warn">pdf</span><span class="sync-cl-main">Missing local PDF {}</span><button type="button" class="sync-copy-link" data-copy-cmd="autocrank source fetch --from &lt;dir&gt;">Copy fetch command</button></div>"#,
                     escape_html(m)
                 ));
             }
@@ -906,17 +906,16 @@ git push -u origin main</pre>
         if !status.has_origin {
             let setup_cmd =
                 format!("git remote add origin <repo-url>\ngit push -u origin {br_raw}");
-            let setup_js = serde_json::to_string(&setup_cmd).unwrap_or_else(|_| "\"\"".into());
+            let setup_esc = escape_html(&setup_cmd);
             upstream_body.push_str(&format!(
                 r#"<div class="sync-setup">
   <p class="small muted" style="margin:0 0 10px;max-width:56ch">This repository is local-only. Link a GitHub or Git remote once to sync with collaborators:</p>
-  <pre class="sync-cmd-pre">{}</pre>
+  <pre class="sync-cmd-pre">{setup_esc}</pre>
   <div style="margin-top:8px;display:flex;align-items:center;gap:12px">
-    <button type="button" class="sync-copy-link" onclick='copySyncCmd(this, {setup_js})'>Copy setup commands</button>
+    <button type="button" class="sync-copy-link" data-copy-cmd="{setup_esc}">Copy setup commands</button>
     <span class="small muted">Then reload this page.</span>
   </div>
-</div>"#,
-                escape_html(&setup_cmd)
+</div>"#
             ));
         } else {
             if !status.overlap_paths.is_empty() {
@@ -1031,8 +1030,8 @@ git push -u origin main</pre>
     };
 
     let auto_script = if auto_check_needed {
-        let csrf_js = serde_json::to_string(csrf_token).unwrap_or_else(|_| "\"\"".into());
-        let slug_js = serde_json::to_string(active_slug).unwrap_or_else(|_| "\"\"".into());
+        let csrf_js = crate::web::json_for_script(&csrf_token);
+        let slug_js = crate::web::json_for_script(&active_slug);
         format!(
             r#"<script>
   (function () {{
@@ -1059,7 +1058,8 @@ git push -u origin main</pre>
     let copy_script = r#"<script>
   function copySyncCmd(btn, text) {
     if (!btn) return;
-    var orig = btn.textContent;
+    var orig = btn.getAttribute("data-orig-label") || btn.textContent;
+    btn.setAttribute("data-orig-label", orig);
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(function () {
         btn.textContent = "Copied";
@@ -1067,6 +1067,11 @@ git push -u origin main</pre>
       }).catch(function () {});
     }
   }
+  document.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest("[data-copy-cmd]") : null;
+    if (!btn) return;
+    copySyncCmd(btn, btn.getAttribute("data-copy-cmd") || "");
+  });
 </script>"#;
 
     let body_inner = format!(

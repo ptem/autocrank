@@ -148,6 +148,9 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
     write_page(out_dir, "library", &lib_index_html, &mut stats)?;
 
     for (sid, src) in &ws.library.index.sources {
+        if !crate::workspace::is_valid_slug(sid) {
+            bail!("refusing to export invalid library source id `{sid}`");
+        }
         let src_html = render_library_page(
             &ws,
             active_thread,
@@ -186,24 +189,20 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         }
 
         if include_pdfs
-            && let Some(ref blob_rel) = src.effective_pdf_blob(sid)
-            && let Ok(src_pdf) = safe_join(&ws.root.join("library"), blob_rel)
-            && src_pdf.is_file()
+            && let Ok(src_pdf) = crate::library::resolve_local_pdf_blob(&ws.root, sid, src)
         {
-            let dest = out_dir
-                .join("library")
-                .join("pdf")
-                .join(format!("{sid}.pdf"));
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            let pdf_out_dir = out_dir.join("library").join("pdf");
+            fs::create_dir_all(&pdf_out_dir)?;
+            let dest = safe_join(&pdf_out_dir, &format!("{sid}.pdf"))?;
             fs::copy(&src_pdf, &dest)?;
             stats.pdfs += 1;
         }
     }
 
     // 4. Write root index.html redirecting to the first thread
-    let target = format!("t/{}/index.html", escape_html(first_slug));
+    let target_raw = format!("t/{first_slug}/index.html");
+    let target = escape_html(&target_raw);
+    let target_js = crate::web::json_for_script(&target_raw);
     let root_html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -215,7 +214,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
 </head>
 <body style="padding:36px">
   <p>Opening <a href="{target}">{name}</a>&hellip;</p>
-  <script>location.replace("{target}");</script>
+  <script>location.replace({target_js});</script>
 </body>
 </html>
 "#,
@@ -321,7 +320,11 @@ fn write_page(
         clean_dir.split('/').count()
     };
     let rewritten = rewrite_html_links(raw_html, depth);
-    let target_dir = out_dir.join(clean_dir);
+    let target_dir = if clean_dir.is_empty() {
+        out_dir.to_path_buf()
+    } else {
+        safe_join(out_dir, clean_dir)?
+    };
     fs::create_dir_all(&target_dir)?;
     fs::write(target_dir.join("index.html"), rewritten)?;
     stats.pages += 1;

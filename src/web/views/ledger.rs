@@ -762,7 +762,8 @@ pub fn render_ledger_page(
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }}
 
   function totalUses(it) {{ return (it.cards ? it.cards.length : 0) + (it.excerpts ? it.excerpts.length : 0); }}

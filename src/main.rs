@@ -2525,6 +2525,11 @@ async fn main() -> Result<()> {
                 }
             }
             if probe {
+                if let Some(ref root) = resolved_root {
+                    for w in crate::drivers::tracked_local_config_warnings(root) {
+                        println!("  [warn]    {w}");
+                    }
+                }
                 println!("\nLive driver probes (zero generation tokens):");
                 let drivers = load_drivers_optional_ws(resolved_root.as_deref())?;
                 let catalog = probe_driver_catalog_optional_ws(
@@ -3010,8 +3015,8 @@ async fn main() -> Result<()> {
                             let arxiv_doi = normalize_doi(&target)
                                 .or_else(|| doi.as_deref().and_then(normalize_doi));
                             if arxiv_doi.is_some() || citation.is_some() || unrefereed {
-                                let mut lib_data = load_library(&root);
-                                if let Some(saved) = lib_data.index.sources.get_mut(&slug) {
+                                let mut idx = crate::library::load_library_index_strict(&root)?;
+                                if let Some(saved) = idx.sources.get_mut(&slug) {
                                     if let Some(d) = arxiv_doi {
                                         saved.doi = Some(d);
                                     }
@@ -3022,7 +3027,7 @@ async fn main() -> Result<()> {
                                         saved.provenance = SourceProvenance::UnrefereedPreprint;
                                     }
                                     entry = saved.clone();
-                                    crate::library::save_library_index(&root, &lib_data.index)?;
+                                    crate::library::save_library_index(&root, &idx)?;
                                 }
                             }
                             if let Some(ref tr) = transcript {
@@ -3410,9 +3415,7 @@ async fn main() -> Result<()> {
                 let mut failed = 0usize;
                 for (slug, src) in &lib.index.sources {
                     let missing_pdf = src.expects_pdf_blob()
-                        && src
-                            .effective_pdf_blob(slug)
-                            .is_none_or(|p| !root.join("library").join(p).is_file());
+                        && crate::library::resolve_local_pdf_blob(&root, slug, src).is_err();
                     let missing_tex = src
                         .tex_dir
                         .as_ref()
@@ -3451,9 +3454,7 @@ async fn main() -> Result<()> {
                 let mut still_missing: Vec<(String, String, Option<String>)> = Vec::new();
                 for (slug, src) in &lib_after.index.sources {
                     let missing_pdf = src.expects_pdf_blob()
-                        && src
-                            .effective_pdf_blob(slug)
-                            .is_none_or(|p| !root.join("library").join(p).is_file());
+                        && crate::library::resolve_local_pdf_blob(&root, slug, src).is_err();
                     if missing_pdf && src.arxiv_id.is_none() && src.downloadable_pdf_url().is_none()
                     {
                         still_missing.push((

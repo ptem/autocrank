@@ -10,9 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn resolve_source_pdf_on_disk(ws: &Workspace, sid: &str, src: &LibrarySource) -> Option<PathBuf> {
-    let rel = src.effective_pdf_blob(sid)?;
-    let p = safe_join(&ws.root.join("library"), &rel).ok()?;
-    p.is_file().then_some(p)
+    crate::library::resolve_local_pdf_blob(&ws.root, sid, src).ok()
 }
 
 fn resolve_source_transcript_on_disk(
@@ -647,8 +645,14 @@ pub fn render_library_partial(
             let copy_btn = if mode.is_static_export() {
                 String::new()
             } else {
+                let prompt_url = format!(
+                    "/library/{}/e/{}/context-prompt",
+                    crate::web::percent_encode_query(sid),
+                    crate::web::percent_encode_query(ex_slug),
+                );
                 format!(
-                    r#"<button type="button" onclick="copyRefereePrompt(this, '/library/{sid_esc}/e/{ex_esc}/context-prompt', 'Copied excerpt')">Copy excerpt</button>"#
+                    r#"<button type="button" data-copy-prompt-url="{}" data-copy-prompt-label="Copied excerpt">Copy excerpt</button>"#,
+                    escape_html(&prompt_url)
                 )
             };
             let verify_label = if has_pdf_on_disk {
@@ -1044,9 +1048,11 @@ pub fn render_library_partial(
             let edit_btn = render_edit_source_btn(ws, sid, src, None);
             let verify_form = if unverified_count > 0 {
                 let src_t_val = escape_html(&active_thread.slug);
+                let confirm_msg = escape_html(&format!(
+                    "Mark all {unverified_count} unverified excerpt(s) on {sid} as human-verified? Existing card receipts will stay valid."
+                ));
                 format!(
-                    r#"<form method="post" action="/library/{sid_esc}/excerpts/verify-all" style="display:inline" data-lib-dirty-guard="1"
-        onsubmit="return confirm('Mark all {unverified_count} unverified excerpt(s) on {sid_esc} as human-verified? Existing card receipts will stay valid.')">
+                    r#"<form method="post" action="/library/{sid_esc}/excerpts/verify-all" style="display:inline" data-lib-dirty-guard="1" data-confirm-msg="{confirm_msg}">
     <input type="hidden" name="csrf" value="{csrf_esc}" />
     <input type="hidden" name="t" class="js-active-thread" value="{src_t_val}" />
     <button type="submit" class="primary">Verify all draft excerpts ({unverified_count})</button>

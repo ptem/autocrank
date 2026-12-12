@@ -9,13 +9,13 @@ use crate::merkle::{
     WorkspaceEvaluation, current_check_file_hashes, evaluate_workspace, sha256_file,
 };
 use crate::model::{EpistemicState, EvidenceFile, ExcerptVerifyReceipt};
-use crate::workspace::{Workspace, safe_join};
+use crate::workspace::{Workspace, atomic_write_bytes, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::process::Command;
 
@@ -44,19 +44,34 @@ pub struct SyncConflict {
     pub has_theirs: bool,
 }
 
+fn default_managed_by_sync() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncState {
     pub branch: String,
     pub default_branch: String,
     pub pre_sync_head: Option<String>,
     pub created_auto_commit: bool,
+    /// Exact commit SHA of the synthetic auto-commit created by this sync run so `abort_sync`
+    /// only rewinds to `pre_sync_head` when `HEAD` has not moved past that auto-commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_commit_sha: Option<String>,
     pub target_ref: String,
     pub allow_broken_lock: bool,
     pub conflicts: Vec<SyncConflict>,
-    /// SHA-256 of conflicted files at pause time so stage-0 semantic TOML conflicts stay paused
-    /// until resolved via `sync --resolve` or edited on disk.
+    /// SHA-256 (or `"<missing>"`) of conflicted files at pause time so stage-0 semantic TOML,
+    /// evidence, and binary conflicts stay paused until resolved or edited on disk.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paused_hashes: BTreeMap<String, String>,
+    /// Structured `.evidence/` paths already resolved explicitly via `resolve_sync_conflict` or
+    /// verified manual edit on disk so resume does not overwrite or loop on them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub resolved_evidence: BTreeSet<String>,
+    /// True when `autocrank sync` itself initiated the active `MERGE_HEAD`.
+    #[serde(default = "default_managed_by_sync")]
+    pub managed_by_sync: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -215,12 +230,72 @@ async fn run_git_ok(root: &Path, args: &[&str], timeout_secs: Option<u64>) -> Re
     Ok(out.stdout)
 }
 
+async fn git_show_bytes_opt(root: &Path, spec: &str) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    cmd.args(["show", spec])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let out = cmd.output().await.ok()?;
+    if out.status.success() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
 async fn git_show_opt(root: &Path, spec: &str) -> Option<String> {
     let out = run_git_raw(root, &["show", spec], None).await.ok()?;
     if out.success() {
         Some(out.stdout)
     } else {
         None
+    }
+}
+
+fn is_git_dir_path(rel_path: &str) -> bool {
+    Path::new(rel_path).components().any(|c| match c {
+        Component::Normal(seg) => seg.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git")),
+        _ => false,
+    })
+}
+
+fn format_conflict_bytes_for_display(bytes: Vec<u8>) -> String {
+    let len = bytes.len();
+    if bytes.contains(&0) {
+        return format!("(binary file, {len} bytes — choose Keep mine or Keep theirs)");
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => format!("(binary file, {len} bytes — choose Keep mine or Keep theirs)"),
+    }
+}
+
+fn disk_state_fingerprint(path: &Path) -> String {
+    sha256_file(path).unwrap_or_else(|| "<missing>".to_string())
+}
+
+fn is_evidence_structured_kind(kind: StructuredFileKind) -> bool {
+    matches!(
+        kind,
+        StructuredFileKind::CardEvidenceJson
+            | StructuredFileKind::ManuscriptReceiptJson
+            | StructuredFileKind::ExcerptReceiptJson
+    )
+}
+
+fn is_valid_structured_json(kind: StructuredFileKind, text: &str) -> bool {
+    match kind {
+        StructuredFileKind::CardEvidenceJson => serde_json::from_str::<EvidenceFile>(text).is_ok(),
+        StructuredFileKind::ManuscriptReceiptJson => {
+            serde_json::from_str::<ManuscriptVerifyReceipt>(text).is_ok()
+        }
+        StructuredFileKind::ExcerptReceiptJson => {
+            serde_json::from_str::<ExcerptVerifyReceipt>(text).is_ok()
+        }
+        _ => false,
     }
 }
 
@@ -235,10 +310,8 @@ pub fn load_sync_state(root: &Path) -> Option<SyncState> {
 
 fn save_sync_state(root: &Path, st: &SyncState) -> Result<()> {
     let p = sync_state_path(root);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(p, serde_json::to_string_pretty(st)? + "\n")?;
+    let body = serde_json::to_string_pretty(st)? + "\n";
+    atomic_write_bytes(&p, body.as_bytes())?;
     Ok(())
 }
 
@@ -445,6 +518,126 @@ pub(crate) async fn scan_working_tree(root: &Path) -> Result<WorkingTreeChanges>
     res.stage_rm.sort();
     res.stage_rm.dedup();
     Ok(res)
+}
+
+pub(crate) fn ensure_no_staged_blocked(wt: &WorkingTreeChanges) -> Result<()> {
+    if wt.staged_blocked.is_empty() {
+        return Ok(());
+    }
+    let details: Vec<String> = wt
+        .staged_blocked
+        .iter()
+        .map(|(p, r)| format!("`{p}` ({r})"))
+        .collect();
+    let paths: Vec<&str> = wt.staged_blocked.iter().map(|(p, _)| p.as_str()).collect();
+    bail!(
+        "refusing to sync with blocked/secret file(s) already staged in Git index: {}. Unstage first with:\n  git reset HEAD -- {}",
+        details.join(", "),
+        paths.join(" ")
+    );
+}
+
+async fn ensure_no_local_staged_blocked_during_merge(
+    root: &Path,
+    wt: &WorkingTreeChanges,
+) -> Result<()> {
+    if wt.staged_blocked.is_empty() {
+        return Ok(());
+    }
+    let mut local_blocked: Vec<(String, String)> = Vec::new();
+    for (path, reason) in &wt.staged_blocked {
+        // Allow paths that came purely unchanged from MERGE_HEAD during `git merge`, but block
+        // any secret/oversized/excluded file staged locally into the merge index.
+        let idx_oid = run_git_raw(
+            root,
+            &["rev-parse", "--verify", &format!(":0:{path}")],
+            None,
+        )
+        .await
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string());
+        let merge_oid = run_git_raw(
+            root,
+            &["rev-parse", "--verify", &format!("MERGE_HEAD:{path}")],
+            None,
+        )
+        .await
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string());
+        if idx_oid.is_some() && idx_oid == merge_oid {
+            continue;
+        }
+        local_blocked.push((path.clone(), reason.clone()));
+    }
+    if local_blocked.is_empty() {
+        return Ok(());
+    }
+    let details: Vec<String> = local_blocked
+        .iter()
+        .map(|(p, r)| format!("`{p}` ({r})"))
+        .collect();
+    let paths: Vec<&str> = local_blocked.iter().map(|(p, _)| p.as_str()).collect();
+    bail!(
+        "refusing to finalize merge with blocked/secret file(s) staged in Git index: {}. Unstage first with:\n  git reset HEAD -- {}",
+        details.join(", "),
+        paths.join(" ")
+    );
+}
+
+async fn stage_unstaged_allowlisted_repairs(root: &Path) -> Result<()> {
+    let out = run_git_ok(root, &["status", "--porcelain=v1", "-z", "-uall"], None).await?;
+    let entries: Vec<&str> = out.split('\0').filter(|s| !s.is_empty()).collect();
+    let mut stage_add: Vec<String> = Vec::new();
+    let mut stage_rm: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < entries.len() {
+        let entry = entries[i];
+        i += 1;
+        if entry.len() < 4 {
+            continue;
+        }
+        let xy = &entry[..2];
+        let path = &entry[3..];
+        if (xy.starts_with('R') || xy.starts_with('C') || xy.ends_with('R') || xy.ends_with('C'))
+            && i < entries.len()
+        {
+            i += 1;
+        }
+        // Skip unmerged entries and cleanly staged merge entries with no working-tree edits.
+        if xy.contains('U') || xy == "AA" || xy == "DD" {
+            continue;
+        }
+        let is_untracked = xy == "??";
+        let has_worktree_change = is_untracked || xy.as_bytes().get(1) != Some(&b' ');
+        if !has_worktree_change {
+            continue;
+        }
+        if check_stageable_path(root, path, is_untracked).is_ok() {
+            let is_deleted = xy.ends_with('D') || !root.join(path).exists();
+            if is_deleted {
+                stage_rm.push(path.to_string());
+            } else {
+                stage_add.push(path.to_string());
+            }
+        }
+    }
+    stage_add.sort();
+    stage_add.dedup();
+    stage_rm.sort();
+    stage_rm.dedup();
+    if !stage_add.is_empty() {
+        let mut args = vec!["add", "--"];
+        args.extend(stage_add.iter().map(String::as_str));
+        run_git_ok(root, &args, None).await?;
+    }
+    if !stage_rm.is_empty() {
+        let mut args = vec!["rm", "-f", "--ignore-unmatch", "--"];
+        args.extend(stage_rm.iter().map(String::as_str));
+        run_git_ok(root, &args, None).await?;
+    }
+    Ok(())
 }
 
 async fn unmerged_paths_with_stages(root: &Path) -> Result<BTreeMap<String, (bool, bool, bool)>> {
@@ -1062,22 +1255,30 @@ pub async fn read_conflict_versions(
     root: &Path,
     rel_path: &str,
 ) -> Result<(Option<String>, Option<String>, Option<String>)> {
-    let _ = safe_join(root, rel_path)?;
-    let ours = match git_show_opt(root, &format!(":2:{rel_path}")).await {
-        Some(text) => Some(text),
+    if is_git_dir_path(rel_path) {
+        bail!("refusing to read `.git/` path `{rel_path}`");
+    }
+    let full = safe_join(root, rel_path)?;
+    let ours = match git_show_bytes_opt(root, &format!(":2:{rel_path}")).await {
+        Some(bytes) => Some(format_conflict_bytes_for_display(bytes)),
         // Stage-0 semantic conflicts (e.g. TOML/JSON merged by git before semantic merge rejected them)
         // have no `:2:`/`:3:` index entries; fall back to `HEAD` and `MERGE_HEAD` matching `resolve_sync_conflict`.
-        None => git_show_opt(root, &format!("HEAD:{rel_path}")).await,
+        None => git_show_bytes_opt(root, &format!("HEAD:{rel_path}"))
+            .await
+            .map(format_conflict_bytes_for_display),
     };
-    let theirs = match git_show_opt(root, &format!(":3:{rel_path}")).await {
-        Some(text) => Some(text),
-        None => git_show_opt(root, &format!("MERGE_HEAD:{rel_path}")).await,
+    let theirs = match git_show_bytes_opt(root, &format!(":3:{rel_path}")).await {
+        Some(bytes) => Some(format_conflict_bytes_for_display(bytes)),
+        None => git_show_bytes_opt(root, &format!("MERGE_HEAD:{rel_path}"))
+            .await
+            .map(format_conflict_bytes_for_display),
     };
-    let current = fs::read_to_string(root.join(rel_path)).ok();
+    let current = fs::read(&full).ok().map(format_conflict_bytes_for_display);
     Ok((ours, theirs, current))
 }
 
-/// Resolve one conflicted path by keeping either our side or their side (handles `AA`/`DU`/`UD` cleanly).
+/// Resolve one conflicted path by keeping either our side or their side (handles `AA`/`DU`/`UD`
+/// and binary files cleanly, refusing paths outside the active merge conflict set or inside `.git/`).
 pub async fn resolve_sync_conflict(
     root: &Path,
     rel_path: &str,
@@ -1086,23 +1287,34 @@ pub async fn resolve_sync_conflict(
     if !root.join(".git/MERGE_HEAD").is_file() {
         bail!("no active sync merge in progress");
     }
+    if is_git_dir_path(rel_path) {
+        bail!("refusing to touch `.git/` path `{rel_path}`");
+    }
     let full = safe_join(root, rel_path)?;
+    let unmerged = unmerged_paths_with_stages(root).await?;
+    let saved = load_sync_state(root);
+    let is_active_conflict = unmerged.contains_key(rel_path)
+        || saved.as_ref().is_some_and(|st| {
+            st.conflicts
+                .iter()
+                .any(|c| c.path != "(post-merge check)" && c.path == rel_path)
+        });
+    if !is_active_conflict {
+        bail!("path `{rel_path}` is not an active merge conflict");
+    }
     let (stage, fallback_ref) = match side {
         ConflictSide::Mine => (2, "HEAD"),
         ConflictSide::Theirs => (3, "MERGE_HEAD"),
     };
-    let content_opt = match git_show_opt(root, &format!(":{stage}:{rel_path}")).await {
-        Some(text) => Some(text),
+    let content_opt = match git_show_bytes_opt(root, &format!(":{stage}:{rel_path}")).await {
+        Some(bytes) => Some(bytes),
         // Deferred structured conflicts (e.g. `both_changed` evidence files merged to stage 0
         // by git before semantic/parse checks rejected them) lack `:2:`/`:3:` index entries.
-        None => git_show_opt(root, &format!("{fallback_ref}:{rel_path}")).await,
+        None => git_show_bytes_opt(root, &format!("{fallback_ref}:{rel_path}")).await,
     };
     let action = match content_opt {
-        Some(text) => {
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&full, text)?;
+        Some(bytes) => {
+            atomic_write_bytes(&full, &bytes)?;
             run_git_ok(root, &["add", "--", rel_path], None).await?;
             match side {
                 ConflictSide::Mine => format!("Kept your version of `{rel_path}`"),
@@ -1124,16 +1336,48 @@ pub async fn resolve_sync_conflict(
             }
         }
     };
-    if let Some(mut st) = load_sync_state(root) {
+    let is_evidence = classify_structured_path(rel_path).is_some_and(is_evidence_structured_kind);
+    if let Some(mut st) = saved {
         st.conflicts.retain(|c| c.path != rel_path);
         st.paused_hashes.remove(rel_path);
-        let _ = save_sync_state(root, &st);
+        if is_evidence {
+            st.resolved_evidence.insert(rel_path.to_string());
+        }
+        save_sync_state(root, &st)?;
+    } else if is_evidence {
+        // Record resolved evidence even for a manual `git merge` (keeping `managed_by_sync = false`).
+        let mut resolved_evidence = BTreeSet::new();
+        resolved_evidence.insert(rel_path.to_string());
+        let branch = run_git_raw(root, &["symbolic-ref", "--short", "HEAD"], None)
+            .await
+            .ok()
+            .filter(|o| o.success())
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_default();
+        let default_branch = detect_default_branch(root, &branch).await;
+        save_sync_state(
+            root,
+            &SyncState {
+                branch,
+                default_branch,
+                pre_sync_head: None,
+                created_auto_commit: false,
+                auto_commit_sha: None,
+                target_ref: "MERGE_HEAD".into(),
+                allow_broken_lock: false,
+                conflicts: Vec::new(),
+                paused_hashes: BTreeMap::new(),
+                resolved_evidence,
+                managed_by_sync: false,
+            },
+        )?;
     }
     Ok(action)
 }
 
 /// Safely abort an in-progress sync merge, handling post-merge file touches without exit 128
-/// and cleanly unwinding any auto-commit created by this sync run back into unstaged local edits.
+/// for sync-managed merges and cleanly unwinding any synthetic auto-commit only when `HEAD`
+/// still points to that auto-commit.
 pub async fn abort_sync(root: &Path) -> Result<String> {
     let saved = load_sync_state(root);
     let in_merge = root.join(".git/MERGE_HEAD").is_file();
@@ -1141,23 +1385,41 @@ pub async fn abort_sync(root: &Path) -> Result<String> {
         bail!("no active sync merge to abort");
     }
 
+    let managed_by_sync = saved.as_ref().is_some_and(|s| s.managed_by_sync);
     if in_merge {
         let abort_out = run_git_raw(root, &["merge", "--abort"], None).await?;
         if !abort_out.success() {
-            // `git merge --abort` fails with exit 128 if any auto-resolved or cleanly merged file
-            // was touched during MERGE_HEAD. `git reset --hard HEAD` safely clears MERGE_HEAD back
-            // to our pre-merge commit (which is either pre_sync_head or our local auto-commit).
-            run_git_ok(root, &["reset", "--hard", "HEAD"], None).await?;
+            if managed_by_sync {
+                // `git merge --abort` fails with exit 128 if any auto-resolved or cleanly merged
+                // file was touched during a sync-managed MERGE_HEAD. Because Case 2 refuses to
+                // start with uncommitted tracked excluded edits, `git reset --hard HEAD` safely
+                // clears MERGE_HEAD back to the pre-merge commit.
+                run_git_ok(root, &["reset", "--hard", "HEAD"], None).await?;
+            } else {
+                let detail = if abort_out.stderr.trim().is_empty() {
+                    abort_out.stdout.trim()
+                } else {
+                    abort_out.stderr.trim()
+                };
+                bail!(
+                    "git merge --abort failed for non-autocrank merge (refusing destructive `git reset --hard`): {detail}"
+                );
+            }
         }
     }
 
     let mut msg = "Aborted sync merge and restored your pre-merge state.".to_string();
     if let Some(st) = saved {
-        if st.created_auto_commit
+        let cur_head = head_sha(root).await;
+        if st.managed_by_sync
+            && st.created_auto_commit
             && let Some(ref pre_head) = st.pre_sync_head
+            && st.auto_commit_sha.is_some()
+            && cur_head == st.auto_commit_sha
         {
-            // Unwind the synthetic auto-commit back to working tree edits so no dangling commit stays behind.
-            let _ = run_git_ok(root, &["reset", "--mixed", pre_head], None).await;
+            // Unwind the synthetic auto-commit back to working tree edits only when HEAD has not
+            // advanced past it (never unwinding a prior completed merge commit).
+            run_git_ok(root, &["reset", "--mixed", pre_head], None).await?;
             msg = "Aborted sync merge and restored your local uncommitted edits.".to_string();
         }
         clear_sync_state(root);
@@ -1534,8 +1796,16 @@ async fn merge_target_ref(
         .collect();
 
     // Run 3-way merge without committing yet so we can apply semantic mergers first.
-    let _merge_out =
+    let merge_out =
         run_git_raw(root, &["merge", "--no-commit", "--no-ff", target_ref], None).await?;
+    if !root.join(".git/MERGE_HEAD").is_file() {
+        let detail = if merge_out.stderr.trim().is_empty() {
+            merge_out.stdout.trim()
+        } else {
+            merge_out.stderr.trim()
+        };
+        bail!("git merge --no-commit --no-ff {target_ref} failed before starting merge: {detail}");
+    }
 
     let unmerged_initial = unmerged_paths_with_stages(root).await?;
     let mut structured_candidates: BTreeSet<String> = both_changed.clone();
@@ -1555,20 +1825,22 @@ async fn merge_target_ref(
             Some(table_key) => {
                 let base_txt = git_show_opt(root, &format!("{merge_base}:{path}")).await;
                 let ours_txt = git_show_opt(root, &format!("HEAD:{path}")).await;
-                let theirs_txt = git_show_opt(root, &format!("{target_ref}:{path}")).await;
-                let outcome = merge_toml_table_3way(
+                let theirs_txt = git_show_opt(root, &format!("MERGE_HEAD:{path}")).await;
+                let outcome = match merge_toml_table_3way(
                     base_txt.as_deref(),
                     ours_txt.as_deref(),
                     theirs_txt.as_deref(),
                     table_key,
-                )?;
+                ) {
+                    Ok(o) => o,
+                    Err(e) => MergeOutcome::Conflict {
+                        reasons: vec![format!("structured TOML merge failed: {e}")],
+                    },
+                };
                 let full = safe_join(root, path)?;
                 match outcome {
                     MergeOutcome::Clean(merged) => {
-                        if let Some(parent) = full.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(&full, merged)?;
+                        atomic_write_bytes(&full, merged.as_bytes())?;
                         run_git_ok(root, &["add", "--", path], None).await?;
                         auto_resolved.push(path.clone());
                     }
@@ -1630,7 +1902,7 @@ async fn merge_target_ref(
     resolve_deferred_evidence(
         root,
         &merge_base,
-        target_ref,
+        "MERGE_HEAD",
         &deferred_evidence,
         auto_resolved,
         &mut remaining_conflicts,
@@ -1708,10 +1980,8 @@ async fn resolve_deferred_evidence(
                     cur_kind,
                 ) {
                     MergeOutcome::Clean(merged) => {
-                        if let Some(parent) = full.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(&full, serde_json::to_string_pretty(&merged)? + "\n")?;
+                        let body = serde_json::to_string_pretty(&merged)? + "\n";
+                        atomic_write_bytes(&full, body.as_bytes())?;
                         run_git_ok(root, &["add", "--", path], None).await?;
                         auto_resolved.push(path.clone());
                     }
@@ -1774,10 +2044,8 @@ async fn resolve_deferred_evidence(
                     cur_file_hash.as_deref(),
                 ) {
                     MergeOutcome::Clean(merged) => {
-                        if let Some(parent) = full.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(&full, serde_json::to_string_pretty(&merged)? + "\n")?;
+                        let body = serde_json::to_string_pretty(&merged)? + "\n";
+                        atomic_write_bytes(&full, body.as_bytes())?;
                         run_git_ok(root, &["add", "--", path], None).await?;
                         auto_resolved.push(path.clone());
                     }
@@ -1833,10 +2101,8 @@ async fn resolve_deferred_evidence(
                     cur_body_hash.as_deref(),
                 ) {
                     MergeOutcome::Clean(merged) => {
-                        if let Some(parent) = full.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(&full, serde_json::to_string_pretty(&merged)? + "\n")?;
+                        let body = serde_json::to_string_pretty(&merged)? + "\n";
+                        atomic_write_bytes(&full, body.as_bytes())?;
                         run_git_ok(root, &["add", "--", path], None).await?;
                         auto_resolved.push(path.clone());
                     }
@@ -1905,9 +2171,7 @@ async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog
     let lib = load_library(root);
     for (slug, src) in &lib.index.sources {
         let missing_pdf = src.expects_pdf_blob()
-            && src
-                .effective_pdf_blob(slug)
-                .is_none_or(|p| !root.join("library").join(p).is_file());
+            && crate::library::resolve_local_pdf_blob(root, slug, src).is_err();
         let missing_tex = src
             .tex_dir
             .as_ref()
@@ -2010,52 +2274,161 @@ pub async fn run_sync_with_lock(
         let mut still_conflicted = Vec::new();
         let mut ready_to_stage = Vec::new();
         let mut deferred_evidence = Vec::new();
+        let mut resolved_evidence: BTreeSet<String> = saved
+            .as_ref()
+            .map(|s| s.resolved_evidence.clone())
+            .unwrap_or_default();
 
         for (path, (_, has_ours, has_theirs)) in &unmerged {
-            if let Some(
-                kind @ (StructuredFileKind::CardEvidenceJson
-                | StructuredFileKind::ManuscriptReceiptJson
-                | StructuredFileKind::ExcerptReceiptJson),
-            ) = classify_structured_path(path)
+            let full = root.join(path);
+            if let Some(kind) = classify_structured_path(path)
+                && is_evidence_structured_kind(kind)
             {
-                deferred_evidence.push((path.clone(), kind));
+                if let Some(paused_h) = saved.as_ref().and_then(|s| s.paused_hashes.get(path)) {
+                    let cur_fp = disk_state_fingerprint(&full);
+                    if cur_fp != *paused_h {
+                        if !full.exists() {
+                            ready_to_stage.push(path.clone());
+                            resolved_evidence.insert(path.clone());
+                        } else if let Ok(txt) = fs::read_to_string(&full)
+                            && !has_conflict_markers(&txt)
+                            && is_valid_structured_json(kind, &txt)
+                        {
+                            ready_to_stage.push(path.clone());
+                            resolved_evidence.insert(path.clone());
+                        } else {
+                            still_conflicted.push(SyncConflict {
+                                path: path.clone(),
+                                reason: "edited evidence JSON still fails to parse cleanly".into(),
+                                has_ours: *has_ours,
+                                has_theirs: *has_theirs,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                if !resolved_evidence.contains(path) {
+                    deferred_evidence.push((path.clone(), kind));
+                }
                 continue;
             }
-            let full = root.join(path);
-            if full.is_file()
-                && let Ok(txt) = fs::read_to_string(&full)
-                && has_conflict_markers(&txt)
-            {
+            // Delete/modify (`DU`/`UD`) and delete/delete (`DD`) conflicts contain no `<<<<<<<`
+            // markers on disk; keep paused until explicitly resolved (`--resolve` or `git add/rm`).
+            if !(*has_ours && *has_theirs) {
                 still_conflicted.push(SyncConflict {
                     path: path.clone(),
-                    reason: "still contains unresolved `<<<<<<<` conflict markers".into(),
+                    reason: "delete/modify conflict — resolve with Keep mine or Keep theirs".into(),
                     has_ours: *has_ours,
                     has_theirs: *has_theirs,
                 });
+                continue;
+            }
+            if full.is_file() {
+                match fs::read(&full) {
+                    Ok(bytes) => {
+                        let is_binary = bytes.contains(&0) || std::str::from_utf8(&bytes).is_err();
+                        if is_binary {
+                            let cur_fp = disk_state_fingerprint(&full);
+                            let changed = saved
+                                .as_ref()
+                                .and_then(|s| s.paused_hashes.get(path))
+                                .is_some_and(|h| h != &cur_fp);
+                            if changed {
+                                ready_to_stage.push(path.clone());
+                            } else {
+                                still_conflicted.push(SyncConflict {
+                                    path: path.clone(),
+                                    reason:
+                                        "binary conflict — resolve with Keep mine or Keep theirs"
+                                            .into(),
+                                    has_ours: *has_ours,
+                                    has_theirs: *has_theirs,
+                                });
+                            }
+                        } else if let Ok(txt) = std::str::from_utf8(&bytes)
+                            && has_conflict_markers(txt)
+                        {
+                            still_conflicted.push(SyncConflict {
+                                path: path.clone(),
+                                reason: "still contains unresolved `<<<<<<<` conflict markers"
+                                    .into(),
+                                has_ours: *has_ours,
+                                has_theirs: *has_theirs,
+                            });
+                        } else {
+                            ready_to_stage.push(path.clone());
+                        }
+                    }
+                    Err(_) => {
+                        still_conflicted.push(SyncConflict {
+                            path: path.clone(),
+                            reason: "unreadable conflicted file on disk".into(),
+                            has_ours: *has_ours,
+                            has_theirs: *has_theirs,
+                        });
+                    }
+                }
             } else {
-                ready_to_stage.push(path.clone());
+                still_conflicted.push(SyncConflict {
+                    path: path.clone(),
+                    reason:
+                        "conflicted file missing on disk — resolve with Keep mine or Keep theirs"
+                            .into(),
+                    has_ours: *has_ours,
+                    has_theirs: *has_theirs,
+                });
             }
         }
         // Also re-check stage-0 semantic conflicts recorded in `saved.conflicts` (e.g.
-        // `library/index.toml`, `conventions.toml`, `routes.toml` merged cleanly by Git textually
-        // before semantic merge rejected them) so blind resume never commits unresolved conflicts.
+        // `library/index.toml`, `conventions.toml`, `routes.toml`, `.evidence/*` merged cleanly
+        // by Git textually before semantic merge rejected them) so blind resume never commits
+        // unresolved conflicts.
         if let Some(ref st) = saved {
             for sc in &st.conflicts {
                 if sc.path == "(post-merge check)" || unmerged.contains_key(&sc.path) {
                     continue;
                 }
-                if let Some(
-                    kind @ (StructuredFileKind::CardEvidenceJson
-                    | StructuredFileKind::ManuscriptReceiptJson
-                    | StructuredFileKind::ExcerptReceiptJson),
-                ) = classify_structured_path(&sc.path)
+                let full = root.join(&sc.path);
+                if let Some(kind) = classify_structured_path(&sc.path)
+                    && is_evidence_structured_kind(kind)
                 {
+                    if resolved_evidence.contains(&sc.path) {
+                        continue;
+                    }
+                    if let Some(paused_h) = st.paused_hashes.get(&sc.path) {
+                        let cur_fp = disk_state_fingerprint(&full);
+                        if cur_fp != *paused_h {
+                            if !full.exists() {
+                                ready_to_stage.push(sc.path.clone());
+                                resolved_evidence.insert(sc.path.clone());
+                            } else if let Ok(txt) = fs::read_to_string(&full)
+                                && !has_conflict_markers(&txt)
+                                && is_valid_structured_json(kind, &txt)
+                            {
+                                ready_to_stage.push(sc.path.clone());
+                                resolved_evidence.insert(sc.path.clone());
+                            } else {
+                                still_conflicted.push(SyncConflict {
+                                    path: sc.path.clone(),
+                                    reason: "edited evidence JSON still fails to parse cleanly"
+                                        .into(),
+                                    has_ours: sc.has_ours,
+                                    has_theirs: sc.has_theirs,
+                                });
+                            }
+                            continue;
+                        }
+                    }
                     if !deferred_evidence.iter().any(|(p, _)| p == &sc.path) {
                         deferred_evidence.push((sc.path.clone(), kind));
                     }
                     continue;
                 }
-                let full = root.join(&sc.path);
+                let cur_fp = disk_state_fingerprint(&full);
+                let unchanged = match st.paused_hashes.get(&sc.path) {
+                    Some(paused_h) => cur_fp == *paused_h,
+                    None => true,
+                };
                 if full.is_file()
                     && let Ok(txt) = fs::read_to_string(&full)
                 {
@@ -2068,11 +2441,6 @@ pub async fn run_sync_with_lock(
                         });
                         continue;
                     }
-                    let cur_hash = sha256_file(&full);
-                    let unchanged = match st.paused_hashes.get(&sc.path) {
-                        Some(paused_h) => cur_hash.as_deref() == Some(paused_h.as_str()),
-                        None => true,
-                    };
                     if unchanged {
                         still_conflicted.push(sc.clone());
                         continue;
@@ -2091,6 +2459,8 @@ pub async fn run_sync_with_lock(
                         continue;
                     }
                     ready_to_stage.push(sc.path.clone());
+                } else if unchanged {
+                    still_conflicted.push(sc.clone());
                 } else {
                     ready_to_stage.push(sc.path.clone());
                 }
@@ -2099,6 +2469,12 @@ pub async fn run_sync_with_lock(
         if !still_conflicted.is_empty() {
             if let Some(mut st) = saved.clone() {
                 st.conflicts = still_conflicted.clone();
+                st.resolved_evidence = resolved_evidence;
+                for c in &still_conflicted {
+                    st.paused_hashes
+                        .entry(c.path.clone())
+                        .or_insert_with(|| disk_state_fingerprint(&root.join(&c.path)));
+                }
                 let _ = save_sync_state(root, &st);
             }
             return Ok(SyncOutcome::Conflicts {
@@ -2119,7 +2495,7 @@ pub async fn run_sync_with_lock(
 
         // Include any `.evidence/` or receipt files modified on BOTH sides (even if Git's
         // textual 3-way merge succeeded without conflict markers before pausing on a card
-        // conflict) so semantic 3-way evidence/history merging always runs with post-resolution hashes.
+        // conflict) unless the user already resolved them explicitly.
         let mb = run_git_raw(root, &["merge-base", "HEAD", "MERGE_HEAD"], None)
             .await
             .ok()
@@ -2139,14 +2515,11 @@ pub async fn run_sync_with_lock(
         {
             let ours_set: BTreeSet<&str> = ours_diff.lines().collect();
             for p in theirs_diff.lines() {
-                if !ours_set.contains(p) {
+                if !ours_set.contains(p) || resolved_evidence.contains(p) {
                     continue;
                 }
-                if let Some(
-                    kind @ (StructuredFileKind::CardEvidenceJson
-                    | StructuredFileKind::ManuscriptReceiptJson
-                    | StructuredFileKind::ExcerptReceiptJson),
-                ) = classify_structured_path(p)
+                if let Some(kind) = classify_structured_path(p)
+                    && is_evidence_structured_kind(kind)
                     && !deferred_evidence.iter().any(|(existing, _)| existing == p)
                 {
                     deferred_evidence.push((p.to_string(), kind));
@@ -2154,23 +2527,50 @@ pub async fn run_sync_with_lock(
             }
         }
 
-        // Now resolve any deferred `.evidence/` files using the freshly reconciled card hashes!
+        // Now resolve any deferred `.evidence/` files using the freshly reconciled card hashes
+        // and the immutable `MERGE_HEAD` commit (never a potentially stale `saved.target_ref`).
         if !deferred_evidence.is_empty() {
-            let target_ref = saved
-                .as_ref()
-                .map(|s| s.target_ref.as_str())
-                .unwrap_or("MERGE_HEAD");
             let mut ev_conflicts = Vec::new();
             resolve_deferred_evidence(
                 root,
                 &mb,
-                target_ref,
+                "MERGE_HEAD",
                 &deferred_evidence,
                 &mut auto_resolved,
                 &mut ev_conflicts,
             )
             .await?;
             if !ev_conflicts.is_empty() {
+                let mut paused_hashes = saved
+                    .as_ref()
+                    .map(|s| s.paused_hashes.clone())
+                    .unwrap_or_default();
+                for c in &ev_conflicts {
+                    paused_hashes
+                        .insert(c.path.clone(), disk_state_fingerprint(&root.join(&c.path)));
+                }
+                let next_state = if let Some(mut st) = saved.clone() {
+                    st.conflicts = ev_conflicts.clone();
+                    st.paused_hashes = paused_hashes;
+                    st.resolved_evidence = resolved_evidence;
+                    st
+                } else {
+                    let default_branch = detect_default_branch(root, &branch).await;
+                    SyncState {
+                        branch: branch.clone(),
+                        default_branch,
+                        pre_sync_head: None,
+                        created_auto_commit: false,
+                        auto_commit_sha: None,
+                        target_ref: "MERGE_HEAD".into(),
+                        allow_broken_lock: opts.allow_broken_lock,
+                        conflicts: ev_conflicts.clone(),
+                        paused_hashes,
+                        resolved_evidence,
+                        managed_by_sync: false,
+                    }
+                };
+                save_sync_state(root, &next_state)?;
                 return Ok(SyncOutcome::Conflicts {
                     branch,
                     auto_resolved,
@@ -2179,6 +2579,12 @@ pub async fn run_sync_with_lock(
                 });
             }
         }
+
+        // Stage any allowlisted working-tree repairs made while paused (e.g. fixing a
+        // `(post-merge check)` structural failure) and refuse locally pre-staged secrets.
+        stage_unstaged_allowlisted_repairs(root).await?;
+        let wt_resume = scan_working_tree(root).await?;
+        ensure_no_local_staged_blocked_during_merge(root, &wt_resume).await?;
 
         let remote_broken = broken_locks_in_ref(root, "MERGE_HEAD").await;
         let allow_override =
@@ -2280,9 +2686,22 @@ pub async fn run_sync_with_lock(
     // 2d. Auto-stage & auto-commit allowlisted local workspace changes.
     let pre_sync_head = head_sha(root).await;
     let wt = scan_working_tree(root).await?;
+    ensure_no_staged_blocked(&wt)?;
+    if !wt.skipped_tracked.is_empty() {
+        let details: Vec<String> = wt
+            .skipped_tracked
+            .iter()
+            .map(|(p, r)| format!("`{p}` ({r})"))
+            .collect();
+        bail!(
+            "cannot sync with uncommitted edits to tracked excluded file(s): {}. Commit, stash, or revert them manually before running `autocrank sync`.",
+            details.join(", ")
+        );
+    }
     let skipped_files = wt.skipped.clone();
     let mut committed_message = None;
     let mut created_auto_commit = false;
+    let mut auto_commit_sha = None;
 
     if !wt.stage_add.is_empty() || !wt.stage_rm.is_empty() {
         if !wt.stage_add.is_empty() {
@@ -2302,6 +2721,7 @@ pub async fn run_sync_with_lock(
             run_git_ok(root, &["commit", "-m", &msg], None).await?;
             committed_message = Some(msg);
             created_auto_commit = true;
+            auto_commit_sha = head_sha(root).await;
         }
     }
 
@@ -2349,9 +2769,8 @@ pub async fn run_sync_with_lock(
             if !conflicts.is_empty() {
                 let mut paused_hashes = BTreeMap::new();
                 for c in &conflicts {
-                    if let Some(h) = sha256_file(&root.join(&c.path)) {
-                        paused_hashes.insert(c.path.clone(), h);
-                    }
+                    paused_hashes
+                        .insert(c.path.clone(), disk_state_fingerprint(&root.join(&c.path)));
                 }
                 save_sync_state(
                     root,
@@ -2360,10 +2779,13 @@ pub async fn run_sync_with_lock(
                         default_branch: default_branch.clone(),
                         pre_sync_head: pre_sync_head.clone(),
                         created_auto_commit,
+                        auto_commit_sha: auto_commit_sha.clone(),
                         target_ref: target_ref.clone(),
                         allow_broken_lock: opts.allow_broken_lock,
                         conflicts: conflicts.clone(),
                         paused_hashes,
+                        resolved_evidence: BTreeSet::new(),
+                        managed_by_sync: true,
                     },
                 )?;
                 return Ok(SyncOutcome::Conflicts {
@@ -2395,10 +2817,13 @@ pub async fn run_sync_with_lock(
                             default_branch: default_branch.clone(),
                             pre_sync_head: pre_sync_head.clone(),
                             created_auto_commit,
+                            auto_commit_sha: auto_commit_sha.clone(),
                             target_ref: target_ref.clone(),
                             allow_broken_lock: opts.allow_broken_lock,
                             conflicts: synth_conflicts.clone(),
                             paused_hashes: BTreeMap::new(),
+                            resolved_evidence: BTreeSet::new(),
+                            managed_by_sync: true,
                         },
                     )?;
                     return Ok(SyncOutcome::Conflicts {
@@ -2983,6 +3408,14 @@ mod tests {
             );
             assert!(bob_ev_path.is_file());
             assert_eq!(fs::read_to_string(&bob_ev_path).unwrap(), bob_valid);
+            // Resuming sync after resolving `.evidence/` conflict must complete instead of looping!
+            let res_after = run_sync(&bob, &opts).await.unwrap();
+            assert!(
+                matches!(res_after, SyncOutcome::Synced { pushed: true, .. }),
+                "expected resolved `.evidence/` conflict to complete sync, got {res_after:?}"
+            );
+            assert!(!bob.join(".git/MERGE_HEAD").exists());
+            assert_eq!(fs::read_to_string(&bob_ev_path).unwrap(), bob_valid);
         });
     }
 
@@ -3358,5 +3791,481 @@ mod tests {
                 "expected {rel} to be blocked regardless of case"
             );
         }
+    }
+
+    #[test]
+    fn sync_refuses_prestaged_secrets_and_skipped_tracked_files() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            let opts = SyncOptions {
+                skip_source_fetch: true,
+                pull_default_into_branch: false,
+                ..Default::default()
+            };
+
+            // 1. Pre-staged `.env` must block fresh sync before any commit/push.
+            fs::write(alice.join(".env"), "API_KEY=super-secret\n").unwrap();
+            run_git_ok(&alice, &["add", "-f", ".env"], None)
+                .await
+                .unwrap();
+            let err = run_sync(&alice, &opts).await.unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(".env") && msg.contains("git reset HEAD --"),
+                "expected pre-staged secret refusal, got: {msg}"
+            );
+            run_git_ok(&alice, &["reset", "HEAD", "--", ".env"], None)
+                .await
+                .unwrap();
+            fs::remove_file(alice.join(".env")).unwrap();
+
+            // 2. Uncommitted edit to a tracked excluded file (`.pem`) must block sync.
+            fs::write(alice.join("cert.pem"), "v1\n").unwrap();
+            run_git_ok(&alice, &["add", "-f", "cert.pem"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["commit", "-m", "track cert"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["push", "origin", "main"], None)
+                .await
+                .unwrap();
+            fs::write(alice.join("cert.pem"), "v2-dirty\n").unwrap();
+            let err_tracked = run_sync(&alice, &opts).await.unwrap_err();
+            assert!(
+                format!("{err_tracked:#}").contains("tracked excluded file"),
+                "expected tracked excluded file refusal, got: {err_tracked:#}"
+            );
+            run_git_ok(&alice, &["checkout", "--", "cert.pem"], None)
+                .await
+                .unwrap();
+
+            // 3. Pre-staged `.env` during a merge pause must refuse to finalize merge commit.
+            let a_c1 = alice.join("threads/main/cards/c1.md");
+            fs::write(
+                &a_c1,
+                fs::read_to_string(&a_c1)
+                    .unwrap()
+                    .replace("Write the proof here", "Alice proof v2"),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            let b_c1 = bob.join("threads/main/cards/c1.md");
+            fs::write(
+                &b_c1,
+                fs::read_to_string(&b_c1)
+                    .unwrap()
+                    .replace("Write the proof here", "Bob proof v2"),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Conflicts { .. }
+            ));
+            resolve_sync_conflict(&bob, "threads/main/cards/c1.md", ConflictSide::Mine)
+                .await
+                .unwrap();
+            fs::write(bob.join(".env"), "SECRET=1\n").unwrap();
+            run_git_ok(&bob, &["add", "-f", ".env"], None)
+                .await
+                .unwrap();
+            let err_resume = run_sync(&bob, &opts).await.unwrap_err();
+            assert!(
+                format!("{err_resume:#}").contains(".env"),
+                "expected merge-resume refusal on pre-staged secret, got: {err_resume:#}"
+            );
+            assert!(bob.join(".git/MERGE_HEAD").is_file());
+        });
+    }
+
+    #[test]
+    fn sync_post_merge_check_resume_stages_working_tree_repairs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            let opts = SyncOptions {
+                skip_source_fetch: true,
+                pull_default_into_branch: false,
+                ..Default::default()
+            };
+
+            // Seed a helper card on both clones.
+            create_card(&alice, "main", "helper", "Helper lemma", CardKind::Claim).unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { .. }
+            ));
+
+            // Alice adds `c2` depending on `helper` and pushes.
+            create_card(&alice, "main", "c2", "Follow-up theorem", CardKind::Claim).unwrap();
+            let a_c2 = alice.join("threads/main/cards/c2.md");
+            fs::write(
+                &a_c2,
+                fs::read_to_string(&a_c2)
+                    .unwrap()
+                    .replace("deps = []", "deps = [\"helper\"]"),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Bob deletes `helper` locally -> merge succeeds in Git but fails post-merge structural check!
+            fs::remove_file(bob.join("threads/main/cards/helper.md")).unwrap();
+            let paused = run_sync(&bob, &opts).await.unwrap();
+            assert!(
+                matches!(paused, SyncOutcome::Conflicts { ref conflicts, .. } if conflicts.iter().any(|c| c.path == "(post-merge check)")),
+                "expected post-merge structural pause, got {paused:?}"
+            );
+            assert!(bob.join(".git/MERGE_HEAD").is_file());
+
+            // Bob fixes `c2.md` on disk WITHOUT running `git add`, then resumes `run_sync`.
+            let b_c2 = bob.join("threads/main/cards/c2.md");
+            fs::write(
+                &b_c2,
+                fs::read_to_string(&b_c2)
+                    .unwrap()
+                    .replace("deps = [\"helper\"]", "deps = []"),
+            )
+            .unwrap();
+            let resumed = run_sync(&bob, &opts).await.unwrap();
+            assert!(
+                matches!(resumed, SyncOutcome::Synced { pushed: true, .. }),
+                "expected repaired post-merge check to sync cleanly, got {resumed:?}"
+            );
+            // The committed tree (not just working tree) MUST carry the repaired `deps = []`!
+            let committed_c2 = run_git_ok(&bob, &["show", "HEAD:threads/main/cards/c2.md"], None)
+                .await
+                .unwrap();
+            assert!(
+                committed_c2.contains("deps = []"),
+                "expected repaired c2.md in merge commit, got:\n{committed_c2}"
+            );
+            let status_after = run_git_ok(&bob, &["status", "--porcelain"], None)
+                .await
+                .unwrap();
+            assert!(
+                status_after.trim().is_empty(),
+                "expected clean working tree after repair sync, got:\n{status_after}"
+            );
+        });
+    }
+
+    #[test]
+    fn sync_binary_and_delete_modify_conflicts_preserve_bytes_and_block_non_conflicts() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            let opts = SyncOptions {
+                skip_source_fetch: true,
+                pull_default_into_branch: false,
+                ..Default::default()
+            };
+
+            // Seed a compiled binary PDF note and a deletable card on both clones.
+            let pdf_rel = "threads/main/notes/paper.pdf";
+            let base_bytes: Vec<u8> = b"%PDF-1.4\n\x00\x80\xff\xfeBASE".to_vec();
+            let alice_bytes: Vec<u8> = b"%PDF-1.4\n\x00\x80\xff\xfeALICE-THEIRS".to_vec();
+            let bob_bytes: Vec<u8> = b"%PDF-1.4\n\x00\x80\xff\xfeBOB-MINE".to_vec();
+            fs::create_dir_all(alice.join("threads/main/notes")).unwrap();
+            fs::write(alice.join(pdf_rel), &base_bytes).unwrap();
+            create_card(&alice, "main", "c-del", "Deletable card", CardKind::Claim).unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+            assert!(matches!(
+                run_sync(&bob, &opts).await.unwrap(),
+                SyncOutcome::Synced { .. }
+            ));
+
+            // Alice updates both the binary PDF and `c-del.md`, then pushes.
+            fs::write(alice.join(pdf_rel), &alice_bytes).unwrap();
+            let a_del = alice.join("threads/main/cards/c-del.md");
+            fs::write(
+                &a_del,
+                fs::read_to_string(&a_del)
+                    .unwrap()
+                    .replace("Write the proof here", "Alice edited before delete"),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(&alice, &opts).await.unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Bob writes conflicting binary PDF bytes and deletes `c-del.md` (`DU` conflict).
+            fs::write(bob.join(pdf_rel), &bob_bytes).unwrap();
+            fs::remove_file(bob.join("threads/main/cards/c-del.md")).unwrap();
+
+            let first = run_sync(&bob, &opts).await.unwrap();
+            assert!(
+                matches!(first, SyncOutcome::Conflicts { .. }),
+                "expected binary + DU conflict pause, got {first:?}"
+            );
+
+            // `read_conflict_versions` surfaces binary label without panicking.
+            let (ours_lbl, theirs_lbl, _) = read_conflict_versions(&bob, pdf_rel).await.unwrap();
+            assert!(ours_lbl.unwrap().contains("binary file"));
+            assert!(theirs_lbl.unwrap().contains("binary file"));
+
+            // Blind resume WITHOUT resolving MUST stay paused for both binary and DU conflicts!
+            let blind = run_sync(&bob, &opts).await.unwrap();
+            let SyncOutcome::Conflicts {
+                conflicts: blind_c, ..
+            } = blind
+            else {
+                panic!("blind resume must stay paused on binary + DU conflicts");
+            };
+            assert!(blind_c.iter().any(|c| c.path == pdf_rel));
+            assert!(
+                blind_c
+                    .iter()
+                    .any(|c| c.path == "threads/main/cards/c-del.md")
+            );
+
+            // `resolve_sync_conflict` MUST reject `.git/config` and unrelated non-conflicted paths!
+            assert!(
+                resolve_sync_conflict(&bob, ".git/config", ConflictSide::Theirs)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                resolve_sync_conflict(&bob, "threads/main/cards/c1.md", ConflictSide::Theirs)
+                    .await
+                    .is_err()
+            );
+            assert!(bob.join("threads/main/cards/c1.md").is_file());
+
+            // Resolve binary keeping Theirs -> exact raw bytes preserved (zero UTF-8 mangling!).
+            resolve_sync_conflict(&bob, pdf_rel, ConflictSide::Theirs)
+                .await
+                .unwrap();
+            assert_eq!(fs::read(bob.join(pdf_rel)).unwrap(), alice_bytes);
+
+            // Resolve DU conflict keeping Mine (deletion), then resume -> Synced!
+            resolve_sync_conflict(&bob, "threads/main/cards/c-del.md", ConflictSide::Mine)
+                .await
+                .unwrap();
+            let done = run_sync(&bob, &opts).await.unwrap();
+            assert!(
+                matches!(done, SyncOutcome::Synced { pushed: true, .. }),
+                "expected clean sync after resolving binary + DU conflicts, got {done:?}"
+            );
+            let committed_pdf = git_show_bytes_opt(&bob, &format!("HEAD:{pdf_rel}"))
+                .await
+                .unwrap();
+            assert_eq!(committed_pdf, alice_bytes);
+            assert!(!bob.join("threads/main/cards/c-del.md").exists());
+        });
+    }
+
+    #[test]
+    fn sync_abort_safety_and_merge_startup_failure_guards() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_tmp, _bare, alice, bob) = setup_pair_clones().await;
+            let pull_only_opts = SyncOptions {
+                skip_source_fetch: true,
+                pull_only: true,
+                pull_default_into_branch: false,
+                ..Default::default()
+            };
+
+            // 1. Untracked excluded file colliding with incoming remote file on a diverged 3-way
+            // merge causes `git merge --no-commit --no-ff` to fail before creating `MERGE_HEAD`
+            // -> MUST bail instead of reporting `Synced`.
+            create_card(
+                &bob,
+                "main",
+                "bob-diverge",
+                "Bob diverge card",
+                CardKind::Claim,
+            )
+            .unwrap();
+            fs::write(alice.join("collision.txt"), "from alice\n").unwrap();
+            run_git_ok(&alice, &["add", "collision.txt"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["commit", "-m", "add collision"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["push", "origin", "main"], None)
+                .await
+                .unwrap();
+
+            fs::write(bob.join("collision.txt"), "bob untracked scratch\n").unwrap();
+            let err_start = run_sync(&bob, &pull_only_opts).await.unwrap_err();
+            assert!(
+                format!("{err_start:#}").contains("failed before starting merge"),
+                "expected merge startup failure error, got: {err_start:#}"
+            );
+            assert_eq!(
+                fs::read_to_string(bob.join("collision.txt")).unwrap(),
+                "bob untracked scratch\n"
+            );
+            fs::remove_file(bob.join("collision.txt")).unwrap();
+            assert!(matches!(
+                run_sync(&bob, &pull_only_opts).await.unwrap(),
+                SyncOutcome::Synced { .. }
+            ));
+            run_git_ok(&bob, &["push", "origin", "main"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["pull", "--ff-only", "origin", "main"], None)
+                .await
+                .unwrap();
+
+            // 2. Manual `git merge` (no SyncState) with a cleanly merged file edited during
+            // MERGE_HEAD causing `git merge --abort` to fail must NEVER run `git reset --hard HEAD`
+            // and wipe local edits.
+            run_git_ok(&bob, &["checkout", "-b", "manual-br"], None)
+                .await
+                .unwrap();
+            let b_c1 = bob.join("threads/main/cards/c1.md");
+            fs::write(
+                &b_c1,
+                fs::read_to_string(&b_c1)
+                    .unwrap()
+                    .replace("Write the proof here", "Manual branch proof"),
+            )
+            .unwrap();
+            fs::write(bob.join("collision.txt"), "manual branch edit\n").unwrap();
+            run_git_ok(
+                &bob,
+                &["add", "threads/main/cards/c1.md", "collision.txt"],
+                None,
+            )
+            .await
+            .unwrap();
+            run_git_ok(&bob, &["commit", "-m", "manual branch"], None)
+                .await
+                .unwrap();
+            run_git_ok(&bob, &["checkout", "main"], None).await.unwrap();
+            fs::write(
+                &b_c1,
+                fs::read_to_string(&b_c1)
+                    .unwrap()
+                    .replace("Write the proof here", "Main branch proof"),
+            )
+            .unwrap();
+            run_git_ok(&bob, &["add", "threads/main/cards/c1.md"], None)
+                .await
+                .unwrap();
+            run_git_ok(&bob, &["commit", "-m", "main branch"], None)
+                .await
+                .unwrap();
+            let _ = run_git_raw(&bob, &["merge", "--no-commit", "manual-br"], None)
+                .await
+                .unwrap();
+            assert!(bob.join(".git/MERGE_HEAD").is_file());
+            // Touch the cleanly merged file so `git merge --abort` fails with exit 128.
+            fs::write(bob.join("collision.txt"), "precious dirty edit\n").unwrap();
+            assert!(abort_sync(&bob).await.is_err());
+            assert_eq!(
+                fs::read_to_string(bob.join("collision.txt")).unwrap(),
+                "precious dirty edit\n"
+            );
+            // Clean up manual merge before scenario 3.
+            run_git_ok(&bob, &["reset", "--hard", "HEAD"], None)
+                .await
+                .unwrap();
+
+            // 3. Feature branch sync: `origin/feat` merges cleanly (advancing HEAD past
+            // `auto_commit_sha`), then `origin/main` conflicts -> `abort_sync` must NOT rewind
+            // HEAD back to `pre_sync_head` (keeping the merged `origin/feat` commit!).
+            run_git_ok(&alice, &["checkout", "-b", "feat"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["push", "-u", "origin", "feat"], None)
+                .await
+                .unwrap();
+            run_git_ok(&bob, &["fetch", "origin"], None).await.unwrap();
+            run_git_ok(&bob, &["checkout", "-b", "feat", "origin/feat"], None)
+                .await
+                .unwrap();
+
+            // Alice adds a card on `feat` and pushes `origin/feat`.
+            create_card(&alice, "main", "feat-card", "Feat card", CardKind::Claim).unwrap();
+            assert!(matches!(
+                run_sync(
+                    &alice,
+                    &SyncOptions {
+                        skip_source_fetch: true,
+                        pull_default_into_branch: false,
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Alice switches to `main`, edits `c1.md`, and pushes `origin/main`.
+            run_git_ok(&alice, &["checkout", "main"], None)
+                .await
+                .unwrap();
+            let a_c1 = alice.join("threads/main/cards/c1.md");
+            fs::write(
+                &a_c1,
+                fs::read_to_string(&a_c1)
+                    .unwrap()
+                    .replace("Write the proof here", "Main conflicting edit"),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_sync(
+                    &alice,
+                    &SyncOptions {
+                        skip_source_fetch: true,
+                        pull_default_into_branch: false,
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap(),
+                SyncOutcome::Synced { pushed: true, .. }
+            ));
+
+            // Bob on `feat` makes a conflicting edit to `c1.md`, then syncs with
+            // `pull_default_into_branch: true` -> merges `origin/feat` cleanly, then conflicts on `origin/main`!
+            fs::write(
+                &b_c1,
+                fs::read_to_string(&b_c1)
+                    .unwrap()
+                    .replace("Write the proof here", "Bob feat conflicting edit"),
+            )
+            .unwrap();
+            let feat_res = run_sync(
+                &bob,
+                &SyncOptions {
+                    skip_source_fetch: true,
+                    pull_default_into_branch: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(feat_res, SyncOutcome::Conflicts { .. }),
+                "expected conflict on origin/main after clean origin/feat merge, got {feat_res:?}"
+            );
+            let head_before_abort = head_sha(&bob).await.unwrap();
+            abort_sync(&bob).await.unwrap();
+            assert!(!bob.join(".git/MERGE_HEAD").exists());
+            // HEAD MUST stay at the merged `origin/feat` commit (not rewound to pre_sync_head)!
+            assert_eq!(head_sha(&bob).await.unwrap(), head_before_abort);
+            assert!(bob.join("threads/main/cards/feat-card.md").is_file());
+        });
     }
 }

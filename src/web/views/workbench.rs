@@ -77,7 +77,16 @@ pub fn render_claim_panes(
     }
 
     let job_stream_html = if let Some(jid) = active_job_id {
-        let jid_esc = escape_html(jid);
+        let jid_esc = escape_html(&jid.replace(['\r', '\n'], " "));
+        let stream_url_js = crate::web::json_for_script(&format!(
+            "/api/jobs/{}/stream",
+            crate::web::percent_encode_query(jid)
+        ));
+        let card_url_js = crate::web::json_for_script(&format!(
+            "/t/{}/c/{}",
+            crate::web::percent_encode_query(&td.slug),
+            crate::web::percent_encode_query(cid_raw)
+        ));
         format!(
             r#"<div style="flex:0 0 auto;border-bottom:1px solid var(--border);background:var(--surface)">
   <div class="col-bar">
@@ -95,7 +104,7 @@ pub fn render_claim_panes(
     var st = document.getElementById("job-live-status");
     var refBtn = document.getElementById("job-live-refresh");
     var openedAt = Date.now();
-    var es = new EventSource("/api/jobs/{jid_esc}/stream");
+    var es = new EventSource({stream_url_js});
     window.__autocrankJobES = es;
     es.onmessage = function (e) {{
       pre.textContent += e.data + "\n";
@@ -105,7 +114,7 @@ pub fn render_claim_panes(
         if (refBtn) refBtn.hidden = false;
         if (Date.now() - openedAt >= 300) {{
           st.textContent = "Finished — refreshing...";
-          setTimeout(function () {{ window.location = "/t/{slug}/c/{cid}"; }}, 1200);
+          setTimeout(function () {{ window.location = {card_url_js}; }}, 1200);
         }} else {{
           st.textContent = "Finished";
         }}
@@ -154,9 +163,11 @@ pub fn render_claim_panes(
         let prel_esc = escape_html(prel);
         let compile_btn = if !mode.is_read_only() {
             if let Some(ref ts) = tex_source {
+                let vals_json =
+                    serde_json::to_string(&serde_json::json!({ "source": ts })).unwrap_or_default();
+                let vals_esc = escape_html(&vals_json);
                 format!(
-                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals='{{"source":"{ts}"}}' hx-target="#pdf-compile-msg">Compile TeX / Typst</button>"##,
-                    ts = escape_html(ts)
+                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#pdf-compile-msg">Compile TeX / Typst</button>"##
                 )
             } else {
                 String::new()
@@ -681,7 +692,7 @@ pub fn render_claim_panes(
       <span class="meta-sep">|</span>
       <span class="mono t-mute">{tele_left_esc}{head_tele_right}</span>
       <span class="meta-sep">|</span>
-      <span class="mono t-sub"><code class="copy-slug" title="Click to copy {slug}/{cid}" onclick="copyAutocrankRef(this, '{slug}/{cid}')">{slug}/{cid}</code> &middot; <code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
+      <span class="mono t-sub"><code class="copy-slug" title="Click to copy {slug}/{cid}" data-copy-ref="{slug}/{cid}">{slug}/{cid}</code> &middot; <code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
       {head_flag_meta}{head_lock_meta}
     </div>
   </div>
@@ -1007,8 +1018,13 @@ pub fn render_claim_panes(
     } else {
         crate::settings::load_effective_settings(ws).default_referee_driver
     };
+    let slug_pct = crate::web::percent_encode_query(&td.slug);
+    let cid_pct = crate::web::percent_encode_query(cid_raw);
+    let ctx_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/context-prompt"));
+    let ref_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/referee-prompt"));
+    let fid_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/fidelity-prompt"));
     let copy_context_btn = format!(
-        r#"<button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/context-prompt', 'Copied context')">Copy card context</button>"#
+        r#"<button type="button" class="btn-link" data-copy-prompt-url="{ctx_prompt_url}" data-copy-prompt-label="Copied context">Copy card context</button>"#
     );
     if !mode.is_read_only() {
         let csrf_e = escape_html(csrf_token);
@@ -1148,7 +1164,7 @@ pub fn render_claim_panes(
     {lock_inline_html}
   </div>
   <div class="rr-actions-meta">
-    <button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt', 'Copied blind prompt')">Copy blind referee prompt</button>
+    <button type="button" class="btn-link" data-copy-prompt-url="{ref_prompt_url}" data-copy-prompt-label="Copied blind prompt">Copy blind referee prompt</button>
   </div>
 </div>"#
                 ));
@@ -1160,7 +1176,7 @@ pub fn render_claim_panes(
                 };
                 actions_block.push_str(&format!(
                     r#"<div class="rr-actions">
-  <button type="button"{copy_btn_cls} onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt', 'Copied blind prompt')">Copy blind referee prompt</button>
+  <button type="button"{copy_btn_cls} data-copy-prompt-url="{ref_prompt_url}" data-copy-prompt-label="Copied blind prompt">Copy blind referee prompt</button>
   <div class="rr-actions-meta">
     {copy_context_btn}
     {lock_inline_html}
@@ -1195,7 +1211,7 @@ pub fn render_claim_panes(
                 r#"<div class="rr-actions">
   <div class="rr-actions-meta">
     {copy_context_btn}
-    <button type="button" class="btn-link" onclick="copyRefereePrompt(this, '/t/{slug}/c/{cid}/referee-prompt', 'Copied blind prompt')">Copy blind referee prompt</button>
+    <button type="button" class="btn-link" data-copy-prompt-url="{ref_prompt_url}" data-copy-prompt-label="Copied blind prompt">Copy blind referee prompt</button>
   </div>
 </div>"#
             ));
@@ -2037,7 +2053,7 @@ pub fn render_claim_panes(
   {fid_last_html}{fid_form_inner}
   <div id="wb-fid-hint" class="small muted rr-fid-hint"{fid_init_hint_hidden}>{fid_init_hint_txt}</div>
   <div class="rr-actions-meta" style="margin-top:6px">
-    <button id="wb-fid-copy" type="button" class="btn-link"{fid_init_dis} onclick="copyFidelityPrompt(this, '/t/{slug}/c/{cid}/fidelity-prompt', 'wb-fid-mode', 'wb-fid-ref', 'wb-fid-copy-err')">Copy blind fidelity prompt</button>
+    <button id="wb-fid-copy" type="button" class="btn-link"{fid_init_dis} data-copy-fidelity-url="{fid_prompt_url}" data-fid-mode-id="wb-fid-mode" data-fid-ref-id="wb-fid-ref" data-fid-err-id="wb-fid-copy-err">Copy blind fidelity prompt</button>
   </div>
   <div id="wb-fid-copy-err" class="small rr-fid-err" hidden></div>
 </details>"#
@@ -2261,7 +2277,7 @@ pub fn render_claim_panes(
   </div>
   <div id="wb-fid-hint" class="small muted rr-fid-hint"{ro_hint_hidden}>{ro_hint_txt}</div>
   <div class="rr-actions-meta" style="margin-top:6px">
-    <button id="wb-fid-copy" type="button" class="btn-link"{ro_init_dis} onclick="copyFidelityPrompt(this, '/t/{slug}/c/{cid}/fidelity-prompt', 'wb-fid-mode', '', 'wb-fid-copy-err')">Copy blind fidelity prompt</button>
+    <button id="wb-fid-copy" type="button" class="btn-link"{ro_init_dis} data-copy-fidelity-url="{fid_prompt_url}" data-fid-mode-id="wb-fid-mode" data-fid-ref-id="" data-fid-err-id="wb-fid-copy-err">Copy blind fidelity prompt</button>
   </div>
   <div id="wb-fid-copy-err" class="small rr-fid-err" hidden></div>
 </details>"#

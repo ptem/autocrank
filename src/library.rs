@@ -226,6 +226,121 @@ pub fn split_excerpt_frontmatter(raw: &str) -> Result<(ExcerptFrontmatter, Strin
     Ok((fm, norm[consumed..].to_string()))
 }
 
+/// Validate that `rel` is a normalized relative path residing strictly inside `<allowed_dir>/...`
+/// (rejecting absolute paths, `..`, `<allowed_dir>` itself, or paths pointing into sibling dirs).
+pub(crate) fn validate_library_subpath(rel: &str, allowed_dir: &str) -> Result<String> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        bail!("invalid library path `{rel}`: must be relative under `{allowed_dir}/`");
+    }
+    let mut normals: Vec<String> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| anyhow!("non-UTF-8 component in library path `{rel}`"))?;
+                normals.push(s.to_string());
+            }
+            _ => bail!("invalid library path `{rel}`: traversal is not allowed"),
+        }
+    }
+    if normals.len() < 2 || normals[0] != allowed_dir {
+        bail!("invalid library path `{rel}`: must reside strictly inside `library/{allowed_dir}/`");
+    }
+    Ok(normals[1..].join("/"))
+}
+
+/// Validate that a `tex_dir` path resides strictly inside `library/blobs/...` or `library/tex/...`
+/// (never `library/excerpts`, `library/transcripts`, `library/`, or outside `library/`).
+fn validate_library_tex_dir(rel: &str) -> Result<(&'static str, String)> {
+    if let Ok(sub) = validate_library_subpath(rel, "blobs") {
+        return Ok(("blobs", sub));
+    }
+    if let Ok(sub) = validate_library_subpath(rel, "tex") {
+        return Ok(("tex", sub));
+    }
+    bail!(
+        "invalid library path `{rel}`: tex_dir must reside strictly inside `library/blobs/` or `library/tex/`"
+    )
+}
+
+/// Strictly confine `rel_under_dir` to a proper descendant of `dir` (never `dir` itself and never
+/// escaping through symlinks or `..`).
+fn safe_join_strict_child(dir: &Path, rel_under_dir: &str) -> Result<PathBuf> {
+    let dir_c = dir
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", dir.display()))?;
+    let target = safe_join(dir, rel_under_dir)?;
+    if target == dir_c || !target.starts_with(&dir_c) {
+        bail!(
+            "path `{rel_under_dir}` must be strictly inside `{}`",
+            dir.display()
+        );
+    }
+    Ok(target)
+}
+
+/// Strictly load `library/index.toml` for write paths: returns an empty index ONLY when the file
+/// does not exist, and fails closed with parse errors if the file is unreadable, malformed TOML,
+/// or contains invalid source keys.
+pub(crate) fn load_library_index_strict(root: &Path) -> Result<LibraryIndex> {
+    let idx_path = root.join("library").join("index.toml");
+    if !idx_path.exists() {
+        return Ok(LibraryIndex::default());
+    }
+    let raw = fs::read_to_string(&idx_path).with_context(|| {
+        format!(
+            "refusing to update `library/index.toml` while parse errors exist: failed reading {}",
+            idx_path.display()
+        )
+    })?;
+    let idx: LibraryIndex = toml::from_str(&raw).map_err(|e| {
+        anyhow!("refusing to update `library/index.toml` while parse errors exist: {e}")
+    })?;
+    for slug in idx.sources.keys() {
+        if !is_valid_slug(slug) {
+            bail!(
+                "refusing to update `library/index.toml` while parse errors exist: invalid source slug `{slug}`"
+            );
+        }
+    }
+    Ok(idx)
+}
+
+/// Allocate a unique slug for a newly added PDF source that collides with NEITHER existing
+/// `library/index.toml` keys (including `ExternalRef`/unhydrated sources) NOR existing files/symlinks
+/// under `library/blobs/<slug>.pdf`.
+fn next_unique_pdf_source_slug(
+    existing: &BTreeMap<String, LibrarySource>,
+    blobs_dir: &Path,
+    base: &str,
+) -> String {
+    let clean_base = if base.is_empty() { "source" } else { base };
+    let stem: String = clean_base.chars().take(58).collect();
+    let stem = stem.trim_end_matches('-');
+    let stem = if stem.is_empty() { "source" } else { stem };
+    let is_taken = |cand: &str| {
+        existing.contains_key(cand)
+            || blobs_dir
+                .join(format!("{cand}.pdf"))
+                .symlink_metadata()
+                .is_ok()
+    };
+    if !is_taken(stem) {
+        return stem.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{stem}-{n}");
+        if !is_taken(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
 pub fn load_library(root: &Path) -> LibraryData {
     let mut data = LibraryData::default();
     let lib_dir = root.join("library");
@@ -235,7 +350,43 @@ pub fn load_library(root: &Path) -> LibraryData {
             .map_err(anyhow::Error::from)
             .and_then(|s| Ok(toml::from_str::<LibraryIndex>(&s)?))
         {
-            Ok(idx) => data.index = idx,
+            Ok(idx) => {
+                for (slug, src) in idx.sources {
+                    if !is_valid_slug(&slug) {
+                        data.parse_errors.push(format!(
+                            "library/index.toml: invalid source id `{slug}` (must be lowercase slug)"
+                        ));
+                        continue;
+                    }
+                    if let Some(ref p) = src.pdf_blob
+                        && let Err(e) = validate_library_subpath(p, "blobs")
+                    {
+                        data.parse_errors
+                            .push(format!("library/index.toml [sources.{slug}].pdf_blob: {e}"));
+                    }
+                    if let Some(ref p) = src.tex_dir
+                        && let Err(e) = validate_library_tex_dir(p)
+                    {
+                        data.parse_errors
+                            .push(format!("library/index.toml [sources.{slug}].tex_dir: {e}"));
+                    }
+                    if let Some(ref p) = src.text_cache
+                        && let Err(e) = validate_library_subpath(p, "cache")
+                    {
+                        data.parse_errors.push(format!(
+                            "library/index.toml [sources.{slug}].text_cache: {e}"
+                        ));
+                    }
+                    if let Some(ref p) = src.transcript
+                        && let Err(e) = validate_library_subpath(p, "transcripts")
+                    {
+                        data.parse_errors.push(format!(
+                            "library/index.toml [sources.{slug}].transcript: {e}"
+                        ));
+                    }
+                    data.index.sources.insert(slug, src);
+                }
+            }
             Err(e) => data.parse_errors.push(format!("library/index.toml: {e}")),
         }
     }
@@ -245,15 +396,34 @@ pub fn load_library(root: &Path) -> LibraryData {
         && let Ok(src_dirs) = fs::read_dir(&ex_root)
     {
         for sd in src_dirs.filter_map(|e| e.ok()) {
-            if !sd.path().is_dir() {
+            let Ok(sd_ft) = sd.file_type() else {
+                continue;
+            };
+            if sd_ft.is_symlink() || !sd_ft.is_dir() {
                 continue;
             }
             let src_id = sd.file_name().to_string_lossy().to_string();
+            if !is_valid_slug(&src_id) {
+                data.parse_errors.push(format!(
+                    "library/excerpts/{src_id}: invalid source directory slug"
+                ));
+                continue;
+            }
             let mut map = BTreeMap::new();
             if let Ok(files) = fs::read_dir(sd.path()) {
                 for f in files.filter_map(|e| e.ok()) {
+                    let Ok(ft) = f.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() || ft.is_dir() {
+                        continue;
+                    }
                     let p = f.path();
-                    if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("md") {
+                    if !p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                    {
                         continue;
                     }
                     let slug = p
@@ -261,6 +431,12 @@ pub fn load_library(root: &Path) -> LibraryData {
                         .and_then(|s| s.to_str())
                         .unwrap_or_default()
                         .to_string();
+                    if !is_valid_slug(&slug) {
+                        data.parse_errors.push(format!(
+                            "library/excerpts/{src_id}/{slug}.md: invalid excerpt slug"
+                        ));
+                        continue;
+                    }
                     match fs::read_to_string(&p)
                         .map_err(anyhow::Error::from)
                         .and_then(|raw| parse_excerpt_doc(&raw))
@@ -405,6 +581,84 @@ pub fn save_library_index(root: &Path, index: &LibraryIndex) -> Result<()> {
     let p = root.join("library").join("index.toml");
     let data = toml::to_string_pretty(index)?;
     crate::workspace::atomic_write_bytes(&p, data.as_bytes())
+}
+
+/// Read-only resolver for a source's local PDF blob (supporting both regular copies and
+/// `--symlink` external PDFs created by `source add --symlink` / `source attach --symlink`).
+/// Confines the blob path entry strictly inside `<root>/library/blobs/` (blocking `..`,
+/// intermediate symlink escapes, and non-`blobs/` entries in `library/index.toml`), then
+/// verifies the resolved target is a regular file beginning with `%PDF-`.
+pub fn resolve_local_pdf_blob(root: &Path, slug: &str, src: &LibrarySource) -> Result<PathBuf> {
+    if !is_valid_slug(slug) {
+        bail!("invalid source id `{slug}`");
+    }
+    let pdf_rel = src.effective_pdf_blob(slug).ok_or_else(|| {
+        anyhow!("source `{slug}` has no cached PDF blob (run `autocrank source fetch` or `autocrank source attach`)")
+    })?;
+    let rel_path = Path::new(&pdf_rel);
+    if rel_path.is_absolute() {
+        bail!("invalid pdf_blob path `{pdf_rel}`: must be relative under blobs/");
+    }
+    let mut normals: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => normals.push(seg),
+            _ => bail!("invalid pdf_blob path `{pdf_rel}`: path traversal is not allowed"),
+        }
+    }
+    if normals.len() < 2 || normals[0] != "blobs" {
+        bail!("invalid pdf_blob path `{pdf_rel}`: must reside strictly inside library/blobs/");
+    }
+    let lib_dir = root.join("library");
+    let blobs_dir = lib_dir.join("blobs");
+    let lib_c = lib_dir
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", lib_dir.display()))?;
+    let blobs_c = blobs_dir
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", blobs_dir.display()))?;
+    if !blobs_c.starts_with(&lib_c) {
+        bail!("library/blobs escapes library root");
+    }
+    let mut entry_path = blobs_c.clone();
+    for seg in &normals[1..normals.len() - 1] {
+        entry_path.push(seg);
+        let meta = fs::symlink_metadata(&entry_path)
+            .with_context(|| format!("PDF blob parent missing: {}", entry_path.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!("intermediate symlink inside library/blobs is not allowed: `{pdf_rel}`");
+        }
+    }
+    entry_path.push(normals[normals.len() - 1]);
+    let _entry_meta = fs::symlink_metadata(&entry_path)
+        .with_context(|| format!("PDF blob missing at {}", entry_path.display()))?;
+    if !entry_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        bail!("PDF blob path must have .pdf extension: `{pdf_rel}`");
+    }
+    if let Some(parent) = entry_path.parent() {
+        let parent_c = parent.canonicalize()?;
+        if !parent_c.starts_with(&blobs_c) {
+            bail!("PDF blob parent escapes library/blobs: `{pdf_rel}`");
+        }
+    }
+    let target = entry_path
+        .canonicalize()
+        .with_context(|| format!("PDF blob target missing or broken symlink: `{pdf_rel}`"))?;
+    if !target.is_file() {
+        bail!("PDF blob is not a regular file: `{pdf_rel}`");
+    }
+    let mut header = [0u8; 1024];
+    let mut f =
+        fs::File::open(&target).with_context(|| format!("open PDF blob {}", target.display()))?;
+    let n = std::io::Read::read(&mut f, &mut header)?;
+    if !has_pdf_magic(&header[..n]) {
+        bail!("PDF blob does not start with `%PDF-` header: `{pdf_rel}`");
+    }
+    Ok(target)
 }
 
 const MAX_BIBTEX_FETCH_BYTES: usize = 512 * 1024;
@@ -934,6 +1188,43 @@ pub fn parse_locator_input(
     (None, page_hint, Some(trimmed.to_string()))
 }
 
+const MAX_ARXIV_XML_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PDF_FETCH_BYTES: u64 = 150 * 1024 * 1024;
+const MAX_EPRINT_FETCH_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_EPRINT_UNCOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_EPRINT_FILES: usize = 2_000;
+
+fn is_safe_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat)
+}
+
+fn is_safe_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_safe_public_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_safe_public_ipv4(v4);
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local)
+        }
+    }
+}
+
 fn is_safe_public_https_url(u: &url::Url) -> bool {
     if u.scheme() != "https" {
         return false;
@@ -953,57 +1244,365 @@ fn is_safe_public_https_url(u: &url::Url) -> bool {
                 || low.ends_with(".internal")
                 || low.ends_with(".home.arpa"))
         }
-        Some(url::Host::Ipv4(ip)) => {
-            !(ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-                || ip.is_multicast()
-                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64))
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return !(v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast());
-            }
-            let seg0 = ip.segments()[0];
-            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || is_unique_local
-                || is_link_local)
-        }
+        Some(url::Host::Ipv4(ip)) => is_safe_public_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => is_safe_public_ip(std::net::IpAddr::V6(ip)),
         None => false,
     }
 }
 
-fn build_safe_doi_client() -> Result<reqwest::Client> {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
+fn is_safe_arxiv_https_url(u: &url::Url) -> bool {
+    if u.scheme() != "https" {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Domain(dom)) => {
+            let low = dom.trim_end_matches('.').to_ascii_lowercase();
+            low == "arxiv.org" || low == "export.arxiv.org"
+        }
+        _ => false,
+    }
+}
+
+/// DNS resolver that rejects loopback, private, link-local, ULA, and CGNAT addresses
+/// at connection time (closing DNS-rebinding and private-DNS SSRF vectors).
+struct SafePublicDnsResolver;
+
+impl reqwest::dns::Resolve for SafePublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let public_addrs: Vec<std::net::SocketAddr> =
+                resolved.filter(|sa| is_safe_public_ip(sa.ip())).collect();
+            if public_addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked connection to non-public IP address for `{host}`"),
+                ));
+                return Err(err);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(public_addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LibraryHttpPolicy {
+    Doi,
+    Arxiv,
+    PublicHttps,
+}
+
+fn build_safe_library_http_client(
+    policy: LibraryHttpPolicy,
+    timeout_secs: u64,
+) -> Result<reqwest::Client> {
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
-            attempt.error("too many redirects resolving DOI")
-        } else if !is_safe_public_https_url(attempt.url()) {
-            attempt.error("blocked non-HTTPS or private/loopback redirect target")
+            attempt.error("too many redirects")
         } else {
-            attempt.follow()
+            let allowed = match policy {
+                LibraryHttpPolicy::Arxiv => is_safe_arxiv_https_url(attempt.url()),
+                LibraryHttpPolicy::Doi | LibraryHttpPolicy::PublicHttps => {
+                    is_safe_public_https_url(attempt.url())
+                }
+            };
+            if !allowed {
+                attempt.error("blocked disallowed, non-HTTPS, or private/loopback redirect target")
+            } else {
+                attempt.follow()
+            }
         }
     });
     Ok(reqwest::Client::builder()
         .user_agent("autocrank/0.1 (math research workbench)")
-        .timeout(std::time::Duration::from_secs(20))
-        .redirect(policy)
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .dns_resolver(std::sync::Arc::new(SafePublicDnsResolver))
+        .redirect(redirect)
         .build()?)
 }
 
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes
+    {
+        bail!("{label} exceeds {max_bytes} byte limit ({cl} bytes declared)");
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            bail!("{label} exceeded {max_bytes} byte limit");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 fn remove_local_text_cache(lib_dir: &Path, slug: &str) {
-    let cache_path = lib_dir.join("cache").join(format!("{slug}.pages.txt"));
-    let _ = fs::remove_file(cache_path);
+    if !is_valid_slug(slug) {
+        return;
+    }
+    let cache_dir = lib_dir.join("cache");
+    if let Ok(p) = safe_join_strict_child(&cache_dir, &format!("{slug}.pages.txt")) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// Decompress gzip bytes using `gunzip -c` with a strict output byte cap and timeout
+/// (blocking decompression bombs before touching disk). Returns `Ok(None)` if input is not gzip.
+async fn bounded_gunzip(raw_bytes: &[u8], max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    if raw_bytes.len() < 2 || raw_bytes[0] != 0x1f || raw_bytes[1] != 0x8b {
+        return Ok(None);
+    }
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut child = Command::new("gunzip")
+        .arg("-c")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed spawning `gunzip -c`")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("missing gunzip stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("missing gunzip stdout"))?;
+    let input = raw_bytes.to_vec();
+    let work = async move {
+        let write_fut = async move {
+            let _ = stdin.write_all(&input).await;
+            let _ = stdin.shutdown().await;
+        };
+        let read_fut = async move {
+            let mut out = Vec::new();
+            let mut limited = stdout.take(max_bytes.saturating_add(1));
+            limited.read_to_end(&mut out).await?;
+            Ok::<Vec<u8>, std::io::Error>(out)
+        };
+        let ((), read_res) = tokio::join!(write_fut, read_fut);
+        let out = read_res?;
+        if (out.len() as u64) > max_bytes {
+            let _ = child.kill().await;
+            bail!("arXiv e-print decompressed payload exceeded {max_bytes} byte limit");
+        }
+        let status = child.wait().await?;
+        if !status.success() {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), work)
+        .await
+        .map_err(|_| anyhow!("gunzip timed out while unpacking arXiv e-print"))?
+}
+
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    if field.first().is_some_and(|&b| b & 0x80 != 0) {
+        // GNU base-256 positive integer encoding
+        let mut v = u64::from(field[0] & 0x7f);
+        for &b in &field[1..] {
+            v = v.checked_shl(8)?.checked_add(u64::from(b))?;
+        }
+        return Some(v);
+    }
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let s = std::str::from_utf8(&field[..end]).ok()?.trim();
+    if s.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(s, 8).ok()
+}
+
+fn verify_tar_header_checksum(hdr: &[u8; 512]) -> bool {
+    let Some(expected) = parse_tar_octal(&hdr[148..156]) else {
+        return false;
+    };
+    let mut unsigned_sum: u64 = 0;
+    let mut signed_sum: i64 = 0;
+    for (idx, &b) in hdr.iter().enumerate() {
+        let val = if (148..156).contains(&idx) { b' ' } else { b };
+        unsigned_sum += u64::from(val);
+        signed_sum += i64::from(val as i8);
+    }
+    unsigned_sum == expected || (signed_sum >= 0 && signed_sum as u64 == expected)
+}
+
+fn parse_tar_cstr(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).to_string()
+}
+
+fn parse_pax_path(payload: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let sp = payload[pos..].iter().position(|&b| b == b' ')?;
+        let len_str = std::str::from_utf8(&payload[pos..pos + sp]).ok()?;
+        let rec_len: usize = len_str.parse().ok()?;
+        if rec_len == 0 || pos + rec_len > payload.len() {
+            break;
+        }
+        let rec = &payload[pos + sp + 1..pos + rec_len];
+        let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
+        if let Some(val) = rec.strip_prefix(b"path=") {
+            return Some(String::from_utf8_lossy(val).to_string());
+        }
+        pos += rec_len;
+    }
+    None
+}
+
+/// Pure-Rust safe POSIX/ustar/GNU/PAX tar extractor: extracts ONLY regular files and directories
+/// strictly inside `tex_dir`, silently ignoring symlinks, hardlinks, FIFOs, and device nodes,
+/// rejecting path traversal (`..` / absolute paths), and enforcing file-count and byte caps.
+/// Returns `Ok(true)` if `tar_bytes` was recognized as a tar archive, `Ok(false)` otherwise.
+fn try_extract_tar_safe(tar_bytes: &[u8], tex_dir: &Path) -> Result<bool> {
+    if tar_bytes.len() < 512 {
+        return Ok(false);
+    }
+    let first_hdr: &[u8; 512] = tar_bytes[..512]
+        .try_into()
+        .map_err(|_| anyhow!("invalid tar header slice"))?;
+    if first_hdr.iter().all(|&b| b == 0) || !verify_tar_header_checksum(first_hdr) {
+        return Ok(false);
+    }
+    let tex_c = tex_dir.canonicalize()?;
+    let mut offset = 0usize;
+    let mut file_count = 0usize;
+    let mut total_written = 0u64;
+    let mut next_long_name: Option<String> = None;
+
+    while offset + 512 <= tar_bytes.len() {
+        let hdr: &[u8; 512] = tar_bytes[offset..offset + 512]
+            .try_into()
+            .map_err(|_| anyhow!("invalid tar header"))?;
+        offset += 512;
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !verify_tar_header_checksum(hdr) {
+            bail!("corrupt tar header checksum in arXiv e-print");
+        }
+        let size = parse_tar_octal(&hdr[124..136])
+            .ok_or_else(|| anyhow!("invalid tar entry size in arXiv e-print"))?;
+        let padded = ((size as usize).saturating_add(511) / 512).saturating_mul(512);
+        if offset.saturating_add(size as usize) > tar_bytes.len() {
+            bail!("truncated tar entry in arXiv e-print");
+        }
+        let payload = &tar_bytes[offset..offset + size as usize];
+        offset = offset.saturating_add(padded).min(tar_bytes.len());
+
+        let typeflag = hdr[156];
+        if typeflag == b'L' {
+            // GNU LongName for next entry
+            next_long_name = Some(parse_tar_cstr(payload));
+            continue;
+        }
+        if typeflag == b'x' {
+            if let Some(p) = parse_pax_path(payload) {
+                next_long_name = Some(p);
+            }
+            continue;
+        }
+        if typeflag == b'g' || typeflag == b'K' {
+            continue;
+        }
+
+        let raw_name = if let Some(long) = next_long_name.take() {
+            long
+        } else {
+            let name = parse_tar_cstr(&hdr[0..100]);
+            let prefix = if &hdr[257..262] == b"ustar" {
+                parse_tar_cstr(&hdr[345..500])
+            } else {
+                String::new()
+            };
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        // Only extract regular files (0 / NUL) and directories (5); skip symlinks (2),
+        // hardlinks (1), devices (3/4), FIFOs (6), and unknown types safely.
+        if !matches!(typeflag, b'0' | 0 | b'5') {
+            continue;
+        }
+
+        let clean = raw_name
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        if clean.is_empty() || clean == "." {
+            continue;
+        }
+        if clean.contains('\0') || clean.contains('\\') {
+            bail!("invalid path `{clean}` in arXiv tarball");
+        }
+        let dest = safe_join_strict_child(&tex_c, clean)
+            .with_context(|| format!("rejected unsafe tar entry path `{raw_name}`"))?;
+
+        if typeflag == b'5' {
+            fs::create_dir_all(&dest)?;
+            continue;
+        }
+
+        file_count += 1;
+        if file_count > MAX_EPRINT_FILES {
+            bail!("arXiv tarball exceeds {MAX_EPRINT_FILES} file limit");
+        }
+        total_written = total_written.saturating_add(size);
+        if total_written > MAX_EPRINT_UNCOMPRESSED_BYTES {
+            bail!("arXiv tarball exceeds {MAX_EPRINT_UNCOMPRESSED_BYTES} uncompressed byte cap");
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, payload)?;
+    }
+    Ok(true)
+}
+
+/// Safely unpack an arXiv e-print payload (`.tar.gz`, `.tar`, single `.tex.gz`, or plain `.tex`)
+/// into `tex_dir` without ever invoking `tar -xzf` or allowing symlinks, hardlinks, traversal,
+/// or decompression bombs.
+async fn unpack_arxiv_eprint_safe(raw_bytes: &[u8], tex_dir: &Path) -> Result<bool> {
+    if raw_bytes.is_empty() || raw_bytes.starts_with(b"%PDF") {
+        return Ok(false);
+    }
+    if tex_dir.exists() {
+        fs::remove_dir_all(tex_dir)?;
+    }
+    fs::create_dir_all(tex_dir)?;
+
+    let maybe_gunzipped = bounded_gunzip(raw_bytes, MAX_EPRINT_UNCOMPRESSED_BYTES).await?;
+    let payload: &[u8] = maybe_gunzipped.as_deref().unwrap_or(raw_bytes);
+
+    let extracted_tar = try_extract_tar_safe(payload, tex_dir)?;
+    if !extracted_tar
+        && !payload.is_empty()
+        && (maybe_gunzipped.is_some()
+            || payload.windows(14).any(|w| w == b"\\documentclass")
+            || payload.windows(6).any(|w| w == b"\\begin"))
+    {
+        fs::write(tex_dir.join("main.tex"), payload)?;
+    }
+
+    let has_tex = dir_has_tex_files(tex_dir);
+    if !has_tex {
+        let _ = fs::remove_dir_all(tex_dir);
+    }
+    Ok(has_tex)
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
@@ -1068,93 +1667,62 @@ pub async fn add_arxiv_source(
     fs::create_dir_all(&blobs_dir)?;
     fs::create_dir_all(lib_dir.join("excerpts"))?;
 
-    let mut data = load_library(root);
-    let slug = match explicit_id {
+    let mut index = load_library_index_strict(root)?;
+    let slug = match explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) if is_valid_slug(s) => s.to_string(),
         Some(s) => slugify(s),
         None => slugify(&format!("arxiv-{arxiv_id}")),
     };
+    if index.sources.contains_key(&slug) {
+        bail!(
+            "source `{slug}` already exists; use `autocrank source fetch` to re-hydrate or `autocrank source edit {slug}` to update metadata, or choose another `--id`"
+        );
+    }
 
-    let client = reqwest::Client::builder()
-        .user_agent("autocrank/0.1 (math research workbench)")
-        .build()?;
+    let client = build_safe_library_http_client(LibraryHttpPolicy::Arxiv, 60)?;
 
     // 1. Metadata
     let api_url = format!("https://export.arxiv.org/api/query?id_list={arxiv_id}");
     let (citation, metadata_ok) = match client.get(&api_url).send().await {
         Ok(resp) if resp.status().is_success() => {
-            let xml = resp.text().await.unwrap_or_default();
-            (extract_arxiv_citation(&xml, arxiv_id), true)
+            match read_bounded_bytes(resp, MAX_ARXIV_XML_BYTES, "arXiv Atom XML").await {
+                Ok(raw) => {
+                    let xml = String::from_utf8_lossy(&raw);
+                    (extract_arxiv_citation(&xml, arxiv_id), true)
+                }
+                Err(_) => (format!("arXiv:{arxiv_id}"), false),
+            }
         }
         _ => (format!("arXiv:{arxiv_id}"), false),
     };
 
     // 2. PDF download
     let pdf_rel = format!("blobs/{slug}.pdf");
-    let pdf_path = lib_dir.join(&pdf_rel);
+    let pdf_path = safe_join_strict_child(&blobs_dir, &format!("{slug}.pdf"))?;
     let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
     let mut sha256 = None;
     let mut has_pdf = false;
     if let Ok(resp) = client.get(&pdf_url).send().await
         && resp.status().is_success()
     {
-        let bytes = resp.bytes().await?;
+        let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "arXiv PDF").await?;
         if bytes.starts_with(b"%PDF") {
             sha256 = Some(sha256_bytes(&bytes));
-            fs::write(&pdf_path, &bytes)?;
+            crate::workspace::atomic_write_bytes(&pdf_path, &bytes)?;
             has_pdf = true;
         }
     }
 
-    // 3. Raw TeX e-print download & unpack
+    // 3. Raw TeX e-print download & safe unpack
     let tex_rel = format!("blobs/{slug}-src");
-    let tex_dir = lib_dir.join(&tex_rel);
+    let tex_dir = safe_join_strict_child(&blobs_dir, &format!("{slug}-src"))?;
     let eprint_url = format!("https://arxiv.org/e-print/{arxiv_id}");
     let mut has_tex = false;
     if let Ok(resp) = client.get(&eprint_url).send().await
         && resp.status().is_success()
     {
-        let bytes = resp.bytes().await?;
-        if !bytes.starts_with(b"%PDF") && !bytes.is_empty() {
-            let _ = fs::remove_dir_all(&tex_dir);
-            fs::create_dir_all(&tex_dir)?;
-            let archive = blobs_dir.join(format!("{slug}.eprint"));
-            fs::write(&archive, &bytes)?;
-            // Try tar -xzf first (multi-file arXiv tarball), then gunzip (single .tex.gz), else plain .tex
-            let tar_ok = Command::new("tar")
-                .arg("-xzf")
-                .arg(&archive)
-                .arg("-C")
-                .arg(&tex_dir)
-                .output()
-                .await
-                .is_ok_and(|o| o.status.success());
-            if !tar_ok {
-                // Try single gzipped .tex
-                let gz_out = Command::new("gunzip")
-                    .arg("-c")
-                    .arg(&archive)
-                    .output()
-                    .await;
-                match gz_out {
-                    Ok(o) if o.status.success() && !o.stdout.is_empty() => {
-                        fs::write(tex_dir.join("main.tex"), &o.stdout)?;
-                    }
-                    _ => {
-                        if bytes.windows(14).any(|w| w == b"\\documentclass")
-                            || bytes.windows(6).any(|w| w == b"\\begin")
-                        {
-                            fs::write(tex_dir.join("main.tex"), &bytes)?;
-                        }
-                    }
-                }
-            }
-            let _ = fs::remove_file(&archive);
-            has_tex = dir_has_tex_files(&tex_dir);
-            if !has_tex {
-                let _ = fs::remove_dir_all(&tex_dir);
-            }
-        }
+        let bytes = read_bounded_bytes(resp, MAX_EPRINT_FETCH_BYTES, "arXiv e-print").await?;
+        has_tex = unpack_arxiv_eprint_safe(&bytes, &tex_dir).await?;
     }
 
     if !metadata_ok && !has_pdf && !has_tex {
@@ -1199,30 +1767,51 @@ pub async fn add_arxiv_source(
         sha256,
     };
 
-    data.index.sources.insert(slug.clone(), entry.clone());
-    save_library_index(root, &data.index)?;
+    index.sources.insert(slug.clone(), entry.clone());
+    save_library_index(root, &index)?;
     Ok((slug, entry))
 }
 
-fn dir_has_tex_files(dir: &Path) -> bool {
+fn dir_has_tex_files_depth(dir: &Path, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     for e in entries.filter_map(|x| x.ok()) {
-        let p = e.path();
-        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("tex") {
-            return true;
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
         }
-        if p.is_dir() && dir_has_tex_files(&p) {
+        let p = e.path();
+        if ft.is_dir() {
+            if dir_has_tex_files_depth(&p, depth + 1) {
+                return true;
+            }
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tex"))
+        {
             return true;
         }
     }
     false
 }
 
+fn dir_has_tex_files(dir: &Path) -> bool {
+    dir_has_tex_files_depth(dir, 0)
+}
+
 /// Extract page-indexed text using `pdftotext` if installed. Returns relative cache path only if
 /// the PDF actually has a usable text layer (not an image-only scan).
 async fn try_extract_pdf_pages(lib_dir: &Path, slug: &str, pdf_path: &Path) -> Option<String> {
+    if !is_valid_slug(slug) {
+        return None;
+    }
     let out = Command::new("pdftotext")
         .args([pdf_path.to_str()?, "-"])
         .output()
@@ -1240,6 +1829,7 @@ async fn try_extract_pdf_pages(lib_dir: &Path, slug: &str, pdf_path: &Path) -> O
     let cache_dir = lib_dir.join("cache");
     fs::create_dir_all(&cache_dir).ok()?;
     let rel = format!("cache/{slug}.pages.txt");
+    let dest = safe_join_strict_child(&cache_dir, &format!("{slug}.pages.txt")).ok()?;
     let mut formatted = String::new();
     for (idx, page) in text.split('\x0c').enumerate() {
         if page.trim().is_empty() {
@@ -1247,7 +1837,7 @@ async fn try_extract_pdf_pages(lib_dir: &Path, slug: &str, pdf_path: &Path) -> O
         }
         formatted.push_str(&format!("=== PAGE {} ===\n{}\n", idx + 1, page.trim()));
     }
-    fs::write(lib_dir.join(&rel), formatted).ok()?;
+    fs::write(dest, formatted).ok()?;
     Some(rel)
 }
 
@@ -1310,25 +1900,37 @@ pub async fn add_local_pdf_with_options(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("source");
-    let mut data = load_library(root);
-    let slug = match opts.explicit_id {
-        Some(s) if is_valid_slug(s) => s.to_string(),
-        Some(s) => slugify(s),
+    let mut index = load_library_index_strict(root)?;
+    let slug = match opts.explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let cand = if is_valid_slug(s) {
+                s.to_string()
+            } else {
+                slugify(s)
+            };
+            if index.sources.contains_key(&cand) {
+                bail!(
+                    "source `{cand}` already exists; use `autocrank source edit {cand}` to update metadata or choose another `--id`"
+                );
+            }
+            cand
+        }
         None => {
             let base = slugify(stem);
-            if data.index.sources.contains_key(&base) {
-                unique_slug_in(&blobs_dir, &base, ".pdf")
-            } else {
-                base
-            }
+            next_unique_pdf_source_slug(&index.sources, &blobs_dir, &base)
         }
     };
 
     let sha = sha256_bytes(&bytes);
     let pdf_rel = format!("blobs/{slug}.pdf");
-    let dest = lib_dir.join(&pdf_rel);
-    if dest.exists() || dest.symlink_metadata().is_ok() {
-        let _ = fs::remove_file(&dest);
+    let lib_c = lib_dir.canonicalize()?;
+    let blobs_c = blobs_dir.canonicalize()?;
+    if !blobs_c.starts_with(&lib_c) {
+        bail!("library/blobs escapes library root");
+    }
+    let dest = blobs_c.join(format!("{slug}.pdf"));
+    if dest.symlink_metadata().is_ok() {
+        fs::remove_file(&dest)?;
     }
     if opts.use_symlink {
         #[cfg(unix)]
@@ -1398,11 +2000,11 @@ pub async fn add_local_pdf_with_options(
         sha256: Some(sha),
     };
 
-    data.index.sources.insert(slug.clone(), entry.clone());
-    save_library_index(root, &data.index)?;
+    index.sources.insert(slug.clone(), entry.clone());
+    save_library_index(root, &index)?;
     if let Some(tr_path) = opts.transcript {
         let _ = attach_transcript(root, &slug, tr_path)?;
-        if let Some(refreshed) = load_library(root).index.sources.get(&slug).cloned() {
+        if let Some(refreshed) = load_library_index_strict(root)?.sources.get(&slug).cloned() {
             entry = refreshed;
         }
     }
@@ -1435,26 +2037,11 @@ pub async fn add_url_pdf_with_options(
     opts: &PdfAddOptions<'_>,
 ) -> Result<(String, LibrarySource)> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        bail!("expected an http(s):// PDF URL, got `{trimmed}`");
-    }
-    let client = reqwest::Client::builder()
-        .user_agent("autocrank/0.1 (math research workbench)")
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
-    let resp = client
-        .get(trimmed)
-        .send()
-        .await
-        .with_context(|| format!("failed to fetch `{trimmed}`"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        bail!("HTTP {status} fetching `{trimmed}`");
-    }
-    let bytes = resp.bytes().await?;
-    if !has_pdf_magic(&bytes) {
+    let parsed_url = url::Url::parse(trimmed)
+        .with_context(|| format!("expected a valid https:// PDF URL, got `{trimmed}`"))?;
+    if !is_safe_public_https_url(&parsed_url) {
         bail!(
-            "URL `{trimmed}` did not return a PDF payload (missing `%PDF-` header). To cite a webpage or reference without a PDF, use `autocrank source add --citation \"...\" --url \"{trimmed}\"`."
+            "refusing to fetch non-HTTPS or private/loopback PDF URL `{trimmed}` (only public https:// URLs are allowed)"
         );
     }
 
@@ -1476,24 +2063,48 @@ pub async fn add_url_pdf_with_options(
     let lib_dir = root.join("library");
     let blobs_dir = lib_dir.join("blobs");
     fs::create_dir_all(&blobs_dir)?;
-    let mut data = load_library(root);
-    let slug = match opts.explicit_id {
-        Some(s) if is_valid_slug(s) => s.to_string(),
-        Some(s) => slugify(s),
+    let mut index = load_library_index_strict(root)?;
+    let slug = match opts.explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let cand = if is_valid_slug(s) {
+                s.to_string()
+            } else {
+                slugify(s)
+            };
+            if index.sources.contains_key(&cand) {
+                bail!(
+                    "source `{cand}` already exists; use `autocrank source edit {cand}` to update metadata or choose another `--id`"
+                );
+            }
+            cand
+        }
         None => {
             let base = slugify(stem);
-            if data.index.sources.contains_key(&base) {
-                unique_slug_in(&blobs_dir, &base, ".pdf")
-            } else {
-                base
-            }
+            next_unique_pdf_source_slug(&index.sources, &blobs_dir, &base)
         }
     };
 
+    let client = build_safe_library_http_client(LibraryHttpPolicy::PublicHttps, 60)?;
+    let resp = client
+        .get(parsed_url)
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch `{trimmed}`"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("HTTP {status} fetching `{trimmed}`");
+    }
+    let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "PDF download").await?;
+    if !has_pdf_magic(&bytes) {
+        bail!(
+            "URL `{trimmed}` did not return a PDF payload (missing `%PDF-` header). To cite a webpage or reference without a PDF, use `autocrank source add --citation \"...\" --url \"{trimmed}\"`."
+        );
+    }
+
     let sha = sha256_bytes(&bytes);
     let pdf_rel = format!("blobs/{slug}.pdf");
-    let dest = lib_dir.join(&pdf_rel);
-    fs::write(&dest, &bytes)?;
+    let dest = safe_join_strict_child(&blobs_dir, &format!("{slug}.pdf"))?;
+    crate::workspace::atomic_write_bytes(&dest, &bytes)?;
 
     let text_cache = if opts.scanned {
         remove_local_text_cache(&lib_dir, &slug);
@@ -1543,8 +2154,8 @@ pub async fn add_url_pdf_with_options(
         sha256: Some(sha),
     };
 
-    data.index.sources.insert(slug.clone(), entry.clone());
-    save_library_index(root, &data.index)?;
+    index.sources.insert(slug.clone(), entry.clone());
+    save_library_index(root, &index)?;
     Ok((slug, entry))
 }
 
@@ -1602,8 +2213,8 @@ pub async fn attach_local_pdf(
     if !pdf_src.is_file() {
         bail!("PDF file not found: {}", pdf_src.display());
     }
-    let mut data = load_library(root);
-    let Some(existing) = data.index.sources.get(source_id).cloned() else {
+    let mut index = load_library_index_strict(root)?;
+    let Some(existing) = index.sources.get(source_id).cloned() else {
         bail!("unknown library source `{source_id}` (check `autocrank source list`)");
     };
 
@@ -1630,10 +2241,15 @@ pub async fn attach_local_pdf(
     let lib_dir = root.join("library");
     let blobs_dir = lib_dir.join("blobs");
     fs::create_dir_all(&blobs_dir)?;
+    let lib_c = lib_dir.canonicalize()?;
+    let blobs_c = blobs_dir.canonicalize()?;
+    if !blobs_c.starts_with(&lib_c) {
+        bail!("library/blobs escapes library root");
+    }
     let pdf_rel = format!("blobs/{source_id}.pdf");
-    let dest = safe_join(&lib_dir, &pdf_rel)?;
-    if dest.exists() || dest.symlink_metadata().is_ok() {
-        let _ = fs::remove_file(&dest);
+    let dest = blobs_c.join(format!("{source_id}.pdf"));
+    if dest.symlink_metadata().is_ok() {
+        fs::remove_file(&dest)?;
     }
     if use_symlink {
         #[cfg(unix)]
@@ -1703,10 +2319,8 @@ pub async fn attach_local_pdf(
         } else if text_cache.is_some() {
             updated.text_cache = text_cache;
         }
-        data.index
-            .sources
-            .insert(source_id.to_string(), updated.clone());
-        save_library_index(root, &data.index)?;
+        index.sources.insert(source_id.to_string(), updated.clone());
+        save_library_index(root, &index)?;
     }
     Ok((updated, hash_matched))
 }
@@ -1775,14 +2389,8 @@ pub fn edit_library_source(
     if !is_valid_slug(source_id) {
         bail!("invalid source id `{source_id}`");
     }
-    let mut data = load_library(root);
-    if !data.parse_errors.is_empty() {
-        bail!(
-            "refusing to edit `library/index.toml` while parse errors exist: {}",
-            data.parse_errors.join("; ")
-        );
-    }
-    let Some(mut src) = data.index.sources.get(source_id).cloned() else {
+    let mut index = load_library_index_strict(root)?;
+    let Some(mut src) = index.sources.get(source_id).cloned() else {
         bail!("unknown library source `{source_id}`");
     };
 
@@ -1851,10 +2459,8 @@ pub fn edit_library_source(
         src.ref_note = raw_note.trim().to_string();
     }
 
-    data.index
-        .sources
-        .insert(source_id.to_string(), src.clone());
-    save_library_index(root, &data.index)?;
+    index.sources.insert(source_id.to_string(), src.clone());
+    save_library_index(root, &index)?;
     Ok((src, citation_changed))
 }
 
@@ -1878,19 +2484,13 @@ pub fn add_reference_source(
 
     let lib_dir = root.join("library");
     fs::create_dir_all(lib_dir.join("excerpts"))?;
-    let mut data = load_library(root);
-    if !data.parse_errors.is_empty() {
-        bail!(
-            "refusing to update `library/index.toml` while parse errors exist: {}",
-            data.parse_errors.join("; ")
-        );
-    }
+    let mut index = load_library_index_strict(root)?;
     let slug = match opts.id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) if is_valid_slug(s) => s.to_string(),
         Some(s) => slugify(s),
-        None => next_unique_source_slug(&data.index.sources, cit),
+        None => next_unique_source_slug(&index.sources, cit),
     };
-    if data.index.sources.contains_key(&slug) {
+    if index.sources.contains_key(&slug) {
         bail!(
             "source `{slug}` already exists; use `autocrank source edit {slug}` to update metadata or choose another `--id`"
         );
@@ -1935,11 +2535,11 @@ pub fn add_reference_source(
         sha256: None,
     };
 
-    data.index.sources.insert(slug.clone(), entry.clone());
-    save_library_index(root, &data.index)?;
+    index.sources.insert(slug.clone(), entry.clone());
+    save_library_index(root, &index)?;
     if let Some(tr_path) = opts.transcript {
         let _ = attach_transcript(root, &slug, tr_path)?;
-        if let Some(refreshed) = load_library(root).index.sources.get(&slug).cloned() {
+        if let Some(refreshed) = load_library_index_strict(root)?.sources.get(&slug).cloned() {
             entry = refreshed;
         }
     }
@@ -1970,7 +2570,7 @@ pub fn import_bibtex_str(
     }
     let lib_dir = root.join("library");
     fs::create_dir_all(lib_dir.join("excerpts"))?;
-    let mut data = load_library(root);
+    let mut index = load_library_index_strict(root)?;
     let mut report = BibImportReport::default();
 
     for bib in entries {
@@ -1978,7 +2578,7 @@ pub fn import_bibtex_str(
         let arxiv_id = bib.clean_arxiv_id();
         // Skip duplicates matching existing DOI or arXiv ID
         if let Some(ref d) = doi
-            && let Some((existing_slug, _)) = data.index.sources.iter().find(|(_, s)| {
+            && let Some((existing_slug, _)) = index.sources.iter().find(|(_, s)| {
                 s.doi
                     .as_deref()
                     .is_some_and(|ed| ed.eq_ignore_ascii_case(d))
@@ -1991,8 +2591,7 @@ pub fn import_bibtex_str(
             continue;
         }
         if let Some(ref aid) = arxiv_id
-            && let Some((existing_slug, _)) = data
-                .index
+            && let Some((existing_slug, _)) = index
                 .sources
                 .iter()
                 .find(|(_, s)| s.arxiv_id.as_deref() == Some(aid.as_str()))
@@ -2008,7 +2607,7 @@ pub fn import_bibtex_str(
             Some(s) => slugify(s),
             None => slugify(&bib.cite_key),
         };
-        if data.index.sources.contains_key(&desired_slug) {
+        if index.sources.contains_key(&desired_slug) {
             report.skipped.push((
                 bib.cite_key.clone(),
                 format!("slug `{desired_slug}` already exists in library/index.toml"),
@@ -2057,13 +2656,11 @@ pub fn import_bibtex_str(
             transcript: None,
             sha256: None,
         };
-        data.index
-            .sources
-            .insert(desired_slug.clone(), entry.clone());
+        index.sources.insert(desired_slug.clone(), entry.clone());
         report.added.push((desired_slug, entry));
     }
     if !report.added.is_empty() {
-        save_library_index(root, &data.index)?;
+        save_library_index(root, &index)?;
     }
     Ok(report)
 }
@@ -2084,16 +2681,31 @@ pub async fn add_doi_source(
         .ok_or_else(|| anyhow!("invalid DOI `{raw_doi}` (expected `10.<prefix>/<suffix>`)"))?;
     if let Some(aid) = normalize_arxiv_id(&doi) {
         let (slug, mut entry) = add_arxiv_source(root, &aid, explicit_id).await?;
-        let mut data = load_library(root);
-        if let Some(saved) = data.index.sources.get_mut(&slug) {
+        let mut index = load_library_index_strict(root)?;
+        if let Some(saved) = index.sources.get_mut(&slug) {
             saved.doi = Some(doi.clone());
             if let Some(cit) = explicit_citation.map(str::trim).filter(|s| !s.is_empty()) {
                 saved.citation = cit.to_string();
             }
             entry = saved.clone();
-            save_library_index(root, &data.index)?;
+            save_library_index(root, &index)?;
         }
         return Ok((slug, entry));
+    }
+
+    // Fail closed on corrupt library/index.toml or duplicate explicit_id before hitting the network.
+    let pre_index = load_library_index_strict(root)?;
+    if let Some(raw_id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let cand = if is_valid_slug(raw_id) {
+            raw_id.to_string()
+        } else {
+            slugify(raw_id)
+        };
+        if pre_index.sources.contains_key(&cand) {
+            bail!(
+                "source `{cand}` already exists; use `autocrank source edit {cand}` to update metadata or choose another `--id`"
+            );
+        }
     }
 
     let mut req_url = url::Url::parse("https://doi.org/")?;
@@ -2106,7 +2718,7 @@ pub async fn add_doi_source(
         }
     }
 
-    let client = build_safe_doi_client()?;
+    let client = build_safe_library_http_client(LibraryHttpPolicy::Doi, 20)?;
     let fetch_res = client
         .get(req_url.clone())
         .header(
@@ -2117,19 +2729,10 @@ pub async fn add_doi_source(
         .await;
 
     match fetch_res {
-        Ok(mut resp) if resp.status().is_success() => {
-            if let Some(cl) = resp.content_length()
-                && cl as usize > MAX_BIBTEX_FETCH_BYTES
-            {
-                bail!("DOI BibTeX response exceeds {MAX_BIBTEX_FETCH_BYTES} byte limit");
-            }
-            let mut buf: Vec<u8> = Vec::new();
-            while let Some(chunk) = resp.chunk().await? {
-                if buf.len().saturating_add(chunk.len()) > MAX_BIBTEX_FETCH_BYTES {
-                    bail!("DOI BibTeX response exceeded {MAX_BIBTEX_FETCH_BYTES} byte limit");
-                }
-                buf.extend_from_slice(&chunk);
-            }
+        Ok(resp) if resp.status().is_success() => {
+            let buf =
+                read_bounded_bytes(resp, MAX_BIBTEX_FETCH_BYTES as u64, "DOI BibTeX response")
+                    .await?;
             let body = String::from_utf8(buf).context("DOI response was not valid UTF-8 BibTeX")?;
             let entries = crate::bibtex::parse_bibtex(&body).with_context(|| {
                 format!("`doi.org` did not return parseable BibTeX for `{doi}` (pass `--citation \"...\"` to register manually)")
@@ -2141,8 +2744,8 @@ pub async fn add_doi_source(
                 .map(str::to_string)
                 .unwrap_or_else(|| bib.format_citation());
             let kind = explicit_kind.unwrap_or_else(|| bib.infer_kind());
-            let mut data = load_library(root);
-            if let Some((existing_slug, existing_src)) = data.index.sources.iter().find(|(_, s)| {
+            let mut index = load_library_index_strict(root)?;
+            if let Some((existing_slug, existing_src)) = index.sources.iter().find(|(_, s)| {
                 s.doi
                     .as_deref()
                     .is_some_and(|ed| ed.eq_ignore_ascii_case(&doi))
@@ -2152,9 +2755,9 @@ pub async fn add_doi_source(
             let slug = match explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(s) if is_valid_slug(s) => s.to_string(),
                 Some(s) => slugify(s),
-                None => next_unique_source_slug(&data.index.sources, &bib.cite_key),
+                None => next_unique_source_slug(&index.sources, &bib.cite_key),
             };
-            if data.index.sources.contains_key(&slug) {
+            if index.sources.contains_key(&slug) {
                 bail!(
                     "source `{slug}` already exists; use `autocrank source edit {slug}` to update metadata or choose another `--id`"
                 );
@@ -2183,8 +2786,8 @@ pub async fn add_doi_source(
                 sha256: None,
             };
             fs::create_dir_all(root.join("library").join("excerpts"))?;
-            data.index.sources.insert(slug.clone(), entry.clone());
-            save_library_index(root, &data.index)?;
+            index.sources.insert(slug.clone(), entry.clone());
+            save_library_index(root, &index)?;
             Ok((slug, entry))
         }
         Ok(resp) => {
@@ -2271,7 +2874,8 @@ pub fn add_grouped_reference_excerpt(
 ) -> Result<GroupedRefOutcome> {
     let lib_dir = root.join("library");
     fs::create_dir_all(lib_dir.join("excerpts"))?;
-    let mut data = load_library(root);
+    let mut index = load_library_index_strict(root)?;
+    let data = load_library(root);
 
     let (
         default_src_id,
@@ -2353,6 +2957,11 @@ pub fn add_grouped_reference_excerpt(
         } else {
             slugify(custom_id)
         };
+        if index.sources.contains_key(&slug) {
+            bail!(
+                "source `{slug}` already exists; use `autocrank source edit {slug}` to update metadata or choose another `--id`"
+            );
+        }
         let direct_url = match target {
             GroupedRefTarget::Stacks { tag } => {
                 format!("https://stacks.math.columbia.edu/tag/{tag}")
@@ -2391,8 +3000,8 @@ pub fn add_grouped_reference_excerpt(
             transcript: None,
             sha256: None,
         };
-        data.index.sources.insert(slug.clone(), entry.clone());
-        save_library_index(root, &data.index)?;
+        index.sources.insert(slug.clone(), entry.clone());
+        save_library_index(root, &index)?;
         return Ok(GroupedRefOutcome {
             source_id: slug,
             excerpt_slug: None,
@@ -2402,7 +3011,7 @@ pub fn add_grouped_reference_excerpt(
     }
 
     // Shared grouped source: upsert source if absent, then reuse or create excerpt by exact locator match.
-    let src_entry = if let Some(existing) = data.index.sources.get(default_src_id).cloned() {
+    let src_entry = if let Some(existing) = index.sources.get(default_src_id).cloned() {
         existing
     } else {
         let entry = LibrarySource {
@@ -2426,10 +3035,10 @@ pub fn add_grouped_reference_excerpt(
             transcript: None,
             sha256: None,
         };
-        data.index
+        index
             .sources
             .insert(default_src_id.to_string(), entry.clone());
-        save_library_index(root, &data.index)?;
+        save_library_index(root, &index)?;
         entry
     };
 
@@ -2499,8 +3108,8 @@ pub fn attach_transcript(root: &Path, source_id: &str, src_path: &Path) -> Resul
         )
     })?;
 
-    let mut data = load_library(root);
-    let Some(entry) = data.index.sources.get_mut(source_id) else {
+    let mut index = load_library_index_strict(root)?;
+    let Some(entry) = index.sources.get_mut(source_id) else {
         bail!("unknown library source `{source_id}` (check `autocrank source list`)");
     };
 
@@ -2508,7 +3117,7 @@ pub fn attach_transcript(root: &Path, source_id: &str, src_path: &Path) -> Resul
     let tr_dir = lib_dir.join("transcripts");
     fs::create_dir_all(&tr_dir)?;
     let tr_rel = format!("transcripts/{source_id}.md");
-    let dest = safe_join(&lib_dir, &tr_rel)?;
+    let dest = safe_join_strict_child(&tr_dir, &format!("{source_id}.md"))?;
     let same_file = dest.is_file()
         && src_path
             .canonicalize()
@@ -2516,43 +3125,41 @@ pub fn attach_transcript(root: &Path, source_id: &str, src_path: &Path) -> Resul
             .zip(dest.canonicalize().ok())
             .is_some_and(|(a, b)| a == b);
     if !same_file {
-        fs::write(&dest, text.replace("\r\n", "\n"))?;
+        crate::workspace::atomic_write_bytes(&dest, text.replace("\r\n", "\n").as_bytes())?;
     }
     entry.transcript = Some(tr_rel);
-    save_library_index(root, &data.index)?;
+    save_library_index(root, &index)?;
     Ok(dest)
 }
 
 /// Download missing git-ignored arXiv PDF/TeX blobs and local text cache without mutating `library/index.toml`.
 pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) -> Result<()> {
+    if !is_valid_slug(slug) {
+        bail!("invalid source id `{slug}`");
+    }
     let Some(ref arxiv_id) = src.arxiv_id else {
         bail!("source `{slug}` has no arxiv_id");
     };
     let lib_dir = root.join("library");
     let blobs_dir = lib_dir.join("blobs");
     fs::create_dir_all(&blobs_dir)?;
-    let client = reqwest::Client::builder()
-        .user_agent("autocrank/0.1 (math research workbench)")
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
+    let client = build_safe_library_http_client(LibraryHttpPolicy::Arxiv, 60)?;
 
     let pdf_rel = src
         .pdf_blob
         .clone()
         .unwrap_or_else(|| format!("blobs/{slug}.pdf"));
-    let pdf_path = safe_join(&lib_dir, &pdf_rel)?;
+    let pdf_sub = validate_library_subpath(&pdf_rel, "blobs")?;
+    let pdf_path = safe_join_strict_child(&blobs_dir, &pdf_sub)?;
     let mut has_pdf = pdf_path.is_file();
     if !has_pdf {
         let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
         if let Ok(resp) = client.get(&pdf_url).send().await
             && resp.status().is_success()
         {
-            let bytes = resp.bytes().await?;
+            let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "arXiv PDF").await?;
             if bytes.starts_with(b"%PDF") {
-                if let Some(parent) = pdf_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&pdf_path, &bytes)?;
+                crate::workspace::atomic_write_bytes(&pdf_path, &bytes)?;
                 has_pdf = true;
             }
         }
@@ -2562,52 +3169,18 @@ pub async fn hydrate_arxiv_source(root: &Path, slug: &str, src: &LibrarySource) 
         .tex_dir
         .clone()
         .unwrap_or_else(|| format!("blobs/{slug}-src"));
-    let tex_dir = safe_join(&lib_dir, &tex_rel)?;
+    let (tex_root_name, tex_sub) = validate_library_tex_dir(&tex_rel)?;
+    let tex_root_dir = lib_dir.join(tex_root_name);
+    fs::create_dir_all(&tex_root_dir)?;
+    let tex_dir = safe_join_strict_child(&tex_root_dir, &tex_sub)?;
     let mut has_tex = tex_dir.is_dir() && dir_has_tex_files(&tex_dir);
     if !has_tex && src.tex_dir.is_some() {
         let eprint_url = format!("https://arxiv.org/e-print/{arxiv_id}");
         if let Ok(resp) = client.get(&eprint_url).send().await
             && resp.status().is_success()
         {
-            let bytes = resp.bytes().await?;
-            if !bytes.starts_with(b"%PDF") && !bytes.is_empty() {
-                let _ = fs::remove_dir_all(&tex_dir);
-                fs::create_dir_all(&tex_dir)?;
-                let archive = blobs_dir.join(format!("{slug}.eprint"));
-                fs::write(&archive, &bytes)?;
-                let tar_ok = Command::new("tar")
-                    .arg("-xzf")
-                    .arg(&archive)
-                    .arg("-C")
-                    .arg(&tex_dir)
-                    .output()
-                    .await
-                    .is_ok_and(|o| o.status.success());
-                if !tar_ok {
-                    let gz_out = Command::new("gunzip")
-                        .arg("-c")
-                        .arg(&archive)
-                        .output()
-                        .await;
-                    match gz_out {
-                        Ok(o) if o.status.success() && !o.stdout.is_empty() => {
-                            fs::write(tex_dir.join("main.tex"), &o.stdout)?;
-                        }
-                        _ => {
-                            if bytes.windows(14).any(|w| w == b"\\documentclass")
-                                || bytes.windows(6).any(|w| w == b"\\begin")
-                            {
-                                fs::write(tex_dir.join("main.tex"), &bytes)?;
-                            }
-                        }
-                    }
-                }
-                let _ = fs::remove_file(&archive);
-                has_tex = dir_has_tex_files(&tex_dir);
-                if !has_tex {
-                    let _ = fs::remove_dir_all(&tex_dir);
-                }
-            }
+            let bytes = read_bounded_bytes(resp, MAX_EPRINT_FETCH_BYTES, "arXiv e-print").await?;
+            has_tex = unpack_arxiv_eprint_safe(&bytes, &tex_dir).await?;
         }
     }
 
@@ -2631,19 +3204,34 @@ pub async fn hydrate_url_pdf(
     slug: &str,
     src: &LibrarySource,
 ) -> Result<Option<String>> {
+    if !is_valid_slug(slug) {
+        bail!("invalid source id `{slug}`");
+    }
     let Some(url) = src.downloadable_pdf_url() else {
         bail!("source `{slug}` has no downloadable PDF URL");
     };
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        bail!("expected an http(s):// PDF URL for `{slug}`, got `{trimmed}`");
+    let parsed_url = url::Url::parse(trimmed).with_context(|| {
+        format!("expected a valid https:// PDF URL for `{slug}`, got `{trimmed}`")
+    })?;
+    if !is_safe_public_https_url(&parsed_url) {
+        bail!(
+            "refusing to hydrate non-HTTPS or private/loopback PDF URL for `{slug}`: `{trimmed}`"
+        );
     }
-    let client = reqwest::Client::builder()
-        .user_agent("autocrank/0.1 (math research workbench)")
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
+
+    let lib_dir = root.join("library");
+    let blobs_dir = lib_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let pdf_rel = src
+        .effective_pdf_blob(slug)
+        .unwrap_or_else(|| format!("blobs/{slug}.pdf"));
+    let pdf_sub = validate_library_subpath(&pdf_rel, "blobs")?;
+    let dest = safe_join_strict_child(&blobs_dir, &pdf_sub)?;
+
+    let client = build_safe_library_http_client(LibraryHttpPolicy::PublicHttps, 60)?;
     let resp = client
-        .get(trimmed)
+        .get(parsed_url)
         .send()
         .await
         .with_context(|| format!("failed to fetch `{trimmed}`"))?;
@@ -2651,20 +3239,12 @@ pub async fn hydrate_url_pdf(
     if !status.is_success() {
         bail!("HTTP {status} fetching `{trimmed}`");
     }
-    let bytes = resp.bytes().await?;
+    let bytes = read_bounded_bytes(resp, MAX_PDF_FETCH_BYTES, "PDF hydration download").await?;
     if !has_pdf_magic(&bytes) {
         bail!("URL `{trimmed}` did not return a PDF payload (missing `%PDF-` header)");
     }
 
-    let lib_dir = root.join("library");
-    let pdf_rel = src
-        .effective_pdf_blob(slug)
-        .unwrap_or_else(|| format!("blobs/{slug}.pdf"));
-    let dest = safe_join(&lib_dir, &pdf_rel)?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&dest, &bytes)?;
+    crate::workspace::atomic_write_bytes(&dest, &bytes)?;
     if src.provenance == SourceProvenance::ScannedPdf {
         remove_local_text_cache(&lib_dir, slug);
     } else {
@@ -2703,10 +3283,7 @@ pub async fn hydrate_local_pdfs_from_paths(
     let lib = load_library(root);
     let mut hydrated = Vec::new();
     for (slug, src) in &lib.index.sources {
-        let missing = src.expects_pdf_blob()
-            && src
-                .effective_pdf_blob(slug)
-                .is_none_or(|rel| !root.join("library").join(rel).is_file());
+        let missing = src.expects_pdf_blob() && resolve_local_pdf_blob(root, slug, src).is_err();
         if !missing {
             continue;
         }
@@ -2773,16 +3350,7 @@ pub async fn render_pdf_pages(
         .sources
         .get(source_id)
         .ok_or_else(|| anyhow!("unknown library source `{source_id}`"))?;
-    let pdf_rel = src.effective_pdf_blob(source_id).ok_or_else(|| {
-        anyhow!("source `{source_id}` has no cached PDF blob (run `autocrank source fetch` or `autocrank source attach`)")
-    })?;
-    let pdf_path = safe_join(&root.join("library"), &pdf_rel)?;
-    if !pdf_path.is_file() {
-        bail!(
-            "PDF blob missing at {} (run `autocrank source fetch`)",
-            pdf_path.display()
-        );
-    }
+    let pdf_path = resolve_local_pdf_blob(root, source_id, src)?;
 
     let target_dir = match out_dir {
         Some(d) => d.to_path_buf(),
@@ -3010,8 +3578,14 @@ fn collect_tex_files(dir: &Path, depth: usize, out: &mut Vec<String>) {
         return;
     };
     for entry in entries.filter_map(|e| e.ok()) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             collect_tex_files(&p, depth + 1, out);
         } else if p
             .extension()
@@ -3198,7 +3772,11 @@ pub fn excerpt_matches_source_tex(root: &Path, source_id: &str, body: &str) -> b
     let Some(ref tex_rel) = src.tex_dir else {
         return false;
     };
-    let Ok(tex_dir) = safe_join(&root.join("library"), tex_rel) else {
+    let Ok((tex_root_name, tex_sub)) = validate_library_tex_dir(tex_rel) else {
+        return false;
+    };
+    let Ok(tex_dir) = safe_join_strict_child(&root.join("library").join(tex_root_name), &tex_sub)
+    else {
         return false;
     };
     if !tex_dir.is_dir() {
@@ -3823,13 +4401,14 @@ pub fn search_library_in_data(
         }
     }
 
-    // Tier 2: Unpacked arXiv `.tex` sources
+    // Tier 2: Unpacked arXiv `.tex` sources (strictly confined under `library/blobs/` or `library/tex/`)
     for (src_id, src) in &lib.index.sources {
         if source_filter.is_some_and(|sf| sf != src_id) {
             continue;
         }
         if let Some(ref td) = src.tex_dir
-            && let Ok(dir_path) = safe_join(&lib_dir, td)
+            && let Ok((tex_root_name, tex_sub)) = validate_library_tex_dir(td)
+            && let Ok(dir_path) = safe_join_strict_child(&lib_dir.join(tex_root_name), &tex_sub)
         {
             search_tex_dir(&dir_path, src_id, &q, max_hits, 0, &mut report);
         }
@@ -3844,10 +4423,13 @@ pub fn search_library_in_data(
         }
         let default_tr = format!("transcripts/{src_id}.md");
         let rel = src.transcript.as_deref().unwrap_or(&default_tr);
-        let Ok(p) = safe_join(&lib_dir, rel) else {
+        let Ok(tr_sub) = validate_library_subpath(rel, "transcripts") else {
             continue;
         };
-        if !p.starts_with(&transcripts_dir) || !p.is_file() {
+        let Ok(p) = safe_join_strict_child(&transcripts_dir, &tr_sub) else {
+            continue;
+        };
+        if !p.is_file() {
             continue;
         }
         if fs::metadata(&p).is_ok_and(|m| m.len() as usize > MAX_TRANSCRIPT_BYTES) {
@@ -3859,14 +4441,16 @@ pub fn search_library_in_data(
         }
     }
 
-    // Tier 4: Born-digital PDF page caches (supports both recorded `text_cache` and hydrated local cache)
+    // Tier 4: Born-digital PDF page caches (strictly confined under `library/cache/`)
+    let cache_dir = lib_dir.join("cache");
     for (src_id, src) in &lib.index.sources {
         if source_filter.is_some_and(|sf| sf != src_id) {
             continue;
         }
         let default_tc = format!("cache/{src_id}.pages.txt");
         let tc = src.text_cache.as_deref().unwrap_or(&default_tc);
-        if let Ok(p) = safe_join(&lib_dir, tc)
+        if let Ok(tc_sub) = validate_library_subpath(tc, "cache")
+            && let Ok(p) = safe_join_strict_child(&cache_dir, &tc_sub)
             && !searched_files.contains(&p)
             && let Ok(content) = fs::read_to_string(&p)
         {
@@ -3978,12 +4562,25 @@ fn search_tex_dir(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries.filter_map(|x| x.ok().map(|e| e.path())).collect();
-    paths.sort();
-    for p in paths {
-        if p.is_dir() {
+    let mut kids: Vec<(PathBuf, fs::FileType)> = entries
+        .filter_map(|x| {
+            let e = x.ok()?;
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            Some((e.path(), ft))
+        })
+        .collect();
+    kids.sort_by(|a, b| a.0.cmp(&b.0));
+    for (p, ft) in kids {
+        if ft.is_dir() {
             search_tex_dir(&p, src_id, q_lower, max_hits, depth + 1, report);
-        } else if p.extension().and_then(|s| s.to_str()) == Some("tex") {
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
+        {
             let fname = p
                 .file_name()
                 .unwrap_or_default()
@@ -5328,5 +5925,367 @@ mod tests {
         assert_eq!(parsed_https.0, "Ä.example".to_ascii_lowercase());
         assert_eq!(parsed_https.1, "/path");
         assert!(parse_http_host_and_path("ftp://ümlaut.de").is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_local_pdf_blob_supports_symlinks_force_reattach_and_confines_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = tempfile::tempdir().unwrap();
+        crate::workspace::init_workspace(dir.path(), "demo", "t1", VerificationMode::Hybrid)
+            .unwrap();
+        let ext_pdf = ext_dir.path().join("external-book.pdf");
+        fs::write(&ext_pdf, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n").unwrap();
+
+        let (slug, src) = add_local_pdf(
+            dir.path(),
+            &ext_pdf,
+            None,
+            Some("ext-book"),
+            true, // --symlink
+        )
+        .await
+        .unwrap();
+        assert_eq!(slug, "ext-book");
+
+        // Read-only blob resolver succeeds for legitimate --symlink external PDFs.
+        let resolved = resolve_local_pdf_blob(dir.path(), &slug, &src).unwrap();
+        assert_eq!(resolved, ext_pdf.canonicalize().unwrap());
+
+        // Hostile index entries pointing outside library/blobs/ MUST fail closed.
+        let mut hostile_index = src.clone();
+        hostile_index.pdf_blob = Some("index.toml".into());
+        assert!(resolve_local_pdf_blob(dir.path(), &slug, &hostile_index).is_err());
+        let mut hostile_trav = src.clone();
+        hostile_trav.pdf_blob = Some("blobs/../index.toml".into());
+        assert!(resolve_local_pdf_blob(dir.path(), &slug, &hostile_trav).is_err());
+
+        // Deleting external target turns the blob into a broken symlink; attach_local_pdf --force
+        // MUST unlink the broken symlink cleanly and attach a replacement PDF!
+        fs::remove_file(&ext_pdf).unwrap();
+        assert!(resolve_local_pdf_blob(dir.path(), &slug, &src).is_err());
+        let ext_pdf2 = ext_dir.path().join("replacement.pdf");
+        fs::write(&ext_pdf2, b"%PDF-1.5\n2 0 obj\n<<>>\nendobj\n%%EOF\n").unwrap();
+        let (reattached, matched) =
+            attach_local_pdf(dir.path(), &slug, &ext_pdf2, true, true, false)
+                .await
+                .unwrap();
+        assert!(!matched);
+        let resolved2 = resolve_local_pdf_blob(dir.path(), &slug, &reattached).unwrap();
+        assert_eq!(resolved2, ext_pdf2.canonicalize().unwrap());
+    }
+
+    #[tokio::test]
+    async fn library_index_confinement_strict_writers_ssrf_and_safe_arxiv_unpack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+
+        // 1. IPv4-mapped CGNAT and loopback/private/http URLs blocked before connecting.
+        for bad in [
+            "https://[::ffff:100.64.0.1]/paper.pdf",
+            "https://[::ffff:127.0.0.1]/paper.pdf",
+            "https://100.64.0.1/paper.pdf",
+            "https://169.254.169.254/latest/meta-data",
+            "http://example.com/paper.pdf",
+        ] {
+            let u = url::Url::parse(bad).unwrap();
+            assert!(!is_safe_public_https_url(&u), "must block {bad}");
+            assert!(
+                add_url_pdf(root, bad, None, None).await.is_err(),
+                "add_url_pdf must reject {bad}"
+            );
+            let src = LibrarySource {
+                citation: "Bad".into(),
+                provenance: SourceProvenance::LocalPdf,
+                kind: Some(SourceKind::Pdf),
+                arxiv_id: None,
+                doi: None,
+                url: None,
+                pdf_url: Some(bad.into()),
+                identifier: None,
+                bibtex: None,
+                ref_note: String::new(),
+                pdf_blob: Some("blobs/bad.pdf".into()),
+                tex_dir: None,
+                text_cache: None,
+                transcript: None,
+                sha256: None,
+            };
+            assert!(
+                hydrate_url_pdf(root, "bad-src", &src).await.is_err(),
+                "hydrate_url_pdf must reject {bad}"
+            );
+        }
+
+        // 2. Hostile tex_dir / pdf_blob / text_cache / invalid slug fail closed and never wipe excerpts.
+        fs::create_dir_all(root.join("library/excerpts/keep")).unwrap();
+        fs::write(
+            root.join("library/excerpts/keep/important.md"),
+            "+++\ntitle = \"Important\"\nstatus = \"draft\"\n+++\n\nKeep me.\n",
+        )
+        .unwrap();
+        let hostile_arxiv = LibrarySource {
+            citation: "Hostile".into(),
+            provenance: SourceProvenance::OpenedTex,
+            kind: Some(SourceKind::Arxiv),
+            arxiv_id: Some("2401.00001".into()),
+            doi: None,
+            url: None,
+            pdf_url: None,
+            identifier: None,
+            bibtex: None,
+            ref_note: String::new(),
+            pdf_blob: Some("index.toml".into()),
+            tex_dir: Some("excerpts".into()),
+            text_cache: Some("index.toml".into()),
+            transcript: None,
+            sha256: None,
+        };
+        assert!(
+            hydrate_arxiv_source(root, "hostile", &hostile_arxiv)
+                .await
+                .is_err()
+        );
+        assert!(
+            root.join("library/excerpts/keep/important.md").is_file(),
+            "hostile tex_dir must never delete library/excerpts"
+        );
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.\"../evil\"]\ncitation = \"Bad\"\nprovenance = \"external_ref\"\n\n[sources.hostile]\ncitation = \"Hostile\"\nprovenance = \"opened_tex\"\npdf_blob = \"index.toml\"\ntex_dir = \"excerpts\"\ntext_cache = \"index.toml\"\n",
+        )
+        .unwrap();
+        let lib_hostile = load_library(root);
+        assert!(!lib_hostile.index.sources.contains_key("../evil"));
+        assert!(
+            lib_hostile
+                .parse_errors
+                .iter()
+                .any(|e| e.contains("../evil"))
+        );
+        assert!(
+            lib_hostile
+                .parse_errors
+                .iter()
+                .any(|e| e.contains("pdf_blob"))
+        );
+        assert!(
+            lib_hostile
+                .parse_errors
+                .iter()
+                .any(|e| e.contains("tex_dir"))
+        );
+        assert!(
+            lib_hostile
+                .parse_errors
+                .iter()
+                .any(|e| e.contains("text_cache"))
+        );
+        let search_rep = search_library(root, "citation", None, 20);
+        assert!(
+            search_rep.is_empty(),
+            "hostile text_cache = index.toml must not be searched"
+        );
+
+        // 3. Malformed library/index.toml fails closed across writers without overwriting the file.
+        let corrupt = "[[[broken toml\n";
+        fs::write(root.join("library/index.toml"), corrupt).unwrap();
+        let sample_pdf = root.join("hartshorne.pdf");
+        fs::write(&sample_pdf, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n").unwrap();
+        let sample_tr = root.join("notes.md");
+        fs::write(&sample_tr, "# Transcript\nHello\n").unwrap();
+        assert!(
+            add_local_pdf(root, &sample_pdf, None, None, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            import_bibtex_str(
+                root,
+                "@book{hartshorne, author={R. Hartshorne}, title={AG}, year={1977}}",
+                None,
+                None,
+                None,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            add_grouped_reference_excerpt(
+                root,
+                &GroupedRefTarget::Stacks { tag: "004Z".into() },
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            add_reference_source(
+                root,
+                &ManualSourceOpts {
+                    id: Some("x"),
+                    kind: SourceKind::Book,
+                    citation: "Test Book",
+                    doi: None,
+                    url: None,
+                    identifier: None,
+                    ref_note: None,
+                    bibtex: None,
+                    unrefereed: false,
+                    transcript: None,
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            edit_library_source(
+                root,
+                "x",
+                &EditSourceOpts {
+                    citation: Some("New"),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            attach_local_pdf(root, "x", &sample_pdf, false, false, false)
+                .await
+                .is_err()
+        );
+        assert!(attach_transcript(root, "x", &sample_tr).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("library/index.toml")).unwrap(),
+            corrupt,
+            "malformed library/index.toml must never be wiped by writers"
+        );
+
+        // 4. Clean index: unrelated broken excerpt does NOT block index edits; duplicate --id rejected;
+        //    PDF without --id allocates `hartshorne-2` instead of clobbering ExternalRef `hartshorne`.
+        fs::remove_file(root.join("library/index.toml")).unwrap();
+        fs::create_dir_all(root.join("library/excerpts/broken")).unwrap();
+        fs::write(
+            root.join("library/excerpts/broken/bad.md"),
+            "not frontmatter",
+        )
+        .unwrap();
+        let (ref_slug, _) = add_reference_source(
+            root,
+            &ManualSourceOpts {
+                id: Some("hartshorne"),
+                kind: SourceKind::Book,
+                citation: "R. Hartshorne, Algebraic Geometry",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ref_slug, "hartshorne");
+        assert!(
+            add_local_pdf(root, &sample_pdf, None, Some("hartshorne"), false)
+                .await
+                .is_err(),
+            "explicit --id collision must fail closed"
+        );
+        let (auto_slug, _) = add_local_pdf(root, &sample_pdf, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            auto_slug, "hartshorne-2",
+            "auto slug must avoid colliding with existing ExternalRef entry"
+        );
+        let idx_now = load_library_index_strict(root).unwrap();
+        assert_eq!(
+            idx_now.sources["hartshorne"].provenance,
+            SourceProvenance::ExternalRef
+        );
+
+        // 5. Safe tar extraction: drops symlinks, rejects `../` traversal, extracts valid `.tex`,
+        //    and TeX walkers ignore symlinks.
+        fn make_tar_entry(name: &str, typeflag: u8, linkname: &str, data: &[u8]) -> Vec<u8> {
+            let mut hdr = [0u8; 512];
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..107].copy_from_slice(b"0000644");
+            hdr[108..115].copy_from_slice(b"0000000");
+            hdr[116..123].copy_from_slice(b"0000000");
+            let sz = format!("{:011o}", data.len());
+            hdr[124..135].copy_from_slice(sz.as_bytes());
+            hdr[136..147].copy_from_slice(b"00000000000");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = typeflag;
+            hdr[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let cksum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+            let ck = format!("{cksum:06o}\0 ");
+            hdr[148..156].copy_from_slice(ck.as_bytes());
+            let mut out = hdr.to_vec();
+            out.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                out.extend(std::iter::repeat_n(0u8, 512 - rem));
+            }
+            out
+        }
+
+        let mut tar_with_symlink = Vec::new();
+        tar_with_symlink.extend_from_slice(&make_tar_entry(
+            "main.tex",
+            b'0',
+            "",
+            b"\\documentclass{article}\\begin{document}Hello\\end{document}",
+        ));
+        tar_with_symlink.extend_from_slice(&make_tar_entry(
+            "leak.tex",
+            b'2',
+            "../../../../.env",
+            b"",
+        ));
+        tar_with_symlink.extend_from_slice(&[0u8; 1024]);
+
+        let unpack_dir = root.join("library/blobs/tar-test-src");
+        let ok = unpack_arxiv_eprint_safe(&tar_with_symlink, &unpack_dir)
+            .await
+            .unwrap();
+        assert!(ok);
+        assert!(unpack_dir.join("main.tex").is_file());
+        assert!(
+            unpack_dir.join("leak.tex").symlink_metadata().is_err(),
+            "symlink tar entry must never be extracted"
+        );
+
+        let mut tar_with_traversal = Vec::new();
+        tar_with_traversal.extend_from_slice(&make_tar_entry("../escaped.tex", b'0', "", b"evil"));
+        tar_with_traversal.extend_from_slice(&[0u8; 1024]);
+        let unpack_trav = root.join("library/blobs/tar-trav-src");
+        assert!(
+            unpack_arxiv_eprint_safe(&tar_with_traversal, &unpack_trav)
+                .await
+                .is_err(),
+            "path traversal tar entry must fail closed"
+        );
+        assert!(!root.join("library/blobs/escaped.tex").exists());
+
+        #[cfg(unix)]
+        {
+            let secret = root.join("secret_outside.tex");
+            fs::write(&secret, "TOP_SECRET_MARKER").unwrap();
+            let sym_dir = root.join("library/blobs/symwalk-src");
+            fs::create_dir_all(&sym_dir).unwrap();
+            std::os::unix::fs::symlink(&secret, sym_dir.join("leak.tex")).unwrap();
+            assert!(!dir_has_tex_files(&sym_dir));
+            let mut collected = Vec::new();
+            collect_tex_files(&sym_dir, 0, &mut collected);
+            assert!(collected.is_empty());
+            let mut rep = SearchReport::default();
+            search_tex_dir(&sym_dir, "symwalk", "top_secret_marker", 10, 0, &mut rep);
+            assert!(rep.hits.is_empty());
+        }
     }
 }

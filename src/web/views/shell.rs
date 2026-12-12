@@ -1262,6 +1262,42 @@ pub fn page_shell(
           setTimeout(function () {{ btn.textContent = orig; }}, 1600);
         }});
     }}
+    document.addEventListener("click", function (ev) {{
+      var t = ev.target && ev.target.closest ? ev.target : null;
+      if (!t) return;
+      var refEl = t.closest("[data-copy-ref]");
+      if (refEl) {{
+        copyAutocrankRef(refEl, refEl.getAttribute("data-copy-ref") || "");
+        return;
+      }}
+      var promptBtn = t.closest("[data-copy-prompt-url]");
+      if (promptBtn) {{
+        copyRefereePrompt(
+          promptBtn,
+          promptBtn.getAttribute("data-copy-prompt-url") || "",
+          promptBtn.getAttribute("data-copy-prompt-label") || ""
+        );
+        return;
+      }}
+      var fidBtn = t.closest("[data-copy-fidelity-url]");
+      if (fidBtn) {{
+        copyFidelityPrompt(
+          fidBtn,
+          fidBtn.getAttribute("data-copy-fidelity-url") || "",
+          fidBtn.getAttribute("data-fid-mode-id") || "",
+          fidBtn.getAttribute("data-fid-ref-id") || "",
+          fidBtn.getAttribute("data-fid-err-id") || ""
+        );
+      }}
+    }});
+    document.addEventListener("submit", function (ev) {{
+      var form = ev.target;
+      if (!form || !form.getAttribute) return;
+      var msg = form.getAttribute("data-confirm-msg");
+      if (msg && !window.confirm(msg)) {{
+        ev.preventDefault();
+      }}
+    }});
     function syncWorkbenchFidelityForm() {{
       var modeEl = document.getElementById("wb-fid-mode");
       if (!modeEl) return;

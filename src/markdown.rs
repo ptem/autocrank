@@ -1,5 +1,5 @@
 use crate::workspace::Workspace;
-use pulldown_cmark::{Event, Options, Parser, html};
+use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -36,34 +36,258 @@ pub fn render_markdown_in_workspace(input: &str, ws: &Workspace, active_thread: 
     render_markdown_inner(input, Some((ws, active_thread)))
 }
 
+/// Allowlist-filter Markdown link and image URLs to block `javascript:`, `vbscript:`,
+/// `data:image/svg+xml`, control-character obfuscation, and unsafe schemes.
+fn sanitize_markdown_url(dest: &str, is_image: bool) -> Option<String> {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    if !is_image && trimmed.starts_with('#') {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with("//") {
+        return None;
+    }
+    let first_delim = trimmed.find([':', '/', '?', '#']);
+    let has_scheme = first_delim.is_some_and(|idx| trimmed.as_bytes()[idx] == b':');
+    if !has_scheme {
+        return Some(trimmed.to_string());
+    }
+    let scheme_end = first_delim?;
+    let scheme = trimmed[..scheme_end].to_ascii_lowercase();
+    if is_image {
+        if scheme == "data" {
+            let low = trimmed.to_ascii_lowercase();
+            let raster = low.starts_with("data:image/png;")
+                || low.starts_with("data:image/jpeg;")
+                || low.starts_with("data:image/jpg;")
+                || low.starts_with("data:image/gif;")
+                || low.starts_with("data:image/webp;")
+                || low.starts_with("data:image/avif;");
+            return raster.then(|| trimmed.to_string());
+        }
+        return None;
+    }
+    match scheme.as_str() {
+        "http" | "https" | "mailto" => Some(trimmed.to_string()),
+        _ => None,
+    }
+}
+
+fn restore_raw_slots(
+    text: &str,
+    sentinel: &str,
+    math_slots: &[(String, String)],
+    wiki_slots: &[(String, String)],
+) -> String {
+    if !text.contains(sentinel) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find(sentinel) {
+        let start = pos + rel;
+        out.push_str(&text[pos..start]);
+        let after_prefix = start + sentinel.len();
+        if let Some((kind, idx, end)) = parse_slot_marker(text, after_prefix) {
+            let raw = match kind {
+                b'M' => math_slots.get(idx).map(|(r, _)| r.as_str()),
+                b'W' => wiki_slots.get(idx).map(|(r, _)| r.as_str()),
+                _ => None,
+            };
+            if let Some(r) = raw {
+                out.push_str(r);
+                pos = end;
+                continue;
+            }
+        }
+        out.push_str(sentinel);
+        pos = after_prefix;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+fn parse_slot_marker(text: &str, after_prefix: usize) -> Option<(u8, usize, usize)> {
+    let bytes = text.as_bytes();
+    let kind = *bytes.get(after_prefix)?;
+    if kind != b'M' && kind != b'W' {
+        return None;
+    }
+    let digits_start = after_prefix + 1;
+    let mut k = digits_start;
+    while k < bytes.len() && bytes[k].is_ascii_digit() {
+        k += 1;
+    }
+    if k == digits_start || bytes.get(k) != Some(&b'E') {
+        return None;
+    }
+    let idx = text[digits_start..k].parse::<usize>().ok()?;
+    Some((kind, idx, k + 1))
+}
+
 fn render_markdown_inner(input: &str, ctx: Option<(&Workspace, &str)>) -> String {
     let norm = input.replace("\r\n", "\n");
-    let mut math_slots: Vec<String> = Vec::new();
-    let mut wiki_slots: Vec<String> = Vec::new();
-    let protected = protect_math_and_wikilinks(&norm, ctx, &mut math_slots, &mut wiki_slots);
+    let mut sentinel = "ACSLOT".to_string();
+    while norm.contains(&sentinel) {
+        sentinel.push('X');
+    }
+    let mut math_slots: Vec<(String, String)> = Vec::new();
+    let mut wiki_slots: Vec<(String, String)> = Vec::new();
+    let protected =
+        protect_math_and_wikilinks(&norm, &sentinel, ctx, &mut math_slots, &mut wiki_slots);
 
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
 
-    // Escape raw HTML events so user/agent markdown can never inject scripts.
-    let parser = Parser::new_ext(&protected, opts).map(|ev| match ev {
-        Event::Html(h) | Event::InlineHtml(h) => Event::Text(h),
-        other => other,
-    });
+    let mut events: Vec<Event<'_>> = Vec::new();
+    let mut link_drop_stack: Vec<bool> = Vec::new();
+    let mut img_drop_stack: Vec<bool> = Vec::new();
+    let mut active_link_depth = 0usize;
+    let mut in_code_block = false;
+
+    for ev in Parser::new_ext(&protected, opts) {
+        match ev {
+            Event::Html(h) | Event::InlineHtml(h) => {
+                let raw = restore_raw_slots(&h, &sentinel, &math_slots, &wiki_slots);
+                events.push(Event::Text(CowStr::Boxed(raw.into_boxed_str())));
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                in_code_block = true;
+                events.push(Event::Start(Tag::CodeBlock(kind)));
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+                events.push(Event::End(TagEnd::CodeBlock));
+            }
+            Event::Code(code) => {
+                let raw = restore_raw_slots(&code, &sentinel, &math_slots, &wiki_slots);
+                events.push(Event::Code(CowStr::Boxed(raw.into_boxed_str())));
+            }
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let dest_raw = restore_raw_slots(&dest_url, &sentinel, &math_slots, &wiki_slots);
+                let title_raw = restore_raw_slots(&title, &sentinel, &math_slots, &wiki_slots);
+                if let Some(safe_dest) = sanitize_markdown_url(&dest_raw, false) {
+                    link_drop_stack.push(false);
+                    active_link_depth += 1;
+                    events.push(Event::Start(Tag::Link {
+                        link_type,
+                        dest_url: CowStr::Boxed(safe_dest.into_boxed_str()),
+                        title: CowStr::Boxed(title_raw.into_boxed_str()),
+                        id,
+                    }));
+                } else {
+                    link_drop_stack.push(true);
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                let dropped = link_drop_stack.pop().unwrap_or(false);
+                if !dropped {
+                    active_link_depth = active_link_depth.saturating_sub(1);
+                    events.push(Event::End(TagEnd::Link));
+                }
+            }
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                let dest_raw = restore_raw_slots(&dest_url, &sentinel, &math_slots, &wiki_slots);
+                let title_raw = restore_raw_slots(&title, &sentinel, &math_slots, &wiki_slots);
+                if let Some(safe_dest) = sanitize_markdown_url(&dest_raw, true) {
+                    img_drop_stack.push(false);
+                    events.push(Event::Start(Tag::Image {
+                        link_type,
+                        dest_url: CowStr::Boxed(safe_dest.into_boxed_str()),
+                        title: CowStr::Boxed(title_raw.into_boxed_str()),
+                        id,
+                    }));
+                } else {
+                    img_drop_stack.push(true);
+                }
+            }
+            Event::End(TagEnd::Image) => {
+                let dropped = img_drop_stack.pop().unwrap_or(false);
+                if !dropped {
+                    events.push(Event::End(TagEnd::Image));
+                }
+            }
+            Event::Text(text) => {
+                if in_code_block {
+                    let raw = restore_raw_slots(&text, &sentinel, &math_slots, &wiki_slots);
+                    events.push(Event::Text(CowStr::Boxed(raw.into_boxed_str())));
+                } else if !text.contains(&sentinel) {
+                    events.push(Event::Text(text));
+                } else {
+                    // Single linear left-to-right pass: substituted HTML is never re-scanned.
+                    let mut pos = 0usize;
+                    while let Some(rel) = text[pos..].find(&sentinel) {
+                        let start = pos + rel;
+                        if start > pos {
+                            events.push(Event::Text(CowStr::Boxed(
+                                text[pos..start].to_string().into_boxed_str(),
+                            )));
+                        }
+                        let after_prefix = start + sentinel.len();
+                        if let Some((kind, idx, end)) = parse_slot_marker(&text, after_prefix) {
+                            match kind {
+                                b'M' => {
+                                    if let Some((_, snippet)) = math_slots.get(idx) {
+                                        events.push(Event::Html(CowStr::Boxed(
+                                            snippet.clone().into_boxed_str(),
+                                        )));
+                                        pos = end;
+                                        continue;
+                                    }
+                                }
+                                b'W' => {
+                                    if let Some((raw_src, snippet)) = wiki_slots.get(idx) {
+                                        if active_link_depth > 0 {
+                                            events.push(Event::Text(CowStr::Boxed(
+                                                raw_src.clone().into_boxed_str(),
+                                            )));
+                                        } else {
+                                            events.push(Event::Html(CowStr::Boxed(
+                                                snippet.clone().into_boxed_str(),
+                                            )));
+                                        }
+                                        pos = end;
+                                        continue;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        events.push(Event::Text(CowStr::Boxed(
+                            sentinel.clone().into_boxed_str(),
+                        )));
+                        pos = after_prefix;
+                    }
+                    if pos < text.len() {
+                        events.push(Event::Text(CowStr::Boxed(
+                            text[pos..].to_string().into_boxed_str(),
+                        )));
+                    }
+                }
+            }
+            other => events.push(other),
+        }
+    }
 
     let mut rendered = String::new();
-    html::push_html(&mut rendered, parser);
-
-    for (idx, snippet) in wiki_slots.iter().enumerate() {
-        let token = format!("AUTOCRANKWIKISLOT{idx}END");
-        rendered = rendered.replace(&token, snippet);
-    }
-    for (idx, snippet) in math_slots.iter().enumerate() {
-        let token = format!("AUTOCRANKMATHSLOT{idx}END");
-        rendered = rendered.replace(&token, snippet);
-    }
+    html::push_html(&mut rendered, events.into_iter());
     rendered
 }
 
@@ -556,9 +780,10 @@ fn scan_markdown_math_spans(
 
 fn protect_math_and_wikilinks(
     src: &str,
+    sentinel: &str,
     ctx: Option<(&Workspace, &str)>,
-    math_slots: &mut Vec<String>,
-    wiki_slots: &mut Vec<String>,
+    math_slots: &mut Vec<(String, String)>,
+    wiki_slots: &mut Vec<(String, String)>,
 ) -> String {
     let spans = scan_markdown_math_spans(src, None);
     let bytes = src.as_bytes();
@@ -572,8 +797,9 @@ fn protect_math_and_wikilinks(
         if span_idx < spans.len() && i == spans[span_idx].start {
             let sp = &spans[span_idx];
             let idx = math_slots.len();
-            math_slots.push(escape_html(&src[sp.start..sp.end]));
-            out.push_str(&format!("AUTOCRANKMATHSLOT{idx}END"));
+            let raw = &src[sp.start..sp.end];
+            math_slots.push((raw.to_string(), escape_html(raw)));
+            out.push_str(&format!("{sentinel}M{idx}E"));
             i = sp.end;
             span_idx += 1;
             continue;
@@ -634,8 +860,9 @@ fn protect_math_and_wikilinks(
                 && let Some(html_link) = resolve_wikilink_html(inner, ws, active_thread)
             {
                 let idx = wiki_slots.len();
-                wiki_slots.push(html_link);
-                out.push_str(&format!("AUTOCRANKWIKISLOT{idx}END"));
+                let raw_wiki = &src[i..i + 2 + rel_end + 2];
+                wiki_slots.push((raw_wiki.to_string(), html_link));
+                out.push_str(&format!("{sentinel}W{idx}E"));
                 i = i + 2 + rel_end + 2;
                 continue;
             }
@@ -1726,5 +1953,63 @@ $$\begin{tikzcd} A \rar & B \end{tikzcd} \,^2 a^b^c$$
             verb_warnings.is_empty(),
             "unexpected \\verb warnings: {verb_warnings:?}"
         );
+    }
+
+    #[test]
+    fn markdown_blocks_unsafe_schemes_attribute_breakout_and_exponential_slot_blowup() {
+        // 1. Unsafe link and image URLs are stripped while safe links/images remain.
+        let md = "[bad1](javascript:alert(1)) [bad2](java\tscript:alert(2)) [bad3](data:text/html,<script>1</script>) [ok](https://example.com) [rel](./notes/p.pdf) [frag](#sec) ![svg](data:image/svg+xml,<svg/>) ![png](data:image/png;base64,AA==)";
+        let html = render_markdown_with_math(md);
+        assert!(!html.contains("javascript:"));
+        assert!(!html.contains("data:text/html"));
+        assert!(!html.contains("data:image/svg+xml"));
+        assert!(html.contains("bad1"));
+        assert!(html.contains(r#"href="https://example.com""#));
+        assert!(html.contains(r#"href="./notes/p.pdf""#));
+        assert!(html.contains(r##"href="#sec""##));
+        assert!(html.contains(r#"src="data:image/png;base64,AA==""#));
+
+        // 2. Literal sentinel strings in code or math do not expand or trigger exponential blowup.
+        let mut bomb = String::new();
+        for idx in 0..30 {
+            let next = idx + 1;
+            bomb.push_str(&format!(
+                "$x_{idx} + ACSLOTM{next}E + ACSLOTM{next}E$ `ACSLOTM0E` "
+            ));
+        }
+        let bomb_html = render_markdown_with_math(&bomb);
+        assert!(
+            bomb_html.len() < bomb.len() * 4,
+            "slot substitution must remain linear (got {} bytes for {} input)",
+            bomb_html.len(),
+            bomb.len()
+        );
+        assert!(bomb_html.contains("<code>ACSLOTM0E</code>"));
+
+        // 3. Wikilink inside link title does NOT inject raw `<a` HTML into `title="..."` attribute.
+        let dir = tempfile::tempdir().unwrap();
+        crate::workspace::init_workspace(
+            dir.path(),
+            "demo",
+            "t1",
+            crate::model::VerificationMode::Hybrid,
+        )
+        .unwrap();
+        crate::workspace::create_card(
+            dir.path(),
+            "t1",
+            "c1",
+            "Claim 1",
+            crate::model::CardKind::Claim,
+        )
+        .unwrap();
+        let ws = Workspace::load(dir.path()).unwrap();
+        let title_md = r#"[see](https://example.com "[[c1]]") and [[c1]]"#;
+        let title_html = render_markdown_in_workspace(title_md, &ws, "t1");
+        assert!(
+            title_html.contains(r#"title="[[c1]]""#),
+            "wikilink inside attribute must remain literal text, got: {title_html}"
+        );
+        assert!(title_html.contains(r#"class="wikilink"#));
     }
 }

@@ -460,6 +460,9 @@ pub fn load_global_settings() -> LocalSettingsFile {
 }
 
 pub fn load_repo_settings(ws_root: &Path) -> LocalSettingsFile {
+    if crate::drivers::is_git_tracked_file(ws_root, ".autocrank/local.toml") {
+        return LocalSettingsFile::default();
+    }
     load_local_settings_file(&repo_settings_path(ws_root))
 }
 
@@ -634,6 +637,11 @@ pub fn save_local_settings(
 /// Persists `allow_unattended_workers = true` in gitignored `<repo>/.autocrank/local.toml`,
 /// preserving any existing repository-local overrides and failing closed on malformed TOML.
 pub fn grant_repo_unattended_workers(ws_root: &Path) -> Result<PathBuf> {
+    if crate::drivers::is_git_tracked_file(ws_root, ".autocrank/local.toml") {
+        bail!(
+            "`.autocrank/local.toml` is tracked by Git; untrack it with `git rm --cached .autocrank/local.toml` before granting unattended worker permission"
+        );
+    }
     let mut cfg = load_local_settings_file_strict(&repo_settings_path(ws_root))?;
     cfg.allow_unattended_workers = Some(true);
     save_local_settings(ws_root, SettingsScope::Repo, &cfg)

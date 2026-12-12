@@ -3305,7 +3305,7 @@ EOF
         // Ignore the mock scripts in git so untracked check stays clean
         fs::write(
             root.join(".gitignore"),
-            "mock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
+            "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
         )
         .unwrap();
         git_init_commit(root).await;
@@ -3456,7 +3456,7 @@ EOF
         write_mock_drivers(root, &dev_script, ref_script);
         fs::write(
             root.join(".gitignore"),
-            "mock_dev.sh\nmock_ref.sh\n.test-gate\n.autocrank-worktrees/\n",
+            "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.test-gate\n.autocrank-worktrees/\n",
         )
         .unwrap();
         git_init_commit(root).await;

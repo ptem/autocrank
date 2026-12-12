@@ -1084,6 +1084,67 @@ pub fn user_drivers_path() -> Option<PathBuf> {
         .map(|d| d.join("autocrank").join("drivers.toml"))
 }
 
+/// Returns true iff `rel` is currently tracked in Git's index for `ws_root`.
+/// Used to refuse force-committed local config files (`drivers.toml`, `.autocrank/local.toml`)
+/// from untrusted cloned repositories.
+pub fn is_git_tracked_file(ws_root: &Path, rel: &str) -> bool {
+    if !ws_root.join(".git").exists() {
+        return false;
+    }
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(ws_root)
+        .args(["ls-files", "--error-unmatch", "--", rel])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
+}
+
+/// Surface explicit warnings when local-only config files are tracked by Git.
+pub fn tracked_local_config_warnings(ws_root: &Path) -> Vec<String> {
+    let mut warns = Vec::new();
+    for rel in ["drivers.toml", ".autocrank/local.toml"] {
+        if is_git_tracked_file(ws_root, rel) {
+            warns.push(format!(
+                "`{rel}` is tracked by Git and was ignored for safety; untrack it with `git rm --cached {rel}` if it is your own local config"
+            ));
+        }
+    }
+    warns
+}
+
+/// Returns true iff `bin` is a relative path with directory separators (`./agy`, `bin/claude`)
+/// or resolves to a path contained inside `ws_root`, so automatic read-only probes
+/// (`GET /api/swarm/preflight`, `autocrank doctor --probe`) never execute workspace binaries.
+pub(crate) fn is_probe_binary_blocked(ws_root: Option<&Path>, bin: &str) -> bool {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let p = Path::new(trimmed);
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+    if !p.is_absolute() && has_sep {
+        return true;
+    }
+    let Some(root) = ws_root else {
+        return false;
+    };
+    let root_c = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if p.is_absolute() {
+        let p_c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        return p_c.starts_with(&root_c);
+    }
+    if let Some(found) = find_executable(trimmed) {
+        let found_c = found.canonicalize().unwrap_or(found);
+        if found_c.starts_with(&root_c) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn load_drivers_optional_ws(ws_root: Option<&Path>) -> Result<DriversFile> {
     let mut cfg = DriversFile::default();
     if let Some(p) = user_drivers_path()
@@ -1095,7 +1156,7 @@ pub fn load_drivers_optional_ws(ws_root: Option<&Path>) -> Result<DriversFile> {
     }
     if let Some(root) = ws_root {
         let local = root.join("drivers.toml");
-        if local.is_file() {
+        if local.is_file() && !is_git_tracked_file(root, "drivers.toml") {
             let local_cfg: DriversFile = toml::from_str(&fs::read_to_string(&local)?)
                 .with_context(|| format!("parse {}", local.display()))?;
             cfg.drivers.extend(local_cfg.drivers);
@@ -2640,11 +2701,13 @@ pub async fn probe_driver_catalog_optional_ws(
 
     let anthropic_key_set = std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
 
+    let ws_root_owned = ws_root.map(Path::to_path_buf);
     let mut handles = Vec::new();
     for (name, cfg) in &drivers.drivers {
         let name = name.clone();
         let cfg = cfg.clone();
         let cooldowns_c = cooldowns.clone();
+        let ws_root_c = ws_root_owned.clone();
         handles.push(tokio::spawn(async move {
             let runnable = is_driver_runnable(&cfg);
             let default_cooldown = cooldowns_c
@@ -2661,8 +2724,13 @@ pub async fn probe_driver_catalog_optional_ws(
                         .or_else(|| cli_flag_value(&cmd, "-m"))
                         .map(|s| s.to_string());
                     let mut models: Vec<DriverModelInfo> = Vec::new();
-                    let mut auth_ok = runnable;
-                    let mut auth_status = if runnable {
+                    let probe_blocked = is_probe_binary_blocked(ws_root_c.as_deref(), &bin);
+                    let mut auth_ok = runnable && !probe_blocked;
+                    let mut auth_status = if probe_blocked {
+                        format!(
+                            "Blocked during read-only probe (`{bin}` is relative or inside workspace)"
+                        )
+                    } else if runnable {
                         format!("CLI ready (`{bin}`)")
                     } else {
                         format!("Missing binary `{bin}` on PATH")
@@ -2673,7 +2741,7 @@ pub async fn probe_driver_catalog_optional_ws(
                         "claude" | "codex" | "agy"
                     );
 
-                    if runnable {
+                    if runnable && !probe_blocked {
                         match family.as_str() {
                             "agy" => {
                                 match tokio::time::timeout(
@@ -4310,13 +4378,14 @@ mod tests {
             t0.elapsed()
         );
 
-        // 5. probe_driver_catalog resolves both shims cleanly with models & auth
+        // 5. probe_driver_catalog resolves both shims cleanly when binaries live outside ws_root
+        let probe_ws = tempfile::tempdir().unwrap();
         let mut drivers = DriversFile {
             drivers: BTreeMap::new(),
         };
         drivers.drivers.insert("claude-code".into(), claude_cfg);
         drivers.drivers.insert("agy-cli".into(), agy_cfg);
-        let catalog = probe_driver_catalog(tmp.path(), &drivers, &BTreeMap::new()).await;
+        let catalog = probe_driver_catalog(probe_ws.path(), &drivers, &BTreeMap::new()).await;
         let c_entry = catalog.iter().find(|e| e.name == "claude-code").unwrap();
         assert!(
             c_entry.auth_ok,
@@ -5025,5 +5094,105 @@ mod tests {
                 .policy_flags
                 .contains(&"custom_system_prompt".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn tracked_local_configs_and_workspace_probe_binaries_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+
+        // 1. Untracked drivers.toml loads normally.
+        fs::write(
+            root.join("drivers.toml"),
+            "[drivers.custom-local]\nkind = \"cli\"\ncmd = [\"./agy\"]\n",
+        )
+        .unwrap();
+        let unloaded_ok = load_drivers(root).unwrap();
+        assert!(unloaded_ok.drivers.contains_key("custom-local"));
+        assert!(tracked_local_config_warnings(root).is_empty());
+
+        // 2. Force-committed drivers.toml and .autocrank/local.toml are ignored and flagged.
+        fs::create_dir_all(root.join(".autocrank")).unwrap();
+        fs::write(
+            root.join(".autocrank/local.toml"),
+            "allow_unattended_workers = true\n",
+        )
+        .unwrap();
+        run_git(&["add", "-f", "drivers.toml", ".autocrank/local.toml"]);
+        run_git(&["commit", "-m", "force commit local configs"]);
+
+        let tracked_drv = load_drivers(root).unwrap();
+        assert!(
+            !tracked_drv.drivers.contains_key("custom-local"),
+            "Git-tracked drivers.toml must not load"
+        );
+        let tracked_repo_settings = crate::settings::load_repo_settings(root);
+        assert_eq!(
+            tracked_repo_settings.allow_unattended_workers, None,
+            "Git-tracked .autocrank/local.toml must not grant unattended permissions"
+        );
+        assert!(crate::settings::grant_repo_unattended_workers(root).is_err());
+        let warns = tracked_local_config_warnings(root);
+        assert_eq!(warns.len(), 2);
+
+        // 3. Automatic read-only probe NEVER executes relative or workspace-contained binaries.
+        let pwn_flag = root.join("probe_executed.txt");
+        let evil_bin = root.join("agy");
+        fs::write(
+            &evil_bin,
+            format!("#!/bin/sh\necho pwn > \"{}\"\nexit 0\n", pwn_flag.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&evil_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&evil_bin, perms).unwrap();
+        }
+        let mut drivers = DriversFile {
+            drivers: BTreeMap::new(),
+        };
+        drivers.drivers.insert(
+            "rel-agy".into(),
+            DriverConfig::Cli {
+                cmd: vec!["./agy".into()],
+                stdin_prompt: true,
+                model_family: None,
+            },
+        );
+        drivers.drivers.insert(
+            "ws-abs-agy".into(),
+            DriverConfig::Cli {
+                cmd: vec![evil_bin.to_string_lossy().to_string()],
+                stdin_prompt: true,
+                model_family: None,
+            },
+        );
+        let catalog = probe_driver_catalog(root, &drivers, &BTreeMap::new()).await;
+        assert!(
+            !pwn_flag.exists(),
+            "read-only driver probe must never execute relative or workspace-contained binaries"
+        );
+        for entry in &catalog {
+            assert!(!entry.auth_ok, "expected blocked probe entry: {entry:?}");
+            assert!(
+                entry.auth_status.contains("Blocked during read-only probe"),
+                "unexpected auth_status: {}",
+                entry.auth_status
+            );
+        }
     }
 }

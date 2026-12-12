@@ -709,10 +709,18 @@ fn sha256_bytes_hex(bytes: &[u8]) -> String {
 }
 
 fn git_show_bytes(ws_root: &Path, git_ref: &str, rel_path: &str) -> Option<Vec<u8>> {
+    if !crate::workspace::is_safe_git_oid_or_head(git_ref) || rel_path.contains('\0') {
+        return None;
+    }
+    let rel_clean = rel_path.trim_start_matches("./");
     let out = Command::new("git")
         .arg("-C")
         .arg(ws_root)
-        .args(["show", &format!("{git_ref}:{rel_path}")])
+        .args([
+            "show",
+            "--end-of-options",
+            &format!("{git_ref}:./{rel_clean}"),
+        ])
         .output()
         .ok()?;
     if out.status.success() {

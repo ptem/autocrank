@@ -68,6 +68,10 @@ pub fn render_notes_workbench(
     };
     let job_stream_html = active_job
         .map(|jid| {
+            let stream_url_js = crate::web::json_for_script(&format!(
+                "/api/jobs/{}/stream",
+                crate::web::percent_encode_query(jid)
+            ));
             format!(
                 r#"<div class="rail-block">
   <div class="rr-head-row">
@@ -84,7 +88,7 @@ pub fn render_notes_workbench(
       var st = document.getElementById("note-job-status");
       var refBtn = document.getElementById("note-job-refresh");
       var firstMsg = true;
-      var es = new EventSource("/api/jobs/{jid}/stream");
+      var es = new EventSource({stream_url_js});
       es.onmessage = function (e) {{
         if (firstMsg) {{ pre.textContent = ""; firstMsg = false; }}
         pre.textContent += e.data + "\n";
@@ -108,7 +112,6 @@ pub fn render_notes_workbench(
     }})();
   </script>
 </div>"#,
-                jid = escape_html(jid),
                 refresh_href = escape_html(&note_refresh_href),
             )
         })
@@ -127,8 +130,12 @@ pub fn render_notes_workbench(
             let compile_btn = if mode.is_read_only() {
                 String::new()
             } else {
+                let src_rel = format!("notes/{}", note.slug);
+                let vals_json = serde_json::to_string(&serde_json::json!({ "source": src_rel }))
+                    .unwrap_or_default();
+                let vals_esc = escape_html(&vals_json);
                 format!(
-                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals='{{"source":"notes/{f_esc}"}}' hx-target="#note-pdf-msg">Compile TeX</button>"##
+                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#note-pdf-msg">Compile TeX</button>"##
                 )
             };
             let editor_col = if mode.is_read_only() {
