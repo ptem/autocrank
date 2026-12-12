@@ -92,6 +92,85 @@ impl PrecheckReport {
     }
 }
 
+/// Strip genuine Markdown inline code spans on a single line while preserving LaTeX grave
+/// accents (`\`a`, `\`e`), LaTeX single/double quotes (`` `word' ``, `` ``word'' ``), and any
+/// unpaired backticks as literal text.
+fn strip_inline_code_on_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'`' {
+            // Count consecutive preceding backslashes: odd count means escaped grave accent (`\`e`).
+            let mut bs = 0usize;
+            let mut p = i;
+            while p > 0 && bytes[p - 1] == b'\\' {
+                bs += 1;
+                p -= 1;
+            }
+            if bs % 2 == 1 {
+                out.push('`');
+                i += 1;
+                continue;
+            }
+            let mut run = 0usize;
+            while i + run < len && bytes[i + run] == b'`' {
+                run += 1;
+            }
+            let body_start = i + run;
+            // Find matching unescaped closing backtick run of exact length `run` on this line.
+            let mut k = body_start;
+            let mut close_start = None;
+            while k < len {
+                if bytes[k] == b'`' {
+                    let mut cbs = 0usize;
+                    let mut cp = k;
+                    while cp > 0 && bytes[cp - 1] == b'\\' {
+                        cbs += 1;
+                        cp -= 1;
+                    }
+                    let mut crun = 0usize;
+                    while k + crun < len && bytes[k + crun] == b'`' {
+                        crun += 1;
+                    }
+                    if cbs.is_multiple_of(2) && crun == run {
+                        close_start = Some(k);
+                        break;
+                    }
+                    k += crun;
+                } else {
+                    k += 1;
+                }
+            }
+            if let Some(ce) = close_start {
+                let interior = &line[body_start..ce];
+                let looks_like_latex_quote = (run == 2 && interior.contains("''"))
+                    || (run == 1
+                        && (interior.contains("''")
+                            || interior.contains("' ")
+                            || interior.contains("'\t")
+                            || interior.contains("',")
+                            || interior.contains("'.")
+                            || interior.contains("';")
+                            || interior.contains("')")
+                            || interior.ends_with('\'')));
+                if !looks_like_latex_quote {
+                    i = ce + run;
+                    continue;
+                }
+            }
+            out.push_str(&line[i..body_start]);
+            i = body_start;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Strip markdown structural noise (code fences, inline backticks, heading prefixes, quotes, HRs)
 /// so empty wrappers cannot disguise a vacuous statement or proof.
 fn strip_markdown_noise(input: &str) -> String {
@@ -119,25 +198,17 @@ fn strip_markdown_noise(input: &str) -> String {
             .trim_start_matches('#')
             .trim();
         if !s.is_empty() {
-            if !out.is_empty() {
-                out.push(' ');
+            let line_no_code = strip_inline_code_on_line(s);
+            let norm = line_no_code.trim();
+            if !norm.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(norm);
             }
-            out.push_str(s);
         }
     }
-    // Strip inline code spans (`...`) so prose mentions of markers do not trigger false positives.
-    let mut no_code = String::with_capacity(out.len());
-    let mut in_tick = false;
-    for ch in out.chars() {
-        if ch == '`' {
-            in_tick = !in_tick;
-            continue;
-        }
-        if !in_tick {
-            no_code.push(ch);
-        }
-    }
-    no_code.split_whitespace().collect::<Vec<_>>().join(" ")
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn word_count(s: &str) -> usize {
@@ -269,11 +340,19 @@ pub fn run_referee_prechecks(
 
     // 2. Resolve proof text (inline `## Proof` + optional `proof_file` or `proof_file#label`) — Claim cards only!
     let mut external_proof = String::new();
+    let mut external_is_markup_source = false;
     if doc.frontmatter.kind == CardKind::Claim
         && let Some(ref pf) = doc.frontmatter.proof_file
     {
         match crate::proof_file::resolve_proof_file(&td.dir, pf) {
-            Ok(resolved) => external_proof = resolved.target_text_for_prechecks(),
+            Ok(resolved) => {
+                external_is_markup_source = std::path::Path::new(&resolved.path_str)
+                    .extension()
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("typ")
+                    });
+                external_proof = resolved.target_text_for_prechecks();
+            }
             Err(e) => {
                 report.blockers.push(PrecheckFinding {
                     code: "missing_proof_file",
@@ -286,7 +365,7 @@ pub fn run_referee_prechecks(
     let combined_proof = if external_proof.is_empty() {
         doc.proof_section.clone()
     } else if doc.proof_section.trim().is_empty() {
-        external_proof
+        external_proof.clone()
     } else {
         format!("{}\n\n{}", doc.proof_section, external_proof)
     };
@@ -304,7 +383,25 @@ pub fn run_referee_prechecks(
             })
         });
 
-        let proof_clean = strip_markdown_noise(&combined_proof);
+        let inline_clean = strip_markdown_noise(&doc.proof_section);
+        let ext_clean = if external_proof.is_empty() {
+            String::new()
+        } else if external_is_markup_source {
+            // `.tex`/`.typ` sources contain no Markdown backtick code spans; comments are already
+            // stripped by `target_text_for_prechecks()`.
+            external_proof
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            strip_markdown_noise(&external_proof)
+        };
+        let proof_clean = match (inline_clean.is_empty(), ext_clean.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => inline_clean,
+            (true, false) => ext_clean,
+            (false, false) => format!("{inline_clean} {ext_clean}"),
+        };
         let proof_low = proof_clean.to_ascii_lowercase();
 
         if !has_current_formal_pass {
@@ -392,67 +489,63 @@ pub fn run_referee_prechecks(
     }
 
     // 6. Advisory: unverified, tampered, or suspect cited excerpts (direct + transitive `context`)
-    let mut seen_excerpts: std::collections::BTreeSet<(String, String)> =
-        std::collections::BTreeSet::new();
-    if let Some(ref ae) = doc.frontmatter.audited_excerpt {
+    let skip_ae = doc.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
         let (asid, aex_opt) = crate::library::parse_source_ref(ae);
-        if let Some(aex) = aex_opt {
-            seen_excerpts.insert((asid.to_string(), aex.to_string()));
-        }
-    }
-    let mut queue: std::collections::VecDeque<(String, String, bool)> =
-        std::collections::VecDeque::new();
-    for raw_src in &doc.frontmatter.sources {
-        let (src_id, ex_slug) = crate::library::parse_source_ref(raw_src);
-        if let Some(ex_id) = ex_slug
-            && seen_excerpts.insert((src_id.to_string(), ex_id.to_string()))
-        {
-            queue.push_back((src_id.to_string(), ex_id.to_string(), true));
-        }
-    }
-    while let Some((src_id, ex_id, is_direct)) = queue.pop_front() {
-        let Some(ex) = ws.library.excerpts.get(&src_id).and_then(|m| m.get(&ex_id)) else {
-            continue;
-        };
-        let role_lbl = if is_direct {
+        aex_opt.map(|aex| (asid, aex))
+    });
+    let direct_seeds: Vec<(String, String)> = doc
+        .frontmatter
+        .sources
+        .iter()
+        .filter_map(|raw_src| {
+            let (src_id, ex_slug) = crate::library::parse_source_ref(raw_src);
+            ex_slug.map(|ex_id| (src_id.to_string(), ex_id.to_string()))
+        })
+        .collect();
+    for visited in ws.library.walk_excerpt_bfs(direct_seeds, skip_ae) {
+        let src_id = &visited.source_id;
+        let ex_id = &visited.excerpt_slug;
+        let role_lbl = if visited.is_direct {
             "Cited excerpt"
         } else {
             "Prerequisite context excerpt"
         };
-        if ws.library.has_invalid_excerpt_receipt(&src_id, &ex_id) {
-            report.warnings.push(PrecheckFinding {
-                code: "excerpt_receipt_invalid",
-                message: format!(
-                    "{role_lbl} `{src_id}#{ex_id}` has an unreadable verification receipt under `.evidence/_excerpts/` (repair or re-verify against the source PDF)."
-                ),
-            });
-        } else if ws.library.is_excerpt_receipt_stale(&src_id, &ex_id) {
-            report.warnings.push(PrecheckFinding {
-                code: "excerpt_modified_after_verify",
-                message: format!(
-                    "{role_lbl} `{src_id}#{ex_id}` was modified after verification (re-verify against the source PDF)."
-                ),
-            });
-        } else if ws.library.has_missing_excerpt_receipt(&src_id, &ex_id) {
-            report.warnings.push(PrecheckFinding {
-                code: "excerpt_receipt_missing",
-                message: format!(
-                    "{role_lbl} `{src_id}#{ex_id}` is marked verified without a receipt under `.evidence/_excerpts/` (re-verify against the source PDF or run `autocrank migrate-hashes` in an interactive terminal)."
-                ),
-            });
-        } else if !ws.library.is_excerpt_verified(&src_id, &ex_id) {
-            report.warnings.push(PrecheckFinding {
-                code: "unverified_excerpt",
-                message: format!(
-                    "{role_lbl} `{src_id}#{ex_id}` has status `{}` (human verification required via interactive terminal or `autocrank serve`; agents must not self-verify).",
-                    ex.frontmatter.status.label()
-                ),
-            });
-        }
-        for raw_ctx in &ex.frontmatter.context {
-            let (csid, cex) = crate::library::resolve_excerpt_context_ref(&src_id, raw_ctx);
-            if seen_excerpts.insert((csid.to_string(), cex.to_string())) {
-                queue.push_back((csid.to_string(), cex.to_string(), false));
+        match ws.library.effective_excerpt_status(src_id, ex_id) {
+            crate::library::EffectiveExcerptStatus::Missing
+            | crate::library::EffectiveExcerptStatus::Verified => {}
+            crate::library::EffectiveExcerptStatus::UnreadableReceipt => {
+                report.warnings.push(PrecheckFinding {
+                    code: "excerpt_receipt_invalid",
+                    message: format!(
+                        "{role_lbl} `{src_id}#{ex_id}` has an unreadable verification receipt under `.evidence/_excerpts/` (repair or re-verify against the source PDF)."
+                    ),
+                });
+            }
+            crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => {
+                report.warnings.push(PrecheckFinding {
+                    code: "excerpt_modified_after_verify",
+                    message: format!(
+                        "{role_lbl} `{src_id}#{ex_id}` was modified after verification (re-verify against the source PDF)."
+                    ),
+                });
+            }
+            crate::library::EffectiveExcerptStatus::MissingReceipt => {
+                report.warnings.push(PrecheckFinding {
+                    code: "excerpt_receipt_missing",
+                    message: format!(
+                        "{role_lbl} `{src_id}#{ex_id}` is marked verified without a receipt under `.evidence/_excerpts/` (re-verify against the source PDF or run `autocrank migrate-hashes` in an interactive terminal)."
+                    ),
+                });
+            }
+            eff @ (crate::library::EffectiveExcerptStatus::Draft
+            | crate::library::EffectiveExcerptStatus::OcrUnverified) => {
+                report.warnings.push(PrecheckFinding {
+                    code: "unverified_excerpt",
+                    message: format!(
+                        "{role_lbl} `{src_id}#{ex_id}` has status `{}` (human verification required via interactive terminal or `autocrank serve`; agents must not self-verify).",
+                        eff.prompt_tag()
+                    ),
+                });
             }
         }
     }
@@ -615,8 +708,8 @@ mod tests {
             rep_pf.warnings
         );
         assert!(
-            !rep_pf.blockers.iter().any(|b| b.code == "todo_placeholder"),
-            "commented TODO must not trigger todo_placeholder blocker"
+            !rep_pf.blockers.iter().any(|b| b.code == "stub_marker"),
+            "commented TODO must not trigger stub_marker blocker"
         );
     }
 
@@ -721,5 +814,43 @@ mod tests {
             "audited_excerpt cycle must not self-warn on paper#leaf-setup: {:?}",
             rep2.warnings
         );
+    }
+
+    #[test]
+    fn strip_markdown_noise_preserves_latex_quotes_and_grave_accents() {
+        // Escaped LaTeX grave accents (`\`a`, `\`e`) must not truncate remaining text or hide TODO
+        let grave = r"By Br\`ezis (\`a la Lions), the operator is coercive. TODO finish bound.";
+        let cleaned_grave = strip_markdown_noise(grave);
+        assert!(cleaned_grave.contains("coercive"));
+        assert!(cleaned_grave.contains("TODO"));
+
+        // Lone TeX single quote (`good') and paired TeX single quotes (`good' ... `bad') stay intact
+        let single_q = "We call this `good' and apply Lemma 1 with explicit constants.";
+        let cleaned_sq = strip_markdown_noise(single_q);
+        assert!(cleaned_sq.contains("explicit constants"));
+
+        let two_sq = "Compare `good' points with TODO and `bad' points on the boundary.";
+        let cleaned_two_sq = strip_markdown_noise(two_sq);
+        assert!(
+            cleaned_two_sq.contains("TODO"),
+            "paired TeX single quotes must not swallow text between them: {cleaned_two_sq}"
+        );
+
+        // Paired LaTeX double quotes (``good'' ... ``bad'') stay intact
+        let two_dq = "Both ``good'' and TODO ``bad'' intervals satisfy the inequality.";
+        let cleaned_two_dq = strip_markdown_noise(two_dq);
+        assert!(
+            cleaned_two_dq.contains("TODO"),
+            "paired LaTeX double quotes must not swallow text between them: {cleaned_two_dq}"
+        );
+
+        // Genuine Markdown inline code (`TODO`) is still stripped cleanly
+        let md_code = "The function avoids emitting `TODO` markers in valid output.";
+        let cleaned_md = strip_markdown_noise(md_code);
+        assert!(
+            !cleaned_md.contains("TODO"),
+            "genuine Markdown inline code span must still be stripped: {cleaned_md}"
+        );
+        assert!(cleaned_md.contains("markers in valid output"));
     }
 }

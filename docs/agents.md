@@ -205,7 +205,7 @@ Different `autocrank` operations need very different levels of CLI access:
 | Operation | Needs file writes or shell? | Opt-in required? | What `autocrank` passes |
 | --- | --- | --- | --- |
 | **Interactive chat** (`next`, `context`, `run-check`, `link`, etc.) | Handled by your own CLI session | No | Nothing — your normal interactive CLI permissions apply. |
-| **Blind referee** (`referee run`, Board **Run referee**, `cook` referee step) | **No** (read-only audit) | No | `claude`: `-p --tools "" --strict-mcp-config --disable-slash-commands --setting-sources "" --output-format json --no-session-persistence` + `DISABLE_PROMPT_CACHING=1`<br>`codex`: `--sandbox read-only`<br>`agy`: `--input-format stream-json --output-format stream-json --disable-slash-commands`<br>`gemini`: `--output-format json` |
+| **Blind referee** (`referee run`, Board **Run referee**, `cook` referee step) | **No** (read-only audit) | No | `claude`: `-p --tools "" --strict-mcp-config --disable-slash-commands --setting-sources "" --output-format json --no-session-persistence` + `DISABLE_PROMPT_CACHING=1`<br>`codex`: `--sandbox read-only`<br>`agy`: `--input-format stream-json --output-format stream-json --disable-slash-commands --sandbox`<br>`gemini`: `--output-format json` |
 | **Unattended Dev worker** (`autocrank cook`, Board **Cook** dev/fix step) | **Yes** (edits cards/checks and runs verification scripts headless) | **Yes** (local opt-in; off by default) | See table below. |
 
 Headless Dev workers have no interactive terminal to answer approval prompts — without an explicit permission flag, non-interactive CLIs either deny `Edit`/`Write`/`Bash` or stay read-only. When you opt in for a workspace, `autocrank` injects the permission flag for the chosen built-in CLI:

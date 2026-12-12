@@ -122,14 +122,27 @@ fn is_lean_ident_char(ch: char) -> bool {
 }
 
 /// Strip Lean 4 `-- ...` line comments and nested `/- ... -/` block comments while preserving
-/// exact newline counts, string literals (with UTF-8-safe escapes), Lean `r#"..."#` raw strings,
-/// char literals (`'"'`, `'\n'`), and `«...»` guillemet identifiers.
+/// exact newline counts, string literals (with UTF-8-safe escapes and nested `!"..."` `{...}`
+/// interpolations), Lean `r#"..."#` raw strings, char literals (`'"'`, `'\n'`), and `«...»`
+/// guillemet identifiers.
 pub fn strip_lean_comments(src: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StrFrame {
+        Plain,
+        /// Interpolated string (`s!"..."`, `m!"..."`, `!"..."`).
+        /// `brace_depth == 0` means inside literal string text; `brace_depth > 0` means inside
+        /// an interpolated `{ ... }` Lean expression where code, comments, nested strings, and
+        /// nested `{ ... }` blocks are active until `brace_depth` returns to `0`.
+        Interp {
+            brace_depth: usize,
+        },
+    }
+
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
     let mut block_depth = 0usize;
-    let mut in_str = false;
+    let mut str_stack: Vec<StrFrame> = Vec::new();
     let mut in_guillemet = false;
     let mut raw_str_hashes: Option<usize> = None;
     let mut prev_ident_char = false;
@@ -192,7 +205,11 @@ pub fn strip_lean_comments(src: &str) -> String {
             continue;
         }
 
-        if in_str {
+        let in_str_text = matches!(
+            str_stack.last(),
+            Some(StrFrame::Plain | StrFrame::Interp { brace_depth: 0 })
+        );
+        if in_str_text {
             let Some(ch) = src[i..].chars().next() else {
                 break;
             };
@@ -206,10 +223,20 @@ pub fn strip_lean_comments(src: &str) -> String {
                 prev_ident_char = false;
                 continue;
             }
+            if ch == '{'
+                && let Some(StrFrame::Interp { brace_depth }) = str_stack.last_mut()
+                && *brace_depth == 0
+            {
+                *brace_depth = 1;
+                out.push('{');
+                i += 1;
+                prev_ident_char = false;
+                continue;
+            }
             out.push(ch);
             i += ch.len_utf8();
             if ch == '"' {
-                in_str = false;
+                str_stack.pop();
             }
             prev_ident_char = false;
             continue;
@@ -218,6 +245,27 @@ pub fn strip_lean_comments(src: &str) -> String {
         let Some(ch) = src[i..].chars().next() else {
             break;
         };
+
+        // Inside an interpolated `{ ... }` code expression: track nested `{` / `}` braces so the
+        // closing `}` returns to the enclosing interpolated string literal.
+        if let Some(StrFrame::Interp { brace_depth }) = str_stack.last_mut()
+            && *brace_depth > 0
+        {
+            if ch == '{' {
+                *brace_depth += 1;
+                out.push('{');
+                i += 1;
+                prev_ident_char = false;
+                continue;
+            }
+            if ch == '}' {
+                *brace_depth -= 1;
+                out.push('}');
+                i += 1;
+                prev_ident_char = false;
+                continue;
+            }
+        }
 
         // Lean 4 raw string literal: `r#"..."#` (only when `r` is not continuing an identifier)
         if ch == 'r' && !prev_ident_char && i + 2 < bytes.len() && bytes[i + 1] == b'#' {
@@ -275,8 +323,17 @@ pub fn strip_lean_comments(src: &str) -> String {
             continue;
         }
 
+        // Lean 4 interpolated string literal (`s!"..."`, `m!"..."`, `f!"..."`, `!"..."`).
+        if ch == '!' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            str_stack.push(StrFrame::Interp { brace_depth: 0 });
+            out.push_str("!\"");
+            i += 2;
+            prev_ident_char = false;
+            continue;
+        }
+
         if ch == '"' {
-            in_str = true;
+            str_stack.push(StrFrame::Plain);
             out.push('"');
             i += 1;
             prev_ident_char = false;
@@ -305,44 +362,114 @@ pub fn strip_lean_comments(src: &str) -> String {
     out
 }
 
-/// Parse top-of-file Lean 4 `import` statements (handling `public`/`private`/`meta`/`all`
-/// modifiers and multi-module import lines), stopping at the first non-header line.
+/// Parse top-of-file Lean 4 `import` statements as a newline-agnostic header token stream
+/// (handling multiline `public`/`private`/`meta`/`import`/`all` and multi-module same-line
+/// imports), stopping at the first non-header declaration or command.
 pub fn parse_lean_imports(src: &str) -> Vec<String> {
     let cleaned = strip_lean_comments(src);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
 
-    for line in cleaned.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    // Tokenize with 0-based line indices so multiline `public\nimport\n  MyProj.Secret` parses
+    // cleanly while same-line `import A B` remains supported and never swallows a following
+    // declaration line like `theorem foo`.
+    let mut tokens: Vec<(usize, &str)> = Vec::new();
+    for (line_idx, line) in cleaned.lines().enumerate() {
+        for tok in line.split_whitespace() {
+            tokens.push((line_idx, tok));
+        }
+    }
+
+    let is_header_or_decl_kw = |t: &str| {
+        matches!(
+            t,
+            "prelude"
+                | "module"
+                | "public"
+                | "private"
+                | "meta"
+                | "import"
+                | "namespace"
+                | "section"
+                | "mutual"
+                | "open"
+                | "set_option"
+                | "universe"
+                | "variable"
+                | "theorem"
+                | "lemma"
+                | "def"
+                | "abbrev"
+                | "structure"
+                | "class"
+                | "inductive"
+                | "instance"
+                | "axiom"
+                | "opaque"
+                | "noncomputable"
+                | "protected"
+                | "macro"
+                | "syntax"
+                | "elab"
+                | "notation"
+        )
+    };
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].1.trim_end_matches(';');
+        if matches!(tok, "prelude" | "module") {
+            idx += 1;
             continue;
         }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        if tokens.is_empty() {
-            continue;
-        }
-        if matches!(tokens[0], "prelude" | "module") && tokens.len() <= 2 {
-            continue;
-        }
-        // Check for optional Lean 4.22+ module import modifiers before `import`
-        let mut idx = 0usize;
-        while idx < tokens.len() && matches!(tokens[idx], "public" | "private" | "meta") {
+        // Optional Lean 4.22+ module import modifiers before `import` (may span lines)
+        let mod_start = idx;
+        while idx < tokens.len()
+            && matches!(
+                tokens[idx].1.trim_end_matches(';'),
+                "public" | "private" | "meta"
+            )
+        {
             idx += 1;
         }
-        if idx < tokens.len() && tokens[idx] == "import" {
+        if idx < tokens.len() && tokens[idx].1 == "import" {
             idx += 1;
-            if idx < tokens.len() && tokens[idx] == "all" {
+            if idx < tokens.len() && tokens[idx].1 == "all" {
                 idx += 1;
             }
-            for tok in &tokens[idx..] {
-                let m = tok.trim_end_matches(';');
-                if is_valid_lean_decl_name(m) && seen.insert(m.to_string()) {
-                    out.push(m.to_string());
-                }
+            if idx >= tokens.len() {
+                break;
             }
-            continue;
+            let (first_line, first_raw) = tokens[idx];
+            let first_mod = first_raw.trim_end_matches(';');
+            if is_valid_lean_decl_name(first_mod) && !is_header_or_decl_kw(first_mod) {
+                if seen.insert(first_mod.to_string()) {
+                    out.push(first_mod.to_string());
+                }
+                idx += 1;
+                if !first_raw.ends_with(';') {
+                    // Consume any additional space-separated module names on the SAME line.
+                    while idx < tokens.len() && tokens[idx].0 == first_line {
+                        let raw_next = tokens[idx].1;
+                        let cand = raw_next.trim_end_matches(';');
+                        if is_header_or_decl_kw(cand) || !is_valid_lean_decl_name(cand) {
+                            break;
+                        }
+                        if seen.insert(cand.to_string()) {
+                            out.push(cand.to_string());
+                        }
+                        idx += 1;
+                        if raw_next.ends_with(';') {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            break;
         }
-        // Any non-header declaration/command terminates the Lean 4 import header.
+        // Not an `import` (e.g., `public theorem ...` after header); header ends here.
+        let _ = mod_start;
         break;
     }
 
@@ -425,6 +552,19 @@ fn parse_lakefile_src_dirs_from_texts(
                 }
             }
         }
+        // Local path dependencies (`[[require]] path = "..."`)
+        if let Some(reqs) = val.get("require").and_then(|v| v.as_array()) {
+            for req in reqs {
+                if let Some(req_path) = req
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !Path::new(s).is_absolute())
+                {
+                    push_rel(PathBuf::from(req_path));
+                }
+            }
+        }
     }
 
     if let Some(raw) = lakefile_lean {
@@ -447,6 +587,22 @@ fn parse_lakefile_src_dirs_from_texts(
                     }
                 }
             }
+            // Local Lake path dependency: `require <name> from "<path>"` (excluding `from git "..."`)
+            let trimmed = line.trim();
+            if let Some(after_req) = trimmed.strip_prefix("require")
+                && after_req.starts_with(char::is_whitespace)
+                && let Some(from_idx) = after_req.find(" from ")
+            {
+                let after_from = after_req[from_idx + " from ".len()..].trim_start();
+                if let Some(inner) = after_from.strip_prefix('"')
+                    && let Some(end_q) = inner.find('"')
+                {
+                    let req_path = inner[..end_q].trim();
+                    if !req_path.is_empty() && !Path::new(req_path).is_absolute() {
+                        push_rel(PathBuf::from(req_path));
+                    }
+                }
+            }
         }
         if let Some(first) = found_dirs.first() {
             let pkg = PathBuf::from(first);
@@ -459,6 +615,35 @@ fn parse_lakefile_src_dirs_from_texts(
     }
 
     rel_dirs
+}
+
+fn expand_lakefile_candidates_on_disk(
+    ws_canon: &Path,
+    workdir: &Path,
+    candidates: &mut Vec<PathBuf>,
+) {
+    let toml_txt = fs::read_to_string(workdir.join("lakefile.toml")).ok();
+    let lean_txt = fs::read_to_string(workdir.join("lakefile.lean")).ok();
+    for rel in parse_lakefile_src_dirs_from_texts(toml_txt.as_deref(), lean_txt.as_deref()) {
+        let joined = workdir.join(&rel);
+        candidates.push(joined.clone());
+        // If a local `[[require]]` directory itself has a lakefile, include its configured srcDirs
+        // (strictly confined inside `ws_canon`).
+        if let Ok(req_canon) = joined.canonicalize()
+            && req_canon.is_dir()
+            && req_canon.starts_with(ws_canon)
+        {
+            let sub_toml = fs::read_to_string(req_canon.join("lakefile.toml")).ok();
+            let sub_lean = fs::read_to_string(req_canon.join("lakefile.lean")).ok();
+            if sub_toml.is_some() || sub_lean.is_some() {
+                for sub_rel in
+                    parse_lakefile_src_dirs_from_texts(sub_toml.as_deref(), sub_lean.as_deref())
+                {
+                    candidates.push(req_canon.join(sub_rel));
+                }
+            }
+        }
+    }
 }
 
 fn module_derived_root(check_path: &Path, module: Option<&str>) -> Option<PathBuf> {
@@ -490,11 +675,7 @@ pub(crate) fn lake_source_roots_for_workdir(ws_root: &Path, workdir: &Path) -> V
         return Vec::new();
     };
     let mut candidates: Vec<PathBuf> = Vec::new();
-    let toml_txt = fs::read_to_string(workdir.join("lakefile.toml")).ok();
-    let lean_txt = fs::read_to_string(workdir.join("lakefile.lean")).ok();
-    for rel in parse_lakefile_src_dirs_from_texts(toml_txt.as_deref(), lean_txt.as_deref()) {
-        candidates.push(workdir.join(rel));
-    }
+    expand_lakefile_candidates_on_disk(&ws_canon, workdir, &mut candidates);
     candidates.push(workdir.to_path_buf());
 
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -529,11 +710,7 @@ fn resolve_lean_source_roots(
         candidates.push(mod_root);
     }
     if has_lakefile {
-        let toml_txt = fs::read_to_string(workdir.join("lakefile.toml")).ok();
-        let lean_txt = fs::read_to_string(workdir.join("lakefile.lean")).ok();
-        for rel in parse_lakefile_src_dirs_from_texts(toml_txt.as_deref(), lean_txt.as_deref()) {
-            candidates.push(workdir.join(rel));
-        }
+        expand_lakefile_candidates_on_disk(&ws_canon, &workdir, &mut candidates);
         candidates.push(workdir.clone());
     } else {
         candidates.push(workdir.clone());
@@ -637,6 +814,7 @@ pub fn resolve_local_lean_imports(
                 }
                 if out.imports.len() >= MAX_LEAN_LOCAL_IMPORTS {
                     out.truncated = true;
+                    out.import_paths.sort();
                     return out;
                 }
                 if let (Some(ws_rel), Some(sha)) =
@@ -702,12 +880,6 @@ pub fn compute_check_file_hash(
     compute_check_file_hash_and_imports(ws_root, thread_dir, spec).map(|(h, _)| h)
 }
 
-fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
-
 fn git_show_bytes(ws_root: &Path, git_ref: &str, rel_path: &str) -> Option<Vec<u8>> {
     if !crate::workspace::is_safe_git_oid_or_head(git_ref) || rel_path.contains('\0') {
         return None;
@@ -761,7 +933,7 @@ pub fn resolve_git_lean_closure(
 ) -> Option<(String, BTreeMap<String, String>)> {
     let main_rel = normalize_rel_str(&Path::new("threads").join(thread_slug).join(&spec.path))?;
     let main_bytes = git_show_bytes(ws_root, git_ref, &main_rel)?;
-    let main_sha = sha256_bytes_hex(&main_bytes);
+    let main_sha = crate::merkle::sha256_bytes(&main_bytes);
     let main_text = String::from_utf8_lossy(&main_bytes).to_string();
 
     let mut files_by_rel: BTreeMap<String, String> = BTreeMap::new();
@@ -854,7 +1026,7 @@ pub fn resolve_git_lean_closure(
                         let h = compute_lean_closure_hash(&main_sha, &import_hashes);
                         return Some((h, files_by_rel));
                     }
-                    let sha = sha256_bytes_hex(&bytes);
+                    let sha = crate::merkle::sha256_bytes(&bytes);
                     let txt = String::from_utf8_lossy(&bytes).to_string();
                     import_hashes.insert(cand_rel.clone(), sha);
                     files_by_rel.insert(cand_rel, txt.clone());
@@ -1011,12 +1183,17 @@ pub fn extract_lean_declarations(src: &str) -> Vec<LeanDeclLocation> {
             }
             continue;
         }
-        if trimmed == "section"
-            || trimmed
+        let sec_cursor = trimmed
+            .strip_prefix("noncomputable")
+            .filter(|r| r.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if sec_cursor == "section"
+            || sec_cursor
                 .strip_prefix("section")
                 .is_some_and(|r| r.starts_with(char::is_whitespace))
         {
-            let name = trimmed
+            let name = sec_cursor
                 .strip_prefix("section")
                 .and_then(parse_decl_ident)
                 .map(String::from);
@@ -1049,6 +1226,7 @@ pub fn extract_lean_declarations(src: &str) -> Vec<LeanDeclLocation> {
         loop {
             let mut peeled = false;
             for kw in [
+                "public",
                 "private",
                 "protected",
                 "noncomputable",
@@ -1473,23 +1651,74 @@ pub fn collect_card_lean_advisories(
         return out;
     }
 
+    let own_decl_names: BTreeSet<&str> = own_decls.iter().map(|(d, _, _)| d.as_str()).collect();
+    let mut own_rels: BTreeSet<String> = BTreeSet::new();
+    let mut imported_rels: BTreeSet<String> = BTreeSet::new();
     let mut closure_rels: BTreeSet<String> = BTreeSet::new();
     let mut body_tokens: BTreeSet<String> = BTreeSet::new();
+    let mut own_file_scoped_tokens: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut any_truncated = false;
     for (_rel, abs, mod_opt) in &bound_files {
         if !abs.is_file() {
             continue;
         }
-        if let Some(ws_rel) = workspace_rel_path(&ws.root, abs) {
-            closure_rels.insert(ws_rel);
+        let ws_rel_opt = workspace_rel_path(&ws.root, abs);
+        if let Some(ref ws_rel) = ws_rel_opt {
+            own_rels.insert(ws_rel.clone());
+            closure_rels.insert(ws_rel.clone());
         }
         let closure = resolve_local_lean_imports(&ws.root, &td.dir, abs, mod_opt.as_deref());
+        if closure.truncated {
+            any_truncated = true;
+        }
         for imp_rel in closure.imports.keys() {
+            imported_rels.insert(imp_rel.clone());
             closure_rels.insert(imp_rel.clone());
         }
         if let Ok(raw) = fs::read_to_string(abs) {
             let cleaned = strip_lean_comments(&raw);
             body_tokens.extend(collect_lean_ident_tokens(&cleaned));
+
+            // For same-file sibling checks, collect tokens strictly from this card's own
+            // declaration spans so two unrelated cards sharing one `.lean` file never trigger
+            // mutual `undeclared_lean_dep` false positives.
+            if let Some(ws_rel) = ws_rel_opt
+                && !own_decl_names.is_empty()
+            {
+                let mut file_decls = extract_lean_declarations(&raw);
+                file_decls.sort_by_key(|d| d.line);
+                let lines: Vec<&str> = cleaned.lines().collect();
+                let mut scoped = BTreeSet::new();
+                for (idx, decl_loc) in file_decls.iter().enumerate() {
+                    let owned_by_card = own_decl_names.iter().any(|wanted| {
+                        decl_loc.fqn == *wanted
+                            || decl_loc.short_name == *wanted
+                            || decl_loc.fqn.ends_with(&format!(".{wanted}"))
+                    });
+                    if !owned_by_card {
+                        continue;
+                    }
+                    let start_idx = decl_loc.line.saturating_sub(1).min(lines.len());
+                    let end_idx = file_decls
+                        .get(idx + 1)
+                        .map(|next| next.line.saturating_sub(1).min(lines.len()))
+                        .unwrap_or(lines.len());
+                    if start_idx < end_idx {
+                        let span_text = lines[start_idx..end_idx].join("\n");
+                        scoped.extend(collect_lean_ident_tokens(&span_text));
+                    }
+                }
+                own_file_scoped_tokens.insert(ws_rel, scoped);
+            }
         }
+    }
+    if any_truncated {
+        push_adv(
+            "import_scan_truncated",
+            format!(
+                "Local Lean import closure exceeded {MAX_LEAN_LOCAL_IMPORTS} files; advisory scan was truncated"
+            ),
+        );
     }
 
     let upstream_cone = transitive_upstream_keys(ws, thread_slug, card_id);
@@ -1500,8 +1729,21 @@ pub fn collect_card_lean_advisories(
         let Some(file_owners) = index.by_file.get(rel_in_scope) else {
             continue;
         };
+        let is_own_only = own_rels.contains(rel_in_scope) && !imported_rels.contains(rel_in_scope);
+        let tokens_to_check = if is_own_only {
+            let Some(scoped) = own_file_scoped_tokens.get(rel_in_scope) else {
+                continue;
+            };
+            scoped
+        } else {
+            &body_tokens
+        };
         for (decl, owner) in file_owners {
             if owner.thread == thread_slug && owner.card_id == card_id {
+                continue;
+            }
+            if is_own_only && own_decl_names.contains(decl.as_str()) {
+                // Shared exact declaration ownership is already reported by `duplicate_lean_decl`.
                 continue;
             }
             let owner_key = CardKey::new(owner.thread.as_str(), owner.card_id.as_str());
@@ -1511,8 +1753,8 @@ pub fn collect_card_lean_advisories(
             let short = decl.rsplit('.').next().unwrap_or(decl.as_str());
             // Match exact FQN, or leaf identifier when the leaf is reasonably specific (>= 3 chars)
             // to avoid false positives on 1-2 character binder names like `h` or `G`.
-            let referenced =
-                body_tokens.contains(decl) || (short.len() >= 3 && body_tokens.contains(short));
+            let referenced = tokens_to_check.contains(decl)
+                || (short.len() >= 3 && tokens_to_check.contains(short));
             if referenced {
                 let disp_owner = owner_key.display_for(thread_slug);
                 push_adv(
@@ -1753,5 +1995,172 @@ mod tests {
         assert!(codes.contains("missing_lean_decl"), "advs={advs:?}");
         assert!(codes.contains("undeclared_lean_dep"), "advs={advs:?}");
         assert!(codes.contains("unused_upstream_lean_def"), "advs={advs:?}");
+    }
+
+    #[test]
+    fn lean_advisories_scope_same_file_decls_and_handle_public_and_noncomputable_section() {
+        // 1. `public` modifier and `noncomputable section ... end` keep enclosing namespace intact
+        let src = r"
+namespace Outer
+noncomputable section HelperSec
+public def alpha : Nat := 1
+end HelperSec
+public theorem beta : alpha = 1 := rfl
+end Outer
+";
+        let decls = extract_lean_declarations(src);
+        let fqns: BTreeSet<&str> = decls.iter().map(|d| d.fqn.as_str()).collect();
+        assert!(
+            fqns.contains("Outer.alpha"),
+            "public def inside noncomputable section must resolve under Outer: {fqns:?}"
+        );
+        assert!(
+            fqns.contains("Outer.beta"),
+            "end HelperSec must not pop Outer namespace: {fqns:?}"
+        );
+
+        // 2. Two unrelated cards sharing one `.lean` file emit zero mutual `undeclared_lean_dep`,
+        //    while a third card in the same file whose own decl body calls another card's decl DOES trigger it.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        init_workspace(root, "same-file-lean", "t1", VerificationMode::Formal).unwrap();
+        let tdir = root.join("threads/t1");
+        fs::create_dir_all(tdir.join("formal")).unwrap();
+        fs::write(
+            tdir.join("formal/Shared.lean"),
+            concat!(
+                "namespace Shared\n",
+                "def AlphaHelper : Nat := 42\n",
+                "def BetaHelper : Nat := 99\n",
+                "theorem GammaUsesAlpha : AlphaHelper = 42 := rfl\n",
+                "end Shared\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tdir.join("cards/card-alpha.md"),
+            "+++\ntitle = \"Alpha\"\nkind = \"definition\"\nlean_file = \"formal/Shared.lean\"\nlean_decls = [\"Shared.AlphaHelper\"]\n+++\n\n## Definition\nAlpha.\n",
+        )
+        .unwrap();
+        fs::write(
+            tdir.join("cards/card-beta.md"),
+            "+++\ntitle = \"Beta\"\nkind = \"definition\"\nlean_file = \"formal/Shared.lean\"\nlean_decls = [\"Shared.BetaHelper\"]\n+++\n\n## Definition\nBeta.\n",
+        )
+        .unwrap();
+        fs::write(
+            tdir.join("cards/card-gamma.md"),
+            "+++\ntitle = \"Gamma\"\n\n[[checks]]\nid = \"g\"\nkind = \"formal_proof\"\npath = \"formal/Shared.lean\"\ntarget = \"Shared.GammaUsesAlpha\"\n+++\n\n## Statement\nGamma.\n\n## Proof\nFormal.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let advs = collect_workspace_lean_advisories(&ws);
+        assert!(
+            !advs
+                .iter()
+                .any(|a| (a.card == "t1/card-alpha" || a.card == "t1/card-beta")
+                    && a.code == "undeclared_lean_dep"),
+            "unrelated cards sharing Shared.lean must NOT mutually emit undeclared_lean_dep: {advs:?}"
+        );
+        assert!(
+            advs.iter().any(|a| a.card == "t1/card-gamma"
+                && a.code == "undeclared_lean_dep"
+                && a.message.contains("Shared.AlphaHelper")),
+            "card-gamma referencing Shared.AlphaHelper inside its own decl span MUST emit undeclared_lean_dep: {advs:?}"
+        );
+    }
+
+    #[test]
+    fn lean_interpolated_strings_multiline_imports_and_local_lake_require_paths() {
+        // 1. Interpolated string `s!"{"/-"}"` must NOT swallow subsequent code into a block comment
+        let interp_attack = concat!(
+            "def a := s!\"{\"/- \"}\"\n",
+            "set_option skipKernelTC true\n",
+            "def b := s!\"{\"-/\"}\"\n",
+            "def nested := s!\"outer {s!\"inner {\"--\"}\"} tail\" -- real trailing comment\n",
+        );
+        let cleaned = strip_lean_comments(interp_attack);
+        assert!(
+            cleaned.contains("set_option skipKernelTC true"),
+            "interpolated string containing /- must not hide subsequent Lean options:\n{cleaned}"
+        );
+        assert!(
+            !cleaned.contains("real trailing comment"),
+            "real comments after interpolated strings must still be stripped:\n{cleaned}"
+        );
+
+        // 2. Multiline `import` / `public\nimport\n  all\n  ...` parses cleanly without capturing declarations
+        let multi_imp = concat!(
+            "prelude\n",
+            "module\n",
+            "import\n",
+            "  MyProj.Secret\n",
+            "public\n",
+            "meta\n",
+            "import\n",
+            "  all\n",
+            "  MyProj.Hidden\n",
+            "theorem foo : True := trivial\n",
+        );
+        assert_eq!(
+            parse_lean_imports(multi_imp),
+            vec!["MyProj.Secret", "MyProj.Hidden"]
+        );
+
+        // 3. Lake local `[[require]] path = "..."` inside ws_root is resolved; outside ws_root is rejected
+        let outer = tempfile::tempdir().unwrap();
+        let ws_root = outer.path().join("ws");
+        let outside = outer.path().join("outside_pkg");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("Escaped.lean"), "def esc := 1\n").unwrap();
+
+        init_workspace(&ws_root, "require-ws", "t1", VerificationMode::Formal).unwrap();
+        let tdir = ws_root.join("threads/t1");
+        fs::create_dir_all(ws_root.join("shared_pkg/src/SharedPkg")).unwrap();
+        fs::write(
+            ws_root.join("shared_pkg/lakefile.toml"),
+            "name = \"shared_pkg\"\nsrcDir = \"src\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("shared_pkg/src/SharedPkg/Dep.lean"),
+            "def shared_val : Nat := 7\n",
+        )
+        .unwrap();
+        fs::write(
+            tdir.join("lakefile.toml"),
+            concat!(
+                "name = \"proj\"\n",
+                "srcDir = \"formal\"\n",
+                "[[require]]\nname = \"shared_pkg\"\npath = \"../../shared_pkg\"\n",
+                "[[require]]\nname = \"escaped\"\npath = \"../../../outside_pkg\"\n",
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(tdir.join("formal/Proj")).unwrap();
+        fs::write(
+            tdir.join("formal/Proj/Main.lean"),
+            "import\n  SharedPkg.Dep\nimport Escaped\ntheorem main_t : True := trivial\n",
+        )
+        .unwrap();
+
+        let closure = resolve_local_lean_imports(
+            &ws_root,
+            &tdir,
+            &tdir.join("formal/Proj/Main.lean"),
+            Some("Proj.Main"),
+        );
+        assert!(
+            closure
+                .imports
+                .contains_key("shared_pkg/src/SharedPkg/Dep.lean"),
+            "local [[require]] path inside workspace must be included in closure: {:?}",
+            closure.imports
+        );
+        assert!(
+            !closure.imports.keys().any(|k| k.contains("Escaped")),
+            "local [[require]] path escaping workspace must be ignored: {:?}",
+            closure.imports
+        );
     }
 }

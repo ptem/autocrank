@@ -776,22 +776,46 @@ fn compose_prompt_with_corpus(
     ));
 
     let eff_convs = ws.effective_conventions(thread_slug);
-    let linked_convs: Option<BTreeSet<&str>> =
-        if matches!(role, PromptRole::Fix | PromptRole::Context)
-            && let Some(cid) = claim_id
-            && let Some(cl) = thread.claims.get(cid)
-            && !cl.frontmatter.conventions.is_empty()
-        {
-            Some(
-                cl.frontmatter
-                    .conventions
-                    .iter()
-                    .map(String::as_str)
-                    .collect(),
-            )
-        } else {
-            None
-        };
+    let linked_convs: Option<BTreeSet<String>> = if role == PromptRole::Referee
+        && let Some(cid) = claim_id
+        && let Some(cl) = thread.claims.get(cid)
+    {
+        // Blind referees see ONLY the conventions hashed into this card's mathematical cone
+        // (its own declared `conventions` plus conventions declared by same-thread direct `deps`),
+        // even when that set is empty, so unhashed ambient conventions never mask gaps.
+        let mut set: BTreeSet<String> = cl.frontmatter.conventions.iter().cloned().collect();
+        for raw_dep in &cl.frontmatter.deps {
+            let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
+            if dt == thread_slug
+                && let Some(dc) = ws.card(dt, dc_id)
+            {
+                for ck in &dc.frontmatter.conventions {
+                    set.insert(ck.clone());
+                }
+            }
+        }
+        Some(set)
+    } else if matches!(role, PromptRole::Fix | PromptRole::Context)
+        && let Some(cid) = claim_id
+        && let Some(cl) = thread.claims.get(cid)
+        && !cl.frontmatter.conventions.is_empty()
+    {
+        let mut set: BTreeSet<String> = cl.frontmatter.conventions.iter().cloned().collect();
+        for raw_dep in &cl.frontmatter.deps {
+            let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
+            if dt == thread_slug
+                && let Some(dc) = ws.card(dt, dc_id)
+            {
+                for ck in &dc.frontmatter.conventions {
+                    set.insert(ck.clone());
+                }
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
+    let mut emitted_shared_convs: BTreeSet<String> = BTreeSet::new();
     if !eff_convs.is_empty() {
         let filtered: Vec<_> = eff_convs
             .iter()
@@ -804,6 +828,9 @@ fn compose_prompt_with_corpus(
         if !filtered.is_empty() {
             out.push_str("## Conventions (do not deviate silently)\n");
             for (k, (cv, is_shared, shadows)) in filtered {
+                if *is_shared {
+                    emitted_shared_convs.insert(k.clone());
+                }
                 let scope = if *is_shared {
                     " [shared]"
                 } else if *shadows {
@@ -980,7 +1007,14 @@ fn compose_prompt_with_corpus(
         let active_flags: Vec<&str> = if role == PromptRole::Referee {
             st.taint_entries
                 .iter()
-                .filter(|t| t.direct)
+                .filter(|t| {
+                    t.direct
+                        && !matches!(
+                            t.kind,
+                            crate::model::TaintKind::OpenRefereeGap
+                                | crate::model::TaintKind::AbstainSignoffNoteRequired
+                        )
+                })
                 .map(|t| t.message.as_str())
                 .collect()
         } else {
@@ -1122,8 +1156,11 @@ fn compose_prompt_with_corpus(
                 let mut lines = Vec::new();
                 for (other_t, ck) in &cross_convs {
                     if let Some((cv, is_shared)) = ws.resolve_convention(other_t, ck) {
-                        if is_shared && eff_convs.get(ck).is_some_and(|(_, sh, _)| *sh) {
+                        if is_shared && emitted_shared_convs.contains(ck) {
                             continue;
+                        }
+                        if is_shared {
+                            emitted_shared_convs.insert(ck.clone());
                         }
                         let src = cv
                             .source_notation
@@ -1199,7 +1236,9 @@ fn compose_prompt_with_corpus(
                 out.push_str(&format!(
                     "### Audited excerpt provenance\n- `{ae}` ({}, {}{susp}): {cit}\n",
                     ex_doc.frontmatter.title,
-                    ex_doc.frontmatter.status.label(),
+                    ws.library
+                        .effective_excerpt_status(ae_sid, ae_ex)
+                        .prompt_tag(),
                 ));
                 if !ex_doc.notes_section.trim().is_empty() {
                     out.push_str("\n#### Excerpt notes (unhashed; hidden from blind referees)\n");
@@ -1291,16 +1330,10 @@ fn compose_prompt_with_corpus(
                         for ck in &cur_ex.frontmatter.conventions {
                             excerpt_shared_convs.insert(ck.clone());
                         }
-                        let status_tag =
-                            if ws.library.has_invalid_excerpt_receipt(&cur_sid, &cur_slug) {
-                                "invalid_receipt"
-                            } else if ws.library.is_excerpt_receipt_stale(&cur_sid, &cur_slug) {
-                                "modified_after_verify"
-                            } else if ws.library.has_missing_excerpt_receipt(&cur_sid, &cur_slug) {
-                                "missing_receipt"
-                            } else {
-                                cur_ex.frontmatter.status.label()
-                            };
+                        let status_tag = ws
+                            .library
+                            .effective_excerpt_status(&cur_sid, &cur_slug)
+                            .prompt_tag();
                         let suspect_tag = if cur_ex.frontmatter.suspect {
                             " [SUSPECT — DO NOT TRUST]"
                         } else {
@@ -1349,7 +1382,7 @@ fn compose_prompt_with_corpus(
             if !excerpt_shared_convs.is_empty() {
                 let mut conv_lines = Vec::new();
                 for ck in &excerpt_shared_convs {
-                    if eff_convs.get(ck).is_some_and(|(_, sh, _)| *sh) {
+                    if emitted_shared_convs.contains(ck) {
                         continue;
                     }
                     if let Some(cv) = ws.conventions.symbols.get(ck) {
@@ -1773,6 +1806,7 @@ fn compose_prompt_with_corpus(
             out.push_str(
                 "## Instructions (Adversarial Referee — Bug Report Only)\n\
                  Your job is to FIND ERRORS and GAPS, NOT to agree and NOT to rewrite or fix the proof.\n\
+                 Do NOT call external tools, read workspace files, inspect git history, or search the web; audit strictly from the self-contained packet above.\n\
                  Audit systematically:\n\
                  1. **Step-by-step logical validity (`PROOF_AUDIT`):** flag every unjustified leap, handwave, sign/normalization slip, or circular step. Mark `PROOF_AUDIT: FAIL` if any logical defect, unjustified transition, or unexplained unused hypothesis is found. Treat every listed upstream dependency statement in `### Upstream dependencies` as an assumed premise for this card's conditional proof; do NOT reject a valid conditional proof solely because an upstream card is unproved elsewhere in the workspace (upstream readiness is tracked separately by autocrank).\n\
                  2. **Unused-hypothesis audit:** list every assumption stated in `## Statement`. If any assumption is never used in `## Proof`, judge whether it is genuinely redundant or signals a missing argument/gap.\n\
@@ -1827,6 +1861,9 @@ pub enum RefereeInvokeResult {
         verdict: RefereeVerdict,
         notes: String,
         unanchored_quote: bool,
+        proof_audit: Option<SubcheckStatus>,
+        check_audit: Option<SubcheckStatus>,
+        excerpt_coverage: Option<SubcheckStatus>,
         invocation: DriverInvocation,
     },
     ParseFailed {
@@ -1863,6 +1900,19 @@ fn merge_retry_invocation(base: &mut DriverInvocation, retry: DriverInvocation) 
 /// `cancel_rx`, managing `step_timeout` internally so a timed-out `quote_retry` never discards
 /// an already-parsed Call #1 verdict, and sharing a strict 1-retry budget between `parse_retry`
 /// and `quote_retry` (both executed at `EffortLevel::Low`).
+fn truncate_head_and_tail(text: &str, head_chars: usize, tail_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= head_chars.saturating_add(tail_chars) {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(tail_chars))
+        .collect();
+    format!("{head}\n... [middle omitted] ...\n{tail}")
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "referee retry orchestration helper; consolidate into params struct in P2-09"
@@ -1897,6 +1947,9 @@ pub async fn invoke_referee_with_retry_streaming(
                 verdict: parsed1.verdict,
                 notes: parsed1.notes,
                 unanchored_quote: false,
+                proof_audit: parsed1.proof_audit,
+                check_audit: parsed1.check_audit,
+                excerpt_coverage: parsed1.excerpt_coverage,
                 invocation: inv,
             });
         };
@@ -1905,6 +1958,9 @@ pub async fn invoke_referee_with_retry_streaming(
                 verdict: parsed1.verdict,
                 notes: parsed1.notes,
                 unanchored_quote: false,
+                proof_audit: parsed1.proof_audit,
+                check_audit: parsed1.check_audit,
+                excerpt_coverage: parsed1.excerpt_coverage,
                 invocation: inv,
             });
         }
@@ -1920,6 +1976,9 @@ pub async fn invoke_referee_with_retry_streaming(
                         verdict: parsed1.verdict,
                         notes: parsed1.notes,
                         unanchored_quote: true,
+                        proof_audit: parsed1.proof_audit,
+                        check_audit: parsed1.check_audit,
+                        excerpt_coverage: parsed1.excerpt_coverage,
                         invocation: inv,
                     });
                 }
@@ -1928,7 +1987,7 @@ pub async fn invoke_referee_with_retry_streaming(
             None => Duration::from_secs(QUOTE_RETRY_MAX_SECS),
         };
 
-        let prior: String = inv.text.chars().take(6000).collect();
+        let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
         let ref_lines = c.render_reference_snippet(MAX_QUOTE_RETRY_CORPUS_BYTES);
         let quote_repair_prompt = format!(
             "Your previous referee verdict (`{v1}`) lacked verified anchored quotes from the blind packet for its `CRITICAL_ERRORS`/`GAPS` findings.\n\
@@ -1970,6 +2029,9 @@ pub async fn invoke_referee_with_retry_streaming(
                             verdict: parsed1.verdict,
                             notes: parsed1.notes,
                             unanchored_quote: true,
+                            proof_audit: parsed1.proof_audit,
+                            check_audit: parsed1.check_audit,
+                            excerpt_coverage: parsed1.excerpt_coverage,
                             invocation: inv,
                         });
                     }
@@ -1978,6 +2040,9 @@ pub async fn invoke_referee_with_retry_streaming(
                             verdict: parsed2.verdict,
                             notes: parsed2.notes,
                             unanchored_quote: false,
+                            proof_audit: parsed2.proof_audit,
+                            check_audit: parsed2.check_audit,
+                            excerpt_coverage: parsed2.excerpt_coverage,
                             invocation: inv,
                         });
                     }
@@ -1987,6 +2052,9 @@ pub async fn invoke_referee_with_retry_streaming(
                     verdict: parsed1.verdict,
                     notes: parsed1.notes,
                     unanchored_quote: true,
+                    proof_audit: parsed1.proof_audit,
+                    check_audit: parsed1.check_audit,
+                    excerpt_coverage: parsed1.excerpt_coverage,
                     invocation: inv,
                 });
             }
@@ -1999,6 +2067,9 @@ pub async fn invoke_referee_with_retry_streaming(
                     verdict: parsed1.verdict,
                     notes: parsed1.notes,
                     unanchored_quote: true,
+                    proof_audit: parsed1.proof_audit,
+                    check_audit: parsed1.check_audit,
+                    excerpt_coverage: parsed1.excerpt_coverage,
                     invocation: inv,
                 });
             }
@@ -2008,6 +2079,9 @@ pub async fn invoke_referee_with_retry_streaming(
                     verdict: parsed1.verdict,
                     notes: parsed1.notes,
                     unanchored_quote: true,
+                    proof_audit: parsed1.proof_audit,
+                    check_audit: parsed1.check_audit,
+                    excerpt_coverage: parsed1.excerpt_coverage,
                     invocation: inv,
                 });
             }
@@ -2033,7 +2107,7 @@ pub async fn invoke_referee_with_retry_streaming(
         None => None,
     };
 
-    let prior: String = inv.text.chars().take(6000).collect();
+    let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
     let repair_prompt = format!(
         "Your previous referee audit omitted the required `autocrank-verdict` block (or omitted `ABSTAIN_REASON:` for `VERDICT: ABSTAIN`). \
          Re-express ONLY the exact findings from your audit below in this exact fenced block (do not change your findings, and preserve `[SECTION:LINE] \"verbatim quote\"` anchors on every item in `CRITICAL_ERRORS` and `GAPS`):\n\
@@ -2084,6 +2158,9 @@ pub async fn invoke_referee_with_retry_streaming(
             verdict: parsed2.verdict,
             notes: parsed2.notes,
             unanchored_quote,
+            proof_audit: parsed2.proof_audit,
+            check_audit: parsed2.check_audit,
+            excerpt_coverage: parsed2.excerpt_coverage,
             invocation: inv,
         });
     }
@@ -2246,34 +2323,15 @@ pub(crate) fn parse_single_verdict_token(raw: &str) -> Option<String> {
     Some(clean.to_ascii_uppercase())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SubcheckStatus {
-    Pass,
-    Fail,
-    Abstain,
-    Na,
-}
-
-impl SubcheckStatus {
-    fn parse(field: &str, raw: &str) -> Result<Self> {
-        let tok = parse_single_verdict_token(raw)
-            .ok_or_else(|| anyhow!("invalid or hedged `{field}:` status `{}`", raw.trim()))?;
-        match tok.as_str() {
-            "PASS" | "OK" => Ok(Self::Pass),
-            "FAIL" | "FAILED" | "GAP" | "PARTIAL" | "WEAK" | "INCOMPLETE" => Ok(Self::Fail),
-            "ABSTAIN" | "UNVERIFIABLE" | "ABSTAINED" => Ok(Self::Abstain),
-            "N/A" | "NA" | "NONE" => Ok(Self::Na),
-            _ => bail!("unrecognized `{field}:` status `{}`", raw.trim()),
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Pass => "PASS",
-            Self::Fail => "FAIL",
-            Self::Abstain => "ABSTAIN",
-            Self::Na => "N/A",
-        }
+fn parse_subcheck_status(field: &str, raw: &str) -> Result<SubcheckStatus> {
+    let tok = parse_single_verdict_token(raw)
+        .ok_or_else(|| anyhow!("invalid or hedged `{field}:` status `{}`", raw.trim()))?;
+    match tok.as_str() {
+        "PASS" | "OK" => Ok(SubcheckStatus::Pass),
+        "FAIL" | "FAILED" | "GAP" | "PARTIAL" | "WEAK" | "INCOMPLETE" => Ok(SubcheckStatus::Fail),
+        "ABSTAIN" | "UNVERIFIABLE" | "ABSTAINED" => Ok(SubcheckStatus::Abstain),
+        "N/A" | "NA" | "NONE" => Ok(SubcheckStatus::Na),
+        _ => bail!("unrecognized `{field}:` status `{}`", raw.trim()),
     }
 }
 
@@ -2283,12 +2341,17 @@ pub struct ParsedRefereeOutput {
     pub notes: String,
     pub critical_lines: Vec<String>,
     pub gap_lines: Vec<String>,
+    pub proof_audit: Option<SubcheckStatus>,
+    pub check_audit: Option<SubcheckStatus>,
+    pub excerpt_coverage: Option<SubcheckStatus>,
+    pub has_failed_subcheck: bool,
 }
 
 /// Parse a fenced `autocrank-verdict` block (or plain `VERDICT: PASS|GAP|FAIL|ABSTAIN` line) from LLM/HITL output.
 /// Deterministically enforces verdict consistency: non-empty `CRITICAL_ERRORS` forces `FAIL`,
 /// non-empty `GAPS` or any `FAIL` sub-check demotes `PASS`/`ABSTAIN` to `GAP`, any `ABSTAIN`
 /// sub-check demotes `PASS` to `ABSTAIN`, and `VERDICT: ABSTAIN` requires a concrete `ABSTAIN_REASON:`.
+#[cfg(test)]
 pub fn parse_referee_output(text: &str) -> Result<(RefereeVerdict, String)> {
     let parsed = parse_referee_output_detailed(text)?;
     Ok((parsed.verdict, parsed.notes))
@@ -2338,17 +2401,17 @@ pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> 
                     matched_header = true;
                 }
                 "PROOF_AUDIT" => {
-                    proof_audit = Some(SubcheckStatus::parse("PROOF_AUDIT", rest)?);
+                    proof_audit = Some(parse_subcheck_status("PROOF_AUDIT", rest)?);
                     active = Field::None;
                     matched_header = true;
                 }
                 "CHECK_AUDIT" => {
-                    check_audit = Some(SubcheckStatus::parse("CHECK_AUDIT", rest)?);
+                    check_audit = Some(parse_subcheck_status("CHECK_AUDIT", rest)?);
                     active = Field::None;
                     matched_header = true;
                 }
                 "EXCERPT_COVERAGE" => {
-                    excerpt_coverage = Some(SubcheckStatus::parse("EXCERPT_COVERAGE", rest)?);
+                    excerpt_coverage = Some(parse_subcheck_status("EXCERPT_COVERAGE", rest)?);
                     active = Field::None;
                     matched_header = true;
                 }
@@ -2521,6 +2584,10 @@ pub fn parse_referee_output_detailed(text: &str) -> Result<ParsedRefereeOutput> 
         notes,
         critical_lines,
         gap_lines,
+        proof_audit,
+        check_audit,
+        excerpt_coverage,
+        has_failed_subcheck: !failed_subchecks.is_empty(),
     })
 }
 
@@ -2724,13 +2791,13 @@ fn quote_matches_anchor(
         return false;
     }
     let clamped_end = end_ln.min(lines.len());
-    let min_cited_len = lines[start_ln - 1..clamped_end]
+    let max_cited_len = lines[start_ln - 1..clamped_end]
         .iter()
         .filter_map(|l| {
             let n = normalize_quote_text(strip_line_marker(l)).chars().count();
             (n > 0).then_some(n)
         })
-        .min()
+        .max()
         .unwrap_or(10);
 
     let normalized_full = normalize_quote_text(raw_quote);
@@ -2744,17 +2811,23 @@ fn quote_matches_anchor(
         return false;
     }
     let total_chars: usize = segs.iter().map(|s| s.chars().count()).sum();
-    let required_chars = if min_cited_len >= 4 {
-        min_cited_len.clamp(4, 10)
+    let required_chars = if max_cited_len >= 4 {
+        max_cited_len.clamp(4, 10)
     } else {
-        min_cited_len
+        max_cited_len
     };
     if required_chars == 0 || total_chars < required_chars {
         return false;
     }
 
-    let lo = start_ln.saturating_sub(2).max(1);
-    let hi = clamped_end.saturating_add(2).min(lines.len());
+    let (lo, hi) = if max_cited_len < 4 {
+        (start_ln, clamped_end)
+    } else {
+        (
+            start_ln.saturating_sub(2).max(1),
+            clamped_end.saturating_add(2).min(lines.len()),
+        )
+    };
     let window_raw = normalize_quote_text(&lines[lo - 1..hi].join(" "));
     if ordered_segments_match(&window_raw, &segs) {
         return true;
@@ -2816,7 +2889,7 @@ pub fn verify_anchored_quotes(parsed: &ParsedRefereeOutput, corpus: &AuditCorpus
     let has_critical = !is_empty_finding_field(&parsed.critical_lines);
     let has_gaps = !is_empty_finding_field(&parsed.gap_lines);
     if !has_critical && !has_gaps {
-        return true;
+        return parsed.has_failed_subcheck;
     }
     if has_critical && !section_has_verified_anchor(corpus, &parsed.critical_lines) {
         return false;
@@ -2982,15 +3055,24 @@ async fn persist_referee_record(
     let st_now = ws_eval_now
         .as_ref()
         .and_then(|e| e.card(&snapshot.thread, &snapshot.claim));
-    let changed_during_run = st_now.is_some_and(|st| st.merkle_hash != snapshot.claim_hash);
+    let cur_check_hashes = td
+        .claims
+        .get(&snapshot.claim)
+        .map(|doc| current_check_file_hashes(td, doc))
+        .unwrap_or_default();
+    let changed_during_run = st_now.is_some_and(|st| {
+        st.merkle_hash != snapshot.claim_hash || cur_check_hashes != snapshot.check_file_hashes
+    });
     let verdict = record.verdict;
     let (governing_verdict, pass_count, skipped_clobber) = ws_now
         .update_evidence_strict_if_changed(&snapshot.thread, &snapshot.claim, |ev| {
             let has_newer_receipt = changed_during_run
                 && st_now.is_some_and(|st| {
-                    ev.all_referee_passes()
-                        .iter()
-                        .any(|r| st.matches_receipt_hash(&r.claim_hash))
+                    ev.all_referee_passes().iter().any(|r| {
+                        st.matches_receipt_hash(&r.claim_hash)
+                            && (st.merkle_hash != snapshot.claim_hash
+                                || r.check_file_hashes == cur_check_hashes)
+                    })
                 });
             if has_newer_receipt {
                 let changed = if !record.is_precheck() {
@@ -3029,6 +3111,7 @@ async fn persist_referee_record(
 }
 
 /// Record a manual or external referee verdict against the card's current Merkle hash.
+#[cfg(test)]
 pub fn record_manual_referee_pass(
     ws: &Workspace,
     thread: &str,
@@ -3036,6 +3119,26 @@ pub fn record_manual_referee_pass(
     verdict: RefereeVerdict,
     reviewer: String,
     notes: String,
+) -> Result<RecordedRefereeSummary> {
+    record_manual_referee_pass_with_subchecks(
+        ws, thread, claim, verdict, reviewer, notes, None, None, None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper preserving sub-check audit flags from parsed verdict blocks"
+)]
+pub fn record_manual_referee_pass_with_subchecks(
+    ws: &Workspace,
+    thread: &str,
+    claim: &str,
+    verdict: RefereeVerdict,
+    reviewer: String,
+    notes: String,
+    proof_audit: Option<SubcheckStatus>,
+    check_audit: Option<SubcheckStatus>,
+    excerpt_coverage: Option<SubcheckStatus>,
 ) -> Result<RecordedRefereeSummary> {
     let (snapshot, _) = snapshot_target(ws, thread, claim)?;
     let (governing_verdict, pass_count) = ws.update_evidence_strict(thread, claim, |ev| {
@@ -3052,6 +3155,9 @@ pub fn record_manual_referee_pass(
                 recorded_at: Utc::now(),
                 check_file_hashes: snapshot.check_file_hashes,
                 unanchored_quote: false,
+                proof_audit,
+                check_audit,
+                excerpt_coverage,
             },
             snapshot.legacy_merkle_hash.as_deref(),
             Some(snapshot.statement_hash),
@@ -3109,6 +3215,9 @@ pub async fn prepare_referee_pass_with_diff_base(
             recorded_at: Utc::now(),
             check_file_hashes: snapshot.check_file_hashes.clone(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         };
         let recorded =
             persist_referee_record(&ws.root, &snapshot, rec, evidence_lock, false).await?;
@@ -3172,42 +3281,54 @@ pub async fn execute_prepared_referee_pass(
         opts.cancel_rx.clone(),
     )
     .await;
-    let (verdict, notes, unanchored_quote, inv) = match invoke_res {
-        Ok(RefereeInvokeResult::Parsed {
-            verdict,
-            notes,
-            unanchored_quote,
-            invocation,
-        }) => (verdict, notes, unanchored_quote, invocation),
-        Ok(RefereeInvokeResult::ParseFailed {
-            raw_text,
-            invocation,
-        }) => {
-            let ledger_entry = crate::ledger::build_ledger_entry(
-                "referee",
-                "referee",
-                &prepared.snapshot.thread,
-                Some(&prepared.snapshot.claim),
-                Some(&prepared.snapshot.claim_hash),
-                Some(&prepared.snapshot.claim_hash),
-                opts.driver_name,
-                Some(opts.effort.as_str()),
-                "parse_error",
-                &invocation,
-            );
-            crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
-            let preview: String = raw_text.trim().chars().take(240).collect();
-            return Err(anyhow::Error::new(RefereeParseError {
-                message: format!(
-                    "blind referee output omitted parseable `VERDICT: PASS | GAP | FAIL | ABSTAIN` after formatting retry (token usage logged; `.evidence/` unchanged): {preview}"
-                ),
-            }));
-        }
-        Err(_) if opts.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) => {
-            return Ok(RefereeExecResult::Cancelled);
-        }
-        Err(e) => return Err(e),
-    };
+    let (verdict, notes, unanchored_quote, proof_audit, check_audit, excerpt_coverage, inv) =
+        match invoke_res {
+            Ok(RefereeInvokeResult::Parsed {
+                verdict,
+                notes,
+                unanchored_quote,
+                proof_audit,
+                check_audit,
+                excerpt_coverage,
+                invocation,
+            }) => (
+                verdict,
+                notes,
+                unanchored_quote,
+                proof_audit,
+                check_audit,
+                excerpt_coverage,
+                invocation,
+            ),
+            Ok(RefereeInvokeResult::ParseFailed {
+                raw_text,
+                invocation,
+            }) => {
+                let ledger_entry = crate::ledger::build_ledger_entry(
+                    "referee",
+                    "referee",
+                    &prepared.snapshot.thread,
+                    Some(&prepared.snapshot.claim),
+                    Some(&prepared.snapshot.claim_hash),
+                    Some(&prepared.snapshot.claim_hash),
+                    opts.driver_name,
+                    Some(opts.effort.as_str()),
+                    "parse_error",
+                    &invocation,
+                );
+                crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
+                let preview: String = raw_text.trim().chars().take(240).collect();
+                return Err(anyhow::Error::new(RefereeParseError {
+                    message: format!(
+                        "blind referee output omitted parseable `VERDICT: PASS | GAP | FAIL | ABSTAIN` after formatting retry (token usage logged; `.evidence/` unchanged): {preview}"
+                    ),
+                }));
+            }
+            Err(_) if opts.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) => {
+                return Ok(RefereeExecResult::Cancelled);
+            }
+            Err(e) => return Err(e),
+        };
 
     let outcome_str = verdict.to_string();
     let ledger_entry = crate::ledger::build_ledger_entry(
@@ -3238,6 +3359,9 @@ pub async fn execute_prepared_referee_pass(
         recorded_at: Utc::now(),
         check_file_hashes: prepared.snapshot.check_file_hashes.clone(),
         unanchored_quote,
+        proof_audit,
+        check_audit,
+        excerpt_coverage,
     };
     let recorded = persist_referee_record(
         opts.ws_root,
@@ -3528,13 +3652,26 @@ fn compute_def_dep_diffs_vs_oid(
     old_deps: &[String],
     cur_deps: &[String],
 ) -> Vec<String> {
-    let mut all_keys: BTreeSet<(String, String)> = BTreeSet::new();
-    for d in old_deps.iter().chain(cur_deps.iter()) {
-        let (dt, dc) = parse_card_ref(thread, d);
-        all_keys.insert((dt.to_string(), dc.to_string()));
-    }
+    let old_set: BTreeSet<(String, String)> = old_deps
+        .iter()
+        .map(|d| {
+            let (dt, dc) = parse_card_ref(thread, d);
+            (dt.to_string(), dc.to_string())
+        })
+        .collect();
+    let cur_set: BTreeSet<(String, String)> = cur_deps
+        .iter()
+        .map(|d| {
+            let (dt, dc) = parse_card_ref(thread, d);
+            (dt.to_string(), dc.to_string())
+        })
+        .collect();
+    let all_keys: BTreeSet<(String, String)> = old_set.union(&cur_set).cloned().collect();
     let mut diffs = Vec::new();
     for (dt, dc) in all_keys {
+        let key = (dt.clone(), dc.clone());
+        let in_old = old_set.contains(&key);
+        let in_cur = cur_set.contains(&key);
         let rel = format!("threads/{dt}/cards/{dc}.md");
         let old_doc = git_show_file_bytes(root, base_oid, &rel)
             .and_then(|b| String::from_utf8(b).ok())
@@ -3554,39 +3691,117 @@ fn compute_def_dep_diffs_vs_oid(
         if !is_def {
             continue;
         }
-        match (old_doc, cur_doc) {
-            (Some(a), Some(b)) => {
-                let ah = compute_card_statement_hash(a.frontmatter.kind, &a.statement_section);
-                let bh = compute_card_statement_hash(b.frontmatter.kind, &b.statement_section);
-                if ah != bh {
-                    let ud = render_unified_diff(
-                        &format!("{dt}/{dc}"),
-                        a.statement_section.trim(),
-                        b.statement_section.trim(),
-                        2_048,
-                    );
+        match (in_old, in_cur) {
+            (false, true) => {
+                if let Some(b) = cur_doc {
+                    let preview = truncate_finding_text(b.statement_section.trim(), 220);
                     diffs.push(format!(
-                        "linked Definition `{dt}/{dc}` ({}) changed:\n{ud}",
+                        "linked Definition `{dt}/{dc}` ({}) added to card: {preview}",
                         b.frontmatter.title
                     ));
                 }
             }
-            (None, Some(b)) => {
-                diffs.push(format!(
-                    "linked Definition `{dt}/{dc}` ({}) added since baseline",
-                    b.frontmatter.title
-                ));
+            (true, false) => {
+                if let Some(a) = old_doc {
+                    let preview = truncate_finding_text(a.statement_section.trim(), 220);
+                    diffs.push(format!(
+                        "linked Definition `{dt}/{dc}` ({}) removed from card: {preview}",
+                        a.frontmatter.title
+                    ));
+                }
             }
-            (Some(a), None) => {
-                diffs.push(format!(
-                    "linked Definition `{dt}/{dc}` ({}) removed since baseline",
-                    a.frontmatter.title
-                ));
-            }
-            (None, None) => {}
+            (true, true) => match (old_doc, cur_doc) {
+                (Some(a), Some(b)) => {
+                    let ah = compute_card_statement_hash(a.frontmatter.kind, &a.statement_section);
+                    let bh = compute_card_statement_hash(b.frontmatter.kind, &b.statement_section);
+                    if ah != bh {
+                        let ud = render_unified_diff(
+                            &format!("{dt}/{dc}"),
+                            a.statement_section.trim(),
+                            b.statement_section.trim(),
+                            2_048,
+                        );
+                        diffs.push(format!(
+                            "linked Definition `{dt}/{dc}` ({}) changed:\n{ud}",
+                            b.frontmatter.title
+                        ));
+                    }
+                }
+                (None, Some(b)) => {
+                    diffs.push(format!(
+                        "linked Definition `{dt}/{dc}` ({}) added since baseline",
+                        b.frontmatter.title
+                    ));
+                }
+                (Some(a), None) => {
+                    diffs.push(format!(
+                        "linked Definition `{dt}/{dc}` ({}) removed since baseline",
+                        a.frontmatter.title
+                    ));
+                }
+                (None, None) => {}
+            },
+            (false, false) => {}
         }
     }
     diffs
+}
+
+fn collect_context_excerpts_from_git_oid(
+    root: &Path,
+    oid: &str,
+    ws: &Workspace,
+    seed_refs: &[String],
+    skip_self: Option<(&str, &str)>,
+) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::new();
+    for raw in seed_refs {
+        let (sid, ex_opt) = parse_source_ref(raw);
+        if let Some(ex) = ex_opt {
+            if skip_self.is_some_and(|(ss, se)| ss == sid && se == ex) {
+                continue;
+            }
+            if visited.insert((sid.to_string(), ex.to_string())) {
+                queue.push_back((sid.to_string(), ex.to_string()));
+            }
+        }
+    }
+    while let Some((sid, ex)) = queue.pop_front() {
+        let rel = format!("library/excerpts/{sid}/{ex}.md");
+        let doc_owned = git_show_file_bytes(root, oid, &rel)
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|raw| crate::library::parse_excerpt_doc(&raw).ok())
+            .or_else(|| {
+                ws.library
+                    .excerpts
+                    .get(&sid)
+                    .and_then(|m| m.get(&ex))
+                    .cloned()
+            });
+        let Some(doc) = doc_owned else {
+            continue;
+        };
+        let verbatim = doc.verbatim_body.trim();
+        if !verbatim.is_empty() {
+            out.push((
+                format!("{sid}#{ex}"),
+                doc.frontmatter.title.clone(),
+                verbatim.to_string(),
+            ));
+        }
+        for raw_ctx in &doc.frontmatter.context {
+            let (csid, cex) = resolve_excerpt_context_ref(&sid, raw_ctx);
+            if skip_self.is_some_and(|(ss, se)| ss == csid && se == cex) {
+                continue;
+            }
+            if visited.insert((csid.to_string(), cex.to_string())) {
+                queue.push_back((csid.to_string(), cex.to_string()));
+            }
+        }
+    }
+    out
 }
 
 fn collect_context_excerpts_for_fidelity(
@@ -3595,41 +3810,32 @@ fn collect_context_excerpts_for_fidelity(
     skip_self: Option<(&str, &str)>,
 ) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    if let Some((sid, ex)) = skip_self {
-        seen.insert((sid.to_string(), ex.to_string()));
-    }
-    let mut queue: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::new();
-    for raw in seed_refs {
-        let (sid, ex_opt) = parse_source_ref(raw);
-        if let Some(ex_slug) = ex_opt {
-            queue.push_back((sid.to_string(), ex_slug.to_string()));
-        }
-    }
-    while let Some((sid, ex_slug)) = queue.pop_front() {
+    let seeds: Vec<(String, String)> = seed_refs
+        .iter()
+        .filter_map(|raw| {
+            let (sid, ex_opt) = parse_source_ref(raw);
+            ex_opt.map(|ex_slug| (sid.to_string(), ex_slug.to_string()))
+        })
+        .collect();
+    for v in ws.library.walk_excerpt_bfs(seeds, skip_self) {
         if out.len() >= 12 {
             break;
         }
-        if !seen.insert((sid.clone(), ex_slug.clone())) {
-            continue;
-        }
-        let Some(ex_doc) = ws.library.excerpts.get(&sid).and_then(|m| m.get(&ex_slug)) else {
+        let Some(ex_doc) = ws
+            .library
+            .excerpts
+            .get(&v.source_id)
+            .and_then(|m| m.get(&v.excerpt_slug))
+        else {
             continue;
         };
         let verbatim = ex_doc.verbatim_body.trim();
         if !verbatim.is_empty() {
             out.push((
-                format!("{sid}#{ex_slug}"),
+                format!("{}#{}", v.source_id, v.excerpt_slug),
                 ex_doc.frontmatter.title.clone(),
                 verbatim.to_string(),
             ));
-        }
-        for ctx in &ex_doc.frontmatter.context {
-            let (csid, cex) = resolve_excerpt_context_ref(&sid, ctx);
-            let pair = (csid.to_string(), cex.to_string());
-            if !seen.contains(&pair) {
-                queue.push_back(pair);
-            }
         }
     }
     out
@@ -3722,7 +3928,34 @@ fn build_git_ref_baseline(
         })
         .collect();
 
-    let linked_def_deps = collect_linked_def_deps_workspace(ws, thread, &cur_doc.frontmatter.deps);
+    let mut linked_def_deps = Vec::new();
+    let mut seen_def_deps: BTreeSet<(String, String)> = BTreeSet::new();
+    for raw_dep in cur_doc
+        .frontmatter
+        .deps
+        .iter()
+        .chain(old_doc.frontmatter.deps.iter())
+    {
+        let (dt, dc) = parse_card_ref(thread, raw_dep);
+        if !seen_def_deps.insert((dt.to_string(), dc.to_string())) {
+            continue;
+        }
+        let dep_owned = ws.card(dt, dc).cloned().or_else(|| {
+            let rel = format!("threads/{dt}/cards/{dc}.md");
+            git_show_file_bytes(&ws.root, oid, &rel)
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|raw| parse_claim_file(&raw).ok())
+        });
+        if let Some(dep_doc) = dep_owned
+            && dep_doc.frontmatter.kind == CardKind::Definition
+        {
+            linked_def_deps.push((
+                format!("{dt}/{dc}"),
+                dep_doc.frontmatter.title,
+                dep_doc.statement_section.trim().to_string(),
+            ));
+        }
+    }
     let skip_self = cur_doc
         .frontmatter
         .audited_excerpt
@@ -3930,16 +4163,24 @@ fn build_git_pair_baseline(
         })
         .collect();
 
-    // Load linked Definition dep statements from committed `head_oid`
+    // Load linked Definition dep statements from committed `head_oid` (falling back to `base_oid`
+    // for unlinked definitions removed from the card)
     let mut linked_def_deps = Vec::new();
     let mut seen_deps: BTreeSet<(String, String)> = BTreeSet::new();
-    for raw_dep in &new_doc.frontmatter.deps {
+    for raw_dep in new_doc
+        .frontmatter
+        .deps
+        .iter()
+        .chain(old_doc.frontmatter.deps.iter())
+    {
         let (dt, dc) = parse_card_ref(thread, raw_dep);
         if !seen_deps.insert((dt.to_string(), dc.to_string())) {
             continue;
         }
         let rel = format!("threads/{dt}/cards/{dc}.md");
-        if let Some(bytes) = git_show_file_bytes(&ws.root, &head_oid, &rel)
+        let dep_bytes = git_show_file_bytes(&ws.root, &head_oid, &rel)
+            .or_else(|| git_show_file_bytes(&ws.root, &base_oid, &rel));
+        if let Some(bytes) = dep_bytes
             && let Ok(raw) = String::from_utf8(bytes)
             && let Ok(dep_doc) = parse_claim_file(&raw)
             && dep_doc.frontmatter.kind == CardKind::Definition
@@ -3960,8 +4201,13 @@ fn build_git_pair_baseline(
             let (s, e) = parse_source_ref(ae);
             e.map(|ex| (s, ex))
         });
-    let context_excerpts =
-        collect_context_excerpts_for_fidelity(ws, &new_doc.frontmatter.sources, skip_self);
+    let context_excerpts = collect_context_excerpts_from_git_oid(
+        &ws.root,
+        &head_oid,
+        ws,
+        &new_doc.frontmatter.sources,
+        skip_self,
+    );
 
     Ok(FidelityBaseline {
         thread: thread.to_string(),
@@ -4458,7 +4704,7 @@ pub async fn execute_fidelity_pass(
                 }
                 None => Duration::from_secs(QUOTE_RETRY_MAX_SECS),
             };
-            let prior: String = inv.text.chars().take(6000).collect();
+            let prior = truncate_head_and_tail(&inv.text, 2000, 6000);
             let repair_prompt = format!(
                 "Your previous statement-fidelity response failed validation: {parse_err}\n\
                  Re-emit ONLY the exact fenced `autocrank-fidelity` block below. Remember:\n\
@@ -4957,6 +5203,7 @@ mod tests {
             notes,
             unanchored_quote,
             invocation: inv,
+            ..
         } = rt
             .block_on(invoke_referee_with_retry(
                 &drv,
@@ -5030,6 +5277,9 @@ mod tests {
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         });
         ev.record_referee_pass(RefereeRecord {
             verdict: RefereeVerdict::Gap,
@@ -5043,6 +5293,9 @@ mod tests {
             recorded_at: Utc::now() + chrono::Duration::seconds(5),
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         });
         ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -5501,6 +5754,9 @@ mod tests {
             recorded_at: Utc::now() - chrono::Duration::seconds(5),
             check_file_hashes: snap_h1.check_file_hashes.clone(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         };
         let sum_h1 = rt
             .block_on(persist_referee_record(root, &snap_h1, rec_h1, None, true))
@@ -5819,6 +6075,7 @@ mod tests {
             notes: n1,
             unanchored_quote: u1,
             invocation: inv1,
+            ..
         } = rt
             .block_on(invoke_referee_with_retry_streaming(
                 &drv1,
@@ -5858,6 +6115,7 @@ mod tests {
             notes: n2,
             unanchored_quote: u2,
             invocation: inv2,
+            ..
         } = rt
             .block_on(invoke_referee_with_retry_streaming(
                 &drv2,
@@ -5931,6 +6189,7 @@ mod tests {
             notes: n4,
             unanchored_quote: u4,
             invocation: inv4,
+            ..
         } = rt
             .block_on(invoke_referee_with_retry_streaming(
                 &drv4,
@@ -6460,6 +6719,9 @@ mod tests {
                 recorded_at: Utc::now(),
                 check_file_hashes: BTreeMap::from([("lean1".into(), closure_h0)]),
                 unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
             },
             None,
             Some(st0.statement_hash.clone()),
@@ -6613,6 +6875,435 @@ mod tests {
         assert!(
             ref_prompt.contains("R. Hartshorne, Algebraic Geometry (1977)"),
             "blind Referee prompt must still include hashed citation:\n{ref_prompt}"
+        );
+    }
+
+    #[test]
+    fn blind_referee_prompt_reports_corrupt_excerpt_receipt_consistently() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "corrupt-ex", "t1", VerificationMode::Informal).unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.p1]\ncitation = \"Paper 1\"\nprovenance = \"external_ref\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/p1")).unwrap();
+        fs::write(
+            root.join("library/excerpts/p1/thm1.md"),
+            "+++\ntitle = \"Theorem 1\"\nstatus = \"verified\"\n+++\n\nEvery finite group has order $\\ge 1$.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".evidence/_excerpts/p1")).unwrap();
+        fs::write(
+            root.join(".evidence/_excerpts/p1/thm1.json"),
+            "{corrupt json",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Uses P1\"\nsources = [\"p1#thm1\"]\n+++\n\n## Statement\n\nFor every finite group $G$, $|G| \\ge 1$.\n\n## Proof\n\nThis follows directly from Theorem 1 of Paper 1, which states that every finite group has order at least one.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let ref_prompt = compose_prompt(&ws, "t1", Some("c1"), PromptRole::Referee).unwrap();
+        assert!(
+            ref_prompt.contains("status=corrupt_receipt"),
+            "blind referee prompt must label corrupt excerpt receipt as corrupt_receipt:\n{ref_prompt}"
+        );
+        assert!(
+            !ref_prompt.contains("status=verified"),
+            "blind referee prompt must never misreport corrupt excerpt receipt as verified:\n{ref_prompt}"
+        );
+        assert!(
+            ref_prompt.contains("[WARN:excerpt_receipt_invalid]"),
+            "blind referee prompt should align with precheck warning:\n{ref_prompt}"
+        );
+    }
+
+    #[test]
+    fn blind_referee_hides_unlinked_convs_and_prior_verdict_taints_and_fix_keeps_shared_convs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "conv-iso", "t1", VerificationMode::Informal).unwrap();
+        crate::workspace::create_thread(root, "t2", "T2", "Cross", VerificationMode::Informal)
+            .unwrap();
+
+        fs::write(
+            root.join("conventions.toml"),
+            concat!(
+                "[symbols.shared_unlinked]\nsymbol = \"U\"\ndefinition = \"Ambient unlinked shared\"\n",
+                "[symbols.shared_cross]\nsymbol = \"X\"\ndefinition = \"Used by cross-thread dep\"\n",
+                "[symbols.shared_excerpt]\nsymbol = \"E\"\ndefinition = \"Used by cited excerpt\"\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/conventions.toml"),
+            concat!(
+                "[symbols.local_linked]\nsymbol = \"L\"\ndefinition = \"Linked local conv\"\n",
+                "[symbols.local_unlinked]\nsymbol = \"Z\"\ndefinition = \"Unlinked local conv\"\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.p1]\ncitation = \"Paper 1\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/p1")).unwrap();
+        fs::write(
+            root.join("library/excerpts/p1/thm1.md"),
+            "+++\ntitle = \"Thm 1\"\nstatus = \"draft\"\nconventions = [\"shared_excerpt\"]\n+++\n\nFor all $E$, $E = E$.\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("threads/t2/cards/dep2.md"),
+            "+++\ntitle = \"Dep 2\"\nconventions = [\"shared_cross\"]\n+++\n\n## Statement\n$X > 0$.\n\n## Proof\nTrivial.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\nconventions = [\"local_linked\"]\ndeps = [\"t2/dep2\"]\nsources = [\"p1#thm1\"]\n+++\n\n## Statement\n$L + X + E > 0$.\n\n## Proof\nCombine $L$, $X$, and $E$.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c2.md"),
+            "+++\ntitle = \"Claim 2\"\n+++\n\n## Statement\n$1 = 1$.\n\n## Proof\nReflexivity.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let h1 = eval0.card("t1", "c1").unwrap().merkle_hash.clone();
+        let h2 = eval0.card("t1", "c2").unwrap().merkle_hash.clone();
+        // Seed HumanVerified + unwaived GAP on c1 (triggers OpenRefereeGap direct taint)
+        ws0.save_evidence(
+            "t1",
+            "c1",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    claim_hash: h1.clone(),
+                    verdict: RefereeVerdict::Gap,
+                    reviewer: "ref-old".into(),
+                    notes: "Prior gap.".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: BTreeMap::new(),
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: h1,
+                    note: "Signed off".into(),
+                    signed_at: Utc::now(),
+                    signed_by: None,
+                    had_override_warnings: vec![],
+                    waived_referee_gap_hash: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Seed HumanVerified + empty-note Abstain on c2 (triggers AbstainSignoffNoteRequired direct taint)
+        ws0.save_evidence(
+            "t1",
+            "c2",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    claim_hash: h2.clone(),
+                    verdict: RefereeVerdict::Abstain,
+                    reviewer: "ref-old".into(),
+                    notes: "Abstained.".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: BTreeMap::new(),
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: h2,
+                    note: String::new(),
+                    signed_at: Utc::now(),
+                    signed_by: None,
+                    had_override_warnings: vec![],
+                    waived_referee_gap_hash: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+
+        // 1. Blind referee on c1: only hashed conventions, no prior-gap leak, explicit no-tool rule
+        let rp1 = compose_prompt(&ws, "t1", Some("c1"), PromptRole::Referee).unwrap();
+        assert!(rp1.contains("local_linked"));
+        assert!(
+            rp1.contains("shared_cross"),
+            "cross-thread shared convention must appear:\n{rp1}"
+        );
+        assert!(
+            rp1.contains("shared_excerpt"),
+            "excerpt shared convention must appear:\n{rp1}"
+        );
+        assert!(
+            !rp1.contains("local_unlinked"),
+            "unlinked thread convention must NOT leak into blind referee:\n{rp1}"
+        );
+        assert!(
+            !rp1.contains("shared_unlinked"),
+            "unlinked shared convention must NOT leak into blind referee:\n{rp1}"
+        );
+        assert!(
+            !rp1.contains("open referee gap"),
+            "prior referee gap taint must NOT leak into blind referee active flags:\n{rp1}"
+        );
+        assert!(rp1.contains("Do NOT call external tools, read workspace files"));
+
+        // 2. Blind referee on c2 (empty conventions = []): zero unlinked conventions, no abstain leak
+        let rp2 = compose_prompt(&ws, "t1", Some("c2"), PromptRole::Referee).unwrap();
+        assert!(!rp2.contains("local_linked"));
+        assert!(!rp2.contains("local_unlinked"));
+        assert!(!rp2.contains("shared_unlinked"));
+        assert!(
+            !rp2.contains("referee abstained"),
+            "prior referee abstain taint must NOT leak into blind referee active flags:\n{rp2}"
+        );
+
+        // 3. Fix and Context on c1: preserve shared conventions needed by cross-thread dep and excerpt
+        for role in [PromptRole::Fix, PromptRole::Context] {
+            let p = compose_prompt(&ws, "t1", Some("c1"), role).unwrap();
+            assert!(p.contains("local_linked"));
+            assert!(
+                p.contains("shared_cross"),
+                "{role:?} prompt must include cross-thread shared convention:\n{p}"
+            );
+            assert!(
+                p.contains("shared_excerpt"),
+                "{role:?} prompt must include excerpt shared convention:\n{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_check_hash_no_clobber_tail_truncation_quote_hardening_and_fidelity_def_links() {
+        // 1. truncate_head_and_tail preserves both head and tail markers on >8,000-char outputs
+        let big = format!("HEAD_MARKER {} TAIL_MARKER", "x".repeat(9_500));
+        let trunc = truncate_head_and_tail(&big, 2000, 6000);
+        assert!(trunc.starts_with("HEAD_MARKER"));
+        assert!(trunc.ends_with("TAIL_MARKER"));
+        assert!(trunc.contains("[middle omitted]"));
+
+        // 2. quote_matches_anchor & verify_anchored_quotes hardening
+        let mut corpus = AuditCorpus::default();
+        corpus.push_line("P", "}");
+        corpus.push_line(
+            "P",
+            "This long sentence explains the core induction step cleanly.",
+        );
+        assert!(
+            !quote_matches_anchor(&corpus, "P", 1, 2, "}"),
+            "1-char delimiter in range [P:1-2] must not satisfy quote requirement when line 2 is long"
+        );
+        assert!(
+            !quote_matches_anchor(&corpus, "P", 1, 1, "T"),
+            "1-char line [P:1] must not expand +/-2 window to match adjacent line characters"
+        );
+        let summary_only_gap = parse_referee_output_detailed(
+            "```autocrank-verdict\nVERDICT: GAP\nPROOF_AUDIT: PASS\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Handwavy gap.\n```\n",
+        )
+        .unwrap();
+        assert!(!summary_only_gap.has_failed_subcheck);
+        assert!(
+            !verify_anchored_quotes(&summary_only_gap, &corpus),
+            "summary-only explicit GAP without failed sub-check must require anchored quotes"
+        );
+        let subcheck_demotion = parse_referee_output_detailed(
+            "```autocrank-verdict\nVERDICT: PASS\nCHECK_AUDIT: FAIL\nCRITICAL_ERRORS: none\nGAPS: none\nSUMMARY: Weak check.\n```\n",
+        )
+        .unwrap();
+        assert!(subcheck_demotion.has_failed_subcheck);
+        assert!(
+            verify_anchored_quotes(&subcheck_demotion, &corpus),
+            "sub-check failure demotion remains exempt when CRITICAL_ERRORS and GAPS are empty"
+        );
+
+        // 3. Stale in-flight referee pass on (H1, F1) must NOT clobber newer (H1, F2) pass
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "StaleCheckRace", "t1", VerificationMode::Informal).unwrap();
+        fs::write(
+            root.join("threads/t1/checks/c1.sh"),
+            "#!/bin/sh\n# v1\nexit 0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Race Card\"\n\n[[checks]]\nid = \"c1\"\nkind = \"falsification\"\nrunner = \"sh\"\npath = \"checks/c1.sh\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        let ws1 = Workspace::load(root).unwrap();
+        let (snap_f1, _) = snapshot_target(&ws1, "t1", "c1").unwrap();
+
+        // Check script edited to v2 (same Merkle hash H1, new check hash F2)
+        fs::write(
+            root.join("threads/t1/checks/c1.sh"),
+            "#!/bin/sh\n# v2\nexit 0\n",
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let (snap_f2, _) = snapshot_target(&ws2, "t1", "c1").unwrap();
+        assert_eq!(snap_f1.claim_hash, snap_f2.claim_hash);
+        assert_ne!(snap_f1.check_file_hashes, snap_f2.check_file_hashes);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rec_f2 = RefereeRecord {
+            claim_hash: snap_f2.claim_hash.clone(),
+            verdict: RefereeVerdict::Pass,
+            reviewer: "ref-fast".into(),
+            notes: "Pass on F2.".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: snap_f2.check_file_hashes.clone(),
+            driver: None,
+            model: None,
+            model_family: None,
+            effort: None,
+            unanchored_quote: false,
+            proof_audit: Some(SubcheckStatus::Pass),
+            check_audit: Some(SubcheckStatus::Pass),
+            excerpt_coverage: Some(SubcheckStatus::Na),
+        };
+        let sum_f2 = rt
+            .block_on(persist_referee_record(root, &snap_f2, rec_f2, None, true))
+            .unwrap();
+        assert!(!sum_f2.skipped_clobber);
+
+        let rec_f1 = RefereeRecord {
+            claim_hash: snap_f1.claim_hash.clone(),
+            verdict: RefereeVerdict::Gap,
+            reviewer: "ref-slow".into(),
+            notes: "Stale gap on F1.".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: snap_f1.check_file_hashes.clone(),
+            driver: None,
+            model: None,
+            model_family: None,
+            effort: None,
+            unanchored_quote: false,
+            proof_audit: Some(SubcheckStatus::Pass),
+            check_audit: Some(SubcheckStatus::Fail),
+            excerpt_coverage: Some(SubcheckStatus::Na),
+        };
+        let sum_f1 = rt
+            .block_on(persist_referee_record(root, &snap_f1, rec_f1, None, true))
+            .unwrap();
+        assert!(
+            sum_f1.changed_during_run,
+            "check_file_hashes change must set changed_during_run"
+        );
+        assert!(
+            sum_f1.skipped_clobber,
+            "stale (H1, F1) pass must NOT clobber newer (H1, F2) receipt"
+        );
+        let ev_after = Workspace::load(root).unwrap().load_evidence("t1", "c1");
+        assert_eq!(
+            ev_after.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Pass
+        );
+        assert_eq!(
+            ev_after.referee.as_ref().unwrap().check_file_hashes,
+            snap_f2.check_file_hashes
+        );
+        assert_eq!(ev_after.referee_history.len(), 2);
+
+        // 4. Fidelity detects unmodified Definition link addition + reads branch-only GitPair excerpts
+        let gdir = tempdir().unwrap();
+        let groot = gdir.path();
+        init_workspace(groot, "FidelityDefGit", "t1", VerificationMode::Informal).unwrap();
+        fs::write(
+            groot.join("threads/t1/cards/def-a.md"),
+            "+++\ntitle = \"Def A\"\nkind = \"definition\"\n+++\n\n## Definition\nLet $X$ be compact.\n",
+        )
+        .unwrap();
+        fs::write(
+            groot.join("threads/t1/cards/claim1.md"),
+            "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\nEvery $X$ is bounded.\n\n## Proof\nProof.\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(groot)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "T"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_oid = resolve_git_commit_oid(groot, "HEAD").unwrap();
+
+        git(&["checkout", "-q", "-b", "branch-test"]);
+        fs::create_dir_all(groot.join("library/excerpts/p1")).unwrap();
+        fs::write(
+            groot.join("library/excerpts/p1/branch-ex.md"),
+            "+++\ntitle = \"Branch Excerpt\"\nstatus = \"draft\"\n+++\n\nBranch-only theorem body.\n",
+        )
+        .unwrap();
+        fs::write(
+            groot.join("threads/t1/cards/claim1.md"),
+            "+++\ntitle = \"Claim 1\"\ndeps = [\"def-a\"]\nsources = [\"p1#branch-ex\"]\n+++\n\n## Statement\nEvery $X$ is bounded.\n\n## Proof\nProof.\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "link def-a and branch-only excerpt"]);
+        let head_oid = resolve_git_commit_oid(groot, "HEAD").unwrap();
+
+        // Switch back to main so `p1#branch-ex` is absent from the live working tree!
+        git(&["checkout", "-q", "-"]);
+        assert!(!groot.join("library/excerpts/p1/branch-ex.md").exists());
+
+        let ws_main = Workspace::load(groot).unwrap();
+        let baseline = build_git_pair_baseline(
+            &ws_main,
+            "t1",
+            "claim1",
+            &base_oid,
+            &head_oid,
+            "branch-test",
+        )
+        .unwrap();
+        assert!(
+            baseline
+                .dep_def_diffs
+                .iter()
+                .any(|d| d.contains("t1/def-a") && d.contains("added to card")),
+            "linking an unmodified Definition must emit dep_def_diffs: {:?}",
+            baseline.dep_def_diffs
+        );
+        assert!(
+            baseline
+                .context_excerpts
+                .iter()
+                .any(|(r, _, body)| r == "p1#branch-ex" && body.contains("Branch-only theorem")),
+            "GitPair baseline must load branch-only excerpts from head_oid: {:?}",
+            baseline.context_excerpts
         );
     }
 }

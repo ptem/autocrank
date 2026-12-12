@@ -318,7 +318,9 @@ fn resolve_wikilink_html(raw_inner: &str, ws: &Workspace, active_thread: &str) -
             let text = custom_label.unwrap_or(ex_doc.frontmatter.title.as_str());
             let tip = format!(
                 "{sid}#{ex_slug} ({}) — {}",
-                ex_doc.frontmatter.status.label(),
+                ws.library
+                    .effective_excerpt_status(sid, ex_slug)
+                    .short_label(),
                 ex_doc.frontmatter.title
             );
             return Some(format!(

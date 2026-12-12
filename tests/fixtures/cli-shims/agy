@@ -81,7 +81,7 @@ while [ $# -gt 0 ]; do
       IS_DEV=1
       shift
       ;;
-    --disable-slash-commands)
+    --disable-slash-commands|--sandbox)
       shift
       ;;
     --mode|--agent|--project|--add-dir|--settings|--json-schema)

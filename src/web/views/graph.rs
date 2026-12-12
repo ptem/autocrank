@@ -40,16 +40,14 @@ fn render_excerpt_signoff_row(
     if let Some(ex) = ex_opt
         && let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex))
     {
-        let is_verified = ws.library.is_excerpt_verified(sid, ex);
-        let is_stale_rec = ws.library.is_excerpt_receipt_stale(sid, ex);
-        let bcls = if is_verified { "success" } else { "warning" };
-        let status_lbl = if is_stale_rec {
-            "modified"
-        } else if is_verified {
-            "verified"
-        } else {
-            ex_doc.frontmatter.status.label()
+        let eff_status = ws.library.effective_excerpt_status(sid, ex);
+        let is_verified = eff_status.is_verified();
+        let bcls = match eff_status {
+            crate::library::EffectiveExcerptStatus::Verified => "success",
+            crate::library::EffectiveExcerptStatus::UnreadableReceipt => "error",
+            _ => "warning",
         };
+        let status_lbl = eff_status.short_label();
         let pages = ex_doc
             .frontmatter
             .display_locator()
@@ -662,7 +660,16 @@ pub fn render_card_preview_drawer(
                 te.category,
                 TaintCategory::Structural | TaintCategory::SuspectSource
             );
-            if te.message != "statement lock broken" {
+            let already_summarized = te.kind == crate::model::TaintKind::StatementLockBroken
+                || (te.kind == crate::model::TaintKind::DependencyCycle
+                    && st.state == crate::model::EpistemicState::Cycle)
+                || (te.kind == crate::model::TaintKind::FormalCheckModified
+                    && st.check_modified_since_referee)
+                || (te.kind == crate::model::TaintKind::OpenRefereeGap
+                    && st.state == crate::model::EpistemicState::RefereeGap)
+                || (te.kind == crate::model::TaintKind::AbstainSignoffNoteRequired
+                    && st.state == crate::model::EpistemicState::RefereeAbstain);
+            if !already_summarized {
                 blockers.push((is_err, te.message.clone()));
             }
         }
@@ -874,43 +881,48 @@ pub fn render_excerpt_preview_drawer(
     let mut ctx_html = String::new();
     if ex_doc.frontmatter.suspect {
         ctx_html.push_str(r#"<div class="ctx-line err" style="margin-bottom:8px">Flagged suspect — downstream frontier paused until human review.</div>"#);
-    } else if ws
-        .library
-        .has_invalid_excerpt_receipt(source_id, excerpt_slug)
-    {
-        ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Verification receipt is unreadable — re-verify against source.</div>"#);
-    } else if ws.library.is_excerpt_receipt_stale(source_id, excerpt_slug) {
-        ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Modified after PDF verification — re-verify against PDF.</div>"#);
-    } else if ws
-        .library
-        .has_missing_excerpt_receipt(source_id, excerpt_slug)
-    {
-        ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Marked verified without a receipt in .evidence/_excerpts/ — re-verify in Library or run autocrank migrate-hashes interactively.</div>"#);
-    } else if ws.library.is_excerpt_verified(source_id, excerpt_slug)
-        && let Some(rec) = ws
-            .library
-            .excerpt_receipts
-            .get(source_id)
-            .and_then(|m| m.get(excerpt_slug))
-    {
-        let date_s = rec.verified_at.format("%Y-%m-%d").to_string();
-        let line = match rec.method {
-            crate::model::ExcerptVerifyMethod::HumanVerified => {
-                let by_html = rec
-                    .signed_by
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| format!(" by {}", escape_html(s.trim())))
-                    .unwrap_or_default();
-                format!("Verified (human){by_html} &middot; {date_s}")
+    } else {
+        match ws.library.effective_excerpt_status(source_id, excerpt_slug) {
+            crate::library::EffectiveExcerptStatus::UnreadableReceipt => {
+                ctx_html.push_str(r#"<div class="ctx-line err" style="margin-bottom:8px">Verification receipt is unreadable — re-verify against source.</div>"#);
             }
-            crate::model::ExcerptVerifyMethod::OpenedTexExact => {
-                format!("Verified (opened TeX exact) &middot; {date_s}")
+            crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => {
+                ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Modified after PDF verification — re-verify against PDF.</div>"#);
             }
-        };
-        ctx_html.push_str(&format!(
-            r#"<div class="small muted" style="margin-bottom:8px">{line}</div>"#
-        ));
+            crate::library::EffectiveExcerptStatus::MissingReceipt => {
+                ctx_html.push_str(r#"<div class="ctx-line" style="margin-bottom:8px">Marked verified without a receipt in .evidence/_excerpts/ — re-verify in Library or run autocrank migrate-hashes interactively.</div>"#);
+            }
+            crate::library::EffectiveExcerptStatus::Verified => {
+                if let Some(rec) = ws
+                    .library
+                    .excerpt_receipts
+                    .get(source_id)
+                    .and_then(|m| m.get(excerpt_slug))
+                {
+                    let date_s = rec.verified_at.format("%Y-%m-%d").to_string();
+                    let line = match rec.method {
+                        crate::model::ExcerptVerifyMethod::HumanVerified => {
+                            let by_html = rec
+                                .signed_by
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| format!(" by {}", escape_html(s.trim())))
+                                .unwrap_or_default();
+                            format!("Verified (human){by_html} &middot; {date_s}")
+                        }
+                        crate::model::ExcerptVerifyMethod::OpenedTexExact => {
+                            format!("Verified (opened TeX exact) &middot; {date_s}")
+                        }
+                    };
+                    ctx_html.push_str(&format!(
+                        r#"<div class="small muted" style="margin-bottom:8px">{line}</div>"#
+                    ));
+                }
+            }
+            crate::library::EffectiveExcerptStatus::Draft
+            | crate::library::EffectiveExcerptStatus::OcrUnverified
+            | crate::library::EffectiveExcerptStatus::Missing => {}
+        }
     }
 
     // Used by cards

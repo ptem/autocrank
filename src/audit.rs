@@ -1,5 +1,5 @@
 use crate::drivers::{DriversFile, resolve_record_model_family};
-use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
+use crate::library::{EffectiveExcerptStatus, parse_source_ref};
 use crate::merge::scan_workspace_conflict_markers;
 use crate::merkle::{
     CardKey, WorkspaceEvaluation, build_reverse_adjacency, collect_downstream_cards,
@@ -90,16 +90,25 @@ pub fn summarize_card_referee_audit(
     let mut current_pass_count = 0usize;
     let mut families: BTreeSet<String> = BTreeSet::new();
     if governing_pass {
-        for p in &current_passes {
-            if p.is_precheck()
-                || p.verdict != RefereeVerdict::Pass
-                || !st.matches_receipt_hash(&p.claim_hash)
-            {
+        let matching_passes: Vec<&RefereeRecord> = current_passes
+            .iter()
+            .copied()
+            .filter(|p| {
+                !p.is_precheck()
+                    && p.verdict == RefereeVerdict::Pass
+                    && st.matches_receipt_hash(&p.claim_hash)
+            })
+            .collect();
+        let any_pass_has_check_hashes = matching_passes
+            .iter()
+            .any(|p| !p.check_file_hashes.is_empty());
+        for p in matching_passes {
+            if !p.check_file_hashes.is_empty() && &p.check_file_hashes != cur_check_hashes {
                 continue;
             }
-            if !cur_check_hashes.is_empty()
-                && !p.check_file_hashes.is_empty()
-                && &p.check_file_hashes != cur_check_hashes
+            if p.check_file_hashes.is_empty()
+                && !cur_check_hashes.is_empty()
+                && any_pass_has_check_hashes
             {
                 continue;
             }
@@ -689,134 +698,183 @@ fn short_h(h: &str) -> &str {
 
 type RevEventKey = (String, String, String, Option<String>, Option<String>);
 
+fn md_inline_cell(s: &str, escape_pipe: bool) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if escape_pipe {
+        collapsed.replace('|', "\\|")
+    } else {
+        collapsed
+    }
+}
+
 fn collect_statement_revisions(st: &DerivedClaimState, ev: &EvidenceFile) -> Vec<String> {
     let mut transitions = Vec::new();
     let mut seen_events: BTreeSet<RevEventKey> = BTreeSet::new();
 
-    // 1. Explicit statement_history entries (ignoring pure initial Lock with from == None,
-    //    and omitting clean unchanged-hash H -> H fidelity=equivalent observations).
     let mut sh_entries = ev.statement_history.clone();
     sort_and_dedup_statement_history(&mut sh_entries);
-    let mut last_hash: Option<String> = None;
-    for entry in &sh_entries {
-        if entry.action == StatementAction::Lock && entry.from_statement_hash.is_none() {
-            last_hash = Some(entry.to_statement_hash.clone());
-            continue;
-        }
-        let from_s = entry
-            .from_statement_hash
-            .as_deref()
-            .map(short_h)
-            .unwrap_or("none");
-        let to_s = short_h(&entry.to_statement_hash);
-        if entry.action == StatementAction::FidelityCheck
-            && entry.from_statement_hash.as_deref() == Some(entry.to_statement_hash.as_str())
-            && entry
-                .fidelity
-                .as_deref()
-                .is_some_and(|f| f.trim().eq_ignore_ascii_case("equivalent"))
-        {
-            continue;
-        }
-        let action_s = match entry.action {
-            StatementAction::Lock => "lock",
-            StatementAction::Relock => "relock",
-            StatementAction::Unlock => "unlock",
-            StatementAction::AcceptedRevision => "accepted_revision",
-            StatementAction::FidelityCheck => "fidelity_check",
-        };
-        let key = if entry.action == StatementAction::FidelityCheck {
-            (
-                from_s.to_string(),
-                to_s.to_string(),
-                action_s.to_string(),
-                entry.git_sha.as_deref().map(|s| short_h(s).to_string()),
-                entry
-                    .fidelity
-                    .as_deref()
-                    .map(|f| f.trim().to_ascii_lowercase()),
-            )
-        } else {
-            (
-                from_s.to_string(),
-                to_s.to_string(),
-                action_s.to_string(),
-                None,
-                None,
-            )
-        };
-        if seen_events.insert(key) {
-            let mut line = format!("{from_s} -> {to_s} ({action_s}");
-            if let Some(ref fid) = entry.fidelity
-                && !fid.trim().is_empty()
-            {
-                line.push_str(&format!(", fidelity={}", fid.trim()));
-            }
-            if let Some(ref sha) = entry.git_sha {
-                line.push_str(&format!(", git {}", short_h(sha)));
-            }
-            line.push(')');
-            if let Some(ref rsn) = entry.reason
-                && !rsn.trim().is_empty()
-            {
-                line.push_str(&format!(": {}", rsn.trim()));
-            }
-            transitions.push(line);
-        }
-        // Only canonical state transitions advance `last_hash`; observational FidelityCheck
-        // entries must not mask unrecorded statement drift in Step 3.
-        if entry.action != StatementAction::FidelityCheck {
-            last_hash = Some(entry.to_statement_hash.clone());
-        }
+
+    enum TimelineEvent<'a> {
+        Statement(&'a crate::model::StatementHistoryEntry),
+        Referee(&'a crate::model::RefereeHistoryEntry),
     }
 
-    // 2. Distinct statement_hash transitions observed across referee_history (skipping legacy None).
-    let mut prev_ref_sh: Option<String> = None;
-    for h in ev.effective_referee_history() {
-        let Some(ref cur_sh) = h.statement_hash else {
-            continue;
-        };
-        if let Some(ref prev) = prev_ref_sh
-            && prev != cur_sh
-        {
-            let from_s = short_h(prev);
-            let to_s = short_h(cur_sh);
-            let already_recorded = seen_events
-                .iter()
-                .any(|(f, t, a, _, _)| f == from_s && t == to_s && a != "fidelity_check");
-            if !already_recorded
-                && seen_events.insert((
-                    from_s.to_string(),
-                    to_s.to_string(),
-                    "referee_observed".to_string(),
-                    None,
-                    None,
-                ))
-            {
-                let mut line = format!("{from_s} -> {to_s} (observed across referee passes");
-                if let Some(ref sha) = h.git_sha {
-                    line.push_str(&format!(", git {}", short_h(sha)));
+    let ref_hist = ev.effective_referee_history();
+    let mut timeline: Vec<(chrono::DateTime<chrono::Utc>, u8, usize, TimelineEvent<'_>)> =
+        Vec::new();
+    for (idx, entry) in sh_entries.iter().enumerate() {
+        timeline.push((entry.recorded_at, 0, idx, TimelineEvent::Statement(entry)));
+    }
+    for (idx, h) in ref_hist.iter().enumerate() {
+        if h.statement_hash.is_some() {
+            timeline.push((h.recorded_at, 1, idx, TimelineEvent::Referee(h)));
+        }
+    }
+    // Sort chronologically; on equal timestamps process explicit statement_history first.
+    timeline.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut latest_hash: Option<String> = None;
+    for (_, _, _, ev_item) in timeline {
+        match ev_item {
+            TimelineEvent::Statement(entry) => {
+                if entry.action == StatementAction::Lock && entry.from_statement_hash.is_none() {
+                    if let Some(ref prev) = latest_hash
+                        && prev != &entry.to_statement_hash
+                    {
+                        let from_s = short_h(prev);
+                        let to_s = short_h(&entry.to_statement_hash);
+                        let key = (
+                            from_s.to_string(),
+                            to_s.to_string(),
+                            "lock".to_string(),
+                            None,
+                            None,
+                        );
+                        if seen_events.insert(key) {
+                            let mut line = format!("{from_s} -> {to_s} (lock");
+                            if let Some(ref sha) = entry.git_sha {
+                                line.push_str(&format!(", git {}", short_h(sha)));
+                            }
+                            line.push(')');
+                            transitions.push(line);
+                        }
+                    }
+                    latest_hash = Some(entry.to_statement_hash.clone());
+                    continue;
                 }
-                line.push(')');
-                transitions.push(line);
+                let from_s = entry
+                    .from_statement_hash
+                    .as_deref()
+                    .map(short_h)
+                    .unwrap_or("none");
+                let to_s = short_h(&entry.to_statement_hash);
+                if entry.action == StatementAction::FidelityCheck
+                    && entry.from_statement_hash.as_deref()
+                        == Some(entry.to_statement_hash.as_str())
+                    && entry
+                        .fidelity
+                        .as_deref()
+                        .is_some_and(|f| f.trim().eq_ignore_ascii_case("equivalent"))
+                {
+                    continue;
+                }
+                let action_s = match entry.action {
+                    StatementAction::Lock => "lock",
+                    StatementAction::Relock => "relock",
+                    StatementAction::Unlock => "unlock",
+                    StatementAction::AcceptedRevision => "accepted_revision",
+                    StatementAction::FidelityCheck => "fidelity_check",
+                };
+                let key = if entry.action == StatementAction::FidelityCheck {
+                    (
+                        from_s.to_string(),
+                        to_s.to_string(),
+                        action_s.to_string(),
+                        entry.git_sha.as_deref().map(|s| short_h(s).to_string()),
+                        entry
+                            .fidelity
+                            .as_deref()
+                            .map(|f| f.trim().to_ascii_lowercase()),
+                    )
+                } else {
+                    (
+                        from_s.to_string(),
+                        to_s.to_string(),
+                        action_s.to_string(),
+                        None,
+                        None,
+                    )
+                };
+                if seen_events.insert(key) {
+                    let mut line = format!("{from_s} -> {to_s} ({action_s}");
+                    if let Some(ref fid) = entry.fidelity
+                        && !fid.trim().is_empty()
+                    {
+                        line.push_str(&format!(", fidelity={}", fid.trim()));
+                    }
+                    if let Some(ref sha) = entry.git_sha {
+                        line.push_str(&format!(", git {}", short_h(sha)));
+                    }
+                    line.push(')');
+                    if let Some(ref rsn) = entry.reason
+                        && !rsn.trim().is_empty()
+                    {
+                        line.push_str(&format!(": {}", md_inline_cell(rsn, false)));
+                    }
+                    transitions.push(line);
+                }
+                // Only canonical state transitions advance `latest_hash`; observational
+                // FidelityCheck entries must not mask unrecorded statement drift in Step 3.
+                if entry.action != StatementAction::FidelityCheck {
+                    latest_hash = Some(entry.to_statement_hash.clone());
+                }
+            }
+            TimelineEvent::Referee(h) => {
+                let Some(ref cur_sh) = h.statement_hash else {
+                    continue;
+                };
+                if let Some(ref prev) = latest_hash
+                    && prev != cur_sh
+                {
+                    let from_s = short_h(prev);
+                    let to_s = short_h(cur_sh);
+                    let already_recorded = seen_events
+                        .iter()
+                        .any(|(f, t, a, _, _)| f == from_s && t == to_s && a != "fidelity_check");
+                    if !already_recorded
+                        && seen_events.insert((
+                            from_s.to_string(),
+                            to_s.to_string(),
+                            "referee_observed".to_string(),
+                            None,
+                            None,
+                        ))
+                    {
+                        let mut line =
+                            format!("{from_s} -> {to_s} (observed across referee passes");
+                        if let Some(ref sha) = h.git_sha {
+                            line.push_str(&format!(", git {}", short_h(sha)));
+                        }
+                        line.push(')');
+                        transitions.push(line);
+                    }
+                }
+                latest_hash = Some(cur_sh.clone());
             }
         }
-        prev_ref_sh = Some(cur_sh.clone());
     }
 
-    // 3. Current statement hash differs from the latest recorded statement hash (in either history).
-    let latest_recorded = prev_ref_sh.or(last_hash);
-    if let Some(prev) = latest_recorded
+    // 3. Current statement hash differs from the latest recorded statement hash.
+    if let Some(prev) = latest_hash
         && prev != st.statement_hash
     {
         let from_s = short_h(&prev);
         let to_s = short_h(&st.statement_hash);
-        let already_recorded = seen_events
-            .iter()
-            .any(|(f, t, a, _, _)| f == from_s && t == to_s && a != "fidelity_check");
-        if !already_recorded {
-            transitions.push(format!("{from_s} -> {to_s} (current working statement)"));
-        }
+        transitions.push(format!("{from_s} -> {to_s} (current working statement)"));
     }
 
     transitions
@@ -869,6 +927,7 @@ fn compute_math_merkle_root(
                 .then_with(|| a.kind.label().cmp(b.kind.label()))
                 .then_with(|| a.runner.cmp(&b.runner))
                 .then_with(|| a.target.cmp(&b.target))
+                .then_with(|| a.module.cmp(&b.module))
                 .then_with(|| a.fresh_checker.cmp(&b.fresh_checker))
         });
         for spec in checks {
@@ -877,9 +936,14 @@ fn compute_math_merkle_root(
             }
             let sha = crate::lean::compute_check_file_hash(&ws.root, &td.dir, spec)
                 .unwrap_or_else(|| "MISSING".to_string());
+            let mod_part = spec
+                .module
+                .as_deref()
+                .map(|m| format!("|MOD:{m}"))
+                .unwrap_or_default();
             h.update(
                 format!(
-                    "CHK:{}|KIND:{}|PATH:{}|RUNNER:{}|TARGET:{}|FRESH:{}|SHA:{sha}\n",
+                    "CHK:{}|KIND:{}|PATH:{}|RUNNER:{}|TARGET:{}|FRESH:{}{mod_part}|SHA:{sha}\n",
                     spec.id,
                     spec.kind.label(),
                     spec.path,
@@ -980,6 +1044,13 @@ pub fn build_audit_report(
             if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, pf_phys) {
                 cone_paths.insert(rel);
             }
+            if let Ok(resolved) = crate::proof_file::resolve_proof_file(&td.dir, pf) {
+                for inc in &resolved.included_paths {
+                    if let Some(rel) = crate::workspace::repo_rel_for_abs_path(&ws.root, inc) {
+                        cone_paths.insert(rel);
+                    }
+                }
+            }
         }
         if let Some(ref lf) = doc.frontmatter.lean_file {
             if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, lf) {
@@ -1023,37 +1094,30 @@ pub fn build_audit_report(
         }
         // Track transitive excerpt files and cited source transcripts in cone_paths for accurate
         // thread-cone git dirty and conflict-marker checks.
-        let mut ex_q: VecDeque<(String, String)> = VecDeque::new();
-        let mut seen_ex: BTreeSet<(String, String)> = BTreeSet::new();
         let mut cited_sids: BTreeSet<String> = BTreeSet::new();
-        if let Some(ref ae) = doc.frontmatter.audited_excerpt {
+        let skip_ae = doc.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
             let (ae_sid, ae_ex) = parse_source_ref(ae);
             cited_sids.insert(ae_sid.to_string());
-            if let Some(ae_slug) = ae_ex {
-                seen_ex.insert((ae_sid.to_string(), ae_slug.to_string()));
-            }
-        }
+            ae_ex.map(|ae_slug| (ae_sid, ae_slug))
+        });
+        let mut direct_seeds: Vec<(String, String)> = Vec::new();
         for raw_src in &doc.frontmatter.sources {
             let (sid, ex_opt) = parse_source_ref(raw_src);
             cited_sids.insert(sid.to_string());
-            if let Some(ex_slug) = ex_opt
-                && seen_ex.insert((sid.to_string(), ex_slug.to_string()))
-            {
-                ex_q.push_back((sid.to_string(), ex_slug.to_string()));
+            if let Some(ex_slug) = ex_opt {
+                direct_seeds.push((sid.to_string(), ex_slug.to_string()));
             }
         }
-        while let Some((sid, slug)) = ex_q.pop_front() {
-            cited_sids.insert(sid.clone());
-            cone_paths.insert(format!("library/excerpts/{sid}/{slug}.md"));
-            cone_paths.insert(format!(".evidence/_excerpts/{sid}/{slug}.json"));
-            if let Some(ex) = ws.library.excerpts.get(&sid).and_then(|m| m.get(&slug)) {
-                for raw_ctx in &ex.frontmatter.context {
-                    let (csid, cex) = resolve_excerpt_context_ref(&sid, raw_ctx);
-                    if seen_ex.insert((csid.to_string(), cex.to_string())) {
-                        ex_q.push_back((csid.to_string(), cex.to_string()));
-                    }
-                }
-            }
+        for v in ws.library.walk_excerpt_bfs(direct_seeds, skip_ae) {
+            cited_sids.insert(v.source_id.clone());
+            cone_paths.insert(format!(
+                "library/excerpts/{}/{}.md",
+                v.source_id, v.excerpt_slug
+            ));
+            cone_paths.insert(format!(
+                ".evidence/_excerpts/{}/{}.json",
+                v.source_id, v.excerpt_slug
+            ));
         }
         for sid in cited_sids {
             let default_rel = format!("transcripts/{sid}.md");
@@ -1119,15 +1183,17 @@ pub fn build_audit_report(
         let doc = &td.claims[&key.card];
         let st = &eval.threads[&key.thread].states[&key.card];
 
-        for raw_dep in &doc.frontmatter.deps {
-            let (dt, dc) = parse_card_ref(&key.thread, raw_dep);
-            if let Some(dep_doc) = ws.card(dt, dc)
-                && dep_doc.frontmatter.lifecycle != Lifecycle::Active
-            {
-                integrity_set.insert(format!(
-                    "Active card `{key}` depends on {} card `{dt}/{dc}`",
-                    dep_doc.frontmatter.lifecycle
-                ));
+        if doc.frontmatter.kind != CardKind::DeadEnd {
+            for raw_dep in &doc.frontmatter.deps {
+                let (dt, dc) = parse_card_ref(&key.thread, raw_dep);
+                if let Some(dep_doc) = ws.card(dt, dc)
+                    && dep_doc.frontmatter.lifecycle != Lifecycle::Active
+                {
+                    integrity_set.insert(format!(
+                        "Active card `{key}` depends on {} card `{dt}/{dc}`",
+                        dep_doc.frontmatter.lifecycle
+                    ));
+                }
             }
         }
 
@@ -1211,6 +1277,37 @@ pub fn build_audit_report(
         }
     }
 
+    // Surface upstream cross-thread diagnostics and modified check scripts that live outside
+    // `in_scope_active` (in `cone_cards \ in_scope_active`) so `audit <downstream> --strict`
+    // cannot pass when an upstream premise has structural diagnostics or unreviewed check edits.
+    for key in cone_cards.difference(&in_scope_active) {
+        let Some(td) = ws.threads.get(&key.thread) else {
+            continue;
+        };
+        let Some(doc) = td.claims.get(&key.card) else {
+            continue;
+        };
+        if doc.frontmatter.kind == CardKind::DeadEnd {
+            continue;
+        }
+        let Some(st) = eval.card(&key.thread, &key.card) else {
+            continue;
+        };
+        for diag in &st.diagnostics {
+            integrity_set.insert(format!(
+                "Upstream {} `{key}` diagnostic: {}",
+                doc.frontmatter.kind.label(),
+                sanitize_audit_text(&ws.root, diag)
+            ));
+        }
+        if st.check_modified_since_referee {
+            integrity_set.insert(format!(
+                "Upstream {} `{key}` has a check script modified since its last referee pass",
+                doc.frontmatter.kind.label()
+            ));
+        }
+    }
+
     let sanitized_parse_errors: Vec<String> = parse_err_set.into_iter().collect();
     let integrity_errors: Vec<String> = integrity_set.into_iter().collect();
 
@@ -1253,7 +1350,12 @@ pub fn build_audit_report(
         }
 
         // Check rigor accounting across all active cards with bound checks.
+        // Counterexample witness scripts on `DeadEnd` cards intentionally fail (non-zero exit),
+        // so exclude them from active falsification failure counts (matching `merkle.rs`).
         for spec in &doc.frontmatter.checks {
+            if crate::model::is_dead_end_cx_witness(doc.frontmatter.kind, spec.kind) {
+                continue;
+            }
             let bucket = match spec.kind {
                 CheckKind::FormalProof => &mut checks_summary.formal,
                 CheckKind::Falsification => &mut checks_summary.falsification,
@@ -1452,7 +1554,7 @@ pub fn build_audit_report(
             if is_passing_tier && ref_sum.current_pass_count > 0 {
                 if ref_sum.prior_non_pass_count > 0 {
                     referee_scrutiny.hard_won_passes.push(scrutiny_item.clone());
-                } else if ref_sum.attempt_count == 1 && st.taint_entries.is_empty() {
+                } else if st.taint_entries.is_empty() {
                     referee_scrutiny.clean_first_try_count += 1;
                 }
                 if matches!(
@@ -1485,20 +1587,15 @@ pub fn build_audit_report(
         {
             continue;
         }
-        let mut ex_q: VecDeque<(String, String)> = VecDeque::new();
-        let mut seen_ex: BTreeSet<(String, String)> = BTreeSet::new();
-        if let Some(ref ae) = doc.frontmatter.audited_excerpt {
+        let skip_ae = doc.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
             let (ae_sid, ae_ex) = parse_source_ref(ae);
-            if let Some(ae_slug) = ae_ex {
-                seen_ex.insert((ae_sid.to_string(), ae_slug.to_string()));
-            }
-        }
+            ae_ex.map(|ae_slug| (ae_sid, ae_slug))
+        });
+        let mut direct_seeds: Vec<(String, String)> = Vec::new();
         for raw_src in &doc.frontmatter.sources {
             let (sid, ex_opt) = parse_source_ref(raw_src);
             if let Some(ex_slug) = ex_opt {
-                if seen_ex.insert((sid.to_string(), ex_slug.to_string())) {
-                    ex_q.push_back((sid.to_string(), ex_slug.to_string()));
-                }
+                direct_seeds.push((sid.to_string(), ex_slug.to_string()));
             } else {
                 let (prov, cit) = if let Some(s) = td.sources.sources.get(sid) {
                     (s.provenance.label().to_string(), s.citation.clone())
@@ -1514,19 +1611,11 @@ pub fn build_audit_report(
                     .insert(key.clone());
             }
         }
-        while let Some((sid, slug)) = ex_q.pop_front() {
+        for v in ws.library.walk_excerpt_bfs(direct_seeds, skip_ae) {
             excerpt_seeds
-                .entry((sid.clone(), slug.clone()))
+                .entry((v.source_id, v.excerpt_slug))
                 .or_default()
                 .insert(key.clone());
-            if let Some(ex) = ws.library.excerpts.get(&sid).and_then(|m| m.get(&slug)) {
-                for raw_ctx in &ex.frontmatter.context {
-                    let (csid, cex) = resolve_excerpt_context_ref(&sid, raw_ctx);
-                    if seen_ex.insert((csid.to_string(), cex.to_string())) {
-                        ex_q.push_back((csid.to_string(), cex.to_string()));
-                    }
-                }
-            }
         }
     }
 
@@ -1553,49 +1642,41 @@ pub fn build_audit_report(
                     let title = ex.frontmatter.title.clone();
                     if ex.frontmatter.suspect {
                         (title, "suspect".to_string(), "suspect".to_string())
-                    } else if ws.library.has_invalid_excerpt_receipt(&sid, &slug) {
-                        (
-                            title,
-                            "corrupt_receipt".to_string(),
-                            "corrupt_receipt".to_string(),
-                        )
-                    } else if ws.library.is_excerpt_receipt_stale(&sid, &slug) {
-                        (
-                            title,
-                            "modified_after_verify".to_string(),
-                            "modified_after_verify".to_string(),
-                        )
-                    } else if ws.library.has_missing_excerpt_receipt(&sid, &slug) {
-                        (
-                            title,
-                            "missing_receipt".to_string(),
-                            "missing_receipt".to_string(),
-                        )
-                    } else if ws.library.is_excerpt_verified(&sid, &slug) {
-                        let prov = match ws
-                            .library
-                            .excerpt_receipts
-                            .get(&sid)
-                            .and_then(|m| m.get(&slug))
-                        {
-                            Some(rec) => match rec.method {
-                                ExcerptVerifyMethod::HumanVerified => {
-                                    match rec.signed_by.as_deref().filter(|s| !s.trim().is_empty())
-                                    {
-                                        Some(who) => format!("verified (human: {})", who.trim()),
-                                        None => "verified (human)".to_string(),
-                                    }
-                                }
-                                ExcerptVerifyMethod::OpenedTexExact => {
-                                    "verified (opened_tex)".to_string()
-                                }
-                            },
-                            None => "missing_receipt".to_string(),
-                        };
-                        (title, "verified".to_string(), prov)
                     } else {
-                        let lbl = ex.frontmatter.status.label().to_string();
-                        (title, lbl.clone(), lbl)
+                        match ws.library.effective_excerpt_status(&sid, &slug) {
+                            EffectiveExcerptStatus::Verified => {
+                                let prov = match ws
+                                    .library
+                                    .excerpt_receipts
+                                    .get(&sid)
+                                    .and_then(|m| m.get(&slug))
+                                {
+                                    Some(rec) => match rec.method {
+                                        ExcerptVerifyMethod::HumanVerified => {
+                                            match rec
+                                                .signed_by
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                Some(who) => {
+                                                    format!("verified (human: {})", who.trim())
+                                                }
+                                                None => "verified (human)".to_string(),
+                                            }
+                                        }
+                                        ExcerptVerifyMethod::OpenedTexExact => {
+                                            "verified (opened_tex)".to_string()
+                                        }
+                                    },
+                                    None => "missing_receipt".to_string(),
+                                };
+                                (title, "verified".to_string(), prov)
+                            }
+                            eff => {
+                                let tag = eff.prompt_tag().to_string();
+                                (title, tag.clone(), tag)
+                            }
+                        }
                     }
                 }
             };
@@ -1831,8 +1912,8 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
                     "| `{}#{}` ({}) | {} | {} | {}{} |\n",
                     ex.source_id,
                     ex.excerpt_slug,
-                    ex.title,
-                    ex.provenance_tag,
+                    md_inline_cell(&ex.title, true),
+                    md_inline_cell(&ex.provenance_tag, true),
                     ex.blast_radius,
                     cards_preview.join(", "),
                     suffix
@@ -1908,7 +1989,10 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
                 .unwrap_or_default();
             out.push_str(&format!(
                 "- `{}` ({}) — waived finding `{}`{by_s}: {}\n",
-                wg.card, wg.title, wg.finding_hash_short, wg.note
+                wg.card,
+                md_inline_cell(&wg.title, false),
+                wg.finding_hash_short,
+                md_inline_cell(&wg.note, false)
             ));
         }
     }
@@ -2110,6 +2194,9 @@ mod tests {
                 recorded_at: t0 - chrono::Duration::seconds(30),
                 check_file_hashes: cur_chk.clone(),
                 unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
             },
             None,
             Some("oldstmt0000".into()),
@@ -2128,6 +2215,9 @@ mod tests {
                 recorded_at: t0,
                 check_file_hashes: cur_chk,
                 unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
             },
             st1.legacy_merkle_hash.as_deref(),
             Some(st1.statement_hash.clone()),
@@ -2257,6 +2347,9 @@ mod tests {
             recorded_at: Utc::now(),
             check_file_hashes: cur_chk.clone(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         };
         let pass_stale = RefereeRecord {
             verdict: RefereeVerdict::Pass,
@@ -2270,6 +2363,9 @@ mod tests {
             recorded_at: Utc::now(),
             check_file_hashes: stale_chk,
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         };
         let ev = EvidenceFile {
             referee: Some(pass_cur.clone()),
@@ -2575,6 +2671,478 @@ mod tests {
                 .any(|e| e.contains("library/transcripts/lec1.md")),
             "thread-scoped audit must surface conflict markers in cited tracked transcript: {:?}",
             rep.integrity_errors
+        );
+    }
+
+    #[test]
+    fn audit_cross_thread_catches_upstream_formal_prose_and_check_drift() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        init_workspace(root, "audit-formal", "up_t", VerificationMode::Formal).unwrap();
+        crate::workspace::create_thread(
+            root,
+            "down_t",
+            "Downstream",
+            "Depends on up_t",
+            VerificationMode::Formal,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("threads/up_t/checks")).unwrap();
+        fs::write(root.join("threads/up_t/checks/f.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::create_dir_all(root.join("threads/down_t/formal")).unwrap();
+        fs::write(
+            root.join("threads/down_t/formal/Down.lean"),
+            "theorem Down.main : True := trivial\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/up_t/cards/up.md"),
+            "+++\ntitle = \"Upstream Formal\"\n[[checks]]\nid = \"f\"\nkind = \"falsification\"\npath = \"checks/f.sh\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/down_t/cards/down.md"),
+            "+++\ntitle = \"Downstream Formal\"\ndeps = [\"up_t/up\"]\n[[checks]]\nid = \"lean_d\"\nkind = \"formal_proof\"\npath = \"formal/Down.lean\"\ntarget = \"Down.main\"\n+++\n\n## Statement\nD.\n\n## Proof\nBy up.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let h_up = eval0.card("up_t", "up").unwrap().merkle_hash.clone();
+        let h_down = eval0.card("down_t", "down").unwrap().merkle_hash.clone();
+        let down_spec = ws0.card("down_t", "down").unwrap().frontmatter.checks[0].clone();
+        let down_lean_hash =
+            crate::merkle::sha256_file(&root.join("threads/down_t/formal/Down.lean")).unwrap();
+
+        // Upstream holds prose-only PASS with stale check_file_hashes (modified check script)
+        ws0.save_evidence(
+            "up_t",
+            "up",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    claim_hash: h_up,
+                    verdict: RefereeVerdict::Pass,
+                    reviewer: "ref".into(),
+                    notes: "ok".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: BTreeMap::from([("f".into(), "oldhash".into())]),
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ws0.save_evidence(
+            "down_t",
+            "down",
+            &EvidenceFile {
+                checks: BTreeMap::from([(
+                    "lean_d".into(),
+                    CheckReceipt {
+                        check_id: "lean_d".into(),
+                        kind: CheckKind::FormalProof,
+                        claim_hash: h_down.clone(),
+                        file_hash: down_lean_hash.clone(),
+                        passed: true,
+                        exit_code: 0,
+                        duration_ms: 5,
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        lean_axioms: Some(vec!["propext".into()]),
+                        lean_signature: Some("@Down.main : True".into()),
+                        ran_at: Utc::now(),
+                        lean_import_hashes: BTreeMap::new(),
+                        spec_hash: Some(down_spec.spec_hash()),
+                    },
+                )]),
+                referee: Some(RefereeRecord {
+                    claim_hash: h_down,
+                    verdict: RefereeVerdict::Pass,
+                    reviewer: "ref".into(),
+                    notes: "ok".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: BTreeMap::from([("lean_d".into(), down_lean_hash)]),
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        let eval1 = evaluate_workspace(&ws1);
+        let drivers = crate::drivers::DriversFile::default();
+        let rep = build_audit_report(&ws1, &eval1, &drivers, Some("down_t")).unwrap();
+        assert!(
+            rep.strict_failed,
+            "downstream audit --strict must fail when upstream Formal claim lacks formal_proof or has modified checks"
+        );
+        assert!(
+            !rep.open_blockers.is_empty(),
+            "downstream FormalProved claim must be blocked by upstream MissingFormalCheck: {rep:?}"
+        );
+        assert!(
+            rep.integrity_errors
+                .iter()
+                .any(|e| e.contains("Upstream claim `up_t/up`")
+                    && e.contains("check script modified")),
+            "upstream check drift must surface in integrity_errors: {:?}",
+            rep.integrity_errors
+        );
+    }
+
+    #[test]
+    fn audit_statement_timeline_dead_end_cx_module_root_check_removal_and_md_escaping() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-04-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = t0 + chrono::Duration::seconds(10);
+        let t2 = t0 + chrono::Duration::seconds(20);
+        let mk_ref_hist = |sh: &str, at: chrono::DateTime<Utc>| crate::model::RefereeHistoryEntry {
+            claim_hash: "h".into(),
+            statement_hash: Some(sh.into()),
+            verdict: RefereeVerdict::Pass,
+            reviewer: "r".into(),
+            recorded_at: at,
+            driver: None,
+            model: None,
+            model_family: None,
+            effort: None,
+            git_sha: None,
+            unanchored_quote: false,
+            summary: String::new(),
+            check_file_hashes: BTreeMap::new(),
+        };
+        let mk_st = |sh: &str| DerivedClaimState {
+            merkle_hash: "h".into(),
+            legacy_merkle_hash: None,
+            short_hash: "h".into(),
+            statement_hash: sh.into(),
+            kind: CardKind::Claim,
+            state: EpistemicState::RefereedPass,
+            label: "Refereed pass".into(),
+            tone: BadgeTone::Primary,
+            is_clean_green: false,
+            taints: vec![],
+            taint_entries: vec![],
+            diagnostics: vec![],
+            referee_current: true,
+            referee_stale: false,
+            human_current: false,
+            human_stale: false,
+            referee_gap_waived: false,
+            has_passed_falsification: false,
+            has_passed_formal: false,
+            has_any_passed_check: false,
+            has_cx_witness: false,
+            has_failed_check: false,
+            statement_locked: false,
+            statement_lock_broken: false,
+            check_modified_since_referee: false,
+        };
+
+        // 1a. Lock(None -> S0) then Referee(S1) captures S0 -> S1
+        let ev_a = EvidenceFile {
+            statement_history: vec![crate::model::StatementHistoryEntry {
+                action: StatementAction::Lock,
+                from_statement_hash: None,
+                to_statement_hash: "aaaaaaa1".into(),
+                recorded_at: t0,
+                reason: None,
+                git_sha: None,
+                fidelity: None,
+            }],
+            referee_history: vec![mk_ref_hist("bbbbbbb2", t1)],
+            ..Default::default()
+        };
+        let rev_a = collect_statement_revisions(&mk_st("bbbbbbb2"), &ev_a);
+        assert!(
+            rev_a.iter().any(|l| l.contains("aaaaaaa -> bbbbbbb")),
+            "Lock(S0) -> Referee(S1) must record S0 -> S1: {rev_a:?}"
+        );
+
+        // 1b. Referee(S1) -> Relock(S1->S2) -> Relock(S2->S3) working=S3: NO phantom S1->S3!
+        let ev_b = EvidenceFile {
+            referee_history: vec![mk_ref_hist("1111111a", t0)],
+            statement_history: vec![
+                crate::model::StatementHistoryEntry {
+                    action: StatementAction::Relock,
+                    from_statement_hash: Some("1111111a".into()),
+                    to_statement_hash: "2222222b".into(),
+                    recorded_at: t1,
+                    reason: None,
+                    git_sha: None,
+                    fidelity: None,
+                },
+                crate::model::StatementHistoryEntry {
+                    action: StatementAction::Relock,
+                    from_statement_hash: Some("2222222b".into()),
+                    to_statement_hash: "3333333c".into(),
+                    recorded_at: t2,
+                    reason: None,
+                    git_sha: None,
+                    fidelity: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let rev_b = collect_statement_revisions(&mk_st("3333333c"), &ev_b);
+        assert!(
+            !rev_b.iter().any(|l| l.contains("1111111 -> 3333333")),
+            "post-referee relocks must NOT emit bogus S1 -> S3: {rev_b:?}"
+        );
+
+        // 1c. Referee(S1) -> Relock(S1->S2) -> silent revert to S1: MUST capture S2 -> S1!
+        let ev_c = EvidenceFile {
+            referee_history: vec![mk_ref_hist("1111111a", t0)],
+            statement_history: vec![crate::model::StatementHistoryEntry {
+                action: StatementAction::Relock,
+                from_statement_hash: Some("1111111a".into()),
+                to_statement_hash: "2222222b".into(),
+                recorded_at: t1,
+                reason: None,
+                git_sha: None,
+                fidelity: None,
+            }],
+            ..Default::default()
+        };
+        let rev_c = collect_statement_revisions(&mk_st("1111111a"), &ev_c);
+        assert!(
+            rev_c.iter().any(|l| l.contains("2222222 -> 1111111")),
+            "silent revert after relock must capture S2 -> S1: {rev_c:?}"
+        );
+
+        // 2. summarize_card_referee_audit rejects check-removal and check-addition mismatches
+        let drivers = DriversFile::default();
+        let st_h = mk_st("stmt");
+        let mk_pass = |fam: &str, chks: BTreeMap<String, String>| RefereeRecord {
+            claim_hash: "h".into(),
+            verdict: RefereeVerdict::Pass,
+            reviewer: format!("r-{fam}"),
+            notes: "ok".into(),
+            recorded_at: t0,
+            check_file_hashes: chks,
+            driver: None,
+            model: None,
+            model_family: Some(fam.into()),
+            effort: None,
+            unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
+        };
+        let chks_one = BTreeMap::from([("c1".into(), "sha1".into())]);
+        let ev_removed = EvidenceFile {
+            referee: Some(mk_pass("anthropic", chks_one.clone())),
+            referee_passes: vec![
+                mk_pass("anthropic", chks_one.clone()),
+                mk_pass("openai", BTreeMap::new()),
+            ],
+            ..Default::default()
+        };
+        // Check removed (`cur_check_hashes` is empty): pass with non-empty `chks_one` is rejected!
+        let sum_rem = summarize_card_referee_audit(&ev_removed, &st_h, &BTreeMap::new(), &drivers);
+        assert_eq!(sum_rem.current_pass_count, 1);
+        assert!(matches!(
+            sum_rem.family_coverage,
+            FamilyCoverage::SingleFamily { ref family } if family == "openai"
+        ));
+        // Check added (`cur_check_hashes` has `c1`): pass with empty map is rejected when another pass has check hashes!
+        let sum_add = summarize_card_referee_audit(&ev_removed, &st_h, &chks_one, &drivers);
+        assert_eq!(sum_add.current_pass_count, 1);
+        assert!(matches!(
+            sum_add.family_coverage,
+            FamilyCoverage::SingleFamily { ref family } if family == "anthropic"
+        ));
+    }
+
+    #[test]
+    fn audit_dead_end_cx_module_root_second_opinion_and_md_escaping() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-04-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = t0 + chrono::Duration::seconds(10);
+        let drivers = DriversFile::default();
+
+        // Full audit: DeadEnd citing Parked + failing CX script passes strict & doesn't inflate failing_current;
+        // 2nd-opinion clean PASS counts as clean_first_try; spec.module changes math_merkle_root;
+        // pipe/newlines escaped in Markdown output.
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "AuditFixTest", "t1", VerificationMode::Informal).unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.p1]\ncitation = \"Paper 1\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/p1")).unwrap();
+        fs::write(
+            root.join("library/excerpts/p1/thm1.md"),
+            "+++\ntitle = \"Order $|G|$ bound\"\nstatus = \"draft\"\n+++\n\nStatement.\n",
+        )
+        .unwrap();
+        crate::library::set_excerpt_status(root, "p1", "thm1", ExcerptStatus::Verified).unwrap();
+
+        fs::write(root.join("threads/t1/checks/cx.sh"), "#!/bin/sh\nexit 1\n").unwrap();
+        fs::write(
+            root.join("threads/t1/checks/Mod.lean"),
+            "theorem t : True := trivial\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/parked-premise.md"),
+            "+++\ntitle = \"Parked\"\nlifecycle = \"parked\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/dead-cx.md"),
+            "+++\ntitle = \"Dead CX\"\nkind = \"dead_end\"\ndeps = [\"parked-premise\"]\n\n[[checks]]\nid = \"cx\"\nkind = \"falsification\"\nrunner = \"sh\"\npath = \"checks/cx.sh\"\n+++\n\n## Approach\nA.\n\n## Obstruction\nO.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/clean-so.md"),
+            "+++\ntitle = \"Clean Second Opinion\"\nsources = [\"p1#thm1\"]\n\n[[checks]]\nid = \"lean1\"\nkind = \"formal_proof\"\nrunner = \"lean\"\npath = \"checks/Mod.lean\"\ntarget = \"t\"\nmodule = \"ModA\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let h_dead = eval0.card("t1", "dead-cx").unwrap().merkle_hash.clone();
+        let cx_sha = sha256_file(&root.join("threads/t1/checks/cx.sh")).unwrap();
+        ws0.save_evidence(
+            "t1",
+            "dead-cx",
+            &EvidenceFile {
+                checks: BTreeMap::from([(
+                    "cx".into(),
+                    CheckReceipt {
+                        check_id: "cx".into(),
+                        kind: CheckKind::Falsification,
+                        claim_hash: h_dead,
+                        file_hash: cx_sha,
+                        passed: false,
+                        exit_code: 1,
+                        duration_ms: 1,
+                        stdout_tail: String::new(),
+                        stderr_tail: "cx found".into(),
+                        lean_axioms: None,
+                        lean_signature: None,
+                        ran_at: t0,
+                        lean_import_hashes: BTreeMap::new(),
+                        spec_hash: None,
+                    },
+                )]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let h_so = eval0.card("t1", "clean-so").unwrap().merkle_hash.clone();
+        let lean_spec = &ws0.threads["t1"].claims["clean-so"].frontmatter.checks[0];
+        let lean_sha = sha256_file(&root.join("threads/t1/checks/Mod.lean")).unwrap();
+        let mut so_chks = BTreeMap::new();
+        so_chks.insert("lean1".into(), lean_sha.clone());
+        let p_anth = RefereeRecord {
+            claim_hash: h_so.clone(),
+            verdict: RefereeVerdict::Pass,
+            reviewer: "r1".into(),
+            notes: "ok".into(),
+            recorded_at: t0,
+            check_file_hashes: so_chks.clone(),
+            driver: None,
+            model: None,
+            model_family: Some("anthropic".into()),
+            effort: None,
+            unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
+        };
+        let p_oai = RefereeRecord {
+            reviewer: "r2".into(),
+            recorded_at: t1,
+            model_family: Some("openai".into()),
+            ..p_anth.clone()
+        };
+        ws0.save_evidence(
+            "t1",
+            "clean-so",
+            &EvidenceFile {
+                checks: BTreeMap::from([(
+                    "lean1".into(),
+                    CheckReceipt {
+                        check_id: "lean1".into(),
+                        kind: CheckKind::FormalProof,
+                        claim_hash: h_so,
+                        file_hash: lean_sha,
+                        passed: true,
+                        exit_code: 0,
+                        duration_ms: 1,
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        lean_axioms: Some(vec!["propext".into()]),
+                        lean_signature: None,
+                        ran_at: t0,
+                        lean_import_hashes: BTreeMap::new(),
+                        spec_hash: Some(lean_spec.spec_hash()),
+                    },
+                )]),
+                referee: Some(p_oai.clone()),
+                referee_passes: vec![p_anth, p_oai],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        let eval1 = evaluate_workspace(&ws1);
+        let rep1 = build_audit_report(&ws1, &eval1, &drivers, Some("t1")).unwrap();
+        assert!(
+            !rep1.strict_failed,
+            "DeadEnd citing Parked + failing CX witness must not fail strict audit: errors={:?} blockers={:?}",
+            rep1.integrity_errors, rep1.open_blockers
+        );
+        assert_eq!(
+            rep1.checks_summary.falsification.failing_current, 0,
+            "DeadEnd CX witness must not increment failing_current"
+        );
+        assert_eq!(
+            rep1.referee_scrutiny.clean_first_try_count, 1,
+            "clean cross-family second opinion (attempt_count=2, prior_non_pass=0) must count as clean_first_try"
+        );
+        let md = render_audit_markdown(&rep1);
+        assert!(
+            md.contains("Order $\\|G\\|$ bound"),
+            "pipes inside Markdown excerpt table cell must be escaped:\n{md}"
+        );
+
+        // Changing CheckSpec.module must change math_merkle_root
+        let card_txt = fs::read_to_string(root.join("threads/t1/cards/clean-so.md")).unwrap();
+        fs::write(
+            root.join("threads/t1/cards/clean-so.md"),
+            card_txt.replace("module = \"ModA\"", "module = \"ModB\""),
+        )
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let eval2 = evaluate_workspace(&ws2);
+        let rep2 = build_audit_report(&ws2, &eval2, &drivers, Some("t1")).unwrap();
+        assert_ne!(
+            rep1.math_merkle_root, rep2.math_merkle_root,
+            "changing CheckSpec.module must change math_merkle_root"
         );
     }
 }

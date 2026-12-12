@@ -486,6 +486,10 @@ pub fn prepare_cli_invocation(
                         args.push("--disable-slash-commands".into());
                         policy_flags.push("slash_commands_disabled".into());
                     }
+                    if !has_cli_flag(&args, "--sandbox") {
+                        args.push("--sandbox".into());
+                        policy_flags.push("sandbox_enabled".into());
+                    }
                 }
                 DriverRole::Dev => {
                     if !has_cli_flag(&args, "--dangerously-skip-permissions")
@@ -2059,17 +2063,29 @@ pub async fn invoke_driver_with_options_streaming(
             let mut prep = prepare_cli_invocation(cmd, *stdin_prompt, opts, anthropic_key_set)?;
             let family = detect_cli_family(&prep.bin);
             // For non-`claude` CLIs (which lack a portable `--system-prompt` flag), prepend
-            // explicit `opts.system_prompt` to the prompt payload only when non-empty; keep
-            // default `None` byte-identical for contract tests and existing shims.
+            // system instructions to the prompt payload: known families (`agy`, `codex`, `gemini`)
+            // receive `effective_system_prompt(opts)` (including `REFEREE_SYSTEM_PROMPT` on
+            // `DriverRole::Referee`), while unknown/custom shims prepend only explicit
+            // `opts.system_prompt` so custom shim stdin stays byte-identical by default.
             let effective_prompt_owned: Option<String> = if family != "claude" {
-                opts.system_prompt
+                let custom_sp = opts
+                    .system_prompt
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|sp| {
+                    .filter(|s| !s.is_empty());
+                let sp = if matches!(family, "agy" | "codex" | "gemini") {
+                    effective_system_prompt(opts)
+                } else {
+                    custom_sp
+                };
+                sp.map(|sp| {
+                    if custom_sp.is_some() {
                         prep.policy_flags.push("custom_system_prompt".into());
-                        format!("[System instructions]\n{sp}\n\n{prompt}")
-                    })
+                    } else {
+                        prep.policy_flags.push("referee_system_prompt".into());
+                    }
+                    format!("[System instructions]\n{sp}\n\n{prompt}")
+                })
             } else {
                 None
             };
@@ -2098,6 +2114,13 @@ pub async fn invoke_driver_with_options_streaming(
             let effective_cwd = isolated_dir.as_ref().map(|d| d.path()).unwrap_or(cwd);
             let mut command = Command::new(&resolved_bin);
             command.args(&prep.args).current_dir(effective_cwd);
+            if isolated_dir.is_some() {
+                command
+                    .env("PWD", effective_cwd)
+                    .env_remove("OLDPWD")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE");
+            }
             configure_process_group(&mut command);
             if !prep.env_overrides.iter().any(|(k, _)| k == "PATH") {
                 let exe_dir = std::env::current_exe()
@@ -3941,6 +3964,12 @@ mod tests {
             prep_ref
                 .args
                 .contains(&"--disable-slash-commands".to_string())
+        );
+        assert!(prep_ref.args.contains(&"--sandbox".to_string()));
+        assert!(
+            prep_ref
+                .policy_flags
+                .contains(&"sandbox_enabled".to_string())
         );
         assert!(
             prep_ref
@@ -6485,5 +6514,75 @@ mod tests {
             trunc_err.to_string().contains("truncated"),
             "expected truncated stream error, got: {trunc_err}"
         );
+    }
+
+    #[test]
+    fn blind_referee_isolates_env_and_prepends_system_prompt_for_non_claude_clis() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace_dir = dir.path().join("ws");
+        fs::create_dir_all(&workspace_dir).unwrap();
+        // Name the shim `gemini` so detect_cli_family == "gemini" (non-claude known CLI family)
+        let shim = dir.path().join("gemini");
+        fs::write(
+            &shim,
+            "#!/bin/sh\nprintf 'PWD=%s\\nOLDPWD=%s\\nGIT_DIR=%s\\nGIT_WORK_TREE=%s\\n---\\n' \"$PWD\" \"${OLDPWD:-UNSET}\" \"${GIT_DIR:-UNSET}\" \"${GIT_WORK_TREE:-UNSET}\"\ncat\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&shim).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&shim, perms).unwrap();
+        }
+        let drv = DriverConfig::Cli {
+            cmd: vec![
+                shim.to_string_lossy().to_string(),
+                "--output-format".into(),
+                "text".into(),
+            ],
+            stdin_prompt: true,
+            model_family: None,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let inv = rt
+            .block_on(invoke_driver_with_options_streaming(
+                &drv,
+                "PACKET_BODY",
+                &workspace_dir,
+                &InvokeOptions {
+                    role: DriverRole::Referee,
+                    system_prompt: None,
+                    ..Default::default()
+                },
+                None,
+                None,
+            ))
+            .unwrap();
+        assert!(
+            inv.policy_flags
+                .contains(&"referee_system_prompt".to_string()),
+            "known non-claude referee must tag referee_system_prompt: {:?}",
+            inv.policy_flags
+        );
+        assert!(
+            inv.text.contains("[System instructions]\n")
+                && inv.text.contains(REFEREE_SYSTEM_PROMPT)
+                && inv.text.ends_with("PACKET_BODY"),
+            "known non-claude referee must receive REFEREE_SYSTEM_PROMPT prefix:\n{}",
+            inv.text
+        );
+        let pwd_line = inv
+            .text
+            .lines()
+            .find(|l| l.starts_with("PWD="))
+            .expect("PWD line");
+        assert!(
+            pwd_line.contains("autocrank-referee-"),
+            "PWD must point at isolated tempdir, got: {pwd_line}"
+        );
+        assert!(inv.text.contains("OLDPWD=UNSET\n"));
+        assert!(inv.text.contains("GIT_DIR=UNSET\n"));
+        assert!(inv.text.contains("GIT_WORK_TREE=UNSET\n"));
     }
 }

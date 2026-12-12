@@ -866,25 +866,27 @@ fn check_post_excerpt_integrity(ws_root: &Path, rel: &Path) -> Option<String> {
     let ex_slug = fname.strip_suffix(".md")?;
     let lib = crate::library::load_library(ws_root);
     let doc = lib.excerpts.get(src_id)?.get(ex_slug)?;
-    if doc.frontmatter.status == ExcerptStatus::Verified {
-        if lib.is_excerpt_receipt_stale(src_id, ex_slug) {
-            return Some(format!(
-                "ERROR (autocrank hook): `{rel_str}` has `status = \"verified\"`, but its verbatim text no longer matches `.evidence/_excerpts/{src_id}/{ex_slug}.json`. Demote to `draft` for human re-verification or move remarks under `## Notes`."
-            ));
+    match lib.effective_excerpt_status(src_id, ex_slug) {
+        crate::library::EffectiveExcerptStatus::UnreadableReceipt => Some(format!(
+            "ERROR (autocrank hook): `{rel_str}` has an unreadable verification receipt at `.evidence/_excerpts/{src_id}/{ex_slug}.json`. Repair or re-verify it in a human session."
+        )),
+        crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => Some(format!(
+            "ERROR (autocrank hook): `{rel_str}` has `status = \"verified\"`, but its verbatim text no longer matches `.evidence/_excerpts/{src_id}/{ex_slug}.json`. Demote to `draft` for human re-verification or move remarks under `## Notes`."
+        )),
+        crate::library::EffectiveExcerptStatus::MissingReceipt => {
+            if !crate::library::excerpt_matches_source_tex(ws_root, src_id, &doc.verbatim_body) {
+                Some(format!(
+                    "ERROR (autocrank hook): `{rel_str}` was written with `status = \"verified\"` without a human verification receipt in `.evidence/_excerpts/`. Excerpt verification is human-only: set `status = \"draft\"` or `\"ocr_unverified\"` instead."
+                ))
+            } else {
+                None
+            }
         }
-        let has_receipt = lib
-            .excerpt_receipts
-            .get(src_id)
-            .is_some_and(|m| m.contains_key(ex_slug));
-        if !has_receipt
-            && !crate::library::excerpt_matches_source_tex(ws_root, src_id, &doc.verbatim_body)
-        {
-            return Some(format!(
-                "ERROR (autocrank hook): `{rel_str}` was written with `status = \"verified\"` without a human verification receipt in `.evidence/_excerpts/`. Excerpt verification is human-only: set `status = \"draft\"` or `\"ocr_unverified\"` instead."
-            ));
-        }
+        crate::library::EffectiveExcerptStatus::Verified
+        | crate::library::EffectiveExcerptStatus::Draft
+        | crate::library::EffectiveExcerptStatus::OcrUnverified
+        | crate::library::EffectiveExcerptStatus::Missing => None,
     }
-    None
 }
 
 fn split_shell_segments(cmd: &str) -> Vec<&str> {

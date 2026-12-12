@@ -182,14 +182,14 @@ pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct FenceState {
+pub(crate) struct FenceState {
     active: Option<(u8, usize)>,
 }
 
 impl FenceState {
     /// Feed one line and return `true` if this line is inside (or opens/closes) a CommonMark
     /// fenced code block (` ``` ` or `~~~`, >= 3 fence chars, up to 3 leading spaces).
-    fn step(&mut self, line: &str) -> bool {
+    pub(crate) fn step(&mut self, line: &str) -> bool {
         let bytes = line.as_bytes();
         let mut indent = 0usize;
         while indent < bytes.len() && bytes[indent] == b' ' {
@@ -223,10 +223,19 @@ impl FenceState {
     }
 }
 
+/// Return true if `line` is a CommonMark top-level `## ` heading (at most 3 leading spaces).
+pub(crate) fn is_h2_heading(line: &str) -> bool {
+    let lead_ws = line.len() - line.trim_start().len();
+    lead_ws <= 3 && line[lead_ws..].starts_with("## ")
+}
+
 /// Match a top-level `## <keyword>...` Markdown heading with an ASCII word boundary after the
 /// keyword (allowing EOL, whitespace, `:`, `(`, `-`, etc., while rejecting `## Statements`).
 /// Returns `(prefix_before_keyword, matched_keyword, suffix_after_keyword)`.
-fn match_h2_keyword<'a>(line: &'a str, keywords: &[&str]) -> Option<(&'a str, &'a str, &'a str)> {
+pub(crate) fn match_h2_keyword<'a>(
+    line: &'a str,
+    keywords: &[&str],
+) -> Option<(&'a str, &'a str, &'a str)> {
     let lead_ws = line.len() - line.trim_start().len();
     if lead_ws > 3 {
         return None;
@@ -2089,14 +2098,13 @@ pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
 
 /// Normalize a path relative to `base_dir` into a `/`-separated path relative to `ws_root`,
 /// stripping `.` segments and rejecting escapes outside `ws_root`.
-pub fn normalize_repo_rel_path(ws_root: &Path, base_dir: &Path, rel: &str) -> Option<String> {
-    let joined = safe_join(base_dir, rel).ok()?;
+pub(crate) fn repo_rel_for_abs_path(ws_root: &Path, abs: &Path) -> Option<String> {
     let canon_root = ws_root
         .canonicalize()
         .unwrap_or_else(|_| ws_root.to_path_buf());
-    let stripped = joined
+    let stripped = abs
         .strip_prefix(&canon_root)
-        .or_else(|_| joined.strip_prefix(ws_root))
+        .or_else(|_| abs.strip_prefix(ws_root))
         .ok()?;
     let mut parts = Vec::new();
     for comp in stripped.components() {
@@ -2111,6 +2119,11 @@ pub fn normalize_repo_rel_path(ws_root: &Path, base_dir: &Path, rel: &str) -> Op
     } else {
         Some(parts.join("/"))
     }
+}
+
+pub fn normalize_repo_rel_path(ws_root: &Path, base_dir: &Path, rel: &str) -> Option<String> {
+    let joined = safe_join(base_dir, rel).ok()?;
+    repo_rel_for_abs_path(ws_root, &joined)
 }
 
 fn git_rev_parse_head(root: &Path) -> Option<String> {
@@ -2239,6 +2252,13 @@ pub fn git_head_if_card_cone_clean(ws: &Workspace, thread: &str, card_id: &str) 
             if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, pf_phys) {
                 paths.insert(rel);
             }
+            if let Ok(resolved) = crate::proof_file::resolve_proof_file(&td.dir, pf) {
+                for inc in &resolved.included_paths {
+                    if let Some(rel) = repo_rel_for_abs_path(&ws.root, inc) {
+                        paths.insert(rel);
+                    }
+                }
+            }
         }
         if let Some(ref lf) = doc.frontmatter.lean_file {
             if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, lf) {
@@ -2269,30 +2289,21 @@ pub fn git_head_if_card_cone_clean(ws: &Workspace, thread: &str, card_id: &str) 
                 }
             }
         }
-        let mut ex_queue: Vec<(String, String)> = Vec::new();
-        for raw_src in &doc.frontmatter.sources {
-            let (src_id, ex_opt) = crate::library::parse_source_ref(raw_src);
-            if let Some(ex_slug) = ex_opt {
-                ex_queue.push((src_id.to_string(), ex_slug.to_string()));
-            }
-        }
-        while let Some((src_id, ex_slug)) = ex_queue.pop() {
-            if !visited_excerpts.insert((src_id.clone(), ex_slug.clone())) {
-                continue;
-            }
-            paths.insert(format!("library/excerpts/{src_id}/{ex_slug}.md"));
-            if let Some(ex_doc) = ws
-                .library
-                .excerpts
-                .get(&src_id)
-                .and_then(|m| m.get(&ex_slug))
-            {
-                for ctx in &ex_doc.frontmatter.context {
-                    let (cs, ce) = crate::library::parse_source_ref(ctx);
-                    let target_ex = ce.unwrap_or(ctx.as_str());
-                    let target_src = if ce.is_some() { cs } else { src_id.as_str() };
-                    ex_queue.push((target_src.to_string(), target_ex.to_string()));
-                }
+        let ex_seeds: Vec<(String, String)> = doc
+            .frontmatter
+            .sources
+            .iter()
+            .filter_map(|raw_src| {
+                let (src_id, ex_opt) = crate::library::parse_source_ref(raw_src);
+                ex_opt.map(|ex_slug| (src_id.to_string(), ex_slug.to_string()))
+            })
+            .collect();
+        for v in ws.library.walk_excerpt_bfs(ex_seeds, None) {
+            if visited_excerpts.insert((v.source_id.clone(), v.excerpt_slug.clone())) {
+                paths.insert(format!(
+                    "library/excerpts/{}/{}.md",
+                    v.source_id, v.excerpt_slug
+                ));
             }
         }
         for raw_dep in &doc.frontmatter.deps {
@@ -2314,6 +2325,165 @@ pub fn git_head_if_card_cone_clean(ws: &Workspace, thread: &str, card_id: &str) 
     } else {
         None
     }
+}
+
+/// Outcome returned by `record_human_signoff`.
+#[derive(Debug, Clone)]
+pub struct HumanSignoffOutcome {
+    pub short_hash: String,
+    pub signed_by: Option<String>,
+    pub waived_gap: bool,
+}
+
+/// Structured error returned by `record_human_signoff` so CLI and Web enforce identical
+/// sign-off invariants while mapping cleanly to exit errors vs HTTP status codes.
+#[derive(Debug)]
+pub enum HumanSignoffError {
+    NotFound(String),
+    Validation(String),
+    Conflict(String),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for HumanSignoffError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(m) | Self::Validation(m) | Self::Conflict(m) => f.write_str(m),
+            Self::Internal(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for HumanSignoffError {}
+
+/// Record human sign-off on `thread/claim`'s current Merkle hash, enforcing uniform override-note,
+/// non-waivable `FAIL`, `GAP` waiver, `ABSTAIN`, modified-check, and `Formal`-mode invariants
+/// across both `autocrank verify` and web `verify_claim_handler`.
+pub fn record_human_signoff(
+    ws: &Workspace,
+    thread: &str,
+    claim: &str,
+    note: &str,
+    waive_gap: bool,
+) -> std::result::Result<HumanSignoffOutcome, HumanSignoffError> {
+    let td = ws
+        .threads
+        .get(thread)
+        .ok_or_else(|| HumanSignoffError::NotFound(format!("unknown thread `{thread}`")))?;
+    let doc = td
+        .claims
+        .get(claim)
+        .ok_or_else(|| HumanSignoffError::NotFound(format!("unknown claim `{thread}/{claim}`")))?;
+    if doc.frontmatter.kind != CardKind::Claim {
+        return Err(HumanSignoffError::Validation(format!(
+            "card `{thread}/{claim}` has `kind = \"{}\"` — only `claim` cards can be human-verified",
+            doc.frontmatter.kind.label()
+        )));
+    }
+    let ws_eval = crate::merkle::evaluate_workspace(ws);
+    let st = ws_eval
+        .card(thread, claim)
+        .ok_or_else(|| HumanSignoffError::NotFound(format!("unknown claim `{thread}/{claim}`")))?;
+    let ev_existing = ws
+        .load_evidence_strict(thread, claim)
+        .map_err(|e| HumanSignoffError::Conflict(e.to_string()))?
+        .unwrap_or_default();
+    let cur_ref = ev_existing
+        .referee
+        .as_ref()
+        .filter(|r| st.matches_receipt_hash(&r.claim_hash));
+
+    // `FAIL` is never waivable or signable on the current revision.
+    if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Fail) {
+        return Err(HumanSignoffError::Validation(
+            "cannot sign off on a FAIL referee verdict; fix the error first".into(),
+        ));
+    }
+
+    let trimmed_note = note.trim();
+    let waived_referee_gap_hash = if waive_gap {
+        match cur_ref {
+            Some(r) if r.verdict == RefereeVerdict::Abstain => {
+                return Err(HumanSignoffError::Validation(
+                    "cannot waive an ABSTAIN verdict with `--waive-gap`; sign off directly with a written note explaining your human verification".into(),
+                ));
+            }
+            Some(r) if r.verdict == RefereeVerdict::Gap => {
+                if trimmed_note.is_empty() {
+                    return Err(HumanSignoffError::Validation(
+                        "a written reason is required to waive an open referee gap".into(),
+                    ));
+                }
+                Some(r.finding_hash())
+            }
+            _ => {
+                return Err(HumanSignoffError::Validation(format!(
+                    "no open referee GAP on current revision `{}` to waive",
+                    st.short_hash
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut push_warn = |msg: String| {
+        if !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+    };
+    for te in &st.taint_entries {
+        if waive_gap && te.kind == TaintKind::OpenRefereeGap {
+            continue;
+        }
+        push_warn(te.message.clone());
+    }
+    if waive_gap {
+        push_warn("waived referee gap".into());
+    }
+    if !st.referee_current {
+        push_warn("no current referee pass".into());
+    } else if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Gap) && !waive_gap {
+        push_warn("open referee gap on current hash".into());
+    } else if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Abstain) {
+        push_warn("referee abstained on current hash".into());
+    }
+    if st.has_failed_check {
+        push_warn("failed check present".into());
+    }
+    if st.check_modified_since_referee {
+        push_warn("check script modified since last referee pass".into());
+    }
+    if td.config.mode == VerificationMode::Formal && !st.has_passed_formal {
+        push_warn("formal thread missing passing formal_proof check".into());
+    }
+    if !warnings.is_empty() && trimmed_note.is_empty() {
+        return Err(HumanSignoffError::Validation(format!(
+            "override reason required ({})",
+            warnings.join(", ")
+        )));
+    }
+
+    let signed_by = resolve_git_user_name(&ws.root);
+    ws.update_evidence_strict(thread, claim, |ev| {
+        ev.human_signoff = Some(HumanSignoff {
+            claim_hash: st.merkle_hash.clone(),
+            note: trimmed_note.to_string(),
+            signed_at: chrono::Utc::now(),
+            signed_by: signed_by.clone(),
+            had_override_warnings: warnings,
+            waived_referee_gap_hash,
+        });
+        Ok(())
+    })
+    .map_err(HumanSignoffError::Internal)?;
+
+    Ok(HumanSignoffOutcome {
+        short_hash: st.short_hash.clone(),
+        signed_by,
+        waived_gap: waive_gap,
+    })
 }
 
 /// Lock or unlock a card's canonical statement hash inside CLI-owned `.evidence/<thread>/<card>.json`.
@@ -2941,7 +3111,7 @@ pub fn create_card_from_excerpt_with_rewire(
         let mut existing_audits = Vec::new();
         for (ot_slug, otd) in &ws.threads {
             for (oc_id, ocdoc) in &otd.claims {
-                if ocdoc.frontmatter.lifecycle != Lifecycle::Active {
+                if !ocdoc.is_active_work_card() {
                     continue;
                 }
                 if ocdoc
@@ -2966,17 +3136,17 @@ pub fn create_card_from_excerpt_with_rewire(
     }
 
     let mut warnings = Vec::new();
-    let is_verified = ws.library.is_excerpt_verified(source_id, ex_slug);
-    if !is_verified {
+    let eff_status = ws.library.effective_excerpt_status(source_id, ex_slug);
+    if !eff_status.is_verified() {
         if lock {
             warnings.push(format!(
                 "locking statement seeded from unverified (`{}`) excerpt `{canonical_ae}`; confirm the transcription against the source before relying on the lock",
-                ex_doc.frontmatter.status.label()
+                eff_status.prompt_tag()
             ));
         } else {
             warnings.push(format!(
                 "excerpt `{canonical_ae}` is currently `{}` (not yet human-verified against the source)",
-                ex_doc.frontmatter.status.label()
+                eff_status.prompt_tag()
             ));
         }
     }
@@ -3690,15 +3860,7 @@ pub fn render_thread_context(
                 let (sid, ex_opt) = crate::library::parse_source_ref(raw_ref);
                 if let Some(ex) = ex_opt {
                     if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                        let status_tag = if ws.library.has_invalid_excerpt_receipt(sid, ex) {
-                            "invalid_receipt"
-                        } else if ws.library.is_excerpt_receipt_stale(sid, ex) {
-                            "modified_after_verify"
-                        } else if ws.library.has_missing_excerpt_receipt(sid, ex) {
-                            "missing_receipt"
-                        } else {
-                            ed.frontmatter.status.label()
-                        };
+                        let status_tag = ws.library.effective_excerpt_status(sid, ex).prompt_tag();
                         let suspect_tag = if ed.frontmatter.suspect {
                             " | SUSPECT"
                         } else {
@@ -4217,16 +4379,16 @@ pub fn build_excerpt_context_prompt(
     } else if let Some(loc) = ex_doc.frontmatter.display_locator() {
         out.push_str(&format!("Locator: {loc}\n"));
     }
-    let ver_lbl = if ws.library.is_excerpt_verified(source_id, ex_slug) {
-        "verified"
-    } else if ws.library.has_invalid_excerpt_receipt(source_id, ex_slug) {
-        "invalid verification receipt"
-    } else if ws.library.is_excerpt_receipt_stale(source_id, ex_slug) {
-        "modified after verification"
-    } else if ws.library.has_missing_excerpt_receipt(source_id, ex_slug) {
-        "missing verification receipt"
-    } else {
-        ex_doc.frontmatter.status.label()
+    let ver_lbl = match ws.library.effective_excerpt_status(source_id, ex_slug) {
+        crate::library::EffectiveExcerptStatus::Verified => "verified",
+        crate::library::EffectiveExcerptStatus::UnreadableReceipt => "invalid verification receipt",
+        crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => {
+            "modified after verification"
+        }
+        crate::library::EffectiveExcerptStatus::MissingReceipt => "missing verification receipt",
+        crate::library::EffectiveExcerptStatus::OcrUnverified => "ocr_unverified",
+        crate::library::EffectiveExcerptStatus::Draft => "draft",
+        crate::library::EffectiveExcerptStatus::Missing => "missing",
     };
     let susp = if ex_doc.frontmatter.suspect {
         " · SUSPECT"

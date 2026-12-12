@@ -75,7 +75,7 @@ Create Thread cards with `autocrank new-card <thread> "<title>" --kind <claim|de
 | `●` | `OK` | Green | Top rule | Clean `DEF` card, or clean `EX` card with passing checks. | — |
 | `● SRC?` | `SRC?` | Amber | Top rule | Locally passing `CLAIM`, `DEF`, or `EX` waiting on a cited source — either human excerpt sign-off (`1 sgn` / `1 inh`, **agents stay unblocked**) or weak source provenance (`1 cav`, e.g. `abstract_only` or `unrefereed_preprint`). | Human verifies the cited `SRC` excerpt in Library (no referee re-run needed), or upgrades weak source provenance. |
 | `● DEPS` | `DEPS` | Amber | Top rule | Locally passing card waiting on an upstream `dep` that is not clean yet. | Resolve the cited upstream card. |
-| `● LEAN?` | `LEAN?` | Amber | Top rule | Human-verified card in a `formal`-mode thread missing a passing Lean `formal_proof` check. | Bind and pass a Lean 4 `formal_proof` check. |
+| `● LEAN?` | `LEAN?` | Amber | Top rule | Human-verified or prose-refereed card in a `formal`-mode thread missing a passing Lean `formal_proof` check. | Bind and pass a Lean 4 `formal_proof` check. |
 | `● STALE` | `STALE` | Amber | Top rule | Body, premise, convention, or bound check changed after the last pass. | Re-run checks and blind referee (`referee run`). |
 | `● UNREF` | `UNREF` | Amber | Top rule | Bound checks passed on the current hash, but no blind referee has reviewed it yet. | Run a blind referee (`referee run`). |
 | `○ DRAFT` | `DRAFT` | Muted | Top rule | Untested `CLAIM` with no current check or referee pass. | Write proof, run checks, and run blind referee. |

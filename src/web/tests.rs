@@ -307,6 +307,9 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
                     recorded_at: chrono::Utc::now(),
                     check_file_hashes: std::collections::BTreeMap::new(),
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 ..Default::default()
             },
@@ -2092,6 +2095,9 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
                 recorded_at: chrono::Utc::now(),
                 check_file_hashes: std::collections::BTreeMap::new(),
                 unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
             }),
             ..Default::default()
         },
@@ -2113,6 +2119,9 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
                 recorded_at: chrono::Utc::now(),
                 check_file_hashes: std::collections::BTreeMap::new(),
                 unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
             }),
             ..Default::default()
         },
@@ -2307,6 +2316,9 @@ async fn gap_lead_finding_precheck_distinction_and_action_cue_render() {
                 recorded_at: chrono::Utc::now(),
                 check_file_hashes: std::collections::BTreeMap::new(),
                 unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
             }),
             ..Default::default()
         },
@@ -2511,6 +2523,9 @@ async fn second_opinion_multi_verdict_and_effort_settings_render() {
         recorded_at: t0,
         check_file_hashes: std::collections::BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ev.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Gap,
@@ -2524,6 +2539,9 @@ async fn second_opinion_multi_verdict_and_effort_settings_render() {
         recorded_at: t0 + chrono::Duration::seconds(5),
         check_file_hashes: std::collections::BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ws.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -2617,6 +2635,9 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
         recorded_at: chrono::Utc::now(),
         check_file_hashes: std::collections::BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ws.save_evidence("t1", "c1", &ev1).unwrap();
 
@@ -2633,6 +2654,9 @@ async fn stats_page_renders_workspace_progress_ledger_and_share_payloads() {
         recorded_at: chrono::Utc::now(),
         check_file_hashes: std::collections::BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ws.save_evidence("t2", "c2", &ev2).unwrap();
 
@@ -2958,6 +2982,9 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
         notes: "PASS".into(),
         check_file_hashes: BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     fs::create_dir_all(root.join(".evidence/t1")).unwrap();
     fs::write(
@@ -4298,6 +4325,9 @@ provenance = "abstract_only"
                     recorded_at: chrono::Utc::now(),
                     check_file_hashes: std::collections::BTreeMap::new(),
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 ..Default::default()
             },
@@ -4549,6 +4579,9 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         recorded_at: t0,
         check_file_hashes: BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ev.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Pass,
@@ -4562,6 +4595,9 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         recorded_at: t0 + chrono::Duration::seconds(10),
         check_file_hashes: BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -4604,6 +4640,9 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         recorded_at: t0 + chrono::Duration::seconds(20),
         check_file_hashes: BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -4637,6 +4676,9 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         recorded_at: t0,
         check_file_hashes: BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ev_unk.record_referee_pass(RefereeRecord {
         verdict: RefereeVerdict::Pass,
@@ -4650,6 +4692,9 @@ async fn workbench_audit_shows_attempt_count_family_independence_and_swarm_so_co
         recorded_at: t0 + chrono::Duration::seconds(5),
         check_file_hashes: BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ws0.save_evidence("t1", "c1", &ev_unk).unwrap();
     let r3 = app
@@ -4733,6 +4778,9 @@ async fn verify_blocks_empty_note_on_abstain_and_surfaces_abstain_across_views()
         recorded_at: chrono::Utc::now(),
         check_file_hashes: BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ws0.save_evidence("t1", "c1", &ev).unwrap();
 
@@ -4914,6 +4962,9 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
         recorded_at: chrono::Utc::now(),
         check_file_hashes: BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ws0.save_evidence("t1", "c1", &ev_rec).unwrap();
     crate::workspace::lock_card_statement(&ws0, "t1", "c1", false).unwrap();
@@ -5517,6 +5568,9 @@ async fn board_cook_non_frontier_option_a_toolbar_scope_and_preflight() {
         notes: "ABSTAIN_REASON: Missing upstream definition".into(),
         check_file_hashes: std::collections::BTreeMap::new(),
         unanchored_quote: false,
+        proof_audit: None,
+        check_audit: None,
+        excerpt_coverage: None,
     });
     ws0.save_evidence("t1", "leaf-abst", &ev_abst).unwrap();
 
@@ -8916,4 +8970,195 @@ async fn sse_streams_exit_promptly_on_disconnect_and_finished_jobs() {
     .unwrap();
     let txt = String::from_utf8_lossy(&body);
     assert!(txt.contains("line-one") && txt.contains("[done] ok"));
+}
+
+#[tokio::test]
+async fn verify_enforces_override_notes_on_gap_modified_checks_formal_and_blocks_fail() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    crate::workspace::init_workspace(root, "verify-guards", "t1", VerificationMode::Formal)
+        .unwrap();
+    std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+    std::fs::write(root.join("threads/t1/checks/c1.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/c1.md"),
+        "+++\ntitle = \"Guard Claim\"\n[[checks]]\nid = \"c1\"\nkind = \"falsification\"\npath = \"checks/c1.sh\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, $n(n-1) \\ge 0$.\n",
+    )
+    .unwrap();
+
+    let state = Arc::new(AppState::new(
+        root.to_path_buf(),
+        AccessMode::LocalEdit,
+        "test-csrf".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(state);
+    let post_verify = |body: &str| {
+        let app = app.clone();
+        let body = body.to_string();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/t1/c/c1/verify")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header(header::ORIGIN, "http://127.0.0.1:8765")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let ws0 = Workspace::load(root).unwrap();
+    let h0 = evaluate_workspace(&ws0)
+        .card("t1", "c1")
+        .unwrap()
+        .merkle_hash
+        .clone();
+    let chk_h0 = crate::merkle::sha256_file(&root.join("threads/t1/checks/c1.sh")).unwrap();
+
+    // 1. Current FAIL verdict: sign-off MUST fail unconditionally (even with a non-empty note)
+    //    and Workbench UI must suppress the sign-off submit form.
+    ws0.save_evidence(
+        "t1",
+        "c1",
+        &EvidenceFile {
+            referee: Some(RefereeRecord {
+                verdict: RefereeVerdict::Fail,
+                claim_hash: h0.clone(),
+                reviewer: "ref:test".into(),
+                driver: None,
+                model: None,
+                model_family: None,
+                effort: None,
+                notes: "Counterexample found.".into(),
+                recorded_at: chrono::Utc::now(),
+                check_file_hashes: BTreeMap::from([("c1".into(), chk_h0.clone())]),
+                unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fail_resp = post_verify("csrf=test-csrf&note=override").await;
+    assert_eq!(fail_resp.status(), StatusCode::BAD_REQUEST);
+    let wb_fail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c1")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wb_fail_resp.status(), StatusCode::OK);
+    let wb_fail_bytes = wb_fail_resp.into_body().collect().await.unwrap().to_bytes();
+    let wb_fail_html = String::from_utf8_lossy(&wb_fail_bytes);
+    assert!(wb_fail_html.contains("Current referee verdict is FAIL"));
+    assert!(!wb_fail_html.contains("action=\"/t/t1/c/c1/verify\""));
+
+    // 2. Current GAP verdict with waive_gap=false and empty note MUST be rejected (400),
+    //    and non-empty note without waive_gap records `open referee gap on current hash`.
+    ws0.save_evidence(
+        "t1",
+        "c1",
+        &EvidenceFile {
+            referee: Some(RefereeRecord {
+                verdict: RefereeVerdict::Gap,
+                claim_hash: h0.clone(),
+                reviewer: "ref:test".into(),
+                driver: None,
+                model: None,
+                model_family: None,
+                effort: None,
+                notes: "Missing edge case.".into(),
+                recorded_at: chrono::Utc::now(),
+                check_file_hashes: BTreeMap::from([("c1".into(), chk_h0)]),
+                unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gap_empty = post_verify("csrf=test-csrf&note=").await;
+    assert_eq!(gap_empty.status(), StatusCode::BAD_REQUEST);
+    let gap_noted = post_verify("csrf=test-csrf&note=Checked+gap").await;
+    assert_eq!(gap_noted.status(), StatusCode::SEE_OTHER);
+    let ev_after_gap = Workspace::load(root)
+        .unwrap()
+        .load_evidence_strict("t1", "c1")
+        .unwrap()
+        .unwrap();
+    let hs_gap = ev_after_gap.human_signoff.as_ref().unwrap();
+    assert!(
+        hs_gap
+            .had_override_warnings
+            .iter()
+            .any(|w| w.contains("open referee gap")),
+        "expected open referee gap warning: {:?}",
+        hs_gap.had_override_warnings
+    );
+
+    // 3. Current PASS on a Formal thread without formal_proof AND with modified check script:
+    //    empty note MUST be rejected (400), recording both warnings once noted.
+    ws0.save_evidence(
+        "t1",
+        "c1",
+        &EvidenceFile {
+            referee: Some(RefereeRecord {
+                verdict: RefereeVerdict::Pass,
+                claim_hash: h0,
+                reviewer: "ref:test".into(),
+                driver: None,
+                model: None,
+                model_family: None,
+                effort: None,
+                notes: "Prose passes.".into(),
+                recorded_at: chrono::Utc::now(),
+                check_file_hashes: BTreeMap::from([("c1".into(), "stale_hash".into())]),
+                unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let formal_empty = post_verify("csrf=test-csrf&note=").await;
+    assert_eq!(formal_empty.status(), StatusCode::BAD_REQUEST);
+    let formal_noted = post_verify("csrf=test-csrf&note=Verified+by+hand+pending+Lean").await;
+    assert_eq!(formal_noted.status(), StatusCode::SEE_OTHER);
+    let ev_formal = Workspace::load(root)
+        .unwrap()
+        .load_evidence_strict("t1", "c1")
+        .unwrap()
+        .unwrap();
+    let warns = &ev_formal
+        .human_signoff
+        .as_ref()
+        .unwrap()
+        .had_override_warnings;
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.contains("check script modified since last referee pass")),
+        "expected modified check warning: {warns:?}"
+    );
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.contains("formal thread missing passing formal_proof check")),
+        "expected missing formal warning: {warns:?}"
+    );
 }

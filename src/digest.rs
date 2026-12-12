@@ -199,6 +199,9 @@ mod tests {
                     recorded_at: Utc::now(),
                     check_file_hashes: Default::default(),
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: good_hash,
@@ -228,6 +231,9 @@ mod tests {
                     recorded_at: Utc::now(),
                     check_file_hashes: Default::default(),
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 ..Default::default()
             },

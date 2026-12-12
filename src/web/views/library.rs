@@ -628,8 +628,8 @@ pub fn render_library_partial(
                     )
                 };
 
-            let is_verified = lib.is_excerpt_verified(sid, ex_slug);
-            let is_stale_rec = lib.is_excerpt_receipt_stale(sid, ex_slug);
+            let eff_status = lib.effective_excerpt_status(sid, ex_slug);
+            let is_verified = eff_status.is_verified();
             let is_suspect = ex_doc.frontmatter.suspect;
             let default_thread_slug = ws
                 .threads
@@ -904,7 +904,7 @@ pub fn render_library_partial(
                     )
                 })
                 .unwrap_or_default();
-            let signed_by_meta = if !is_stale_rec {
+            let signed_by_meta = if is_verified {
                 ex_receipt
                     .filter(|rec| rec.method == crate::model::ExcerptVerifyMethod::HumanVerified)
                     .and_then(|rec| rec.signed_by.as_deref())
@@ -921,10 +921,19 @@ pub fn render_library_partial(
             };
             let suspect_note = if is_suspect {
                 r#"<span class="meta-sep">|</span><span class="mono t-err">pauses frontier</span>"#
-            } else if is_stale_rec {
-                r#"<span class="meta-sep">|</span><span class="mono t-warn">modified after verify</span>"#
             } else {
-                ""
+                match eff_status {
+                    crate::library::EffectiveExcerptStatus::UnreadableReceipt => {
+                        r#"<span class="meta-sep">|</span><span class="mono t-err">unreadable verification receipt</span>"#
+                    }
+                    crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => {
+                        r#"<span class="meta-sep">|</span><span class="mono t-warn">modified after verify</span>"#
+                    }
+                    crate::library::EffectiveExcerptStatus::MissingReceipt => {
+                        r#"<span class="meta-sep">|</span><span class="mono t-warn">missing verification receipt</span>"#
+                    }
+                    _ => "",
+                }
             };
             let pg_meta = ex_doc
                 .frontmatter

@@ -1,4 +1,4 @@
-use crate::library::parse_source_ref;
+use crate::library::{EffectiveExcerptStatus, parse_source_ref};
 use crate::merkle::{
     CardKey, WorkspaceEvaluation, compute_effective_priorities, compute_next_frontier,
     compute_signoff_queue, parse_card_ref,
@@ -32,7 +32,14 @@ pub struct CardStatusGlyph {
 }
 
 fn flagged_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
-    if st.has_direct_unwaived_gap() {
+    if st.has_direct_corrupt_evidence() {
+        CardStatusGlyph {
+            tone: "err",
+            quiet_code: "ERR",
+            header_code: "ERR",
+            human_verified: false,
+        }
+    } else if st.has_direct_unwaived_gap() {
         CardStatusGlyph {
             tone: "err",
             quiet_code: "GAP",
@@ -46,11 +53,25 @@ fn flagged_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
             header_code: "LINK",
             human_verified: false,
         }
+    } else if st.has_direct_abstain_note_taint() {
+        CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "ABST",
+            header_code: "ABST",
+            human_verified: false,
+        }
     } else if st.has_direct_missing_formal() {
         CardStatusGlyph {
             tone: "warn",
             quiet_code: "LEAN?",
             header_code: "LEAN?",
+            human_verified: false,
+        }
+    } else if st.has_direct_modified_formal() {
+        CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "STALE",
+            header_code: "STALE",
             human_verified: false,
         }
     } else if st.has_upstream_structural_taint() || st.has_structural_taint() {
@@ -74,11 +95,7 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
     if st.state == EpistemicState::DeadEnd {
         return CardStatusGlyph {
             tone: "mute",
-            quiet_code: if st.label.contains("cx witness") {
-                "cx"
-            } else {
-                ""
-            },
+            quiet_code: if st.has_cx_witness { "cx" } else { "" },
             header_code: "DEAD",
             human_verified: false,
         };
@@ -107,7 +124,15 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
             human_verified: false,
         };
     }
-    if st.state == EpistemicState::RefereeGap {
+    if st.has_direct_corrupt_evidence() {
+        return CardStatusGlyph {
+            tone: "err",
+            quiet_code: "ERR",
+            header_code: "ERR",
+            human_verified: false,
+        };
+    }
+    if st.state == EpistemicState::RefereeGap || st.has_direct_unwaived_gap() {
         return CardStatusGlyph {
             tone: "err",
             quiet_code: "GAP",
@@ -115,11 +140,11 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
             human_verified: false,
         };
     }
-    if st.state == EpistemicState::RefereeAbstain {
+    if st.has_direct_broken_ref() {
         return CardStatusGlyph {
-            tone: "warn",
-            quiet_code: "ABST",
-            header_code: "ABST",
+            tone: "err",
+            quiet_code: "LINK",
+            header_code: "LINK",
             human_verified: false,
         };
     }
@@ -128,6 +153,14 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
             tone: "err",
             quiet_code: "SUSP",
             header_code: "SUSP",
+            human_verified: false,
+        };
+    }
+    if st.state == EpistemicState::RefereeAbstain || st.has_direct_abstain_note_taint() {
+        return CardStatusGlyph {
+            tone: "warn",
+            quiet_code: "ABST",
+            header_code: "ABST",
             human_verified: false,
         };
     }
@@ -197,7 +230,7 @@ pub fn card_status_glyph(st: &DerivedClaimState) -> CardStatusGlyph {
         EpistemicState::Example => {
             if !st.taints.is_empty() {
                 flagged_status_glyph(st)
-            } else if st.label.contains("checked") {
+            } else if st.has_any_passed_check {
                 CardStatusGlyph {
                     tone: "ok",
                     quiet_code: "",
@@ -235,47 +268,50 @@ pub fn excerpt_status_glyph(
     ex_doc: &ExcerptDoc,
 ) -> CardStatusGlyph {
     if ex_doc.frontmatter.suspect {
-        CardStatusGlyph {
+        return CardStatusGlyph {
             tone: "err",
             quiet_code: "SUSP",
             header_code: "SUSP",
             human_verified: false,
-        }
-    } else if lib.has_invalid_excerpt_receipt(sid, ex) || lib.is_excerpt_receipt_stale(sid, ex) {
-        CardStatusGlyph {
+        };
+    }
+    match lib.effective_excerpt_status(sid, ex) {
+        EffectiveExcerptStatus::UnreadableReceipt => CardStatusGlyph {
+            tone: "err",
+            quiet_code: "ERR",
+            header_code: "ERR",
+            human_verified: false,
+        },
+        EffectiveExcerptStatus::ModifiedAfterVerify => CardStatusGlyph {
             tone: "warn",
             quiet_code: "MOD",
             header_code: "MOD",
             human_verified: false,
-        }
-    } else if lib.has_missing_excerpt_receipt(sid, ex) {
-        CardStatusGlyph {
+        },
+        EffectiveExcerptStatus::MissingReceipt => CardStatusGlyph {
             tone: "warn",
             quiet_code: "UNV",
             header_code: "UNV",
             human_verified: false,
-        }
-    } else if lib.is_excerpt_verified(sid, ex) {
-        CardStatusGlyph {
+        },
+        EffectiveExcerptStatus::Verified => CardStatusGlyph {
             tone: "ok",
             quiet_code: "",
             header_code: "VER",
             human_verified: false,
-        }
-    } else if ex_doc.frontmatter.status == ExcerptStatus::OcrUnverified {
-        CardStatusGlyph {
+        },
+        EffectiveExcerptStatus::OcrUnverified => CardStatusGlyph {
             tone: "warn",
             quiet_code: "OCR",
             header_code: "OCR",
             human_verified: false,
-        }
-    } else {
-        CardStatusGlyph {
+        },
+        EffectiveExcerptStatus::Draft | EffectiveExcerptStatus::Missing => CardStatusGlyph {
             tone: "warn",
             quiet_code: "DRAFT",
             header_code: "DRAFT",
             human_verified: false,
-        }
+        },
     }
 }
 
@@ -370,7 +406,7 @@ pub fn card_slot_telemetry(
             parts.join(" · ")
         }
         CardKind::DeadEnd => {
-            if st.label.contains("cx witness") {
+            if st.has_cx_witness {
                 "cx witness".to_string()
             } else if checks_total > 0 {
                 "check bound".to_string()
@@ -573,19 +609,18 @@ fn source_node_id(raw_ref: &str) -> String {
 fn card_severity(st: &DerivedClaimState) -> EdgeSeverity {
     if card_status_glyph(st).tone == "err" {
         EdgeSeverity::Blocker
+    } else if st.check_modified_since_referee {
+        EdgeSeverity::Warn
     } else if st.is_clean_green
         || (st.state == EpistemicState::RefereedPass && st.taints.is_empty())
         || (st.state == EpistemicState::Definition && st.taints.is_empty())
-        || (st.state == EpistemicState::Example
-            && st.taints.is_empty()
-            && st.label.contains("checked"))
+        || (st.state == EpistemicState::Example && st.taints.is_empty() && st.has_any_passed_check)
     {
         EdgeSeverity::Clean
     } else if matches!(
         st.state,
         EpistemicState::Stale | EpistemicState::NeedsReferee | EpistemicState::RefereeAbstain
     ) || !st.taints.is_empty()
-        || st.check_modified_since_referee
     {
         EdgeSeverity::Warn
     } else {
@@ -669,7 +704,9 @@ pub fn build_dag_layout(
                         for raw_dep in &doc.frontmatter.deps {
                             let (dt, dc) = parse_card_ref(slug, raw_dep);
                             let dk = CardKey::new(dt, dc);
-                            if dt != slug && ws.card(dt, dc).is_some() {
+                            if dt != slug
+                                && ws.card(dt, dc).is_some_and(ClaimDoc::is_active_work_card)
+                            {
                                 external_cards.insert(dk);
                             }
                         }
@@ -681,7 +718,7 @@ pub fn build_dag_layout(
                         continue;
                     }
                     for (ocid, odoc) in &otd.claims {
-                        if odoc.frontmatter.lifecycle != Lifecycle::Active {
+                        if !odoc.is_active_work_card() {
                             continue;
                         }
                         if odoc.frontmatter.deps.iter().any(|raw| {
@@ -1026,10 +1063,16 @@ pub fn build_dag_layout(
         // Only Structural and SuspectSource taints count as red blockers; passive HumanSignoff
         // (draft/ocr excerpts, scanned PDF) and Caveats are surfaced cleanly via Sign-off.
         for te in &st.taint_entries {
+            let already_summarized = matches!(te.kind, TaintKind::StatementLockBroken)
+                || (te.kind == TaintKind::DependencyCycle && st.state == EpistemicState::Cycle)
+                || (te.kind == TaintKind::FormalCheckModified && st.check_modified_since_referee)
+                || (te.kind == TaintKind::OpenRefereeGap && st.state == EpistemicState::RefereeGap)
+                || (te.kind == TaintKind::AbstainSignoffNoteRequired
+                    && st.state == EpistemicState::RefereeAbstain);
             if matches!(
                 te.category,
                 TaintCategory::Structural | TaintCategory::SuspectSource
-            ) && te.message != "statement lock broken"
+            ) && !already_summarized
                 && !blockers.contains(&te.message)
             {
                 blockers.push(te.message.clone());
@@ -1042,16 +1085,12 @@ pub fn build_dag_layout(
         let direct_signoff_count = st.direct_human_signoff_count();
         let inherited_signoff_count = st.inherited_human_signoff_count();
         let needs_proof_work = doc.frontmatter.kind == CardKind::Claim
-            && (!matches!(
-                st.state,
-                EpistemicState::RefereedPass
-                    | EpistemicState::FormalProved
-                    | EpistemicState::HumanVerified
-                    | EpistemicState::RefereeAbstain
-            ) || st
-                .taint_entries
-                .iter()
-                .any(|t| t.category == TaintCategory::Structural && t.direct));
+            && !st.has_direct_abstain_note_taint()
+            && (st.needs_direct_cook_work()
+                || st.state == EpistemicState::Cycle
+                || st.statement_lock_broken
+                || st.has_direct_broken_ref()
+                || st.has_direct_corrupt_evidence());
 
         let (frontier_rank, frontier_action) = frontier_map
             .get(k)
@@ -1126,10 +1165,15 @@ pub fn build_dag_layout(
     for k in &all_cards {
         if let Some(doc) = ws.card(&k.thread, &k.card) {
             for raw_ref in &doc.frontmatter.sources {
-                source_citers
-                    .entry(raw_ref.clone())
-                    .or_default()
-                    .push(k.clone());
+                let (sid, ex_opt) = parse_source_ref(raw_ref);
+                let canonical_ref = match ex_opt {
+                    Some(ex) => format!("{sid}#{ex}"),
+                    None => sid.to_string(),
+                };
+                let citers = source_citers.entry(canonical_ref).or_default();
+                if !citers.contains(k) {
+                    citers.push(k.clone());
+                }
             }
         }
     }
@@ -1173,8 +1217,7 @@ pub fn build_dag_layout(
         let first_thread = citers.first().map_or("", |c| c.thread.as_str());
         let (title, state_label, tone, sev, href, blockers, is_suspect) = if let Some(ex) = ex_opt {
             if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                let verified = ws.library.is_excerpt_verified(sid, ex);
-                let tampered = ws.library.is_excerpt_receipt_stale(sid, ex);
+                let eff_status = ws.library.effective_excerpt_status(sid, ex);
                 let suspect = ex_doc.frontmatter.suspect;
                 let src_caveat = ws
                     .library
@@ -1188,22 +1231,35 @@ pub fn build_dag_layout(
                     .sources
                     .get(sid)
                     .is_some_and(|s| s.expects_pdf_blob());
+                let target_lbl = if has_pdf { "PDF" } else { "source" };
                 let mut bl = Vec::new();
                 if suspect {
                     suspect_source_count += 1;
                     bl.push("Flagged as suspect — pauses downstream Frontier/Cook".into());
                 }
-                if tampered {
-                    let target_lbl = if has_pdf { "PDF" } else { "source" };
-                    bl.push(format!(
-                        "Modified after verification — re-verify against {target_lbl}"
-                    ));
-                } else if !verified {
-                    let target_lbl = if has_pdf { "PDF" } else { "source" };
-                    bl.push(format!(
-                        "{} excerpt (verify against {target_lbl})",
-                        ex_doc.frontmatter.status.label()
-                    ));
+                match eff_status {
+                    EffectiveExcerptStatus::UnreadableReceipt => {
+                        bl.push(format!(
+                            "Unreadable verification receipt — re-verify against {target_lbl}"
+                        ));
+                    }
+                    EffectiveExcerptStatus::ModifiedAfterVerify => {
+                        bl.push(format!(
+                            "Modified after verification — re-verify against {target_lbl}"
+                        ));
+                    }
+                    EffectiveExcerptStatus::MissingReceipt => {
+                        bl.push(format!(
+                            "Marked verified without receipt — re-verify against {target_lbl}"
+                        ));
+                    }
+                    EffectiveExcerptStatus::Draft | EffectiveExcerptStatus::OcrUnverified => {
+                        bl.push(format!(
+                            "{} excerpt (verify against {target_lbl})",
+                            eff_status.short_label()
+                        ));
+                    }
+                    EffectiveExcerptStatus::Verified | EffectiveExcerptStatus::Missing => {}
                 }
                 if src_caveat {
                     bl.push("Caveat source provenance".into());
@@ -1214,24 +1270,33 @@ pub fn build_dag_layout(
                         BadgeTone::Error,
                         EdgeSeverity::Blocker,
                     )
-                } else if tampered {
-                    (
-                        "modified".to_string(),
-                        BadgeTone::Warning,
-                        EdgeSeverity::Warn,
-                    )
-                } else if !verified || src_caveat {
-                    (
-                        ex_doc.frontmatter.status.label().to_string(),
-                        BadgeTone::Warning,
-                        EdgeSeverity::Warn,
-                    )
                 } else {
-                    (
-                        ex_doc.frontmatter.status.label().to_string(),
-                        BadgeTone::Success,
-                        EdgeSeverity::Clean,
-                    )
+                    match eff_status {
+                        EffectiveExcerptStatus::UnreadableReceipt => (
+                            eff_status.short_label().to_string(),
+                            BadgeTone::Error,
+                            EdgeSeverity::Blocker,
+                        ),
+                        EffectiveExcerptStatus::ModifiedAfterVerify
+                        | EffectiveExcerptStatus::MissingReceipt
+                        | EffectiveExcerptStatus::Draft
+                        | EffectiveExcerptStatus::OcrUnverified
+                        | EffectiveExcerptStatus::Missing => (
+                            eff_status.short_label().to_string(),
+                            BadgeTone::Warning,
+                            EdgeSeverity::Warn,
+                        ),
+                        EffectiveExcerptStatus::Verified if src_caveat => (
+                            eff_status.short_label().to_string(),
+                            BadgeTone::Warning,
+                            EdgeSeverity::Warn,
+                        ),
+                        EffectiveExcerptStatus::Verified => (
+                            eff_status.short_label().to_string(),
+                            BadgeTone::Success,
+                            EdgeSeverity::Clean,
+                        ),
+                    }
                 };
                 (
                     format!("{sid}: {}", ex_doc.frontmatter.title),
@@ -1849,6 +1914,8 @@ mod tests {
                 referee_gap_waived: false,
                 has_passed_falsification: false,
                 has_passed_formal: state == EpistemicState::FormalProved,
+                has_any_passed_check: false,
+                has_cx_witness: false,
                 has_failed_check: false,
                 statement_locked: false,
                 statement_lock_broken: false,
@@ -1856,24 +1923,28 @@ mod tests {
             }
         };
 
-        let mk_entry = |category: TaintCategory, msg: &str, direct: bool| TaintEntry {
-            category,
-            message: msg.into(),
-            direct,
-            origin: (!direct).then(|| "t1/up".into()),
-            excerpt_ref: None,
-        };
+        let mk_entry =
+            |category: TaintCategory, kind: TaintKind, msg: &str, direct: bool| TaintEntry {
+                category,
+                kind,
+                message: msg.into(),
+                direct,
+                origin: (!direct).then(|| "t1/up".into()),
+                excerpt_ref: None,
+            };
 
-        // 1. Direct unwaived gap on HumanVerified -> red GAP + Blocker wire
-        let st_gap = base_state(
+        // 1. Direct unwaived gap on HumanVerified -> red GAP + Blocker wire (even if check modified!)
+        let mut st_gap = base_state(
             EpistemicState::HumanVerified,
             CardKind::Claim,
             vec![mk_entry(
                 TaintCategory::Structural,
+                TaintKind::OpenRefereeGap,
                 "open referee gap on current hash",
                 true,
             )],
         );
+        st_gap.check_modified_since_referee = true;
         let g_gap = card_status_glyph(&st_gap);
         assert_eq!((g_gap.tone, g_gap.header_code), ("err", "GAP"));
         assert_eq!(card_severity(&st_gap), EdgeSeverity::Blocker);
@@ -1884,6 +1955,7 @@ mod tests {
             CardKind::Definition,
             vec![mk_entry(
                 TaintCategory::Structural,
+                TaintKind::BrokenReference,
                 "undefined convention: foo",
                 true,
             )],
@@ -1898,6 +1970,7 @@ mod tests {
             CardKind::Claim,
             vec![mk_entry(
                 TaintCategory::Structural,
+                TaintKind::MissingFormalCheck,
                 "formal thread missing passing formal_proof check",
                 true,
             )],
@@ -1912,6 +1985,7 @@ mod tests {
             CardKind::Claim,
             vec![mk_entry(
                 TaintCategory::Structural,
+                TaintKind::UpstreamStatus,
                 "upstream lem-a (stale)",
                 false,
             )],
@@ -1930,6 +2004,7 @@ mod tests {
                 kind,
                 vec![mk_entry(
                     TaintCategory::HumanSignoff,
+                    TaintKind::UnverifiedExcerpt,
                     "draft excerpt: kott5#lem-1",
                     true,
                 )],
@@ -1944,6 +2019,7 @@ mod tests {
             CardKind::Claim,
             vec![mk_entry(
                 TaintCategory::SuspectSource,
+                TaintKind::SuspectSource,
                 "suspect source: kott5#lem-1",
                 true,
             )],
@@ -1969,6 +2045,7 @@ mod tests {
             CardKind::Claim,
             vec![mk_entry(
                 TaintCategory::Caveat,
+                TaintKind::SourceCaveat,
                 "abstract_only source: p1",
                 true,
             )],
@@ -1982,6 +2059,7 @@ mod tests {
             CardKind::Claim,
             vec![mk_entry(
                 TaintCategory::Caveat,
+                TaintKind::SourceCaveat,
                 "abstract_only source: p1",
                 false,
             )],
@@ -1989,5 +2067,436 @@ mod tests {
         assert_eq!(card_status_glyph(&st_cav_inh).header_code, "SRC?");
         let (_, r_inh, _, t_inh) = card_slot_telemetry(td, doc, &st_cav_inh, None, 0, 0);
         assert_eq!((r_inh.as_str(), t_inh), ("1 inh", "t-sub"));
+    }
+
+    #[test]
+    fn real_workspace_broken_proof_file_dead_dep_abstain_note_and_corrupt_excerpt_classify_cleanly()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace(dir.path(), "typed-taint", "t1", VerificationMode::Hybrid).unwrap();
+        fs::write(
+            dir.path().join("threads/t1/notes/paper.tex"),
+            "\\begin{theorem}\\label{thm:ok}Ok.\\end{theorem}\n\\begin{proof}\\end{proof}\n",
+        )
+        .unwrap();
+        // Definition with broken `#label` fragment (ProofFileError::MissingLabel, starts with "label ")
+        fs::write(
+            dir.path().join("threads/t1/cards/def-broken.md"),
+            "+++\ntitle = \"Broken Def\"\nkind = \"definition\"\nproof_file = \"notes/paper.tex#thm:missing\"\n+++\n\n## Definition\nBroken label def.\n",
+        )
+        .unwrap();
+        // Claim depending on a DEAD card
+        fs::write(
+            dir.path().join("threads/t1/cards/dead-a.md"),
+            "+++\ntitle = \"Dead Route\"\nkind = \"dead_end\"\n+++\n\n## Approach\nTried.\n\n## Obstruction\nFailed.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/uses-dead.md"),
+            "+++\ntitle = \"Uses Dead\"\ndeps = [\"dead-a\"]\n+++\n\n## Statement\nClaim.\n\n## Proof\nProof.\n",
+        )
+        .unwrap();
+        // Claim with empty-note HumanVerified + RefereeAbstain (reached via pass -> verify -> second-opinion abstain)
+        fs::write(
+            dir.path().join("threads/t1/cards/abst-empty.md"),
+            "+++\ntitle = \"Abstain Empty Note\"\n+++\n\n## Statement\nFor all $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\nSince $n \\ge 1$, $n(n-1) \\ge 0$.\n",
+        )
+        .unwrap();
+        // Excerpt with corrupt `.evidence/_excerpts/` JSON
+        fs::write(
+            dir.path().join("library/index.toml"),
+            "[sources.p1]\ncitation = \"Paper 1\"\nprovenance = \"external_ref\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("library/excerpts/p1")).unwrap();
+        fs::write(
+            dir.path().join("library/excerpts/p1/thm1.md"),
+            "+++\ntitle = \"Theorem 1\"\nstatus = \"verified\"\n+++\n\nStatement.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join(".evidence/_excerpts/p1")).unwrap();
+        fs::write(
+            dir.path().join(".evidence/_excerpts/p1/thm1.json"),
+            "{not valid json",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/cites-corrupt.md"),
+            "+++\ntitle = \"Cites Corrupt\"\nsources = [\"p1#thm1\"]\n+++\n\n## Statement\nUses p1.\n\n## Proof\nBy p1.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(dir.path()).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let hash_abst = eval0.card("t1", "abst-empty").unwrap().merkle_hash.clone();
+        let ev_abst = EvidenceFile {
+            referee: Some(RefereeRecord {
+                claim_hash: hash_abst.clone(),
+                verdict: RefereeVerdict::Abstain,
+                reviewer: "ref-2".into(),
+                notes: "Cannot decide.".into(),
+                recorded_at: chrono::Utc::now(),
+                check_file_hashes: BTreeMap::new(),
+                driver: None,
+                model: None,
+                model_family: None,
+                effort: None,
+                unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
+            }),
+            human_signoff: Some(HumanSignoff {
+                claim_hash: hash_abst,
+                note: String::new(),
+                signed_at: chrono::Utc::now(),
+                signed_by: None,
+                had_override_warnings: vec![],
+                waived_referee_gap_hash: None,
+            }),
+            ..Default::default()
+        };
+        ws0.save_evidence("t1", "abst-empty", &ev_abst).unwrap();
+
+        let ws = Workspace::load(dir.path()).unwrap();
+        let eval = evaluate_workspace(&ws);
+
+        // 1. Definition with broken `#label`: direct broken ref, red LINK, Blocker wire, surfaces in Frontier!
+        let st_def = eval.card("t1", "def-broken").unwrap();
+        assert!(st_def.has_direct_broken_ref());
+        assert_eq!(st_def.label, "Definition (broken ref)");
+        let g_def = card_status_glyph(st_def);
+        assert_eq!((g_def.tone, g_def.header_code), ("err", "LINK"));
+        assert_eq!(card_severity(st_def), EdgeSeverity::Blocker);
+        assert!(crate::merkle::check_card_cookable(&ws, &eval, "t1", "def-broken").is_err());
+        let frontier = compute_next_frontier(&ws, &eval, Some("t1"));
+        assert!(
+            frontier.iter().any(
+                |f| f.card == "def-broken" && f.reason == crate::merkle::FrontierReason::Broken
+            ),
+            "broken `#label` Definition must surface on Frontier as Broken: {frontier:?}"
+        );
+
+        // 2. Claim depending on DEAD card: direct broken ref, red LINK, "broken ref" label
+        let st_dead = eval.card("t1", "uses-dead").unwrap();
+        assert!(st_dead.has_direct_broken_ref());
+        let g_dead = card_status_glyph(st_dead);
+        assert_eq!((g_dead.tone, g_dead.header_code), ("err", "LINK"));
+
+        // 3. Empty-note HumanVerified + RefereeAbstain: ABST glyph, excluded from Frontier, included in Signoff!
+        let st_abst = eval.card("t1", "abst-empty").unwrap();
+        assert!(st_abst.has_direct_abstain_note_taint());
+        assert_eq!(st_abst.label, "Verified (abstain note)");
+        let g_abst = card_status_glyph(st_abst);
+        assert_eq!((g_abst.tone, g_abst.header_code), ("warn", "ABST"));
+        assert!(
+            !frontier.iter().any(|f| f.card == "abst-empty"),
+            "empty-note HumanVerified+Abstain must NOT enter agent Frontier"
+        );
+        let signoff = compute_signoff_queue(&ws, &eval, Some("t1"));
+        assert!(
+            signoff
+                .iter()
+                .any(|s| s.card == "abst-empty" && s.is_abstained),
+            "empty-note HumanVerified+Abstain must appear in Sign-off queue: {signoff:?}"
+        );
+
+        // 4. Corrupt excerpt receipt: Board Layer -1 node + excerpt_status_glyph show error/invalid receipt, never "verified"
+        let ex_doc = &ws.library.excerpts["p1"]["thm1"];
+        let eg = excerpt_status_glyph(&ws.library, "p1", "thm1", ex_doc);
+        assert_eq!((eg.tone, eg.header_code), ("err", "ERR"));
+        let layout = build_dag_layout(&ws, &eval, GraphScope::Thread("t1"));
+        let src_node = layout
+            .nodes
+            .iter()
+            .find(|n| n.node_kind == "source" && n.source_id.as_deref() == Some("p1"))
+            .expect("source node for p1#thm1");
+        assert_eq!(src_node.state_label, "invalid receipt");
+        assert_eq!(src_node.tone, BadgeTone::Error);
+        assert!(
+            src_node
+                .blockers
+                .iter()
+                .any(|b| b.contains("Unreadable verification receipt")),
+            "expected unreadable receipt blocker: {:?}",
+            src_node.blockers
+        );
+    }
+
+    #[test]
+    fn graph_layout_excludes_dead_portals_normalizes_sources_handles_crossing_dag_and_modified_check()
+     {
+        // 1. Empty workspace layout produces finite bounds and zero nodes/edges
+        let empty_dir = tempfile::tempdir().unwrap();
+        crate::workspace::init_workspace(
+            empty_dir.path(),
+            "EmptyGraph",
+            "t1",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+        let ws_empty = Workspace::load(empty_dir.path()).unwrap();
+        let eval_empty = evaluate_workspace(&ws_empty);
+        let empty_layout = build_dag_layout(&ws_empty, &eval_empty, GraphScope::Workspace);
+        assert!(empty_layout.nodes.is_empty());
+        assert!(empty_layout.edges.is_empty());
+        assert!(empty_layout.min_x.is_finite() && empty_layout.max_x.is_finite());
+        assert!(empty_layout.min_y.is_finite() && empty_layout.max_y.is_finite());
+
+        // 2. Multi-thread crossing DAG + Layer -1 source dedup + portal exclusions + modified check severity
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "GraphSuite",
+            "t1",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+        crate::workspace::create_thread(
+            root,
+            "t2",
+            "T2",
+            "Other thread",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("library/index.toml"),
+            "[sources.p1]\ncitation = \"Paper 1\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("library/excerpts/p1")).unwrap();
+        std::fs::write(
+            root.join("library/excerpts/p1/e1.md"),
+            "+++\ntitle = \"Thm 1\"\nstatus = \"draft\"\n+++\n\nStatement.\n",
+        )
+        .unwrap();
+
+        std::fs::write(root.join("threads/t1/checks/ok.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        // t2 cross-thread cards: 1 active upstream, 1 active downstream, 1 dead upstream, 1 dead downstream, 1 parked upstream
+        std::fs::write(
+            root.join("threads/t2/cards/active-up.md"),
+            "+++\ntitle = \"Active Up\"\nkind = \"definition\"\n+++\n\n## Definition\nD.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t2/cards/dead-up.md"),
+            "+++\ntitle = \"Dead Up\"\nkind = \"dead_end\"\n+++\n\n## Approach\nA.\n\n## Obstruction\nO.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t2/cards/parked-up.md"),
+            "+++\ntitle = \"Parked Up\"\nlifecycle = \"parked\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t2/cards/active-down.md"),
+            "+++\ntitle = \"Active Down\"\ndeps = [\"t1/v1\"]\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t2/cards/dead-down.md"),
+            "+++\ntitle = \"Dead Down\"\nkind = \"dead_end\"\ndeps = [\"t1/v1\"]\n+++\n\n## Approach\nA.\n\n## Obstruction\nO.\n",
+        )
+        .unwrap();
+
+        // t1 2-layer crossing DAG + whitespace-variant source citation + example + modified-check card
+        std::fs::write(
+            root.join("threads/t1/cards/u1.md"),
+            "+++\ntitle = \"U1\"\ndeps = [\"t2/active-up\"]\nsources = [\"p1#e1\"]\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/u2.md"),
+            "+++\ntitle = \"U2\"\nkind = \"example\"\nsources = [\" p1 # e1 \"]\n+++\n\n## Example\nEx.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/v1.md"),
+            "+++\ntitle = \"V1\"\ndeps = [\"u2\", \"u1\", \"t2/dead-up\"]\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/v2.md"),
+            "+++\ntitle = \"V2\"\ndeps = [\"u1\", \"u2\", \"t2/parked-up\"]\n\n[[checks]]\nid = \"c1\"\nkind = \"falsification\"\nrunner = \"sh\"\npath = \"checks/ok.sh\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let h_v2 = eval0.card("t1", "v2").unwrap().merkle_hash.clone();
+        let old_h = crate::merkle::sha256_file(&root.join("threads/t1/checks/ok.sh")).unwrap();
+        let mut rmap = BTreeMap::new();
+        rmap.insert("c1".into(), old_h.clone());
+        ws0.save_evidence(
+            "t1",
+            "v2",
+            &EvidenceFile {
+                checks: BTreeMap::from([(
+                    "c1".into(),
+                    CheckReceipt {
+                        check_id: "c1".into(),
+                        kind: CheckKind::Falsification,
+                        claim_hash: h_v2.clone(),
+                        file_hash: old_h,
+                        passed: true,
+                        exit_code: 0,
+                        duration_ms: 1,
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        lean_axioms: None,
+                        lean_signature: None,
+                        ran_at: chrono::Utc::now(),
+                        lean_import_hashes: BTreeMap::new(),
+                        spec_hash: None,
+                    },
+                )]),
+                referee: Some(RefereeRecord {
+                    claim_hash: h_v2.clone(),
+                    verdict: RefereeVerdict::Pass,
+                    reviewer: "ref".into(),
+                    notes: "ok".into(),
+                    recorded_at: chrono::Utc::now(),
+                    check_file_hashes: rmap,
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: h_v2,
+                    note: "signed".into(),
+                    signed_at: chrono::Utc::now(),
+                    signed_by: None,
+                    had_override_warnings: vec![],
+                    waived_referee_gap_hash: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Modify check script to trigger check_modified_since_referee
+        std::fs::write(
+            root.join("threads/t1/checks/ok.sh"),
+            "#!/bin/sh\n# mod\nexit 0\n",
+        )
+        .unwrap();
+        // Also make a clean standalone modified-check card without parked dep so is_clean_green == true
+        std::fs::write(
+            root.join("threads/t1/cards/clean-mod.md"),
+            "+++\ntitle = \"Clean Mod\"\n\n[[checks]]\nid = \"c1\"\nkind = \"falsification\"\nrunner = \"sh\"\npath = \"checks/ok.sh\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        let ws1 = Workspace::load(root).unwrap();
+        let eval1 = evaluate_workspace(&ws1);
+        let h_cm = eval1.card("t1", "clean-mod").unwrap().merkle_hash.clone();
+        let mut rmap2 = BTreeMap::new();
+        rmap2.insert("c1".into(), "stale_hash".into());
+        ws1.save_evidence(
+            "t1",
+            "clean-mod",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    claim_hash: h_cm.clone(),
+                    verdict: RefereeVerdict::Pass,
+                    reviewer: "ref".into(),
+                    notes: "ok".into(),
+                    recorded_at: chrono::Utc::now(),
+                    check_file_hashes: rmap2,
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: h_cm,
+                    note: "signed".into(),
+                    signed_at: chrono::Utc::now(),
+                    signed_by: None,
+                    had_override_warnings: vec![],
+                    waived_referee_gap_hash: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+
+        // Modified-check HumanVerified card emits EdgeSeverity::Warn (not Clean) and needs_proof_work == true
+        let st_cm = eval.card("t1", "clean-mod").unwrap();
+        assert!(st_cm.is_clean_green && st_cm.check_modified_since_referee);
+        assert_eq!(card_severity(st_cm), EdgeSeverity::Warn);
+
+        let layout = build_dag_layout(&ws, &eval, GraphScope::Thread("t1"));
+        let card_slugs: BTreeSet<String> = layout
+            .nodes
+            .iter()
+            .filter(|n| n.node_kind == "card")
+            .map(|n| format!("{}/{}", n.thread, n.slug))
+            .collect();
+        assert!(card_slugs.contains("t2/active-up"));
+        assert!(card_slugs.contains("t2/active-down"));
+        assert!(
+            !card_slugs.contains("t2/dead-up"),
+            "DeadEnd upstream portal must be excluded: {card_slugs:?}"
+        );
+        assert!(
+            !card_slugs.contains("t2/dead-down"),
+            "DeadEnd downstream portal must be excluded: {card_slugs:?}"
+        );
+        assert!(
+            !card_slugs.contains("t2/parked-up"),
+            "Parked upstream portal must be excluded: {card_slugs:?}"
+        );
+
+        let cm_node = layout
+            .nodes
+            .iter()
+            .find(|n| n.slug == "clean-mod")
+            .expect("clean-mod node");
+        assert!(
+            cm_node.needs_proof_work,
+            "modified check card must have needs_proof_work = true"
+        );
+
+        // Layer -1 source dedup: `"p1#e1"` and `" p1 # e1 "` collapse to 1 source node with cite_count == 2
+        let src_nodes: Vec<&GraphNode> = layout
+            .nodes
+            .iter()
+            .filter(|n| n.node_kind == "source")
+            .collect();
+        assert_eq!(
+            src_nodes.len(),
+            1,
+            "whitespace-variant source refs must collapse to 1 node: {src_nodes:?}"
+        );
+        assert_eq!(src_nodes[0].cite_count, 2);
+
+        // Verify all node coordinates are finite and pairwise non-overlapping
+        for (i, a) in layout.nodes.iter().enumerate() {
+            assert!(a.x.is_finite() && a.y.is_finite() && a.w > 0.0 && a.h > 0.0);
+            for b in &layout.nodes[i + 1..] {
+                let overlap_x = a.x < b.x + b.w && b.x < a.x + a.w;
+                let overlap_y = a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "overlapping layout nodes {} and {}",
+                    a.id,
+                    b.id
+                );
+            }
+        }
     }
 }

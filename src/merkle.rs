@@ -1,4 +1,4 @@
-use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
+use crate::library::{EffectiveExcerptStatus, parse_source_ref, resolve_excerpt_context_ref};
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace, safe_join};
 use serde::{Deserialize, Serialize};
@@ -131,27 +131,115 @@ impl WorkspaceEvaluation {
 /// `example`), unified `SRC` library excerpts (`context`, shared `conventions`, unhashed `## Notes`,
 /// `suspect`), statement locks, non-destructive excerpt verification with legacy hash compatibility,
 /// typed taint categories, and post-referee check script modification warnings.
+/// Find every card participating in a directed dependency cycle (SCC of size >= 2 or self-loop)
+/// over non-`DeadEnd` `deps` edges in deterministic O(V + E) time using Tarjan's SCC algorithm.
+fn find_cycle_nodes(ws: &Workspace) -> BTreeSet<CardKey> {
+    struct Tarjan<'a> {
+        ws: &'a Workspace,
+        next_index: usize,
+        indices: BTreeMap<CardKey, usize>,
+        lowlink: BTreeMap<CardKey, usize>,
+        stack: Vec<CardKey>,
+        on_stack: BTreeSet<CardKey>,
+        cycles: BTreeSet<CardKey>,
+    }
+
+    impl Tarjan<'_> {
+        fn strongconnect(&mut self, v: &CardKey) {
+            let idx = self.next_index;
+            self.next_index += 1;
+            self.indices.insert(v.clone(), idx);
+            self.lowlink.insert(v.clone(), idx);
+            self.stack.push(v.clone());
+            self.on_stack.insert(v.clone());
+
+            let mut self_loop = false;
+            if let Some(doc) = self.ws.card(&v.thread, &v.card)
+                && doc.frontmatter.kind != CardKind::DeadEnd
+            {
+                let mut deps: Vec<CardKey> = doc
+                    .frontmatter
+                    .deps
+                    .iter()
+                    .filter_map(|raw| {
+                        let (dt, dc) = parse_card_ref(&v.thread, raw);
+                        self.ws.card(dt, dc).map(|_| CardKey::new(dt, dc))
+                    })
+                    .collect();
+                deps.sort();
+                deps.dedup();
+                for w in deps {
+                    if w == *v {
+                        self_loop = true;
+                    }
+                    if !self.indices.contains_key(&w) {
+                        self.strongconnect(&w);
+                        if let Some(w_low) = self.lowlink.get(&w).copied()
+                            && let Some(v_low) = self.lowlink.get_mut(v)
+                            && w_low < *v_low
+                        {
+                            *v_low = w_low;
+                        }
+                    } else if self.on_stack.contains(&w)
+                        && let Some(w_idx) = self.indices.get(&w).copied()
+                        && let Some(v_low) = self.lowlink.get_mut(v)
+                        && w_idx < *v_low
+                    {
+                        *v_low = w_idx;
+                    }
+                }
+            }
+
+            if self.lowlink.get(v).copied() == Some(idx) {
+                let mut scc = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack.remove(&w);
+                    let done = w == *v;
+                    scc.push(w);
+                    if done {
+                        break;
+                    }
+                }
+                if scc.len() >= 2 || self_loop {
+                    for node in scc {
+                        self.cycles.insert(node);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tarjan = Tarjan {
+        ws,
+        next_index: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        cycles: BTreeSet::new(),
+    };
+    for (t_slug, td) in &ws.threads {
+        for c_id in td.claims.keys() {
+            let key = CardKey::new(t_slug, c_id);
+            if !tarjan.indices.contains_key(&key) {
+                tarjan.strongconnect(&key);
+            }
+        }
+    }
+    tarjan.cycles
+}
+
 pub fn evaluate_workspace(ws: &Workspace) -> WorkspaceEvaluation {
     let mut hashes: BTreeMap<CardKey, String> = BTreeMap::new();
     let mut legacy_hashes: BTreeMap<CardKey, String> = BTreeMap::new();
-    let mut cycles: BTreeSet<CardKey> = BTreeSet::new();
+    let cycles = find_cycle_nodes(ws);
 
     // 1. Compute canonical (status-free excerpt) and legacy (status-included excerpt) Merkle hashes.
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
             let key = CardKey::new(t_slug, c_id);
-            let mut stack = Vec::new();
-            compute_hash(ws, &key, false, &mut stack, &mut hashes, &mut cycles);
-            let mut lstack = Vec::new();
-            let mut lcycles = BTreeSet::new();
-            compute_hash(
-                ws,
-                &key,
-                true,
-                &mut lstack,
-                &mut legacy_hashes,
-                &mut lcycles,
-            );
+            compute_hash(ws, &key, false, &mut hashes, &cycles);
+            compute_hash(ws, &key, true, &mut legacy_hashes, &cycles);
         }
     }
 
@@ -216,18 +304,14 @@ fn compute_hash(
     ws: &Workspace,
     key: &CardKey,
     include_excerpt_status: bool,
-    stack: &mut Vec<CardKey>,
     hashes: &mut BTreeMap<CardKey, String>,
-    cycles: &mut BTreeSet<CardKey>,
+    cycles: &BTreeSet<CardKey>,
 ) -> String {
+    if cycles.contains(key) {
+        return "CYCLE".to_string();
+    }
     if let Some(h) = hashes.get(key) {
         return h.clone();
-    }
-    if let Some(pos) = stack.iter().position(|k| k == key) {
-        for cyc in &stack[pos..] {
-            cycles.insert(cyc.clone());
-        }
-        return "CYCLE".to_string();
     }
 
     let Some(thread) = ws.threads.get(&key.thread) else {
@@ -236,8 +320,6 @@ fn compute_hash(
     let Some(claim) = thread.claims.get(&key.card) else {
         return format!("MISSING:{key}");
     };
-
-    stack.push(key.clone());
 
     let mut hasher = Sha256::new();
     hasher.update(b"autocrank-merkle-v1\n");
@@ -288,7 +370,7 @@ fn compute_hash(
             hasher.update(b"\nDEAD_DEP:");
             hasher.update(dep_label.as_bytes());
         } else {
-            let dh = compute_hash(ws, dk, include_excerpt_status, stack, hashes, cycles);
+            let dh = compute_hash(ws, dk, include_excerpt_status, hashes, cycles);
             hasher.update(b"\nDEP:");
             hasher.update(dep_label.as_bytes());
             hasher.update(b"=");
@@ -392,10 +474,7 @@ fn compute_hash(
     // (and triggers `check_modified_since_referee` warning) without invalidating downstream proofs.
 
     let digest = hex::encode(hasher.finalize());
-    stack.pop();
-    if !cycles.contains(key) {
-        hashes.insert(key.clone(), digest.clone());
-    }
+    hashes.insert(key.clone(), digest.clone());
     digest
 }
 
@@ -572,17 +651,20 @@ pub fn restamp_legacy_receipts(
                     }
                 }
                 let new_ref_finding_hash = next_ev.referee.as_ref().map(|r| r.finding_hash());
-                if let Some(ref mut h) = next_ev.human_signoff
-                    && &h.claim_hash == old_legacy
-                {
-                    h.claim_hash = canon.clone();
-                    if let (Some(old_fh), Some(new_fh)) =
-                        (&old_ref_finding_hash, &new_ref_finding_hash)
+                if let Some(ref mut h) = next_ev.human_signoff {
+                    if &h.claim_hash == old_legacy {
+                        h.claim_hash = canon.clone();
+                        changed = true;
+                    }
+                    if &h.claim_hash == canon
+                        && let (Some(old_fh), Some(new_fh)) =
+                            (&old_ref_finding_hash, &new_ref_finding_hash)
+                        && old_fh != new_fh
                         && h.waived_referee_gap_hash.as_deref() == Some(old_fh.as_str())
                     {
                         h.waived_referee_gap_hash = Some(new_fh.clone());
+                        changed = true;
                     }
-                    changed = true;
                 }
 
                 Ok((changed, changed))
@@ -627,6 +709,7 @@ fn collect_excerpt_taints(
             taint_entries,
             TaintEntry {
                 category: TaintCategory::SuspectSource,
+                kind: TaintKind::SuspectSource,
                 message: format!("suspect source: {sid}#{ex_slug}"),
                 direct: true,
                 origin: None,
@@ -635,59 +718,69 @@ fn collect_excerpt_taints(
         );
     }
 
-    if ws.library.has_invalid_excerpt_receipt(sid, ex_slug) {
-        diagnostics.push(format!(
-            "library excerpt `{sid}#{ex_slug}` has unreadable verification receipt"
-        ));
-        push_taint_entry(
-            taint_entries,
-            TaintEntry {
-                category: TaintCategory::HumanSignoff,
-                message: format!("unreadable receipt: {sid}#{ex_slug}"),
-                direct: true,
-                origin: None,
-                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-            },
-        );
-    } else if ws.library.is_excerpt_receipt_stale(sid, ex_slug) {
-        diagnostics.push(format!(
-            "library excerpt `{sid}#{ex_slug}` modified after verification"
-        ));
-        push_taint_entry(
-            taint_entries,
-            TaintEntry {
-                category: TaintCategory::HumanSignoff,
-                message: format!("modified after verify: {sid}#{ex_slug}"),
-                direct: true,
-                origin: None,
-                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-            },
-        );
-    } else if ws.library.has_missing_excerpt_receipt(sid, ex_slug) {
-        diagnostics.push(format!(
-            "library excerpt `{sid}#{ex_slug}` is marked verified without a receipt in `.evidence/_excerpts/` (re-verify or run `autocrank migrate-hashes` in an interactive terminal)"
-        ));
-        push_taint_entry(
-            taint_entries,
-            TaintEntry {
-                category: TaintCategory::HumanSignoff,
-                message: format!("missing receipt: {sid}#{ex_slug}"),
-                direct: true,
-                origin: None,
-                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-            },
-        );
-    } else if d.frontmatter.status != ExcerptStatus::Verified {
-        push_taint_entry(
-            taint_entries,
-            TaintEntry {
-                category: TaintCategory::HumanSignoff,
-                message: format!("{} excerpt: {sid}#{ex_slug}", d.frontmatter.status.label()),
-                direct: true,
-                origin: None,
-                excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
-            },
-        );
+    match ws.library.effective_excerpt_status(sid, ex_slug) {
+        EffectiveExcerptStatus::UnreadableReceipt => {
+            diagnostics.push(format!(
+                "library excerpt `{sid}#{ex_slug}` has unreadable verification receipt"
+            ));
+            push_taint_entry(
+                taint_entries,
+                TaintEntry {
+                    category: TaintCategory::HumanSignoff,
+                    kind: TaintKind::InvalidExcerptReceipt,
+                    message: format!("unreadable receipt: {sid}#{ex_slug}"),
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+                },
+            );
+        }
+        EffectiveExcerptStatus::ModifiedAfterVerify => {
+            diagnostics.push(format!(
+                "library excerpt `{sid}#{ex_slug}` modified after verification"
+            ));
+            push_taint_entry(
+                taint_entries,
+                TaintEntry {
+                    category: TaintCategory::HumanSignoff,
+                    kind: TaintKind::ModifiedExcerpt,
+                    message: format!("modified after verify: {sid}#{ex_slug}"),
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+                },
+            );
+        }
+        EffectiveExcerptStatus::MissingReceipt => {
+            diagnostics.push(format!(
+                "library excerpt `{sid}#{ex_slug}` is marked verified without a receipt in `.evidence/_excerpts/` (re-verify or run `autocrank migrate-hashes` in an interactive terminal)"
+            ));
+            push_taint_entry(
+                taint_entries,
+                TaintEntry {
+                    category: TaintCategory::HumanSignoff,
+                    kind: TaintKind::MissingExcerptReceipt,
+                    message: format!("missing receipt: {sid}#{ex_slug}"),
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+                },
+            );
+        }
+        EffectiveExcerptStatus::Draft | EffectiveExcerptStatus::OcrUnverified => {
+            push_taint_entry(
+                taint_entries,
+                TaintEntry {
+                    category: TaintCategory::HumanSignoff,
+                    kind: TaintKind::UnverifiedExcerpt,
+                    message: format!("{} excerpt: {sid}#{ex_slug}", d.frontmatter.status.label()),
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: Some((sid.to_string(), ex_slug.to_string())),
+                },
+            );
+        }
+        EffectiveExcerptStatus::Verified | EffectiveExcerptStatus::Missing => {}
     }
 
     for cid in &d.frontmatter.conventions {
@@ -699,6 +792,7 @@ fn collect_excerpt_taints(
                 taint_entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
+                    kind: TaintKind::BrokenReference,
                     message: format!("undefined convention: {cid} (on {sid}#{ex_slug})"),
                     direct: true,
                     origin: None,
@@ -721,6 +815,7 @@ fn collect_excerpt_taints(
                     taint_entries,
                     TaintEntry {
                         category: TaintCategory::Caveat,
+                        kind: TaintKind::SourceCaveat,
                         message: format!("{} source: {csid}", lsrc.provenance.label()),
                         direct: true,
                         origin: None,
@@ -737,6 +832,7 @@ fn collect_excerpt_taints(
                 taint_entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
+                    kind: TaintKind::BrokenReference,
                     message: format!("missing excerpt: {csid}#{cex}"),
                     direct: true,
                     origin: None,
@@ -760,33 +856,44 @@ fn flagged_reason_and_tone(
     {
         return ("suspect source", BadgeTone::Error);
     }
-    if taint_entries.iter().any(|t| {
-        t.category == TaintCategory::Structural
-            && t.direct
-            && t.message.starts_with("corrupt evidence receipt:")
-    }) {
+    if taint_entries
+        .iter()
+        .any(|t| t.direct && t.kind == TaintKind::CorruptEvidence)
+    {
         return ("corrupt receipt", BadgeTone::Error);
     }
-    if taint_entries.iter().any(|t| {
-        t.category == TaintCategory::Structural
-            && t.direct
-            && t.message == "open referee gap on current hash"
-    }) {
+    if taint_entries
+        .iter()
+        .any(|t| t.direct && t.kind == TaintKind::StatementLockBroken)
+    {
+        return ("lock broken", BadgeTone::Error);
+    }
+    if taint_entries
+        .iter()
+        .any(|t| t.direct && t.kind == TaintKind::OpenRefereeGap)
+    {
         return ("open gap", BadgeTone::Error);
     }
-    if taint_entries.iter().any(|t| {
-        t.category == TaintCategory::Structural
-            && t.direct
-            && (t.message.starts_with("missing ") || t.message.starts_with("undefined "))
-    }) {
+    if taint_entries.iter().any(TaintEntry::is_direct_broken_ref) {
         return ("broken ref", BadgeTone::Error);
     }
-    if taint_entries.iter().any(|t| {
-        t.category == TaintCategory::Structural
-            && t.direct
-            && t.message == "formal thread missing passing formal_proof check"
-    }) {
+    if taint_entries
+        .iter()
+        .any(|t| t.direct && t.kind == TaintKind::MissingFormalCheck)
+    {
         return ("missing formal", BadgeTone::Warning);
+    }
+    if taint_entries
+        .iter()
+        .any(|t| t.direct && t.kind == TaintKind::FormalCheckModified)
+    {
+        return ("formal stale", BadgeTone::Warning);
+    }
+    if taint_entries
+        .iter()
+        .any(|t| t.direct && t.kind == TaintKind::AbstainSignoffNoteRequired)
+    {
+        return ("abstain note", BadgeTone::Warning);
     }
     if taint_entries
         .iter()
@@ -846,6 +953,7 @@ fn derive_card(
     if cycles.contains(key) || !visiting.insert(key.clone()) {
         let cyc_entry = TaintEntry {
             category: TaintCategory::Structural,
+            kind: TaintKind::DependencyCycle,
             message: "dependency cycle".into(),
             direct: true,
             origin: None,
@@ -871,6 +979,8 @@ fn derive_card(
             referee_gap_waived: false,
             has_passed_falsification: false,
             has_passed_formal: false,
+            has_any_passed_check: false,
+            has_cx_witness: false,
             has_failed_check: false,
             statement_locked,
             statement_lock_broken,
@@ -891,6 +1001,7 @@ fn derive_card(
             &mut taint_entries,
             TaintEntry {
                 category: TaintCategory::Structural,
+                kind: TaintKind::StatementLockBroken,
                 message: "statement lock broken".into(),
                 direct: true,
                 origin: None,
@@ -908,6 +1019,7 @@ fn derive_card(
             &mut taint_entries,
             TaintEntry {
                 category: TaintCategory::Structural,
+                kind: TaintKind::CorruptEvidence,
                 message: format!("corrupt evidence receipt: {ev_err}"),
                 direct: true,
                 origin: None,
@@ -926,6 +1038,7 @@ fn derive_card(
             &mut taint_entries,
             TaintEntry {
                 category: TaintCategory::Structural,
+                kind: TaintKind::BrokenProofFile,
                 message: msg,
                 direct: true,
                 origin: None,
@@ -940,6 +1053,7 @@ fn derive_card(
                 &mut taint_entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
+                    kind: TaintKind::BrokenReference,
                     message: format!("undefined convention: {cid}"),
                     direct: true,
                     origin: None,
@@ -962,6 +1076,7 @@ fn derive_card(
                         &mut taint_entries,
                         TaintEntry {
                             category: TaintCategory::Structural,
+                            kind: TaintKind::BrokenReference,
                             message: format!("missing excerpt: {sid}#{ex_slug}"),
                             direct: true,
                             origin: None,
@@ -991,11 +1106,11 @@ fn derive_card(
             }
         }
 
-        let source_taint_cat = |prov: SourceProvenance| -> TaintCategory {
+        let source_taint_cat = |prov: SourceProvenance| -> (TaintCategory, TaintKind) {
             if prov.clears_with_verified_excerpt() {
-                TaintCategory::HumanSignoff
+                (TaintCategory::HumanSignoff, TaintKind::SourceSignoff)
             } else {
-                TaintCategory::Caveat
+                (TaintCategory::Caveat, TaintKind::SourceCaveat)
             }
         };
 
@@ -1003,10 +1118,12 @@ fn derive_card(
             if src.provenance.is_tainted()
                 && !(src.provenance.clears_with_verified_excerpt() && excerpt_pinned_existing)
             {
+                let (cat, tk) = source_taint_cat(src.provenance);
                 push_taint_entry(
                     &mut taint_entries,
                     TaintEntry {
-                        category: source_taint_cat(src.provenance),
+                        category: cat,
+                        kind: tk,
                         message: format!("{} source: {sid}", src.provenance.label()),
                         direct: true,
                         origin: None,
@@ -1017,8 +1134,36 @@ fn derive_card(
             if let Some(ref sp) = src.path {
                 match safe_join(&thread.dir, sp) {
                     Ok(p) if p.is_file() => {}
-                    Ok(_) => diagnostics.push(format!("source `{sid}` missing file `{sp}`")),
-                    Err(e) => diagnostics.push(format!("source `{sid}` invalid path: {e}")),
+                    Ok(_) => {
+                        let msg = format!("source `{sid}` missing file `{sp}`");
+                        diagnostics.push(msg.clone());
+                        push_taint_entry(
+                            &mut taint_entries,
+                            TaintEntry {
+                                category: TaintCategory::Structural,
+                                kind: TaintKind::BrokenReference,
+                                message: msg,
+                                direct: true,
+                                origin: None,
+                                excerpt_ref: None,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("source `{sid}` invalid path: {e}");
+                        diagnostics.push(msg.clone());
+                        push_taint_entry(
+                            &mut taint_entries,
+                            TaintEntry {
+                                category: TaintCategory::Structural,
+                                kind: TaintKind::BrokenReference,
+                                message: msg,
+                                direct: true,
+                                origin: None,
+                                excerpt_ref: None,
+                            },
+                        );
+                    }
                 }
             }
         } else if let Some(lsrc) = ws.library.index.sources.get(sid) {
@@ -1028,10 +1173,12 @@ fn derive_card(
             if lsrc.provenance.is_tainted()
                 && !(lsrc.provenance.clears_with_verified_excerpt() && excerpt_pinned_existing)
             {
+                let (cat, tk) = source_taint_cat(lsrc.provenance);
                 push_taint_entry(
                     &mut taint_entries,
                     TaintEntry {
-                        category: source_taint_cat(lsrc.provenance),
+                        category: cat,
+                        kind: tk,
                         message: format!("{} source: {sid}", lsrc.provenance.label()),
                         direct: true,
                         origin: None,
@@ -1045,6 +1192,7 @@ fn derive_card(
                 &mut taint_entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
+                    kind: TaintKind::BrokenReference,
                     message: format!("missing source: {sid}"),
                     direct: true,
                     origin: None,
@@ -1063,27 +1211,107 @@ fn derive_card(
                 .is_some()
         });
         if !resolved {
-            diagnostics.push(format!("unresolved audited_excerpt `{raw_ae}`"));
+            let msg = format!("unresolved audited_excerpt `{raw_ae}`");
+            diagnostics.push(msg.clone());
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    kind: TaintKind::BrokenReference,
+                    message: msg,
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: None,
+                },
+            );
         }
     }
     for ch in &claim.frontmatter.checks {
         match safe_join(&thread.dir, &ch.path) {
             Ok(p) if p.is_file() => {}
-            Ok(_) => diagnostics.push(format!("check `{}` missing file `{}`", ch.id, ch.path)),
-            Err(e) => diagnostics.push(format!("check `{}` invalid path: {e}", ch.id)),
+            Ok(_) => {
+                let msg = format!("check `{}` missing file `{}`", ch.id, ch.path);
+                diagnostics.push(msg.clone());
+                push_taint_entry(
+                    &mut taint_entries,
+                    TaintEntry {
+                        category: TaintCategory::Structural,
+                        kind: TaintKind::BrokenReference,
+                        message: msg,
+                        direct: true,
+                        origin: None,
+                        excerpt_ref: None,
+                    },
+                );
+            }
+            Err(e) => {
+                let msg = format!("check `{}` invalid path: {e}", ch.id);
+                diagnostics.push(msg.clone());
+                push_taint_entry(
+                    &mut taint_entries,
+                    TaintEntry {
+                        category: TaintCategory::Structural,
+                        kind: TaintKind::BrokenReference,
+                        message: msg,
+                        direct: true,
+                        origin: None,
+                        excerpt_ref: None,
+                    },
+                );
+            }
         }
         if ch.kind == CheckKind::FormalProof && ch.target.is_none() {
-            diagnostics.push(format!(
+            let msg = format!(
                 "formal_proof check `{}` requires `target` theorem name",
                 ch.id
-            ));
+            );
+            diagnostics.push(msg.clone());
+            push_taint_entry(
+                &mut taint_entries,
+                TaintEntry {
+                    category: TaintCategory::Structural,
+                    kind: TaintKind::BrokenReference,
+                    message: msg,
+                    direct: true,
+                    origin: None,
+                    excerpt_ref: None,
+                },
+            );
         }
     }
     if let Some(ref lf) = claim.frontmatter.lean_file {
         match safe_join(&thread.dir, lf) {
             Ok(p) if p.is_file() => {}
-            Ok(_) => diagnostics.push(format!("lean_file `{lf}` not found")),
-            Err(e) => diagnostics.push(format!("lean_file invalid path `{lf}`: {e}")),
+            Ok(_) => {
+                let msg = format!("lean_file `{lf}` not found");
+                diagnostics.push(msg.clone());
+                push_taint_entry(
+                    &mut taint_entries,
+                    TaintEntry {
+                        category: TaintCategory::Structural,
+                        kind: TaintKind::BrokenReference,
+                        message: msg,
+                        direct: true,
+                        origin: None,
+                        excerpt_ref: None,
+                    },
+                );
+            }
+            Err(e) => {
+                let msg = format!("lean_file invalid path `{lf}`: {e}");
+                diagnostics.push(msg.clone());
+                push_taint_entry(
+                    &mut taint_entries,
+                    TaintEntry {
+                        category: TaintCategory::Structural,
+                        kind: TaintKind::BrokenReference,
+                        message: msg,
+                        direct: true,
+                        origin: None,
+                        excerpt_ref: None,
+                    },
+                );
+            }
         }
     }
 
@@ -1102,6 +1330,7 @@ fn derive_card(
                 &mut taint_entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
+                    kind: TaintKind::BrokenReference,
                     message: format!("missing upstream: {dep_disp}"),
                     direct: true,
                     origin: None,
@@ -1110,10 +1339,10 @@ fn derive_card(
             );
             continue;
         }
-        let up = derive_card(ws, &dk, visiting, hashes, legacy_hashes, cycles, states);
         if kind == CardKind::DeadEnd {
             continue;
         }
+        let up = derive_card(ws, &dk, visiting, hashes, legacy_hashes, cycles, states);
         let up_clean_role = matches!(
             up.state,
             EpistemicState::RefereedPass
@@ -1128,6 +1357,7 @@ fn derive_card(
                 &mut taint_entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
+                    kind: TaintKind::DeadDep,
                     message: format!("depends on DEAD card: {dep_disp}"),
                     direct: true,
                     origin: Some(dk.to_string()),
@@ -1144,6 +1374,7 @@ fn derive_card(
                 &mut taint_entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
+                    kind: TaintKind::UpstreamStatus,
                     message: format!("upstream {dep_disp} ({})", dep_doc.frontmatter.lifecycle),
                     direct: false,
                     origin: Some(dk.to_string()),
@@ -1155,6 +1386,7 @@ fn derive_card(
                 &mut taint_entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
+                    kind: TaintKind::UpstreamStatus,
                     message: format!("upstream {dep_disp} ({})", up.label.to_lowercase()),
                     direct: false,
                     origin: Some(dk.to_string()),
@@ -1166,6 +1398,7 @@ fn derive_card(
                 &mut taint_entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
+                    kind: TaintKind::UpstreamStatus,
                     message: format!("upstream {dep_disp} (check failed)"),
                     direct: false,
                     origin: Some(dk.to_string()),
@@ -1174,19 +1407,19 @@ fn derive_card(
             );
         }
         for ut in &up.taint_entries {
-            let normalized = if dep_t != key.thread
-                && let Some(rest) = ut.message.strip_prefix("upstream ")
-            {
-                let mut parts = rest.splitn(2, ' ');
-                let raw_ref = parts.next().unwrap_or("");
-                let tail = parts.next().unwrap_or("");
-                let (rt, rc) = parse_card_ref(dep_t, raw_ref);
-                let disp = CardKey::new(rt, rc).display_for(&key.thread);
-                if tail.is_empty() {
-                    format!("upstream {disp}")
+            let normalized = if dep_t != key.thread && ut.kind == TaintKind::UpstreamStatus {
+                let tail = ut
+                    .message
+                    .find(" (")
+                    .map(|idx| &ut.message[idx..])
+                    .unwrap_or("");
+                let disp = if let Some(ref orig) = ut.origin {
+                    let (ot, oc) = parse_card_ref(dep_t, orig);
+                    CardKey::new(ot, oc).display_for(&key.thread)
                 } else {
-                    format!("upstream {disp} {tail}")
-                }
+                    dk.display_for(&key.thread)
+                };
+                format!("upstream {disp}{tail}")
             } else {
                 ut.message.clone()
             };
@@ -1194,6 +1427,7 @@ fn derive_card(
                 &mut taint_entries,
                 TaintEntry {
                     category: ut.category,
+                    kind: ut.kind,
                     message: normalized,
                     direct: false,
                     origin: ut.origin.clone().or_else(|| Some(dk.to_string())),
@@ -1225,6 +1459,7 @@ fn derive_card(
             &mut taint_entries,
             TaintEntry {
                 category: TaintCategory::Structural,
+                kind: TaintKind::DuplicateCheckId,
                 message: format!("duplicate check id `{dup_id}`"),
                 direct: true,
                 origin: None,
@@ -1292,12 +1527,14 @@ fn derive_card(
         && is_formal_thread
         && claim.frontmatter.lifecycle == Lifecycle::Active
         && !has_passed_formal
-        && human_current
+        && (human_current
+            || (referee_current && referee.is_some_and(|r| r.verdict == RefereeVerdict::Pass)))
     {
         push_taint_entry(
             &mut taint_entries,
             TaintEntry {
                 category: TaintCategory::Structural,
+                kind: TaintKind::MissingFormalCheck,
                 message: "formal thread missing passing formal_proof check".into(),
                 direct: true,
                 origin: None,
@@ -1310,6 +1547,7 @@ fn derive_card(
             &mut taint_entries,
             TaintEntry {
                 category: TaintCategory::Structural,
+                kind: TaintKind::FormalCheckModified,
                 message: "formal check added or modified since last referee pass".into(),
                 direct: true,
                 origin: None,
@@ -1337,6 +1575,7 @@ fn derive_card(
             &mut taint_entries,
             TaintEntry {
                 category: TaintCategory::Structural,
+                kind: TaintKind::OpenRefereeGap,
                 message: "open referee gap on current hash".into(),
                 direct: true,
                 origin: None,
@@ -1354,6 +1593,7 @@ fn derive_card(
             &mut taint_entries,
             TaintEntry {
                 category: TaintCategory::Structural,
+                kind: TaintKind::AbstainSignoffNoteRequired,
                 message: "referee abstained (sign-off note required)".into(),
                 direct: true,
                 origin: None,
@@ -1412,8 +1652,8 @@ fn derive_card(
 
     let taints: Vec<String> = taint_entries.iter().map(|e| e.message.clone()).collect();
 
-    // NEVER render a green badge if any flag, failed check, or broken statement lock exists!
-    let flagged = !taint_entries.is_empty() || has_failed_check;
+    // NEVER render a green badge if any flag, failed check, structural diagnostic, or broken lock exists!
+    let flagged = !taint_entries.is_empty() || has_failed_check || !diagnostics.is_empty();
     let (flag_reason, flag_tone) = flagged_reason_and_tone(&taint_entries, has_failed_check);
     let (mut label, mut tone, mut is_clean_green) = match state {
         EpistemicState::Definition => {
@@ -1540,6 +1780,8 @@ fn derive_card(
         referee_gap_waived,
         has_passed_falsification,
         has_passed_formal,
+        has_any_passed_check,
+        has_cx_witness: kind == CardKind::DeadEnd && (has_failed_falsify || has_passed_sanity),
         has_failed_check,
         statement_locked,
         statement_lock_broken,
@@ -2058,12 +2300,13 @@ pub fn compute_next_frontier_for(
                 });
                 continue;
             }
-            // Check direct missing/undefined structural taints on ALL CardKinds (including DEF/EX)
+            // Check direct broken references or corrupt evidence on ALL CardKinds (including DEF/EX)
             // so a broken Definition or Example never deadlocks downstream claims out of `next`.
-            if let Some(direct_missing) = st.taint_entries.iter().find(|t| {
-                t.category == TaintCategory::Structural
-                    && t.direct
-                    && (t.message.starts_with("missing ") || t.message.starts_with("undefined "))
+            if let Some(direct_broken) = st.taint_entries.iter().find(|t| {
+                t.is_direct_broken_ref()
+                    || (t.direct
+                        && t.category == TaintCategory::Structural
+                        && t.kind == TaintKind::CorruptEvidence)
             }) {
                 items.push(FrontierItem {
                     thread: t_slug.clone(),
@@ -2076,10 +2319,10 @@ pub fn compute_next_frontier_for(
                     label: st.label.clone(),
                     short_hash: st.short_hash.clone(),
                     unblocks_count: count_downstream(&key),
-                    detail: direct_missing.message.clone(),
+                    detail: direct_broken.message.clone(),
                     suggested_action: format!(
                         "resolve `{}` on `{t_slug}/{c_id}`",
-                        direct_missing.message
+                        direct_broken.message
                     ),
                 });
                 continue;
@@ -2096,34 +2339,35 @@ pub fn compute_next_frontier_for(
                 continue;
             }
 
-            // Already passed/verified claims need agent work ONLY if they carry a direct structural taint
-            // (e.g. open referee gap on current hash or formal check modified since last referee).
+            // Already passed/verified claims need agent work ONLY if they carry a direct agent-actionable
+            // structural taint (never `AbstainSignoffNoteRequired`, which belongs in human Sign-off).
             if matches!(
                 st.state,
                 EpistemicState::RefereedPass
                     | EpistemicState::FormalProved
                     | EpistemicState::HumanVerified
             ) {
-                if let Some(direct_struct) = st
-                    .taint_entries
-                    .iter()
-                    .find(|t| t.category == TaintCategory::Structural && t.direct)
-                {
-                    let is_ref_missing = direct_struct.message.starts_with("missing ")
-                        || direct_struct.message.starts_with("undefined ");
+                if let Some(direct_struct) = st.taint_entries.iter().find(|t| {
+                    t.category == TaintCategory::Structural
+                        && t.direct
+                        && t.kind != TaintKind::AbstainSignoffNoteRequired
+                }) {
+                    let reason = match direct_struct.kind {
+                        TaintKind::BrokenProofFile
+                        | TaintKind::BrokenReference
+                        | TaintKind::DeadDep
+                        | TaintKind::CorruptEvidence
+                        | TaintKind::DuplicateCheckId => FrontierReason::Broken,
+                        TaintKind::OpenRefereeGap => FrontierReason::RefereeGap,
+                        _ => FrontierReason::Stale,
+                    };
                     items.push(FrontierItem {
                         thread: t_slug.clone(),
                         card: c_id.clone(),
                         title: doc.frontmatter.title.clone(),
                         kind: doc.frontmatter.kind,
                         priority: eff_prio,
-                        reason: if is_ref_missing {
-                            FrontierReason::Broken
-                        } else if direct_struct.message.contains("open referee gap") {
-                            FrontierReason::RefereeGap
-                        } else {
-                            FrontierReason::Stale
-                        },
+                        reason,
                         state: st.state,
                         label: st.label.clone(),
                         short_hash: st.short_hash.clone(),
@@ -2132,6 +2376,23 @@ pub fn compute_next_frontier_for(
                         suggested_action: format!(
                             "resolve `{}` on `{t_slug}/{c_id}` and re-verify",
                             direct_struct.message
+                        ),
+                    });
+                } else if st.check_modified_since_referee && !st.has_direct_abstain_note_taint() {
+                    items.push(FrontierItem {
+                        thread: t_slug.clone(),
+                        card: c_id.clone(),
+                        title: doc.frontmatter.title.clone(),
+                        kind: doc.frontmatter.kind,
+                        priority: eff_prio,
+                        reason: FrontierReason::Stale,
+                        state: st.state,
+                        label: st.label.clone(),
+                        short_hash: st.short_hash.clone(),
+                        unblocks_count: count_downstream(&key),
+                        detail: "bound check script modified since last referee pass".into(),
+                        suggested_action: format!(
+                            "re-run checks and blind referee on `{t_slug}/{c_id}`"
                         ),
                     });
                 }
@@ -2291,7 +2552,7 @@ pub fn check_card_cookable(
     }
     if st.has_direct_broken_ref() {
         return Err(format!(
-            "Card `{thread}/{card}` has a broken convention or source reference; resolve it before cooking"
+            "Card `{thread}/{card}` has a broken proof_file, convention, source, or check reference; resolve it before cooking"
         ));
     }
     if st.has_suspect_taint() {
@@ -2476,7 +2737,7 @@ pub fn compute_signoff_queue_for(
             continue;
         }
         for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active {
+            if !doc.is_active_work_card() {
                 continue;
             }
             let key = CardKey::new(t_slug, c_id);
@@ -2506,7 +2767,8 @@ pub fn compute_signoff_queue_for(
             direct_excerpts.dedup();
             let direct_count = st.direct_human_signoff_count();
             let is_suspect = !suspect_excerpts.is_empty();
-            let is_abstained = st.state == EpistemicState::RefereeAbstain;
+            let is_abstained =
+                st.state == EpistemicState::RefereeAbstain || st.has_direct_abstain_note_taint();
             let abstain_reason = if is_abstained {
                 td.evidence
                     .get(c_id)
@@ -2741,6 +3003,9 @@ mod tests {
                     recorded_at: Utc::now(),
                     check_file_hashes: check_hashes,
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 referee_passes: Vec::new(),
                 human_signoff: Some(HumanSignoff {
@@ -2836,6 +3101,9 @@ mod tests {
                     recorded_at: chrono::Utc::now(),
                     check_file_hashes: BTreeMap::new(),
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 ..Default::default()
             },
@@ -3211,6 +3479,9 @@ mod tests {
                     recorded_at: Utc::now(),
                     check_file_hashes: BTreeMap::new(),
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 ..Default::default()
             },
@@ -3241,6 +3512,9 @@ mod tests {
                     recorded_at: Utc::now(),
                     check_file_hashes: BTreeMap::new(),
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: h1,
@@ -3275,6 +3549,9 @@ mod tests {
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         };
         let gap_fp = gap_rec.finding_hash();
         ws3.save_evidence(
@@ -3318,6 +3595,9 @@ mod tests {
                     recorded_at: Utc::now(),
                     check_file_hashes: BTreeMap::new(),
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 human_signoff: Some(HumanSignoff {
                     claim_hash: st4.merkle_hash.clone(),
@@ -3351,6 +3631,9 @@ mod tests {
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         };
         let fail_fp = fail_rec.finding_hash();
         ws5.save_evidence(
@@ -3578,6 +3861,9 @@ mod tests {
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         });
         ev_gap.human_signoff = Some(HumanSignoff {
             claim_hash: h_a4,
@@ -3637,6 +3923,9 @@ mod tests {
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         });
         ws0.save_evidence("t1", "lem1", &ev).unwrap();
 
@@ -3986,6 +4275,9 @@ mod tests {
             recorded_at: Utc::now(),
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         });
         ev.human_signoff = Some(HumanSignoff {
             claim_hash: pinned1_hash.clone(),
@@ -4215,6 +4507,9 @@ mod tests {
                 notes: "ok".into(),
                 check_file_hashes: BTreeMap::new(),
                 unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
             }),
             ..Default::default()
         };
@@ -4323,6 +4618,9 @@ mod tests {
             notes: "note".into(),
             check_file_hashes: BTreeMap::new(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         };
         let mk_human = |hash: &str| HumanSignoff {
             claim_hash: hash.into(),
@@ -4511,6 +4809,9 @@ Formal.
                     notes: "ok".into(),
                     check_file_hashes: BTreeMap::new(),
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 ..Default::default()
             },
@@ -4559,6 +4860,9 @@ Formal.
                     notes: "ok".into(),
                     check_file_hashes: BTreeMap::new(),
                     unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
                 }),
                 ..Default::default()
             },
@@ -4610,5 +4914,732 @@ Formal.
         assert!(!st3.is_clean_green);
         assert!(!st3.has_passed_formal);
         assert!(st3.taints.iter().any(|t| t.contains("duplicate check id")));
+    }
+
+    #[test]
+    fn formal_mode_taints_prose_refereed_pass_and_clears_on_formal_proof() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "formal-checks", "formal_t", VerificationMode::Formal).unwrap();
+        crate::workspace::create_thread(
+            root,
+            "down_t",
+            "Downstream",
+            "Depends on formal_t",
+            VerificationMode::Formal,
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("threads/formal_t/formal")).unwrap();
+        fs::write(
+            root.join("threads/formal_t/formal/Up.lean"),
+            "theorem Up.main : True := trivial\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("threads/down_t/formal")).unwrap();
+        fs::write(
+            root.join("threads/down_t/formal/Down.lean"),
+            "theorem Down.main : True := trivial\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/formal_t/cards/up.md"),
+            "+++\ntitle = \"Upstream Formal Claim\"\n[[checks]]\nid = \"lean_up\"\nkind = \"formal_proof\"\npath = \"formal/Up.lean\"\ntarget = \"Up.main\"\n+++\n\n## Statement\n\nTrue holds.\n\n## Proof\n\nBy triviality.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/down_t/cards/down.md"),
+            "+++\ntitle = \"Downstream Formal Claim\"\ndeps = [\"formal_t/up\"]\n[[checks]]\nid = \"lean_down\"\nkind = \"formal_proof\"\npath = \"formal/Down.lean\"\ntarget = \"Down.main\"\n+++\n\n## Statement\n\nTrue implies True.\n\n## Proof\n\nBy up.\n",
+        )
+        .unwrap();
+
+        // 1. Prose-only RefereedPass on formal_t/up (no passing formal_proof check yet)
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let h_up = eval0.card("formal_t", "up").unwrap().merkle_hash.clone();
+        let h_down = eval0.card("down_t", "down").unwrap().merkle_hash.clone();
+        let up_spec = ws0.card("formal_t", "up").unwrap().frontmatter.checks[0].clone();
+        let down_spec = ws0.card("down_t", "down").unwrap().frontmatter.checks[0].clone();
+        let up_lean_hash = sha256_file(&root.join("threads/formal_t/formal/Up.lean")).unwrap();
+        let down_lean_hash = sha256_file(&root.join("threads/down_t/formal/Down.lean")).unwrap();
+
+        ws0.save_evidence(
+            "formal_t",
+            "up",
+            &EvidenceFile {
+                referee: Some(RefereeRecord {
+                    claim_hash: h_up.clone(),
+                    verdict: RefereeVerdict::Pass,
+                    reviewer: "ref".into(),
+                    notes: "Prose passes.".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: BTreeMap::from([("lean_up".into(), up_lean_hash.clone())]),
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut down_checks = BTreeMap::new();
+        down_checks.insert(
+            "lean_down".into(),
+            CheckReceipt {
+                check_id: "lean_down".into(),
+                kind: CheckKind::FormalProof,
+                claim_hash: h_down.clone(),
+                file_hash: down_lean_hash.clone(),
+                passed: true,
+                exit_code: 0,
+                duration_ms: 10,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                lean_axioms: Some(vec!["propext".into()]),
+                lean_signature: Some("@Down.main : True".into()),
+                ran_at: Utc::now(),
+                lean_import_hashes: BTreeMap::new(),
+                spec_hash: Some(down_spec.spec_hash()),
+            },
+        );
+        ws0.save_evidence(
+            "down_t",
+            "down",
+            &EvidenceFile {
+                checks: down_checks,
+                referee: Some(RefereeRecord {
+                    claim_hash: h_down.clone(),
+                    verdict: RefereeVerdict::Pass,
+                    reviewer: "ref".into(),
+                    notes: "Down passes.".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: BTreeMap::from([("lean_down".into(), down_lean_hash)]),
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        let eval1 = evaluate_workspace(&ws1);
+        let st_up = eval1.card("formal_t", "up").unwrap();
+        assert_eq!(st_up.state, EpistemicState::RefereedPass);
+        assert!(st_up.has_direct_missing_formal());
+        assert!(!st_up.is_clean_green);
+        assert!(st_up.needs_direct_cook_work());
+        assert!(check_card_cookable(&ws1, &eval1, "formal_t", "up").is_ok());
+
+        // Downstream FormalProved card MUST inherit structural taint and NOT be clean green!
+        let st_down = eval1.card("down_t", "down").unwrap();
+        assert_eq!(st_down.state, EpistemicState::FormalProved);
+        assert!(!st_down.is_clean_green);
+        assert!(st_down.has_upstream_structural_taint());
+
+        // Frontier still surfaces formal_t/up!
+        let fr = compute_next_frontier(&ws1, &eval1, Some("formal_t"));
+        assert!(fr.iter().any(|i| i.card == "up"));
+
+        // Passing formal_proof clears MissingFormalCheck and turns down_t/down clean green!
+        ws1.update_evidence_strict("formal_t", "up", |ev| {
+            ev.checks.insert(
+                "lean_up".into(),
+                CheckReceipt {
+                    check_id: "lean_up".into(),
+                    kind: CheckKind::FormalProof,
+                    claim_hash: h_up.clone(),
+                    file_hash: up_lean_hash,
+                    passed: true,
+                    exit_code: 0,
+                    duration_ms: 10,
+                    stdout_tail: String::new(),
+                    stderr_tail: String::new(),
+                    lean_axioms: Some(vec!["propext".into()]),
+                    lean_signature: Some("@Up.main : True".into()),
+                    ran_at: Utc::now(),
+                    lean_import_hashes: BTreeMap::new(),
+                    spec_hash: Some(up_spec.spec_hash()),
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let ws2 = Workspace::load(root).unwrap();
+        let eval2 = evaluate_workspace(&ws2);
+        assert!(eval2.card("formal_t", "up").unwrap().is_clean_green);
+        assert!(eval2.card("down_t", "down").unwrap().is_clean_green);
+    }
+
+    #[test]
+    fn sanity_check_semantics_and_legacy_gap_waiver_restamp() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "sanity-waiver", "formal_t", VerificationMode::Formal).unwrap();
+        // 2. CheckKind::Sanity semantics + Definition/Example failure semantics
+        fs::write(
+            root.join("threads/formal_t/checks/s.sh"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+        let s_hash = sha256_file(&root.join("threads/formal_t/checks/s.sh")).unwrap();
+        fs::write(
+            root.join("threads/formal_t/cards/san-claim.md"),
+            "+++\ntitle = \"Sanity Claim\"\n[[checks]]\nid = \"s\"\nkind = \"sanity\"\npath = \"checks/s.sh\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/formal_t/cards/ex-fail.md"),
+            "+++\ntitle = \"Failing Example\"\nkind = \"example\"\n[[checks]]\nid = \"s\"\nkind = \"sanity\"\npath = \"checks/s.sh\"\n+++\n\n## Example\nE.\n",
+        )
+        .unwrap();
+        let ws_s0 = Workspace::load(root).unwrap();
+        let eval_s0 = evaluate_workspace(&ws_s0);
+        let h_sc = eval_s0
+            .card("formal_t", "san-claim")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        let h_ex = eval_s0
+            .card("formal_t", "ex-fail")
+            .unwrap()
+            .merkle_hash
+            .clone();
+        let sc_spec = ws_s0
+            .card("formal_t", "san-claim")
+            .unwrap()
+            .frontmatter
+            .checks[0]
+            .clone();
+        let ex_spec = ws_s0
+            .card("formal_t", "ex-fail")
+            .unwrap()
+            .frontmatter
+            .checks[0]
+            .clone();
+
+        // Passing sanity leaves Claim Untested (not NeedsReferee)
+        ws_s0
+            .save_evidence(
+                "formal_t",
+                "san-claim",
+                &EvidenceFile {
+                    checks: BTreeMap::from([(
+                        "s".into(),
+                        CheckReceipt {
+                            check_id: "s".into(),
+                            kind: CheckKind::Sanity,
+                            claim_hash: h_sc.clone(),
+                            file_hash: s_hash.clone(),
+                            passed: true,
+                            exit_code: 0,
+                            duration_ms: 1,
+                            stdout_tail: String::new(),
+                            stderr_tail: String::new(),
+                            lean_axioms: None,
+                            lean_signature: None,
+                            ran_at: Utc::now(),
+                            lean_import_hashes: BTreeMap::new(),
+                            spec_hash: Some(sc_spec.spec_hash()),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ws_s1 = Workspace::load(root).unwrap();
+        let eval_s1 = evaluate_workspace(&ws_s1);
+        assert_eq!(
+            eval_s1.card("formal_t", "san-claim").unwrap().state,
+            EpistemicState::Untested
+        );
+
+        // Failing sanity sets has_failed_check (without Falsified) & enters FrontierReason::Broken;
+        // Failing Example check yields "Example (check failed)".
+        ws_s1
+            .update_evidence_strict("formal_t", "san-claim", |ev| {
+                ev.checks.get_mut("s").unwrap().passed = false;
+                ev.checks.get_mut("s").unwrap().exit_code = 1;
+                Ok(())
+            })
+            .unwrap();
+        ws_s1
+            .save_evidence(
+                "formal_t",
+                "ex-fail",
+                &EvidenceFile {
+                    checks: BTreeMap::from([(
+                        "s".into(),
+                        CheckReceipt {
+                            check_id: "s".into(),
+                            kind: CheckKind::Sanity,
+                            claim_hash: h_ex,
+                            file_hash: s_hash,
+                            passed: false,
+                            exit_code: 1,
+                            duration_ms: 1,
+                            stdout_tail: String::new(),
+                            stderr_tail: String::new(),
+                            lean_axioms: None,
+                            lean_signature: None,
+                            ran_at: Utc::now(),
+                            lean_import_hashes: BTreeMap::new(),
+                            spec_hash: Some(ex_spec.spec_hash()),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ws_s2 = Workspace::load(root).unwrap();
+        let eval_s2 = evaluate_workspace(&ws_s2);
+        let st_sc = eval_s2.card("formal_t", "san-claim").unwrap();
+        assert_eq!(st_sc.state, EpistemicState::Untested);
+        assert!(st_sc.has_failed_check);
+        assert!(!st_sc.is_clean_green);
+        assert!(
+            compute_next_frontier(&ws_s2, &eval_s2, Some("formal_t"))
+                .iter()
+                .any(|f| f.card == "san-claim" && f.reason == FrontierReason::Broken)
+        );
+        assert_eq!(
+            eval_s2.card("formal_t", "ex-fail").unwrap().label,
+            "Example (check failed)"
+        );
+
+        // 3. restamp_legacy_receipts preserves human GAP waiver when human_signoff already holds canonical hash
+        crate::workspace::create_thread(
+            root,
+            "inf_t",
+            "Informal",
+            "Legacy waiver",
+            VerificationMode::Informal,
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.p1]\ncitation = \"Paper 1\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/p1")).unwrap();
+        fs::write(
+            root.join("library/excerpts/p1/e1.md"),
+            "+++\ntitle = \"E1\"\nstatus = \"draft\"\n+++\n\nLemma body.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/inf_t/cards/waived.md"),
+            "+++\ntitle = \"Waived Claim\"\nsources = [\"p1#e1\"]\n+++\n\n## Statement\nStmt.\n\n## Proof\nProof.\n",
+        )
+        .unwrap();
+        let ws_w0 = Workspace::load(root).unwrap();
+        let eval_w0 = evaluate_workspace(&ws_w0);
+        let st_w0 = eval_w0.card("inf_t", "waived").unwrap();
+        let legacy_h = st_w0
+            .legacy_merkle_hash
+            .clone()
+            .expect("draft excerpt produces legacy hash");
+        let canon_h = st_w0.merkle_hash.clone();
+        let leg_ref = RefereeRecord {
+            claim_hash: legacy_h,
+            verdict: RefereeVerdict::Gap,
+            reviewer: "ref".into(),
+            notes: "Minor gap.".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: BTreeMap::new(),
+            driver: None,
+            model: None,
+            model_family: None,
+            effort: None,
+            unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
+        };
+        let old_fh = leg_ref.finding_hash();
+        ws_w0
+            .save_evidence(
+                "inf_t",
+                "waived",
+                &EvidenceFile {
+                    referee: Some(leg_ref),
+                    human_signoff: Some(HumanSignoff {
+                        claim_hash: canon_h,
+                        note: "Checked gap by hand.".into(),
+                        signed_at: Utc::now(),
+                        signed_by: None,
+                        had_override_warnings: vec!["waived referee gap".into()],
+                        waived_referee_gap_hash: Some(old_fh),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Verify the excerpt (which calls restamp_legacy_receipts!)
+        crate::library::set_excerpt_status(root, "p1", "e1", ExcerptStatus::Verified).unwrap();
+        let ws_w1 = Workspace::load(root).unwrap();
+        let eval_w1 = evaluate_workspace(&ws_w1);
+        let st_w1 = eval_w1.card("inf_t", "waived").unwrap();
+        assert!(
+            st_w1.referee_gap_waived,
+            "restamp_legacy_receipts must preserve canonical HumanSignoff GAP waiver"
+        );
+        assert!(st_w1.is_clean_green);
+    }
+
+    #[test]
+    fn broken_check_lean_audited_excerpt_and_source_path_emit_taints_and_block_green() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "BrokenRefsTest", "t1", VerificationMode::Informal)
+            .unwrap();
+
+        fs::write(
+            root.join("threads/t1/sources.toml"),
+            "[sources.local_missing]\ncitation = \"Local PDF\"\nprovenance = \"local_pdf\"\npath = \"notes/missing.pdf\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/checks/ok.lean"),
+            "theorem t : True := trivial\n",
+        )
+        .unwrap();
+
+        let cards = [
+            (
+                "missing-check",
+                "+++\ntitle = \"Missing Check\"\n\n[[checks]]\nid = \"c1\"\nkind = \"falsification\"\nrunner = \"python3\"\npath = \"checks/nope.py\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+            ),
+            (
+                "missing-target",
+                "+++\ntitle = \"Missing Target\"\n\n[[checks]]\nid = \"lean1\"\nkind = \"formal_proof\"\nrunner = \"lean\"\npath = \"checks/ok.lean\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+            ),
+            (
+                "missing-lean-file",
+                "+++\ntitle = \"Missing Lean File\"\nlean_file = \"formal/Absent.lean\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+            ),
+            (
+                "missing-audited",
+                "+++\ntitle = \"Missing Audited\"\naudited_excerpt = \"ghost#thm1\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+            ),
+            (
+                "missing-src-path",
+                "+++\ntitle = \"Missing Source Path\"\nsources = [\"local_missing\"]\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+            ),
+            (
+                "downstream",
+                "+++\ntitle = \"Downstream\"\ndeps = [\"missing-check\"]\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+            ),
+        ];
+        for (slug, body) in &cards {
+            fs::write(root.join(format!("threads/t1/cards/{slug}.md")), body).unwrap();
+        }
+
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        for (slug, _) in &cards {
+            let st = eval0.card("t1", slug).unwrap();
+            ws0.save_evidence(
+                "t1",
+                slug,
+                &EvidenceFile {
+                    human_signoff: Some(HumanSignoff {
+                        claim_hash: st.merkle_hash.clone(),
+                        note: "signoff".into(),
+                        signed_at: Utc::now(),
+                        signed_by: None,
+                        had_override_warnings: vec![],
+                        waived_referee_gap_hash: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+
+        for slug in [
+            "missing-check",
+            "missing-target",
+            "missing-lean-file",
+            "missing-audited",
+            "missing-src-path",
+        ] {
+            let st = eval.card("t1", slug).unwrap();
+            assert!(
+                !st.is_clean_green,
+                "{slug} with structural diagnostic must never be clean green"
+            );
+            assert!(
+                st.has_direct_broken_ref(),
+                "{slug} must carry direct BrokenReference taint; got {:?}",
+                st.taint_entries
+            );
+            assert!(!st.diagnostics.is_empty(), "{slug} must record diagnostic");
+        }
+
+        let down = eval.card("t1", "downstream").unwrap();
+        assert!(
+            !down.is_clean_green,
+            "downstream of broken-check card must inherit taint and not be clean green"
+        );
+        assert!(
+            down.taint_entries
+                .iter()
+                .any(|t| !t.direct && t.category == TaintCategory::Structural),
+            "downstream must receive transitive structural taint: {:?}",
+            down.taint_entries
+        );
+
+        let frontier = compute_next_frontier(&ws, &eval, None);
+        assert!(
+            frontier
+                .iter()
+                .any(|f| f.card == "missing-check" && f.reason == FrontierReason::Broken),
+            "broken check card must surface in frontier as Broken: {frontier:?}"
+        );
+    }
+
+    #[test]
+    fn tarjan_scc_cycles_dead_end_symmetry_signoff_exclusion_and_modified_check_frontier() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "SccDeadEndTest", "t1", VerificationMode::Informal)
+            .unwrap();
+
+        // 1. 15-node cyclic clique completes instantaneously in O(V+E)
+        for i in 0..15 {
+            let deps: Vec<String> = (0..15)
+                .filter(|&j| j != i)
+                .map(|j| format!("\"k{j:02}\""))
+                .collect();
+            fs::write(
+                root.join(format!("threads/t1/cards/k{i:02}.md")),
+                format!(
+                    "+++\ntitle = \"Clique {i}\"\ndeps = [{}]\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+                    deps.join(", ")
+                ),
+            )
+            .unwrap();
+        }
+
+        // 2. Intersecting cycles: b -> c -> b and b -> a -> c, plus non-cyclic downstream d -> a
+        fs::write(
+            root.join("threads/t1/cards/a.md"),
+            "+++\ntitle = \"A\"\ndeps = [\"c\"]\n+++\n\n## Statement\nA.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/b.md"),
+            "+++\ntitle = \"B\"\ndeps = [\"a\", \"c\"]\n+++\n\n## Statement\nB.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c.md"),
+            "+++\ntitle = \"C\"\ndeps = [\"b\"]\n+++\n\n## Statement\nC.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/d.md"),
+            "+++\ntitle = \"D\"\ndeps = [\"a\"]\n+++\n\n## Statement\nD.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+
+        // 3. Alphabetically symmetric Claim <-> DeadEnd pairs + draft excerpt cited only by DeadEnd
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.p1]\ncitation = \"Paper 1\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/p1")).unwrap();
+        fs::write(
+            root.join("library/excerpts/p1/e1.md"),
+            "+++\ntitle = \"E1\"\nstatus = \"draft\"\n+++\n\nTheorem statement.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/a-claim.md"),
+            "+++\ntitle = \"A Claim\"\ndeps = [\"d-dead\"]\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/d-dead.md"),
+            "+++\ntitle = \"D Dead\"\nkind = \"dead_end\"\ndeps = [\"a-claim\"]\nsources = [\"p1#e1\"]\naudited_excerpt = \"p1#e1\"\n+++\n\n## Approach\nFailed.\n\n## Obstruction\nCounterexample.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/a-dead.md"),
+            "+++\ntitle = \"A Dead\"\nkind = \"dead_end\"\ndeps = [\"z-claim\"]\n+++\n\n## Approach\nFailed.\n\n## Obstruction\nCounterexample.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/z-claim.md"),
+            "+++\ntitle = \"Z Claim\"\ndeps = [\"a-dead\"]\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+
+        // 4. Non-formal check edited after HumanVerified -> stays clean green, enters Frontier as Stale
+        fs::write(root.join("threads/t1/checks/c1.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(
+            root.join("threads/t1/cards/mod-check.md"),
+            "+++\ntitle = \"Modified Check\"\n\n[[checks]]\nid = \"c1\"\nkind = \"falsification\"\nrunner = \"sh\"\npath = \"checks/c1.sh\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        let eval0 = evaluate_workspace(&ws0);
+        let h_mod = eval0.card("t1", "mod-check").unwrap().merkle_hash.clone();
+        let old_chk_hash = sha256_file(&root.join("threads/t1/checks/c1.sh")).unwrap();
+        let mut ref_hashes = BTreeMap::new();
+        ref_hashes.insert("c1".into(), old_chk_hash.clone());
+        ws0.save_evidence(
+            "t1",
+            "mod-check",
+            &EvidenceFile {
+                checks: BTreeMap::from([(
+                    "c1".into(),
+                    CheckReceipt {
+                        check_id: "c1".into(),
+                        kind: CheckKind::Falsification,
+                        claim_hash: h_mod.clone(),
+                        file_hash: old_chk_hash,
+                        passed: true,
+                        exit_code: 0,
+                        duration_ms: 1,
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        lean_axioms: None,
+                        lean_signature: None,
+                        ran_at: Utc::now(),
+                        lean_import_hashes: BTreeMap::new(),
+                        spec_hash: None,
+                    },
+                )]),
+                referee: Some(RefereeRecord {
+                    claim_hash: h_mod.clone(),
+                    verdict: RefereeVerdict::Pass,
+                    reviewer: "ref".into(),
+                    notes: "ok".into(),
+                    recorded_at: Utc::now(),
+                    check_file_hashes: ref_hashes,
+                    driver: None,
+                    model: None,
+                    model_family: None,
+                    effort: None,
+                    unanchored_quote: false,
+                    proof_audit: None,
+                    check_audit: None,
+                    excerpt_coverage: None,
+                }),
+                human_signoff: Some(HumanSignoff {
+                    claim_hash: h_mod,
+                    note: "signed".into(),
+                    signed_at: Utc::now(),
+                    signed_by: None,
+                    had_override_warnings: vec![],
+                    waived_referee_gap_hash: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Edit the non-formal check script after referee pass
+        fs::write(
+            root.join("threads/t1/checks/c1.sh"),
+            "#!/bin/sh\n# tweaked\nexit 0\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let eval = evaluate_workspace(&ws);
+
+        for i in 0..15 {
+            let st = eval.card("t1", &format!("k{i:02}")).unwrap();
+            assert_eq!(st.state, EpistemicState::Cycle);
+            assert_eq!(st.merkle_hash, "0000000");
+        }
+        for id in ["a", "b", "c"] {
+            assert_eq!(
+                eval.card("t1", id).unwrap().state,
+                EpistemicState::Cycle,
+                "intersecting cycle member `{id}` must be Cycle"
+            );
+        }
+        let st_d = eval.card("t1", "d").unwrap();
+        assert_ne!(st_d.state, EpistemicState::Cycle);
+        assert_ne!(st_d.merkle_hash, "0000000");
+
+        for claim_id in ["a-claim", "z-claim"] {
+            let st = eval.card("t1", claim_id).unwrap();
+            assert_ne!(st.state, EpistemicState::Cycle);
+            assert!(
+                st.taint_entries
+                    .iter()
+                    .any(|t| t.direct && t.kind == TaintKind::DeadDep),
+                "{claim_id} must have DeadDep taint symmetrically: {:?}",
+                st.taint_entries
+            );
+            assert!(
+                !st.taint_entries
+                    .iter()
+                    .any(|t| t.kind == TaintKind::DependencyCycle),
+                "{claim_id} must NOT have cycle taint: {:?}",
+                st.taint_entries
+            );
+        }
+        for dead_id in ["d-dead", "a-dead"] {
+            assert_eq!(
+                eval.card("t1", dead_id).unwrap().state,
+                EpistemicState::DeadEnd
+            );
+        }
+
+        // DeadEnd citing draft excerpt must NOT appear in human sign-off queue
+        let signoff = compute_signoff_queue(&ws, &eval, None);
+        assert!(
+            !signoff.iter().any(|s| s.card == "d-dead"),
+            "DeadEnd card must be excluded from sign-off queue: {signoff:?}"
+        );
+
+        // DeadEnd with audited_excerpt must NOT block creating a real audit card without --force
+        let from_ex = crate::workspace::create_card_from_excerpt_with_rewire(
+            root,
+            "t1",
+            "p1#e1",
+            Some("real-audit"),
+            None,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            from_ex.is_ok(),
+            "DeadEnd card must not block creating a real audit card: {from_ex:?}"
+        );
+
+        // Modified non-formal check keeps clean green on HumanVerified AND surfaces in Frontier as Stale
+        let st_mod = eval.card("t1", "mod-check").unwrap();
+        assert!(st_mod.check_modified_since_referee);
+        assert!(st_mod.is_clean_green);
+        let frontier = compute_next_frontier(&ws, &eval, Some("t1"));
+        assert!(
+            frontier
+                .iter()
+                .any(|f| f.card == "mod-check" && f.reason == FrontierReason::Stale),
+            "modified non-formal check must surface in Frontier as Stale: {frontier:?}"
+        );
     }
 }

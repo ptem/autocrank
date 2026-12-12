@@ -402,6 +402,21 @@ fn merge_referee_passes(
     if all.iter().any(|p| !p.is_precheck()) {
         all.retain(|p| !p.is_precheck());
     }
+    // Apply the same commutative check-only GAP supersession rule as `record_referee_pass_with_context`:
+    // drop a check-only GAP iff a strictly newer non-precheck pass on the same revision audited
+    // different `check_file_hashes`. Mathematical proof GAPs, ABSTAINs, FAILs, and legacy untagged
+    // GAPs always survive.
+    let snapshot: Vec<RefereeRecord> = all.clone();
+    all.retain(|p| {
+        if !p.is_check_only_gap() {
+            return true;
+        }
+        !snapshot.iter().any(|q| {
+            !q.is_precheck()
+                && q.recorded_at > p.recorded_at
+                && q.check_file_hashes != p.check_file_hashes
+        })
+    });
     all.sort_by_key(|p| p.recorded_at);
     let mut deduped: Vec<RefereeRecord> = Vec::new();
     for pass in all {
@@ -923,6 +938,9 @@ mod tests {
             recorded_at: Utc::now() + Duration::seconds(60),
             check_file_hashes: cur_files.clone(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         });
 
         let mut theirs = EvidenceFile::default();
@@ -941,6 +959,9 @@ mod tests {
             recorded_at: Utc::now(),
             check_file_hashes: cur_files.clone(),
             unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
         });
 
         let MergeOutcome::Clean(merged) = merge_evidence_3way(
@@ -979,6 +1000,9 @@ mod tests {
                 recorded_at: Utc::now(),
                 check_file_hashes: cur_files.clone(),
                 unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
             }),
             ..Default::default()
         };
@@ -1421,6 +1445,145 @@ mod tests {
                 .iter()
                 .any(|p| p == "library/transcripts/lecture-1.md"),
             "expected transcript conflict to be flagged, got {found:?}"
+        );
+    }
+
+    #[test]
+    fn merge_referee_passes_supersedes_check_only_gap_and_retains_math_gap_commutatively() {
+        use crate::model::SubcheckStatus;
+        let t0 = Utc::now();
+        let empty_chks: BTreeMap<String, String> = BTreeMap::new();
+        let mk = |verdict: RefereeVerdict,
+                  dt_secs: i64,
+                  chk_h: &str,
+                  proof_audit: Option<SubcheckStatus>,
+                  check_audit: Option<SubcheckStatus>| RefereeRecord {
+            verdict,
+            claim_hash: "H1".into(),
+            reviewer: "driver:test".into(),
+            driver: Some("test".into()),
+            model: None,
+            model_family: None,
+            effort: None,
+            notes: format!("{verdict} on {chk_h}"),
+            recorded_at: t0 + chrono::Duration::seconds(dt_secs),
+            check_file_hashes: BTreeMap::from([("c1".into(), chk_h.into())]),
+            unanchored_quote: false,
+            proof_audit,
+            check_audit,
+            excerpt_coverage: Some(SubcheckStatus::Na),
+        };
+
+        // 1. Check-only GAP on old check hash is superseded by newer PASS on new check hash (commutatively)
+        let ours = EvidenceFile {
+            referee: Some(mk(
+                RefereeVerdict::Gap,
+                0,
+                "old_chk",
+                Some(SubcheckStatus::Pass),
+                Some(SubcheckStatus::Fail),
+            )),
+            ..Default::default()
+        };
+        let theirs = EvidenceFile {
+            referee: Some(mk(
+                RefereeVerdict::Pass,
+                10,
+                "new_chk",
+                Some(SubcheckStatus::Pass),
+                Some(SubcheckStatus::Pass),
+            )),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(m_ab) = merge_evidence_3way(
+            None,
+            Some(&ours),
+            Some(&theirs),
+            Some("H1"),
+            None,
+            &empty_chks,
+            None,
+        ) else {
+            panic!("expected clean merge");
+        };
+        let MergeOutcome::Clean(m_ba) = merge_evidence_3way(
+            None,
+            Some(&theirs),
+            Some(&ours),
+            Some("H1"),
+            None,
+            &empty_chks,
+            None,
+        ) else {
+            panic!("expected clean commutative merge");
+        };
+        assert_eq!(m_ab.referee.as_ref().unwrap().verdict, RefereeVerdict::Pass);
+        assert_eq!(m_ab.referee, m_ba.referee);
+
+        // 2. Mathematical proof GAP (PROOF_AUDIT: FAIL) survives newer PASS on changed check hash!
+        let ours_math = EvidenceFile {
+            referee: Some(mk(
+                RefereeVerdict::Gap,
+                0,
+                "old_chk",
+                Some(SubcheckStatus::Fail),
+                Some(SubcheckStatus::Fail),
+            )),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(m_math_ab) = merge_evidence_3way(
+            None,
+            Some(&ours_math),
+            Some(&theirs),
+            Some("H1"),
+            None,
+            &empty_chks,
+            None,
+        ) else {
+            panic!("expected clean math gap merge");
+        };
+        let MergeOutcome::Clean(m_math_ba) = merge_evidence_3way(
+            None,
+            Some(&theirs),
+            Some(&ours_math),
+            Some("H1"),
+            None,
+            &empty_chks,
+            None,
+        ) else {
+            panic!("expected clean commutative math gap merge");
+        };
+        assert_eq!(
+            m_math_ab.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Gap
+        );
+        assert_eq!(m_math_ab.referee, m_math_ba.referee);
+
+        // 3. ABSTAIN also survives newer PASS on changed check hash!
+        let ours_abst = EvidenceFile {
+            referee: Some(mk(
+                RefereeVerdict::Abstain,
+                0,
+                "old_chk",
+                Some(SubcheckStatus::Abstain),
+                Some(SubcheckStatus::Pass),
+            )),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(m_abst) = merge_evidence_3way(
+            None,
+            Some(&ours_abst),
+            Some(&theirs),
+            Some("H1"),
+            None,
+            &empty_chks,
+            None,
+        ) else {
+            panic!("expected clean abstain merge");
+        };
+        assert_eq!(
+            m_abst.referee.as_ref().unwrap().verdict,
+            RefereeVerdict::Abstain
         );
     }
 }

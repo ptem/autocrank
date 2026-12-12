@@ -635,6 +635,9 @@ pub async fn detect_card_integrity_drift_between(
         )
         .await
     {
+        let mut base_tex_blobs: Option<std::collections::BTreeMap<String, String>> = None;
+        let mut target_tex_blobs: Option<std::collections::BTreeMap<String, String>> = None;
+
         for fname in tree_out.lines() {
             let Some(other_slug) = fname.strip_suffix(".md") else {
                 continue;
@@ -657,37 +660,147 @@ pub async fn detect_card_integrity_drift_between(
             let Ok(sib_ref) = crate::proof_file::split_proof_file_ref_checked(None, sib_pf) else {
                 continue;
             };
-            let pf_repo_rel = format!(
-                "threads/{thread}/{}",
-                sib_ref.path_str.trim_start_matches("./")
-            );
-            if !modified_in_thread.contains(&pf_repo_rel) {
+            let sib_rel_in_thread = sib_ref.path_str.trim_start_matches("./");
+            let pf_repo_rel = format!("threads/{thread}/{sib_rel_in_thread}");
+            let is_tex_fragment = sib_ref.fragment.is_some()
+                && Path::new(&sib_ref.path_str)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tex"));
+
+            if !is_tex_fragment && !modified_in_thread.contains(&pf_repo_rel) {
                 continue;
             }
+
+            if is_tex_fragment && base_tex_blobs.is_none() {
+                let mut map = std::collections::BTreeMap::new();
+                if let Ok(all_names) = run_git_raw_stdout(
+                    repo_dir,
+                    &[
+                        "ls-tree",
+                        "-r",
+                        "--name-only",
+                        &format!("{base_ref}:threads/{thread}"),
+                    ],
+                )
+                .await
+                {
+                    for rel in all_names.lines() {
+                        if Path::new(rel)
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
+                            && let Ok(txt) = run_git_raw_stdout(
+                                repo_dir,
+                                &["show", &format!("{base_ref}:threads/{thread}/{rel}")],
+                            )
+                            .await
+                        {
+                            map.insert(rel.to_string(), txt);
+                        }
+                    }
+                }
+                base_tex_blobs = Some(map);
+            }
+
             let old_blob =
                 run_git_raw_stdout(repo_dir, &["show", &format!("{base_ref}:{pf_repo_rel}")])
                     .await
                     .ok();
+            let base_reader = |cand: &str| -> Option<(PathBuf, String)> {
+                base_tex_blobs
+                    .as_ref()
+                    .and_then(|m| m.get(cand))
+                    .map(|txt| (PathBuf::from(cand), txt.clone()))
+            };
+            let base_reader_ref: &crate::proof_file::TexIncludeReader<'_> = &base_reader;
+            let old_res = old_blob.as_deref().map(|text| {
+                crate::proof_file::resolve_proof_file_from_text_with_includes(
+                    &sib_ref.path_str,
+                    PathBuf::from(sib_rel_in_thread),
+                    text,
+                    sib_ref.fragment.as_deref(),
+                    None,
+                    is_tex_fragment.then_some(base_reader_ref),
+                )
+            });
+
+            let base_includes_modified = old_res.as_ref().is_some_and(|res| {
+                res.as_ref().is_ok_and(|r| {
+                    r.included_paths.iter().any(|inc| {
+                        let inc_repo = format!(
+                            "threads/{thread}/{}",
+                            inc.to_string_lossy().replace('\\', "/")
+                        );
+                        modified_in_thread.contains(&inc_repo)
+                    })
+                })
+            });
+            if !modified_in_thread.contains(&pf_repo_rel) && !base_includes_modified {
+                continue;
+            }
+
+            if is_tex_fragment && target_tex_blobs.is_none() {
+                let mut map = std::collections::BTreeMap::new();
+                if let Ok(all_names) = run_git_raw_stdout(
+                    repo_dir,
+                    &[
+                        "ls-tree",
+                        "-r",
+                        "--name-only",
+                        &format!("{target_ref}:threads/{thread}"),
+                    ],
+                )
+                .await
+                {
+                    for rel in all_names.lines() {
+                        if Path::new(rel)
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
+                            && let Ok(txt) = run_git_raw_stdout(
+                                repo_dir,
+                                &["show", &format!("{target_ref}:threads/{thread}/{rel}")],
+                            )
+                            .await
+                        {
+                            map.insert(rel.to_string(), txt);
+                        }
+                    }
+                }
+                target_tex_blobs = Some(map);
+            }
+
             let now_blob =
                 run_git_raw_stdout(repo_dir, &["show", &format!("{target_ref}:{pf_repo_rel}")])
                     .await
                     .ok();
-            let token_of = |blob: Option<&str>| -> String {
-                let Some(text) = blob else {
-                    return "MISSING_FILE".to_string();
-                };
-                match crate::proof_file::resolve_proof_file_from_text(
+            let target_reader = |cand: &str| -> Option<(PathBuf, String)> {
+                target_tex_blobs
+                    .as_ref()
+                    .and_then(|m| m.get(cand))
+                    .map(|txt| (PathBuf::from(cand), txt.clone()))
+            };
+            let target_reader_ref: &crate::proof_file::TexIncludeReader<'_> = &target_reader;
+            let now_res = now_blob.as_deref().map(|text| {
+                crate::proof_file::resolve_proof_file_from_text_with_includes(
                     &sib_ref.path_str,
-                    PathBuf::from(&pf_repo_rel),
+                    PathBuf::from(sib_rel_in_thread),
                     text,
                     sib_ref.fragment.as_deref(),
                     None,
-                ) {
-                    Ok(res) => res.merkle_hash_token(),
-                    Err(e) => e.merkle_sentinel().to_string(),
+                    is_tex_fragment.then_some(target_reader_ref),
+                )
+            });
+
+            let res_token = |res: Option<
+                Result<crate::proof_file::ResolvedProofFile, crate::proof_file::ProofFileError>,
+            >|
+             -> String {
+                match res {
+                    None => "MISSING_FILE".to_string(),
+                    Some(Ok(r)) => r.merkle_hash_token(),
+                    Some(Err(e)) => e.merkle_sentinel().to_string(),
                 }
             };
-            if token_of(old_blob.as_deref()) != token_of(now_blob.as_deref()) {
+            if res_token(old_res) != res_token(now_res) {
                 reasons.push(format!(
                     "Shared proof_file edit modified or broke sibling card `{thread}/{other_slug}` (`{sib_pf}`)"
                 ));
@@ -4522,13 +4635,16 @@ mod tests {
         rt.block_on(run_bound_check(&ws0, "t1", "c1", "chk1"))
             .unwrap();
         let ws1 = Workspace::load(root).unwrap();
-        crate::referee::record_manual_referee_pass(
+        crate::referee::record_manual_referee_pass_with_subchecks(
             &ws1,
             "t1",
             "c1",
             RefereeVerdict::Gap,
             "seed-ref".into(),
             "Gaps: Strengthen chk1.".into(),
+            Some(SubcheckStatus::Pass),
+            Some(SubcheckStatus::Fail),
+            Some(SubcheckStatus::Na),
         )
         .unwrap();
 
@@ -4820,6 +4936,9 @@ mod tests {
                 recorded_at: Utc::now() - chrono::Duration::seconds(60),
                 check_file_hashes: BTreeMap::new(),
                 unanchored_quote: false,
+                proof_audit: None,
+                check_audit: None,
+                excerpt_coverage: None,
             }),
             ..Default::default()
         };
@@ -6652,5 +6771,143 @@ mod tests {
             .unwrap();
         assert_eq!(out.final_phase, CookPhase::Falsified);
         assert!(out.summary.contains("cx"));
+    }
+
+    #[test]
+    fn cook_drift_and_git_audit_cones_detect_whole_file_and_tex_input_macro_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "ProofFileCones", "t1", VerificationMode::Informal)
+            .unwrap();
+
+        std::fs::write(
+            root.join("threads/t1/notes/macros.tex"),
+            "\\newcommand{\\Scale}{2}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/notes/paper.tex"),
+            "\\documentclass{article}\n\\input{macros}\n\\begin{document}\n\\begin{theorem}\\label{thm:sib}\n$f(x) \\le \\Scale x$.\n\\end{theorem}\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/notes/shared.tex"),
+            "Original proof.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/target.md"),
+            "+++\ntitle = \"Target\"\n+++\n\n## Statement\nS.\n\n## Proof\nP.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/sib-frag.md"),
+            "+++\ntitle = \"Sibling Fragment\"\nproof_file = \"notes/paper.tex#thm:sib\"\n+++\n\n## Statement\nS.\n\n## Proof\nSee proof_file.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/sib-whole.md"),
+            "+++\ntitle = \"Sibling Whole\"\nproof_file = \"notes/shared.tex\"\n+++\n\n## Statement\nS.\n\n## Proof\nSee proof_file.\n",
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+
+        // Clean repo: git_head_if_card_cone_clean returns Some(HEAD)
+        let ws_clean = crate::workspace::Workspace::load(root).unwrap();
+        assert!(
+            crate::workspace::git_head_if_card_cone_clean(&ws_clean, "t1", "sib-frag").is_some(),
+            "clean repo must report clean cone git head"
+        );
+
+        // Dirtying only `\input{macros}` invalidates clean cone AND surfaces in audit dirty_in_cone!
+        std::fs::write(
+            root.join("threads/t1/notes/macros.tex"),
+            "\\newcommand{\\Scale}{999}\n",
+        )
+        .unwrap();
+        let ws_dirty = crate::workspace::Workspace::load(root).unwrap();
+        assert!(
+            crate::workspace::git_head_if_card_cone_clean(&ws_dirty, "t1", "sib-frag").is_none(),
+            "dirty TeX \\input file must invalidate git_head_if_card_cone_clean"
+        );
+        let eval_dirty = crate::merkle::evaluate_workspace(&ws_dirty);
+        let rep_dirty = crate::audit::build_audit_report(
+            &ws_dirty,
+            &eval_dirty,
+            &crate::drivers::DriversFile::default(),
+            Some("t1"),
+        )
+        .unwrap();
+        assert!(rep_dirty.git.dirty_in_cone);
+        assert!(
+            rep_dirty
+                .git
+                .dirty_in_cone_paths
+                .iter()
+                .any(|p| p.ends_with("threads/t1/notes/macros.tex")),
+            "audit dirty_in_cone_paths must catch dirty TeX \\input macro file: {:?}",
+            rep_dirty.git.dirty_in_cone_paths
+        );
+
+        // Now test cook sibling drift on a branch modifying both `macros.tex` and `shared.tex`
+        git(&["checkout", "-q", "-b", "cook/drift-test"]);
+        std::fs::write(root.join("threads/t1/notes/shared.tex"), "Altered proof.\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "modify shared and macros"]);
+        let head_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let base_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["rev-parse", "HEAD~1"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let report = rt
+            .block_on(detect_card_integrity_drift_between(
+                root, &base_sha, &head_sha, "t1", "target",
+            ))
+            .unwrap();
+        assert!(
+            report.reasons.iter().any(|r| r.contains("sib-frag")),
+            "editing only TeX \\input macros.tex must trigger sibling drift on sib-frag: {:?}",
+            report.reasons
+        );
+        assert!(
+            report.reasons.iter().any(|r| r.contains("sib-whole")),
+            "editing whole-file shared.tex must trigger sibling drift on sib-whole: {:?}",
+            report.reasons
+        );
     }
 }

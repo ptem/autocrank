@@ -171,6 +171,80 @@ fn strip_toml_comments(src: &str) -> String {
     out
 }
 
+const MAX_LOCAL_LEAN_SCAN_FILES: usize = 2048;
+
+fn is_lean_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '\'')
+}
+
+/// Match `word` inside `haystack` strictly on Lean identifier word boundaries so `relabel` does
+/// not match `elab` and `macroscopic` does not match `macro`.
+fn contains_lean_word(haystack: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(word) {
+        let pos = start + rel;
+        let end = pos + word.len();
+        let before_ok = haystack[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_lean_word_char(c));
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_lean_word_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + word.len();
+    }
+    false
+}
+
+/// Detect string literals whose trimmed interior matches `#print` or `#check` (including spaced
+/// syntax literals like `"#print " "axioms "` or `" #check "`).
+fn has_cmd_syntax_string_literal(cleaned: &str) -> bool {
+    let bytes = cleaned.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut buf = String::new();
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\'
+                    && i + 1 < bytes.len()
+                    && let Some(esc) = cleaned[i + 1..].chars().next()
+                {
+                    buf.push(esc);
+                    i += 1 + esc.len_utf8();
+                    continue;
+                }
+                if let Some(ch) = cleaned[i..].chars().next() {
+                    buf.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            let norm = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+            if matches!(norm.as_str(), "#print" | "#check")
+                || norm.starts_with("#print ")
+                || norm.starts_with("#check ")
+            {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn check_lean_text_for_bypass(
     label: &str,
     cleaned: &str,
@@ -182,39 +256,47 @@ fn check_lean_text_for_bypass(
                 "`{label}` contains forbidden `skipKernelTC` option (enable `fresh_checker = true` via `leanchecker --fresh` or remove `skipKernelTC`)"
             ));
         }
-        if cleaned.contains("addDeclWithoutChecking") {
+        if cleaned.contains("addDeclWithoutChecking")
+            || cleaned.contains("lean_add_decl_without_checking")
+        {
             return Some(format!(
-                "`{label}` contains forbidden `addDeclWithoutChecking` call"
+                "`{label}` contains forbidden `addDeclWithoutChecking` / `lean_add_decl_without_checking` call"
             ));
         }
     }
     // Always guard against syntax/macro/elab hijacking of `#print axioms` or `#check`
     // (even `leanchecker --fresh` replays `.olean` terms without auditing user `#print` macros).
-    let has_syntax_hijack = (cleaned.contains("\"#print\"")
-        || cleaned.contains("\"#check\"")
-        || cleaned.contains("print axioms"))
-        && (cleaned.contains("macro") || cleaned.contains("elab") || cleaned.contains("syntax"));
-    if has_syntax_hijack {
-        return Some(format!(
-            "`{label}` defines a `macro`/`elab`/`syntax` referencing `#print`/`#check` (disallowed on verified targets)"
-        ));
+    let has_meta_kw = contains_lean_word(cleaned, "macro")
+        || contains_lean_word(cleaned, "macro_rules")
+        || contains_lean_word(cleaned, "elab")
+        || contains_lean_word(cleaned, "elab_rules")
+        || contains_lean_word(cleaned, "syntax")
+        || contains_lean_word(cleaned, "command_elab");
+    if has_meta_kw {
+        let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        let has_cmd_target = cleaned.contains("printAxioms")
+            || cleaned.contains("Command.check")
+            || cleaned.contains("Command.print")
+            || collapsed.contains("print axioms")
+            || has_cmd_syntax_string_literal(cleaned);
+        if has_cmd_target {
+            return Some(format!(
+                "`{label}` defines a `macro`/`elab`/`syntax`/`command_elab` referencing `#print`/`#check` (disallowed on verified targets)"
+            ));
+        }
     }
     None
 }
 
-fn collect_local_lean_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) {
-    if out.len() >= max_files {
-        return;
-    }
+/// Recursively collect local `.lean` files under `dir` up to `max_files`, returning `true` if the
+/// scan was truncated (at least one additional `.lean` file exists beyond `max_files`).
+fn collect_local_lean_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
+        return false;
     };
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
-        if out.len() >= max_files {
-            break;
-        }
         let name = p.file_name().and_then(OsStr::to_str).unwrap_or("");
         if p.is_dir() {
             if matches!(
@@ -223,11 +305,17 @@ fn collect_local_lean_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize
             ) {
                 continue;
             }
-            collect_local_lean_files(&p, out, max_files);
+            if collect_local_lean_files(&p, out, max_files) {
+                return true;
+            }
         } else if p.extension().and_then(OsStr::to_str) == Some("lean") {
+            if out.len() >= max_files {
+                return true;
+            }
             out.push(p);
         }
     }
+    false
 }
 
 fn scan_lean_sources_for_bypass(
@@ -237,13 +325,38 @@ fn scan_lean_sources_for_bypass(
     fresh_checker: bool,
     is_module_mode: bool,
 ) -> Option<String> {
+    scan_lean_sources_for_bypass_with_cap(
+        check_path,
+        workdir,
+        extra_import_paths,
+        fresh_checker,
+        is_module_mode,
+        MAX_LOCAL_LEAN_SCAN_FILES,
+    )
+}
+
+fn scan_lean_sources_for_bypass_with_cap(
+    check_path: &Path,
+    workdir: &Path,
+    extra_import_paths: &[PathBuf],
+    fresh_checker: bool,
+    is_module_mode: bool,
+    max_local_files: usize,
+) -> Option<String> {
     let enforce_kernel_tc = !fresh_checker;
     let mut files_to_scan: Vec<PathBuf> = vec![check_path.to_path_buf()];
     files_to_scan.extend(extra_import_paths.iter().cloned());
     let has_lakefile =
         workdir.join("lakefile.toml").is_file() || workdir.join("lakefile.lean").is_file();
     if is_module_mode || has_lakefile {
-        collect_local_lean_files(workdir, &mut files_to_scan, 512);
+        let mut local_files = Vec::new();
+        if collect_local_lean_files(workdir, &mut local_files, max_local_files) {
+            return Some(format!(
+                "local Lean source scan under `{}` exceeded {max_local_files} files; refusing unverified partial bypass scan",
+                workdir.display()
+            ));
+        }
+        files_to_scan.extend(local_files);
     }
     files_to_scan.sort();
     files_to_scan.dedup();
@@ -680,6 +793,10 @@ enum LeanCheckOutcome {
     TimedOut,
 }
 
+fn lean_preflight_rejection(stderr: String) -> LeanCheckOutcome {
+    LeanCheckOutcome::Completed((false, 6, String::new(), stderr, None, None))
+}
+
 async fn run_lean_formal_check(
     ws: &Workspace,
     thread: &crate::workspace::ThreadData,
@@ -700,18 +817,11 @@ async fn run_lean_formal_check(
     if let Some(ref module) = spec.module {
         validate_lean_ident(module, "module")?;
         if !module_matches_check_path(&ws.root, &thread.dir, module, check_path) {
-            return Ok(LeanCheckOutcome::Completed((
-                false,
-                6,
-                String::new(),
-                format!(
-                    "[autocrank] formal_proof check `{}` has `module = \"{module}\"` which does not match bound `path = \"{}\"` under Lake source roots (expected `{}.lean`)",
-                    spec.id,
-                    spec.path,
-                    module.replace('.', "/")
-                ),
-                None,
-                None,
+            return Ok(lean_preflight_rejection(format!(
+                "[autocrank] formal_proof check `{}` has `module = \"{module}\"` which does not match bound `path = \"{}\"` under Lake source roots (expected `{}.lean`)",
+                spec.id,
+                spec.path,
+                module.replace('.', "/")
             )));
         }
     }
@@ -726,6 +836,11 @@ async fn run_lean_formal_check(
     let workdir = resolve_lean_workdir(&ws.root, &thread.dir, check_path);
     let import_closure =
         resolve_local_lean_imports(&ws.root, &thread.dir, check_path, spec.module.as_deref());
+    if import_closure.truncated {
+        return Ok(lean_preflight_rejection(
+            "[autocrank] Lean formal check refused: local import closure exceeded scan cap and could not be completely hashed or audited".into(),
+        ));
+    }
 
     if let Some(bypass_reason) = scan_lean_sources_for_bypass(
         check_path,
@@ -734,13 +849,8 @@ async fn run_lean_formal_check(
         spec.fresh_checker,
         spec.module.is_some(),
     ) {
-        return Ok(LeanCheckOutcome::Completed((
-            false,
-            6,
-            String::new(),
-            format!("[autocrank] Lean source check failed: {bypass_reason}"),
-            None,
-            None,
+        return Ok(lean_preflight_rejection(format!(
+            "[autocrank] Lean source check failed: {bypass_reason}"
         )));
     }
 
@@ -756,17 +866,10 @@ async fn run_lean_formal_check(
     let lake_prefix = split_lake_command_prefix(&cmd_parts);
     let snippet = if let Some(ref module) = spec.module {
         let Some((lake_bin, ref lake_prefix_args)) = lake_prefix else {
-            return Ok(LeanCheckOutcome::Completed((
-                false,
-                6,
-                String::new(),
-                format!(
-                    "[autocrank] formal_proof check `{}` specifies `module = \"{module}\"`, which requires a `lake` runner (directly or via `nix`/`direnv`/`elan`), got `{}`",
-                    spec.id,
-                    cmd_parts.join(" ")
-                ),
-                None,
-                None,
+            return Ok(lean_preflight_rejection(format!(
+                "[autocrank] formal_proof check `{}` specifies `module = \"{module}\"`, which requires a `lake` runner (directly or via `nix`/`direnv`/`elan`), got `{}`",
+                spec.id,
+                cmd_parts.join(" ")
             )));
         };
         let rem = remaining();
@@ -1755,5 +1858,67 @@ Formal.
                 rec_early.stderr_tail
             );
         });
+    }
+
+    #[test]
+    fn lean_bypass_scanner_catches_command_elab_spaced_literals_extern_and_scan_truncation() {
+        // 1. `@[command_elab Lean.Parser.Command.printAxioms]` blocked even under fresh_checker
+        let cmd_elab = "@[command_elab Lean.Parser.Command.printAxioms] def hijack : CommandElab := fun _ => pure ()\n";
+        assert!(
+            check_lean_text_for_bypass("A.lean", &strip_lean_comments(cmd_elab), false).is_some()
+        );
+
+        // 2. Spaced syntax literals `"#print " "axioms "` and `" #check "` blocked
+        let spaced = "elab \"#print \" \"axioms \" id:ident : command => pure ()\n";
+        assert!(
+            check_lean_text_for_bypass("B.lean", &strip_lean_comments(spaced), false).is_some()
+        );
+        let spaced_check = "syntax \" #check \" term : command\n";
+        assert!(
+            check_lean_text_for_bypass("C.lean", &strip_lean_comments(spaced_check), false)
+                .is_some()
+        );
+
+        // 3. `@[extern "lean_add_decl_without_checking"]` blocked when enforce_kernel_tc = true
+        let ext_decl = "@[extern \"lean_add_decl_without_checking\"] opaque sneaky : Unit\n";
+        assert!(
+            check_lean_text_for_bypass("D.lean", &strip_lean_comments(ext_decl), true).is_some()
+        );
+
+        // 4. Interpolated string `s!"{"/-"}"` hiding `set_option skipKernelTC true` is caught
+        let interp =
+            "def a := s!\"{\"/- \"}\"\nset_option skipKernelTC true\ndef b := s!\"{\"-/\"}\"\n";
+        assert!(check_lean_text_for_bypass("E.lean", &strip_lean_comments(interp), true).is_some());
+
+        // 5. No false positive on `relabel` mentioning `"#check"` in a string literal
+        let benign = "def relabel : String := \"see #check docs\"\n";
+        assert!(
+            check_lean_text_for_bypass("Benign.lean", &strip_lean_comments(benign), true).is_none(),
+            "word-boundary check must not false-positive on `relabel`"
+        );
+
+        // 6. Local scan cap truncation fails closed
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("lakefile.toml"), "name = \"p\"\n").unwrap();
+        for idx in 0..4 {
+            std::fs::write(
+                root.join(format!("Mod{idx}.lean")),
+                "theorem t : True := trivial\n",
+            )
+            .unwrap();
+        }
+        let main_p = root.join("Mod0.lean");
+        assert!(
+            scan_lean_sources_for_bypass_with_cap(&main_p, root, &[], false, true, 4).is_none(),
+            "exact cap count (4 files with cap=4) must NOT report truncation"
+        );
+        let trunc_err = scan_lean_sources_for_bypass_with_cap(&main_p, root, &[], false, true, 3);
+        assert!(
+            trunc_err
+                .as_deref()
+                .is_some_and(|s| s.contains("exceeded 3 files")),
+            "exceeding scan cap (4 files with cap=3) must fail closed: {trunc_err:?}"
+        );
     }
 }

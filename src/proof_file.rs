@@ -1,9 +1,9 @@
-use crate::merkle::{canonicalize_text, sha256_bytes, sha256_file};
+use crate::merkle::{canonicalize_text, sha256_bytes};
 use crate::workspace::safe_join;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Parsed `proof_file` reference, separating physical thread-relative path from an optional `#label` fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +79,9 @@ pub struct ResolvedProofFile {
     pub target_body: String,
     /// Optional paired or delayed proof block (e.g., `\begin{proof}...\end{proof}` or `#proof[...]`).
     pub proof_body: Option<String>,
+    /// Transitive TeX `\input`/`\include` files resolved while extracting preamble macros
+    /// (excluding `file_path` itself; empty for whole-file and Typst resolutions).
+    pub included_paths: Vec<PathBuf>,
 }
 
 impl ResolvedProofFile {
@@ -91,12 +94,12 @@ impl ResolvedProofFile {
     }
 
     /// Deterministic Merkle token for this resolved proof_file:
-    /// - whole-file preserves exact `sha256_file` byte hash for 100% backward compatibility.
+    /// - whole-file hashes the resolved in-memory `target_body` bytes directly (identical to
+    ///   `sha256_file` for on-disk UTF-8 files, and sound for in-memory git blobs).
     /// - `#label` fragment hashes canonicalized transitive macros + target block + paired proof.
     pub fn merkle_hash_token(&self) -> String {
         if self.fragment.is_none() {
-            return sha256_file(&self.file_path)
-                .unwrap_or_else(|| sha256_bytes(self.target_body.as_bytes()));
+            return sha256_bytes(self.target_body.as_bytes());
         }
         let mut payload = String::from("autocrank-proof-fragment-v1\nMACROS:\n");
         payload.push_str(&canonicalize_text(&self.preamble_macros));
@@ -295,6 +298,27 @@ pub fn resolve_proof_file_from_text(
     fragment: Option<&str>,
     thread_dir: Option<&Path>,
 ) -> Result<ResolvedProofFile, ProofFileError> {
+    resolve_proof_file_from_text_with_includes(
+        path_str, file_path, content, fragment, thread_dir, None,
+    )
+}
+
+/// Custom reader for TeX `\input`/`\include` files: receives a normalized thread-relative
+/// path and returns `(resolved_path, file_text)`.
+pub type TexIncludeReader<'a> = dyn Fn(&str) -> Option<(PathBuf, String)> + 'a;
+
+/// Resolve a `proof_file` from in-memory text with an optional custom reader for TeX
+/// `\input`/`\include` files (receiving thread-relative normalized paths and returning
+/// `(resolved_path, text)`). When `include_reader` is `None` and `thread_dir` is `Some`,
+/// includes are resolved from disk via `safe_join`.
+pub fn resolve_proof_file_from_text_with_includes(
+    path_str: &str,
+    file_path: PathBuf,
+    content: &str,
+    fragment: Option<&str>,
+    thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
+) -> Result<ResolvedProofFile, ProofFileError> {
     let Some(frag) = fragment else {
         return Ok(ResolvedProofFile {
             file_path,
@@ -303,6 +327,7 @@ pub fn resolve_proof_file_from_text(
             preamble_macros: String::new(),
             target_body: content.to_string(),
             proof_body: None,
+            included_paths: Vec::new(),
         });
     };
 
@@ -312,7 +337,14 @@ pub fn resolve_proof_file_from_text(
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("tex") => extract_tex_fragment(path_str, file_path, content, frag, thread_dir),
+        Some("tex") => extract_tex_fragment(
+            path_str,
+            file_path,
+            content,
+            frag,
+            thread_dir,
+            include_reader,
+        ),
         Some("typ") => extract_typst_fragment(path_str, file_path, content, frag),
         _ => Err(ProofFileError::UnsupportedFragmentFormat {
             path: path_str.to_string(),
@@ -356,17 +388,17 @@ fn strip_tex_proof_wrapper(masked_proof: &str) -> String {
 fn strip_typst_proof_wrapper(masked_proof: &str) -> String {
     let s = masked_proof.trim();
     if let Some(rest) = s.strip_prefix("#proof") {
-        let bytes = rest.as_bytes();
-        let mut i = skip_ws(bytes, 0);
-        if i < bytes.len()
-            && bytes[i] == b'('
-            && let Some((_, ce)) = parse_balanced_group(bytes, i, b'(', b')')
+        let dmask = mask_typst_math_and_escapes(rest.as_bytes());
+        let mut i = skip_ws(&dmask, 0);
+        if i < dmask.len()
+            && dmask[i] == b'('
+            && let Some((_, ce)) = parse_balanced_group(&dmask, i, b'(', b')')
         {
-            i = skip_ws(bytes, ce);
+            i = skip_ws(&dmask, ce);
         }
-        if i < bytes.len()
-            && bytes[i] == b'['
-            && let Some((_, ce)) = parse_balanced_group(bytes, i, b'[', b']')
+        if i < dmask.len()
+            && dmask[i] == b'['
+            && let Some((_, ce)) = parse_balanced_group(&dmask, i, b'[', b']')
         {
             return rest[i + 1..ce - 1].trim().to_string();
         }
@@ -783,6 +815,7 @@ fn collect_tex_macros_recursive(
     limit: usize,
     current_file: &Path,
     thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
     visited: &mut BTreeSet<PathBuf>,
     depth: usize,
     out: &mut Vec<TexMacroDef>,
@@ -798,7 +831,7 @@ fn collect_tex_macros_recursive(
             // Local `\input{...}` / `\include{...}` macro files
             if matches!(cs, "\\input" | "\\include")
                 && depth < 4
-                && let Some(td) = thread_dir
+                && (include_reader.is_some() || thread_dir.is_some())
             {
                 let j = skip_ws(bytes, after_cs);
                 let (inc_raw, next_i) = if j < limit && bytes[j] == b'{' {
@@ -816,9 +849,9 @@ fn collect_tex_macros_recursive(
                     (if tok.is_empty() { None } else { Some(tok) }, k)
                 };
                 if let Some(inc) = inc_raw
-                    && let Some(inc_path) = resolve_tex_include(current_file, td, inc)
+                    && let Some((inc_path, inc_src)) =
+                        load_tex_include(current_file, thread_dir, include_reader, inc)
                     && visited.insert(inc_path.clone())
-                    && let Ok(inc_src) = fs::read_to_string(&inc_path)
                 {
                     let inc_masked = mask_tex_comments(&inc_src);
                     collect_tex_macros_recursive(
@@ -827,6 +860,7 @@ fn collect_tex_macros_recursive(
                         inc_masked.len(),
                         &inc_path,
                         thread_dir,
+                        include_reader,
                         visited,
                         depth + 1,
                         out,
@@ -850,36 +884,82 @@ fn collect_tex_macros_recursive(
     }
 }
 
-fn resolve_tex_include(current_file: &Path, thread_dir: &Path, raw_inc: &str) -> Option<PathBuf> {
+fn normalize_thread_rel_candidate(path: &Path) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => parts.push(seg.to_string_lossy().to_string()),
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn load_tex_include(
+    current_file: &Path,
+    thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
+    raw_inc: &str,
+) -> Option<(PathBuf, String)> {
     let clean = raw_inc.trim();
     if clean.is_empty() || clean.starts_with('/') {
         return None;
     }
-    let rel_dir = current_file
-        .parent()
-        .and_then(|p| p.strip_prefix(thread_dir).ok())
-        .unwrap_or_else(|| Path::new(""));
-    let mut candidates = Vec::new();
-    let joined = rel_dir.join(clean);
-    candidates.push(joined.to_string_lossy().to_string());
+    let rel_dir: PathBuf = if let Some(td) = thread_dir {
+        let parent = current_file.parent().unwrap_or_else(|| Path::new(""));
+        parent
+            .strip_prefix(td)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                fs::canonicalize(td)
+                    .ok()
+                    .and_then(|c| parent.strip_prefix(&c).ok().map(Path::to_path_buf))
+            })
+            .unwrap_or_default()
+    } else {
+        current_file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    };
+    let mut raw_candidates = Vec::new();
+    raw_candidates.push(rel_dir.join(clean));
     if !clean.to_ascii_lowercase().ends_with(".tex") {
-        candidates.push(
-            rel_dir
-                .join(format!("{clean}.tex"))
-                .to_string_lossy()
-                .to_string(),
-        );
+        raw_candidates.push(rel_dir.join(format!("{clean}.tex")));
     }
     // Also allow paths relative to thread_dir directly (common when `\input{notes/macros}`)
-    candidates.push(clean.to_string());
+    raw_candidates.push(PathBuf::from(clean));
     if !clean.to_ascii_lowercase().ends_with(".tex") {
-        candidates.push(format!("{clean}.tex"));
+        raw_candidates.push(PathBuf::from(format!("{clean}.tex")));
     }
-    for cand in candidates {
-        if let Ok(p) = safe_join(thread_dir, &cand)
+
+    let mut seen_cands = BTreeSet::new();
+    for cand_path in raw_candidates {
+        let Some(cand) = normalize_thread_rel_candidate(&cand_path) else {
+            continue;
+        };
+        if !seen_cands.insert(cand.clone()) {
+            continue;
+        }
+        if let Some(reader) = include_reader {
+            if let Some(found) = reader(&cand) {
+                return Some(found);
+            }
+        } else if let Some(td) = thread_dir
+            && let Ok(p) = safe_join(td, &cand)
             && p.is_file()
+            && let Ok(text) = fs::read_to_string(&p)
         {
-            return Some(p);
+            return Some((p, text));
         }
     }
     None
@@ -1149,6 +1229,7 @@ fn extract_tex_fragment(
     src: &str,
     target_label: &str,
     thread_dir: Option<&Path>,
+    include_reader: Option<&TexIncludeReader<'_>>,
 ) -> Result<ResolvedProofFile, ProofFileError> {
     let masked = mask_tex_comments(src);
     let label_hits = find_tex_labels(&masked, target_label);
@@ -1264,11 +1345,13 @@ fn extract_tex_fragment(
         target_start,
         &file_path,
         thread_dir,
+        include_reader,
         &mut visited,
         0,
         &mut macro_defs,
     );
     let preamble_macros = filter_transitive_tex_macros(&macro_defs, target_masked, proof_masked);
+    let included_paths: Vec<PathBuf> = visited.into_iter().filter(|p| p != &file_path).collect();
 
     Ok(ResolvedProofFile {
         file_path,
@@ -1277,6 +1360,7 @@ fn extract_tex_fragment(
         preamble_macros,
         target_body,
         proof_body,
+        included_paths,
     })
 }
 
@@ -1360,28 +1444,41 @@ pub(crate) fn mask_typst_comments(src: &str) -> String {
             i = k;
             continue;
         }
-        // String literal `"..."`
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < len && bytes[i] != b'"' {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    if bytes[i] != b'\n' {
-                        out[i] = b' ';
-                    }
-                    if bytes[i + 1] != b'\n' {
-                        out[i + 1] = b' ';
-                    }
-                    i += 2;
+        // String literal `"..."`: only mask when closed before a blank line (`\n\n`) or EOF so
+        // an unmatched smart quote `"` in Typst markup prose never swallows subsequent labels/defs.
+        if bytes[i] == b'"' && !is_escaped_by_backslashes(bytes, i) {
+            let mut k = i + 1;
+            let mut closed = None;
+            while k < len {
+                if bytes[k] == b'\\' && k + 1 < len {
+                    k += 2;
                     continue;
                 }
-                if bytes[i] != b'\n' {
-                    out[i] = b' ';
+                if bytes[k] == b'"' {
+                    closed = Some(k);
+                    break;
                 }
-                i += 1;
+                if bytes[k] == b'\n' {
+                    let mut p = k + 1;
+                    while p < len && matches!(bytes[p], b' ' | b'\t' | b'\r') {
+                        p += 1;
+                    }
+                    if p < len && bytes[p] == b'\n' {
+                        break;
+                    }
+                }
+                k += 1;
             }
-            if i < len {
-                i += 1;
+            if let Some(close_idx) = closed {
+                for b in &mut out[i + 1..close_idx] {
+                    if *b != b'\n' {
+                        *b = b' ';
+                    }
+                }
+                i = close_idx + 1;
+                continue;
             }
+            i += 1;
             continue;
         }
         i += 1;
@@ -1392,6 +1489,62 @@ pub(crate) fn mask_typst_comments(src: &str) -> String {
         reason = "only ASCII comment bytes are replaced with ASCII spaces"
     )]
     String::from_utf8(out).expect("mask_typst_comments preserves valid UTF-8")
+}
+
+/// Build a same-length delimiter-matching mask over `mask_typst_comments` output: masks interior
+/// bytes of `$ ... $` math spans and backslash-escaped delimiters (`\[`, `\]`, `\(`, `\)`, `\{`,
+/// `\}`, `\$`, `\\`) with ASCII spaces while keeping `$` delimiters, `\n`, and byte offsets intact.
+/// Callers keep `masked` (not this mask) for identifier scanning so math-mode `#let` references
+/// such as `$QQ$` remain tracked.
+fn mask_typst_math_and_escapes(masked_bytes: &[u8]) -> Vec<u8> {
+    let len = masked_bytes.len();
+    let mut out = masked_bytes.to_vec();
+    let mut i = 0usize;
+    while i < len {
+        if out[i] == b'\\' && i + 1 < len {
+            if matches!(
+                out[i + 1],
+                b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'$' | b'\\'
+            ) {
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if out[i] == b'$' {
+            let mut k = i + 1;
+            let mut closed = None;
+            while k < len {
+                if out[k] == b'\\' && k + 1 < len {
+                    if matches!(out[k + 1], b'$' | b'\\') {
+                        k += 2;
+                        continue;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if out[k] == b'$' {
+                    closed = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            if let Some(close_idx) = closed {
+                for b in &mut out[i + 1..close_idx] {
+                    if *b != b'\n' {
+                        *b = b' ';
+                    }
+                }
+                i = close_idx + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 fn is_typst_ident_char(b: u8) -> bool {
@@ -1504,8 +1657,7 @@ struct TypstDef {
     dep_scan: String,
 }
 
-fn collect_typst_defs(src: &str, masked: &str, limit: usize) -> Vec<TypstDef> {
-    let bytes = masked.as_bytes();
+fn collect_typst_defs(src: &str, masked: &str, delim_mask: &[u8], limit: usize) -> Vec<TypstDef> {
     let mut defs = Vec::new();
     let mut i = 0usize;
     let mut brace_depth = 0usize;
@@ -1513,7 +1665,7 @@ fn collect_typst_defs(src: &str, masked: &str, limit: usize) -> Vec<TypstDef> {
     let mut paren_depth = 0usize;
 
     while i < limit {
-        let b = bytes[i];
+        let b = delim_mask[i];
         if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 && b == b'#' {
             let line_start = masked[..i].rfind('\n').map(|p| p + 1).unwrap_or(0);
             if masked[line_start..i].trim().is_empty() {
@@ -1523,7 +1675,7 @@ fn collect_typst_defs(src: &str, masked: &str, limit: usize) -> Vec<TypstDef> {
                         .get(i + 4)
                         .is_some_and(|c| c.is_ascii_whitespace())
                 {
-                    if let Some((def, end)) = parse_typst_let(src, masked, i, limit) {
+                    if let Some((def, end)) = parse_typst_let(src, masked, delim_mask, i, limit) {
                         defs.push(def);
                         i = end;
                         continue;
@@ -1534,7 +1686,7 @@ fn collect_typst_defs(src: &str, masked: &str, limit: usize) -> Vec<TypstDef> {
                         .get(i + 7)
                         .is_some_and(|c| c.is_ascii_whitespace())
                 {
-                    let (def, end) = parse_typst_import(src, masked, i, limit);
+                    let (def, end) = parse_typst_import(src, masked, delim_mask, i, limit);
                     defs.push(def);
                     i = end;
                     continue;
@@ -1555,13 +1707,13 @@ fn collect_typst_defs(src: &str, masked: &str, limit: usize) -> Vec<TypstDef> {
     defs
 }
 
-fn scan_typst_stmt_end(bytes: &[u8], start: usize, limit: usize) -> usize {
+fn scan_typst_stmt_end(delim_mask: &[u8], start: usize, limit: usize) -> usize {
     let mut i = start;
     let mut bd = 0usize;
     let mut kd = 0usize;
     let mut pd = 0usize;
     while i < limit {
-        match bytes[i] {
+        match delim_mask[i] {
             b'{' => bd += 1,
             b'}' => bd = bd.saturating_sub(1),
             b'[' => kd += 1,
@@ -1570,10 +1722,10 @@ fn scan_typst_stmt_end(bytes: &[u8], start: usize, limit: usize) -> usize {
             b')' => pd = pd.saturating_sub(1),
             b'\n' | b';' if bd == 0 && kd == 0 && pd == 0 => {
                 // Check if statement ended cleanly (not dangling `=` or `,`)
-                let before = String::from_utf8_lossy(&bytes[start..i]);
+                let before = String::from_utf8_lossy(&delim_mask[start..i]);
                 let trimmed = before.trim_end();
                 if !trimmed.ends_with('=') && !trimmed.ends_with(',') && !trimmed.ends_with(':') {
-                    return if bytes[i] == b';' { i + 1 } else { i };
+                    return if delim_mask[i] == b';' { i + 1 } else { i };
                 }
             }
             _ => {}
@@ -1586,6 +1738,7 @@ fn scan_typst_stmt_end(bytes: &[u8], start: usize, limit: usize) -> usize {
 fn parse_typst_let(
     src: &str,
     masked: &str,
+    delim_mask: &[u8],
     start: usize,
     limit: usize,
 ) -> Option<(TypstDef, usize)> {
@@ -1599,7 +1752,7 @@ fn parse_typst_let(
         return None;
     }
     let name = masked[name_start..j].to_string();
-    let end = scan_typst_stmt_end(bytes, start, limit);
+    let end = scan_typst_stmt_end(delim_mask, start, limit);
     Some((
         TypstDef {
             names: vec![name],
@@ -1611,9 +1764,14 @@ fn parse_typst_let(
     ))
 }
 
-fn parse_typst_import(src: &str, masked: &str, start: usize, limit: usize) -> (TypstDef, usize) {
-    let bytes = masked.as_bytes();
-    let end = scan_typst_stmt_end(bytes, start, limit);
+fn parse_typst_import(
+    src: &str,
+    masked: &str,
+    delim_mask: &[u8],
+    start: usize,
+    limit: usize,
+) -> (TypstDef, usize) {
+    let end = scan_typst_stmt_end(delim_mask, start, limit);
     let raw = src[start..end].trim().to_string();
     let masked_stmt = &masked[start..end];
     if let Some((_, after_colon)) = masked_stmt.split_once(':') {
@@ -1779,6 +1937,32 @@ fn extract_typst_fragment(
     }
     let (label_start, label_end) = hits[0];
     let bytes = masked.as_bytes();
+    let delim_mask = mask_typst_math_and_escapes(bytes);
+
+    // Check heading attachment BEFORE the `]`/`)` call-walk branch so parenthesized headings
+    // like `= Cheeger Inequality (Discrete Case) <sec:cheeger>` extract the full section.
+    let line_start = masked[..label_start]
+        .rfind('\n')
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let line_end = masked[label_end..]
+        .find('\n')
+        .map(|r| label_end + r)
+        .unwrap_or(src.len());
+    let line_str = &masked[line_start..line_end];
+    let heading_info = if let Some(lvl) = typst_heading_level(line_str) {
+        Some((line_start, line_end, lvl))
+    } else if masked[line_start..label_start].trim().is_empty() && line_start > 0 {
+        let prev_line_end = line_start - 1;
+        let prev_line_start = masked[..prev_line_end]
+            .rfind('\n')
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        typst_heading_level(&masked[prev_line_start..prev_line_end])
+            .map(|lvl| (prev_line_start, line_end, lvl))
+    } else {
+        None
+    };
 
     // Find the element immediately before `<label>`
     let mut prev_end = label_start;
@@ -1788,16 +1972,35 @@ fn extract_typst_fragment(
 
     let mut is_heading = false;
     let mut is_proof_call = false;
-    let (target_start, target_end) = if prev_end > 0 && matches!(bytes[prev_end - 1], b']' | b')') {
+    let (target_start, target_end) = if let Some((h_start, h_end, lvl)) = heading_info {
+        is_heading = true;
+        // Scan forward line-by-line until next heading of level <= lvl
+        let mut sec_end = src.len();
+        let mut pos = (h_end + 1).min(src.len());
+        while pos < src.len() {
+            let nl = masked[pos..]
+                .find('\n')
+                .map(|r| pos + r)
+                .unwrap_or(src.len());
+            if let Some(next_lvl) = typst_heading_level(&masked[pos..nl])
+                && next_lvl <= lvl
+            {
+                sec_end = pos;
+                break;
+            }
+            pos = (nl + 1).min(src.len());
+        }
+        (h_start, sec_end)
+    } else if prev_end > 0 && matches!(delim_mask[prev_end - 1], b']' | b')') {
         let mut cursor = prev_end;
         // Walk back across chained `[...]` and `(...)` call arguments
-        while cursor > 0 && matches!(bytes[cursor - 1], b']' | b')') {
-            let (open, close) = if bytes[cursor - 1] == b']' {
+        while cursor > 0 && matches!(delim_mask[cursor - 1], b']' | b')') {
+            let (open, close) = if delim_mask[cursor - 1] == b']' {
                 (b'[', b']')
             } else {
                 (b'(', b')')
             };
-            let Some(op) = match_open_backward(bytes, cursor - 1, open, close) else {
+            let Some(op) = match_open_backward(&delim_mask, cursor - 1, open, close) else {
                 break;
             };
             cursor = op;
@@ -1823,14 +2026,14 @@ fn extract_typst_fragment(
             cursor -= 1;
         }
         (cursor, label_end)
-    } else if prev_end > 0 && bytes[prev_end - 1] == b'$' {
+    } else if prev_end > 0 && delim_mask[prev_end - 1] == b'$' {
         // Attached to math block `$ ... $ <eq:1>`
         let mut cur = prev_end - 1;
         let open_pos = if cur > 0 {
             cur -= 1;
             let mut found = None;
             loop {
-                if bytes[cur] == b'$' && !is_escaped_by_backslashes(bytes, cur) {
+                if delim_mask[cur] == b'$' {
                     found = Some(cur);
                     break;
                 }
@@ -1845,56 +2048,11 @@ fn extract_typst_fragment(
         };
         (open_pos, label_end)
     } else {
-        // Check if label is on (or immediately after) a Typst heading `= Title <sec:main>`
-        let line_start = masked[..label_start]
-            .rfind('\n')
-            .map(|p| p + 1)
+        let para_start = masked[..label_start]
+            .rfind("\n\n")
+            .map(|p| p + 2)
             .unwrap_or(0);
-        let line_end = masked[label_end..]
-            .find('\n')
-            .map(|r| label_end + r)
-            .unwrap_or(src.len());
-        let line_str = &masked[line_start..line_end];
-        let heading_info = if let Some(lvl) = typst_heading_level(line_str) {
-            Some((line_start, line_end, lvl))
-        } else if masked[line_start..label_start].trim().is_empty() && line_start > 0 {
-            // Label on line right below heading
-            let prev_line_end = line_start - 1;
-            let prev_line_start = masked[..prev_line_end]
-                .rfind('\n')
-                .map(|p| p + 1)
-                .unwrap_or(0);
-            typst_heading_level(&masked[prev_line_start..prev_line_end])
-                .map(|lvl| (prev_line_start, line_end, lvl))
-        } else {
-            None
-        };
-        if let Some((h_start, h_end, lvl)) = heading_info {
-            is_heading = true;
-            // Scan forward line-by-line until next heading of level <= lvl
-            let mut sec_end = src.len();
-            let mut pos = (h_end + 1).min(src.len());
-            while pos < src.len() {
-                let nl = masked[pos..]
-                    .find('\n')
-                    .map(|r| pos + r)
-                    .unwrap_or(src.len());
-                if let Some(next_lvl) = typst_heading_level(&masked[pos..nl])
-                    && next_lvl <= lvl
-                {
-                    sec_end = pos;
-                    break;
-                }
-                pos = (nl + 1).min(src.len());
-            }
-            (h_start, sec_end)
-        } else {
-            let para_start = masked[..label_start]
-                .rfind("\n\n")
-                .map(|p| p + 2)
-                .unwrap_or(0);
-            (para_start, label_end)
-        }
+        (para_start, label_end)
     };
 
     // Optional immediately following `#proof[...]` for theorem-like calls
@@ -1906,7 +2064,7 @@ fn extract_typst_fragment(
                 .get(after + 6)
                 .is_some_and(|c| matches!(c, b'[' | b'(' | b' ' | b'\t'))
         {
-            parse_typst_call_forward(bytes, after).map(|end| (after, end))
+            parse_typst_call_forward(&delim_mask, after).map(|end| (after, end))
         } else {
             None
         }
@@ -1919,7 +2077,7 @@ fn extract_typst_fragment(
     let proof_body = proof_span.map(|(s, e)| src[s..e].trim().to_string());
     let proof_masked = proof_span.map(|(s, e)| &masked[s..e]);
 
-    let defs = collect_typst_defs(src, &masked, target_start);
+    let defs = collect_typst_defs(src, &masked, &delim_mask, target_start);
     let preamble_macros = filter_transitive_typst_defs(&defs, target_masked, proof_masked);
 
     Ok(ResolvedProofFile {
@@ -1929,6 +2087,7 @@ fn extract_typst_fragment(
         preamble_macros,
         target_body,
         proof_body,
+        included_paths: Vec::new(),
     })
 }
 
@@ -2123,5 +2282,119 @@ Standalone trailing note\label{note:after}
         let note_after =
             resolve_proof_file(dir.path(), "notes/unicode_verb.tex#note:after").unwrap();
         assert!(note_after.target_body.contains("Standalone trailing note"));
+    }
+
+    #[test]
+    fn whole_file_merkle_token_hashes_in_memory_text_and_tex_tracks_included_paths() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        let disk_path = dir.path().join("notes/whole.tex");
+        fs::write(&disk_path, "LIVE DISK CONTENT").unwrap();
+
+        let res = resolve_proof_file_from_text(
+            "notes/whole.tex",
+            disk_path.clone(),
+            "HISTORICAL GIT BLOB CONTENT",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            res.merkle_hash_token(),
+            sha256_bytes(b"HISTORICAL GIT BLOB CONTENT"),
+            "whole-file merkle_hash_token must hash in-memory target_body, not live disk"
+        );
+        assert_ne!(res.merkle_hash_token(), sha256_bytes(b"LIVE DISK CONTENT"));
+
+        // TeX `\input` files are surfaced in `included_paths` (excluding file_path itself)
+        let macros_path = dir.path().join("notes/macros.tex");
+        fs::write(&macros_path, "\\newcommand{\\MyOp}{\\operatorname{Op}}\n").unwrap();
+        fs::write(
+            dir.path().join("notes/paper.tex"),
+            "\\documentclass{article}\n\\input{macros}\n\\begin{document}\n\\begin{theorem}\\label{thm:op}\n$\\MyOp(x) = x$.\n\\end{theorem}\n\\end{document}\n",
+        )
+        .unwrap();
+        let resolved = resolve_proof_file(dir.path(), "notes/paper.tex#thm:op").unwrap();
+        assert_eq!(resolved.included_paths.len(), 1);
+        assert_eq!(
+            resolved.included_paths[0]
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("macros.tex")
+        );
+        assert!(resolved.preamble_macros.contains("\\MyOp"));
+    }
+
+    #[test]
+    fn typst_fragment_handles_half_open_intervals_parenthesized_headings_and_unmatched_quotes() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("notes")).unwrap();
+        let typ = r#"
+Some prose with an unmatched " smart quote before a blank line.
+
+#let HalfOpen = $[0, 1)$
+#let Field = $QQ$
+
+#theorem[Let $x in [0, 1)$ and $y in (a, b]$ over #Field with #HalfOpen.] <thm:interval>
+#proof[Because $I = ]a, b[$ and \[escaped bracket\], the bound holds on $[0, 1)$.]
+
+= Cheeger Inequality (Discrete Case) <sec:cheeger>
+Section body for the discrete Cheeger inequality.
+
+= Next Section <sec:after>
+Following section.
+"#;
+        fs::write(dir.path().join("notes/intervals.typ"), typ).unwrap();
+
+        let thm = resolve_proof_file(dir.path(), "notes/intervals.typ#thm:interval").unwrap();
+        assert!(
+            thm.target_body.starts_with("#theorem["),
+            "theorem must not truncate on half-open interval: {}",
+            thm.target_body
+        );
+        assert!(
+            thm.target_body.contains("over #Field with #HalfOpen.]"),
+            "full theorem body preserved: {}",
+            thm.target_body
+        );
+        let proof = thm.proof_body.as_deref().expect("paired #proof captured");
+        assert!(
+            proof.contains("holds on $[0, 1)$.]"),
+            "full proof body preserved across half-open interval and escaped brackets: {proof}"
+        );
+        assert!(
+            thm.preamble_macros.contains("#let HalfOpen"),
+            "HalfOpen macro captured: {}",
+            thm.preamble_macros
+        );
+        assert!(
+            thm.preamble_macros.contains("#let Field"),
+            "Field macro after half-open interval #let must not be wedged: {}",
+            thm.preamble_macros
+        );
+        let precheck_txt = thm.target_text_for_prechecks();
+        assert!(
+            precheck_txt.contains("holds on $[0, 1)$."),
+            "strip_typst_proof_wrapper must preserve body across half-open intervals: {precheck_txt}"
+        );
+
+        let sec = resolve_proof_file(dir.path(), "notes/intervals.typ#sec:cheeger").unwrap();
+        assert!(
+            sec.target_body
+                .starts_with("= Cheeger Inequality (Discrete Case) <sec:cheeger>"),
+            "parenthesized heading must match heading branch before call-walk: {}",
+            sec.target_body
+        );
+        assert!(
+            sec.target_body
+                .contains("Section body for the discrete Cheeger inequality."),
+            "heading body must be included: {}",
+            sec.target_body
+        );
+        assert!(
+            !sec.target_body.contains("Following section."),
+            "section must stop at next peer heading: {}",
+            sec.target_body
+        );
     }
 }

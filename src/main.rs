@@ -26,7 +26,6 @@ mod web;
 mod workspace;
 
 use anyhow::{Result, anyhow, bail};
-use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -64,8 +63,8 @@ use crate::prechecks::run_referee_prechecks;
 use crate::referee::{
     FidelityExecOptions, FidelityExecResult, FidelityTarget, PromptRole, RefereeExecOptions,
     RefereeExecResult, RefereePrep, compose_fidelity_prompt, compose_prompt, execute_fidelity_pass,
-    execute_prepared_referee_pass, parse_referee_output, prepare_fidelity_pass,
-    prepare_referee_pass, record_manual_referee_pass,
+    execute_prepared_referee_pass, parse_referee_output_detailed, prepare_fidelity_pass,
+    prepare_referee_pass, record_manual_referee_pass_with_subchecks,
 };
 use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
 use crate::web::views::AccessMode;
@@ -1761,7 +1760,7 @@ async fn main() -> Result<()> {
                         buf
                     }
                 };
-                let (v, parsed_notes) = match verdict {
+                let (v, parsed_notes, proof_audit, check_audit, excerpt_coverage) = match verdict {
                     Some(vs) => {
                         let parsed_v = RefereeVerdict::parse(&vs).ok_or_else(|| {
                             anyhow!("invalid verdict `{vs}` (expected PASS | GAP | FAIL | ABSTAIN)")
@@ -1772,12 +1771,30 @@ async fn main() -> Result<()> {
                                 "`--verdict ABSTAIN` requires a concrete non-empty reason in `--notes` or stdin"
                             );
                         }
-                        (parsed_v, trimmed)
+                        (parsed_v, trimmed, None, None, None)
                     }
-                    None => parse_referee_output(&raw_notes)?,
+                    None => {
+                        let p = parse_referee_output_detailed(&raw_notes)?;
+                        (
+                            p.verdict,
+                            p.notes,
+                            p.proof_audit,
+                            p.check_audit,
+                            p.excerpt_coverage,
+                        )
+                    }
                 };
-                let rec =
-                    record_manual_referee_pass(&ws, &thread, &claim, v, reviewer, parsed_notes)?;
+                let rec = record_manual_referee_pass_with_subchecks(
+                    &ws,
+                    &thread,
+                    &claim,
+                    v,
+                    reviewer,
+                    parsed_notes,
+                    proof_audit,
+                    check_audit,
+                    excerpt_coverage,
+                )?;
                 let pass_note = if rec.pass_count > 1 {
                     format!(
                         " (governing={} across {} passes)",
@@ -1990,106 +2007,22 @@ async fn main() -> Result<()> {
             })?;
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
-            let td = ws
-                .threads
-                .get(&thread)
-                .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
-            let doc = td
-                .claims
-                .get(&claim)
-                .ok_or_else(|| anyhow!("unknown claim `{thread}/{claim}`"))?;
-            if doc.frontmatter.kind != CardKind::Claim {
-                bail!(
-                    "card `{thread}/{claim}` has `kind = \"{}\"` — only `claim` cards can be human-verified",
-                    doc.frontmatter.kind.label()
-                );
-            }
-            let ws_eval = evaluate_workspace(&ws);
-            let eval = &ws_eval.threads[&thread];
-            let st = eval
-                .states
-                .get(&claim)
-                .ok_or_else(|| anyhow!("unknown claim `{thread}/{claim}`"))?;
-            let ev_existing = ws
-                .load_evidence_strict(&thread, &claim)?
-                .unwrap_or_default();
-            let cur_ref = ev_existing
-                .referee
-                .as_ref()
-                .filter(|r| st.matches_receipt_hash(&r.claim_hash));
-            let waived_referee_gap_hash = if waive_gap {
-                match cur_ref {
-                    Some(r) if r.verdict == RefereeVerdict::Fail => {
-                        bail!("cannot waive a FAIL referee verdict; fix the error first");
-                    }
-                    Some(r) if r.verdict == RefereeVerdict::Abstain => {
-                        bail!(
-                            "cannot waive an ABSTAIN verdict with `--waive-gap`; sign off directly with `--note \"...\"` explaining your human verification"
-                        );
-                    }
-                    Some(r) if r.verdict == RefereeVerdict::Gap => {
-                        if note.trim().is_empty() {
-                            bail!(
-                                "waiving an open referee gap requires a non-empty `--note \"...\"` explaining why"
-                            );
-                        }
-                        Some(r.finding_hash())
-                    }
-                    _ => bail!(
-                        "no open referee GAP on current revision `{}` to waive",
-                        st.short_hash
-                    ),
-                }
-            } else {
-                None
-            };
-            let mut warnings: Vec<String> = st
-                .taints
-                .iter()
-                .filter(|t| !(waive_gap && *t == "open referee gap on current hash"))
-                .cloned()
-                .collect();
-            if waive_gap {
-                warnings.push("waived referee gap".into());
-            }
-            if !st.referee_current {
-                warnings.push("no current referee pass".into());
-            } else if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Abstain) {
-                warnings.push("referee abstained on current hash".into());
-            }
-            if st.has_failed_check {
-                warnings.push("failed check present".into());
-            }
-            if !warnings.is_empty() && note.trim().is_empty() {
-                bail!(
-                    "override warnings present ({}); pass `--note \"...\"` to confirm human override",
-                    warnings.join(", ")
-                );
-            }
-            let signed_by = crate::workspace::resolve_git_user_name(&root);
-            ws.update_evidence_strict(&thread, &claim, |ev| {
-                ev.human_signoff = Some(HumanSignoff {
-                    claim_hash: st.merkle_hash.clone(),
-                    note: note.trim().to_string(),
-                    signed_at: Utc::now(),
-                    signed_by: signed_by.clone(),
-                    had_override_warnings: warnings,
-                    waived_referee_gap_hash,
-                });
-                Ok(())
-            })?;
-            let by_suffix = signed_by
+            let out =
+                crate::workspace::record_human_signoff(&ws, &thread, &claim, &note, waive_gap)
+                    .map_err(|e| anyhow!("{e}"))?;
+            let by_suffix = out
+                .signed_by
                 .as_deref()
                 .map(|s| format!(" by {s}"))
                 .unwrap_or_default();
-            let waived_suffix = if waive_gap {
+            let waived_suffix = if out.waived_gap {
                 " (waived referee gap)"
             } else {
                 ""
             };
             println!(
                 "Recorded human sign-off on `{thread}/{claim}` (hash {}){by_suffix}{waived_suffix}",
-                st.short_hash
+                out.short_hash
             );
         }
         Commands::Prompt {

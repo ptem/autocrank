@@ -21,7 +21,146 @@ pub struct LibraryData {
     pub parse_errors: Vec<String>,
 }
 
+/// Effective verification state of a library excerpt, combining frontmatter `status` with
+/// `.evidence/_excerpts/` receipt existence, readability, and SHA-256 body match.
+/// Strictly orthogonal to `frontmatter.suspect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveExcerptStatus {
+    /// Frontmatter is `verified` and a valid `.evidence/_excerpts/` receipt matches `verbatim_body`.
+    Verified,
+    /// Frontmatter is `verified` and a valid receipt exists, but its `body_hash` no longer matches.
+    ModifiedAfterVerify,
+    /// `.evidence/_excerpts/<source>/<slug>.json` exists on disk but failed to parse (fail closed).
+    UnreadableReceipt,
+    /// Frontmatter is `verified` with no `.evidence/_excerpts/` receipt on disk (fail closed).
+    MissingReceipt,
+    /// Frontmatter is `ocr_unverified`.
+    OcrUnverified,
+    /// Frontmatter is `draft`.
+    Draft,
+    /// Excerpt document does not exist under `library/excerpts/`.
+    Missing,
+}
+
+impl EffectiveExcerptStatus {
+    pub fn is_verified(self) -> bool {
+        matches!(self, Self::Verified)
+    }
+
+    /// Canonical machine/prompt tag shared across blind referee prompts, context dumps, and audits.
+    pub fn prompt_tag(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::ModifiedAfterVerify => "modified_after_verify",
+            Self::UnreadableReceipt => "corrupt_receipt",
+            Self::MissingReceipt => "missing_receipt",
+            Self::OcrUnverified => "ocr_unverified",
+            Self::Draft => "draft",
+            Self::Missing => "missing",
+        }
+    }
+
+    /// Concise human-facing badge/tooltip status label.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::ModifiedAfterVerify => "modified",
+            Self::UnreadableReceipt => "invalid receipt",
+            Self::MissingReceipt => "missing receipt",
+            Self::OcrUnverified => "ocr_unverified",
+            Self::Draft => "draft",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// One library excerpt reached during deterministic FIFO `walk_excerpt_bfs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisitedExcerpt {
+    pub source_id: String,
+    pub excerpt_slug: String,
+    pub is_direct: bool,
+}
+
 impl LibraryData {
+    /// Compute the canonical effective verification state for `source_id#excerpt_slug`.
+    pub fn effective_excerpt_status(
+        &self,
+        source_id: &str,
+        excerpt_slug: &str,
+    ) -> EffectiveExcerptStatus {
+        let Some(ex) = self
+            .excerpts
+            .get(source_id)
+            .and_then(|m| m.get(excerpt_slug))
+        else {
+            return EffectiveExcerptStatus::Missing;
+        };
+        if self.has_invalid_excerpt_receipt(source_id, excerpt_slug) {
+            return EffectiveExcerptStatus::UnreadableReceipt;
+        }
+        match ex.frontmatter.status {
+            ExcerptStatus::Draft => EffectiveExcerptStatus::Draft,
+            ExcerptStatus::OcrUnverified => EffectiveExcerptStatus::OcrUnverified,
+            ExcerptStatus::Verified => match self
+                .excerpt_receipts
+                .get(source_id)
+                .and_then(|m| m.get(excerpt_slug))
+            {
+                Some(rec) if rec.body_hash == excerpt_body_hash(&ex.verbatim_body) => {
+                    EffectiveExcerptStatus::Verified
+                }
+                Some(_) => EffectiveExcerptStatus::ModifiedAfterVerify,
+                None => EffectiveExcerptStatus::MissingReceipt,
+            },
+        }
+    }
+
+    /// Deterministic FIFO BFS over direct excerpt seeds and their transitive `frontmatter.context`
+    /// prerequisites. Excludes any `(source_id, excerpt_slug)` in `skip` (e.g. a card's own
+    /// `audited_excerpt`) and includes missing context targets so callers can report them cleanly.
+    pub fn walk_excerpt_bfs<I>(&self, seeds: I, skip: Option<(&str, &str)>) -> Vec<VisitedExcerpt>
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        if let Some((ss, se)) = skip {
+            seen.insert((ss.to_string(), se.to_string()));
+        }
+        let mut queue: std::collections::VecDeque<VisitedExcerpt> =
+            std::collections::VecDeque::new();
+        for (sid, slug) in seeds {
+            if seen.insert((sid.clone(), slug.clone())) {
+                queue.push_back(VisitedExcerpt {
+                    source_id: sid,
+                    excerpt_slug: slug,
+                    is_direct: true,
+                });
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(item) = queue.pop_front() {
+            if let Some(doc) = self
+                .excerpts
+                .get(&item.source_id)
+                .and_then(|m| m.get(&item.excerpt_slug))
+            {
+                for raw_ctx in &doc.frontmatter.context {
+                    let (csid, cex) = resolve_excerpt_context_ref(&item.source_id, raw_ctx);
+                    if seen.insert((csid.to_string(), cex.to_string())) {
+                        queue.push_back(VisitedExcerpt {
+                            source_id: csid.to_string(),
+                            excerpt_slug: cex.to_string(),
+                            is_direct: false,
+                        });
+                    }
+                }
+            }
+            out.push(item);
+        }
+        out
+    }
+
     /// True iff `.evidence/_excerpts/<source_id>/<excerpt_slug>.json` exists on disk but failed to parse.
     pub fn has_invalid_excerpt_receipt(&self, source_id: &str, excerpt_slug: &str) -> bool {
         self.invalid_excerpt_receipts
@@ -31,19 +170,8 @@ impl LibraryData {
     /// True iff frontmatter says `status = "verified"` and no `.evidence/_excerpts/` receipt
     /// exists on disk (neither valid nor corrupt). Treated as unverified (fail closed).
     pub fn has_missing_excerpt_receipt(&self, source_id: &str, excerpt_slug: &str) -> bool {
-        let Some(ex) = self
-            .excerpts
-            .get(source_id)
-            .and_then(|m| m.get(excerpt_slug))
-        else {
-            return false;
-        };
-        ex.frontmatter.status == ExcerptStatus::Verified
-            && !self.has_invalid_excerpt_receipt(source_id, excerpt_slug)
-            && !self
-                .excerpt_receipts
-                .get(source_id)
-                .is_some_and(|m| m.contains_key(excerpt_slug))
+        self.effective_excerpt_status(source_id, excerpt_slug)
+            == EffectiveExcerptStatus::MissingReceipt
     }
 
     /// Count excerpts whose frontmatter says `status = "verified"` without an `.evidence/_excerpts/` receipt.
@@ -63,23 +191,8 @@ impl LibraryData {
     /// `frontmatter.status == Verified`, an active `.evidence/_excerpts/` receipt exists and
     /// parses cleanly, AND its `body_hash` still matches `sha256(canonicalize_text(&doc.verbatim_body))`.
     pub fn is_excerpt_verified(&self, source_id: &str, excerpt_slug: &str) -> bool {
-        let Some(ex) = self
-            .excerpts
-            .get(source_id)
-            .and_then(|m| m.get(excerpt_slug))
-        else {
-            return false;
-        };
-        if ex.frontmatter.status != ExcerptStatus::Verified {
-            return false;
-        }
-        if self.has_invalid_excerpt_receipt(source_id, excerpt_slug) {
-            return false;
-        }
-        self.excerpt_receipts
-            .get(source_id)
-            .and_then(|m| m.get(excerpt_slug))
-            .is_some_and(|rec| rec.body_hash == excerpt_body_hash(&ex.verbatim_body))
+        self.effective_excerpt_status(source_id, excerpt_slug)
+            .is_verified()
     }
 
     /// Return the next unverified, non-suspect `(source_id, excerpt_slug)` in deterministic sorted
@@ -111,21 +224,10 @@ impl LibraryData {
 
     /// True iff frontmatter says `status = "verified"` but the `.evidence/_excerpts/` receipt
     /// hash does not match the current `verbatim_body` (post-verification edit / tamper).
+    #[cfg(test)]
     pub fn is_excerpt_receipt_stale(&self, source_id: &str, excerpt_slug: &str) -> bool {
-        let Some(ex) = self
-            .excerpts
-            .get(source_id)
-            .and_then(|m| m.get(excerpt_slug))
-        else {
-            return false;
-        };
-        if ex.frontmatter.status != ExcerptStatus::Verified {
-            return false;
-        }
-        self.excerpt_receipts
-            .get(source_id)
-            .and_then(|m| m.get(excerpt_slug))
-            .is_some_and(|rec| rec.body_hash != excerpt_body_hash(&ex.verbatim_body))
+        self.effective_excerpt_status(source_id, excerpt_slug)
+            == EffectiveExcerptStatus::ModifiedAfterVerify
     }
 }
 
@@ -154,20 +256,21 @@ pub fn resolve_excerpt_context_ref<'a>(
 }
 
 /// Partition an excerpt markdown body into `(verbatim_body, notes_section)`.
-/// Everything under a top-level `## Notes` heading is excluded from hashing, receipt binding,
-/// `.tex` matching, and blind referee prompts; any subsequent non-Notes `## ` heading resumes verbatim.
+/// Everything under a top-level `## Notes` heading (outside CommonMark fenced code blocks,
+/// indented by at most 3 spaces, matching `Notes` on a word boundary) is excluded from hashing,
+/// receipt binding, `.tex` matching, and blind referee prompts; any subsequent unfenced non-Notes
+/// top-level `## ` heading resumes verbatim.
 pub fn split_excerpt_body(body: &str) -> (String, String) {
     let mut verbatim = Vec::new();
     let mut notes = Vec::new();
     let mut in_notes = false;
+    let mut fence = crate::workspace::FenceState::default();
     for line in body.lines() {
-        let trimmed = line.trim();
-        if let Some(h) = trimmed.strip_prefix("## ") {
-            let low = h.trim().to_ascii_lowercase();
-            if low.starts_with("notes") {
+        if !fence.step(line) {
+            if crate::workspace::match_h2_keyword(line, &["notes"]).is_some() {
                 in_notes = true;
                 continue;
-            } else if in_notes {
+            } else if in_notes && crate::workspace::is_h2_heading(line) {
                 in_notes = false;
             }
         }
@@ -3959,20 +4062,24 @@ fn collapse_inline_reason(raw: &str) -> String {
 fn append_note_to_excerpt_body(body: &str, bullet: &str) -> String {
     let norm = body.replace("\r\n", "\n");
     let mut lines: Vec<&str> = norm.lines().collect();
-    let last_notes_idx = lines.iter().rposition(|line| {
-        line.trim()
-            .strip_prefix("## ")
-            .is_some_and(|h| h.trim().to_ascii_lowercase().starts_with("notes"))
-    });
+    let mut fence = crate::workspace::FenceState::default();
+    let mut last_notes_idx: Option<usize> = None;
+    let mut next_h2_idx: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if fence.step(line) {
+            continue;
+        }
+        if crate::workspace::match_h2_keyword(line, &["notes"]).is_some() {
+            last_notes_idx = Some(idx);
+            next_h2_idx = None;
+        } else if last_notes_idx.is_some()
+            && next_h2_idx.is_none()
+            && crate::workspace::is_h2_heading(line)
+        {
+            next_h2_idx = Some(idx);
+        }
+    }
     if let Some(notes_idx) = last_notes_idx {
-        let next_h2_idx = lines[(notes_idx + 1)..]
-            .iter()
-            .position(|line| {
-                line.trim()
-                    .strip_prefix("## ")
-                    .is_some_and(|h| !h.trim().to_ascii_lowercase().starts_with("notes"))
-            })
-            .map(|rel| notes_idx + 1 + rel);
         let mut insert_at = next_h2_idx.unwrap_or(lines.len());
         while insert_at > notes_idx + 1 && lines[insert_at - 1].trim().is_empty() {
             insert_at -= 1;
@@ -6287,5 +6394,109 @@ mod tests {
             search_tex_dir(&sym_dir, "symwalk", "top_secret_marker", 10, 0, &mut rep);
             assert!(rep.hits.is_empty());
         }
+    }
+
+    #[test]
+    fn split_and_append_excerpt_notes_respect_fences_indentation_and_word_boundaries() {
+        let body = "\
+Main verbatim theorem.
+
+```md
+## Notes
+This fenced heading is part of the verbatim quote.
+```
+
+    ## Notes
+Indented 4 spaces is a code block, not a heading.
+
+## Notes2
+Not a word-boundary match for Notes.
+
+## Notes (errata)
+First note line.
+
+```md
+## Statement
+Fenced heading inside notes must stay inside notes.
+```
+
+Trailing note after fence.
+";
+        let (verbatim, notes) = split_excerpt_body(body);
+        assert!(verbatim.contains("Main verbatim theorem."));
+        assert!(verbatim.contains("This fenced heading is part of the verbatim quote."));
+        assert!(verbatim.contains("Indented 4 spaces is a code block"));
+        assert!(verbatim.contains("## Notes2"));
+        assert!(!verbatim.contains("First note line."));
+        assert!(!verbatim.contains("Fenced heading inside notes"));
+        assert!(!verbatim.contains("Trailing note after fence."));
+        assert!(notes.contains("First note line."));
+        assert!(notes.contains("Fenced heading inside notes"));
+        assert!(notes.contains("Trailing note after fence."));
+
+        // Real workspace round-trip: verified excerpt with fenced `## Statement` inside `## Notes`
+        // keeps its verbatim SHA-256 and verified receipt intact across suspect-note appends.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "ExcerptFenceTest",
+            "t1",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+        fs::write(
+            root.join("library/index.toml"),
+            "[sources.p1]\ncitation = \"Paper 1\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("library/excerpts/p1")).unwrap();
+        let ex_raw = format!("+++\ntitle = \"Theorem 1\"\nstatus = \"draft\"\n+++\n\n{body}");
+        fs::write(root.join("library/excerpts/p1/thm1.md"), ex_raw).unwrap();
+        set_excerpt_status(root, "p1", "thm1", ExcerptStatus::Verified).unwrap();
+
+        let lib0 = crate::workspace::Workspace::load(root).unwrap().library;
+        let doc0 = &lib0.excerpts["p1"]["thm1"];
+        let hash0 = excerpt_body_hash(&doc0.verbatim_body);
+        assert!(
+            !lib0.is_excerpt_receipt_stale("p1", "thm1"),
+            "freshly verified excerpt must not be stale"
+        );
+
+        set_excerpt_suspect_with_reason(root, "p1", "thm1", true, Some("check hypothesis"))
+            .unwrap();
+        let lib1 = crate::workspace::Workspace::load(root).unwrap().library;
+        let doc1 = &lib1.excerpts["p1"]["thm1"];
+        assert_eq!(
+            excerpt_body_hash(&doc1.verbatim_body),
+            hash0,
+            "appending suspect reason must not alter verbatim_body hash"
+        );
+        assert!(
+            !lib1.is_excerpt_receipt_stale("p1", "thm1"),
+            "appending suspect reason must not stale verified receipt"
+        );
+        assert!(
+            doc1.notes_section.contains("Trailing note after fence."),
+            "existing notes preserved"
+        );
+        assert!(
+            doc1.notes_section.contains("check hypothesis"),
+            "suspect reason appended to notes_section"
+        );
+        let fence_end = doc1.notes_section.rfind("```").unwrap();
+        let reason_pos = doc1.notes_section.find("check hypothesis").unwrap();
+        assert!(
+            reason_pos > fence_end,
+            "appended suspect bullet must land outside fenced block: {}",
+            doc1.notes_section
+        );
+
+        // Fenced `## Notes` in verbatim with no real `## Notes` must append a fresh `## Notes` section.
+        let verbatim_only = "Theorem text.\n```md\n## Notes\nfenced\n```\n";
+        let appended = append_note_to_excerpt_body(verbatim_only, "- New note");
+        let (v2, n2) = split_excerpt_body(&appended);
+        assert_eq!(v2, verbatim_only.trim());
+        assert_eq!(n2, "- New note");
     }
 }

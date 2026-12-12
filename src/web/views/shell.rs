@@ -2407,10 +2407,19 @@ pub(super) fn render_left_rail(
             + st.taint_entries
                 .iter()
                 .filter(|te| {
+                    let already_summarized = te.kind == TaintKind::StatementLockBroken
+                        || (te.kind == TaintKind::DependencyCycle
+                            && st.state == EpistemicState::Cycle)
+                        || (te.kind == TaintKind::FormalCheckModified
+                            && st.check_modified_since_referee)
+                        || (te.kind == TaintKind::OpenRefereeGap
+                            && st.state == EpistemicState::RefereeGap)
+                        || (te.kind == TaintKind::AbstainSignoffNoteRequired
+                            && st.state == EpistemicState::RefereeAbstain);
                     matches!(
                         te.category,
                         TaintCategory::Structural | TaintCategory::SuspectSource
-                    ) && te.message != "statement lock broken"
+                    ) && !already_summarized
                 })
                 .count();
         let direct_uses = crate::graph::count_direct_card_uses(ws, &td.slug, id);

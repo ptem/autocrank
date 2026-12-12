@@ -240,20 +240,21 @@ pub fn render_claim_panes(
                 TaintCategory::Structural => {
                     if !te.direct {
                         upstream_n += 1;
-                    } else if te.message == "open referee gap on current hash" {
-                        gap_n += 1;
-                    } else if te.message == "formal thread missing passing formal_proof check" {
-                        formal_n += 1;
-                    } else if te.message.starts_with("missing ")
-                        || te.message.starts_with("undefined ")
-                        || te.message.starts_with("depends on DEAD card:")
-                    {
-                        broken_n += 1;
-                    } else if te.message != "statement lock broken"
-                        && te.message != "dependency cycle"
-                        && te.message != "formal check added or modified since last referee pass"
-                    {
-                        upstream_n += 1;
+                    } else {
+                        match te.kind {
+                            TaintKind::OpenRefereeGap => gap_n += 1,
+                            TaintKind::MissingFormalCheck => formal_n += 1,
+                            TaintKind::BrokenProofFile
+                            | TaintKind::BrokenReference
+                            | TaintKind::DeadDep
+                            | TaintKind::DuplicateCheckId
+                            | TaintKind::CorruptEvidence => broken_n += 1,
+                            TaintKind::StatementLockBroken
+                            | TaintKind::DependencyCycle
+                            | TaintKind::FormalCheckModified
+                            | TaintKind::AbstainSignoffNoteRequired => {}
+                            _ => upstream_n += 1,
+                        }
                     }
                 }
             }
@@ -832,7 +833,7 @@ pub fn render_claim_panes(
     let mut signoff_items: Vec<String> = Vec::new();
     let mut caveat_items: Vec<String> = Vec::new();
     for entry in &st.taint_entries {
-        if entry.message == "statement lock broken" {
+        if entry.kind == TaintKind::StatementLockBroken {
             continue;
         }
         let html = if let Some((ref sid, ref ex)) = entry.excerpt_ref {
@@ -874,22 +875,18 @@ pub fn render_claim_panes(
                     r = escape_html(&ex_ref)
                 )
             } else {
-                let kind_lbl = if ws.library.has_invalid_excerpt_receipt(sid, ex) {
-                    "Invalid excerpt receipt"
-                } else if ws.library.is_excerpt_receipt_stale(sid, ex) {
-                    "Modified excerpt"
-                } else if ws.library.has_missing_excerpt_receipt(sid, ex) {
-                    "Unreceipted excerpt"
-                } else if ws
-                    .library
-                    .excerpts
-                    .get(sid.as_str())
-                    .and_then(|m| m.get(ex.as_str()))
-                    .is_some_and(|d| d.frontmatter.status == ExcerptStatus::OcrUnverified)
-                {
-                    "OCR excerpt"
-                } else {
-                    "Draft excerpt"
+                let kind_lbl = match ws.library.effective_excerpt_status(sid, ex) {
+                    crate::library::EffectiveExcerptStatus::UnreadableReceipt => {
+                        "Invalid excerpt receipt"
+                    }
+                    crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => {
+                        "Modified excerpt"
+                    }
+                    crate::library::EffectiveExcerptStatus::MissingReceipt => "Unreceipted excerpt",
+                    crate::library::EffectiveExcerptStatus::OcrUnverified => "OCR excerpt",
+                    crate::library::EffectiveExcerptStatus::Draft
+                    | crate::library::EffectiveExcerptStatus::Missing
+                    | crate::library::EffectiveExcerptStatus::Verified => "Draft excerpt",
                 };
                 format!(
                     r#"{kind_lbl}: <a href="/library/{s}/e/{e}{lib_t_q}">{r}</a>{via_tag}"#,
@@ -898,9 +895,15 @@ pub fn render_claim_panes(
                     r = escape_html(&ex_ref)
                 )
             }
-        } else if let Some(rest) = entry.message.strip_prefix("upstream ") {
+        } else if entry.kind == TaintKind::UpstreamStatus
+            && let Some(rest) = entry.message.strip_prefix("upstream ")
+        {
             let dep_raw = rest.split_whitespace().next().unwrap_or("");
-            let (dep_t, dep_c) = parse_card_ref(&td.slug, dep_raw);
+            let (dep_t, dep_c) = entry
+                .origin
+                .as_deref()
+                .map(|o| parse_card_ref(&td.slug, o))
+                .unwrap_or_else(|| parse_card_ref(&td.slug, dep_raw));
             let dep_title = ws
                 .threads
                 .get(dep_t)
@@ -1762,6 +1765,8 @@ pub fn render_claim_panes(
 
     if !mode.is_read_only() {
         if doc.frontmatter.kind == CardKind::Claim {
+            let has_current_fail =
+                st.referee_current && ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Fail);
             let has_open_gap = st.referee_current
                 && ref_rec.is_some_and(|r| r.verdict == RefereeVerdict::Gap)
                 && !st.referee_gap_waived;
@@ -1774,10 +1779,16 @@ pub fn render_claim_panes(
             if st.has_failed_check {
                 other_warns.push("a bound check failed");
             }
+            if st.check_modified_since_referee {
+                other_warns.push("check script modified since last referee pass");
+            }
+            if td.config.mode == VerificationMode::Formal && !st.has_passed_formal {
+                other_warns.push("formal thread missing passing formal_proof check");
+            }
             if st
-                .taints
+                .taint_entries
                 .iter()
-                .any(|t| t != "open referee gap on current hash")
+                .any(|te| te.kind != TaintKind::OpenRefereeGap)
             {
                 other_warns.push("upstream or source flags present");
             }
@@ -1878,16 +1889,26 @@ pub fn render_claim_panes(
             } else {
                 String::new()
             };
-            ref_html.push_str(&format!(
-                r#"{second_opinion_html}<details class="rr-subform">
-  <summary><strong>Verify (human sign-off)</strong></summary>
-  {warn_box}
+            let verify_section_html = if has_current_fail {
+                r#"<div class="rr-blocker-line">Current referee verdict is FAIL — human sign-off is blocked until the error is fixed and re-refereed.</div>"#.to_string()
+            } else {
+                format!(
+                    r#"{warn_box}
   <form method="post" action="/t/{slug}/c/{cid}/verify" class="form-stack">
     <input type="hidden" name="csrf" value="{csrf}" />
     {waive_checkbox}
     <input type="text" name="note" placeholder="{note_ph}" {req_attr} />
     <button type="submit" class="primary">Stamp sign-off ({h})</button>
-  </form>
+  </form>"#,
+                    csrf = escape_html(csrf_token),
+                    h = escape_html(&st.short_hash),
+                    req_attr = if note_required { "required" } else { "" },
+                )
+            };
+            ref_html.push_str(&format!(
+                r#"{second_opinion_html}<details class="rr-subform">
+  <summary><strong>Verify (human sign-off)</strong></summary>
+  {verify_section_html}
 </details>
 <details class="rr-subform">
   <summary class="muted">Record manual referee verdict</summary>
@@ -1906,8 +1927,6 @@ pub fn render_claim_panes(
   </form>
 </details>"#,
                 csrf = escape_html(csrf_token),
-                h = escape_html(&st.short_hash),
-                req_attr = if note_required { "required" } else { "" },
             ));
         }
 
@@ -2381,16 +2400,8 @@ pub fn render_claim_panes(
                 };
                 let status_label = if ex_doc.frontmatter.suspect {
                     "suspect"
-                } else if ws.library.is_excerpt_receipt_stale(sid, ex) {
-                    "modified"
-                } else if ws.library.has_invalid_excerpt_receipt(sid, ex) {
-                    "invalid receipt"
-                } else if ws.library.has_missing_excerpt_receipt(sid, ex) {
-                    "missing receipt"
-                } else if ws.library.is_excerpt_verified(sid, ex) {
-                    "verified"
                 } else {
-                    ex_doc.frontmatter.status.label()
+                    ws.library.effective_excerpt_status(sid, ex).short_label()
                 };
                 let ex_rendered = render_markdown_in_workspace(&ex_doc.body, ws, &td.slug);
                 let src_entry = ws.library.index.sources.get(sid);

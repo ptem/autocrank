@@ -6,8 +6,8 @@ use crate::model::*;
 use crate::referee::{
     FidelityExecOptions, FidelityExecResult, FidelityTarget, PromptRole, RefereeExecOptions,
     RefereeExecResult, RefereePrep, compose_fidelity_prompt, compose_prompt, execute_fidelity_pass,
-    execute_prepared_referee_pass, is_read_only_safe_git_ref, parse_referee_output,
-    prepare_fidelity_pass, prepare_referee_pass, record_manual_referee_pass,
+    execute_prepared_referee_pass, is_read_only_safe_git_ref, parse_referee_output_detailed,
+    prepare_fidelity_pass, prepare_referee_pass, record_manual_referee_pass_with_subchecks,
 };
 use crate::runners::run_bound_check_with_lock;
 use crate::web::views;
@@ -1736,31 +1736,42 @@ pub async fn record_referee_handler(
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
-    let (verdict, notes) = if form.verdict.eq_ignore_ascii_case("AUTO") {
-        parse_referee_output(&form.notes)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?
-    } else {
-        let Some(v) = RefereeVerdict::parse(&form.verdict) else {
-            return Err((StatusCode::BAD_REQUEST, "Invalid verdict").into_response());
-        };
-        let trimmed = form.notes.trim().to_string();
-        if v == RefereeVerdict::Abstain && trimmed.is_empty() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "An ABSTAIN verdict requires a concrete written reason.",
+    let (verdict, notes, proof_audit, check_audit, excerpt_coverage) =
+        if form.verdict.eq_ignore_ascii_case("AUTO") {
+            let p = parse_referee_output_detailed(&form.notes)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
+            (
+                p.verdict,
+                p.notes,
+                p.proof_audit,
+                p.check_audit,
+                p.excerpt_coverage,
             )
-                .into_response());
-        }
-        (v, trimmed)
-    };
+        } else {
+            let Some(v) = RefereeVerdict::parse(&form.verdict) else {
+                return Err((StatusCode::BAD_REQUEST, "Invalid verdict").into_response());
+            };
+            let trimmed = form.notes.trim().to_string();
+            if v == RefereeVerdict::Abstain && trimmed.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "An ABSTAIN verdict requires a concrete written reason.",
+                )
+                    .into_response());
+            }
+            (v, trimmed, None, None, None)
+        };
 
-    record_manual_referee_pass(
+    record_manual_referee_pass_with_subchecks(
         &ws,
         &thread,
         &claim,
         verdict,
         form.reviewer.trim().to_string(),
         notes,
+        proof_audit,
+        check_audit,
+        excerpt_coverage,
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
     Ok(Redirect::to(&format!(
@@ -1790,112 +1801,26 @@ pub async fn verify_claim_handler(
     }
     let _guard = state.evidence_lock.lock().await;
     let ws = load_ws(&state)?;
-    let td = require_thread(&ws, &thread)?;
-    let Some(doc) = td.claims.get(&claim) else {
-        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
-    };
-    if doc.frontmatter.kind != CardKind::Claim {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "Card `{thread}/{claim}` is `{}` — only `claim` cards can be human-verified.",
-                doc.frontmatter.kind.label()
-            ),
-        )
-            .into_response());
-    }
-    let ws_eval = evaluate_workspace(&ws);
-    let eval = &ws_eval.threads[&thread];
-    let Some(st) = eval.states.get(&claim) else {
-        return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
-    };
-    let ev_existing = ws
-        .load_evidence_strict(&thread, &claim)
-        .map_err(|e| (StatusCode::CONFLICT, e.to_string()).into_response())?
-        .unwrap_or_default();
     let waive_gap = form
         .waive_gap
         .as_deref()
         .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-    let cur_ref = ev_existing
-        .referee
-        .as_ref()
-        .filter(|r| st.matches_receipt_hash(&r.claim_hash));
-    let waived_referee_gap_hash = if waive_gap {
-        match cur_ref {
-            Some(r) if r.verdict == RefereeVerdict::Fail => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "Cannot waive a FAIL referee verdict; fix the error first.",
-                )
-                    .into_response());
-            }
-            Some(r) if r.verdict == RefereeVerdict::Abstain => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "Cannot waive an ABSTAIN verdict with waive_gap; sign off with a written note instead.",
-                )
-                    .into_response());
-            }
-            Some(r) if r.verdict == RefereeVerdict::Gap => {
-                if form.note.trim().is_empty() {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "A written reason is required to waive an open referee gap.",
-                    )
-                        .into_response());
-                }
-                Some(r.finding_hash())
-            }
-            _ => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "No open referee GAP on the current revision to waive.",
-                )
-                    .into_response());
-            }
+    let out = crate::workspace::record_human_signoff(&ws, &thread, &claim, &form.note, waive_gap)
+        .map_err(|err| match err {
+        crate::workspace::HumanSignoffError::NotFound(m) => {
+            (StatusCode::NOT_FOUND, m).into_response()
         }
-    } else {
-        None
-    };
-
-    let mut warnings: Vec<String> = st
-        .taints
-        .iter()
-        .filter(|t| !(waive_gap && *t == "open referee gap on current hash"))
-        .cloned()
-        .collect();
-    if waive_gap {
-        warnings.push("waived referee gap".into());
-    }
-    if !st.referee_current {
-        warnings.push("no current referee pass".into());
-    } else if cur_ref.is_some_and(|r| r.verdict == RefereeVerdict::Abstain) {
-        warnings.push("referee abstained on current hash".into());
-    }
-    if st.has_failed_check {
-        warnings.push("failed check present".into());
-    }
-    if !warnings.is_empty() && form.note.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("Override reason required ({}).", warnings.join(", ")),
-        )
-            .into_response());
-    }
-    ws.update_evidence_strict(&thread, &claim, |ev| {
-        ev.human_signoff = Some(HumanSignoff {
-            claim_hash: st.merkle_hash.clone(),
-            note: form.note.trim().to_string(),
-            signed_at: Utc::now(),
-            signed_by: crate::workspace::resolve_git_user_name(&state.root),
-            had_override_warnings: warnings,
-            waived_referee_gap_hash,
-        });
-        Ok(())
-    })
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-    let msg = if waive_gap {
+        crate::workspace::HumanSignoffError::Validation(m) => {
+            (StatusCode::BAD_REQUEST, m).into_response()
+        }
+        crate::workspace::HumanSignoffError::Conflict(m) => {
+            (StatusCode::CONFLICT, m).into_response()
+        }
+        crate::workspace::HumanSignoffError::Internal(e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
+    })?;
+    let msg = if out.waived_gap {
         "Human%20sign-off%20recorded%20(referee%20gap%20waived)"
     } else {
         "Human%20sign-off%20recorded"
