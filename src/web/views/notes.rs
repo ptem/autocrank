@@ -16,6 +16,7 @@ pub fn render_notes_workbench(
     drivers: &DriversFile,
     selected_file: Option<&str>,
     flash: Option<&str>,
+    flash_err: Option<&str>,
     active_job: Option<&str>,
     mode: AccessMode,
     csrf_token: &str,
@@ -37,9 +38,19 @@ pub fn render_notes_workbench(
     );
     let slug = escape_html(&td.slug);
 
-    let flash_html = flash
-        .map(|m| format!(r#"<div class="alert success">{}</div>"#, escape_html(m)))
-        .unwrap_or_default();
+    let mut flash_html = String::new();
+    if let Some(m) = flash.map(str::trim).filter(|s| !s.is_empty()) {
+        flash_html.push_str(&format!(
+            r#"<div class="alert success">{}</div>"#,
+            escape_html(m)
+        ));
+    }
+    if let Some(e) = flash_err.map(str::trim).filter(|s| !s.is_empty()) {
+        flash_html.push_str(&format!(
+            r#"<div class="alert error">{}</div>"#,
+            escape_html(e)
+        ));
+    }
 
     let note_refresh_href = match active_slug {
         Some(f) => format!(
@@ -170,7 +181,7 @@ pub fn render_notes_workbench(
                 )
             } else {
                 format!(
-                    r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="split">
+                    r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="split" data-keep-editor="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f_esc}" />
   <div class="ws-editor-col">

@@ -9,7 +9,7 @@ use crate::merkle::{
     WorkspaceEvaluation, check_card_cookable, compute_card_ancestors, compute_open_upstream_deps,
     compute_signoff_queue,
 };
-use crate::model::{CardKind, CheckKind, TaintCategory};
+use crate::model::{CardKind, CardPriority, CheckKind, TaintCategory};
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -936,12 +936,17 @@ pub fn render_excerpt_preview_drawer(
         ctx_html.push_str("</div>");
     }
 
+    let t_q = if default_thread.is_empty() {
+        String::new()
+    } else {
+        format!("?t={}", escape_html(default_thread))
+    };
     if !ex_doc.frontmatter.context.is_empty() {
         ctx_html.push_str(r#"<div class="cb-prev-sec-lbl mono" style="margin-top:10px">CONTEXT EXCERPTS</div><div class="cb-prev-chips">"#);
         for raw in &ex_doc.frontmatter.context {
             let (cs, ce) = crate::library::resolve_excerpt_context_ref(source_id, raw);
             ctx_html.push_str(&format!(
-                r#"<a class="chip-hairline" href="/library/{s}/e/{e}">{s}#{e}</a>"#,
+                r#"<a class="chip-hairline" href="/library/{s}/e/{e}{t_q}">{s}#{e}</a>"#,
                 s = escape_html(cs),
                 e = escape_html(ce),
             ));
@@ -960,11 +965,20 @@ pub fn render_excerpt_preview_drawer(
 }
 
 /// Read-only preview drawer fragment for a collapsed Layer -1 paper stack (`GET /library/{s}/preview-drawer`).
-pub fn render_source_preview_drawer(ws: &Workspace, source_id: &str) -> String {
+pub fn render_source_preview_drawer(
+    ws: &Workspace,
+    default_thread: &str,
+    source_id: &str,
+) -> String {
     let Some(src) = ws.library.index.sources.get(source_id) else {
         return r#"<div class="cb-preview-math-col small muted">Source not found.</div>"#.into();
     };
     let sid_esc = escape_html(source_id);
+    let t_q = if default_thread.is_empty() {
+        String::new()
+    } else {
+        format!("?t={}", escape_html(default_thread))
+    };
     let mut rows = String::new();
     let mut total = 0usize;
     let mut ver = 0usize;
@@ -986,7 +1000,7 @@ pub fn render_source_preview_drawer(ws: &Workspace, source_id: &str) -> String {
                 .unwrap_or_default();
             rows.push_str(&format!(
                 r#"<div class="cb-stack-prev-row">
-  <a href="/library/{sid_esc}/e/{es}"><strong>{t}</strong>{pg}</a>
+  <a href="/library/{sid_esc}/e/{es}{t_q}"><strong>{t}</strong>{pg}</a>
   {chip}
 </div>"#,
                 es = escape_html(ex_slug),
@@ -1197,6 +1211,8 @@ pub fn render_graph_page(
         needs_proof_work: bool,
         frontier_rank: Option<usize>,
         frontier_action: &'a Option<String>,
+        raw_priority: &'static str,
+        effective_priority: &'static str,
         signoff_rank: Option<usize>,
         direct_signoff: usize,
         inherited_signoff: usize,
@@ -1244,6 +1260,19 @@ pub fn render_graph_page(
         }
         let nx = n.x + shift_x;
         let ny = n.y + shift_y;
+        let node_href = if n.node_kind == "source"
+            && !mode.is_static_export()
+            && !active_thread.slug.is_empty()
+            && n.href.starts_with("/library")
+        {
+            format!(
+                "{}?t={}",
+                n.href,
+                crate::web::percent_encode_query(&active_thread.slug)
+            )
+        } else {
+            n.href.clone()
+        };
         let meta = BoardNodeMeta {
             kind: &n.node_kind,
             card_kind: n.card_kind.map(|k| k.label()),
@@ -1274,7 +1303,7 @@ pub fn render_graph_page(
             source_pages: &n.source_pages,
             source_blob: &n.source_blob,
             cite_count: n.cite_count,
-            href: &n.href,
+            href: &node_href,
             x: nx,
             y: ny,
             w: n.w,
@@ -1288,6 +1317,8 @@ pub fn render_graph_page(
             needs_proof_work: n.needs_proof_work,
             frontier_rank: n.frontier_rank,
             frontier_action: &n.frontier_action,
+            raw_priority: n.raw_priority.label(),
+            effective_priority: n.effective_priority.label(),
             signoff_rank: n.signoff_rank,
             direct_signoff: n.direct_signoff_count,
             inherited_signoff: n.inherited_signoff_count,
@@ -1302,7 +1333,7 @@ pub fn render_graph_page(
         );
 
         let id_esc = escape_html(&n.id);
-        let href_esc = escape_html(&n.href);
+        let href_esc = escape_html(&node_href);
         let title_esc = escape_html(&n.title);
 
         if n.node_kind == "source" {
@@ -1359,7 +1390,7 @@ pub fn render_graph_page(
             let kind_lbl = n.card_kind.map(card_kind_code).unwrap_or("CLAIM");
             let thread_prefix = if n.is_external {
                 format!(
-                    r#"<span class="mono slot-sub">{}/</span>"#,
+                    r#"<span class="mono slot-sub truncate" style="flex:0 1 auto;min-width:0">{}/</span>"#,
                     escape_html(&n.thread)
                 )
             } else {
@@ -1369,6 +1400,19 @@ pub fn render_graph_page(
                 .frontier_rank
                 .map(|r| format!(r#"<span class="c-rank">#{r}</span>"#))
                 .unwrap_or_default();
+            let prio_pill = if n.card_kind == Some(CardKind::Claim) {
+                if n.raw_priority == CardPriority::High {
+                    r#"<span class="rail-prio is-high" title="High frontier priority">HIGH</span>"#
+                } else if n.effective_priority == CardPriority::High && n.needs_proof_work {
+                    r#"<span class="rail-prio is-high" title="Inherited high frontier priority (blocks a high-priority card)">HIGH</span>"#
+                } else if n.effective_priority == CardPriority::Low {
+                    r#"<span class="rail-prio is-low" title="Low frontier priority">LOW</span>"#
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            };
             let lock_icon = if n.statement_lock_broken {
                 r#"<span class="c-lock is-err" title="Statement lock broken">&#x1F513;</span>"#
             } else if n.statement_locked {
@@ -1400,7 +1444,7 @@ pub fn render_graph_page(
                 r#"<div class="{ncls}" data-id="{id_esc}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{s_fl}" data-foot-left-err="{s_fl_err}" data-foot-right="{s_fr}" data-foot-right-tone="{s_fr_tone}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
   <div class="top-sweep" aria-hidden="true"></div>
   <div class="slot-top">
-    <span class="slot-top-left">{thread_prefix}<span class="c-kind">{kind_lbl}</span>{frontier_pill}{lock_icon}</span>
+    <span class="slot-top-left">{thread_prefix}<span class="c-kind">{kind_lbl}</span>{frontier_pill}{prio_pill}{lock_icon}</span>
     <span class="slot-top-right"><span class="slot-status-wrap">{chip_html}</span><a class="cb-open-link" href="{href_esc}" draggable="false" title="Open in Workbench" aria-label="Open card">&#8599;</a></span>
   </div>
   <div class="cb-card-title slot-title-2">{title_esc}</div>
@@ -1582,6 +1626,7 @@ pub fn render_graph_page(
         "hasRunnableDriver": !runnable.is_empty(),
         "hasCliDevDriver": !cli_dev_drivers.is_empty(),
         "isWorkspace": is_workspace,
+        "activeThread": active_thread.slug,
         "cardAncestors": card_ancestors,
         "frontierCount": frontier_claims.len(),
         "nonFrontierCount": non_frontier_claims.len(),
@@ -1654,11 +1699,21 @@ pub fn render_graph_page(
         a.frontier_rank
             .unwrap_or(usize::MAX)
             .cmp(&b.frontier_rank.unwrap_or(usize::MAX))
+            .then_with(|| {
+                a.effective_priority
+                    .rank()
+                    .cmp(&b.effective_priority.rank())
+            })
             .then_with(|| a.thread.cmp(&b.thread))
             .then_with(|| a.slug.cmp(&b.slug))
     });
-    non_frontier_claims
-        .sort_by(|(a, _, _), (b, _, _)| a.thread.cmp(&b.thread).then_with(|| a.slug.cmp(&b.slug)));
+    non_frontier_claims.sort_by(|(a, _, _), (b, _, _)| {
+        a.effective_priority
+            .rank()
+            .cmp(&b.effective_priority.rank())
+            .then_with(|| a.thread.cmp(&b.thread))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
 
     let total_cookable = frontier_claims.len() + non_frontier_claims.len();
     let swarm_active_now = live_ctx
@@ -1722,11 +1777,32 @@ pub fn render_graph_page(
         for (fc, has_fp) in &frontier_claims {
             let ck = format!("{}/{}", fc.thread, fc.slug);
             let fp_flag = if *has_fp { "1" } else { "0" };
+            let prio_str = fc.effective_priority.label();
+            let checked_attr = if fc.effective_priority == CardPriority::Low {
+                ""
+            } else {
+                " checked"
+            };
+            let prio_badge = match fc.effective_priority {
+                CardPriority::High => {
+                    let tip = if fc.raw_priority == CardPriority::High {
+                        "High frontier priority"
+                    } else {
+                        "Inherited high frontier priority (blocks a high-priority card)"
+                    };
+                    format!(r#" <span class="rail-prio is-high" title="{tip}">HIGH</span>"#)
+                }
+                CardPriority::Low => {
+                    r#" <span class="rail-prio is-low" title="Low frontier priority (unchecked by default)">LOW</span>"#
+                        .to_string()
+                }
+                CardPriority::Normal => String::new(),
+            };
             frontier_checklist_html.push_str(&format!(
                 r#"<label class="cb-swarm-check">
-  <input type="checkbox" name="swarm_target" value="{ck_esc}" data-frontier="1" data-formal="{fp_flag}" checked />
+  <input type="checkbox" name="swarm_target" value="{ck_esc}" data-frontier="1" data-formal="{fp_flag}" data-priority="{prio_str}"{checked_attr} />
   <span class="cb-swarm-check-main">
-    <span class="cb-swarm-check-title">{title}</span>
+    <span class="cb-swarm-check-title" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">{title}{prio_badge}</span>
     <span class="small muted"><code>{ck_esc}</code> &middot; {state_lbl}</span>
   </span>
 </label>"#,
@@ -1751,6 +1827,22 @@ pub fn render_graph_page(
         for (nfc, open_up, has_fp) in &non_frontier_claims {
             let ck = format!("{}/{}", nfc.thread, nfc.slug);
             let fp_flag = if *has_fp { "1" } else { "0" };
+            let prio_str = nfc.effective_priority.label();
+            let prio_badge = match nfc.effective_priority {
+                CardPriority::High => {
+                    let tip = if nfc.raw_priority == CardPriority::High {
+                        "High frontier priority"
+                    } else {
+                        "Inherited high frontier priority (blocks a high-priority card)"
+                    };
+                    format!(r#" <span class="rail-prio is-high" title="{tip}">HIGH</span>"#)
+                }
+                CardPriority::Low => {
+                    r#" <span class="rail-prio is-low" title="Low frontier priority">LOW</span>"#
+                        .to_string()
+                }
+                CardPriority::Normal => String::new(),
+            };
             let up_note = if open_up.is_empty() {
                 String::new()
             } else {
@@ -1761,9 +1853,9 @@ pub fn render_graph_page(
             };
             nonfrontier_checklist_html.push_str(&format!(
                 r#"<label class="cb-swarm-check">
-  <input type="checkbox" name="swarm_target" value="{ck_esc}" data-frontier="0" data-formal="{fp_flag}" />
+  <input type="checkbox" name="swarm_target" value="{ck_esc}" data-frontier="0" data-formal="{fp_flag}" data-priority="{prio_str}" />
   <span class="cb-swarm-check-main">
-    <span class="cb-swarm-check-title">{title}</span>
+    <span class="cb-swarm-check-title" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">{title}{prio_badge}</span>
     <span class="small muted"><code>{ck_esc}</code> &middot; {state_lbl}{up_note}</span>
   </span>
 </label>"#,
@@ -2190,6 +2282,7 @@ pub fn render_graph_page(
       <div id="cb-insp-detail" class="cb-insp-detail" hidden>
         <div class="cb-insp-main">
           <div class="cb-insp-row-top">
+            <span id="cb-insp-prio" class="rail-prio" hidden></span>
             <span id="cb-insp-badge" class="badge"></span>
             <a id="cb-insp-title" class="cb-insp-title" href="#"></a>
           </div>
@@ -2233,6 +2326,7 @@ pub fn render_graph_page(
   var inspLegend = document.getElementById("cb-insp-legend");
   var inspDetail = document.getElementById("cb-insp-detail");
   var inspBadge = document.getElementById("cb-insp-badge");
+  var inspPrio = document.getElementById("cb-insp-prio");
   var inspTitle = document.getElementById("cb-insp-title");
   var inspRef = document.getElementById("cb-insp-ref");
   var inspCounts = document.getElementById("cb-insp-counts");
@@ -2590,7 +2684,7 @@ pub fn render_graph_page(
               var ca = childEl.querySelector("a.cb-open-link");
               var rawH = ca ? (ca.getAttribute("href") || "") : "";
               if (rawH) {{
-                stackHref = rawH.replace(/\/e\/[^/]+\/index\.html$/, "/index.html").replace(/\/e\/[^/]+$/, "");
+                stackHref = rawH.replace(/\/e\/[^/?]+\/index\.html$/, "/index.html").replace(/\/e\/[^/?]+(?=(\?|$))/, "");
               }}
             }}
             childEl.classList.remove("is-in-scroll");
@@ -2862,14 +2956,15 @@ pub fn render_graph_page(
   // ---- Inline Expandable KaTeX Preview Drawer ----
   function previewUrlForNode(id, info) {{
     if (!info) return null;
+    var libTq = DATA.activeThread ? ("?t=" + encodeURIComponent(DATA.activeThread)) : "";
     if (info.kind === "card" || info.kind === "dead_end") {{
       return "/t/" + encodeURIComponent(info.thread) + "/c/" + encodeURIComponent(info.slug) + "/preview-drawer";
     }}
     if (info.kind === "source" && info.sourceId && info.excerptSlug) {{
-      return "/library/" + encodeURIComponent(info.sourceId) + "/e/" + encodeURIComponent(info.excerptSlug) + "/preview-drawer";
+      return "/library/" + encodeURIComponent(info.sourceId) + "/e/" + encodeURIComponent(info.excerptSlug) + "/preview-drawer" + libTq;
     }}
     if ((info.kind === "source" || info.kind === "stack") && (info.sourceId || info.slug)) {{
-      return "/library/" + encodeURIComponent(info.sourceId || info.slug) + "/preview-drawer";
+      return "/library/" + encodeURIComponent(info.sourceId || info.slug) + "/preview-drawer" + libTq;
     }}
     return null;
   }}
@@ -3600,6 +3695,25 @@ pub fn render_graph_page(
       inspDetail.hidden = false;
       inspBadge.className = "badge " + info.tone;
       inspBadge.textContent = info.state;
+      if (inspPrio) {{
+        var showHigh = info.kind === "card" && info.cardKind === "claim" && (info.rawPriority === "high" || (info.effectivePriority === "high" && info.needsProofWork));
+        var showLow = info.kind === "card" && info.cardKind === "claim" && info.effectivePriority === "low";
+        if (showHigh) {{
+          inspPrio.className = "rail-prio is-high";
+          inspPrio.textContent = "HIGH";
+          inspPrio.title = info.rawPriority === "high" ? "High frontier priority" : "Inherited high frontier priority (blocks a high-priority card)";
+          inspPrio.hidden = false;
+        }} else if (showLow) {{
+          inspPrio.className = "rail-prio is-low";
+          inspPrio.textContent = "LOW";
+          inspPrio.title = "Low frontier priority";
+          inspPrio.hidden = false;
+        }} else {{
+          inspPrio.hidden = true;
+          inspPrio.textContent = "";
+          inspPrio.title = "";
+        }}
+      }}
       inspTitle.textContent = info.title;
       inspTitle.setAttribute("title", info.title);
       inspRef.textContent = (info.kind === "card" || info.kind === "dead_end") ? (info.thread + "/" + info.slug + " · " + info.hash) : info.slug;
@@ -4816,6 +4930,9 @@ pub fn render_graph_page(
     if (blockers.length) {{
       swarmPreflightBox.className = "cb-swarm-preflight tone-error";
       swarmPreflightStatus.textContent = "Launch blocked (" + blockers.length + " issue" + (blockers.length === 1 ? "" : "s") + ")";
+    }} else if (!Object.keys(selectedKeys).length) {{
+      swarmPreflightBox.className = "cb-swarm-preflight";
+      swarmPreflightStatus.textContent = "Select at least one claim to start cooking (low-priority frontier claims are unchecked by default).";
     }} else if (warnings.length) {{
       swarmPreflightBox.className = "cb-swarm-preflight tone-warning";
       swarmPreflightStatus.textContent = "Environment ready with " + warnings.length + " warning" + (warnings.length === 1 ? "" : "s");
@@ -4918,7 +5035,7 @@ pub fn render_graph_page(
       }} else if (mode === "non-frontier") {{
         cb.checked = false;
       }} else {{
-        cb.checked = cb.getAttribute("data-frontier") === "1";
+        cb.checked = cb.getAttribute("data-frontier") === "1" && cb.getAttribute("data-priority") !== "low";
       }}
     }});
     if (swarmNfWrap) {{

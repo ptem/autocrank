@@ -47,7 +47,7 @@ use crate::library::{
     collect_pdf_files, create_excerpt_with_meta, edit_library_source, hydrate_arxiv_source,
     hydrate_local_pdfs_from_paths, hydrate_url_pdf, import_bibtex_str, load_library,
     normalize_arxiv_id, normalize_doi, parse_kerodon_tag, parse_mathlib_ref, parse_stacks_tag,
-    render_pdf_pages, search_library_detailed, set_excerpt_status, set_excerpt_suspect,
+    render_pdf_pages, search_library_detailed, set_excerpt_status, set_excerpt_suspect_with_reason,
     verify_all_source_excerpts,
 };
 use crate::manuscript::{
@@ -70,11 +70,11 @@ use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
     InitOptions, Workspace, add_convention, add_route, add_shared_convention,
-    create_card_from_excerpt, create_card_from_title, create_dead_end_card, create_thread,
-    detect_default_drivers, find_executable, init_workspace_with_options, is_valid_slug,
-    lock_card_statement, migrate_routes, parse_claim_file, render_thread_context, set_card_kind,
-    set_claim_lifecycle, set_claim_priority, slugify, unique_slug_in, update_claim_link,
-    update_route,
+    create_card_from_excerpt_with_rewire, create_card_from_title, create_dead_end_card,
+    create_thread, detect_default_drivers, find_executable, init_workspace_with_options,
+    is_valid_slug, lock_card_statement, migrate_routes, parse_claim_file, render_thread_context,
+    set_card_kind, set_claim_lifecycle, set_claim_priority, slugify, unique_slug_in,
+    update_claim_link, update_route,
 };
 
 #[derive(Parser)]
@@ -343,10 +343,13 @@ enum Commands {
     Cook {
         #[command(subcommand)]
         action: Option<CookAction>,
-        #[arg(long, required = true)]
+        #[arg(long, required_unless_present = "for_card")]
         thread: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "for_card")]
         claim: Option<String>,
+        /// Restrict cooking to the upstream dependency cone of `<card>` or `<thread>/<card>` (cross-thread bottom-up)
+        #[arg(long = "for", value_name = "CARD", conflicts_with = "claim")]
+        for_card: Option<String>,
         #[arg(long, default_value_t = 4)]
         max_steps: usize,
         #[arg(long, default_value_t = 1200)]
@@ -602,6 +605,9 @@ enum SourceAction {
         /// Clear the suspect flag (human-only interactive TTY gate)
         #[arg(long)]
         clear: bool,
+        /// Optional reason appended to the excerpt's unhashed `## Notes` section
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Fast deterministic search across excerpts, arXiv .tex sources, and PDF page caches
     Search {
@@ -818,6 +824,9 @@ enum ClaimAction {
         /// Create an additional audit card even if another active card already audits this excerpt
         #[arg(long)]
         force: bool,
+        /// Rewire direct active citers from `sources = ["<source>#<excerpt>"]` to `deps = ["<card>"]`
+        #[arg(long)]
+        rewire: bool,
     },
 }
 
@@ -2241,19 +2250,20 @@ async fn main() -> Result<()> {
                 title,
                 lock,
                 force,
+                rewire,
             } => {
-                if lock
-                    && std::env::var(COOK_WORKER_ENV).ok().is_some_and(|v| {
-                        let t = v.trim();
-                        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
-                    })
-                {
+                if lock && is_cook_worker_env() {
                     bail!(
                         "refusing to run `autocrank card from-excerpt --lock` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`): workers must not write `.evidence/`"
                     );
                 }
+                if rewire && is_cook_worker_env() {
+                    bail!(
+                        "refusing to run `autocrank card from-excerpt --rewire` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`): workers must not rewire other cards"
+                    );
+                }
                 let root = resolve_root(cli.root)?;
-                let out = create_card_from_excerpt(
+                let out = create_card_from_excerpt_with_rewire(
                     &root,
                     &thread,
                     &excerpt,
@@ -2261,6 +2271,7 @@ async fn main() -> Result<()> {
                     title.as_deref(),
                     lock,
                     force,
+                    rewire,
                 )?;
                 for w in &out.warnings {
                     eprintln!("[warn] {w}");
@@ -2280,7 +2291,13 @@ async fn main() -> Result<()> {
                 if out.locked {
                     println!("  statement locked in .evidence/{thread}/{}.json", out.slug);
                 }
-                if !out.direct_citers.is_empty() {
+                if rewire && !out.rewired_citers.is_empty() {
+                    println!(
+                        "  rewired direct citers ({}): {}",
+                        out.rewired_citers.len(),
+                        out.rewired_citers.join(", ")
+                    );
+                } else if !out.direct_citers.is_empty() {
                     println!(
                         "  direct citers ({}): {}",
                         out.direct_citers.len(),
@@ -2555,6 +2572,7 @@ async fn main() -> Result<()> {
             action,
             thread,
             claim,
+            for_card,
             max_steps,
             step_timeout_secs,
             dev_driver,
@@ -2605,13 +2623,60 @@ async fn main() -> Result<()> {
                     }
                 }
             } else {
-                let thread = thread.ok_or_else(|| {
-                    anyhow!(
-                        "missing `--thread <THREAD>` (or use `autocrank cook diff|merge <branch>`)"
-                    )
-                })?;
                 let root = resolve_root(cli.root)?;
                 let ws = Workspace::load(&root)?;
+                let resolved_for: Option<CardKey> = if let Some(ref raw_for) = for_card {
+                    let raw_t = raw_for.trim();
+                    if let Some((t_part, c_part)) = raw_t.split_once('/') {
+                        if let Some(ref explicit_t) = thread
+                            && explicit_t != t_part
+                        {
+                            bail!(
+                                "conflicting `--thread {explicit_t}` and `--for {t_part}/{c_part}` (omit `--thread` or pass `--thread {t_part}`)"
+                            );
+                        }
+                        if ws.card(t_part, c_part).is_none() {
+                            bail!("unknown card `{t_part}/{c_part}`");
+                        }
+                        Some(CardKey::new(t_part, c_part))
+                    } else if let Some(ref t_slug) = thread {
+                        if ws.card(t_slug, raw_t).is_none() {
+                            bail!("unknown card `{t_slug}/{raw_t}`");
+                        }
+                        Some(CardKey::new(t_slug, raw_t))
+                    } else {
+                        let matches: Vec<CardKey> = ws
+                            .threads
+                            .iter()
+                            .filter(|(_, td)| td.claims.contains_key(raw_t))
+                            .map(|(t_slug, _)| CardKey::new(t_slug, raw_t))
+                            .collect();
+                        match matches.as_slice() {
+                            [only] => Some(only.clone()),
+                            [] => bail!("unknown card `{raw_t}`"),
+                            many => {
+                                let list: Vec<String> = many
+                                    .iter()
+                                    .map(|k| format!("{}/{}", k.thread, k.card))
+                                    .collect();
+                                bail!(
+                                    "ambiguous card `{raw_t}` (matches: {}); specify `<thread>/{raw_t}`",
+                                    list.join(", ")
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                let thread = match resolved_for.as_ref() {
+                    Some(tk) => tk.thread.clone(),
+                    None => thread.ok_or_else(|| {
+                        anyhow!(
+                            "missing `--thread <THREAD>` or `--for <CARD>` (or use `autocrank cook diff|merge <branch>`)"
+                        )
+                    })?,
+                };
                 let eff = crate::settings::load_effective_settings(&ws);
                 let dev = dev_driver
                     .or(eff.default_dev_driver)
@@ -2683,6 +2748,7 @@ async fn main() -> Result<()> {
                     CookOptions {
                         thread,
                         claim,
+                        for_target: resolved_for,
                         max_steps,
                         step_timeout_secs,
                         dev_driver: dev,
@@ -3236,6 +3302,7 @@ async fn main() -> Result<()> {
                 source,
                 excerpt,
                 clear,
+                reason,
             } => {
                 if clear {
                     check_human_only_gate(
@@ -3245,12 +3312,23 @@ async fn main() -> Result<()> {
                     )?;
                 }
                 let root = resolve_root(cli.root)?;
-                set_excerpt_suspect(&root, &source, &excerpt, !clear)?;
+                set_excerpt_suspect_with_reason(
+                    &root,
+                    &source,
+                    &excerpt,
+                    !clear,
+                    reason.as_deref(),
+                )?;
+                let note_suffix = if reason.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+                    " (reason appended to ## Notes)"
+                } else {
+                    ""
+                };
                 if clear {
-                    println!("Cleared suspect flag on excerpt `{source}#{excerpt}`");
+                    println!("Cleared suspect flag on excerpt `{source}#{excerpt}`{note_suffix}");
                 } else {
                     println!(
-                        "Flagged excerpt `{source}#{excerpt}` as suspect (downstream Frontier/Swarm paused)"
+                        "Flagged excerpt `{source}#{excerpt}` as suspect (downstream Frontier/Swarm paused){note_suffix}"
                     );
                 }
             }
@@ -4307,6 +4385,30 @@ mod doctor_tests {
         assert!(
             Cli::try_parse_from(["autocrank", "cook", "--thread", "main", "diff", "br"]).is_err(),
             "mixing --thread with cook subcommands must fail"
+        );
+        let cli = Cli::try_parse_from(["autocrank", "cook", "--for", "t2/thm"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Cook {
+                action: None,
+                thread: None,
+                for_card: Some(_),
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "autocrank",
+                "cook",
+                "--thread",
+                "main",
+                "--claim",
+                "c1",
+                "--for",
+                "main/c1"
+            ])
+            .is_err(),
+            "--claim and --for must conflict"
         );
     }
 }

@@ -284,7 +284,7 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
     assert!(html.contains("<h2>Blockers</h2>"));
     assert!(html.contains(r#"href="/t/t1/c/base-lemma""#));
     assert!(html.contains("Base Lemma"));
-    assert!(html.contains(r#"href="/library/book-1990/e/proposition-2""#));
+    assert!(html.contains(r#"href="/library/book-1990/e/proposition-2?t=t1""#));
     assert!(html.contains("Read excerpt inline"));
     assert!(html.contains("Open side-by-side PDF verifier"));
 
@@ -5090,7 +5090,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
     )
     .unwrap();
     assert!(audit_html.contains("Audited excerpt"));
-    assert!(audit_html.contains(&format!(r#"href="/library/{sid}/e/{ex_slug}""#)));
+    assert!(audit_html.contains(&format!(r#"href="/library/{sid}/e/{ex_slug}?t=t1""#)));
     assert!(
         !audit_html.contains(&format!(r#"value="{ex_ref}""#)),
         "audited_excerpt must be filtered out of + Link premise/source picker"
@@ -7476,7 +7476,11 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
     // 1. Server-side `?t=t2` sets active thread on Library, renders Copy excerpt + Verify & next
     let (st_a, _, html_a) = get_resp(app.clone(), "/library/paper/e/ex-a?t=t2").await;
     assert_eq!(st_a, StatusCode::OK);
-    assert!(html_a.contains(r#"value="t2" data-mode="informal" selected"#));
+    assert!(
+        html_a.contains(r#"value="t2" selected>t2 (informal)</option>"#)
+            || html_a
+                .contains(r#"value="t2" data-mode="informal" selected>t2 (informal)</option>"#)
+    );
     assert!(html_a.contains(r#"name="thread" class="js-active-thread" value="t2""#));
     assert!(html_a.contains("Copy excerpt"));
     assert!(html_a.contains("/library/paper/e/ex-a/context-prompt"));
@@ -7880,7 +7884,11 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
 
     let (_, ex_html) = http_get(&app, "/library/hartshorne/e/theorem-one?t=t2").await;
     assert!(ex_html.contains("action=\"/library/hartshorne/e/theorem-one/verify\" style=\"display:inline\" data-lib-dirty-guard=\"1\""));
-    assert!(ex_html.contains("action=\"/library/hartshorne/e/theorem-one/suspect\" style=\"display:inline\" data-lib-dirty-guard=\"1\""));
+    assert!(ex_html.contains("data-lib-suspect-open=\"1\""));
+    assert!(ex_html.contains("id=\"lib-suspect-form\" method=\"post\" action=\"\" class=\"form-stack\" data-no-dirty=\"1\" data-lib-dirty-guard=\"1\""));
+    assert!(ex_html.contains(
+        "data-lib-edit-open=\"1\" data-src-id=\"hartshorne\" data-src-excerpt=\"theorem-one\""
+    ));
     assert!(ex_html.contains("id=\"lib-search-form\">\n    <input type=\"hidden\" name=\"t\" class=\"js-active-thread\" value=\"t2\" />"));
     assert!(ex_html.contains("<input type=\"hidden\" name=\"mode\" value=\"quick\" />\n      <input type=\"hidden\" name=\"t\" class=\"js-active-thread\" value=\"t2\" />"));
     assert!(ex_html.contains("id=\"lib-edit-form\" method=\"post\" action=\"\" class=\"form-stack\" data-no-dirty=\"1\" data-lib-dirty-guard=\"1\">\n      <input type=\"hidden\" name=\"csrf\" value=\"test-csrf\" />\n      <input type=\"hidden\" name=\"t\" class=\"js-active-thread\" value=\"t2\" />"));
@@ -7928,4 +7936,325 @@ async fn library_modals_edit_metadata_notes_seed_promotion_and_workbench_priorit
         exp_graph.contains("var href = domHref || info.href;"),
         "exported Board Inspector must prefer rewritten DOM href before raw info.href"
     );
+}
+
+#[tokio::test]
+async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::workspace::init_workspace(root, "wf-polish", "t1", VerificationMode::Informal).unwrap();
+    crate::workspace::create_thread(
+        root,
+        "t2",
+        "Thread Two",
+        "Second",
+        VerificationMode::Informal,
+    )
+    .unwrap();
+    // Deterministic POSIX stub driver so Swarm/Cook modal renders in pure Nix sandboxes too
+    std::fs::write(
+        root.join("drivers.toml"),
+        "[drivers.sh-stub]\nkind = \"cli\"\ncmd = [\"sh\"]\n",
+    )
+    .unwrap();
+
+    let app = build_router(Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "test-csrf".into(),
+        vec!["127.0.0.1:8765".into()],
+    )));
+    let http_get = |router: &axum::Router, uri: &str| {
+        let r = router.clone();
+        let u = uri.to_string();
+        async move {
+            let resp = r
+                .oneshot(
+                    Request::builder()
+                        .uri(&u)
+                        .header(header::HOST, "127.0.0.1:8765")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = String::from_utf8(
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            (status, body)
+        }
+    };
+    let http_post_form = |router: &axum::Router, uri: &str, payload: &str| {
+        let r = router.clone();
+        let u = uri.to_string();
+        let p = payload.to_string();
+        async move {
+            r.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&u)
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header(header::ORIGIN, "http://127.0.0.1:8765")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(p))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Quick import accepts BOM + `%`-prefixed BibTeX exports
+    let bom_bib = "%EF%BB%BF%25+Encoding%3A+UTF-8%0A%25+user%40uni.edu+(2026)%0A%40book%7BSerre1979%2C+author+%3D+%7BJean-Pierre+Serre%7D%2C+title+%3D+%7BLocal+Fields%7D%2C+year+%3D+%7B1979%7D%7D";
+    let resp_bib = http_post_form(
+        &app,
+        "/library/add-source",
+        &format!("csrf=test-csrf&mode=quick&t=t2&target={bom_bib}"),
+    )
+    .await;
+    assert_eq!(resp_bib.status(), StatusCode::SEE_OTHER);
+    let bib_loc = resp_bib
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        bib_loc.starts_with("/library/serre1979?") && bib_loc.contains("t=t2"),
+        "Quick import must accept %-prefixed BibTeX: {bib_loc}"
+    );
+
+    // Create excerpt with body and verify it, then flag suspect with reason via POST
+    crate::library::create_excerpt_with_meta(
+        root,
+        "serre1979",
+        "Ramification Bound",
+        None,
+        None,
+        Some("Ch. IV"),
+        ExcerptStatus::Verified,
+        Some("For all $i \\ge 0$, $G_i$ is normal in $G_0$."),
+        &[],
+        &[],
+    )
+    .unwrap();
+
+    // 2. Edit metadata from excerpt page redirects back to excerpt page (and rejects traversal)
+    let resp_edit = http_post_form(
+        &app,
+        "/library/serre1979/edit",
+        "csrf=test-csrf&t=t2&excerpt=ramification-bound&citation=J.-P.+Serre%2C+Local+Fields+(GTM+67)&kind=book",
+    )
+    .await;
+    assert_eq!(resp_edit.status(), StatusCode::SEE_OTHER);
+    let edit_loc = resp_edit
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        edit_loc.starts_with("/library/serre1979/e/ramification-bound?msg=")
+            && edit_loc.ends_with("&t=t2"),
+        "editing metadata from excerpt must return to excerpt page: {edit_loc}"
+    );
+    let resp_bad_ex = http_post_form(
+        &app,
+        "/library/serre1979/edit",
+        "csrf=test-csrf&t=t2&excerpt=..%2Fevil&citation=J.-P.+Serre%2C+Local+Fields+(GTM+67)&kind=book",
+    )
+    .await;
+    assert_eq!(resp_bad_ex.status(), StatusCode::SEE_OTHER);
+    let bad_ex_loc = resp_bad_ex
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        bad_ex_loc.starts_with("/library/serre1979?msg="),
+        "invalid excerpt param must safely fall back to source overview: {bad_ex_loc}"
+    );
+
+    // 3. Suspect with reason appends under ## Notes without breaking verification receipt, and Clear suspect renders inline form
+    let resp_susp = http_post_form(
+        &app,
+        "/library/serre1979/e/ramification-bound/suspect",
+        "csrf=test-csrf&t=t2&suspect=1&reason=missing+separable+residue+field+assumption",
+    )
+    .await;
+    assert_eq!(resp_susp.status(), StatusCode::SEE_OTHER);
+    let lib_after = crate::library::load_library(root);
+    assert!(lib_after.is_excerpt_verified("serre1979", "ramification-bound"));
+    assert!(
+        lib_after.excerpts["serre1979"]["ramification-bound"]
+            .notes_section
+            .contains("missing separable residue field assumption")
+    );
+    let (_, susp_ex_html) = http_get(&app, "/library/serre1979/e/ramification-bound?t=t2").await;
+    assert!(susp_ex_html.contains("Clear suspect"));
+    assert!(susp_ex_html.contains("id=\"lib-tree-groups\""));
+
+    // 4. Library partial JSON returns tree_html, source_count, excerpt_count
+    let partial_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/library/serre1979/e/ramification-bound?t=t2")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("X-Autocrank-Partial", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial_resp.status(), StatusCode::OK);
+    let p_bytes = partial_resp.into_body().collect().await.unwrap().to_bytes();
+    let p_json: serde_json::Value = serde_json::from_slice(&p_bytes).unwrap();
+    assert_eq!(p_json["source_count"], 1);
+    assert_eq!(p_json["excerpt_count"], 1);
+    assert!(
+        p_json["tree_html"]
+            .as_str()
+            .unwrap()
+            .contains("ramification-bound")
+    );
+
+    // 5. Audit as claim Rewire (1) excludes DeadEnd citers and rewires direct active citer on submit
+    std::fs::write(
+        root.join("threads/t2/cards/citer.md"),
+        "+++\ntitle = \"Active Citer\"\nsources = [\"serre1979#ramification-bound\"]\n+++\n\n## Statement\n\nUses bound.\n\n## Proof\n\nTODO.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t2/cards/dead-citer.md"),
+        "+++\ntitle = \"Dead Citer\"\nkind = \"dead_end\"\nsources = [\"serre1979#ramification-bound\"]\n+++\n\n## Approach\n\nNo.\n\n## Obstruction\n\nNo.\n",
+    )
+    .unwrap();
+    let (_, ex_rewire_html) = http_get(&app, "/library/serre1979/e/ramification-bound?t=t2").await;
+    assert!(
+        ex_rewire_html.contains("name=\"rewire\" value=\"1\" data-no-dirty=\"1\" />Rewire (1)"),
+        "expected Rewire (1) excluding DeadEnd citer"
+    );
+    let resp_audit = http_post_form(
+        &app,
+        "/library/serre1979/e/ramification-bound/audit",
+        "csrf=test-csrf&thread=t2&rewire=1",
+    )
+    .await;
+    assert_eq!(resp_audit.status(), StatusCode::SEE_OTHER);
+    let audit_loc = resp_audit
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(audit_loc.contains("rewired%201%20citer"));
+    let citer_doc = crate::workspace::parse_claim_file(
+        &std::fs::read_to_string(root.join("threads/t2/cards/citer.md")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(citer_doc.frontmatter.deps, vec!["ramification-bound"]);
+    assert!(citer_doc.frontmatter.sources.is_empty());
+
+    // 6. Notes page keeps editor visible (`data-keep-editor="1"`) and redirects >64KB seed cleanly to ?err=
+    let (_, notes_html) = http_get(&app, "/t/t1/notes").await;
+    assert!(notes_html.contains("data-keep-editor=\"1\""));
+    let huge = "a".repeat(66_000);
+    let resp_huge = http_post_form(
+        &app,
+        "/t/t1/cards/new",
+        &format!("csrf=test-csrf&kind=claim&title=Huge&source_note=scratch.md&seed_body={huge}"),
+    )
+    .await;
+    assert_eq!(resp_huge.status(), StatusCode::SEE_OTHER);
+    let huge_loc = resp_huge
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        huge_loc.starts_with("/t/t1/notes?file=scratch.md&err="),
+        "oversized seed from Notes must redirect with inline err: {huge_loc}"
+    );
+    let (_, notes_err_html) = http_get(&app, huge_loc).await;
+    assert!(notes_err_html.contains(r#"class="alert error""#));
+
+    // 7. Board renders HIGH/LOW priority and Swarm skips auto-check on low frontier + sorts non-frontier by priority
+    std::fs::write(
+        root.join("threads/t1/cards/f-low.md"),
+        "+++\ntitle = \"Frontier Low\"\npriority = \"low\"\n+++\n\n## Statement\n\nLow.\n\n## Proof\n\nTODO.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/f-norm.md"),
+        "+++\ntitle = \"Frontier Norm\"\n+++\n\n## Statement\n\nNorm.\n\n## Proof\n\nTODO.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/nf-a-low.md"),
+        "+++\ntitle = \"NF A Low\"\npriority = \"low\"\ndeps = [\"f-norm\"]\n+++\n\n## Statement\n\nA.\n\n## Proof\n\nTODO.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("threads/t1/cards/nf-z-high.md"),
+        "+++\ntitle = \"NF Z High\"\npriority = \"high\"\ndeps = [\"f-norm\"]\n+++\n\n## Statement\n\nZ.\n\n## Proof\n\nTODO.\n",
+    )
+    .unwrap();
+    let (_, board_html) = http_get(&app, "/t/t1/graph").await;
+    assert!(board_html.contains("id=\"cb-insp-prio\""));
+    assert!(
+        board_html.contains(
+            r#"value="t1/f-low" data-frontier="1" data-formal="0" data-priority="low" />"#
+        ),
+        "low-priority frontier card must NOT be auto-checked in Swarm modal"
+    );
+    assert!(
+        board_html.contains(
+            r#"value="t1/f-norm" data-frontier="1" data-formal="0" data-priority="high" checked />"#
+        ),
+        "frontier card blocking high-priority dependent must inherit HIGH and stay checked"
+    );
+    let pos_nf_high = board_html.find(r#"value="t1/nf-z-high""#).unwrap();
+    let pos_nf_low = board_html.find(r#"value="t1/nf-a-low""#).unwrap();
+    assert!(
+        pos_nf_high < pos_nf_low,
+        "non-frontier Swarm claims must sort High before Low"
+    );
+
+    // 8. Live ledger links include `?t=t2` while static export omits `?t=`
+    crate::workspace::add_shared_convention(root, "field-k", "K", "Complete field", None, None)
+        .unwrap();
+    let ex_path = root.join("library/excerpts/serre1979/ramification-bound.md");
+    let raw_ex = std::fs::read_to_string(&ex_path).unwrap();
+    let (mut ex_fm, ex_body) = crate::library::split_excerpt_frontmatter(&raw_ex).unwrap();
+    ex_fm.conventions.push("field-k".into());
+    std::fs::write(
+        &ex_path,
+        format!(
+            "+++\n{}+++\n{ex_body}",
+            toml::to_string_pretty(&ex_fm).unwrap()
+        ),
+    )
+    .unwrap();
+    let (_, t2_ledger) = http_get(&app, "/t/t2/ledger").await;
+    assert!(
+        t2_ledger.contains("/library/serre1979?t=t2")
+            && t2_ledger.contains("/library/serre1979/e/ramification-bound?t=t2"),
+        "live ledger JSON links must carry ?t=t2"
+    );
+    assert!(!t2_ledger.contains("?t=t2/index.html"));
+    let exp_dir = tempfile::tempdir().unwrap();
+    crate::export::export_static_site(root, exp_dir.path(), false).unwrap();
+    let exp_ledger =
+        std::fs::read_to_string(exp_dir.path().join("t/t2/ledger/index.html")).unwrap();
+    assert!(!exp_ledger.contains("?t=t2"));
 }

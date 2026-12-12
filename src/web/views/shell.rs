@@ -324,6 +324,18 @@ const SOFT_NAV_SCRIPT: &str = r##"
         leftSlot.innerHTML = data.left_html || "";
         window.AUTOCRANK_DIRTY = false;
         if (data.title) document.title = data.title;
+        if (typeof data.tree_html === "string" && typeof window.autocrankRefreshLibTree === "function") {
+          window.autocrankRefreshLibTree(
+            data.tree_html,
+            data.source_count,
+            data.excerpt_count,
+            data.active_source || null,
+            data.active_excerpt || null,
+            { preserveScroll: preserveScroll }
+          );
+        } else if (typeof window.autocrankSetLibActive === "function") {
+          window.autocrankSetLibActive(data.active_source || null, data.active_excerpt || null, { preserveScroll: preserveScroll });
+        }
         if (typeof window.autocrankSyncLibraryThread === "function") {
           window.autocrankSyncLibraryThread();
         }
@@ -337,10 +349,6 @@ const SOFT_NAV_SCRIPT: &str = r##"
         if (emptyBox && !emptyBox.hidden) {
           renderAutocrankMath(emptyBox);
           emptyBox.scrollTop = preserveScroll ? prevEmptyScroll : 0;
-        }
-
-        if (typeof window.autocrankSetLibActive === "function") {
-          window.autocrankSetLibActive(data.active_source || null, data.active_excerpt || null);
         }
 
         var nextExPrev = document.getElementById("ex-preview");
@@ -403,6 +411,17 @@ const SOFT_NAV_SCRIPT: &str = r##"
           .then(function (data) {
             endBusy();
             if (seq !== navSeq) return;
+            if (opts && opts.preserveScroll) {
+              var act = document.activeElement;
+              var libEditing = !!(
+                document.querySelector('#lib-tree details.lib-add-ex[open]') ||
+                (act && act.closest && act.closest('#lib-tree, #lib-search-form') && (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT"))
+              );
+              if (window.AUTOCRANK_DIRTY || document.querySelector("dialog[open]") || (act && act.tagName === "TEXTAREA") || libEditing) {
+                window.__autocrankPendingReload = true;
+                return;
+              }
+            }
             var merged = {
               push: !!(opts && opts.push),
               preserveScroll: !!(opts && opts.preserveScroll),
@@ -427,6 +446,8 @@ const SOFT_NAV_SCRIPT: &str = r##"
         try {
           var u = new URL(location.href);
           if (!matchLibraryRoute(u)) return false;
+          u.searchParams.delete("msg");
+          u.searchParams.delete("err");
           softNavigate("lib", u, { push: false, preserveScroll: true });
           return true;
         } catch (_) {
@@ -719,6 +740,10 @@ pub fn page_shell(
     function applyResponsiveViewMode() {{
       var ws = document.getElementById("split-ws");
       if (!ws || ws.hasAttribute("data-readonly") || window.AUTOCRANK_MANUAL_MODE) return;
+      if (ws.hasAttribute("data-keep-editor")) {{
+        setViewMode(window.innerWidth >= 1100 ? "split" : "edit", false);
+        return;
+      }}
       var pref = document.documentElement.getAttribute("data-editor-default") || "auto";
       if (pref === "preview" || pref === "split") {{
         setViewMode(pref, false);
@@ -987,6 +1012,7 @@ pub fn page_shell(
     var pendingUnlinkForm = null;
     document.addEventListener("input", function (e) {{
       if (e.target && e.target.closest) {{
+        if (e.target.closest("[data-no-dirty]")) return;
         var f = e.target.closest("form[method='post']");
         if (f && !f.hasAttribute("data-no-dirty")) {{
           window.AUTOCRANK_DIRTY = true;
@@ -1187,14 +1213,26 @@ pub fn page_shell(
           var es = window.__autocrankJobES;
           return !!(es && es.readyState !== 2);
         }}
+        function isLibTreeEditing() {{
+          if (document.querySelector('#lib-tree details.lib-add-ex[open]')) return true;
+          var act = document.activeElement;
+          if (!act || !act.closest) return false;
+          return !!(
+            act.closest('#lib-tree, #lib-search-form') &&
+            (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT")
+          );
+        }}
         function checkWorkspaceVersion() {{
           if (document.visibilityState === "hidden") return;
           var openDialogNow = document.querySelector("dialog[open]");
-          if (window.__autocrankPendingReload && !openDialogNow && !isSwarmLogOpen() && !document.getElementById("job-live-log")) {{
+          if (window.__autocrankPendingReload && !openDialogNow && !isSwarmLogOpen() && !document.getElementById("job-live-log") && !isLibTreeEditing()) {{
             var typingNow = document.activeElement && document.activeElement.tagName === "TEXTAREA";
             var openPopNow = document.querySelector("details.pop-wrap[open]");
             if (!window.AUTOCRANK_DIRTY && !typingNow && !openPopNow) {{
               window.__autocrankPendingReload = false;
+              if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {{
+                return;
+              }}
               if (pollTimer) clearInterval(pollTimer);
               reloadPreservingScroll();
               return;
@@ -1215,7 +1253,7 @@ pub fn page_shell(
                 }} else if (document.getElementById("job-live-log")) {{
                   var jb = document.getElementById("sync-banner");
                   if (jb) jb.classList.add("visible");
-                }} else if (openDialog || isSwarmLogOpen()) {{
+                }} else if (openDialog || isSwarmLogOpen() || isLibTreeEditing()) {{
                   window.__autocrankPendingReload = true;
                 }} else if (window.AUTOCRANK_DIRTY || typing || openPop) {{
                   var b = document.getElementById("sync-banner");

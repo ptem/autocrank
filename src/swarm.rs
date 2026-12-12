@@ -1842,6 +1842,7 @@ impl SwarmManager {
                     let opts = CookOptions {
                         thread: thread.clone(),
                         claim: Some(card.clone()),
+                        for_target: None,
                         max_steps,
                         step_timeout_secs: cfg_c.step_timeout_secs.clamp(30, 3600),
                         dev_driver: cfg_c.dev_driver.clone(),

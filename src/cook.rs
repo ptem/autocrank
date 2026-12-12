@@ -3,8 +3,9 @@ use crate::drivers::{
     invoke_driver_with_options_streaming, is_driver_runnable, load_drivers,
 };
 use crate::merkle::{
-    compute_card_statement_hash, compute_next_frontier, current_check_file_hashes,
-    evaluate_workspace, sha256_bytes,
+    CardKey, WorkspaceEvaluation, check_card_cookable, collect_upstream_cone,
+    compute_card_statement_hash, compute_next_frontier_for, current_check_file_hashes,
+    evaluate_workspace, parse_card_ref, sha256_bytes,
 };
 use crate::model::*;
 use crate::referee::{
@@ -537,6 +538,9 @@ pub type CookPhaseCallback = Arc<dyn Fn(CookPhase, usize, &str) + Send + Sync>;
 pub struct CookOptions {
     pub thread: String,
     pub claim: Option<String>,
+    /// Optional target card whose upstream dependency cone (`--for <card>`) scopes this cook run
+    /// across threads bottom-up. Mutually exclusive with `claim`.
+    pub for_target: Option<CardKey>,
     pub max_steps: usize,
     pub step_timeout_secs: u64,
     pub dev_driver: String,
@@ -1382,8 +1386,32 @@ pub async fn run_cook_with_hooks(
         None
     };
 
+    if opts.claim.is_some() && opts.for_target.is_some() {
+        bail!("cannot combine `--claim` and `--for` in the same cook invocation");
+    }
+
     // Preflight unattended worker consent and bound check runners before spawning worktrees
     if let Ok(ws_pre) = Workspace::load(ws_root) {
+        if let Some(ref tk) = opts.for_target {
+            let Some(doc) = ws_pre.card(&tk.thread, &tk.card) else {
+                bail!("target card `{}/{}` not found", tk.thread, tk.card);
+            };
+            if doc.frontmatter.lifecycle != Lifecycle::Active {
+                bail!(
+                    "target card `{}/{}` is inactive ({:?}); cannot cook cone of an inactive card",
+                    tk.thread,
+                    tk.card,
+                    doc.frontmatter.lifecycle
+                );
+            }
+            if doc.frontmatter.kind == CardKind::DeadEnd {
+                bail!(
+                    "target card `{}/{}` is a dead_end; cannot cook cone of a dead end",
+                    tk.thread,
+                    tk.card
+                );
+            }
+        }
         if let Some(flag_desc) = crate::drivers::dev_driver_unattended_flag_description(&dev_drv) {
             let eff = crate::settings::load_effective_settings(&ws_pre);
             if !eff.allow_unattended_workers {
@@ -1395,9 +1423,23 @@ pub async fn run_cook_with_hooks(
         }
         let pre_targets: Vec<(String, String)> = if let Some(ref cid) = opts.claim {
             vec![(opts.thread.clone(), cid.clone())]
+        } else if let Some(ref tk) = opts.for_target {
+            let ws_eval = evaluate_workspace(&ws_pre);
+            collect_upstream_cone(&ws_pre, tk)
+                .into_iter()
+                .filter(|k| {
+                    ws_pre
+                        .card(&k.thread, &k.card)
+                        .is_some_and(|d| d.frontmatter.kind == CardKind::Claim)
+                        && ws_eval
+                            .card(&k.thread, &k.card)
+                            .is_some_and(|st| st.needs_direct_cook_work())
+                })
+                .map(|k| (k.thread, k.card))
+                .collect()
         } else {
             let ws_eval = evaluate_workspace(&ws_pre);
-            compute_next_frontier(&ws_pre, &ws_eval, Some(&opts.thread))
+            compute_next_frontier_for(&ws_pre, &ws_eval, Some(&opts.thread), None)
                 .into_iter()
                 .filter(|f| f.kind == CardKind::Claim)
                 .map(|f| (f.thread, f.card))
@@ -1468,25 +1510,37 @@ pub async fn run_cook_with_hooks(
             wt_dir.display()
         ),
     );
+    let scope_desc = if let Some(ref tk) = opts.for_target {
+        format!("for={}/{}", tk.thread, tk.card)
+    } else {
+        format!("claim={}", opts.claim.as_deref().unwrap_or("(auto)"))
+    };
     emit(
         &log_tx,
         format!(
-            "[cook] thread={} claim={} max_steps={} dev={} referee={}",
-            opts.thread,
-            opts.claim.as_deref().unwrap_or("(auto)"),
-            opts.max_steps,
-            opts.dev_driver,
-            opts.referee_driver
+            "[cook] thread={} {scope_desc} max_steps={} dev={} referee={}",
+            opts.thread, opts.max_steps, opts.dev_driver, opts.referee_driver
         ),
     );
 
     let step_dur = Duration::from_secs(opts.step_timeout_secs.max(30));
     let loop_res: Result<CookOutcome> = async {
-    let mut seen_rejected_states: HashSet<(String, String, String)> = HashSet::new();
-    let mut last_refereed_sha: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_rejected_states: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut last_refereed_sha: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut final_phase = CookPhase::Stopped;
     let mut summary = String::new();
     let mut steps_run = 0usize;
+
+    let is_frontier_claim_cookable = |ws: &Workspace, ws_eval: &WorkspaceEvaluation, th: &str, cid: &str| -> bool {
+        check_card_cookable(ws, ws_eval, th, cid).is_ok()
+            && ws.card(th, cid).is_some_and(|doc| {
+                !doc.frontmatter.deps.iter().any(|raw| {
+                    let (dt, dc) = parse_card_ref(th, raw);
+                    ws.card(dt, dc)
+                        .is_some_and(|d| d.frontmatter.lifecycle != Lifecycle::Active)
+                })
+            })
+    };
 
     for step in 1..=opts.max_steps {
         if is_cancelled(&cancel_rx) {
@@ -1495,18 +1549,17 @@ pub async fn run_cook_with_hooks(
             summary = "Cancelled".into();
             break;
         }
-        steps_run = step;
 
         let ws = Workspace::load(&wt_dir)?;
-        let thread = ws
-            .threads
-            .get(&opts.thread)
-            .ok_or_else(|| anyhow!("thread `{}` not found", opts.thread))?;
         let ws_eval = evaluate_workspace(&ws);
-        let eval = &ws_eval.threads[&opts.thread];
 
-        let target_claim = match &opts.claim {
+        let (step_thread, target_claim) = match &opts.claim {
             Some(c) => {
+                let thread = ws
+                    .threads
+                    .get(&opts.thread)
+                    .ok_or_else(|| anyhow!("thread `{}` not found", opts.thread))?;
+                let eval = &ws_eval.threads[&opts.thread];
                 let Some(doc) = thread.claims.get(c) else {
                     bail!("card `{}/{}` not found", opts.thread, c);
                 };
@@ -1525,17 +1578,97 @@ pub async fn run_cook_with_hooks(
                         c
                     );
                 }
-                c.clone()
+                (opts.thread.clone(), c.clone())
             }
             None => {
-                let frontier = compute_next_frontier(&ws, &ws_eval, Some(&opts.thread));
+                let thread_filter = if opts.for_target.is_some() {
+                    None
+                } else {
+                    Some(opts.thread.as_str())
+                };
+                let frontier =
+                    compute_next_frontier_for(&ws, &ws_eval, thread_filter, opts.for_target.as_ref());
                 let picked = frontier
                     .into_iter()
-                    .find(|f| f.kind == CardKind::Claim && f.state != EpistemicState::Cycle)
-                    .map(|f| f.card);
+                    .find(|f| {
+                        f.kind == CardKind::Claim
+                            && f.state != EpistemicState::Cycle
+                            && is_frontier_claim_cookable(&ws, &ws_eval, &f.thread, &f.card)
+                    })
+                    .map(|f| (f.thread, f.card));
                 match picked {
-                    Some(id) => id,
+                    Some(pair) => pair,
                     None => {
+                        if let Some(ref tk) = opts.for_target {
+                            let cone = collect_upstream_cone(&ws, tk);
+                            let mut blockers: Vec<String> = Vec::new();
+                            let mut has_abstain = false;
+                            for ck in &cone {
+                                let Some(doc) = ws.card(&ck.thread, &ck.card) else {
+                                    continue;
+                                };
+                                let Some(st) = ws_eval.card(&ck.thread, &ck.card) else {
+                                    continue;
+                                };
+                                let label = format!("{}/{}", ck.thread, ck.card);
+                                if st.state == EpistemicState::RefereeAbstain
+                                    || st.has_direct_abstain_note_taint()
+                                {
+                                    has_abstain = true;
+                                    blockers.push(format!("{label} (RefereeAbstain)"));
+                                } else if st.has_suspect_taint() {
+                                    blockers.push(format!("{label} (suspect source excerpt)"));
+                                } else if st.statement_lock_broken {
+                                    blockers.push(format!("{label} (broken statement lock)"));
+                                } else if st.state == EpistemicState::Cycle {
+                                    blockers.push(format!("{label} (dependency cycle)"));
+                                } else if st.has_direct_broken_ref() {
+                                    blockers.push(format!("{label} (broken convention/source ref)"));
+                                } else if doc.frontmatter.kind == CardKind::Claim
+                                    && st.needs_direct_cook_work()
+                                {
+                                    blockers.push(format!("{label} ({})", st.label));
+                                } else if doc.frontmatter.kind != CardKind::Claim
+                                    && st.has_failed_check
+                                {
+                                    blockers.push(format!("{label} (failed check)"));
+                                }
+                            }
+                            if !blockers.is_empty() {
+                                let detail = blockers.join(", ");
+                                if steps_run == 0 {
+                                    bail!(
+                                        "no cookable claims in cone of `{}/{}` (blocked by: {detail})",
+                                        tk.thread,
+                                        tk.card
+                                    );
+                                }
+                                emit(
+                                    &log_tx,
+                                    format!(
+                                        "[cook] step {step}: no cookable claims left in cone of `{}/{}` (blocked by: {detail}); stopping.",
+                                        tk.thread, tk.card
+                                    ),
+                                );
+                                final_phase = if has_abstain {
+                                    CookPhase::Abstained
+                                } else {
+                                    CookPhase::Stopped
+                                };
+                                summary = format!("Cone blocked: {detail}");
+                                break;
+                            }
+                            emit(
+                                &log_tx,
+                                format!(
+                                    "[cook] step {step}: cone of `{}/{}` is settled; stopping cleanly.",
+                                    tk.thread, tk.card
+                                ),
+                            );
+                            final_phase = CookPhase::Passed;
+                            summary = format!("Cone of `{}/{}` settled", tk.thread, tk.card);
+                            break;
+                        }
                         emit(
                             &log_tx,
                             format!(
@@ -1550,15 +1683,23 @@ pub async fn run_cook_with_hooks(
             }
         };
 
+        steps_run = step;
+        let thread = ws
+            .threads
+            .get(&step_thread)
+            .ok_or_else(|| anyhow!("thread `{step_thread}` not found"))?;
+        let eval = &ws_eval.threads[&step_thread];
+        let target_key = (step_thread.clone(), target_claim.clone());
+
         let cur_eval = &eval.states[&target_claim];
         let cur_state = cur_eval.state;
-        if !last_refereed_sha.contains_key(&target_claim)
+        if !last_refereed_sha.contains_key(&target_key)
             && thread
                 .evidence
                 .get(&target_claim)
                 .is_some_and(|ev| !ev.effective_referee_history().is_empty())
         {
-            last_refereed_sha.insert(target_claim.clone(), base_sha.clone());
+            last_refereed_sha.insert(target_key.clone(), base_sha.clone());
         }
         if opts.claim.is_some()
             && (cur_state == EpistemicState::RefereeAbstain
@@ -1567,7 +1708,7 @@ pub async fn run_cook_with_hooks(
             emit(
                 &log_tx,
                 format!(
-                    "[cook] target `{target_claim}` is in RefereeAbstain on the current revision; halting for human review instead of retrying."
+                    "[cook] target `{step_thread}/{target_claim}` is in RefereeAbstain on the current revision; halting for human review instead of retrying."
                 ),
             );
             final_phase = CookPhase::Abstained;
@@ -1578,7 +1719,7 @@ pub async fn run_cook_with_hooks(
             emit(
                 &log_tx,
                 format!(
-                    "[cook] target `{target_claim}` already in {cur_state:?}; stopping cleanly."
+                    "[cook] target `{step_thread}/{target_claim}` already in {cur_state:?}; stopping cleanly."
                 ),
             );
             final_phase = CookPhase::Passed;
@@ -1589,10 +1730,8 @@ pub async fn run_cook_with_hooks(
         emit(
             &log_tx,
             format!(
-                "[cook] step {step}/{}: target `{}/{}` (state={:?}, hash={})",
+                "[cook] step {step}/{}: target `{step_thread}/{target_claim}` (state={:?}, hash={})",
                 opts.max_steps,
-                opts.thread,
-                target_claim,
                 cur_state,
                 eval.states[&target_claim].short_hash
             ),
@@ -1612,8 +1751,8 @@ pub async fn run_cook_with_hooks(
             );
             let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
             let mut prompt =
-                compose_prompt(&ws, &opts.thread, Some(&target_claim), PromptRole::Falsify)?;
-            append_cook_worker_instructions(&mut prompt, &opts.thread, &target_claim);
+                compose_prompt(&ws, &step_thread, Some(&target_claim), PromptRole::Falsify)?;
+            append_cook_worker_instructions(&mut prompt, &step_thread, &target_claim);
             let dev_opts = InvokeOptions {
                 role: DriverRole::Dev,
                 model: opts.dev_model.clone(),
@@ -1660,13 +1799,13 @@ pub async fn run_cook_with_hooks(
             let ws_post_falsify = Workspace::load(&wt_dir).ok();
             let after_falsify_hash = ws_post_falsify.as_ref().and_then(|w| {
                 evaluate_workspace(w)
-                    .card(&opts.thread, &target_claim)
+                    .card(&step_thread, &target_claim)
                     .map(|s| s.merkle_hash.clone())
             });
             let entry = crate::ledger::build_ledger_entry(
                 "falsify",
                 "dev",
-                &opts.thread,
+                &step_thread,
                 Some(&target_claim),
                 Some(&eval.states[&target_claim].merkle_hash),
                 after_falsify_hash.as_deref(),
@@ -1678,10 +1817,10 @@ pub async fn run_cook_with_hooks(
             crate::ledger::record_run_ledger_best_effort(ws_root, &entry);
             stage_and_commit_worker_changes(
                 &wt_dir,
-                &opts.thread,
+                &step_thread,
                 &target_claim,
                 "falsify",
-                &format!("cook({}): falsify {target_claim}", opts.thread),
+                &format!("cook({step_thread}): falsify {target_claim}"),
                 &ws,
                 ws_post_falsify.as_ref(),
                 &log_tx,
@@ -1691,7 +1830,7 @@ pub async fn run_cook_with_hooks(
             // Execute any falsification checks immediately
             notify_phase(&phase_cb, CookPhase::Checking, step, "Running bound checks");
             let ws_after = Workspace::load(&wt_dir)?;
-            let checks = ws_after.threads[&opts.thread].claims[&target_claim]
+            let checks = ws_after.threads[&step_thread].claims[&target_claim]
                 .frontmatter
                 .checks
                 .clone();
@@ -1704,7 +1843,7 @@ pub async fn run_cook_with_hooks(
                         ch.kind.label()
                     ),
                 );
-                let rec = run_bound_check(&ws_after, &opts.thread, &target_claim, &ch.id).await?;
+                let rec = run_bound_check(&ws_after, &step_thread, &target_claim, &ch.id).await?;
                 emit(
                     &log_tx,
                     format!(
@@ -1719,14 +1858,14 @@ pub async fn run_cook_with_hooks(
                         &[
                             "commit",
                             "-m",
-                            &format!("evidence({}): falsified {target_claim}", opts.thread),
+                            &format!("evidence({step_thread}): falsified {target_claim}"),
                         ],
                     )
                     .await;
                     emit(
                         &log_tx,
                         format!(
-                            "[cook] HALT: falsification check `{}` found a counterexample on `{target_claim}`! Review branch `{branch}`.",
+                            "[cook] HALT: falsification check `{}` found a counterexample on `{step_thread}/{target_claim}`! Review branch `{branch}`.",
                             ch.id
                         ),
                     );
@@ -1746,7 +1885,7 @@ pub async fn run_cook_with_hooks(
                 &[
                     "commit",
                     "-m",
-                    &format!("evidence({}): falsify checks {target_claim}", opts.thread),
+                    &format!("evidence({step_thread}): falsify checks {target_claim}"),
                 ],
             )
             .await;
@@ -1773,6 +1912,7 @@ pub async fn run_cook_with_hooks(
             cur_state == EpistemicState::Stale || cur_eval.has_direct_missing_formal();
         if needs_fix {
             seen_rejected_states.insert((
+                step_thread.clone(),
                 target_claim.clone(),
                 before_develop_hash.clone(),
                 before_check_digest.clone(),
@@ -1800,8 +1940,8 @@ pub async fn run_cook_with_hooks(
                 format!("[cook] invoking {role_lbl} ({}) ...", opts.dev_driver),
             );
             let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
-            let mut prompt = compose_prompt(&ws, &opts.thread, Some(&target_claim), role)?;
-            append_cook_worker_instructions(&mut prompt, &opts.thread, &target_claim);
+            let mut prompt = compose_prompt(&ws, &step_thread, Some(&target_claim), role)?;
+            append_cook_worker_instructions(&mut prompt, &step_thread, &target_claim);
             let dev_opts = InvokeOptions {
                 role: DriverRole::Dev,
                 model: opts.dev_model.clone(),
@@ -1848,13 +1988,13 @@ pub async fn run_cook_with_hooks(
             let ws_post_dev = Workspace::load(&wt_dir).ok();
             let after_dev_hash = ws_post_dev.as_ref().and_then(|w| {
                 evaluate_workspace(w)
-                    .card(&opts.thread, &target_claim)
+                    .card(&step_thread, &target_claim)
                     .map(|s| s.merkle_hash.clone())
             });
             let entry = crate::ledger::build_ledger_entry(
                 role_lbl,
                 "dev",
-                &opts.thread,
+                &step_thread,
                 Some(&target_claim),
                 Some(&before_develop_hash),
                 after_dev_hash.as_deref(),
@@ -1866,10 +2006,10 @@ pub async fn run_cook_with_hooks(
             crate::ledger::record_run_ledger_best_effort(ws_root, &entry);
             stage_and_commit_worker_changes(
                 &wt_dir,
-                &opts.thread,
+                &step_thread,
                 &target_claim,
                 role_lbl,
-                &format!("cook({}): develop {target_claim}", opts.thread),
+                &format!("cook({step_thread}): develop {target_claim}"),
                 &ws,
                 ws_post_dev.as_ref(),
                 &log_tx,
@@ -1885,14 +2025,15 @@ pub async fn run_cook_with_hooks(
             ) {
                 let ws_post = Workspace::load(&wt_dir)?;
                 let post_eval = evaluate_workspace(&ws_post);
-                let after_hash = post_eval.threads[&opts.thread].states[&target_claim]
+                let after_hash = post_eval.threads[&step_thread].states[&target_claim]
                     .merkle_hash
                     .clone();
                 let after_check_digest = card_check_state_digest(
-                    &ws_post.threads[&opts.thread],
-                    &ws_post.threads[&opts.thread].claims[&target_claim],
+                    &ws_post.threads[&step_thread],
+                    &ws_post.threads[&step_thread].claims[&target_claim],
                 );
                 let state_key = (
+                    step_thread.clone(),
                     target_claim.clone(),
                     after_hash.clone(),
                     after_check_digest.clone(),
@@ -1908,7 +2049,7 @@ pub async fn run_cook_with_hooks(
                     emit(
                         &log_tx,
                         format!(
-                            "[cook] {kind_lbl} on `{target_claim}` ({}); skipping redundant checks/referee and stopping early.",
+                            "[cook] {kind_lbl} on `{step_thread}/{target_claim}` ({}); skipping redundant checks/referee and stopping early.",
                             &after_hash[..7.min(after_hash.len())]
                         ),
                     );
@@ -1934,7 +2075,7 @@ pub async fn run_cook_with_hooks(
         // 3. Deterministic gate: re-run all bound checks on current Merkle hash
         notify_phase(&phase_cb, CookPhase::Checking, step, "Running bound checks");
         let ws_gate = Workspace::load(&wt_dir)?;
-        let checks = ws_gate.threads[&opts.thread].claims[&target_claim]
+        let checks = ws_gate.threads[&step_thread].claims[&target_claim]
             .frontmatter
             .checks
             .clone();
@@ -1943,7 +2084,7 @@ pub async fn run_cook_with_hooks(
                 &log_tx,
                 format!("[cook] gate check `{}` ({}) ...", ch.id, ch.kind.label()),
             );
-            let rec = run_bound_check(&ws_gate, &opts.thread, &target_claim, &ch.id).await?;
+            let rec = run_bound_check(&ws_gate, &step_thread, &target_claim, &ch.id).await?;
             emit(
                 &log_tx,
                 format!(
@@ -1954,7 +2095,7 @@ pub async fn run_cook_with_hooks(
             if ch.kind == CheckKind::Falsification && !rec.passed {
                 emit(
                     &log_tx,
-                    format!("[cook] HALT: falsification failed after develop on `{target_claim}`."),
+                    format!("[cook] HALT: falsification failed after develop on `{step_thread}/{target_claim}`."),
                 );
                 let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
                 let _ = run_git(
@@ -1962,7 +2103,7 @@ pub async fn run_cook_with_hooks(
                     &[
                         "commit",
                         "-m",
-                        &format!("evidence({}): failed check {target_claim}", opts.thread),
+                        &format!("evidence({step_thread}): failed check {target_claim}"),
                     ],
                 )
                 .await;
@@ -1980,16 +2121,16 @@ pub async fn run_cook_with_hooks(
         // 4. Deterministic referee pre-checks before paying for an LLM referee call
         let ws_ref = Workspace::load(&wt_dir)?;
         let ref_check_digest = card_check_state_digest(
-            &ws_ref.threads[&opts.thread],
-            &ws_ref.threads[&opts.thread].claims[&target_claim],
+            &ws_ref.threads[&step_thread],
+            &ws_ref.threads[&step_thread].claims[&target_claim],
         );
         let prepared_ref: PreparedRefereePass = match prepare_referee_pass_with_diff_base(
             &ws_ref,
-            &opts.thread,
+            &step_thread,
             &target_claim,
             false,
             None,
-            last_refereed_sha.get(&target_claim).map(String::as_str),
+            last_refereed_sha.get(&target_key).map(String::as_str),
         )
         .await?
         {
@@ -2001,7 +2142,7 @@ pub async fn run_cook_with_hooks(
                 emit(
                     &log_tx,
                     format!(
-                        "[cook] pre-check blocked LLM referee on `{target_claim}` ({} blocker(s))",
+                        "[cook] pre-check blocked LLM referee on `{step_thread}/{target_claim}` ({} blocker(s))",
                         precheck.blockers.len()
                     ),
                 );
@@ -2014,13 +2155,14 @@ pub async fn run_cook_with_hooks(
                     &[
                         "commit",
                         "-m",
-                        &format!("precheck({}): GAP on {target_claim}", opts.thread),
+                        &format!("precheck({step_thread}): GAP on {target_claim}"),
                     ],
                 )
                 .await;
                 final_phase = CookPhase::Gap;
                 summary = format!("Pre-check blocked ({} blocker(s))", precheck.blockers.len());
                 let state_key = (
+                    step_thread.clone(),
                     target_claim.clone(),
                     recorded.claim_hash.clone(),
                     ref_check_digest,
@@ -2099,25 +2241,25 @@ pub async fn run_cook_with_hooks(
             &[
                 "commit",
                 "-m",
-                &format!("referee({}): {verdict} on {target_claim}", opts.thread),
+                &format!("referee({step_thread}): {verdict} on {target_claim}"),
             ],
         )
         .await;
         if let Ok(head_after_ref) = run_git(&wt_dir, &["rev-parse", "HEAD"]).await {
-            last_refereed_sha.insert(target_claim.clone(), head_after_ref);
+            last_refereed_sha.insert(target_key.clone(), head_after_ref);
         }
         if out.verdict != out.governing_verdict {
             emit(
                 &log_tx,
                 format!(
-                    "[cook] referee verdict on `{target_claim}`: {} (governing={})",
+                    "[cook] referee verdict on `{step_thread}/{target_claim}`: {} (governing={})",
                     out.verdict, out.governing_verdict
                 ),
             );
         } else {
             emit(
                 &log_tx,
-                format!("[cook] referee verdict on `{target_claim}`: {verdict}"),
+                format!("[cook] referee verdict on `{step_thread}/{target_claim}`: {verdict}"),
             );
         }
 
@@ -2128,7 +2270,7 @@ pub async fn run_cook_with_hooks(
             let needs_so = Workspace::load(&wt_dir)
                 .ok()
                 .map(|w| {
-                    w.load_evidence(&opts.thread, &target_claim)
+                    w.load_evidence(&step_thread, &target_claim)
                         .has_prior_non_precheck_rejection()
                 })
                 .unwrap_or(false);
@@ -2153,7 +2295,7 @@ pub async fn run_cook_with_hooks(
                 emit(
                     &log_tx,
                     format!(
-                        "[cook] card `{target_claim}` had prior GAP/FAIL; invoking blind second opinion ({so_name}) on hash {} ...",
+                        "[cook] card `{step_thread}/{target_claim}` had prior GAP/FAIL; invoking blind second opinion ({so_name}) on hash {} ...",
                         prepared_ref.snapshot.short_hash
                     ),
                 );
@@ -2202,19 +2344,18 @@ pub async fn run_cook_with_hooks(
                         "commit",
                         "-m",
                         &format!(
-                            "referee({}): second-opinion {verdict} on {target_claim}",
-                            opts.thread
+                            "referee({step_thread}): second-opinion {verdict} on {target_claim}"
                         ),
                     ],
                 )
                 .await;
                 if let Ok(head_after_so) = run_git(&wt_dir, &["rev-parse", "HEAD"]).await {
-                    last_refereed_sha.insert(target_claim.clone(), head_after_so);
+                    last_refereed_sha.insert(target_key.clone(), head_after_so);
                 }
                 emit(
                     &log_tx,
                     format!(
-                        "[cook] second-opinion verdict on `{target_claim}`: {} (governing={verdict})",
+                        "[cook] second-opinion verdict on `{step_thread}/{target_claim}`: {} (governing={verdict})",
                         so_out.verdict
                     ),
                 );
@@ -2224,7 +2365,7 @@ pub async fn run_cook_with_hooks(
         if verdict == RefereeVerdict::Fail {
             emit(
                 &log_tx,
-                format!("[cook] HALT: referee returned FAIL on `{target_claim}`."),
+                format!("[cook] HALT: referee returned FAIL on `{step_thread}/{target_claim}`."),
             );
             final_phase = CookPhase::Falsified;
             summary = if second_opinion_ran {
@@ -2237,7 +2378,7 @@ pub async fn run_cook_with_hooks(
         if verdict == RefereeVerdict::Abstain {
             let reason = Workspace::load(&wt_dir)
                 .ok()
-                .and_then(|w| w.load_evidence(&opts.thread, &target_claim).referee)
+                .and_then(|w| w.load_evidence(&step_thread, &target_claim).referee)
                 .and_then(|r| r.lead_finding(160));
             let prefix = if second_opinion_ran {
                 "Second-opinion referee abstained"
@@ -2247,7 +2388,7 @@ pub async fn run_cook_with_hooks(
             emit(
                 &log_tx,
                 format!(
-                    "[cook] HALT: {prefix} on `{target_claim}` (human review needed){}.",
+                    "[cook] HALT: {prefix} on `{step_thread}/{target_claim}` (human review needed){}.",
                     reason
                         .as_deref()
                         .map(|r| format!(": {r}"))
@@ -2263,7 +2404,7 @@ pub async fn run_cook_with_hooks(
         }
         let post_ref_eval = Workspace::load(&wt_dir).ok().and_then(|w| {
             let ev = evaluate_workspace(&w);
-            ev.card(&opts.thread, &target_claim).cloned()
+            ev.card(&step_thread, &target_claim).cloned()
         });
         let still_missing_formal = post_ref_eval
             .as_ref()
@@ -2282,7 +2423,7 @@ pub async fn run_cook_with_hooks(
                 emit(
                     &log_tx,
                     format!(
-                        "[cook] target claim `{target_claim}` reached RefereedPass; stopping cleanly."
+                        "[cook] target claim `{step_thread}/{target_claim}` reached RefereedPass; stopping cleanly."
                     ),
                 );
                 break;
@@ -2296,7 +2437,7 @@ pub async fn run_cook_with_hooks(
             };
             emit(
                 &log_tx,
-                format!("[cook] referee returned PASS on `{target_claim}`, but {summary}."),
+                format!("[cook] referee returned PASS on `{step_thread}/{target_claim}`, but {summary}."),
             );
         } else {
             final_phase = CookPhase::Gap;
@@ -2307,6 +2448,7 @@ pub async fn run_cook_with_hooks(
             };
         }
         let state_key = (
+            step_thread.clone(),
             target_claim.clone(),
             out.snapshot.claim_hash.clone(),
             ref_check_digest,
@@ -2315,7 +2457,7 @@ pub async fn run_cook_with_hooks(
             emit(
                 &log_tx,
                 format!(
-                    "[cook] stagnation/oscillation detected: `{target_claim}` returned to previously rejected state {} ({verdict}); stopping early to preserve quota.",
+                    "[cook] stagnation/oscillation detected: `{step_thread}/{target_claim}` returned to previously rejected state {} ({verdict}); stopping early to preserve quota.",
                     out.snapshot.short_hash
                 ),
             );
@@ -2341,7 +2483,9 @@ pub async fn run_cook_with_hooks(
     }
     .await;
 
-    if loop_res.is_err() || matches!(&loop_res, Ok(o) if o.final_phase == CookPhase::Stopped) {
+    if loop_res.is_err()
+        || matches!(&loop_res, Ok(o) if o.final_phase == CookPhase::Stopped || o.steps_run == 0)
+    {
         cleanup_if_untouched_worktree(ws_root, &wt_dir, &branch, &base_sha, &log_tx).await;
     }
     loop_res
@@ -3711,6 +3855,7 @@ mod tests {
                 CookOptions {
                     thread: "t1".into(),
                     claim: Some("c1".into()),
+                    for_target: None,
                     max_steps: 2,
                     step_timeout_secs: 30,
                     dev_driver: "dev-chk".into(),
@@ -3737,6 +3882,7 @@ mod tests {
                 CookOptions {
                     thread: "t1".into(),
                     claim: Some("c1".into()),
+                    for_target: None,
                     max_steps: 4,
                     step_timeout_secs: 30,
                     dev_driver: "dev-aba".into(),
@@ -3877,6 +4023,7 @@ mod tests {
                 CookOptions {
                     thread: "t1".into(),
                     claim: Some("c1".into()),
+                    for_target: None,
                     max_steps: 2,
                     step_timeout_secs: 30,
                     dev_driver: "dev-fix".into(),
@@ -3935,6 +4082,7 @@ mod tests {
                 CookOptions {
                     thread: "t1".into(),
                     claim: Some("c1".into()),
+                    for_target: None,
                     max_steps: 1,
                     step_timeout_secs: 30,
                     dev_driver: "dev-fix".into(),
@@ -3975,6 +4123,7 @@ mod tests {
                 CookOptions {
                     thread: "t1".into(),
                     claim: Some("c1".into()),
+                    for_target: None,
                     max_steps: 1,
                     step_timeout_secs: 30,
                     dev_driver: "dev-fix".into(),
@@ -4006,6 +4155,7 @@ mod tests {
                 CookOptions {
                     thread: "t1".into(),
                     claim: Some("c1".into()),
+                    for_target: None,
                     max_steps: 1,
                     step_timeout_secs: 30,
                     dev_driver: "dev-fix".into(),
@@ -4109,6 +4259,7 @@ mod tests {
                 CookOptions {
                     thread: "t1".into(),
                     claim: Some("c1".into()),
+                    for_target: None,
                     max_steps: 3,
                     step_timeout_secs: 30,
                     dev_driver: "dev-mock".into(),
@@ -4750,6 +4901,201 @@ mod tests {
                 .any(|r| r.contains("library/transcripts/")),
             "drift must flag library/transcripts/ change: {:?}",
             drift.reasons
+        );
+    }
+
+    #[test]
+    fn cook_for_walks_cross_thread_cone_and_rejects_dead_or_blocked_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "cook-for", "t1", VerificationMode::Informal)
+            .unwrap();
+        crate::workspace::create_thread(
+            root,
+            "t2",
+            "Thread Two",
+            "Second",
+            VerificationMode::Informal,
+        )
+        .unwrap();
+
+        // Cross-thread cone with identical slug `shared` across `t1` and `t2`, plus unrelated `t1/other`
+        std::fs::write(
+            root.join("project.toml"),
+            "name = \"cook-for\"\n[runners]\nsh = [\"sh\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+        std::fs::create_dir_all(root.join("threads/t2/checks")).unwrap();
+        std::fs::write(root.join("threads/t1/checks/ok.sh"), "exit 0\n").unwrap();
+        std::fs::write(root.join("threads/t2/checks/ok.sh"), "exit 0\n").unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/shared.md"),
+            "+++\ntitle = \"Upstream Shared\"\n[[checks]]\nid = \"c\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\n+++\n\n## Statement\n\nFor all $n \\ge 1$, $n \\ge 1$.\n\n## Proof\n\nDirect reflexivity of the order relation on positive integers.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/other.md"),
+            "+++\ntitle = \"Unrelated High\"\npriority = \"high\"\n+++\n\n## Statement\n\nUnrelated claim.\n\n## Proof\n\nComplete unrelated argument.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t2/cards/shared.md"),
+            "+++\ntitle = \"Target Shared\"\ndeps = [\"t1/shared\"]\n[[checks]]\nid = \"c\"\nkind = \"falsification\"\npath = \"checks/ok.sh\"\n+++\n\n## Statement\n\nTarget follows from upstream.\n\n## Proof\n\nFollows immediately from `t1/shared` by monotonicity.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t2/cards/dead-goal.md"),
+            "+++\ntitle = \"Dead Goal\"\nkind = \"dead_end\"\n+++\n\n## Approach\n\nTried.\n\n## Obstruction\n\nCounterexample.\n",
+        )
+        .unwrap();
+        // Minimal POSIX shell drivers: dev is a no-op, referee always returns PASS
+        let ref_script = root.join("mock_ref.sh");
+        std::fs::write(
+            &ref_script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '```autocrank-verdict\\nverdict: PASS\\nnotes: Verified cleanly.\\n```\\n'\n",
+        )
+        .unwrap();
+        let dev_script = root.join("mock_dev.sh");
+        std::fs::write(&dev_script, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ref_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&dev_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            root.join("drivers.toml"),
+            format!(
+                "[drivers.dev-noop]\nkind = \"cli\"\ncmd = [\"sh\", \"{}\"]\n\n[drivers.ref-pass]\nkind = \"cli\"\ncmd = [\"sh\", \"{}\"]\n",
+                dev_script.display(),
+                ref_script.display()
+            ),
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Tester"]);
+        git(&["config", "user.email", "tester@example.org"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "seed cone"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // 1. DeadEnd target rejected before creating any worktree
+        let dead_err = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t2".into(),
+                    claim: None,
+                    for_target: Some(CardKey::new("t2", "dead-goal")),
+                    max_steps: 2,
+                    step_timeout_secs: 30,
+                    dev_driver: "dev-noop".into(),
+                    referee_driver: "ref-pass".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::High,
+                    referee_effort: EffortLevel::High,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(dead_err.contains("dead_end"), "got: {dead_err}");
+        assert!(!root.join(".autocrank-worktrees").exists());
+
+        // 2. Seed passing check receipts so t1/shared and t2/shared go straight from NeedsReferee -> PASS
+        let ws0 = Workspace::load(root).unwrap();
+        let ev0 = evaluate_workspace(&ws0);
+        for (th, cid) in [("t1", "shared"), ("t2", "shared")] {
+            let h = ev0.card(th, cid).unwrap().merkle_hash.clone();
+            let fh = crate::merkle::sha256_file(&root.join(format!("threads/{th}/checks/ok.sh")))
+                .unwrap();
+            let mut checks = BTreeMap::new();
+            checks.insert(
+                "c".into(),
+                CheckReceipt {
+                    check_id: "c".into(),
+                    kind: CheckKind::Falsification,
+                    claim_hash: h,
+                    file_hash: fh,
+                    passed: true,
+                    exit_code: 0,
+                    stdout_tail: "ok".into(),
+                    stderr_tail: String::new(),
+                    ran_at: Utc::now(),
+                    duration_ms: 1,
+                    lean_axioms: None,
+                    lean_signature: None,
+                    lean_import_hashes: BTreeMap::new(),
+                },
+            );
+            ws0.save_evidence(
+                th,
+                cid,
+                &EvidenceFile {
+                    checks,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        git(&["add", ".evidence"]);
+        git(&["commit", "-m", "seed checks"]);
+
+        // 3. Cook cone for `t2/shared` -> cooks `t1/shared` then `t2/shared`, ignoring high-priority `t1/other`
+        let out = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t2".into(),
+                    claim: None,
+                    for_target: Some(CardKey::new("t2", "shared")),
+                    max_steps: 4,
+                    step_timeout_secs: 30,
+                    dev_driver: "dev-noop".into(),
+                    referee_driver: "ref-pass".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::High,
+                    referee_effort: EffortLevel::High,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(out.final_phase, CookPhase::Passed);
+        assert_eq!(
+            out.steps_run, 2,
+            "must execute exactly 2 steps (t1/shared then t2/shared)"
+        );
+        let wt_ws = Workspace::load(&out.worktree).unwrap();
+        assert!(wt_ws.load_evidence("t1", "shared").referee.is_some());
+        assert!(wt_ws.load_evidence("t2", "shared").referee.is_some());
+        assert!(
+            wt_ws.load_evidence("t1", "other").referee.is_none(),
+            "unrelated high-priority card outside cone must stay untouched"
         );
     }
 }

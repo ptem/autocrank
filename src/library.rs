@@ -3325,13 +3325,90 @@ pub fn create_excerpt_with_meta(
     Ok((slug, path))
 }
 
+fn collapse_inline_reason(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn append_note_to_excerpt_body(body: &str, bullet: &str) -> String {
+    let norm = body.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = norm.lines().collect();
+    let last_notes_idx = lines.iter().rposition(|line| {
+        line.trim()
+            .strip_prefix("## ")
+            .is_some_and(|h| h.trim().to_ascii_lowercase().starts_with("notes"))
+    });
+    if let Some(notes_idx) = last_notes_idx {
+        let next_h2_idx = lines[(notes_idx + 1)..]
+            .iter()
+            .position(|line| {
+                line.trim()
+                    .strip_prefix("## ")
+                    .is_some_and(|h| !h.trim().to_ascii_lowercase().starts_with("notes"))
+            })
+            .map(|rel| notes_idx + 1 + rel);
+        let mut insert_at = next_h2_idx.unwrap_or(lines.len());
+        while insert_at > notes_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        if insert_at == notes_idx + 1 {
+            lines.insert(insert_at, "");
+            insert_at += 1;
+        }
+        lines.insert(insert_at, bullet);
+        if next_h2_idx.is_some()
+            && insert_at + 1 < lines.len()
+            && !lines[insert_at + 1].trim().is_empty()
+        {
+            lines.insert(insert_at + 1, "");
+        }
+        let mut out = lines.join("\n");
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out
+    } else {
+        let trimmed_end = norm.trim_end_matches('\n');
+        if trimmed_end.is_empty() {
+            format!("\n## Notes\n\n{bullet}\n")
+        } else {
+            format!("{trimmed_end}\n\n## Notes\n\n{bullet}\n")
+        }
+    }
+}
+
 /// Set or clear the human-gated `suspect` flag on a library `SRC` excerpt.
 /// Does not alter `merkle_hash`, so flagging or clearing doubt never stales downstream receipts.
+#[cfg(test)]
 pub fn set_excerpt_suspect(
     root: &Path,
     source_id: &str,
     excerpt_slug: &str,
     suspect: bool,
+) -> Result<()> {
+    set_excerpt_suspect_with_reason(root, source_id, excerpt_slug, suspect, None)
+}
+
+/// Same as `set_excerpt_suspect`, optionally appending a single-line reason under unhashed
+/// `## Notes` while asserting `verbatim_body` SHA-256 invariance fail-closed before writing.
+pub fn set_excerpt_suspect_with_reason(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: &str,
+    suspect: bool,
+    reason: Option<&str>,
 ) -> Result<()> {
     if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
         bail!("invalid source or excerpt slug");
@@ -3342,8 +3419,31 @@ pub fn set_excerpt_suspect(
     )?;
     let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
     let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
+    let (old_verbatim, _) = split_excerpt_body(&body);
+    let old_hash = excerpt_body_hash(&old_verbatim);
     fm.suspect = suspect;
-    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
+    let updated_body = if let Some(clean_reason) =
+        reason.map(collapse_inline_reason).filter(|s| !s.is_empty())
+    {
+        let today = chrono::Utc::now().format("%Y-%m-%d");
+        let label = if suspect {
+            "Suspect"
+        } else {
+            "Suspect cleared"
+        };
+        let bullet = format!("- {label} ({today}): {clean_reason}");
+        let next_body = append_note_to_excerpt_body(&body, &bullet);
+        let (new_verbatim, _) = split_excerpt_body(&next_body);
+        if excerpt_body_hash(&new_verbatim) != old_hash {
+            bail!(
+                "refusing to write suspect reason: internal check detected verbatim excerpt body drift"
+            );
+        }
+        next_body
+    } else {
+        body
+    };
+    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, updated_body);
     fs::write(&p, updated)?;
     Ok(())
 }
@@ -5091,6 +5191,95 @@ mod tests {
             next,
             Some(("scan1".to_string(), "gamma".to_string())),
             "next_unverified_excerpt must skip suspect excerpts"
+        );
+    }
+
+    #[test]
+    fn set_excerpt_suspect_with_reason_preserves_verbatim_hash_across_headings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "sus-reason", "t1", VerificationMode::Informal)
+            .unwrap();
+        add_reference_source(
+            root,
+            &ManualSourceOpts {
+                id: Some("paper"),
+                kind: SourceKind::Paper,
+                citation: "Paper (2025)",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        let raw_body = "For all $n \\ge 1$, $f(n) > 0$.\n\n## Notes (unhashed)\n\nInitial remark.\n\n## Appendix\n\nAssuming $f$ is continuous.\n";
+        let (slug, _) = create_excerpt_with_meta(
+            root,
+            "paper",
+            "Positivity Lemma",
+            None,
+            None,
+            Some("p. 4"),
+            ExcerptStatus::Verified,
+            Some(raw_body),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let before = load_library(root);
+        let before_ex = &before.excerpts["paper"][&slug];
+        let before_hash = excerpt_body_hash(&before_ex.verbatim_body);
+        assert!(before.is_excerpt_verified("paper", &slug));
+
+        // Multiline reason attempting heading injection collapses into single line inside `## Notes`
+        set_excerpt_suspect_with_reason(
+            root,
+            "paper",
+            &slug,
+            true,
+            Some("fails at p = 2\n## Injected\nspoofed text"),
+        )
+        .unwrap();
+        let after = load_library(root);
+        let after_ex = &after.excerpts["paper"][&slug];
+        assert!(after_ex.frontmatter.suspect);
+        assert_eq!(excerpt_body_hash(&after_ex.verbatim_body), before_hash);
+        assert!(after.is_excerpt_verified("paper", &slug));
+        assert!(!after.is_excerpt_receipt_stale("paper", &slug));
+        assert!(
+            after_ex
+                .notes_section
+                .contains("fails at p = 2 ## Injected spoofed text")
+        );
+        assert!(!after_ex.verbatim_body.contains("spoofed text"));
+        assert!(
+            after_ex
+                .verbatim_body
+                .contains("Assuming $f$ is continuous.")
+        );
+
+        // Clearing with optional reason also appends cleanly without breaking receipt
+        set_excerpt_suspect_with_reason(
+            root,
+            "paper",
+            &slug,
+            false,
+            Some("confirmed char 0 standing assumption on p. 1"),
+        )
+        .unwrap();
+        let cleared = load_library(root);
+        let cleared_ex = &cleared.excerpts["paper"][&slug];
+        assert!(!cleared_ex.frontmatter.suspect);
+        assert_eq!(excerpt_body_hash(&cleared_ex.verbatim_body), before_hash);
+        assert!(
+            cleared_ex.notes_section.contains("Suspect cleared")
+                && cleared_ex
+                    .notes_section
+                    .contains("confirmed char 0 standing assumption")
         );
     }
 }

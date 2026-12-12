@@ -242,6 +242,8 @@ pub fn render_ledger_page(
     let link_for = |abs: String| -> String {
         if is_static {
             format!("../../../{}/index.html", abs.trim_start_matches('/'))
+        } else if abs.starts_with("/library") {
+            format!("{abs}?t={}", crate::web::percent_encode_query(&td.slug))
         } else {
             abs
         }
@@ -498,11 +500,16 @@ pub fn render_ledger_page(
             ));
         }
         let n = td.sources.sources.len();
+        let lib_href = if is_static {
+            "../../../library/index.html".to_string()
+        } else {
+            format!("/library?t={slug}")
+        };
         format!(
             r#"<details class="conv-legacy-wrap">
   <summary class="conv-legacy-sum">
     <span>Legacy thread sources (<code>threads/{slug}/sources.toml</code> &middot; {n} {lbl})</span>
-    <span class="small muted">Manage papers in <a href="/library">Library</a></span>
+    <span class="small muted">Manage papers in <a href="{lib_href}">Library</a></span>
   </summary>
   <div class="conv-legacy-list">{srows}</div>
 </details>"#,

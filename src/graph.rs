@@ -1,6 +1,7 @@
 use crate::library::parse_source_ref;
 use crate::merkle::{
-    CardKey, WorkspaceEvaluation, compute_next_frontier, compute_signoff_queue, parse_card_ref,
+    CardKey, WorkspaceEvaluation, compute_effective_priorities, compute_next_frontier,
+    compute_signoff_queue, parse_card_ref,
 };
 use crate::model::*;
 use crate::workspace::Workspace;
@@ -477,6 +478,8 @@ pub struct GraphNode {
     pub needs_proof_work: bool,
     pub frontier_rank: Option<usize>,
     pub frontier_action: Option<String>,
+    pub raw_priority: CardPriority,
+    pub effective_priority: CardPriority,
     pub signoff_rank: Option<usize>,
     pub direct_signoff_count: usize,
     pub inherited_signoff_count: usize,
@@ -703,6 +706,7 @@ pub fn build_dag_layout(
     for (idx, item) in signoff.iter().enumerate() {
         signoff_map.insert(CardKey::new(&item.thread, &item.card), idx + 1);
     }
+    let eff_prio_map = compute_effective_priorities(ws, None);
 
     // 3. Build directed card edges `u -> v` (v depends on u).
     let mut preds: BTreeMap<CardKey, BTreeSet<CardKey>> = BTreeMap::new();
@@ -1075,6 +1079,11 @@ pub fn build_dag_layout(
             needs_proof_work,
             frontier_rank,
             frontier_action,
+            raw_priority: doc.frontmatter.priority,
+            effective_priority: eff_prio_map
+                .get(k)
+                .copied()
+                .unwrap_or(doc.frontmatter.priority),
             signoff_rank,
             direct_signoff_count,
             inherited_signoff_count,
@@ -1382,6 +1391,8 @@ pub fn build_dag_layout(
             needs_proof_work: false,
             frontier_rank: None,
             frontier_action: None,
+            raw_priority: CardPriority::Normal,
+            effective_priority: CardPriority::Normal,
             signoff_rank: None,
             direct_signoff_count: 0,
             inherited_signoff_count: 0,

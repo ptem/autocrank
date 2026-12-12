@@ -1739,12 +1739,23 @@ pub fn update_claim_link(
             {
                 list.push(norm_val);
             }
+        } else if field == "sources" {
+            let target_ref = crate::library::parse_source_ref(&norm_val);
+            if !list
+                .iter()
+                .any(|x| crate::library::parse_source_ref(x) == target_ref)
+            {
+                list.push(norm_val);
+            }
         } else if !list.iter().any(|x| x == &norm_val) {
             list.push(norm_val);
         }
     } else if field == "deps" || field == "targets" {
         let target_ref = crate::merkle::parse_card_ref(thread, val);
         list.retain(|x| crate::merkle::parse_card_ref(thread, x) != target_ref);
+    } else if field == "sources" {
+        let target_ref = crate::library::parse_source_ref(val);
+        list.retain(|x| crate::library::parse_source_ref(x) != target_ref);
     } else {
         list.retain(|x| x != val);
     }
@@ -2769,6 +2780,7 @@ pub struct FromExcerptOutcome {
     pub warnings: Vec<String>,
     pub direct_citers: Vec<String>,
     pub transitive_citers: Vec<String>,
+    pub rewired_citers: Vec<String>,
     pub locked: bool,
 }
 
@@ -2777,6 +2789,7 @@ pub struct FromExcerptOutcome {
 /// deadlocks), seeds `## Statement` from `ex.verbatim_body`, copies root + transitive context
 /// `conventions` (warning on thread-local shadows), and links canonicalized prerequisite `context`
 /// excerpts (excluding the audited excerpt itself) in `sources`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn create_card_from_excerpt(
     root: &Path,
@@ -2786,6 +2799,31 @@ pub fn create_card_from_excerpt(
     explicit_title: Option<&str>,
     lock: bool,
     force: bool,
+) -> Result<FromExcerptOutcome> {
+    create_card_from_excerpt_with_rewire(
+        root,
+        thread,
+        excerpt_ref,
+        explicit_slug,
+        explicit_title,
+        lock,
+        force,
+        false,
+    )
+}
+
+/// Same as `create_card_from_excerpt`, with an opt-in `rewire` flag that rewrites every direct
+/// active non-`DeadEnd` citer from `sources = ["<source>#<excerpt>"]` to `deps = ["<card>"]`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_card_from_excerpt_with_rewire(
+    root: &Path,
+    thread: &str,
+    excerpt_ref: &str,
+    explicit_slug: Option<&str>,
+    explicit_title: Option<&str>,
+    lock: bool,
+    force: bool,
+    rewire: bool,
 ) -> Result<FromExcerptOutcome> {
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
@@ -2935,12 +2973,14 @@ pub fn create_card_from_excerpt(
         }
     }
 
-    // Discover active cards citing this excerpt directly or transitively via excerpt `context`
+    // Discover active non-DeadEnd cards citing this excerpt directly or transitively via excerpt `context`
     let mut direct_citers = Vec::new();
     let mut transitive_citers = Vec::new();
     for (ot_slug, otd) in &ws.threads {
         for (oc_id, ocdoc) in &otd.claims {
-            if ocdoc.frontmatter.lifecycle != Lifecycle::Active {
+            if ocdoc.frontmatter.lifecycle != Lifecycle::Active
+                || ocdoc.frontmatter.kind == CardKind::DeadEnd
+            {
                 continue;
             }
             let direct = ocdoc.frontmatter.sources.iter().any(|raw| {
@@ -3082,7 +3122,55 @@ pub fn create_card_from_excerpt(
         let safe_ex_notes = demote_h2_outside_fences(raw_ex_notes);
         notes_body.push_str(&format!("\n\n### Notes from excerpt\n\n{safe_ex_notes}"));
     }
-    if !direct_citers.is_empty() {
+    // Pre-read, transform, and serialize all rewire targets in memory before touching disk.
+    let mut prepared_rewires: Vec<(PathBuf, String, String, String)> = Vec::new();
+    if rewire {
+        for citer in &direct_citers {
+            let Some((ct, cc)) = citer.split_once('/') else {
+                continue;
+            };
+            if ct == thread && cc == slug {
+                continue;
+            }
+            let Some(ctd) = ws.threads.get(ct) else {
+                bail!("rewire target thread `{ct}` not found");
+            };
+            let citer_path = ctd.dir.join("cards").join(format!("{cc}.md"));
+            let raw = fs::read_to_string(&citer_path)
+                .with_context(|| format!("read rewire citer {}", citer_path.display()))?;
+            let (mut cfm, cbody) = split_frontmatter(&raw)
+                .with_context(|| format!("parse frontmatter of rewire citer `{citer}`"))?;
+            cfm.sources
+                .retain(|x| crate::library::parse_source_ref(x) != (source_id, Some(ex_slug)));
+            let dep_ref = if ct == thread {
+                slug.clone()
+            } else {
+                format!("{thread}/{slug}")
+            };
+            if !cfm
+                .deps
+                .iter()
+                .any(|x| crate::merkle::parse_card_ref(ct, x) == (thread, slug.as_str()))
+            {
+                cfm.deps.push(dep_ref.clone());
+            }
+            let serialized = format!("+++\n{}+++\n{}", toml::to_string_pretty(&cfm)?, cbody);
+            prepared_rewires.push((citer_path, citer.clone(), dep_ref, serialized));
+        }
+    }
+    let rewired_citers: Vec<String> = prepared_rewires
+        .iter()
+        .map(|(_, citer, _, _)| citer.clone())
+        .collect();
+
+    if rewire && !prepared_rewires.is_empty() {
+        notes_body.push_str("\n\n### Rewired direct citers\n");
+        for (_, citer, dep_ref, _) in &prepared_rewires {
+            notes_body.push_str(&format!(
+                "\n- `{citer}` (swapped `{canonical_ae}` -> `{dep_ref}`)"
+            ));
+        }
+    } else if !direct_citers.is_empty() {
         notes_body.push_str("\n\n### Direct citers to rewire after audit\n");
         for citer in &direct_citers {
             if let Some((ct, cc)) = citer.split_once('/') {
@@ -3109,6 +3197,10 @@ pub fn create_card_from_excerpt(
     );
     let content = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
     fs::write(&card_path, content)?;
+    for (citer_path, _, _, serialized) in &prepared_rewires {
+        fs::write(citer_path, serialized)
+            .with_context(|| format!("write rewired citer {}", citer_path.display()))?;
+    }
 
     let mut locked = false;
     if lock {
@@ -3126,6 +3218,7 @@ pub fn create_card_from_excerpt(
         warnings,
         direct_citers,
         transitive_citers,
+        rewired_citers,
         locked,
     })
 }
@@ -3737,6 +3830,23 @@ pub fn render_thread_context(
         out.push_str("- (none)\n");
     }
 
+    // Expand cited excerpts via cycle-safe BFS over transitive excerpt `context` links.
+    let expand_excerpt_contexts = |seeds: &mut BTreeSet<(String, String)>| {
+        let mut q: std::collections::VecDeque<(String, String)> = seeds.iter().cloned().collect();
+        while let Some((sid, ex)) = q.pop_front() {
+            if let Some(ex_doc) = ws.library.excerpts.get(&sid).and_then(|m| m.get(&ex)) {
+                for raw_ctx in &ex_doc.frontmatter.context {
+                    let (ns, ne) = crate::library::resolve_excerpt_context_ref(&sid, raw_ctx);
+                    let pair = (ns.to_string(), ne.to_string());
+                    if seeds.insert(pair.clone()) {
+                        q.push_back(pair);
+                    }
+                }
+            }
+        }
+    };
+    expand_excerpt_contexts(&mut cited_excerpts);
+
     for n in &td.notes {
         if n.is_tex {
             continue;
@@ -3748,6 +3858,7 @@ pub fn render_thread_context(
             }
         }
     }
+    // 3. Thread-cited excerpts (+ transitive context)
     for (sid, ex) in &cited_excerpts {
         if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
             for q in extract_open_questions_from_markdown(&ex_doc.notes_section) {
@@ -3758,26 +3869,68 @@ pub fn render_thread_context(
             }
         }
     }
-    // Surface open `[? ...]` doubts from tracked `library/transcripts/` for sources cited in
-    // this thread, plus freshly ingested sources not yet cited by any active card in the workspace.
-    let mut workspace_cited_sources: BTreeSet<String> = BTreeSet::new();
-    for otd in ws.threads.values() {
-        for ocdoc in otd.claims.values() {
-            if ocdoc.frontmatter.lifecycle != Lifecycle::Active {
-                continue;
-            }
-            for raw_src in &ocdoc.frontmatter.sources {
-                let (sid, _) = crate::library::parse_source_ref(raw_src);
-                workspace_cited_sources.insert(sid.to_string());
-            }
-            if let Some(ae) = ocdoc.frontmatter.audited_excerpt.as_deref() {
-                let (sid, _) = crate::library::parse_source_ref(ae);
-                workspace_cited_sources.insert(sid.to_string());
+    // 4. Thread-cited tracked transcripts
+    for (sid, src) in &ws.library.index.sources {
+        if !thread_cited_sources.contains(sid) {
+            continue;
+        }
+        if let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src) {
+            for q in extract_open_questions_from_markdown(&tr_txt) {
+                let line = format!("- `transcript:{sid}`: {q}");
+                if seen_questions.insert(line.clone()) {
+                    open_questions.push(line);
+                }
             }
         }
     }
+    // Surface open `[? ...]` doubts from freshly ingested excerpts and transcripts not yet cited
+    // (or audited) by any active non-DeadEnd card anywhere in the workspace (ordered AFTER thread-local
+    // questions so uncited sources cannot starve thread-local doubts past MAX_QUESTIONS).
+    let mut workspace_cited_sources: BTreeSet<String> = BTreeSet::new();
+    let mut workspace_cited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
+    for otd in ws.threads.values() {
+        for ocdoc in otd.claims.values() {
+            if ocdoc.frontmatter.lifecycle != Lifecycle::Active
+                || ocdoc.frontmatter.kind == CardKind::DeadEnd
+            {
+                continue;
+            }
+            for raw_src in &ocdoc.frontmatter.sources {
+                let (sid, ex_opt) = crate::library::parse_source_ref(raw_src);
+                workspace_cited_sources.insert(sid.to_string());
+                if let Some(ex) = ex_opt {
+                    workspace_cited_excerpts.insert((sid.to_string(), ex.to_string()));
+                }
+            }
+            if let Some(ae) = ocdoc.frontmatter.audited_excerpt.as_deref() {
+                let (sid, ex_opt) = crate::library::parse_source_ref(ae);
+                workspace_cited_sources.insert(sid.to_string());
+                if let Some(ex) = ex_opt {
+                    workspace_cited_excerpts.insert((sid.to_string(), ex.to_string()));
+                }
+            }
+        }
+    }
+    expand_excerpt_contexts(&mut workspace_cited_excerpts);
+
+    // 5. Uncited workspace excerpts (Stage 1 / Lane 1 0-CLAIM adopted excerpts)
+    for (sid, ex_map) in &ws.library.excerpts {
+        for (ex, ex_doc) in ex_map {
+            let pair = (sid.clone(), ex.clone());
+            if cited_excerpts.contains(&pair) || workspace_cited_excerpts.contains(&pair) {
+                continue;
+            }
+            for q in extract_open_questions_from_markdown(&ex_doc.notes_section) {
+                let line = format!("- `{sid}#{ex}`: {q}");
+                if seen_questions.insert(line.clone()) {
+                    open_questions.push(line);
+                }
+            }
+        }
+    }
+    // 6. Uncited workspace transcripts
     for (sid, src) in &ws.library.index.sources {
-        if !thread_cited_sources.contains(sid) && workspace_cited_sources.contains(sid) {
+        if thread_cited_sources.contains(sid) || workspace_cited_sources.contains(sid) {
             continue;
         }
         if let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src) {
@@ -5246,5 +5399,194 @@ Actual notes section.
         assert_eq!(conv_doc.frontmatter.kind, CardKind::Definition);
         assert_eq!(conv_doc.frontmatter.priority, CardPriority::Normal);
         assert!(set_claim_priority(root, "t1", &nbsp_slug, CardPriority::High).is_err());
+    }
+
+    #[test]
+    fn from_excerpt_rewire_and_uncited_excerpt_doubts_preserve_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "rewire-doubts", "t1", VerificationMode::Informal).unwrap();
+        create_thread(
+            root,
+            "t2",
+            "Thread Two",
+            "Second",
+            VerificationMode::Informal,
+        )
+        .unwrap();
+
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some("serre"),
+                kind: SourceKind::Book,
+                citation: "Serre, Local Fields (1979)",
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        crate::library::create_excerpt_with_meta(
+            root,
+            "serre",
+            "Setup Def",
+            None,
+            None,
+            Some("p. 10"),
+            ExcerptStatus::Verified,
+            Some("Let $K$ be a complete field.\n\n## Notes\n\n[? context doubt: check imperfect residue field]"),
+            &[],
+            &[],
+        )
+        .unwrap();
+        crate::library::create_excerpt_with_meta(
+            root,
+            "serre",
+            "Main Lemma",
+            None,
+            None,
+            Some("p. 20"),
+            ExcerptStatus::Verified,
+            Some("Then $G_i$ is normal.\n\n## Notes\n\n[? audited doubt: verify indexing shift]"),
+            &["setup-def".to_string()],
+            &[],
+        )
+        .unwrap();
+        crate::library::create_excerpt_with_meta(
+            root,
+            "serre",
+            "Uncited Prop",
+            None,
+            None,
+            Some("p. 30"),
+            ExcerptStatus::Draft,
+            Some("Freshly ingested prop.\n\n## Notes\n\n[? uncited excerpt doubt: check p=2]"),
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        // Direct citers across t1 (whitespace-padded ref + locked statement), t2 (cross-thread), and an active DeadEnd
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"C1\"\nsources = [\"serre # main-lemma\", \"serre\"]\n+++\n\n## Statement\n\nUses main lemma.\n\n## Proof\n\nBy serre#main-lemma.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t2/cards/c2.md"),
+            "+++\ntitle = \"C2\"\nsources = [\"serre#main-lemma\"]\n+++\n\n## Statement\n\nCross-thread citer.\n\n## Proof\n\nBy serre#main-lemma.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/dead-citer.md"),
+            "+++\ntitle = \"Dead Citer\"\nkind = \"dead_end\"\nsources = [\"serre#main-lemma\", \"serre#uncited-prop\"]\n+++\n\n## Approach\n\nTried.\n\n## Obstruction\n\nFailed.\n",
+        )
+        .unwrap();
+
+        // Lock c1's statement before rewiring
+        let ws_pre = Workspace::load(root).unwrap();
+        lock_card_statement(&ws_pre, "t1", "c1", false).unwrap();
+
+        // Rewire serre#main-lemma into an audit claim in t1
+        let out = create_card_from_excerpt_with_rewire(
+            root,
+            "t1",
+            "serre#main-lemma",
+            Some("audit-main"),
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.rewired_citers, vec!["t1/c1", "t2/c2"]);
+
+        let c1_doc =
+            parse_claim_file(&fs::read_to_string(root.join("threads/t1/cards/c1.md")).unwrap())
+                .unwrap();
+        assert_eq!(c1_doc.frontmatter.deps, vec!["audit-main"]);
+        assert_eq!(
+            c1_doc.frontmatter.sources,
+            vec!["serre"],
+            "whitespace-padded excerpt ref removed while bare source stays"
+        );
+        let c2_doc =
+            parse_claim_file(&fs::read_to_string(root.join("threads/t2/cards/c2.md")).unwrap())
+                .unwrap();
+        assert_eq!(c2_doc.frontmatter.deps, vec!["t1/audit-main"]);
+        assert!(c2_doc.frontmatter.sources.is_empty());
+
+        // DeadEnd was NOT rewired
+        let dead_doc = parse_claim_file(
+            &fs::read_to_string(root.join("threads/t1/cards/dead-citer.md")).unwrap(),
+        )
+        .unwrap();
+        assert!(dead_doc.frontmatter.deps.is_empty());
+        assert!(
+            dead_doc
+                .frontmatter
+                .sources
+                .contains(&"serre#main-lemma".to_string())
+        );
+
+        // Statement lock on c1 stayed intact
+        let ws_post = Workspace::load(root).unwrap();
+        let eval_post = crate::merkle::evaluate_workspace(&ws_post);
+        assert!(!eval_post.threads["t1"].states["c1"].statement_lock_broken);
+
+        // Context doubts:
+        // - Uncited `serre#uncited-prop` (only cited by a DeadEnd) surfaces in BOTH t1 and t2!
+        // - Rewired `serre#main-lemma` (now `audited_excerpt` on t1/audit-main) + transitive context `serre#setup-def`
+        //   surface in t1 and do NOT leak into unrelated t2!
+        let ctx_t1 = render_thread_context(&ws_post, "t1", None).unwrap();
+        let ctx_t2 = render_thread_context(&ws_post, "t2", None).unwrap();
+        assert!(
+            ctx_t1.contains("[? uncited excerpt doubt: check p=2]"),
+            "t1:\n{ctx_t1}"
+        );
+        assert!(
+            ctx_t2.contains("[? uncited excerpt doubt: check p=2]"),
+            "t2:\n{ctx_t2}"
+        );
+        assert!(
+            ctx_t1.contains("[? audited doubt: verify indexing shift]"),
+            "t1:\n{ctx_t1}"
+        );
+        assert!(
+            ctx_t1.contains("[? context doubt: check imperfect residue field]"),
+            "t1:\n{ctx_t1}"
+        );
+        assert!(
+            !ctx_t2.contains("[? audited doubt: verify indexing shift]"),
+            "audited_excerpt in t1 must not leak as uncited into t2:\n{ctx_t2}"
+        );
+        assert!(
+            !ctx_t2.contains("[? context doubt: check imperfect residue field]"),
+            "context of t1-audited excerpt must not leak as uncited into t2:\n{ctx_t2}"
+        );
+
+        // Thread-local scratch doubts appear before uncited workspace excerpts (never starved past MAX_QUESTIONS)
+        fs::write(
+            root.join("threads/t1/notes/scratch.md"),
+            "# Scratch\n\n[? local scratch question must be first]\n",
+        )
+        .unwrap();
+        let ws_prio = Workspace::load(root).unwrap();
+        let ctx_prio = render_thread_context(&ws_prio, "t1", None).unwrap();
+        let pos_local = ctx_prio
+            .find("[? local scratch question must be first]")
+            .unwrap();
+        let pos_uncited = ctx_prio
+            .find("[? uncited excerpt doubt: check p=2]")
+            .unwrap();
+        assert!(
+            pos_local < pos_uncited,
+            "thread-local scratch doubts must precede uncited workspace excerpts"
+        );
     }
 }

@@ -90,8 +90,9 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             &mut stats,
         )?;
 
-        let notes_default_html =
-            render_notes_workbench(&ws, td, &ws_eval, &drivers, None, None, None, mode, "");
+        let notes_default_html = render_notes_workbench(
+            &ws, td, &ws_eval, &drivers, None, None, None, None, mode, "",
+        );
         write_page(
             out_dir,
             &format!("t/{slug}/notes"),
@@ -106,6 +107,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                 &ws_eval,
                 &drivers,
                 Some(&n.slug),
+                None,
                 None,
                 None,
                 mode,

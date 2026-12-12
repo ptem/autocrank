@@ -859,7 +859,27 @@ pub async fn new_claim_handler(
         src_note,
     ) {
         Ok((slug, _)) => Redirect::to(&format!("/t/{thread}/c/{slug}")).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => {
+            if let Some(sn) = src_note {
+                let err_clipped: String = e.to_string().chars().take(280).collect();
+                let err_enc = crate::web::percent_encode_query(&err_clipped);
+                let safe_note = !sn.contains('/')
+                    && !sn.contains('\\')
+                    && !sn.contains("..")
+                    && !sn.contains('`')
+                    && !sn.bytes().any(|b| b < 0x20 || b == 0x7f);
+                let url = if safe_note {
+                    format!(
+                        "/t/{thread}/notes?file={}&err={err_enc}",
+                        crate::web::percent_encode_query(sn)
+                    )
+                } else {
+                    format!("/t/{thread}/notes?err={err_enc}")
+                };
+                return Redirect::to(&url).into_response();
+            }
+            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
     }
 }
 

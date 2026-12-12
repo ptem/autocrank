@@ -24,6 +24,7 @@ use std::sync::Arc;
 pub struct NotesQuery {
     file: Option<String>,
     msg: Option<String>,
+    err: Option<String>,
     job: Option<String>,
 }
 
@@ -43,6 +44,7 @@ pub async fn notes_handler(
         &drivers,
         q.file.as_deref(),
         q.msg.as_deref(),
+        q.err.as_deref(),
         q.job.as_deref(),
         state.mode,
         &state.csrf_token,

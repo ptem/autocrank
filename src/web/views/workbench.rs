@@ -828,11 +828,16 @@ pub fn render_claim_panes(
             } else {
                 String::new()
             };
+            let lib_t_q = if mode.is_static_export() {
+                String::new()
+            } else {
+                format!("?t={slug}")
+            };
             if entry.category == TaintCategory::Structural {
                 let href = if ws.library.index.sources.contains_key(sid.as_str()) {
-                    format!("/library/{}", escape_html(sid))
+                    format!("/library/{}{lib_t_q}", escape_html(sid))
                 } else {
-                    "/library".to_string()
+                    format!("/library{lib_t_q}")
                 };
                 format!(
                     r#"Missing excerpt: <a href="{href}">{r}</a>{via_tag}"#,
@@ -840,7 +845,7 @@ pub fn render_claim_panes(
                 )
             } else if entry.category == TaintCategory::SuspectSource {
                 format!(
-                    r#"<strong>Suspect excerpt:</strong> <a href="/library/{s}/e/{e}">{r}</a>{via_tag}"#,
+                    r#"<strong>Suspect excerpt:</strong> <a href="/library/{s}/e/{e}{lib_t_q}">{r}</a>{via_tag}"#,
                     s = escape_html(sid),
                     e = escape_html(ex),
                     r = escape_html(&ex_ref)
@@ -860,7 +865,7 @@ pub fn render_claim_panes(
                     "Draft excerpt"
                 };
                 format!(
-                    r#"{kind_lbl}: <a href="/library/{s}/e/{e}">{r}</a>{via_tag}"#,
+                    r#"{kind_lbl}: <a href="/library/{s}/e/{e}{lib_t_q}">{r}</a>{via_tag}"#,
                     s = escape_html(sid),
                     e = escape_html(ex),
                     r = escape_html(&ex_ref)
@@ -892,8 +897,13 @@ pub fn render_claim_panes(
                 reason = escape_html(reason_inner)
             )
         } else if let Some((prefix, sid)) = entry.message.split_once(" source: ") {
+            let lib_t_q = if mode.is_static_export() {
+                String::new()
+            } else {
+                format!("?t={slug}")
+            };
             let href = if ws.library.index.sources.contains_key(sid) {
-                format!("/library/{}", escape_html(sid))
+                format!("/library/{}{lib_t_q}", escape_html(sid))
             } else {
                 format!("/t/{slug}/ledger")
             };
@@ -2297,10 +2307,15 @@ pub fn render_claim_panes(
                     "cited excerpt",
                     &ex_doc.frontmatter.title,
                 );
+                let lib_t_q = if mode.is_static_export() {
+                    String::new()
+                } else {
+                    format!("?t={slug}")
+                };
                 sources_html.push_str(&format!(
                     r#"<div class="premise-item">
   <div class="link-row">
-    <a href="/library/{s}/e/{e}">{t}</a>
+    <a href="/library/{s}/e/{e}{lib_t_q}">{t}</a>
     <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{st}</span>
   </div>
   <div class="small muted">{cit}{loc_suffix}</div>
@@ -2308,7 +2323,7 @@ pub fn render_claim_panes(
     <summary class="small">Read excerpt inline</summary>
     <div class="excerpt-inline">{ex_rendered}
       <div class="conv-foot">
-        <a href="/library/{s}/e/{e}">{open_lbl} &rarr;</a>
+        <a href="/library/{s}/e/{e}{lib_t_q}">{open_lbl} &rarr;</a>
         {unlink}
       </div>
     </div>
@@ -2344,10 +2359,15 @@ pub fn render_claim_panes(
             } else {
                 format!(r#"<div class="premise-foot">{unlink}</div>"#)
             };
+            let lib_t_q = if mode.is_static_export() {
+                String::new()
+            } else {
+                format!("?t={slug}")
+            };
             sources_html.push_str(&format!(
                 r#"<div class="premise-item">
   <div class="link-row">
-    <a href="/library/{s}">{cit}</a>
+    <a href="/library/{s}{lib_t_q}">{cit}</a>
     <span class="rr-status-inline {bcls}"><span class="rr-dot {bcls}"></span>{prov}</span>
   </div>
   {foot}
@@ -2865,9 +2885,14 @@ pub fn render_claim_panes(
                 None
             }
         });
+        let lib_t_q = if mode.is_static_export() {
+            String::new()
+        } else {
+            format!("?t={slug}")
+        };
         let inner = if let Some((ex_slug, ex_doc)) = resolved_ex {
             format!(
-                r#"<div class="premise-item"><div class="link-row"><a href="/library/{s}/e/{e}">{t}</a><span class="small muted"><code>{s}#{e}</code></span></div></div>"#,
+                r#"<div class="premise-item"><div class="link-row"><a href="/library/{s}/e/{e}{lib_t_q}">{t}</a><span class="small muted"><code>{s}#{e}</code></span></div></div>"#,
                 s = escape_html(ae_sid),
                 e = escape_html(ex_slug),
                 t = escape_html(&ex_doc.frontmatter.title),

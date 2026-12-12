@@ -1639,6 +1639,62 @@ pub fn compute_next_frontier(
     compute_next_frontier_for(ws, eval, thread_filter, None)
 }
 
+/// Compute effective priority (`High` inherits upward from active `Claim` dependents; `Low` stays
+/// direct) for a single card given a prebuilt reverse adjacency map and optional cone filter.
+fn effective_priority_with_rev(
+    ws: &Workspace,
+    rev_adj: &BTreeMap<CardKey, Vec<CardKey>>,
+    cone: Option<&BTreeSet<CardKey>>,
+    key: &CardKey,
+    own: crate::model::CardPriority,
+) -> crate::model::CardPriority {
+    if own == crate::model::CardPriority::High {
+        return crate::model::CardPriority::High;
+    }
+    let ds = collect_downstream_cards(rev_adj, [key.clone()]);
+    let inherited_high = ds.iter().any(|dk| {
+        if let Some(c) = cone
+            && !c.contains(dk)
+        {
+            return false;
+        }
+        ws.card(&dk.thread, &dk.card).is_some_and(|d| {
+            d.frontmatter.lifecycle == Lifecycle::Active
+                && d.frontmatter.kind == CardKind::Claim
+                && d.frontmatter.priority == crate::model::CardPriority::High
+        })
+    });
+    if inherited_high {
+        crate::model::CardPriority::High
+    } else {
+        own
+    }
+}
+
+/// Workspace-wide effective priority map for every active non-`DeadEnd` card (`High` inherits
+/// upward across threads from active downstream `Claim` dependents; `Low` stays direct).
+pub fn compute_effective_priorities(
+    ws: &Workspace,
+    cone: Option<&BTreeSet<CardKey>>,
+) -> BTreeMap<CardKey, crate::model::CardPriority> {
+    let rev_adj = build_reverse_adjacency(ws);
+    let mut out = BTreeMap::new();
+    for (t_slug, td) in &ws.threads {
+        for (c_id, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind == CardKind::DeadEnd
+            {
+                continue;
+            }
+            let key = CardKey::new(t_slug, c_id);
+            let eff =
+                effective_priority_with_rev(ws, &rev_adj, cone, &key, doc.frontmatter.priority);
+            out.insert(key, eff);
+        }
+    }
+    out
+}
+
 /// Cone-aware variant of `compute_next_frontier`. When `target` is `Some`, restricts the frontier
 /// to `collect_upstream_cone(ws, target)` across threads (ignoring `thread_filter` so cross-thread
 /// upstream blockers are never hidden) and ranks ties by in-cone downstream count.
@@ -1660,26 +1716,7 @@ pub fn compute_next_frontier_for(
     };
     let effective_priority =
         |key: &CardKey, own: crate::model::CardPriority| -> crate::model::CardPriority {
-            if own == crate::model::CardPriority::High {
-                return crate::model::CardPriority::High;
-            }
-            let ds = collect_downstream_cards(&rev_adj, [key.clone()]);
-            let inherited_high = ds.iter().any(|dk| {
-                if let Some(ref c) = cone
-                    && !c.contains(dk)
-                {
-                    return false;
-                }
-                ws.card(&dk.thread, &dk.card).is_some_and(|d| {
-                    d.frontmatter.kind == CardKind::Claim
-                        && d.frontmatter.priority == crate::model::CardPriority::High
-                })
-            });
-            if inherited_high {
-                crate::model::CardPriority::High
-            } else {
-                own
-            }
+            effective_priority_with_rev(ws, &rev_adj, cone.as_ref(), key, own)
         };
 
     // Helper: is an upstream card (and its own ancestors) ready so downstream claims are unblocked?

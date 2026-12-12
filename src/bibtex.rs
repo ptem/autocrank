@@ -189,10 +189,29 @@ impl<'a> Parser<'a> {
         while let Some(b) = self.peek() {
             if b.is_ascii_whitespace() {
                 self.pos += 1;
+            } else if b == b'%' {
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
             } else {
                 break;
             }
         }
+    }
+
+    fn skip_top_level_to_at(&mut self) -> Option<usize> {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'%' => {
+                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                }
+                b'@' => return Some(self.pos),
+                _ => self.pos += 1,
+            }
+        }
+        None
     }
 
     fn read_ident(&mut self) -> &'a str {
@@ -340,11 +359,7 @@ impl<'a> Parser<'a> {
 
     fn parse_all(&mut self) -> Result<Vec<BibEntry>> {
         let mut entries = Vec::new();
-        while self.pos < self.bytes.len() {
-            let Some(rel_at) = self.src[self.pos..].find('@') else {
-                break;
-            };
-            let entry_start = self.pos + rel_at;
+        while let Some(entry_start) = self.skip_top_level_to_at() {
             self.pos = entry_start + 1;
             self.skip_ws();
             let raw_type = self.read_ident();
@@ -775,5 +790,25 @@ mod tests {
         bomb.push_str("@misc{k, title = s19}\n");
         let err = parse_bibtex(&bomb).unwrap_err().to_string();
         assert!(err.contains("safety limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_bibtex_skips_percent_comments_with_at_signs_and_between_fields() {
+        let bib = "\u{feff}% Encoding: UTF-8\n\
+% Exported by user@uni.edu (March 2026)\n\
+% @article{Phantom2020, title = {Should be ignored}}\n\
+@article{Smith2025,\n\
+  % inline field comment\n\
+  author = {Alice Smith},\n\
+  title = {100% Pure Algebra},\n\
+  url = {https://example.org/a%20b},\n\
+  year = {2025},\n\
+}\n";
+        let entries = parse_bibtex(bib).unwrap();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.cite_key, "Smith2025");
+        assert_eq!(e.field("title"), Some("100% Pure Algebra"));
+        assert_eq!(e.clean_url().as_deref(), Some("https://example.org/a%20b"));
     }
 }

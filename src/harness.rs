@@ -145,7 +145,7 @@ SHA-256 Merkle hashes and CLI-owned receipts in `.evidence/`.
    - `example`: worked examples, toy models, or computational sanity checks (including numerical surveys of external theorems).
    - `dead_end` (`DEAD`): pruned approaches, obstructions, and counterexamples (`deps` = branched from, `targets` = claims attacked; excluded from Frontier/referee and auto-injected into proving prompts).
    **External literature taken as fact belongs once in `library/excerpts/<source>/<slug>.md` (`SRC`), never duplicated into `claim` cards.**
-   Cite `SRC` excerpts directly via `sources = ["<source>#<slug>"]`. Attach `context = [...]` (prerequisite excerpts in `library/`), workspace-root `conventions = [...]` (with `source_notation`), and unhashed `## Notes` on the excerpt. If you later suspect an error in a published result, flag it via `autocrank source suspect <source> <slug>` (pauses downstream Frontier/Swarm; clearing `--clear` is human-only) and escalate it to an audited claim via `autocrank card from-excerpt <thread> <source>#<slug>`.
+   Cite `SRC` excerpts directly via `sources = ["<source>#<slug>"]`. Attach `context = [...]` (prerequisite excerpts in `library/`), workspace-root `conventions = [...]` (with `source_notation`), and unhashed `## Notes` on the excerpt. If you later suspect an error in a published result, flag it via `autocrank source suspect <source> <slug> [--reason "..."]` (pauses downstream Frontier/Swarm; clearing `--clear` is human-only) and escalate it to an audited claim via `autocrank card from-excerpt <thread> <source>#<slug> [--rewire]`.
    **When asked to "import a paper / book / notes":** default to `/autocrank-ingest` (zero `claim` cards) or ask one question first: *"Take these results as adopted facts or skim (`/autocrank-ingest`), or audit/reconstruct their proofs (`/autocrank-decompile`)?"*
    Keep card titles in clean prose (put dense formulas and heavy TeX inside `## Statement`, not the title).
 6. **Preserve working intuition before ending a chat:** `## Statement`/`## Definition`/`## Example`,
@@ -292,7 +292,7 @@ If the user explicitly wants to audit, re-prove, or reconstruct proofs from the 
    - If helpful, add a `kind = "example"` card (`autocrank new-card <thread> "<title>" --kind example`) citing the `SRC` excerpts (`sources = ["<slug>#<ex>"]`) with a runnable Python/Sage `sanity` script to check concrete small cases.
 6. **Do NOT create `claim` cards for adopted background theorems:**
    - Cite `sources = ["<slug>#<ex>"]` directly from your own `claim` cards.
-   - If you later doubt a published result, flag it with `autocrank source suspect <slug> <ex>` (pauses downstream Frontier/Swarm) and escalate it to an audited claim via `autocrank card from-excerpt <audit-thread> <slug>#<ex>` (seeds `## Statement` from the excerpt, sets `audited_excerpt` without circular `sources`, copies root + transitive context conventions, and prints exact citer rewiring commands) or `/autocrank-decompile`.
+   - If you later doubt a published result, flag it with `autocrank source suspect <slug> <ex> [--reason "..."]` (pauses downstream Frontier/Swarm) and escalate it to an audited claim via `autocrank card from-excerpt <audit-thread> <slug>#<ex> [--rewire]` (seeds `## Statement` from the excerpt, sets `audited_excerpt` without circular `sources`, copies root + transitive context conventions, and optionally rewires direct citers in one step) or `/autocrank-decompile`.
 "#
 }
 
@@ -340,13 +340,13 @@ If the user only wants to skim a source or cite its theorems as adopted backgrou
    - Earlier sections or black-box results you trust without auditing stay **ONLY as `SRC` excerpts** (cite via `sources = ["<slug>#<ex>"]`).
    - Never run `autocrank source verify-excerpt` or set `status = "verified"` yourself.
 4. **Split ONLY the audited or reconstructed material into atomic, prose-titled cards:**
-   - `autocrank card from-excerpt <thread> <slug>#<excerpt>` to promote an ingested `SRC` excerpt directly into a `claim` card (records `audited_excerpt`, links prerequisite `context` excerpts in `sources`, copies root + transitive context conventions, and prints citer rewiring commands).
+   - `autocrank card from-excerpt <thread> <slug>#<excerpt> [--rewire]` to promote an ingested `SRC` excerpt directly into a `claim` card (records `audited_excerpt`, links prerequisite `context` excerpts in `sources`, copies root + transitive context conventions, and optionally rewires direct citers).
    - `autocrank new-card <thread> "<clean prose title>" --kind definition` for setups/constructions (`DEF`).
    - `autocrank new-card <thread> "<clean prose title>"` (default `claim`) for each lemma/theorem whose proof you are auditing or reconstructing. Put terse source/lecture proof sketches and `[? ...]` doubts in unhashed `## Notes` and write a complete, gap-free proof in `## Proof`.
    - `autocrank new-card <thread> "<clean prose title>" --kind example` for worked computations, exercises, or toy models (`EX`).
    - Keep titles in plain prose (put dense formulas in the card body, not the title).
    - Wire dependencies, excerpts, conventions, and optional Lean definitions using `autocrank link <thread> <card> --dep ... --source <slug>#<excerpt> --conv ... [--lean-file formal/Defs.lean --lean-decl Foo.bar]`.
-   - Fix bibliographic metadata on an existing source via `autocrank source edit <slug> ...`, and steer critical-path focus with `autocrank next --for <thread>/<card>` or `autocrank card set-priority <thread> <card> high|normal|low`.
+   - Fix bibliographic metadata on an existing source via `autocrank source edit <slug> ...`, and steer critical-path focus with `autocrank next --for <thread>/<card>`, `autocrank cook --for <thread>/<card>`, or `autocrank card set-priority <thread> <card> high|normal|low`.
    - Lock fixed theorem statements against silent drift with `autocrank lock-statement <thread> <card>`.
 5. **Bind computational falsification and/or formal Lean 4 checks:**
    - Write a fast Python script under `threads/<thread>/checks/` (`kind = "falsification"`, or `sanity` for `EX` cards) that tests exact formulas on non-trivial finite/non-abelian cases and explicitly checks any suspected source typo.
@@ -849,14 +849,48 @@ fn split_shell_segments(cmd: &str) -> Vec<&str> {
     let bytes = cmd.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
     while i < bytes.len() {
-        match bytes[i] {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                escaped = true;
+                i += 1;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
             b';' | b'\n' | b'|' | b'&' => {
                 out.push(&cmd[start..i]);
-                if i + 1 < bytes.len()
-                    && bytes[i + 1] == bytes[i]
-                    && matches!(bytes[i], b'|' | b'&')
-                {
+                if i + 1 < bytes.len() && bytes[i + 1] == b && matches!(b, b'|' | b'&') {
                     i += 2;
                 } else {
                     i += 1;
@@ -2260,16 +2294,50 @@ mod tests {
             );
         }
 
-        // 5. Generated AGENTS.md and skills document newly shipped steering/edit commands
+        // 5. Quote-aware `split_shell_segments` blocks `--reason "a;b" --clear` while allowing flagging
+        assert_eq!(
+            evaluate_hook(
+                EditHookEvent::ClaudePreBash,
+                &serde_json::json!({
+                    "cwd": root,
+                    "tool_input": { "command": "autocrank source suspect paper ex1 --reason \"fails; see p. 4\" --clear" }
+                })
+                .to_string(),
+                root,
+            )
+            .exit_code,
+            2,
+            "quoted semicolon inside --reason must not split `--clear` into another segment"
+        );
+        assert_eq!(
+            evaluate_hook(
+                EditHookEvent::ClaudePreBash,
+                &serde_json::json!({
+                    "cwd": root,
+                    "tool_input": { "command": "autocrank source suspect paper ex1 --reason \"verified counterexample; n=3\"" }
+                })
+                .to_string(),
+                root,
+            )
+            .exit_code,
+            0,
+            "flagging suspect with --reason mentioning verified must still be allowed"
+        );
+
+        // 6. Generated AGENTS.md and skills document newly shipped steering/edit/rewire commands
         let agents_md = default_agents_md("demo");
         assert!(agents_md.contains("source edit"));
         assert!(agents_md.contains("next --for"));
         assert!(agents_md.contains("card set-priority"));
         assert!(agents_md.contains("referee fidelity"));
         assert!(agents_md.contains("--lean-file"));
+        assert!(agents_md.contains("--rewire"));
+        assert!(agents_md.contains("--reason"));
         assert!(skill_orient_md().contains("next --for"));
         assert!(skill_ingest_md().contains("source edit"));
+        assert!(skill_ingest_md().contains("--rewire"));
         assert!(skill_decompile_md().contains("--lean-file"));
+        assert!(skill_decompile_md().contains("cook --for"));
         assert!(skill_referee_md().contains("referee fidelity"));
     }
 }
