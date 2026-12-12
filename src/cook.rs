@@ -1497,11 +1497,21 @@ pub async fn run_cook_with_hooks(
     let wt_dir_str = wt_dir
         .to_str()
         .ok_or_else(|| anyhow!("worktree path is not valid UTF-8: {}", wt_dir.display()))?;
-    run_git(
-        ws_root,
-        &["worktree", "add", "-b", &branch, wt_dir_str, "HEAD"],
-    )
-    .await?;
+    // Serialize `git worktree add` across concurrent Cook workers: git scans `.git/worktrees/*/commondir`
+    // and fails with `failed to read .../commondir` if two workers create worktree dirs simultaneously.
+    {
+        static WORKTREE_ADD_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _wt_guard = WORKTREE_ADD_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        run_git(
+            ws_root,
+            &["worktree", "add", "-b", &branch, wt_dir_str, "HEAD"],
+        )
+        .await?;
+    }
 
     emit(
         &log_tx,
