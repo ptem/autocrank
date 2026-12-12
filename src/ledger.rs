@@ -114,91 +114,10 @@ pub fn ledger_runs_dir(ws_root: &Path) -> PathBuf {
     ws_root.join(".ledger").join("runs")
 }
 
-/// Pure-Rust resolution of a repository's per-worktree git directory (`.git/` or a linked
-/// worktree's `.git` `gitdir:` file), without spawning a `git` subprocess.
-pub(crate) fn resolve_git_dir_sync(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git);
-    }
-    if dot_git.is_file() {
-        let raw = fs::read_to_string(&dot_git).ok()?;
-        let line = raw
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("gitdir:"))?
-            .trim();
-        if line.is_empty() {
-            return None;
-        }
-        let p = PathBuf::from(line);
-        return Some(if p.is_absolute() { p } else { root.join(p) });
-    }
-    None
-}
-
-fn resolve_git_info_exclude(ws_root: &Path) -> Option<PathBuf> {
-    if let Some(git_dir) = resolve_git_dir_sync(ws_root) {
-        let commondir_file = git_dir.join("commondir");
-        if commondir_file.is_file()
-            && let Ok(raw) = fs::read_to_string(&commondir_file)
-        {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                let common = if p.is_absolute() { p } else { git_dir.join(p) };
-                return Some(common.join("info").join("exclude"));
-            }
-        }
-        return Some(git_dir.join("info").join("exclude"));
-    }
-    if let Ok(out) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(ws_root)
-        .args(["rev-parse", "--git-path", "info/exclude"])
-        .output()
-        && out.status.success()
-    {
-        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !raw.is_empty() {
-            let p = PathBuf::from(&raw);
-            return Some(if p.is_absolute() { p } else { ws_root.join(p) });
-        }
-    }
-    None
-}
-
-/// Append `pattern` to the repository's local `info/exclude` file (supporting linked worktrees
-/// and concurrent in-process writers via an append-only mutex-serialized write instead of `O_TRUNC`).
-pub(crate) fn ensure_git_info_exclude_entry(ws_root: &Path, pattern: &str) {
-    use std::io::Write;
-    static EXCLUDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Some(exclude) = resolve_git_info_exclude(ws_root) else {
-        return;
-    };
-    let _guard = EXCLUDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = exclude.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let existing = fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == pattern) {
-        return;
-    }
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&exclude)
-    {
-        if !existing.is_empty() && !existing.ends_with('\n') {
-            let _ = f.write_all(b"\n");
-        }
-        let _ = writeln!(f, "{pattern}");
-    }
-}
-
 /// Ensures `.ledger/` is listed in the repo's local git `info/exclude` (including linked worktrees
 /// and workspace subdirectories) so `.ledger/runs/*.json` never pollutes `git status`.
 pub fn ensure_ledger_git_exclude(ws_root: &Path) {
-    ensure_git_info_exclude_entry(ws_root, ".ledger/");
+    crate::git::ensure_git_info_exclude_entry(ws_root, ".ledger/");
 }
 
 pub fn write_run_ledger_entry(ws_root: &Path, entry: &RunLedgerEntry) -> Result<PathBuf> {

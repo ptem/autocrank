@@ -4,6 +4,7 @@ mod cook;
 mod digest;
 mod drivers;
 mod export;
+mod git;
 mod graph;
 mod harness;
 mod lean;
@@ -417,16 +418,48 @@ enum Commands {
     /// Sync local math workspace changes with `origin` (auto-merges `.evidence/` & TOML registries)
     Sync {
         /// Show current Git/sync status, dirty workspace files, and any active conflicts (offline)
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "abort",
+                "resolve",
+                "keep",
+                "allow_broken_lock",
+                "pull_only",
+                "no_pull_main",
+                "no_fetch_sources",
+            ]
+        )]
         status: bool,
         /// Abort an in-progress conflicted sync and restore pre-sync local edits
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "status",
+                "resolve",
+                "keep",
+                "allow_broken_lock",
+                "pull_only",
+                "no_pull_main",
+                "no_fetch_sources",
+            ]
+        )]
         abort: bool,
         /// Resolve a conflicted file path using `--keep mine|theirs`
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "status",
+                "abort",
+                "allow_broken_lock",
+                "pull_only",
+                "no_pull_main",
+                "no_fetch_sources",
+            ]
+        )]
         resolve: Option<String>,
         /// Side to keep when passing `--resolve <path>` (`mine` or `theirs`)
-        #[arg(long)]
+        #[arg(long, requires = "resolve")]
         keep: Option<String>,
         /// Allow syncing despite locally broken statement locks (annotated in the commit message)
         #[arg(long)]
@@ -578,7 +611,7 @@ enum SourceAction {
         #[arg(long)]
         ocr: bool,
         /// Inline excerpt statement body (mutually exclusive with --stdin)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "stdin")]
         body: Option<String>,
         /// Read excerpt statement body from stdin
         #[arg(long)]
@@ -593,6 +626,7 @@ enum SourceAction {
     /// Mark one excerpt (or `--all` draft excerpts on a source) as human-verified against the source PDF
     VerifyExcerpt {
         source: String,
+        #[arg(conflicts_with = "all")]
         excerpt: Option<String>,
         /// Verify every unverified (`draft`/`ocr_unverified`) excerpt under this source after confirmation
         #[arg(long)]
@@ -753,6 +787,7 @@ enum ConventionAction {
     /// List conventions (for a thread, merged with workspace-root shared conventions; or `--shared` only)
     List {
         /// Thread slug (omit or pass `--shared` to list workspace-root `conventions.toml`)
+        #[arg(conflicts_with = "shared")]
         thread: Option<String>,
         /// List only workspace-root shared `conventions.toml`
         #[arg(long)]
@@ -1032,6 +1067,40 @@ fn resolve_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
         Some(p) => Ok(p),
         None => Workspace::find_root(&std::env::current_dir()?),
     }
+}
+
+fn validate_thread_filter(ws: &Workspace, thread: Option<&str>) -> Result<()> {
+    if let Some(tf) = thread
+        && !ws.threads.contains_key(tf)
+    {
+        bail!("unknown thread `{tf}`");
+    }
+    Ok(())
+}
+
+fn apply_source_metadata_overrides(
+    root: &std::path::Path,
+    slug: &str,
+    url: Option<&str>,
+    identifier: Option<&str>,
+    note: Option<&str>,
+) -> Result<Option<crate::model::LibrarySource>> {
+    if url.is_none() && identifier.is_none() && note.is_none() {
+        return Ok(None);
+    }
+    let (updated, _) = edit_library_source(
+        root,
+        slug,
+        &EditSourceOpts {
+            citation: None,
+            kind: None,
+            doi: None,
+            url,
+            identifier,
+            ref_note: note,
+        },
+    )?;
+    Ok(Some(updated))
 }
 
 #[tokio::main]
@@ -1430,12 +1499,15 @@ async fn main() -> Result<()> {
                 total_errors += 1;
             }
             let ws = Workspace::load(&root)?;
+            validate_thread_filter(&ws, thread.as_deref())?;
             let ws_eval = evaluate_workspace(&ws);
-            if thread.is_none() {
-                for d in &ws.parse_errors {
-                    eprintln!("[ERROR] {d}");
-                    total_errors += 1;
-                }
+            let check_diags: &[String] = match thread.as_deref() {
+                Some(tf) => &ws_eval.threads[tf].diagnostics,
+                None => &ws_eval.diagnostics,
+            };
+            for d in check_diags {
+                eprintln!("[ERROR] {d}");
+                total_errors += 1;
             }
             let mut katex_warnings: Vec<String> = Vec::new();
             let mut stale_warnings: Vec<String> = Vec::new();
@@ -1453,15 +1525,7 @@ async fn main() -> Result<()> {
                     continue;
                 }
                 let eval = &ws_eval.threads[slug];
-                for d in &eval.diagnostics {
-                    eprintln!("[ERROR] {d}");
-                    total_errors += 1;
-                }
                 for (cid, st) in &eval.states {
-                    if st.state == EpistemicState::Cycle {
-                        eprintln!("[ERROR] {slug}/{cid}: dependency cycle");
-                        total_errors += 1;
-                    }
                     let is_active = td
                         .claims
                         .get(cid)
@@ -1492,7 +1556,11 @@ async fn main() -> Result<()> {
                     }
                 }
                 for note in &td.notes {
-                    if !note.is_tex && note.slug.to_ascii_lowercase().ends_with(".md") {
+                    if !note.is_manuscript()
+                        && std::path::Path::new(&note.slug)
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                    {
                         for w in crate::markdown::lint_katex_markdown(&note.raw_text) {
                             katex_warnings.push(format!(
                                 "threads/{slug}/notes/{}:L{}: [{}] {}",
@@ -1503,7 +1571,14 @@ async fn main() -> Result<()> {
                 }
             }
 
-            let lean_advisories = crate::lean::collect_workspace_lean_advisories(&ws);
+            let lean_advisories: Vec<_> = crate::lean::collect_workspace_lean_advisories(&ws)
+                .into_iter()
+                .filter(|adv| {
+                    thread
+                        .as_deref()
+                        .is_none_or(|tf| adv.card.starts_with(&format!("{tf}/")))
+                })
+                .collect();
             for w in &katex_warnings {
                 eprintln!("[WARN] {w}");
             }
@@ -1536,6 +1611,7 @@ async fn main() -> Result<()> {
         Commands::Status { thread, json } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
+            validate_thread_filter(&ws, thread.as_deref())?;
             let ws_eval = evaluate_workspace(&ws);
             if json {
                 let mut out = serde_json::Map::new();
@@ -1754,6 +1830,15 @@ async fn main() -> Result<()> {
                 }
                 let raw_notes = match notes {
                     Some(n) => n,
+                    None if std::io::stdin().is_terminal() => {
+                        if verdict.is_some() {
+                            String::new()
+                        } else {
+                            bail!(
+                                "no referee output on stdin (interactive terminal); pipe a fenced `autocrank-verdict` block on stdin or pass `--verdict <PASS|GAP|FAIL|ABSTAIN> --notes \"...\"`"
+                            );
+                        }
+                    }
                     None => {
                         let mut buf = String::new();
                         std::io::stdin().read_to_string(&mut buf)?;
@@ -2631,6 +2716,7 @@ async fn main() -> Result<()> {
         Commands::Digest { thread } => {
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
+            validate_thread_filter(&ws, thread.as_deref())?;
             print!("{}", render_digest(&ws, thread.as_deref()));
         }
         Commands::Cook {
@@ -2901,19 +2987,13 @@ async fn main() -> Result<()> {
                             unrefereed,
                         )
                         .await?;
-                        if url.is_some() || identifier.is_some() || note.is_some() {
-                            let (updated, _) = edit_library_source(
-                                &root,
-                                &slug,
-                                &EditSourceOpts {
-                                    citation: None,
-                                    kind: None,
-                                    doi: None,
-                                    url: url.as_deref(),
-                                    identifier: identifier.as_deref(),
-                                    ref_note: note.as_deref(),
-                                },
-                            )?;
+                        if let Some(updated) = apply_source_metadata_overrides(
+                            &root,
+                            &slug,
+                            url.as_deref(),
+                            identifier.as_deref(),
+                            note.as_deref(),
+                        )? {
                             entry = updated;
                         }
                         if let Some(ref tr) = transcript {
@@ -2991,6 +3071,14 @@ async fn main() -> Result<()> {
                                 .is_some_and(|e| e.eq_ignore_ascii_case("bib"))
                             {
                                 let raw_bib = std::fs::read_to_string(&local_path)?;
+                                if transcript.is_some()
+                                    && crate::bibtex::parse_bibtex(&raw_bib)
+                                        .is_ok_and(|entries| entries.len() > 1)
+                                {
+                                    bail!(
+                                        "`--transcript` can only be used with a single-entry `.bib` file (attach transcripts individually via `autocrank source attach-transcript <id> <file>`)"
+                                    );
+                                }
                                 let rep = import_bibtex_str(
                                     &root,
                                     &raw_bib,
@@ -3059,6 +3147,15 @@ async fn main() -> Result<()> {
                                     crate::library::save_library_index(&root, &idx)?;
                                 }
                             }
+                            if let Some(updated) = apply_source_metadata_overrides(
+                                &root,
+                                &slug,
+                                url.as_deref(),
+                                identifier.as_deref(),
+                                note.as_deref(),
+                            )? {
+                                entry = updated;
+                            }
                             if let Some(ref tr) = transcript {
                                 attach_transcript(&root, &slug, tr)?;
                             }
@@ -3068,13 +3165,22 @@ async fn main() -> Result<()> {
                                 entry.citation
                             );
                         } else if let Some(tag) = parse_stacks_tag(&target) {
-                            let out = add_grouped_reference_excerpt(
+                            let mut out = add_grouped_reference_excerpt(
                                 &root,
                                 &GroupedRefTarget::Stacks { tag: tag.clone() },
                                 id.as_deref(),
                                 title.as_deref(),
                                 citation.as_deref(),
                             )?;
+                            if let Some(updated) = apply_source_metadata_overrides(
+                                &root,
+                                &out.source_id,
+                                url.as_deref(),
+                                identifier.as_deref(),
+                                note.as_deref(),
+                            )? {
+                                out.source = updated;
+                            }
                             if let Some(ex) = out.excerpt_slug {
                                 let verb = if out.reused_excerpt {
                                     "Reused"
@@ -3094,13 +3200,22 @@ async fn main() -> Result<()> {
                                 );
                             }
                         } else if let Some(tag) = parse_kerodon_tag(&target) {
-                            let out = add_grouped_reference_excerpt(
+                            let mut out = add_grouped_reference_excerpt(
                                 &root,
                                 &GroupedRefTarget::Kerodon { tag: tag.clone() },
                                 id.as_deref(),
                                 title.as_deref(),
                                 citation.as_deref(),
                             )?;
+                            if let Some(updated) = apply_source_metadata_overrides(
+                                &root,
+                                &out.source_id,
+                                url.as_deref(),
+                                identifier.as_deref(),
+                                note.as_deref(),
+                            )? {
+                                out.source = updated;
+                            }
                             if let Some(ex) = out.excerpt_slug {
                                 let verb = if out.reused_excerpt {
                                     "Reused"
@@ -3120,7 +3235,7 @@ async fn main() -> Result<()> {
                                 );
                             }
                         } else if let Some((module, decl)) = parse_mathlib_ref(&target) {
-                            let out = add_grouped_reference_excerpt(
+                            let mut out = add_grouped_reference_excerpt(
                                 &root,
                                 &GroupedRefTarget::Mathlib {
                                     module,
@@ -3130,6 +3245,15 @@ async fn main() -> Result<()> {
                                 title.as_deref(),
                                 citation.as_deref(),
                             )?;
+                            if let Some(updated) = apply_source_metadata_overrides(
+                                &root,
+                                &out.source_id,
+                                url.as_deref(),
+                                identifier.as_deref(),
+                                note.as_deref(),
+                            )? {
+                                out.source = updated;
+                            }
                             if let Some(ex) = out.excerpt_slug {
                                 let verb = if out.reused_excerpt {
                                     "Reused"
@@ -3149,7 +3273,7 @@ async fn main() -> Result<()> {
                                 );
                             }
                         } else if normalize_doi(&target).is_some() {
-                            let (slug, entry) = add_doi_source(
+                            let (slug, mut entry) = add_doi_source(
                                 &root,
                                 &target,
                                 id.as_deref(),
@@ -3158,6 +3282,15 @@ async fn main() -> Result<()> {
                                 unrefereed,
                             )
                             .await?;
+                            if let Some(updated) = apply_source_metadata_overrides(
+                                &root,
+                                &slug,
+                                url.as_deref(),
+                                identifier.as_deref(),
+                                note.as_deref(),
+                            )? {
+                                entry = updated;
+                            }
                             if let Some(ref tr) = transcript {
                                 attach_transcript(&root, &slug, tr)?;
                             }
@@ -3409,6 +3542,12 @@ async fn main() -> Result<()> {
                 limit,
             } => {
                 let root = resolve_root(cli.root)?;
+                if let Some(ref sf) = source {
+                    let lib = load_library(&root);
+                    if !lib.index.sources.contains_key(sf) {
+                        bail!("unknown source `{sf}`");
+                    }
+                }
                 let report = search_library_detailed(&root, &query, source.as_deref(), limit);
                 if report.total_matches == 0 {
                     println!("No matches for `{query}`.");
@@ -3507,6 +3646,9 @@ async fn main() -> Result<()> {
                     "Done ({fetched} source(s) fetched/attached, {failed} download failure(s), {} local PDF(s) still missing).",
                     still_missing.len()
                 );
+                if failed > 0 {
+                    bail!("{failed} source download(s) failed");
+                }
             }
             SourceAction::Attach {
                 id,
@@ -4514,7 +4656,6 @@ mod doctor_tests {
                 "--keep",
                 "mine",
             ],
-            &["autocrank", "sync", "--status", "--abort"],
             &["autocrank", "cook", "--thread", "main"],
             &["autocrank", "cook", "--for", "main/c1"],
             &["autocrank", "cook", "merge", "cook/main/20261211"],
@@ -4630,6 +4771,93 @@ mod doctor_tests {
             enforce_cook_worker_command_policy(&cli.command).unwrap_or_else(|e| {
                 panic!("expected cook worker policy to allow {argv:?}, got: {e}")
             });
+        }
+    }
+
+    #[test]
+    fn clap_debug_assert_and_flag_conflicts_and_empty_macro_validation() {
+        use super::{Cli, VerificationMode, add_shared_convention};
+        use crate::workspace::init_workspace;
+        use clap::{CommandFactory, Parser};
+        Cli::command().debug_assert();
+
+        // Conflicting / missing-dependency flag combinations must fail at Clap parse time.
+        let bad_argvs: &[&[&str]] = &[
+            &["autocrank", "sync", "--keep", "mine"],
+            &["autocrank", "sync", "--status", "--abort"],
+            &["autocrank", "sync", "--status", "--pull-only"],
+            &["autocrank", "sync", "--abort", "--pull-only"],
+            &["autocrank", "sync", "--resolve", "a.md", "--pull-only"],
+            &["autocrank", "sync", "--resolve", "a.md", "--status"],
+            &[
+                "autocrank",
+                "source",
+                "add-excerpt",
+                "src",
+                "Thm 1",
+                "--body",
+                "stmt",
+                "--stdin",
+            ],
+            &[
+                "autocrank",
+                "source",
+                "verify-excerpt",
+                "src",
+                "ex1",
+                "--all",
+            ],
+            &["autocrank", "convention", "list", "main", "--shared"],
+        ];
+        for argv in bad_argvs {
+            assert!(
+                Cli::try_parse_from(*argv).is_err(),
+                "Clap must reject conflicting/incomplete flags {argv:?}"
+            );
+        }
+
+        // Valid counterparts continue to parse cleanly.
+        let ok_argvs: &[&[&str]] = &[
+            &["autocrank", "sync", "--resolve", "a.md", "--keep", "mine"],
+            &["autocrank", "sync", "--status"],
+            &["autocrank", "sync", "--abort"],
+            &["autocrank", "sync", "--pull-only", "--no-pull-main"],
+            &[
+                "autocrank",
+                "source",
+                "add-excerpt",
+                "src",
+                "Thm 1",
+                "--body",
+                "stmt",
+            ],
+            &["autocrank", "source", "verify-excerpt", "src", "--all"],
+            &["autocrank", "convention", "list", "--shared"],
+            &["autocrank", "convention", "list", "main"],
+        ];
+        for argv in ok_argvs {
+            Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("expected Clap to accept {argv:?}: {e}"));
+        }
+
+        // Empty KaTeX macro key or expansion is rejected by workspace helper (CLI + web).
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace(dir.path(), "macro-test", "t1", VerificationMode::Informal).unwrap();
+        for (k, v) in [("", ""), ("\\foo", ""), ("", "\\bar"), ("   ", "  ")] {
+            let err = add_shared_convention(
+                dir.path(),
+                "bad",
+                "$X$",
+                "bad macro",
+                Some((k.into(), v.into())),
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("non-empty"),
+                "expected non-empty macro error for ({k:?}, {v:?}), got: {err}"
+            );
         }
     }
 }

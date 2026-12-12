@@ -2920,3 +2920,155 @@ fn e2e_next_for_cone_priority_and_source_edit_cli() {
     assert!(idx_raw.contains("identifier = \"MR0068874\""));
     assert!(idx_raw.contains("ref_note = \"Custom offline note\""));
 }
+
+#[test]
+fn e2e_cli_unknown_filters_dedup_check_errors_bib_transcript_and_fetch_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    let init = Command::new(bin_path())
+        .args([
+            "init",
+            "--name",
+            "cli-check",
+            "--thread",
+            "t1",
+            "--mode",
+            "informal",
+            "--no-nix",
+            "--no-git",
+        ])
+        .arg(root)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init failed:\n{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(
+        run_ac(root, &["new-thread", "Thread Two", "--slug", "t2"])
+            .status
+            .success()
+    );
+
+    // 1. Unknown `--thread` on check/status/digest and unknown `--source` on `source search` exit non-zero.
+    for argv in [
+        &["check", "--thread", "nonexistent"][..],
+        &["status", "--thread", "nonexistent"][..],
+        &["digest", "--thread", "nonexistent"][..],
+    ] {
+        let out = run_ac(root, argv);
+        assert!(
+            !out.status.success(),
+            "{argv:?} must fail on unknown thread"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unknown thread `nonexistent`"),
+            "expected unknown thread message for {argv:?}, got: {stderr}"
+        );
+    }
+    let bad_src_search = run_ac(
+        root,
+        &["source", "search", "foo", "--source", "nonexistent"],
+    );
+    assert!(!bad_src_search.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_src_search.stderr).contains("unknown source `nonexistent`")
+    );
+
+    // 2. Multi-thread workspace with 1 broken root `conventions.toml` reports 1 error (not N+1).
+    fs::write(root.join("conventions.toml"), "[symbols\nBROKEN = = =\n").unwrap();
+    let chk_global = run_ac(root, &["check"]);
+    assert!(!chk_global.status.success());
+    let stderr_global = String::from_utf8_lossy(&chk_global.stderr);
+    assert!(
+        stderr_global.contains("check failed with 1 structural error(s)"),
+        "global parse error must not multiply per thread, got:\n{stderr_global}"
+    );
+    fs::remove_file(root.join("conventions.toml")).unwrap();
+
+    // 3. 2-card dependency cycle reports each cyclic card once (not double-counted).
+    fs::write(
+        root.join("threads/t1/cards/a.md"),
+        "+++\ntitle = \"A\"\ndeps = [\"b\"]\n+++\n\n## Statement\nA.\n\n## Proof\nBy B.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/cards/b.md"),
+        "+++\ntitle = \"B\"\ndeps = [\"a\"]\n+++\n\n## Statement\nB.\n\n## Proof\nBy A.\n",
+    )
+    .unwrap();
+    let chk_cyc = run_ac(root, &["check"]);
+    assert!(!chk_cyc.status.success());
+    let stderr_cyc = String::from_utf8_lossy(&chk_cyc.stderr);
+    assert!(
+        stderr_cyc.contains("check failed with 2 structural error(s)"),
+        "2-card cycle must report 2 errors (not 4), got:\n{stderr_cyc}"
+    );
+    fs::remove_file(root.join("threads/t1/cards/a.md")).unwrap();
+    fs::remove_file(root.join("threads/t1/cards/b.md")).unwrap();
+
+    // 4. Multi-entry `.bib` with `--transcript` fails before importing.
+    let bib = root.join("multi.bib");
+    let tr = root.join("tr.md");
+    fs::write(
+        &bib,
+        "@article{a1, author={A}, title={One}, year={2020}}\n@article{a2, author={B}, title={Two}, year={2021}}\n",
+    )
+    .unwrap();
+    fs::write(&tr, "# Transcript\n").unwrap();
+    let bib_out = run_ac(
+        root,
+        &[
+            "source",
+            "add",
+            bib.to_str().unwrap(),
+            "--transcript",
+            tr.to_str().unwrap(),
+        ],
+    );
+    assert!(!bib_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bib_out.stderr).contains("single-entry `.bib`"),
+        "got: {}",
+        String::from_utf8_lossy(&bib_out.stderr)
+    );
+    assert!(
+        !root.join("library/index.toml").exists()
+            || !fs::read_to_string(root.join("library/index.toml"))
+                .unwrap()
+                .contains("a1"),
+        "multi-entry .bib rejection must not import partial entries"
+    );
+
+    // 5. `source fetch` exits non-zero when a remote PDF download fails (blocked loopback URL, offline).
+    fs::create_dir_all(root.join("library")).unwrap();
+    fs::write(
+        root.join("library/index.toml"),
+        "[sources.bad-dl]\ncitation = \"Bad DL\"\nprovenance = \"local_pdf\"\nkind = \"pdf\"\npdf_url = \"https://127.0.0.1:1/paper.pdf\"\npdf_blob = \"blobs/bad-dl.pdf\"\n",
+    )
+    .unwrap();
+    let fetch_out = run_ac(root, &["source", "fetch"]);
+    assert!(
+        !fetch_out.status.success(),
+        "source fetch must exit non-zero on download failure"
+    );
+    assert!(
+        String::from_utf8_lossy(&fetch_out.stderr).contains("1 source download(s) failed"),
+        "got: {}",
+        String::from_utf8_lossy(&fetch_out.stderr)
+    );
+
+    // 6. 0-thread workspace with broken `library/index.toml` fails `autocrank check`.
+    fs::remove_dir_all(root.join("threads/t1")).unwrap();
+    fs::remove_dir_all(root.join("threads/t2")).unwrap();
+    fs::write(root.join("library/index.toml"), "[sources\nBROKEN = = =\n").unwrap();
+    let chk_zero = run_ac(root, &["check"]);
+    assert!(
+        !chk_zero.status.success(),
+        "0-thread workspace with broken library/index.toml must fail check"
+    );
+}

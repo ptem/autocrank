@@ -59,7 +59,7 @@ impl ManuscriptPrecheckReport {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManuscriptVerifyReceipt {
     pub rel_path: String,
     pub file_hash: String,

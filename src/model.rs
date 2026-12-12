@@ -930,6 +930,18 @@ pub struct NoteDoc {
     pub is_tex: bool,
 }
 
+impl NoteDoc {
+    pub fn is_typ(&self) -> bool {
+        std::path::Path::new(&self.slug)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
+    }
+
+    pub fn is_manuscript(&self) -> bool {
+        self.is_tex || self.is_typ()
+    }
+}
+
 // ---------- CLI-owned evidence records in `.evidence/<thread>/<claim>.json` ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

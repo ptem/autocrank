@@ -1487,7 +1487,7 @@ async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workb
     assert!(!healthy_html.contains("/t/t1/routes"));
     assert!(healthy_html.contains("Cook"));
     assert!(healthy_html.contains("Select thread"));
-    assert!(healthy_html.contains("if (false && typeof fetch"));
+    assert!(!healthy_html.contains("/api/version"));
 
     // Simulate MERGE_HEAD with corrupted thread.toml (would otherwise HTTP 500 `load_ws`).
     fs::create_dir_all(dir.path().join(".git")).unwrap();
@@ -1600,7 +1600,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
                 .to_vec(),
         )
         .unwrap();
-        assert!(html.contains("if (false && typeof fetch"));
+        assert!(!html.contains("/api/version"));
     }
 
     // 2. Save repo-scoped local overrides -> writes gitignored .autocrank/local.toml and reflects on workbench HTML
@@ -5205,6 +5205,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
     let out1 = tempdir().unwrap();
     let rep1 = crate::export::export_static_site(root, out1.path(), false).unwrap();
     assert!(rep1.pages > 0);
+    crate::export::assert_static_export_valid(out1.path());
 
     // Add a card with a dangling audited_excerpt -> must render plain code (no broken <a>) so export passes
     create_card(root, "t1", "dangling-ae", "Dangling Audit", CardKind::Claim).unwrap();
@@ -5217,6 +5218,7 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
     let out2 = tempdir().unwrap();
     let rep2 = crate::export::export_static_site(root, out2.path(), false).unwrap();
     assert!(rep2.pages > 0);
+    crate::export::assert_static_export_valid(out2.path());
 }
 
 #[tokio::test]
@@ -5398,6 +5400,7 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
     let out_dir = tempdir().unwrap();
     let stats = crate::export::export_static_site(root, out_dir.path(), false).unwrap();
     assert!(stats.pages > 0);
+    crate::export::assert_static_export_valid(out_dir.path());
     let exported_card =
         std::fs::read_to_string(out_dir.path().join("t/t1/c/c1/index.html")).unwrap();
     assert!(!exported_card.contains("/fidelity-prompt"));
@@ -9160,5 +9163,73 @@ async fn verify_enforces_override_notes_on_gap_modified_checks_formal_and_blocks
             .iter()
             .any(|w| w.contains("formal thread missing passing formal_proof check")),
         "expected missing formal warning: {warns:?}"
+    );
+}
+
+#[tokio::test]
+async fn typst_notes_render_and_left_rail_percent_encodes_special_filenames() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "typst-demo", "t1", VerificationMode::Informal).unwrap();
+    let (typ_name, typ_path) = crate::workspace::create_note(root, "t1", "paper.typ").unwrap();
+    assert_eq!(typ_name, "paper.typ");
+    assert!(typ_path.is_file());
+    std::fs::write(
+        root.join("threads/t1/notes/a+b#1.md"),
+        "# Special\n\nBody.\n",
+    )
+    .unwrap();
+
+    // Typst `#` code lines must not leak into Markdown context headings or open questions.
+    std::fs::write(&typ_path, "= Main Paper\n#let x = 1\n// [? ignore]\n").unwrap();
+    let ws = Workspace::load(root).unwrap();
+    assert!(
+        ws.threads["t1"]
+            .notes
+            .iter()
+            .any(|n| n.slug == "paper.typ" && n.is_typ())
+    );
+    let ctx = crate::workspace::render_thread_context(&ws, "t1", None).unwrap();
+    assert!(!ctx.contains("#let x = 1"));
+
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "test-csrf".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(st);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/notes?file=paper.typ")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html.contains("Compile Typst"),
+        "missing Compile Typst button"
+    );
+    assert!(html.contains("Save .typ"), "missing Save .typ button");
+    assert!(
+        !html.contains(r#"data-mode-btn="split""#),
+        "Typst manuscript must not render Markdown split toggle"
+    );
+    assert!(
+        html.contains("/t/t1/notes?file=a%2Bb%231.md"),
+        "left rail must percent-encode `+` and `#` in note query links"
     );
 }

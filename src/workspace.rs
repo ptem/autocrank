@@ -609,7 +609,10 @@ impl Workspace {
                     continue;
                 }
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                if ext != "md" && ext != "tex" {
+                if !ext.eq_ignore_ascii_case("md")
+                    && !ext.eq_ignore_ascii_case("tex")
+                    && !ext.eq_ignore_ascii_case("typ")
+                {
                     continue;
                 }
                 let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
@@ -619,7 +622,7 @@ impl Workspace {
                 notes.push(NoteDoc {
                     slug: fname,
                     raw_text,
-                    is_tex: ext == "tex",
+                    is_tex: ext.eq_ignore_ascii_case("tex"),
                 });
             }
         }
@@ -1704,7 +1707,7 @@ pub fn create_card_with_seed(
     Ok((slug, path))
 }
 
-/// Create a new markdown or LaTeX note in `threads/<thread>/notes/` from a name.
+/// Create a new Markdown, LaTeX, or Typst note in `threads/<thread>/notes/` from a name.
 pub fn create_note(root: &Path, thread: &str, name: &str) -> Result<(String, PathBuf)> {
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
@@ -1712,27 +1715,39 @@ pub fn create_note(root: &Path, thread: &str, name: &str) -> Result<(String, Pat
     let notes_dir = root.join("threads").join(thread).join("notes");
     fs::create_dir_all(&notes_dir)?;
     let trimmed = name.trim();
-    let (base, ext) = if let Some(b) = trimmed.strip_suffix(".tex") {
-        (b, ".tex")
-    } else if let Some(b) = trimmed.strip_suffix(".md") {
-        (b, ".md")
+    let trimmed_path = Path::new(trimmed);
+    let (base, ext) = if trimmed_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
+    {
+        (&trimmed[..trimmed.len() - 4], ".tex")
+    } else if trimmed_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
+    {
+        (&trimmed[..trimmed.len() - 4], ".typ")
+    } else if trimmed_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
+        (&trimmed[..trimmed.len() - 3], ".md")
     } else {
         (trimmed, ".md")
     };
     let slug = unique_slug_in(&notes_dir, &slugify(base), ext);
     let fname = format!("{slug}{ext}");
     let path = notes_dir.join(&fname);
-    let content = if ext == ".tex" {
-        format!(
+    let content = match ext {
+        ".tex" => format!(
             "\\documentclass[11pt]{{article}}\n\
              \\usepackage{{amsmath,amssymb,amsthm}}\n\
              \\title{{{trimmed}}}\n\
              \\begin{{document}}\n\
              \\maketitle\n\n\
              \\end{{document}}\n"
-        )
-    } else {
-        format!("# {trimmed}\n\n")
+        ),
+        ".typ" => format!("= {trimmed}\n\n"),
+        _ => format!("# {trimmed}\n\n"),
     };
     fs::write(&path, content)?;
     Ok((fname, path))
@@ -1969,6 +1984,17 @@ fn upsert_convention_file(
     } else {
         ConventionsFile::default()
     };
+    let clean_macro = match katex_macro {
+        Some((k, v)) => {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.is_empty() || vt.is_empty() {
+                bail!("invalid KaTeX macro: both macro name and expansion must be non-empty");
+            }
+            Some((kt.to_string(), vt.to_string()))
+        }
+        None => None,
+    };
     let clean_source = source_notation
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -1977,7 +2003,7 @@ fn upsert_convention_file(
         Convention {
             symbol: symbol.trim().to_string(),
             definition: definition.trim().to_string(),
-            katex_macro,
+            katex_macro: clean_macro,
             source_notation: clean_source,
         },
     );
@@ -2127,9 +2153,7 @@ pub fn normalize_repo_rel_path(ws_root: &Path, base_dir: &Path, rel: &str) -> Op
 }
 
 fn git_rev_parse_head(root: &Path) -> Option<String> {
-    if !root.join(".git").exists() {
-        return None;
-    }
+    crate::git::resolve_git_dirs(root)?;
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -4096,7 +4120,7 @@ pub fn render_thread_context(
     expand_excerpt_contexts(&mut cited_excerpts);
 
     for n in &td.notes {
-        if n.is_tex {
+        if n.is_manuscript() {
             continue;
         }
         for q in extract_open_questions_from_markdown(&n.raw_text) {
@@ -4267,7 +4291,7 @@ pub fn render_thread_context(
     if !td.notes.is_empty() {
         out.push_str("\n## Notes & Scratch\n");
         for n in &td.notes {
-            if n.is_tex {
+            if n.is_manuscript() {
                 out.push_str(&format!("- `notes/{}`\n", n.slug));
                 continue;
             }

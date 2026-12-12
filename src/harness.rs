@@ -1230,7 +1230,7 @@ fn is_checked_workspace_path(rel: &Path) -> bool {
 }
 
 fn is_in_git_merge(ws_root: &Path) -> bool {
-    crate::ledger::resolve_git_dir_sync(ws_root).is_some_and(|g| g.join("MERGE_HEAD").is_file())
+    crate::git::is_git_merge_in_progress(ws_root)
 }
 
 fn collect_check_errors(ws_root: &Path, edited_rel: &Path) -> Vec<String> {

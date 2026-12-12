@@ -119,7 +119,19 @@ pub fn render_notes_workbench(
 
     let (title_str, center_main) = if let Some(note) = active_note {
         let f_esc = escape_html(&note.slug);
-        if note.is_tex {
+        if note.is_manuscript() {
+            let is_typ = note.is_typ();
+            let compile_label = if is_typ {
+                "Compile Typst"
+            } else {
+                "Compile TeX"
+            };
+            let save_label = if is_typ { "Save .typ" } else { "Save .tex" };
+            let iframe_title = if is_typ {
+                "Typst PDF preview"
+            } else {
+                "LaTeX PDF preview"
+            };
             let pdf_rel = format!(
                 "notes/{}",
                 std::path::Path::new(&note.slug)
@@ -135,7 +147,7 @@ pub fn render_notes_workbench(
                     .unwrap_or_default();
                 let vals_esc = escape_html(&vals_json);
                 format!(
-                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#note-pdf-msg">Compile TeX</button>"##
+                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#note-pdf-msg">{compile_label}</button>"##
                 )
             };
             let editor_col = if mode.is_read_only() {
@@ -150,7 +162,7 @@ pub fn render_notes_workbench(
   <input type="hidden" name="file" value="{f_esc}" />
   <div class="col-bar">
     <span><code>notes/{f_esc}</code></span>
-    <div style="display:flex;gap:6px">{compile_btn}<button type="submit" class="primary">Save .tex</button></div>
+    <div style="display:flex;gap:6px">{compile_btn}<button type="submit" class="primary">{save_label}</button></div>
   </div>
   <textarea name="raw_text" class="code-ed" spellcheck="false">{raw}</textarea>
 </form>"#,
@@ -161,14 +173,14 @@ pub fn render_notes_workbench(
             let pdf_exists = td.dir.join(&pdf_rel).is_file();
             let pdf_view = if pdf_exists {
                 format!(
-                    r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/t/{slug}/pdf/{pdf_esc}#navpanes=0&amp;pagemode=none" title="LaTeX PDF preview"></iframe>"#
+                    r#"<iframe class="pdf-frame" style="flex:1;height:100%" src="/t/{slug}/pdf/{pdf_esc}#navpanes=0&amp;pagemode=none" title="{iframe_title}"></iframe>"#
                 )
             } else {
                 format!(
                     r#"<div style="flex:1;display:flex;align-items:center;justify-content:center;padding:32px;background:var(--bg)">
   <div style="max-width:420px;text-align:center">
     <div style="font-weight:600;margin-bottom:6px">No compiled PDF yet</div>
-    <div class="small muted">Click <strong>Compile TeX</strong> to build <code>{pdf_esc}</code> (requires <code>pdflatex</code> or <code>typst</code> in PATH, e.g. inside <code>nix develop</code>).</div>
+    <div class="small muted">Click <strong>{compile_label}</strong> to build <code>{pdf_esc}</code> (requires <code>pdflatex</code> or <code>typst</code> in PATH, e.g. inside <code>nix develop</code>).</div>
   </div>
 </div>"#
                 )
@@ -222,12 +234,7 @@ pub fn render_notes_workbench(
         )
     };
 
-    let manuscript_block = if let Some(note) = active_note.filter(|n| {
-        n.is_tex
-            || std::path::Path::new(&n.slug)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("typ"))
-    }) {
+    let manuscript_block = if let Some(note) = active_note.filter(|n| n.is_manuscript()) {
         let rel_path = format!("notes/{}", note.slug);
         let cur_hash = sha256_file(&td.dir.join(&rel_path));
         let pre = run_manuscript_prechecks_in_thread(&note.raw_text, Some(td));
@@ -439,7 +446,9 @@ pub fn render_notes_workbench(
         )
     };
 
-    let note_view_toggle = if active_note.is_some_and(|n| !n.is_tex) && !mode.is_read_only() {
+    let note_view_toggle = if active_note.is_some_and(|n| !n.is_manuscript())
+        && !mode.is_read_only()
+    {
         r#"<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
   <div class="seg" role="group" aria-label="Editor view mode">
     <button type="button" data-mode-btn="split" class="active" onclick="setViewMode('split')">Split</button>

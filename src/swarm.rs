@@ -623,45 +623,6 @@ fn summarize_paths(paths: &[String], max_show: usize) -> String {
     }
 }
 
-async fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
-    let out = run_git_raw(root, &["rev-parse", "--git-dir"]).await.ok()?;
-    if !out.success() {
-        return None;
-    }
-    let raw = out.stdout.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(raw);
-    if p.is_absolute() {
-        Some(p)
-    } else {
-        Some(root.join(p))
-    }
-}
-
-fn detect_in_progress_git_op(git_dir: &Path) -> Option<String> {
-    if git_dir.join("MERGE_HEAD").is_file() {
-        return Some("merge".into());
-    }
-    if git_dir.join("REBASE_HEAD").is_file()
-        || git_dir.join("rebase-merge").is_dir()
-        || git_dir.join("rebase-apply").is_dir()
-    {
-        return Some("rebase".into());
-    }
-    if git_dir.join("CHERRY_PICK_HEAD").is_file() {
-        return Some("cherry-pick".into());
-    }
-    if git_dir.join("REVERT_HEAD").is_file() {
-        return Some("revert".into());
-    }
-    if git_dir.join("BISECT_LOG").is_file() {
-        return Some("bisect".into());
-    }
-    None
-}
-
 async fn git_identity_configured(root: &Path) -> bool {
     let env_nonempty = |k: &str| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty());
     let cfg_name = run_git_raw(root, &["config", "user.name"])
@@ -790,7 +751,7 @@ pub async fn inspect_git_preflight(
     let mut auto_land_blockers = Vec::new();
     let mut warnings = Vec::new();
 
-    let Some(git_dir) = resolve_git_dir(&ws.root).await else {
+    let Some(git_dirs) = crate::git::resolve_git_dirs(&ws.root) else {
         blockers.push(PreflightIssue {
             code: "missing_git_repo".into(),
             message: "This workspace is not a Git repository (Cook requires Git worktrees).".into(),
@@ -819,7 +780,7 @@ pub async fn inspect_git_preflight(
         };
     };
 
-    if let Some(op) = detect_in_progress_git_op(&git_dir) {
+    if let Some(op) = crate::git::detect_in_progress_git_op(&git_dirs.git_dir) {
         blockers.push(PreflightIssue {
             code: "git_operation_in_progress".into(),
             message: format!("A Git {op} is currently in progress in this workspace."),
@@ -1098,10 +1059,10 @@ pub async fn commit_workspace_changes_for_swarm(
         );
     }
 
-    let Some(git_dir) = resolve_git_dir(ws_root).await else {
+    let Some(git_dirs) = crate::git::resolve_git_dirs(ws_root) else {
         bail!("This workspace is not a Git repository.");
     };
-    if let Some(op) = detect_in_progress_git_op(&git_dir) {
+    if let Some(op) = crate::git::detect_in_progress_git_op(&git_dirs.git_dir) {
         bail!("A Git {op} is currently in progress; finish or abort it before committing.");
     }
     if !git_identity_configured(ws_root).await {

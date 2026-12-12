@@ -609,7 +609,7 @@ pub fn load_effective_settings(ws: &Workspace) -> EffectiveSettings {
 /// Ensures `.autocrank/` is listed in `.git/info/exclude` (local-only ignore, including linked
 /// worktrees) so existing repos never show `.autocrank/local.toml` as untracked in `git status`.
 pub fn ensure_local_git_exclude(ws_root: &Path) {
-    crate::ledger::ensure_git_info_exclude_entry(ws_root, ".autocrank/");
+    crate::git::ensure_git_info_exclude_entry(ws_root, ".autocrank/");
 }
 
 pub fn save_local_settings(

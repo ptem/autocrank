@@ -6082,12 +6082,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn library_index_confinement_strict_writers_ssrf_and_safe_arxiv_unpack() {
+    async fn library_ssrf_guard_rejects_private_and_non_https_urls() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
 
-        // 1. IPv4-mapped CGNAT and loopback/private/http URLs blocked before connecting.
         for bad in [
             "https://[::ffff:100.64.0.1]/paper.pdf",
             "https://[::ffff:127.0.0.1]/paper.pdf",
@@ -6095,11 +6094,14 @@ mod tests {
             "https://169.254.169.254/latest/meta-data",
             "http://example.com/paper.pdf",
         ] {
-            let u = url::Url::parse(bad).unwrap();
-            assert!(!is_safe_public_https_url(&u), "must block {bad}");
+            assert!(!is_safe_public_https_url(&url::Url::parse(bad).unwrap()));
+            let add_err = add_url_pdf(root, bad, None, None)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(
-                add_url_pdf(root, bad, None, None).await.is_err(),
-                "add_url_pdf must reject {bad}"
+                add_err.contains("refusing to fetch non-HTTPS or private/loopback PDF URL"),
+                "add_url_pdf must reject {bad} at SSRF guard, got: {add_err}"
             );
             let src = LibrarySource {
                 citation: "Bad".into(),
@@ -6118,11 +6120,22 @@ mod tests {
                 transcript: None,
                 sha256: None,
             };
+            let hyd_err = hydrate_url_pdf(root, "bad-src", &src)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(
-                hydrate_url_pdf(root, "bad-src", &src).await.is_err(),
-                "hydrate_url_pdf must reject {bad}"
+                hyd_err.contains("refusing to hydrate non-HTTPS or private/loopback PDF URL"),
+                "hydrate_url_pdf must reject {bad} at SSRF guard, got: {hyd_err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn library_index_confinement_strict_writers_ssrf_and_safe_arxiv_unpack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
 
         // 2. Hostile tex_dir / pdf_blob / text_cache / invalid slug fail closed and never wipe excerpts.
         fs::create_dir_all(root.join("library/excerpts/keep")).unwrap();

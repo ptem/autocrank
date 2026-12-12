@@ -712,23 +712,6 @@ pub fn merge_evidence_3way(
     })
 }
 
-fn manuscript_eq(a: Option<&ManuscriptVerifyReceipt>, b: Option<&ManuscriptVerifyReceipt>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => {
-            x.rel_path == y.rel_path
-                && x.file_hash == y.file_hash
-                && x.verdict == y.verdict
-                && x.reviewer == y.reviewer
-                && x.must_fix == y.must_fix
-                && x.ignorable == y.ignorable
-                && x.summary == y.summary
-                && x.verified_at == y.verified_at
-        }
-        _ => false,
-    }
-}
-
 /// Hash-aware, conservative 3-way merger for `.evidence/<thread>/manuscript-*.json`.
 pub fn merge_manuscript_3way(
     base: Option<&ManuscriptVerifyReceipt>,
@@ -736,19 +719,19 @@ pub fn merge_manuscript_3way(
     theirs: Option<&ManuscriptVerifyReceipt>,
     current_file_hash: Option<&str>,
 ) -> MergeOutcome<ManuscriptVerifyReceipt> {
-    if manuscript_eq(ours, theirs) {
+    if ours == theirs {
         return match ours {
             Some(v) => MergeOutcome::Clean(v.clone()),
             None => MergeOutcome::Deleted,
         };
     }
-    if manuscript_eq(ours, base) {
+    if ours == base {
         return match theirs {
             Some(v) => MergeOutcome::Clean(v.clone()),
             None => MergeOutcome::Deleted,
         };
     }
-    if manuscript_eq(theirs, base) {
+    if theirs == base {
         return match ours {
             Some(v) => MergeOutcome::Clean(v.clone()),
             None => MergeOutcome::Deleted,
@@ -778,8 +761,42 @@ pub fn merge_manuscript_3way(
         if ts > os {
             return MergeOutcome::Clean(t.clone());
         }
+        // Equal-severity independent audits on the exact same `file_hash`: preserve the
+        // deterministic union of `must_fix` and `ignorable` findings and break metadata ties
+        // commutatively so `merge(o, t) == merge(t, o)` even on identical timestamps.
+        let primary = if (t.verified_at, &t.reviewer, &t.summary, &t.rel_path)
+            > (o.verified_at, &o.reviewer, &o.summary, &o.rel_path)
+        {
+            t
+        } else {
+            o
+        };
+        let mut must_fix_set = BTreeSet::new();
+        for item in o.must_fix.iter().chain(t.must_fix.iter()) {
+            must_fix_set.insert(item.clone());
+        }
+        let mut ignorable_set = BTreeSet::new();
+        for item in o.ignorable.iter().chain(t.ignorable.iter()) {
+            ignorable_set.insert(item.clone());
+        }
+        let mut merged = primary.clone();
+        merged.must_fix = must_fix_set.into_iter().collect();
+        merged.ignorable = ignorable_set.into_iter().collect();
+        return MergeOutcome::Clean(merged);
     }
-    if t.verified_at > o.verified_at {
+    if (
+        t.verified_at,
+        &t.file_hash,
+        &t.reviewer,
+        &t.summary,
+        &t.rel_path,
+    ) > (
+        o.verified_at,
+        &o.file_hash,
+        &o.reviewer,
+        &o.summary,
+        &o.rel_path,
+    ) {
         MergeOutcome::Clean(t.clone())
     } else {
         MergeOutcome::Clean(o.clone())
@@ -1584,6 +1601,90 @@ mod tests {
         assert_eq!(
             m_abst.referee.as_ref().unwrap().verdict,
             RefereeVerdict::Abstain
+        );
+    }
+
+    #[test]
+    fn merge_manuscript_3way_unions_equal_severity_findings_commutatively() {
+        let ts1 = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let ts2 = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:05:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let a = ManuscriptVerifyReceipt {
+            rel_path: "notes/paper.tex".into(),
+            file_hash: "H_SAME".into(),
+            verdict: crate::manuscript::ManuscriptVerdict::NeedsRevision,
+            reviewer: "claude".into(),
+            must_fix: vec!["Theorem 2 drops compactness hypothesis".into()],
+            ignorable: vec!["Typo in footnote 1".into()],
+            summary: "Missing compactness in Thm 2".into(),
+            verified_at: ts1,
+        };
+        let b = ManuscriptVerifyReceipt {
+            rel_path: "notes/paper.tex".into(),
+            file_hash: "H_SAME".into(),
+            verdict: crate::manuscript::ManuscriptVerdict::NeedsRevision,
+            reviewer: "codex".into(),
+            must_fix: vec![
+                "Lemma 4 sign flip in Eq. (7)".into(),
+                "Theorem 2 drops compactness hypothesis".into(),
+            ],
+            ignorable: vec!["Notation clash in Section 3".into()],
+            summary: "Sign error in Lemma 4".into(),
+            verified_at: ts2,
+        };
+
+        let MergeOutcome::Clean(ab) =
+            merge_manuscript_3way(None, Some(&a), Some(&b), Some("H_SAME"))
+        else {
+            panic!("expected clean merge");
+        };
+        let MergeOutcome::Clean(ba) =
+            merge_manuscript_3way(None, Some(&b), Some(&a), Some("H_SAME"))
+        else {
+            panic!("expected clean commutative merge");
+        };
+        assert_eq!(
+            ab, ba,
+            "equal-severity manuscript merge must be commutative"
+        );
+        assert_eq!(
+            ab.must_fix,
+            vec![
+                "Lemma 4 sign flip in Eq. (7)".to_string(),
+                "Theorem 2 drops compactness hypothesis".to_string(),
+            ]
+        );
+        assert_eq!(
+            ab.ignorable,
+            vec![
+                "Notation clash in Section 3".to_string(),
+                "Typo in footnote 1".to_string(),
+            ]
+        );
+
+        // Tied timestamps on different file hashes must also remain strictly commutative.
+        let mut c = a.clone();
+        c.file_hash = "H_OLD_A".into();
+        let mut d = b.clone();
+        d.file_hash = "H_OLD_B".into();
+        d.verified_at = ts1;
+        let MergeOutcome::Clean(cd) =
+            merge_manuscript_3way(None, Some(&c), Some(&d), Some("H_NEWER"))
+        else {
+            panic!("expected clean merge");
+        };
+        let MergeOutcome::Clean(dc) =
+            merge_manuscript_3way(None, Some(&d), Some(&c), Some("H_NEWER"))
+        else {
+            panic!("expected clean commutative merge");
+        };
+        assert_eq!(
+            cd, dc,
+            "unequal-hash tied-timestamp merge must be commutative"
         );
     }
 }

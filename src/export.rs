@@ -117,8 +117,8 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             write_page(out_dir, &format!("t/{slug}/notes/{ns}"), &nh, &mut stats)?;
         }
 
-        // Copy thread-authored PDFs (compiled notes/*.pdf + thread-local PDF sources)
-        copy_thread_pdfs(td, out_dir, slug, &mut stats)?;
+        // Copy thread-authored PDFs (compiled notes/*.pdf; legacy external PDFs only when include_pdfs)
+        copy_thread_pdfs(td, out_dir, slug, include_pdfs, &mut stats)?;
     }
 
     // 3. Render workspace-wide Crank Board + library index, sources, and excerpts
@@ -261,6 +261,7 @@ fn copy_thread_pdfs(
     td: &crate::workspace::ThreadData,
     out_dir: &Path,
     slug: &str,
+    include_pdfs: bool,
     stats: &mut ExportStats,
 ) -> Result<()> {
     let mut copied = std::collections::BTreeSet::new();
@@ -269,7 +270,7 @@ fn copy_thread_pdfs(
     if notes_dir.is_dir() {
         for entry in fs::read_dir(&notes_dir)?.filter_map(|e| e.ok()) {
             let p = entry.path();
-            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("pdf") {
+            if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
                 let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                     continue;
                 };
@@ -286,21 +287,23 @@ fn copy_thread_pdfs(
         }
     }
 
-    for src in td.sources.sources.values() {
-        if let Some(ref rel) = src.path
-            && Path::new(rel)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-            && copied.insert(rel.clone())
-            && let Ok(src_path) = safe_join(&td.dir, rel)
-            && src_path.is_file()
-        {
-            let dest = out_dir.join("t").join(slug).join("pdf").join(rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
+    if include_pdfs {
+        for src in td.sources.sources.values() {
+            if let Some(ref rel) = src.path
+                && Path::new(rel)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                && copied.insert(rel.clone())
+                && let Ok(src_path) = safe_join(&td.dir, rel)
+                && src_path.is_file()
+            {
+                let dest = out_dir.join("t").join(slug).join("pdf").join(rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&src_path, &dest)?;
+                stats.pdfs += 1;
             }
-            fs::copy(&src_path, &dest)?;
-            stats.pdfs += 1;
         }
     }
 
@@ -347,7 +350,11 @@ fn map_static_url(raw_url: &str, prefix: &str) -> Option<String> {
     if path.starts_with("/assets/") || path == "/favicon.svg" || path == "/apple-touch-icon.png" {
         return Some(format!("{prefix}{}{frag}", &path[1..]));
     }
-    if path.starts_with("/t/") && path.contains("/pdf/") {
+    if path
+        .strip_prefix("/t/")
+        .and_then(|r| r.split_once('/'))
+        .is_some_and(|(_, rest)| rest.starts_with("pdf/"))
+    {
         return Some(format!("{prefix}{}{frag}", &path[1..]));
     }
     if let Some(sid) = path.strip_prefix("/library/pdf/") {
@@ -418,23 +425,83 @@ pub fn rewrite_html_links(html: &str, depth: usize) -> String {
 }
 
 #[cfg(test)]
+fn collect_html_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for e in fs::read_dir(dir).unwrap().filter_map(|x| x.ok()) {
+        let p = e.path();
+        if p.is_dir() {
+            collect_html_files(&p, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("html") {
+            out.push(p);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_static_export_valid(out_dir: &Path) {
+    let mut html_files = Vec::new();
+    collect_html_files(out_dir, &mut html_files);
+    assert!(!html_files.is_empty(), "expected exported HTML pages");
+
+    for f in html_files {
+        let html = fs::read_to_string(&f).unwrap();
+        assert!(
+            !html.to_ascii_lowercase().contains("method=\"post\""),
+            "exported {} contains POST form",
+            f.display()
+        );
+        assert!(
+            !html.contains("/api/version"),
+            "exported {} still references /api/version",
+            f.display()
+        );
+        assert!(
+            !html.contains("pollGlobalSwarm"),
+            "exported {} still includes global /api/swarm/status poller",
+            f.display()
+        );
+
+        let base = f.parent().unwrap();
+        for pat in ["href=\"", "src=\""] {
+            let mut rest = html.as_str();
+            while let Some(idx) = rest.find(pat) {
+                let after = &rest[idx + pat.len()..];
+                let Some(end) = after.find('"') else {
+                    break;
+                };
+                let url = &after[..end];
+                rest = &after[end + 1..];
+                if url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url.starts_with('#')
+                    || url.starts_with("mailto:")
+                {
+                    continue;
+                }
+                assert!(
+                    !url.starts_with('/'),
+                    "unrewritten root-absolute link `{url}` in {}",
+                    f.display()
+                );
+                let clean = url.split(['#', '?']).next().unwrap();
+                let resolved = base.join(clean);
+                assert!(
+                    resolved.exists(),
+                    "broken relative link `{url}` in {} -> {} missing",
+                    f.display(),
+                    resolved.display()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::library::{add_local_pdf, create_excerpt_with_body};
     use crate::model::{CardKind, ExcerptStatus, VerificationMode};
     use crate::workspace::{create_card, create_note, init_workspace};
     use tempfile::tempdir;
-
-    fn collect_html_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-        for e in fs::read_dir(dir).unwrap().filter_map(|x| x.ok()) {
-            let p = e.path();
-            if p.is_dir() {
-                collect_html_files(&p, out);
-            } else if p.extension().and_then(|s| s.to_str()) == Some("html") {
-                out.push(p);
-            }
-        }
-    }
 
     #[test]
     fn static_export_resolves_every_internal_link_and_has_no_post_forms() {
@@ -523,56 +590,121 @@ mod tests {
         assert!(!d1_exported.contains("/context-prompt"));
         assert!(!d1_exported.contains("/referee-prompt"));
 
-        let mut html_files = Vec::new();
-        collect_html_files(out.path(), &mut html_files);
-        assert!(!html_files.is_empty());
+        assert_static_export_valid(out.path());
+    }
 
-        for f in html_files {
-            let html = fs::read_to_string(&f).unwrap();
-            assert!(
-                !html.to_ascii_lowercase().contains("method=\"post\""),
-                "exported {} contains POST form",
-                f.display()
-            );
-            assert!(
-                !html.contains("if (true && typeof fetch"),
-                "exported {} still polls /api/version",
-                f.display()
-            );
+    #[test]
+    fn static_export_handles_pdf_named_thread_typst_notes_no_pdfs_and_map_static_url_edges() {
+        // Direct unit tests for `map_static_url` edge cases (including thread literally named `pdf`).
+        assert_eq!(
+            map_static_url("/t/pdf/c/c1", "../../"),
+            Some("../../t/pdf/c/c1/index.html".into())
+        );
+        assert_eq!(
+            map_static_url("/t/pdf/graph", "../../"),
+            Some("../../t/pdf/graph/index.html".into())
+        );
+        assert_eq!(
+            map_static_url("/t/pdf/pdf/notes/paper.pdf#page=4", "../../"),
+            Some("../../t/pdf/pdf/notes/paper.pdf#page=4".into())
+        );
+        assert_eq!(map_static_url("//cdn.example.com/app.js", "../"), None);
 
-            // Verify every relative href/src target exists on disk!
-            let base = f.parent().unwrap();
-            for pat in ["href=\"", "src=\""] {
-                let mut rest = html.as_str();
-                while let Some(idx) = rest.find(pat) {
-                    let after = &rest[idx + pat.len()..];
-                    let Some(end) = after.find('"') else {
-                        break;
-                    };
-                    let url = &after[..end];
-                    rest = &after[end + 1..];
-                    if url.starts_with("http://")
-                        || url.starts_with("https://")
-                        || url.starts_with('#')
-                        || url.starts_with("mailto:")
-                    {
-                        continue;
-                    }
-                    assert!(
-                        !url.starts_with('/'),
-                        "unrewritten root-absolute link `{url}` in {}",
-                        f.display()
-                    );
-                    let clean = url.split(['#', '?']).next().unwrap();
-                    let resolved = base.join(clean);
-                    assert!(
-                        resolved.exists(),
-                        "broken relative link `{url}` in {} -> {} missing",
-                        f.display(),
-                        resolved.display()
-                    );
-                }
-            }
-        }
+        // 0-thread workspace fails cleanly.
+        let empty = tempfile::tempdir().unwrap();
+        init_workspace(empty.path(), "empty", "t1", VerificationMode::Informal).unwrap();
+        fs::remove_dir_all(empty.path().join("threads/t1")).unwrap();
+        let empty_out = tempfile::tempdir().unwrap();
+        let empty_err = export_static_site(empty.path(), empty_out.path(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(empty_err.contains("no threads"), "got: {empty_err}");
+
+        // 2-thread workspace where one thread is literally named `pdf`, with `.typ` manuscript,
+        // compiled `notes/draft.pdf`, and a legacy thread-local external PDF in `sources.toml`.
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace(dir.path(), "multi", "pdf", VerificationMode::Informal).unwrap();
+        crate::workspace::create_thread(
+            dir.path(),
+            "other",
+            "Other",
+            "Other research question.",
+            VerificationMode::Informal,
+        )
+        .unwrap();
+        crate::workspace::create_card(dir.path(), "pdf", "c1", "PDF Thread Claim", CardKind::Claim)
+            .unwrap();
+        crate::workspace::create_card(
+            dir.path(),
+            "other",
+            "c2",
+            "Cross Thread Claim",
+            CardKind::Claim,
+        )
+        .unwrap();
+        let (typ_fname, _) = crate::workspace::create_note(dir.path(), "pdf", "draft.typ").unwrap();
+        assert_eq!(typ_fname, "draft.typ");
+        fs::write(
+            dir.path().join("threads/pdf/notes/draft.pdf"),
+            b"%PDF-1.4\ncompiled",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("threads/pdf/refs")).unwrap();
+        fs::write(
+            dir.path().join("threads/pdf/refs/external-book.pdf"),
+            b"%PDF-1.4\nexternal",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/pdf/sources.toml"),
+            "[sources.book]\ncitation = \"External Book\"\nprovenance = \"local_pdf\"\npath = \"refs/external-book.pdf\"\nref_note = \"Ch. 1\"\n",
+        )
+        .unwrap();
+        assert!(
+            Workspace::load(dir.path()).unwrap().threads["pdf"]
+                .parse_errors
+                .is_empty()
+        );
+
+        // With `include_pdfs = false`: compiled `notes/draft.pdf` IS exported, legacy external PDF is NOT,
+        // thread `pdf` links rewrite to `/index.html`, and every relative link resolves on disk!
+        let out_no_pdfs = tempfile::tempdir().unwrap();
+        let stats_no = export_static_site(dir.path(), out_no_pdfs.path(), false).unwrap();
+        assert_eq!(
+            stats_no.pdfs, 1,
+            "only compiled notes/draft.pdf should export"
+        );
+        assert!(
+            out_no_pdfs
+                .path()
+                .join("t/pdf/pdf/notes/draft.pdf")
+                .is_file()
+        );
+        assert!(
+            !out_no_pdfs
+                .path()
+                .join("t/pdf/pdf/refs/external-book.pdf")
+                .exists(),
+            "legacy external PDF must not leak under include_pdfs = false"
+        );
+        assert!(
+            out_no_pdfs
+                .path()
+                .join("t/pdf/notes/draft.typ/index.html")
+                .is_file()
+        );
+        assert_static_export_valid(out_no_pdfs.path());
+
+        // With `include_pdfs = true`: BOTH compiled PDF and legacy external PDF export cleanly.
+        let out_with_pdfs = tempfile::tempdir().unwrap();
+        let stats_yes = export_static_site(dir.path(), out_with_pdfs.path(), true).unwrap();
+        assert_eq!(stats_yes.pdfs, 2);
+        assert!(
+            out_with_pdfs
+                .path()
+                .join("t/pdf/pdf/refs/external-book.pdf")
+                .is_file()
+        );
+        assert_static_export_valid(out_with_pdfs.path());
     }
 }

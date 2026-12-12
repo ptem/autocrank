@@ -749,7 +749,7 @@ pub async fn serve(
 
 fn load_ws(state: &AppState) -> Result<Workspace, Response> {
     Workspace::load(&state.root).map_err(|e| {
-        if !state.mode.is_read_only() && state.root.join(".git/MERGE_HEAD").is_file() {
+        if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
             Redirect::temporary("/sync").into_response()
         } else {
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()

@@ -477,9 +477,10 @@ pub fn render_ledger_page(
                 "muted"
             };
             let ref_html = if let Some(ref p) = s.path {
-                if std::path::Path::new(p)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                if !mode.static_omits_library_pdfs()
+                    && std::path::Path::new(p)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
                 {
                     format!(
                         r#"{} &middot; <a href="/t/{slug}/pdf/{p}" target="_blank">Open PDF</a>"#,

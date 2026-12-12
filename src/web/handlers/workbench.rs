@@ -348,7 +348,7 @@ pub async fn workbench_handler(
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
-        if !state.mode.is_read_only() && state.root.join(".git/MERGE_HEAD").is_file() {
+        if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
             return Err(Redirect::temporary("/sync").into_response());
         }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
@@ -410,7 +410,7 @@ pub async fn referee_prompt_handler(
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
-        if !state.mode.is_read_only() && state.root.join(".git/MERGE_HEAD").is_file() {
+        if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
             return Err(Redirect::temporary("/sync").into_response());
         }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
@@ -438,7 +438,7 @@ pub async fn context_prompt_handler(
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
-        if !state.mode.is_read_only() && state.root.join(".git/MERGE_HEAD").is_file() {
+        if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
             return Err(Redirect::temporary("/sync").into_response());
         }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
@@ -574,7 +574,7 @@ pub async fn fidelity_prompt_handler(
         )
             .into_response()),
         Err((StatusCode::NOT_FOUND, _))
-            if !is_ro && state.root.join(".git/MERGE_HEAD").is_file() =>
+            if !is_ro && crate::git::is_git_merge_in_progress(&state.root) =>
         {
             Err(Redirect::temporary("/sync").into_response())
         }

@@ -1600,108 +1600,8 @@ pub fn page_shell(
           }}
         }}
       }} catch (_) {{}}
-      if ({live_sync_enabled} && typeof fetch === "function" && location.protocol !== "file:" && !location.search.includes("job=")) {{
-        var lastFp = null;
-        var pollTimer = null;
-        window.__autocrankPendingReload = false;
-        function isSwarmLogOpen() {{
-          var sp = document.getElementById("cb-swarm-log-pane");
-          var sd = document.getElementById("cb-swarm-drawer");
-          return !!(sp && !sp.hidden && !(sd && sd.hidden));
-        }}
-        function hasActiveJobLog() {{
-          if (!document.getElementById("job-live-log")) return false;
-          var es = window.__autocrankJobES;
-          return !!(es && es.readyState !== 2);
-        }}
-        function isLibTreeEditing() {{
-          if (document.querySelector('#lib-tree details.lib-add-ex[open]')) return true;
-          var act = document.activeElement;
-          if (!act || !act.closest) return false;
-          return !!(
-            act.closest('#lib-tree, #lib-search-form') &&
-            (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT")
-          );
-        }}
-        function checkWorkspaceVersion() {{
-          if (document.visibilityState === "hidden") return;
-          var openDialogNow = document.querySelector("dialog[open]");
-          if (window.__autocrankPendingReload && !openDialogNow && !isSwarmLogOpen() && !document.getElementById("job-live-log") && !isLibTreeEditing()) {{
-            var typingNow = document.activeElement && document.activeElement.tagName === "TEXTAREA";
-            var openPopNow = document.querySelector("details.pop-wrap[open]");
-            if (!window.AUTOCRANK_DIRTY && !typingNow && !openPopNow) {{
-              window.__autocrankPendingReload = false;
-              if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {{
-                return;
-              }}
-              if (pollTimer) clearInterval(pollTimer);
-              reloadPreservingScroll();
-              return;
-            }}
-          }}
-          fetch("/api/version", {{ cache: "no-store" }})
-            .then(function (r) {{ return r.ok ? r.text() : null; }})
-            .then(function (fp) {{
-              if (!fp) return;
-              if (lastFp === null) {{ lastFp = fp; return; }}
-              if (fp !== lastFp) {{
-                lastFp = fp;
-                var typing = document.activeElement && document.activeElement.tagName === "TEXTAREA";
-                var openPop = document.querySelector("details.pop-wrap[open]");
-                var openDialog = document.querySelector("dialog[open]");
-                if (hasActiveJobLog()) {{
-                  return;
-                }} else if (document.getElementById("job-live-log")) {{
-                  var jb = document.getElementById("sync-banner");
-                  if (jb) jb.classList.add("visible");
-                }} else if (openDialog || isSwarmLogOpen() || isLibTreeEditing()) {{
-                  window.__autocrankPendingReload = true;
-                }} else if (window.AUTOCRANK_DIRTY || typing || openPop) {{
-                  var b = document.getElementById("sync-banner");
-                  if (b) b.classList.add("visible");
-                }} else {{
-                  if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {{
-                    return;
-                  }}
-                  if (pollTimer) clearInterval(pollTimer);
-                  reloadPreservingScroll();
-                }}
-              }}
-            }})
-            .catch(function () {{}});
-        }}
-        checkWorkspaceVersion();
-        pollTimer = setInterval(checkWorkspaceVersion, 2000);
-        document.addEventListener("visibilitychange", function () {{
-          if (document.visibilityState === "visible") checkWorkspaceVersion();
-        }});
-      }}
-      if ({swarm_poll_enabled} && typeof fetch === "function" && location.protocol !== "file:" && !document.getElementById("cb-swarm-drawer")) {{
-        var stripSwarmTimer = null;
-        function pollGlobalSwarm() {{
-          if (document.visibilityState === "hidden") {{
-            stripSwarmTimer = setTimeout(pollGlobalSwarm, 6000);
-            return;
-          }}
-          fetch("/api/swarm/status", {{ cache: "no-store" }})
-            .then(function (r) {{ return r.ok ? r.json() : null; }})
-            .then(function (data) {{
-              var run = data && data.run ? data.run : null;
-              window.autocrankSyncSwarmIndicator(run);
-              stripSwarmTimer = setTimeout(pollGlobalSwarm, (run && run.active) ? 3000 : 10000);
-            }})
-            .catch(function () {{
-              stripSwarmTimer = setTimeout(pollGlobalSwarm, 10000);
-            }});
-        }}
-        pollGlobalSwarm();
-        document.addEventListener("visibilitychange", function () {{
-          if (document.visibilityState === "visible") {{
-            if (stripSwarmTimer) clearTimeout(stripSwarmTimer);
-            pollGlobalSwarm();
-          }}
-        }});
-      }}
+      {live_sync_script}
+      {swarm_poll_script}
       var stripLogs = document.getElementById("swarm-strip-logs");
       if (stripLogs) {{
         stripLogs.addEventListener("click", function () {{
@@ -2205,13 +2105,119 @@ pub fn page_shell(
         sync_nav = sync_nav,
         new_thread_pop = new_thread_pop,
         tmode = active_thread.config.mode,
-        live_sync_enabled =
-            if mode.is_static_export() || active_tab == "sync" || active_tab == "settings" {
-                "false"
-            } else {
-                "true"
-            },
-        swarm_poll_enabled = if mode.is_read_only() { "false" } else { "true" },
+        live_sync_script = if mode.is_static_export()
+            || active_tab == "sync"
+            || active_tab == "settings"
+        {
+            ""
+        } else {
+            r#"if (typeof fetch === "function" && location.protocol !== "file:" && !location.search.includes("job=")) {
+        var lastFp = null;
+        var pollTimer = null;
+        window.__autocrankPendingReload = false;
+        function isSwarmLogOpen() {
+          var sp = document.getElementById("cb-swarm-log-pane");
+          var sd = document.getElementById("cb-swarm-drawer");
+          return !!(sp && !sp.hidden && !(sd && sd.hidden));
+        }
+        function hasActiveJobLog() {
+          if (!document.getElementById("job-live-log")) return false;
+          var es = window.__autocrankJobES;
+          return !!(es && es.readyState !== 2);
+        }
+        function isLibTreeEditing() {
+          if (document.querySelector('#lib-tree details.lib-add-ex[open]')) return true;
+          var act = document.activeElement;
+          if (!act || !act.closest) return false;
+          return !!(
+            act.closest('#lib-tree, #lib-search-form') &&
+            (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT")
+          );
+        }
+        function checkWorkspaceVersion() {
+          if (document.visibilityState === "hidden") return;
+          var openDialogNow = document.querySelector("dialog[open]");
+          if (window.__autocrankPendingReload && !openDialogNow && !isSwarmLogOpen() && !document.getElementById("job-live-log") && !isLibTreeEditing()) {
+            var typingNow = document.activeElement && document.activeElement.tagName === "TEXTAREA";
+            var openPopNow = document.querySelector("details.pop-wrap[open]");
+            if (!window.AUTOCRANK_DIRTY && !typingNow && !openPopNow) {
+              window.__autocrankPendingReload = false;
+              if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {
+                return;
+              }
+              if (pollTimer) clearInterval(pollTimer);
+              reloadPreservingScroll();
+              return;
+            }
+          }
+          fetch("/api/version", { cache: "no-store" })
+            .then(function (r) { return r.ok ? r.text() : null; })
+            .then(function (fp) {
+              if (!fp) return;
+              if (lastFp === null) { lastFp = fp; return; }
+              if (fp !== lastFp) {
+                lastFp = fp;
+                var typing = document.activeElement && document.activeElement.tagName === "TEXTAREA";
+                var openPop = document.querySelector("details.pop-wrap[open]");
+                var openDialog = document.querySelector("dialog[open]");
+                if (hasActiveJobLog()) {
+                  return;
+                } else if (document.getElementById("job-live-log")) {
+                  var jb = document.getElementById("sync-banner");
+                  if (jb) jb.classList.add("visible");
+                } else if (openDialog || isSwarmLogOpen() || isLibTreeEditing()) {
+                  window.__autocrankPendingReload = true;
+                } else if (window.AUTOCRANK_DIRTY || typing || openPop) {
+                  var b = document.getElementById("sync-banner");
+                  if (b) b.classList.add("visible");
+                } else {
+                  if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {
+                    return;
+                  }
+                  if (pollTimer) clearInterval(pollTimer);
+                  reloadPreservingScroll();
+                }
+              }
+            })
+            .catch(function () {});
+        }
+        checkWorkspaceVersion();
+        pollTimer = setInterval(checkWorkspaceVersion, 2000);
+        document.addEventListener("visibilitychange", function () {
+          if (document.visibilityState === "visible") checkWorkspaceVersion();
+        });
+      }"#
+        },
+        swarm_poll_script = if mode.is_read_only() {
+            ""
+        } else {
+            r#"if (typeof fetch === "function" && location.protocol !== "file:" && !document.getElementById("cb-swarm-drawer")) {
+        var stripSwarmTimer = null;
+        function pollGlobalSwarm() {
+          if (document.visibilityState === "hidden") {
+            stripSwarmTimer = setTimeout(pollGlobalSwarm, 6000);
+            return;
+          }
+          fetch("/api/swarm/status", { cache: "no-store" })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (data) {
+              var run = data && data.run ? data.run : null;
+              window.autocrankSyncSwarmIndicator(run);
+              stripSwarmTimer = setTimeout(pollGlobalSwarm, (run && run.active) ? 3000 : 10000);
+            })
+            .catch(function () {
+              stripSwarmTimer = setTimeout(pollGlobalSwarm, 10000);
+            });
+        }
+        pollGlobalSwarm();
+        document.addEventListener("visibilitychange", function () {
+          if (document.visibilityState === "visible") {
+            if (stripSwarmTimer) clearTimeout(stripSwarmTimer);
+            pollGlobalSwarm();
+          }
+        });
+      }"#
+        },
         csrf_json = serde_json::to_string(csrf_token)
             .unwrap_or_else(|_| "\"\"".into())
             .replace("</", "<\\/"),
@@ -2564,9 +2570,10 @@ pub(super) fn render_left_rail(
         let is_act = active_note == Some(n.slug.as_str());
         let act_cls = if is_act { " active" } else { "" };
         note_items.push_str(&format!(
-            r#"<a href="/t/{slug}/notes?file={f}" class="rail-item{act_cls}">
+            r#"<a href="/t/{slug}/notes?file={fq}" class="rail-item{act_cls}">
   <div class="rail-item-title">{f}</div>
 </a>"#,
+            fq = crate::web::percent_encode_query(&n.slug),
             f = escape_html(&n.slug),
         ));
     }
@@ -2580,7 +2587,7 @@ pub(super) fn render_left_rail(
         format!(
             r#"<form method="post" action="/t/{slug}/notes/new" class="quick-add">
   <input type="hidden" name="csrf" value="{csrf}" />
-  <input type="text" name="name" placeholder="New note (.md or .tex)..." required />
+  <input type="text" name="name" placeholder="New note (.md, .tex, or .typ)..." required />
   <button type="submit">+</button>
 </form>"#,
             csrf = escape_html(csrf_token)

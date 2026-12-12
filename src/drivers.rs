@@ -1208,7 +1208,7 @@ pub fn user_drivers_path() -> Option<PathBuf> {
 /// Used to refuse force-committed local config files (`drivers.toml`, `.autocrank/local.toml`)
 /// from untrusted cloned repositories.
 pub fn is_git_tracked_file(ws_root: &Path, rel: &str) -> bool {
-    if !ws_root.join(".git").exists() {
+    if crate::git::resolve_git_dirs(ws_root).is_none() {
         return false;
     }
     std::process::Command::new("git")
