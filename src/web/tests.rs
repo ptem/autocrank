@@ -5250,7 +5250,67 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
     assert!(ro_wb.contains("Statement fidelity check"));
     assert!(ro_wb.contains("Copy blind fidelity prompt"));
     assert!(ro_wb.contains("Exact match."));
+    assert!(ro_wb.contains(r#"data-has-auto="1""#));
+    assert!(!ro_wb.contains("is-fid-unavailable"));
     assert!(!ro_wb.to_ascii_lowercase().contains("method=\"post\""));
+
+    // 2b. Plain card with no git history and no audited_excerpt dims fidelity controls and returns web-friendly error
+    crate::workspace::create_card(root, "t1", "c2", "Plain claim", CardKind::Claim).unwrap();
+    let live_state = Arc::new(AppState::new(
+        canon.clone(),
+        AccessMode::LocalEdit,
+        "tok-fid".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let live_app = build_router(live_state);
+    let live_c2 = String::from_utf8(
+        live_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/t1/c/c2")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(live_c2.contains("is-fid-unavailable"));
+    assert!(live_c2.contains("(no baseline)"));
+    assert!(live_c2.contains(r#"data-has-auto="0""#));
+    assert!(live_c2.contains(r#"id="wb-fid-copy" type="button" class="btn-link" disabled"#));
+
+    let r_nobase = live_app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/c/c2/fidelity-prompt")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_nobase.status(), StatusCode::BAD_REQUEST);
+    let nobase_msg = String::from_utf8(
+        r_nobase
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(nobase_msg.contains("Specific git ref"));
+    assert!(!nobase_msg.contains("--against"));
 
     // 3. StaticExport omits /fidelity-prompt and passes static export link check cleanly
     let out_dir = tempdir().unwrap();

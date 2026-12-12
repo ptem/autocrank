@@ -1930,6 +1930,40 @@ pub fn render_claim_panes(
                 )
             })
             .unwrap_or_default();
+            let auto_baseline = crate::referee::resolve_fidelity_baseline(
+                ws,
+                &td.slug,
+                cid_raw,
+                &crate::referee::FidelityTarget::Auto,
+                15,
+            )
+            .ok()
+            .map(|b| b.label);
+            let has_auto_baseline = auto_baseline.is_some();
+            let auto_opt_lbl = match auto_baseline.as_deref() {
+                Some(lbl) => format!("Auto ({})", escape_html(lbl)),
+                None => "Auto (no baseline yet)".to_string(),
+            };
+            let fid_summary_tag = if !fid_summary_tag.is_empty() {
+                fid_summary_tag
+            } else if !has_auto_baseline {
+                r#" <span class="small muted">(no baseline)</span>"#.to_string()
+            } else {
+                String::new()
+            };
+            let fid_details_cls = if has_auto_baseline {
+                "rr-subform"
+            } else {
+                "rr-subform is-fid-unavailable"
+            };
+            let fid_has_auto_attr = if has_auto_baseline { "1" } else { "0" };
+            let fid_init_dis = if has_auto_baseline { "" } else { " disabled" };
+            let fid_init_hint_hidden = if has_auto_baseline { " hidden" } else { "" };
+            let fid_init_hint_txt = if has_auto_baseline {
+                ""
+            } else {
+                "No prior statement edit or audited excerpt to compare yet. Edit the statement or select Specific git ref."
+            };
             let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
                 r#"<option value="excerpt">Audited excerpt</option>"#
             } else {
@@ -1958,37 +1992,38 @@ pub fn render_claim_panes(
                 format!(
                     r#"<form method="post" action="/t/{slug}/c/{cid}/run-fidelity" class="form-stack">
     <input type="hidden" name="csrf" value="{csrf}" />
-    <select id="wb-fid-mode" name="mode" aria-label="Fidelity baseline">
-      <option value="auto">Auto (latest git change or excerpt)</option>
+    <select id="wb-fid-mode" name="mode" aria-label="Fidelity baseline" data-has-auto="{fid_has_auto_attr}" data-can-git="1">
+      <option value="auto">{auto_opt_lbl}</option>
       {excerpt_opt}
       <option value="git">Specific git ref</option>
     </select>
-    <input id="wb-fid-ref" type="text" name="against" placeholder="Git ref (when Specific git ref, e.g. HEAD~1)" style="min-width:0;box-sizing:border-box" />
+    <input id="wb-fid-ref" type="text" name="against" placeholder="Git ref (e.g. HEAD~1 or commit SHA)" hidden />
     <select name="driver" aria-label="Fidelity driver">{f_opts}</select>
-    <button type="submit">Run fidelity check</button>
+    <button id="wb-fid-run" type="submit"{fid_init_dis}>Run fidelity check</button>
   </form>"#,
                     csrf = escape_html(csrf_token),
                 )
             } else {
                 format!(
                     r#"<div class="form-stack">
-    <select id="wb-fid-mode" aria-label="Fidelity baseline">
-      <option value="auto">Auto (latest git change or excerpt)</option>
+    <select id="wb-fid-mode" aria-label="Fidelity baseline" data-has-auto="{fid_has_auto_attr}" data-can-git="1">
+      <option value="auto">{auto_opt_lbl}</option>
       {excerpt_opt}
       <option value="git">Specific git ref</option>
     </select>
-    <input id="wb-fid-ref" type="text" placeholder="Git ref (when Specific git ref, e.g. HEAD~1)" style="min-width:0;box-sizing:border-box" />
+    <input id="wb-fid-ref" type="text" placeholder="Git ref (e.g. HEAD~1 or commit SHA)" hidden />
   </div>"#
                 )
             };
             ref_html.push_str(&format!(
-            r#"<details class="rr-subform">
+                r#"<details class="{fid_details_cls}">
   <summary class="muted">Statement fidelity check{fid_summary_tag}</summary>
   {fid_last_html}{fid_form_inner}
+  <div id="wb-fid-hint" class="small muted rr-fid-hint"{fid_init_hint_hidden}>{fid_init_hint_txt}</div>
   <div class="rr-actions-meta" style="margin-top:6px">
-    <button type="button" class="btn-link" onclick="copyFidelityPrompt(this, '/t/{slug}/c/{cid}/fidelity-prompt', 'wb-fid-mode', 'wb-fid-ref', 'wb-fid-copy-err')">Copy blind fidelity prompt</button>
+    <button id="wb-fid-copy" type="button" class="btn-link"{fid_init_dis} onclick="copyFidelityPrompt(this, '/t/{slug}/c/{cid}/fidelity-prompt', 'wb-fid-mode', 'wb-fid-ref', 'wb-fid-copy-err')">Copy blind fidelity prompt</button>
   </div>
-  <div id="wb-fid-copy-err" class="small err" hidden></div>
+  <div id="wb-fid-copy-err" class="small rr-fid-err" hidden></div>
 </details>"#
             ));
         }
@@ -2160,26 +2195,61 @@ pub fn render_claim_panes(
                     )
                 })
                 .unwrap_or_default();
+                let auto_baseline_ro = crate::referee::resolve_fidelity_baseline(
+                    ws,
+                    &td.slug,
+                    cid_raw,
+                    &crate::referee::FidelityTarget::Auto,
+                    10,
+                )
+                .ok()
+                .map(|b| b.label);
+                let has_auto_ro = auto_baseline_ro.is_some();
+                let auto_opt_ro = match auto_baseline_ro.as_deref() {
+                    Some(lbl) => format!("Auto ({})", escape_html(lbl)),
+                    None => "Auto (no baseline yet)".to_string(),
+                };
+                let fid_tag = if !fid_tag.is_empty() {
+                    fid_tag
+                } else if !has_auto_ro {
+                    r#" <span class="small muted">(no baseline)</span>"#.to_string()
+                } else {
+                    String::new()
+                };
+                let ro_details_cls = if has_auto_ro {
+                    "rr-subform"
+                } else {
+                    "rr-subform is-fid-unavailable"
+                };
+                let ro_has_auto_attr = if has_auto_ro { "1" } else { "0" };
+                let ro_init_dis = if has_auto_ro { "" } else { " disabled" };
+                let ro_hint_hidden = if has_auto_ro { " hidden" } else { "" };
+                let ro_hint_txt = if has_auto_ro {
+                    ""
+                } else {
+                    "No prior statement edit or audited excerpt to compare yet."
+                };
                 let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
                     r#"<option value="excerpt">Audited excerpt</option>"#
                 } else {
                     ""
                 };
                 ref_html.push_str(&format!(
-                r#"<details class="rr-subform">
+                    r#"<details class="{ro_details_cls}">
   <summary class="muted">Statement fidelity check{fid_tag}</summary>
   {fid_last}<div class="form-stack">
-    <select id="wb-fid-mode" aria-label="Fidelity baseline">
-      <option value="auto">Auto (recent git change or excerpt)</option>
+    <select id="wb-fid-mode" aria-label="Fidelity baseline" data-has-auto="{ro_has_auto_attr}" data-can-git="0">
+      <option value="auto">{auto_opt_ro}</option>
       {excerpt_opt}
     </select>
   </div>
+  <div id="wb-fid-hint" class="small muted rr-fid-hint"{ro_hint_hidden}>{ro_hint_txt}</div>
   <div class="rr-actions-meta" style="margin-top:6px">
-    <button type="button" class="btn-link" onclick="copyFidelityPrompt(this, '/t/{slug}/c/{cid}/fidelity-prompt', 'wb-fid-mode', '', 'wb-fid-copy-err')">Copy blind fidelity prompt</button>
+    <button id="wb-fid-copy" type="button" class="btn-link"{ro_init_dis} onclick="copyFidelityPrompt(this, '/t/{slug}/c/{cid}/fidelity-prompt', 'wb-fid-mode', '', 'wb-fid-copy-err')">Copy blind fidelity prompt</button>
   </div>
-  <div id="wb-fid-copy-err" class="small err" hidden></div>
+  <div id="wb-fid-copy-err" class="small rr-fid-err" hidden></div>
 </details>"#
-            ));
+                ));
             }
         }
     }

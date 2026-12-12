@@ -994,6 +994,47 @@ pub fn page_shell(
           setTimeout(function () {{ btn.textContent = orig; }}, 1600);
         }});
     }}
+    function syncWorkbenchFidelityForm() {{
+      var modeEl = document.getElementById("wb-fid-mode");
+      if (!modeEl) return;
+      var refEl = document.getElementById("wb-fid-ref");
+      var runBtn = document.getElementById("wb-fid-run");
+      var copyBtn = document.getElementById("wb-fid-copy");
+      var hintEl = document.getElementById("wb-fid-hint");
+      var errEl = document.getElementById("wb-fid-copy-err");
+      var mode = modeEl.value || "auto";
+      var hasAuto = modeEl.getAttribute("data-has-auto") === "1";
+      var canGit = modeEl.getAttribute("data-can-git") === "1";
+      if (refEl) refEl.hidden = (mode !== "git");
+      var refVal = refEl ? refEl.value.trim() : "";
+      var usable = mode === "auto" ? hasAuto : (mode === "git" ? refVal.length > 0 : true);
+      if (runBtn) runBtn.disabled = !usable;
+      if (copyBtn) copyBtn.disabled = !usable;
+      if (hintEl) {{
+        if (!usable && mode === "auto") {{
+          hintEl.textContent = canGit
+            ? "No prior statement edit or audited excerpt to compare yet. Edit the statement or select Specific git ref."
+            : "No prior statement edit or audited excerpt to compare yet.";
+          hintEl.hidden = false;
+        }} else if (!usable && mode === "git") {{
+          hintEl.textContent = "Enter a git revision (e.g. HEAD~1) to compare against.";
+          hintEl.hidden = false;
+        }} else {{
+          hintEl.textContent = "";
+          hintEl.hidden = true;
+        }}
+      }}
+      if (errEl) {{
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }}
+    }}
+    document.addEventListener("change", function (ev) {{
+      if (ev.target && ev.target.id === "wb-fid-mode") syncWorkbenchFidelityForm();
+    }});
+    document.addEventListener("input", function (ev) {{
+      if (ev.target && ev.target.id === "wb-fid-ref") syncWorkbenchFidelityForm();
+    }});
     function reloadPreservingScroll() {{
       try {{
         if (typeof window.autocrankBoardSaveRestore === "function") window.autocrankBoardSaveRestore();

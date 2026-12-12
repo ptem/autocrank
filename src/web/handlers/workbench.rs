@@ -464,6 +464,17 @@ pub struct FidelityPromptQuery {
     pub against: Option<String>,
 }
 
+fn format_web_fidelity_error(msg: &str) -> String {
+    msg.replace(
+        "; pass `--against <git-ref>` instead",
+        ". Choose \"Specific git ref\" instead.",
+    )
+    .replace(
+        "; pass `--against <git-ref>`",
+        ". Edit the statement first, or choose \"Specific git ref\" to compare against a git revision.",
+    )
+}
+
 fn parse_web_fidelity_target(
     mode: Option<&str>,
     against: Option<&str>,
@@ -537,7 +548,12 @@ pub async fn fidelity_prompt_handler(
         }
         compose_fidelity_prompt(&ws, &thread_s, &claim_s, &target, max_depth)
             .map(|(p, _)| p)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format_web_fidelity_error(&e.to_string()),
+                )
+            })
     })
     .await
     .map_err(|e| {
@@ -1366,7 +1382,11 @@ pub async fn run_fidelity_handler(
         {
             Ok(Ok(p)) => p,
             Ok(Err(e)) => {
-                append_job_line(&state_bg, &jid_bg, format!("[error] {e:#}"));
+                append_job_line(
+                    &state_bg,
+                    &jid_bg,
+                    format!("[error] {}", format_web_fidelity_error(&format!("{e:#}"))),
+                );
                 return;
             }
             Err(e) => {

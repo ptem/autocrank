@@ -1600,9 +1600,28 @@ tr[id^="conv-"]:target {
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
+  min-width: 0;
+  max-width: 100%;
 }
 .rr-subform summary { cursor: pointer; font-size: 13px; }
+.rr-subform.is-fid-unavailable > summary { opacity: 0.65; }
+.rr-subform.is-fid-unavailable[open] > summary { opacity: 1; }
 .rr-subform .form-stack { margin-top: 8px; }
+.rr-subform select,
+.rr-subform input[type="text"] {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.rr-fid-hint,
+.rr-fid-err {
+  margin-top: 6px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.rr-fid-err { color: var(--error); }
 .rr-check-opt {
   display: flex;
   align-items: flex-start;
@@ -3449,6 +3468,7 @@ button.btn-ghost:hover, .btn.btn-ghost:hover {
   border-radius: 0;
 }
 .btn-link:hover { background: transparent; border-color: transparent; text-decoration: underline; }
+.btn-link:disabled:hover { text-decoration: none; }
 .actions-sub { margin-top: 2px; }
 
 /* Role 6: Segmented / Toggle bars */
