@@ -5588,8 +5588,18 @@ pub fn render_graph_page(
       if (!swarmRun || !swarmSelectedKey) return;
       var cardObj = swarmRun.cards.find(function (c) {{ return c.key === swarmSelectedKey; }});
       if (!cardObj) return;
+      var clickedKey = cardObj.key;
       swarmFidelityBtn.disabled = true;
       swarmFidelityBtn.textContent = "Checking…";
+      var fidStreamTimer = null;
+      if (swarmLogsOpen && !swarmEs) {{
+        fidStreamTimer = setTimeout(function () {{
+          fidStreamTimer = null;
+          if (!swarmEs && swarmLogsOpen && swarmSelectedKey === clickedKey) {{
+            openSwarmLog(cardObj);
+          }}
+        }}, 120);
+      }}
       var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/fidelity/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
       fetch(url, {{
         method: "POST",
@@ -5601,8 +5611,13 @@ pub fn render_graph_page(
       }})
         .then(readSwarmJson)
         .then(function (res) {{
+          if (fidStreamTimer) {{ clearTimeout(fidStreamTimer); fidStreamTimer = null; }}
           if (res.ok && res.body) {{
             renderSwarmState(res.body);
+            if (swarmLogsOpen && !swarmEs && swarmSelectedKey === clickedKey) {{
+              var updated = (res.body.cards || []).find(function (c) {{ return c.key === clickedKey; }});
+              if (updated) openSwarmLog(updated);
+            }}
           }} else {{
             if (res.body && res.body.run) renderSwarmState(res.body.run);
             else {{
@@ -5613,6 +5628,7 @@ pub fn render_graph_page(
           }}
         }})
         .catch(function (err) {{
+          if (fidStreamTimer) {{ clearTimeout(fidStreamTimer); fidStreamTimer = null; }}
           swarmFidelityBtn.disabled = false;
           swarmFidelityBtn.textContent = "Check fidelity";
           reportSwarmDrawerError("Fidelity check failed: " + err);

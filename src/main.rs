@@ -52,7 +52,7 @@ use crate::library::{
     verify_all_source_excerpts,
 };
 use crate::manuscript::{
-    ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_in_thread,
+    ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_for_path,
     verify_manuscript,
 };
 use crate::merkle::{
@@ -378,10 +378,10 @@ enum Commands {
         #[arg(long)]
         second_opinion_driver: Option<String>,
         /// Optional model override for second-opinion referee steps
-        #[arg(long)]
+        #[arg(long, requires = "second_opinion_driver")]
         second_opinion_model: Option<String>,
         /// Reasoning effort for second-opinion referee steps: low | medium | high | max
-        #[arg(long)]
+        #[arg(long, requires = "second_opinion_driver")]
         second_opinion_effort: Option<String>,
         /// Grant one-time workspace consent for unattended worker tool permissions (saved to .autocrank/local.toml)
         #[arg(long)]
@@ -3144,7 +3144,11 @@ async fn main() -> Result<()> {
                                 add_arxiv_source(&root, &arxiv_id, id.as_deref()).await?;
                             let arxiv_doi = normalize_doi(&target)
                                 .or_else(|| doi.as_deref().and_then(normalize_doi));
-                            if arxiv_doi.is_some() || citation.is_some() || unrefereed {
+                            if arxiv_doi.is_some()
+                                || citation.is_some()
+                                || parsed_kind.is_some()
+                                || unrefereed
+                            {
                                 let mut idx = crate::library::load_library_index_strict(&root)?;
                                 if let Some(saved) = idx.sources.get_mut(&slug) {
                                     if let Some(d) = arxiv_doi {
@@ -3152,6 +3156,9 @@ async fn main() -> Result<()> {
                                     }
                                     if let Some(ref cit) = citation {
                                         saved.citation = cit.trim().to_string();
+                                    }
+                                    if let Some(k) = parsed_kind {
+                                        saved.kind = Some(k);
                                     }
                                     if unrefereed {
                                         saved.provenance = SourceProvenance::UnrefereedPreprint;
@@ -3798,7 +3805,7 @@ async fn main() -> Result<()> {
                         .ok_or_else(|| anyhow!("unknown thread `{thread}`"))?;
                     let abs = crate::workspace::safe_join(&td.dir, &path)?;
                     let raw = std::fs::read_to_string(&abs)?;
-                    let pre = run_manuscript_prechecks_in_thread(&raw, Some(td));
+                    let pre = run_manuscript_prechecks_for_path(&raw, &path, Some(td));
                     for b in &pre.blockers {
                         println!("[BLOCKER:{}] {}", b.code, b.message);
                     }
@@ -4747,6 +4754,22 @@ mod doctor_tests {
                 "--all",
             ],
             &["autocrank", "convention", "list", "main", "--shared"],
+            &[
+                "autocrank",
+                "cook",
+                "--thread",
+                "main",
+                "--second-opinion-effort",
+                "high",
+            ],
+            &[
+                "autocrank",
+                "cook",
+                "--thread",
+                "main",
+                "--second-opinion-model",
+                "sonnet",
+            ],
         ];
         for argv in bad_argvs {
             assert!(
@@ -4773,6 +4796,18 @@ mod doctor_tests {
             &["autocrank", "source", "verify-excerpt", "src", "--all"],
             &["autocrank", "convention", "list", "--shared"],
             &["autocrank", "convention", "list", "main"],
+            &[
+                "autocrank",
+                "cook",
+                "--thread",
+                "main",
+                "--second-opinion-driver",
+                "claude",
+                "--second-opinion-model",
+                "sonnet",
+                "--second-opinion-effort",
+                "high",
+            ],
         ];
         for argv in ok_argvs {
             Cli::try_parse_from(*argv)

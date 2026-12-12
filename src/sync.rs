@@ -201,7 +201,8 @@ impl GitOutput {
 
 async fn run_git_raw(root: &Path, args: &[&str], timeout_secs: Option<u64>) -> Result<GitOutput> {
     let mut cmd = Command::new("git");
-    cmd.args(args)
+    cmd.args(["-c", "core.quotePath=false"])
+        .args(args)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0");
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
@@ -449,6 +450,7 @@ pub fn check_stageable_path(root: &Path, rel: &str, is_untracked: bool) -> Resul
                 | "lakefile.lean"
                 | "lean-toolchain"
         ) || norm.starts_with("threads/")
+            || norm.starts_with("formal/")
             || norm.starts_with("library/excerpts/")
             || norm.starts_with("library/transcripts/")
             || norm.starts_with(".evidence/")
@@ -5200,6 +5202,7 @@ mod tests {
                 ignorable: Vec::new(),
                 summary: format!("Checked by {reviewer}"),
                 verified_at: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
+                extra: BTreeMap::new(),
             };
             crate::manuscript::save_manuscript_receipt(
                 &alice,
@@ -5298,6 +5301,83 @@ mod tests {
             assert!(
                 broken.contains("main/manuscript-intro"),
                 "broken_locks_in_ref must detect broken locks on `manuscript-*` cards, got {broken:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn check_stageable_path_allows_root_formal_and_git_handles_non_ascii_paths() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            crate::workspace::init_workspace(
+                root,
+                "FormalUnicode",
+                "main",
+                crate::model::VerificationMode::Informal,
+            )
+            .unwrap();
+            fs::create_dir_all(root.join("formal/.lake/build")).unwrap();
+            fs::write(
+                root.join("formal/Lemma.lean"),
+                "theorem ok : True := trivial\n",
+            )
+            .unwrap();
+            fs::write(root.join("formal/.lake/build/out.olean"), "bin").unwrap();
+
+            assert!(
+                check_stageable_path(root, "formal/Lemma.lean", true).is_ok(),
+                "untracked formal/*.lean must be auto-stageable"
+            );
+            assert!(
+                check_stageable_path(root, "formal/.lake/build/out.olean", true).is_err(),
+                "formal/.lake caches must remain blocked"
+            );
+
+            run_git_ok(root, &["init", "-b", "main"], None)
+                .await
+                .unwrap();
+            run_git_ok(root, &["config", "user.name", "Alice"], None)
+                .await
+                .unwrap();
+            run_git_ok(root, &["config", "user.email", "alice@example.test"], None)
+                .await
+                .unwrap();
+            run_git_ok(root, &["add", "-A"], None).await.unwrap();
+            run_git_ok(root, &["commit", "-m", "init"], None)
+                .await
+                .unwrap();
+            let base = run_git_ok(root, &["rev-parse", "HEAD"], None)
+                .await
+                .unwrap()
+                .trim()
+                .to_string();
+
+            let accented_rel = "threads/main/notes/Erdős.tex";
+            fs::create_dir_all(root.join("threads/main/notes")).unwrap();
+            fs::write(root.join(accented_rel), "\\section{Erdős}\n").unwrap();
+            run_git_ok(root, &["add", "--", accented_rel], None)
+                .await
+                .unwrap();
+            run_git_ok(root, &["commit", "-m", "add accented note"], None)
+                .await
+                .unwrap();
+
+            let commits = list_commits_range(root, &format!("{base}..HEAD"), 10).await;
+            assert_eq!(commits.len(), 1);
+            assert!(
+                commits[0].files.iter().any(|f| f == accented_rel),
+                "expected unescaped UTF-8 filename `{accented_rel}`, got {:?}",
+                commits[0].files
+            );
+
+            let diff_names = run_git_ok(root, &["diff", "--name-only", &base, "HEAD"], None)
+                .await
+                .unwrap();
+            assert!(
+                diff_names.lines().any(|l| l == accented_rel),
+                "diff --name-only must emit unescaped UTF-8 path, got {diff_names:?}"
             );
         });
     }

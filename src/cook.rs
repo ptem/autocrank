@@ -3510,10 +3510,6 @@ pub async fn validate_cook_branch_target(ws_root: &Path, branch: &str) -> Result
     })
 }
 
-fn excerpt_receipt_eq(a: &ExcerptVerifyReceipt, b: &ExcerptVerifyReceipt) -> bool {
-    a == b
-}
-
 fn human_only_statement_history(ev: &EvidenceFile) -> Vec<&StatementHistoryEntry> {
     ev.statement_history
         .iter()
@@ -3605,9 +3601,7 @@ pub async fn detect_unauthorized_evidence_tampering_for_card(
                         }
                     },
                 };
-                let unchanged = base_rec
-                    .as_ref()
-                    .is_some_and(|b| excerpt_receipt_eq(b, &branch_rec));
+                let unchanged = base_rec.as_ref().is_some_and(|b| b == &branch_rec);
                 if !unchanged {
                     let downgraded_human = base_rec
                         .as_ref()

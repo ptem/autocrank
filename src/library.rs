@@ -1102,48 +1102,21 @@ pub fn parse_mathlib_ref(input: &str) -> Option<(Option<String>, String)> {
     None
 }
 
-/// Parse an `http://` or `https://` URL into lowercase `(host, path)` without substring spoofing.
+/// Parse an `http://` or `https://` URL into lowercase `(host, path)` via WHATWG `url::Url`
+/// so authority tricks like `https://evil.com\@stacks.math.columbia.edu/...` cannot spoof hosts.
 fn parse_http_host_and_path(raw: &str) -> Option<(String, String)> {
-    let t = raw.trim();
-    let rest = if t
-        .as_bytes()
-        .get(..8)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
-    {
-        &t[8..]
-    } else if t
-        .as_bytes()
-        .get(..7)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
-    {
-        &t[7..]
-    } else {
-        return None;
-    };
-    let split_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..split_idx];
-    if authority.is_empty() {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let after_userinfo = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
-    let host_raw = if let Some(after_lbr) = after_userinfo.strip_prefix('[') {
-        after_lbr.split_once(']')?.0
-    } else {
-        after_userinfo
-            .split_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(after_userinfo)
-    };
-    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host.is_empty() {
         return None;
     }
-    let tail = &rest[split_idx..];
-    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
-    let path = tail[..path_end].to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
     Some((host, path))
 }
 
@@ -1282,13 +1255,14 @@ pub fn parse_locator_input(
         let b = b.trim();
         if is_pos_digits(a)
             && is_pos_digits(b)
-            && let Ok(n) = a.parse::<u32>()
+            && let (Ok(a_num), Ok(b_num)) = (a.parse::<u32>(), b.parse::<u32>())
+            && a_num <= b_num
         {
-            return (Some(format!("{a}-{b}")), Some(n), None);
+            return (Some(format!("{a}-{b}")), Some(a_num), None);
         }
     }
     // Mixed locator with explicit word-bounded `p. N` / `pp. N`: keep full locator AND populate `page_start`.
-    fn find_page_marker<'a>(norm_dashes: &'a str, low: &str, marker: &str) -> Option<&'a str> {
+    fn find_page_hint(norm_dashes: &str, low: &str, marker: &str) -> Option<u32> {
         let mut offset = 0usize;
         while let Some(rel) = low[offset..].find(marker) {
             let idx = offset + rel;
@@ -1297,27 +1271,24 @@ pub fn parse_locator_input(
                     .chars()
                     .next_back()
                     .is_some_and(|c| c.is_ascii_alphabetic());
+            let next_offset = idx + marker.len();
             if boundary_ok {
-                return Some(&norm_dashes[idx + marker.len()..]);
+                let tail = norm_dashes[next_offset..].trim_start();
+                let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty()
+                    && !digits.starts_with('0')
+                    && let Ok(p) = digits.parse::<u32>()
+                    && p > 0
+                {
+                    return Some(p);
+                }
             }
-            offset = idx + marker.len();
+            offset = next_offset;
         }
         None
     }
-    let page_hint = find_page_marker(&norm_dashes, &low, "pp.")
-        .or_else(|| find_page_marker(&norm_dashes, &low, "p."))
-        .and_then(|tail| {
-            let digits: String = tail
-                .chars()
-                .skip_while(|c| !c.is_ascii_digit())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if digits.starts_with('0') {
-                None
-            } else {
-                digits.parse::<u32>().ok().filter(|&p| p > 0)
-            }
-        });
+    let page_hint = find_page_hint(&norm_dashes, &low, "pp.")
+        .or_else(|| find_page_hint(&norm_dashes, &low, "p."));
     (None, page_hint, Some(trimmed.to_string()))
 }
 
@@ -1738,40 +1709,114 @@ async fn unpack_arxiv_eprint_safe(raw_bytes: &[u8], tex_dir: &Path) -> Result<bo
     Ok(has_tex)
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+fn decode_xml_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let entity = &after_amp[..semi];
+            let decoded = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Find the next opening `<tag ...>` (respecting tag-name boundaries), returning
+/// `(start_offset, after_gt_offset, is_self_closing)`.
+fn find_xml_open_tag(xml: &str, tag: &str) -> Option<(usize, usize, bool)> {
     let open = format!("<{tag}");
-    let start = xml.find(&open)?;
-    let after_gt = xml[start..].find('>')? + start + 1;
+    let bytes = xml.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = xml[search..].find(&open) {
+        let start = search + rel;
+        let name_end = start + open.len();
+        let next_byte = bytes.get(name_end).copied();
+        let valid_boundary =
+            next_byte.is_some_and(|b| matches!(b, b'>' | b'/') || b.is_ascii_whitespace());
+        if !valid_boundary {
+            search = name_end;
+            continue;
+        }
+        let gt_rel = xml[name_end..].find('>')?;
+        let gt_idx = name_end + gt_rel;
+        let self_closing = xml[name_end..gt_idx].trim_end().ends_with('/');
+        return Some((start, gt_idx + 1, self_closing));
+    }
+    None
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let close = format!("</{tag}>");
-    let end = xml[after_gt..].find(&close)? + after_gt;
-    Some(
-        xml[after_gt..end]
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    let mut cursor = xml;
+    while let Some((_, after_gt, self_closing)) = find_xml_open_tag(cursor, tag) {
+        if self_closing {
+            cursor = &cursor[after_gt..];
+            continue;
+        }
+        let end = cursor[after_gt..].find(&close)? + after_gt;
+        return Some(
+            decode_xml_entities(&cursor[after_gt..end])
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    None
 }
 
 fn extract_arxiv_citation(atom_xml: &str, arxiv_id: &str) -> String {
-    let entry = atom_xml
-        .find("<entry>")
-        .map_or(atom_xml, |i| &atom_xml[i..]);
+    let mut entry = atom_xml;
+    let mut search = atom_xml;
+    while let Some((start, after_gt, self_closing)) = find_xml_open_tag(search, "entry") {
+        if self_closing {
+            search = &search[after_gt..];
+            continue;
+        }
+        entry = &search[start..];
+        break;
+    }
     let title = extract_xml_tag(entry, "title").unwrap_or_else(|| format!("arXiv:{arxiv_id}"));
     let year = extract_xml_tag(entry, "published")
         .map(|d| d.chars().take(4).collect::<String>())
         .unwrap_or_default();
     let mut authors = Vec::new();
     let mut cursor = entry;
-    while let Some(a_idx) = cursor.find("<author>") {
-        let rest = &cursor[a_idx + 8..];
+    while let Some((_, after_gt, self_closing)) = find_xml_open_tag(cursor, "author") {
+        let rest = &cursor[after_gt..];
+        if self_closing {
+            cursor = rest;
+            continue;
+        }
         if let Some(a_end) = rest.find("</author>") {
             if let Some(name) = extract_xml_tag(&rest[..a_end], "name") {
                 authors.push(name);
             }
-            cursor = &rest[a_end + 9..];
+            cursor = &rest[a_end + "</author>".len()..];
         } else {
             break;
         }
@@ -2092,10 +2137,7 @@ pub async fn add_local_pdf_with_options(
     let clean_url = opts
         .url
         .map(str::trim)
-        .filter(|u| {
-            (u.starts_with("https://") || u.starts_with("http://"))
-                && !u.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        })
+        .filter(|u| crate::model::is_safe_http_url(u))
         .map(str::to_string);
     let default_note = if opts.scanned {
         "Scanned/handwritten PDF (`--scanned`); inspect visually via `source render-page` or attach a transcript.".to_string()
@@ -2490,9 +2532,7 @@ fn validate_opt_http_url(raw: Option<&str>) -> Result<Option<String>> {
     let Some(u) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if !(u.starts_with("https://") || u.starts_with("http://"))
-        || u.bytes().any(|b| b <= 0x20 || b == 0x7f)
-    {
+    if !crate::model::is_safe_http_url(u) {
         bail!(
             "invalid URL `{u}` (must start with `https://` or `http://` and contain no whitespace)"
         );
@@ -3471,7 +3511,7 @@ pub async fn render_pdf_pages(
         bail!("invalid source id `{source_id}`");
     }
     let (first, last) = parse_page_range(page_spec)?;
-    if last.saturating_sub(first) > 40 {
+    if last.saturating_sub(first) >= 40 {
         bail!(
             "refusing to render {} pages at once (max 40 per call); split the range",
             last - first + 1
@@ -3703,6 +3743,123 @@ fn read_braced_arg(s: &str, start: usize) -> Option<(String, usize)> {
     None
 }
 
+/// Strip `\begin{comment}...\end{comment}` and `\iffalse...\fi` blocks (tracking nested TeX
+/// conditionals conservatively) from `%`-stripped TeX source so commented-out theorems never
+/// satisfy `OpenedTexExact`.
+fn strip_tex_comment_blocks(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    let read_cmd = |pos: usize| -> Option<(&str, usize)> {
+        if pos >= len || bytes[pos] != b'\\' {
+            return None;
+        }
+        let mut end = pos + 1;
+        while end < len && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        if end > pos + 1 {
+            Some((&s[pos + 1..end], end))
+        } else {
+            None
+        }
+    };
+
+    while i < len {
+        if bytes[i] == b'\\' {
+            // Preserve `\\` control symbol intact so `\\iffalse` is not parsed as `\iffalse`.
+            if i + 1 < len && bytes[i + 1] == b'\\' {
+                out.push_str("\\\\");
+                i += 2;
+                continue;
+            }
+            if let Some((cmd, after_cmd)) = read_cmd(i) {
+                if cmd == "begin"
+                    && let Some((env_raw, after_begin)) = read_braced_arg(s, after_cmd)
+                    && env_raw.trim() == "comment"
+                {
+                    let mut scan = after_begin;
+                    let mut end_idx = len;
+                    while scan < len {
+                        if bytes[scan] == b'\\' {
+                            if scan + 1 < len && bytes[scan + 1] == b'\\' {
+                                scan += 2;
+                                continue;
+                            }
+                            if let Some((ecmd, eafter)) = read_cmd(scan)
+                                && ecmd == "end"
+                                && let Some((eenv, eclose)) = read_braced_arg(s, eafter)
+                                && eenv.trim() == "comment"
+                            {
+                                end_idx = eclose;
+                                break;
+                            }
+                        }
+                        scan += 1;
+                    }
+                    out.push(' ');
+                    i = end_idx;
+                    continue;
+                }
+                if cmd == "iffalse" {
+                    let mut depth = 1usize;
+                    let mut scan = after_cmd;
+                    let mut end_idx = len;
+                    while scan < len {
+                        if bytes[scan] == b'\\' {
+                            if scan + 1 < len && bytes[scan + 1] == b'\\' {
+                                scan += 2;
+                                continue;
+                            }
+                            if let Some((inner_cmd, inner_after)) = read_cmd(scan) {
+                                if inner_cmd == "fi" {
+                                    depth -= 1;
+                                    scan = inner_after;
+                                    if depth == 0 {
+                                        end_idx = scan;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if inner_cmd == "else" && depth == 1 {
+                                    end_idx = inner_after;
+                                    break;
+                                }
+                                let next_non_ws = bytes[inner_after..]
+                                    .iter()
+                                    .copied()
+                                    .find(|b| !b.is_ascii_whitespace());
+                                let is_nested_if = matches!(inner_cmd, "if" | "iftrue" | "iffalse")
+                                    || (inner_cmd.starts_with("if")
+                                        && inner_cmd != "iff"
+                                        && inner_cmd != "ifthenelse"
+                                        && next_non_ws != Some(b'{'));
+                                if is_nested_if {
+                                    depth += 1;
+                                }
+                                scan = inner_after;
+                                continue;
+                            }
+                        }
+                        scan += 1;
+                    }
+                    out.push(' ');
+                    i = end_idx;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn collect_tex_files(dir: &Path, depth: usize, out: &mut Vec<String>) {
     if depth > 6 {
         return;
@@ -3726,7 +3883,7 @@ fn collect_tex_files(dir: &Path, depth: usize, out: &mut Vec<String>) {
             .is_some_and(|e| e.eq_ignore_ascii_case("tex"))
             && let Ok(raw) = fs::read_to_string(&p)
         {
-            out.push(strip_tex_comments(&raw));
+            out.push(strip_tex_comment_blocks(&strip_tex_comments(&raw)));
         }
     }
 }
@@ -3791,8 +3948,34 @@ fn collect_theorem_env_sets(tex_files: &[String]) -> (BTreeSet<String>, BTreeSet
                 if let Some((display, end_idx)) = read_braced_arg(tex, rest_idx) {
                     let env_clean = env_name.trim().to_string();
                     let disp_low = display.trim().to_ascii_lowercase();
-                    if disp_low.contains("conjecture") {
+                    if [
+                        "conjecture",
+                        "open problem",
+                        "hypothesis",
+                        "hypotheses",
+                        "question",
+                    ]
+                    .iter()
+                    .any(|kw| disp_low.contains(kw))
+                    {
+                        trusted.remove(&env_clean);
                         conjectures.insert(env_clean);
+                    } else if [
+                        "remark",
+                        "counterexample",
+                        "example",
+                        "warning",
+                        "proof",
+                        "note",
+                        "comment",
+                        "problem",
+                        "exercise",
+                    ]
+                    .iter()
+                    .any(|kw| disp_low.contains(kw))
+                    {
+                        trusted.remove(&env_clean);
+                        conjectures.remove(&env_clean);
                     } else if [
                         "theorem",
                         "lemma",
@@ -3807,6 +3990,7 @@ fn collect_theorem_env_sets(tex_files: &[String]) -> (BTreeSet<String>, BTreeSet
                     .iter()
                     .any(|kw| disp_low.contains(kw))
                     {
+                        conjectures.remove(&env_clean);
                         trusted.insert(env_clean);
                     }
                     idx = end_idx;
@@ -6202,12 +6386,21 @@ mod tests {
     #[test]
     fn parse_http_host_and_path_handles_idn_utf8_without_panicking() {
         let parsed = parse_http_host_and_path("http://ümlaut.de/paper.pdf").unwrap();
-        assert_eq!(parsed.0, "ümlaut.de");
+        assert_eq!(parsed.0, "xn--mlaut-jva.de");
         assert_eq!(parsed.1, "/paper.pdf");
         let parsed_https = parse_http_host_and_path("HTTPS://Ä.example/path").unwrap();
-        assert_eq!(parsed_https.0, "Ä.example".to_ascii_lowercase());
+        assert_eq!(parsed_https.0, "xn--4ca.example");
         assert_eq!(parsed_https.1, "/path");
         assert!(parse_http_host_and_path("ftp://ümlaut.de").is_none());
+
+        // Backslash-authority trick must resolve to `evil.com`, never `stacks.math.columbia.edu`.
+        let spoof = "https://evil.com\\@stacks.math.columbia.edu/tag/004Z";
+        let spoof_parsed = parse_http_host_and_path(spoof).unwrap();
+        assert_eq!(spoof_parsed.0, "evil.com");
+        assert!(
+            parse_stacks_tag(spoof).is_none(),
+            "backslash-authority spoof must not parse as Stacks tag"
+        );
     }
 
     #[tokio::test]
@@ -6687,5 +6880,271 @@ Trailing note after fence.
         let (v2, n2) = split_excerpt_body(&appended);
         assert_eq!(v2, verbatim_only.trim());
         assert_eq!(n2, "- New note");
+    }
+
+    #[test]
+    fn opened_tex_exact_filters_conjecture_overrides_remark_names_and_comment_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tex_dir = root.join("library/blobs/p-filter-src");
+        fs::create_dir_all(&tex_dir).unwrap();
+        fs::write(
+            tex_dir.join("main.tex"),
+            "\\newtheorem{claim}{Conjecture}\n\
+             \\newtheorem{remthm}{Remark on Theorem}\n\
+             \\newtheorem{ctex}{Counterexample to Theorem}\n\
+             \\newtheorem{fact}{Remark}\n\
+             \\newtheorem{qenv}{Open Problem}\n\
+             \\begin{claim}\n\
+             Every even integer above 2 is a sum of two primes.\n\
+             \\end{claim}\n\
+             \\begin{remthm}\n\
+             Remark text about theorem hypotheses.\n\
+             \\end{remthm}\n\
+             \\begin{ctex}\n\
+             Counterexample graph on five vertices.\n\
+             \\end{ctex}\n\
+             \\begin{fact}\n\
+             Repurposed fact environment holding a remark.\n\
+             \\end{fact}\n\
+             \\begin{qenv}\n\
+             Does every expander admit a short basis?\n\
+             \\end{qenv}\n\
+             \\begin{comment}\n\
+             \\begin{theorem}\n\
+             Scrapped theorem inside comment environment.\n\
+             \\end{theorem}\n\
+             \\end{comment}\n\
+             \\iffalse\n\
+             \\iftrue\n\
+             nested conditional\n\
+             \\fi\n\
+             \\begin{theorem}\n\
+             Scrapped theorem inside nested iffalse block.\n\
+             \\end{theorem}\n\
+             \\fi\n\
+             \\iffalse\n\
+             Note: $A \\iff B$ uses math iff, not a TeX conditional.\n\
+             \\fi\n\
+             \\begin{theorem}\n\
+             Live theorem after math iff inside iffalse: $P \\iff Q$.\n\
+             \\end{theorem}\n",
+        )
+        .unwrap();
+        let mut idx = LibraryIndex::default();
+        idx.sources.insert(
+            "p-filter".into(),
+            LibrarySource {
+                citation: "Filter Test Paper".into(),
+                provenance: SourceProvenance::OpenedTex,
+                kind: Some(SourceKind::Arxiv),
+                arxiv_id: Some("2501.00001".into()),
+                doi: None,
+                url: None,
+                pdf_url: None,
+                identifier: None,
+                bibtex: None,
+                ref_note: String::new(),
+                pdf_blob: None,
+                tex_dir: Some("blobs/p-filter-src".into()),
+                text_cache: None,
+                transcript: None,
+                sha256: None,
+            },
+        );
+        save_library_index(root, &idx).unwrap();
+
+        // `\newtheorem{claim}{Conjecture}` removes `claim` from `trusted`, so bare body fails...
+        assert!(!excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "Every even integer above 2 is a sum of two primes."
+        ));
+        // ...while explicit `\begin{claim}...\end{claim}` still matches as a conjecture env.
+        assert!(excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "\\begin{claim}\nEvery even integer above 2 is a sum of two primes.\n\\end{claim}"
+        ));
+        // `\newtheorem{qenv}{Open Problem}` requires explicit conjecture framing too.
+        assert!(!excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "Does every expander admit a short basis?"
+        ));
+        assert!(excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "\\begin{qenv}\nDoes every expander admit a short basis?\n\\end{qenv}"
+        ));
+        // Remark/Counterexample display names and repurposed default `fact` must never match.
+        assert!(!excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "Remark text about theorem hypotheses."
+        ));
+        assert!(!excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "\\begin{remthm}\nRemark text about theorem hypotheses.\n\\end{remthm}"
+        ));
+        assert!(!excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "Counterexample graph on five vertices."
+        ));
+        assert!(!excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "Repurposed fact environment holding a remark."
+        ));
+        // Commented-out theorems in `\begin{comment}` or `\iffalse...\fi` must never match.
+        assert!(!excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "Scrapped theorem inside comment environment."
+        ));
+        assert!(!excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "Scrapped theorem inside nested iffalse block."
+        ));
+        // Live theorem after `\iffalse ... \iff ... \fi` still matches cleanly.
+        assert!(excerpt_matches_source_tex(
+            root,
+            "p-filter",
+            "Live theorem after math iff inside iffalse: $P \\iff Q$."
+        ));
+    }
+
+    #[test]
+    fn library_offline_edge_cases_render_cap_locators_xml_backfill_transcript_and_doi() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. `render_pdf_pages` rejects 41 pages (`1-41`) and allows 40 (`1-40`, reaching missing source).
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err_41 = rt
+            .block_on(render_pdf_pages(root, "p1", "1-41", None, 150))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_41.contains("41 pages") && err_41.contains("max 40"),
+            "41-page request must be rejected by cap: {err_41}"
+        );
+        let err_40 = rt
+            .block_on(render_pdf_pages(root, "p1", "1-40", None, 150))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_40.contains("unknown library source"),
+            "40-page request must pass the cap check: {err_40}"
+        );
+
+        // 2. `parse_locator_input` rejects reversed ranges and does not skip arbitrary words after `p.`.
+        assert_eq!(
+            parse_locator_input("10-5", None),
+            (None, None, Some("10-5".to_string()))
+        );
+        assert_eq!(
+            parse_locator_input("5-10", None),
+            (Some("5-10".to_string()), Some(5), None)
+        );
+        assert_eq!(
+            parse_locator_input("p. iv, Theorem 3", None),
+            (None, None, Some("p. iv, Theorem 3".to_string()))
+        );
+        assert_eq!(
+            parse_locator_input("§II.5, p. 112", None),
+            (None, Some(112), Some("§II.5, p. 112".to_string()))
+        );
+        assert_eq!(
+            parse_locator_input("p. iv, p. 12", None),
+            (None, Some(12), Some("p. iv, p. 12".to_string()))
+        );
+
+        // 3. `extract_xml_tag` & `extract_arxiv_citation`: tag boundaries, self-closing tags, attributes, single-pass entities.
+        let atom = r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Feed Title Should Not Match Entry</title>
+  <entry xml:lang="en">
+    <title_alt>Wrong Prefix Tag</title_alt>
+    <title/>
+    <title type="text">A &amp;lt; B &amp; &quot;Quotes&quot; &apos;Ok&apos; &#39;Num&#39;</title>
+    <published>2024-03-01T00:00:00Z</published>
+    <author xml:lang="en"><name>Ada Lovelace</name></author>
+    <author><name>Emmy Noether</name></author>
+  </entry>
+</feed>"#;
+        let cite = extract_arxiv_citation(atom, "2403.00001");
+        assert_eq!(
+            cite,
+            "Ada Lovelace & Emmy Noether, A &lt; B & \"Quotes\" 'Ok' 'Num' (2024, arXiv:2403.00001)"
+        );
+
+        // 4. `backfill_excerpt_receipts` positive backfill + idempotence, and `attach_transcript` non-UTF-8 rejection.
+        crate::workspace::init_workspace(
+            root,
+            "BackfillTest",
+            "t1",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+        let mut idx = LibraryIndex::default();
+        idx.sources.insert(
+            "p1".into(),
+            LibrarySource {
+                citation: "Paper 1".into(),
+                provenance: SourceProvenance::LocalPdf,
+                kind: None,
+                arxiv_id: None,
+                doi: None,
+                url: None,
+                pdf_url: None,
+                identifier: None,
+                bibtex: None,
+                ref_note: String::new(),
+                pdf_blob: None,
+                tex_dir: None,
+                text_cache: None,
+                transcript: None,
+                sha256: None,
+            },
+        );
+        save_library_index(root, &idx).unwrap();
+        fs::create_dir_all(root.join("library/excerpts/p1")).unwrap();
+        fs::write(
+            root.join("library/excerpts/p1/thm1.md"),
+            "+++\ntitle = \"Theorem 1\"\nstatus = \"verified\"\n+++\n\nVerbatim theorem text.\n",
+        )
+        .unwrap();
+        assert_eq!(backfill_excerpt_receipts(root).unwrap(), 1);
+        assert!(root.join(".evidence/_excerpts/p1/thm1.json").is_file());
+        assert_eq!(
+            backfill_excerpt_receipts(root).unwrap(),
+            0,
+            "backfill must be idempotent"
+        );
+
+        let bad_utf8 = root.join("bad_transcript.md");
+        fs::write(&bad_utf8, [0xff_u8, 0xfe, 0x00, 0x80]).unwrap();
+        let tr_err = attach_transcript(root, "p1", &bad_utf8)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            tr_err.contains("UTF-8") || tr_err.contains("utf-8"),
+            "non-UTF-8 transcript must be rejected: {tr_err}"
+        );
+
+        // 5. `normalize_doi` edge cases (SICI punctuation, traversal, backslash, bounds).
+        assert_eq!(
+            normalize_doi("10.1002/(SICI)1097-0142(19991115)86:10<2000::AID-CNCR18>3.0.CO;2-M")
+                .as_deref(),
+            Some("10.1002/(SICI)1097-0142(19991115)86:10<2000::AID-CNCR18>3.0.CO;2-M")
+        );
+        assert_eq!(normalize_doi("10.1000/abc/../def"), None);
+        assert_eq!(normalize_doi("10.1000/abc\\def"), None);
+        assert_eq!(normalize_doi("10.123/short-prefix"), None);
+        assert_eq!(normalize_doi("10.1234567890/too-long-prefix"), None);
     }
 }

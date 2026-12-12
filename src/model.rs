@@ -330,6 +330,12 @@ pub struct LibrarySource {
     pub sha256: Option<String>,
 }
 
+/// True iff `s` is an `http://` or `https://` URL with no ASCII whitespace or control bytes.
+pub(crate) fn is_safe_http_url(s: &str) -> bool {
+    (s.starts_with("https://") || s.starts_with("http://"))
+        && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
 impl LibrarySource {
     pub fn effective_kind(&self) -> SourceKind {
         if let Some(k) = self.kind {
@@ -351,7 +357,7 @@ impl LibrarySource {
             .pdf_url
             .as_deref()
             .map(str::trim)
-            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .filter(|u| is_safe_http_url(u))
         {
             return Some(u);
         }
@@ -364,7 +370,7 @@ impl LibrarySource {
                 .url
                 .as_deref()
                 .map(str::trim)
-                .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+                .filter(|u| is_safe_http_url(u));
         }
         None
     }
@@ -394,31 +400,13 @@ impl LibrarySource {
             .as_deref()
             .or(self.pdf_url.as_deref())
             .map(str::trim)
-            .filter(|u| {
-                (u.starts_with("https://") || u.starts_with("http://"))
-                    && !u.bytes().any(|b| b <= 0x20 || b == 0x7f)
-            })
+            .filter(|u| is_safe_http_url(u))
     }
 
     /// Canonical `https://doi.org/<doi>` URL when `doi` is clean.
     pub fn canonical_doi_url(&self) -> Option<String> {
-        let raw = self.doi.as_deref()?.trim();
-        let clean = raw
-            .strip_prefix("https://doi.org/")
-            .or_else(|| raw.strip_prefix("http://doi.org/"))
-            .or_else(|| raw.strip_prefix("https://dx.doi.org/"))
-            .or_else(|| raw.strip_prefix("http://dx.doi.org/"))
-            .or_else(|| raw.strip_prefix("doi:"))
-            .or_else(|| raw.strip_prefix("DOI:"))
-            .unwrap_or(raw)
-            .trim();
-        if clean.is_empty()
-            || clean
-                .bytes()
-                .any(|b| b <= 0x20 || b == 0x7f || b == b'?' || b == b'#')
-        {
-            return None;
-        }
+        let raw = self.doi.as_deref()?;
+        let clean = crate::library::normalize_doi(raw)?;
         Some(format!("https://doi.org/{clean}"))
     }
 }

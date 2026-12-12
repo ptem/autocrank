@@ -10,7 +10,7 @@ use crate::workspace::{Workspace, safe_join, slugify};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,6 +71,8 @@ pub struct ManuscriptVerifyReceipt {
     pub ignorable: Vec<String>,
     pub summary: String,
     pub verified_at: DateTime<Utc>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +142,97 @@ fn strip_tex_comment(line: &str) -> &str {
     line
 }
 
+/// Mask Typst `//...` line comments and nested `/*...*/` block comments with ASCII spaces
+/// while preserving newlines, `%` characters, and `"..."` string contents (so `https://` inside
+/// a string is not misread as a comment, while leaked markers remain detectable).
+fn strip_typst_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                let end_str = bytes[i] == b'"';
+                i += 1;
+                if end_str {
+                    break;
+                }
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] != b'\n' {
+                        out[i] = b' ';
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "only ASCII comment bytes are replaced with ASCII spaces"
+    )]
+    String::from_utf8(out).expect("strip_typst_comments preserves valid UTF-8")
+}
+
+fn is_slug_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn contains_slug_token(line: &str, slug: &str) -> bool {
+    if slug.is_empty() {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = line[offset..].find(slug) {
+        let start = offset + rel;
+        let end = start + slug.len();
+        let left_ok = start == 0 || !is_slug_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_slug_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+        while offset < line.len() && !line.is_char_boundary(offset) {
+            offset += 1;
+        }
+    }
+    false
+}
+
 fn extract_braced_args<'a>(line: &'a str, cmd: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut rest = line;
@@ -158,10 +251,19 @@ fn extract_braced_args<'a>(line: &'a str, cmd: &str) -> Vec<&'a str> {
     out
 }
 
-/// Deterministic zero-token audit of a standalone manuscript before spending LLM referee tokens.
+/// Deterministic zero-token audit of a standalone LaTeX manuscript before spending LLM referee tokens.
+#[cfg(test)]
 pub fn run_manuscript_prechecks(raw: &str) -> ManuscriptPrecheckReport {
+    run_manuscript_prechecks_with_mode(raw, false)
+}
+
+fn run_manuscript_prechecks_with_mode(raw: &str, is_typst: bool) -> ManuscriptPrecheckReport {
     let budget = manuscript_char_budget();
-    let body = extract_document_body(raw);
+    let body = if is_typst {
+        raw
+    } else {
+        extract_document_body(raw)
+    };
     let body_chars = body.chars().count();
     let mut report = ManuscriptPrecheckReport {
         blockers: Vec::new(),
@@ -215,8 +317,20 @@ pub fn run_manuscript_prechecks(raw: &str) -> ManuscriptPrecheckReport {
     let mut refs: Vec<(usize, String)> = Vec::new();
     let mut seen_blockers: BTreeSet<String> = BTreeSet::new();
 
-    for (idx, line) in body.lines().enumerate() {
-        let code_line = strip_tex_comment(line);
+    let typst_stripped;
+    let scan_body = if is_typst {
+        typst_stripped = strip_typst_comments(body);
+        typst_stripped.as_str()
+    } else {
+        body
+    };
+
+    for (idx, line) in scan_body.lines().enumerate() {
+        let code_line = if is_typst {
+            line
+        } else {
+            strip_tex_comment(line)
+        };
         let lno = idx + 1;
 
         for (needle, desc) in &leak_needles {
@@ -236,40 +350,42 @@ pub fn run_manuscript_prechecks(raw: &str) -> ManuscriptPrecheckReport {
             }
         }
 
-        for lbl in extract_braced_args(code_line, "\\label{") {
-            labels.insert(lbl.to_string());
-        }
-        for cmd in ["\\ref{", "\\eqref{"] {
-            for r in extract_braced_args(code_line, cmd) {
-                refs.push((lno, r.to_string()));
+        if !is_typst {
+            for lbl in extract_braced_args(code_line, "\\label{") {
+                labels.insert(lbl.to_string());
+            }
+            for cmd in ["\\ref{", "\\eqref{"] {
+                for r in extract_braced_args(code_line, cmd) {
+                    refs.push((lno, r.to_string()));
+                }
             }
         }
     }
 
-    if !labels.is_empty() {
-        let mut reported_refs = BTreeSet::new();
-        for (lno, r) in refs {
-            if !labels.contains(&r) && reported_refs.insert(r.clone()) {
-                report.warnings.push(ManuscriptPrecheckFinding {
-                    code: "unresolved_ref".into(),
-                    message: format!(
-                        "Line {lno}: `\\ref{{{r}}}` has no matching `\\label{{{r}}}` in this file (check if defined in an `\\input` file or misspelled)."
-                    ),
-                });
-            }
+    let mut reported_refs = BTreeSet::new();
+    for (lno, r) in refs {
+        if !labels.contains(&r) && reported_refs.insert(r.clone()) {
+            report.warnings.push(ManuscriptPrecheckFinding {
+                code: "unresolved_ref".into(),
+                message: format!(
+                    "Line {lno}: `\\ref{{{r}}}` has no matching `\\label{{{r}}}` in this file (check if defined in an `\\input` file or misspelled)."
+                ),
+            });
         }
     }
 
     report
 }
 
-/// Run deterministic manuscript prechecks plus a thread-aware check warning if the draft cites
-/// any `kind = "dead_end"` card slug as a result.
-pub fn run_manuscript_prechecks_in_thread(
+/// Path-aware manuscript prechecks: uses Typst comment syntax (`//`, `/* ... */`) for `.typ`
+/// files and TeX comment syntax (`%`) otherwise, plus word-bounded dead-end slug scanning.
+pub fn run_manuscript_prechecks_for_path(
     raw: &str,
+    rel_path: &str,
     td: Option<&crate::workspace::ThreadData>,
 ) -> ManuscriptPrecheckReport {
-    let mut report = run_manuscript_prechecks(raw);
+    let is_typst = rel_path.to_ascii_lowercase().ends_with(".typ");
+    let mut report = run_manuscript_prechecks_with_mode(raw, is_typst);
     let Some(td) = td else {
         return report;
     };
@@ -282,16 +398,31 @@ pub fn run_manuscript_prechecks_in_thread(
     if dead_slugs.is_empty() {
         return report;
     }
-    let body = extract_document_body(raw);
+    let body = if is_typst {
+        raw
+    } else {
+        extract_document_body(raw)
+    };
+    let typst_stripped;
+    let scan_body = if is_typst {
+        typst_stripped = strip_typst_comments(body);
+        typst_stripped.as_str()
+    } else {
+        body
+    };
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for (idx, line) in body.lines().enumerate() {
-        let code_line = strip_tex_comment(line);
+    for (idx, line) in scan_body.lines().enumerate() {
+        let code_line = if is_typst {
+            line
+        } else {
+            strip_tex_comment(line)
+        };
         let lno = idx + 1;
         for slug in &dead_slugs {
             if seen.contains(slug) {
                 continue;
             }
-            if code_line.contains(slug) {
+            if contains_slug_token(code_line, slug) {
                 seen.insert(slug);
                 report.warnings.push(ManuscriptPrecheckFinding {
                     code: "dead_end_ref".into(),
@@ -618,7 +749,7 @@ pub async fn verify_manuscript_with_lock(
     let raw = fs::read_to_string(&abs)
         .with_context(|| format!("failed reading manuscript {}", abs.display()))?;
     let file_hash = sha256_bytes(raw.as_bytes());
-    let pre = run_manuscript_prechecks_in_thread(&raw, Some(td));
+    let pre = run_manuscript_prechecks_for_path(&raw, rel_path, Some(td));
 
     if !skip_prechecks && pre.has_blockers() {
         let must_fix: Vec<String> = pre
@@ -639,6 +770,7 @@ pub async fn verify_manuscript_with_lock(
                 .collect(),
             summary: "Deterministic manuscript pre-checks blocked LLM referee invocation.".into(),
             verified_at: Utc::now(),
+            extra: BTreeMap::new(),
         };
         let _ev_guard = match evidence_lock {
             Some(m) => Some(m.lock().await),
@@ -699,6 +831,7 @@ pub async fn verify_manuscript_with_lock(
         ignorable,
         summary: parsed.summary,
         verified_at: Utc::now(),
+        extra: BTreeMap::new(),
     };
     let _ev_guard = match evidence_lock {
         Some(m) => Some(m.lock().await),
@@ -845,6 +978,7 @@ SUMMARY: Self-contained and logically sound.
             ignorable: Vec::new(),
             summary: format!("Verified {rel}"),
             verified_at: Utc::now(),
+            extra: BTreeMap::new(),
         };
 
         // 1. Paths with colliding `slugify` outputs write distinct hashed files under `.evidence/_manuscripts/`.
@@ -912,6 +1046,131 @@ SUMMARY: Self-contained and logically sound.
                 .unwrap()
                 .file_hash,
             "new-h"
+        );
+    }
+
+    #[test]
+    fn manuscript_prechecks_handle_zero_labels_typst_comments_and_slug_boundaries() {
+        // 1. Even with zero `\label{...}` declarations, `\ref{lem:ghost}` emits `unresolved_ref`.
+        //    Also `\\% TODO` is a real comment (ignored), whereas `\% TODO` is literal text (caught).
+        let tex_zero_labels = r"\begin{document}
+By Lemma~\ref{lem:ghost} we obtain a complete proof for every prime $p \ge 5$ with uniform spectral gap across all finite regular expanders. \\% TODO ignored after line break
+\end{document}
+";
+        let pre0 = run_manuscript_prechecks(tex_zero_labels);
+        assert!(
+            !pre0.has_blockers(),
+            "line break followed by comment must be ignored: {:?}",
+            pre0.blockers
+        );
+        assert!(
+            pre0.warnings
+                .iter()
+                .any(|w| w.code == "unresolved_ref" && w.message.contains("lem:ghost")),
+            "0-label draft must still warn on unresolved_ref: {:?}",
+            pre0.warnings
+        );
+
+        // 2. Typst manuscripts strip `//` and `/* ... */` comments, preserve `%`, and preserve `"https://..."`.
+        let typ_clean = r#"= Main Theorem
+// TODO ignored in typst line comment
+/* FIXME ignored in /* nested */ typst block comment */
+For every finite group $G$ we obtain a 100% rigorous bound on the spectral gap across all Cayley graphs, see #link("https://example.org/paper")[the reference].
+"#;
+        let pre_typ_clean = run_manuscript_prechecks_for_path(typ_clean, "notes/paper.typ", None);
+        assert!(
+            !pre_typ_clean.has_blockers(),
+            "clean Typst draft must pass prechecks: {:?}",
+            pre_typ_clean.blockers
+        );
+
+        let typ_todo_after_percent = r#"= Main Theorem
+For every finite group $G$ we obtain a 100% rigorous bound on the spectral gap and still have TODO after percent and #link("https://example.org")[url] FIXME after string.
+"#;
+        let pre_typ_bad =
+            run_manuscript_prechecks_for_path(typ_todo_after_percent, "notes/paper.typ", None);
+        assert!(
+            pre_typ_bad
+                .blockers
+                .iter()
+                .any(|b| b.code == "unfinished_marker" && b.message.contains("TODO")),
+            "Typst `%` must not mask trailing TODO: {:?}",
+            pre_typ_bad.blockers
+        );
+        assert!(
+            pre_typ_bad
+                .blockers
+                .iter()
+                .any(|b| b.code == "unfinished_marker" && b.message.contains("FIXME")),
+            "Typst `https://` inside string must not mask trailing FIXME: {:?}",
+            pre_typ_bad.blockers
+        );
+
+        // 3. `dead_end_ref` requires ASCII slug boundaries so prose substrings do not false-positive.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(
+            root,
+            "SlugBound",
+            "t1",
+            crate::model::VerificationMode::Informal,
+        )
+        .unwrap();
+        crate::workspace::create_dead_end_card_with_notes(
+            root,
+            "t1",
+            "Gap Attempt",
+            "Tried gap.",
+            "Failed.",
+            None,
+            Vec::new(),
+            Vec::new(),
+            Some("gap"),
+            None,
+        )
+        .unwrap();
+        crate::workspace::create_dead_end_card_with_notes(
+            root,
+            "t1",
+            "Bound Attempt",
+            "Tried bound.",
+            "Failed.",
+            None,
+            Vec::new(),
+            Vec::new(),
+            Some("bound"),
+            None,
+        )
+        .unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let td = &ws.threads["t1"];
+
+        let prose_only = r"\begin{document}
+We study gapped Hamiltonians with sharp boundary conditions and an upper-bound estimate for every finite connected regular graph of degree at least three.
+\end{document}
+";
+        let pre_prose = run_manuscript_prechecks_for_path(prose_only, "notes/paper.tex", Some(td));
+        assert!(
+            !pre_prose.warnings.iter().any(|w| w.code == "dead_end_ref"),
+            "substrings gapped/boundary/upper-bound must not trigger dead_end_ref: {:?}",
+            pre_prose.warnings
+        );
+
+        let real_cite = r"\begin{document}
+We invoke Lemma~\ref{lem:bound} and the pruned card `gap` directly to close the induction for every finite regular expander of degree at least three.
+\end{document}
+";
+        let pre_cite = run_manuscript_prechecks_for_path(real_cite, "notes/paper.tex", Some(td));
+        let dead_msgs: Vec<&str> = pre_cite
+            .warnings
+            .iter()
+            .filter(|w| w.code == "dead_end_ref")
+            .map(|w| w.message.as_str())
+            .collect();
+        assert_eq!(
+            dead_msgs.len(),
+            2,
+            "exact token refs to `bound` and `gap` must both warn: {dead_msgs:?}"
         );
     }
 }

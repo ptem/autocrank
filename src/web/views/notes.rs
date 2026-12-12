@@ -1,7 +1,7 @@
 use super::shell::{PageChrome, page_shell, render_left_rail};
 use crate::drivers::{DriversFile, runnable_drivers};
 use crate::manuscript::{
-    ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_in_thread,
+    ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_for_path,
 };
 use crate::markdown::{escape_html, render_markdown_in_workspace};
 use crate::merkle::{WorkspaceEvaluation, sha256_file};
@@ -242,7 +242,7 @@ pub fn render_notes_workbench(
     let manuscript_block = if let Some(note) = active_note.filter(|n| n.is_manuscript()) {
         let rel_path = format!("notes/{}", note.slug);
         let cur_hash = sha256_file(&td.dir.join(&rel_path));
-        let pre = run_manuscript_prechecks_in_thread(&note.raw_text, Some(td));
+        let pre = run_manuscript_prechecks_for_path(&note.raw_text, &rel_path, Some(td));
         let mut status_html = String::new();
         if pre.has_blockers() {
             let blist: String = pre

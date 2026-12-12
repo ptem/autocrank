@@ -55,7 +55,17 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
                 if matches!(
                     ext,
-                    "md" | "toml" | "json" | "tex" | "typ" | "py" | "lean" | "sh" | "sage" | "gp"
+                    "md" | "toml"
+                        | "json"
+                        | "tex"
+                        | "typ"
+                        | "bib"
+                        | "py"
+                        | "lean"
+                        | "sh"
+                        | "sage"
+                        | "gp"
+                        | "nix"
                 ) && let Ok(meta) = fs::metadata(&p)
                     && meta.len() <= 2 * 1024 * 1024
                     && let Ok(text) = fs::read_to_string(&p)
@@ -69,7 +79,14 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
     }
 
     let mut hits = Vec::new();
-    for top in ["project.toml", "conventions.toml"] {
+    for top in [
+        "project.toml",
+        "conventions.toml",
+        "lakefile.toml",
+        "lakefile.lean",
+        "flake.nix",
+        "lean-toolchain",
+    ] {
         let p = root.join(top);
         if p.is_file()
             && let Ok(text) = fs::read_to_string(&p)
@@ -80,6 +97,7 @@ pub fn scan_workspace_conflict_markers(root: &Path) -> Vec<String> {
     }
     for dir in [
         "threads",
+        "formal",
         "library/excerpts",
         "library/transcripts",
         ".evidence",
@@ -332,29 +350,35 @@ pub fn merge_toml_table_3way(
     Ok(MergeOutcome::Clean(rendered))
 }
 
-fn check_eq(a: Option<&CheckReceipt>, b: Option<&CheckReceipt>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => {
-            x.check_id == y.check_id
-                && x.kind == y.kind
-                && x.claim_hash == y.claim_hash
-                && x.file_hash == y.file_hash
-                && x.passed == y.passed
-                && x.exit_code == y.exit_code
-                && x.ran_at == y.ran_at
-                && x.stdout_tail == y.stdout_tail
-                && x.stderr_tail == y.stderr_tail
-                && x.lean_axioms == y.lean_axioms
-                && x.lean_signature == y.lean_signature
-                && x.lean_import_hashes == y.lean_import_hashes
-        }
-        _ => false,
-    }
-}
-
 fn referee_passes_eq(a: &EvidenceFile, b: &EvidenceFile) -> bool {
     a.all_referee_passes() == b.all_referee_passes()
+}
+
+fn cmp_referee_pass_tie(a: &RefereeRecord, b: &RefereeRecord) -> std::cmp::Ordering {
+    a.claim_hash
+        .cmp(&b.claim_hash)
+        .then_with(|| a.verdict.severity().cmp(&b.verdict.severity()))
+        .then_with(|| a.reviewer.cmp(&b.reviewer))
+        .then_with(|| a.driver.cmp(&b.driver))
+        .then_with(|| a.model.cmp(&b.model))
+        .then_with(|| a.notes.cmp(&b.notes))
+        .then_with(|| a.check_file_hashes.cmp(&b.check_file_hashes))
+        .then_with(|| a.is_check_only_gap().cmp(&b.is_check_only_gap()))
+}
+
+fn cmp_check_tie(a: &CheckReceipt, b: &CheckReceipt) -> std::cmp::Ordering {
+    a.ran_at
+        .cmp(&b.ran_at)
+        .then_with(|| a.claim_hash.cmp(&b.claim_hash))
+        .then_with(|| a.file_hash.cmp(&b.file_hash))
+        .then_with(|| a.passed.cmp(&b.passed))
+        .then_with(|| a.exit_code.cmp(&b.exit_code))
+        .then_with(|| a.duration_ms.cmp(&b.duration_ms))
+        .then_with(|| a.stdout_tail.cmp(&b.stdout_tail))
+        .then_with(|| a.stderr_tail.cmp(&b.stderr_tail))
+        .then_with(|| a.lean_axioms.cmp(&b.lean_axioms))
+        .then_with(|| a.lean_signature.cmp(&b.lean_signature))
+        .then_with(|| a.lean_import_hashes.cmp(&b.lean_import_hashes))
 }
 
 fn manuscript_severity(v: ManuscriptVerdict) -> u8 {
@@ -398,7 +422,7 @@ fn pick_check_receipt(
     if same_rev && o.file_hash == t.file_hash && o.passed != t.passed {
         return if !o.passed { o.clone() } else { t.clone() };
     }
-    if t.ran_at > o.ran_at {
+    if cmp_check_tie(t, o) == std::cmp::Ordering::Greater {
         t.clone()
     } else {
         o.clone()
@@ -431,7 +455,11 @@ fn merge_referee_passes(
     } else {
         let target_hash = all
             .iter()
-            .max_by_key(|p| p.recorded_at)
+            .max_by(|a, b| {
+                a.recorded_at
+                    .cmp(&b.recorded_at)
+                    .then_with(|| cmp_referee_pass_tie(a, b))
+            })
             .map(|p| p.claim_hash.clone())
             .unwrap_or_default();
         all.retain(|p| p.claim_hash == target_hash);
@@ -454,7 +482,11 @@ fn merge_referee_passes(
                 && q.check_file_hashes != p.check_file_hashes
         })
     });
-    all.sort_by_key(|p| p.recorded_at);
+    all.sort_by(|a, b| {
+        a.recorded_at
+            .cmp(&b.recorded_at)
+            .then_with(|| cmp_referee_pass_tie(a, b))
+    });
     let mut deduped: Vec<RefereeRecord> = Vec::new();
     for pass in all {
         if !deduped.contains(&pass) {
@@ -469,6 +501,7 @@ fn merge_referee_passes(
                 .severity()
                 .cmp(&b.verdict.severity())
                 .then_with(|| a.recorded_at.cmp(&b.recorded_at))
+                .then_with(|| cmp_referee_pass_tie(a, b))
         })
         .cloned();
     let stored_passes = if deduped.len() > 1 {
@@ -496,8 +529,10 @@ fn pick_human_signoff(
     match t
         .signed_at
         .cmp(&o.signed_at)
+        .then_with(|| t.claim_hash.cmp(&o.claim_hash))
         .then_with(|| t.signed_by.cmp(&o.signed_by))
         .then_with(|| t.note.cmp(&o.note))
+        .then_with(|| t.waived_referee_gap_hash.cmp(&o.waived_referee_gap_hash))
     {
         std::cmp::Ordering::Greater => t.clone(),
         _ => o.clone(),
@@ -563,19 +598,28 @@ pub fn merge_evidence_3way(
     let b = base.unwrap_or(&b_def);
 
     // Clean modify/delete check: if one side deleted the receipt and the other did not modify it.
+    // Exhaustive destructuring ensures any newly added `EvidenceFile` field causes a compile error here.
     let ev_eq = |a: &EvidenceFile, c: &EvidenceFile| -> bool {
-        a.locked_statement_hash == c.locked_statement_hash
-            && a.referee == c.referee
+        let EvidenceFile {
+            checks,
+            check_failure_history,
+            referee,
+            referee_passes: _,
+            referee_history,
+            statement_history,
+            human_signoff,
+            locked_statement_hash,
+            extra,
+        } = a;
+        *checks == c.checks
+            && *check_failure_history == c.check_failure_history
+            && *referee == c.referee
             && referee_passes_eq(a, c)
-            && a.referee_history == c.referee_history
-            && a.statement_history == c.statement_history
-            && a.check_failure_history == c.check_failure_history
-            && a.human_signoff == c.human_signoff
-            && a.checks.len() == c.checks.len()
-            && a.checks
-                .iter()
-                .all(|(k, v)| check_eq(Some(v), c.checks.get(k)))
-            && a.extra == c.extra
+            && *referee_history == c.referee_history
+            && *statement_history == c.statement_history
+            && *human_signoff == c.human_signoff
+            && *locked_statement_hash == c.locked_statement_hash
+            && *extra == c.extra
     };
     if let (Some(o), None) = (ours, theirs) {
         if base.is_some_and(|bv| ev_eq(o, bv)) {
@@ -605,15 +649,15 @@ pub fn merge_evidence_3way(
         let bv = b.checks.get(*cid);
         let ov = o.checks.get(*cid);
         let tv = t.checks.get(*cid);
-        if check_eq(ov, tv) {
+        if ov == tv {
             if let Some(r) = ov {
                 merged_checks.insert((*cid).clone(), r.clone());
             }
-        } else if check_eq(ov, bv) {
+        } else if ov == bv {
             if let Some(r) = tv {
                 merged_checks.insert((*cid).clone(), r.clone());
             }
-        } else if check_eq(tv, bv) {
+        } else if tv == bv {
             if let Some(r) = ov {
                 merged_checks.insert((*cid).clone(), r.clone());
             }
@@ -715,7 +759,7 @@ pub fn merge_evidence_3way(
         if let (Some(or), Some(tr)) = (ov, tv)
             && !or.passed
             && !tr.passed
-            && !check_eq(ov, tv)
+            && ov != tv
         {
             // Both sides recorded distinct failures: backfill both so tied timestamps stay strictly commutative.
             maybe_backfill(or);
@@ -723,7 +767,7 @@ pub fn merge_evidence_3way(
             continue;
         }
         for cand in [ov, tv].into_iter().flatten() {
-            if !cand.passed && !check_eq(Some(cand), chosen) {
+            if !cand.passed && Some(cand) != chosen {
                 maybe_backfill(cand);
             }
         }
@@ -782,67 +826,73 @@ pub fn merge_manuscript_3way(
         };
     };
 
+    let empty_extra = BTreeMap::new();
+    let b_extra = base.map(|x| &x.extra).unwrap_or(&empty_extra);
+    let merged_extra = match merge_extra_json_maps(b_extra, &o.extra, &t.extra) {
+        Ok(m) => m,
+        Err(reasons) => return MergeOutcome::Conflict { reasons },
+    };
+
     let oc = current_file_hash.is_some_and(|h| o.file_hash == h);
     let tc = current_file_hash.is_some_and(|h| t.file_hash == h);
-    if oc && !tc {
-        return MergeOutcome::Clean(o.clone());
-    }
-    if tc && !oc {
-        return MergeOutcome::Clean(t.clone());
-    }
-    if o.file_hash == t.file_hash {
+    let mut winner = if oc && !tc {
+        o.clone()
+    } else if tc && !oc {
+        t.clone()
+    } else if o.file_hash == t.file_hash {
         let os = manuscript_severity(o.verdict);
         let ts = manuscript_severity(t.verdict);
         if os > ts {
-            return MergeOutcome::Clean(o.clone());
-        }
-        if ts > os {
-            return MergeOutcome::Clean(t.clone());
-        }
-        // Equal-severity independent audits on the exact same `file_hash`: preserve the
-        // deterministic union of `must_fix` and `ignorable` findings and break metadata ties
-        // commutatively so `merge(o, t) == merge(t, o)` even on identical timestamps.
-        let primary = if (t.verified_at, &t.reviewer, &t.summary, &t.rel_path)
-            > (o.verified_at, &o.reviewer, &o.summary, &o.rel_path)
-        {
-            t
+            o.clone()
+        } else if ts > os {
+            t.clone()
         } else {
-            o
-        };
-        let mut must_fix_set = BTreeSet::new();
-        for item in o.must_fix.iter().chain(t.must_fix.iter()) {
-            must_fix_set.insert(item.clone());
+            // Equal-severity independent audits on the exact same `file_hash`: preserve the
+            // deterministic union of `must_fix` and `ignorable` findings and break metadata ties
+            // commutatively so `merge(o, t) == merge(t, o)` even on identical timestamps.
+            let primary = if (t.verified_at, &t.reviewer, &t.summary, &t.rel_path)
+                > (o.verified_at, &o.reviewer, &o.summary, &o.rel_path)
+            {
+                t
+            } else {
+                o
+            };
+            let mut must_fix_set = BTreeSet::new();
+            for item in o.must_fix.iter().chain(t.must_fix.iter()) {
+                must_fix_set.insert(item.clone());
+            }
+            let mut ignorable_set = BTreeSet::new();
+            for item in o.ignorable.iter().chain(t.ignorable.iter()) {
+                ignorable_set.insert(item.clone());
+            }
+            let mut merged = primary.clone();
+            merged.must_fix = must_fix_set.into_iter().collect();
+            merged.ignorable = ignorable_set.into_iter().collect();
+            merged
         }
-        let mut ignorable_set = BTreeSet::new();
-        for item in o.ignorable.iter().chain(t.ignorable.iter()) {
-            ignorable_set.insert(item.clone());
-        }
-        let mut merged = primary.clone();
-        merged.must_fix = must_fix_set.into_iter().collect();
-        merged.ignorable = ignorable_set.into_iter().collect();
-        return MergeOutcome::Clean(merged);
-    }
-    if (
+    } else if (
         t.verified_at,
         &t.file_hash,
         &t.reviewer,
         &t.summary,
         &t.rel_path,
+        &t.must_fix,
+        &t.ignorable,
     ) > (
         o.verified_at,
         &o.file_hash,
         &o.reviewer,
         &o.summary,
         &o.rel_path,
+        &o.must_fix,
+        &o.ignorable,
     ) {
-        MergeOutcome::Clean(t.clone())
+        t.clone()
     } else {
-        MergeOutcome::Clean(o.clone())
-    }
-}
-
-fn excerpt_receipt_eq(a: Option<&ExcerptVerifyReceipt>, b: Option<&ExcerptVerifyReceipt>) -> bool {
-    a == b
+        o.clone()
+    };
+    winner.extra = merged_extra;
+    MergeOutcome::Clean(winner)
 }
 
 /// Hash-aware 3-way merger for `.evidence/_excerpts/<source>/<slug>.json`.
@@ -852,19 +902,19 @@ pub fn merge_excerpt_receipt_3way(
     theirs: Option<&ExcerptVerifyReceipt>,
     current_body_hash: Option<&str>,
 ) -> MergeOutcome<ExcerptVerifyReceipt> {
-    if excerpt_receipt_eq(ours, theirs) {
+    if ours == theirs {
         return match ours {
             Some(v) => MergeOutcome::Clean(v.clone()),
             None => MergeOutcome::Deleted,
         };
     }
-    if excerpt_receipt_eq(ours, base) {
+    if ours == base {
         return match theirs {
             Some(v) => MergeOutcome::Clean(v.clone()),
             None => MergeOutcome::Deleted,
         };
     }
-    if excerpt_receipt_eq(theirs, base) {
+    if theirs == base {
         return match ours {
             Some(v) => MergeOutcome::Clean(v.clone()),
             None => MergeOutcome::Deleted,
@@ -884,6 +934,12 @@ pub fn merge_excerpt_receipt_3way(
     };
     let oc = current_body_hash.is_some_and(|h| o.body_hash == h);
     let tc = current_body_hash.is_some_and(|h| t.body_hash == h);
+    let method_rank = |m: ExcerptVerifyMethod| -> u8 {
+        match m {
+            ExcerptVerifyMethod::HumanVerified => 2,
+            ExcerptVerifyMethod::OpenedTexExact => 1,
+        }
+    };
     let mut winner = if oc && !tc {
         o.clone()
     } else if tc && !oc {
@@ -894,12 +950,21 @@ pub fn merge_excerpt_receipt_3way(
         } else {
             t.clone()
         }
-    } else if t
-        .verified_at
-        .cmp(&o.verified_at)
-        .then_with(|| t.signed_by.cmp(&o.signed_by))
-        == std::cmp::Ordering::Greater
-    {
+    } else if (
+        t.verified_at,
+        method_rank(t.method),
+        &t.body_hash,
+        &t.signed_by,
+        &t.source_id,
+        &t.excerpt_slug,
+    ) > (
+        o.verified_at,
+        method_rank(o.method),
+        &o.body_hash,
+        &o.signed_by,
+        &o.source_id,
+        &o.excerpt_slug,
+    ) {
         t.clone()
     } else {
         o.clone()
@@ -1126,6 +1191,7 @@ mod tests {
             ignorable: vec![],
             summary: "ok".into(),
             verified_at: Utc::now() + Duration::seconds(30),
+            extra: BTreeMap::new(),
         };
         let t = ManuscriptVerifyReceipt {
             rel_path: "notes/paper.tex".into(),
@@ -1136,6 +1202,7 @@ mod tests {
             ignorable: vec![],
             summary: "fail".into(),
             verified_at: Utc::now(),
+            extra: BTreeMap::new(),
         };
         let MergeOutcome::Clean(m) = merge_manuscript_3way(None, Some(&o), Some(&t), Some("M1"))
         else {
@@ -1688,6 +1755,7 @@ mod tests {
             ignorable: vec!["Typo in footnote 1".into()],
             summary: "Missing compactness in Thm 2".into(),
             verified_at: ts1,
+            extra: BTreeMap::new(),
         };
         let b = ManuscriptVerifyReceipt {
             rel_path: "notes/paper.tex".into(),
@@ -1701,6 +1769,7 @@ mod tests {
             ignorable: vec!["Notation clash in Section 3".into()],
             summary: "Sign error in Lemma 4".into(),
             verified_at: ts2,
+            extra: BTreeMap::new(),
         };
 
         let MergeOutcome::Clean(ab) =
@@ -1752,5 +1821,296 @@ mod tests {
             cd, dc,
             "unequal-hash tied-timestamp merge must be commutative"
         );
+    }
+
+    #[test]
+    fn scan_workspace_conflict_markers_covers_formal_bib_and_root_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conflict = "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> origin/main\n";
+        fs::create_dir_all(root.join("formal/.lake")).unwrap();
+        fs::create_dir_all(root.join("threads/main/notes")).unwrap();
+        fs::write(root.join("formal/Proof.lean"), conflict).unwrap();
+        fs::write(root.join("formal/.lake/ignored.lean"), conflict).unwrap();
+        fs::write(root.join("threads/main/notes/refs.bib"), conflict).unwrap();
+        fs::write(root.join("lakefile.toml"), conflict).unwrap();
+        fs::write(root.join("flake.nix"), conflict).unwrap();
+        fs::write(root.join("lean-toolchain"), conflict).unwrap();
+
+        let hits = scan_workspace_conflict_markers(root);
+        assert!(hits.contains(&"formal/Proof.lean".to_string()), "{hits:?}");
+        assert!(
+            hits.contains(&"threads/main/notes/refs.bib".to_string()),
+            "{hits:?}"
+        );
+        assert!(hits.contains(&"lakefile.toml".to_string()), "{hits:?}");
+        assert!(hits.contains(&"flake.nix".to_string()), "{hits:?}");
+        assert!(hits.contains(&"lean-toolchain".to_string()), "{hits:?}");
+        assert!(
+            !hits.iter().any(|h| h.contains(".lake")),
+            "hidden .lake files must not be scanned: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn all_four_mergers_are_commutative_and_cover_extra_referee_and_toml_edges() {
+        let t0 = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let t1 = t0 + Duration::seconds(10);
+
+        // 1. `merge_evidence_3way`: tied-timestamp check receipts (including duration_ms-only diff),
+        //    tied-timestamp referee passes, all-stale referee passes, precheck supersession,
+        //    dual-failure check_failure_history backfill, and `extra` 3-way merge + conflict.
+        let mut chk_a = mk_check("c1", "H1", "F1", true, 0);
+        chk_a.ran_at = t0;
+        chk_a.duration_ms = 15;
+        let mut chk_b = chk_a.clone();
+        chk_b.duration_ms = 99;
+        let mut chk_fail_a = mk_check("c2", "H1", "F2", false, 0);
+        chk_fail_a.ran_at = t0;
+        chk_fail_a.stderr_tail = "err-a".into();
+        let mut chk_fail_b = mk_check("c2", "H1", "F2", false, 0);
+        chk_fail_b.ran_at = t0;
+        chk_fail_b.stderr_tail = "err-b".into();
+
+        let mk_ref = |hash: &str, verdict: RefereeVerdict, reviewer: &str, ts| RefereeRecord {
+            claim_hash: hash.into(),
+            verdict,
+            reviewer: reviewer.into(),
+            driver: Some("claude".into()),
+            model: Some("opus".into()),
+            model_family: None,
+            effort: None,
+            recorded_at: ts,
+            notes: format!("note-{reviewer}"),
+            unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
+            check_file_hashes: BTreeMap::new(),
+        };
+
+        let mut ev_o = EvidenceFile::default();
+        ev_o.checks.insert("c1".into(), chk_a.clone());
+        ev_o.checks.insert("c2".into(), chk_fail_a);
+        ev_o.referee = Some(mk_ref("H_OLD_A", RefereeVerdict::Pass, "alpha", t0));
+        ev_o.extra.insert("only_o".into(), serde_json::json!(1));
+        ev_o.human_signoff = Some(HumanSignoff {
+            claim_hash: "H1".into(),
+            signed_at: t0,
+            note: "note-a".into(),
+            had_override_warnings: Vec::new(),
+            waived_referee_gap_hash: None,
+            signed_by: Some("alice".into()),
+        });
+
+        let mut ev_t = EvidenceFile::default();
+        ev_t.checks.insert("c1".into(), chk_b.clone());
+        ev_t.checks.insert("c2".into(), chk_fail_b);
+        ev_t.referee = Some(mk_ref("H_OLD_B", RefereeVerdict::Gap, "beta", t0));
+        ev_t.extra.insert("only_t".into(), serde_json::json!(2));
+        ev_t.human_signoff = Some(HumanSignoff {
+            claim_hash: "H1".into(),
+            signed_at: t0,
+            note: "note-b".into(),
+            had_override_warnings: Vec::new(),
+            waived_referee_gap_hash: None,
+            signed_by: Some("bob".into()),
+        });
+
+        let check_hashes = BTreeMap::from([("c1".into(), "F1".into()), ("c2".into(), "F2".into())]);
+        let ev_ab = merge_evidence_3way(
+            None,
+            Some(&ev_o),
+            Some(&ev_t),
+            Some("H1"),
+            None,
+            &check_hashes,
+            Some(CardKind::Claim),
+        );
+        let ev_ba = merge_evidence_3way(
+            None,
+            Some(&ev_t),
+            Some(&ev_o),
+            Some("H1"),
+            None,
+            &check_hashes,
+            Some(CardKind::Claim),
+        );
+        let (MergeOutcome::Clean(m_ab), MergeOutcome::Clean(m_ba)) = (&ev_ab, &ev_ba) else {
+            panic!("expected clean commutative evidence merges");
+        };
+        assert_eq!(m_ab.checks, m_ba.checks);
+        assert_eq!(m_ab.referee, m_ba.referee);
+        assert_eq!(m_ab.referee_passes, m_ba.referee_passes);
+        assert_eq!(m_ab.human_signoff, m_ba.human_signoff);
+        assert_eq!(m_ab.extra, m_ba.extra);
+        assert_eq!(m_ab.check_failure_history, m_ba.check_failure_history);
+        assert_eq!(m_ab.checks["c1"].duration_ms, 99);
+        assert_eq!(m_ab.extra.len(), 2);
+        assert!(
+            !m_ab.check_failure_history.is_empty(),
+            "dual failing checks must backfill check_failure_history"
+        );
+
+        // Precheck superseded by real pass on same revision.
+        let pre_ev = EvidenceFile {
+            referee: Some(mk_ref(
+                "H1",
+                RefereeVerdict::Gap,
+                "precheck:deterministic",
+                t1,
+            )),
+            ..Default::default()
+        };
+        let real_ev = EvidenceFile {
+            referee: Some(mk_ref("H1", RefereeVerdict::Pass, "claude-ref", t0)),
+            ..Default::default()
+        };
+        let MergeOutcome::Clean(sup_ab) = merge_evidence_3way(
+            None,
+            Some(&pre_ev),
+            Some(&real_ev),
+            Some("H1"),
+            None,
+            &BTreeMap::new(),
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean precheck supersession");
+        };
+        assert_eq!(
+            sup_ab.referee.as_ref().map(|r| r.reviewer.as_str()),
+            Some("claude-ref")
+        );
+
+        // Conflicting `extra` fields fail closed commutatively.
+        let mut cx_o = EvidenceFile::default();
+        cx_o.extra.insert("future_k".into(), serde_json::json!("a"));
+        let mut cx_t = EvidenceFile::default();
+        cx_t.extra.insert("future_k".into(), serde_json::json!("b"));
+        assert!(matches!(
+            merge_evidence_3way(
+                None,
+                Some(&cx_o),
+                Some(&cx_t),
+                None,
+                None,
+                &BTreeMap::new(),
+                None
+            ),
+            MergeOutcome::Conflict { .. }
+        ));
+
+        // 2. `merge_manuscript_3way`: `extra` forward-compat merge + conflict + tied-timestamp commutativity.
+        let mk_ms = |hash: &str, reviewer: &str, extra_k: &str, extra_v: i64| {
+            let mut extra = BTreeMap::new();
+            extra.insert(extra_k.into(), serde_json::json!(extra_v));
+            ManuscriptVerifyReceipt {
+                rel_path: "notes/paper.tex".into(),
+                file_hash: hash.into(),
+                verdict: ManuscriptVerdict::Pass,
+                reviewer: reviewer.into(),
+                must_fix: Vec::new(),
+                ignorable: Vec::new(),
+                summary: format!("sum-{reviewer}"),
+                verified_at: t0,
+                extra,
+            }
+        };
+        let ms_a = mk_ms("M1", "alice", "ext_a", 1);
+        let ms_b = mk_ms("M2", "bob", "ext_b", 2);
+        let MergeOutcome::Clean(ms_ab) =
+            merge_manuscript_3way(None, Some(&ms_a), Some(&ms_b), Some("M_CUR"))
+        else {
+            panic!("expected clean manuscript extra merge");
+        };
+        let MergeOutcome::Clean(ms_ba) =
+            merge_manuscript_3way(None, Some(&ms_b), Some(&ms_a), Some("M_CUR"))
+        else {
+            panic!("expected clean manuscript extra merge");
+        };
+        assert_eq!(ms_ab, ms_ba);
+        assert_eq!(ms_ab.extra.len(), 2);
+
+        let ms_cx_a = mk_ms("M1", "alice", "shared", 1);
+        let ms_cx_b = mk_ms("M1", "bob", "shared", 2);
+        assert!(matches!(
+            merge_manuscript_3way(None, Some(&ms_cx_a), Some(&ms_cx_b), Some("M1")),
+            MergeOutcome::Conflict { .. }
+        ));
+
+        // 3. `merge_excerpt_receipt_3way`: HumanVerified beats OpenedTexExact + tied stale commutativity + extra conflict.
+        let mk_ex =
+            |hash: &str, method: ExcerptVerifyMethod, signed: Option<&str>| ExcerptVerifyReceipt {
+                source_id: "p1".into(),
+                excerpt_slug: "e1".into(),
+                body_hash: hash.into(),
+                method,
+                verified_at: t0,
+                signed_by: signed.map(String::from),
+                extra: BTreeMap::new(),
+            };
+        let ex_human = mk_ex("E1", ExcerptVerifyMethod::HumanVerified, Some("alice"));
+        let ex_auto = mk_ex("E1", ExcerptVerifyMethod::OpenedTexExact, None);
+        let MergeOutcome::Clean(ex_ab) =
+            merge_excerpt_receipt_3way(None, Some(&ex_auto), Some(&ex_human), Some("E1"))
+        else {
+            panic!("expected clean excerpt merge");
+        };
+        let MergeOutcome::Clean(ex_ba) =
+            merge_excerpt_receipt_3way(None, Some(&ex_human), Some(&ex_auto), Some("E1"))
+        else {
+            panic!("expected clean excerpt merge");
+        };
+        assert_eq!(ex_ab, ex_ba);
+        assert_eq!(ex_ab.method, ExcerptVerifyMethod::HumanVerified);
+
+        let mut ex_cx_o = ex_human.clone();
+        ex_cx_o.extra.insert("k".into(), serde_json::json!(1));
+        let mut ex_cx_t = ex_auto.clone();
+        ex_cx_t.extra.insert("k".into(), serde_json::json!(2));
+        assert!(matches!(
+            merge_excerpt_receipt_3way(None, Some(&ex_cx_o), Some(&ex_cx_t), Some("E1")),
+            MergeOutcome::Conflict { .. }
+        ));
+
+        // 4. `merge_toml_table_3way`: commutativity + clean delete + modify/delete conflict + top-level conflict.
+        let base_toml = "[symbols]\na = { latex = \"A\" }\nb = { latex = \"B\" }\n";
+        let ours_toml = "[symbols]\na = { latex = \"A\" }\nc = { latex = \"C\" }\n";
+        let theirs_toml =
+            "[symbols]\na = { latex = \"A\" }\nb = { latex = \"B\" }\nd = { latex = \"D\" }\n";
+        let MergeOutcome::Clean(t_ab) = merge_toml_table_3way(
+            Some(base_toml),
+            Some(ours_toml),
+            Some(theirs_toml),
+            "symbols",
+        )
+        .unwrap() else {
+            panic!("expected clean toml merge");
+        };
+        let MergeOutcome::Clean(t_ba) = merge_toml_table_3way(
+            Some(base_toml),
+            Some(theirs_toml),
+            Some(ours_toml),
+            "symbols",
+        )
+        .unwrap() else {
+            panic!("expected clean commutative toml merge");
+        };
+        assert_eq!(t_ab, t_ba);
+        assert!(!t_ab.contains("b ="), "clean delete of `b` must apply");
+
+        let mod_b = "[symbols]\na = { latex = \"A\" }\nb = { latex = \"B2\" }\n";
+        assert!(matches!(
+            merge_toml_table_3way(Some(base_toml), Some(ours_toml), Some(mod_b), "symbols")
+                .unwrap(),
+            MergeOutcome::Conflict { .. }
+        ));
+
+        let top_a = "version = 1\n[symbols]\na = { latex = \"A\" }\n";
+        let top_b = "version = 2\n[symbols]\na = { latex = \"A\" }\n";
+        assert!(matches!(
+            merge_toml_table_3way(Some(base_toml), Some(top_a), Some(top_b), "symbols").unwrap(),
+            MergeOutcome::Conflict { .. }
+        ));
     }
 }

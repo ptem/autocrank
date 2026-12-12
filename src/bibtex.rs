@@ -82,18 +82,25 @@ impl BibEntry {
 
     /// Strict `http(s)://` URL only (rejects `javascript:` and whitespace/control bytes).
     pub fn clean_url(&self) -> Option<String> {
-        let raw = self.field("url")?;
-        if (raw.starts_with("https://") || raw.starts_with("http://"))
-            && !raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        {
-            Some(raw.to_string())
-        } else {
-            None
-        }
+        let raw = self.field("url")?.trim();
+        crate::model::is_safe_http_url(raw).then(|| raw.to_string())
     }
 
     pub fn clean_isbn(&self) -> Option<String> {
-        self.field("isbn").map(|s| format!("ISBN {s}"))
+        let raw = self.field("isbn")?.trim();
+        let low = raw.to_ascii_lowercase();
+        let rest = if let Some(after) = low.strip_prefix("isbn") {
+            raw[raw.len() - after.len()..]
+                .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':' || c == '-')
+                .trim()
+        } else {
+            raw
+        };
+        if rest.is_empty() {
+            None
+        } else {
+            Some(format!("ISBN {rest}"))
+        }
     }
 
     pub fn format_citation(&self) -> String {
@@ -489,12 +496,53 @@ pub fn parse_bibtex(input: &str) -> Result<Vec<BibEntry>> {
     Ok(entries)
 }
 
+fn is_top_level_braced(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1 == bytes.len();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn format_authors(raw: &str) -> String {
-    let cleaned = clean_tex_text(raw);
-    let people: Vec<String> = split_bibtex_and(&cleaned)
+    let people: Vec<String> = split_bibtex_and(raw)
         .into_iter()
-        .map(|p| normalize_person_name(p.trim()))
-        .filter(|p| !p.is_empty())
+        .filter_map(|piece| {
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let corporate = is_top_level_braced(trimmed);
+            let cleaned = clean_tex_text(trimmed);
+            if cleaned.is_empty() {
+                return None;
+            }
+            if corporate {
+                Some(cleaned)
+            } else {
+                Some(normalize_person_name(&cleaned))
+            }
+        })
         .collect();
     match people.len() {
         0 => String::new(),
@@ -504,25 +552,57 @@ fn format_authors(raw: &str) -> String {
     }
 }
 
+/// Split a BibTeX author/editor list on whitespace-bounded case-insensitive `and`
+/// ONLY at brace depth 0 so corporate authors like `{Algebra and Number Theory Group}` stay intact.
 fn split_bibtex_and(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let words: Vec<&str> = s.split_whitespace().collect();
-    for w in words {
-        if w.eq_ignore_ascii_case("and") {
-            if !cur.trim().is_empty() {
-                out.push(cur.trim().to_string());
-                cur.clear();
-            }
-        } else {
-            if !cur.is_empty() {
-                cur.push(' ');
-            }
-            cur.push_str(w);
+    let mut seg_start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
         }
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0
+            && i > 0
+            && bytes[i - 1].is_ascii_whitespace()
+            && i + 3 < len
+            && bytes[i..i + 3].eq_ignore_ascii_case(b"and")
+            && bytes[i + 3].is_ascii_whitespace()
+        {
+            let seg = s[seg_start..i].trim();
+            if !seg.is_empty() {
+                out.push(seg.to_string());
+            }
+            i += 3;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            seg_start = i;
+            continue;
+        }
+        i += 1;
     }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
+    let tail = s[seg_start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
     }
     out
 }
@@ -603,21 +683,60 @@ fn apply_tex_accent(accent: char, base: char) -> Option<char> {
 }
 
 /// Clean common BibTeX accents and protective braces for human-readable display citations
-/// while preserving inline `$...$` math intact.
+/// while preserving inline `$...$` and display `$$...$$` math intact.
 pub fn clean_tex_text(raw: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MathMode {
+        None,
+        Inline,
+        Display,
+    }
+
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
-    let mut in_math = false;
+    let mut math_mode = MathMode::None;
     while i < chars.len() {
         let c = chars[i];
-        if c == '$' && (i == 0 || chars[i - 1] != '\\') {
-            in_math = !in_math;
-            out.push(c);
-            i += 1;
-            continue;
+        if c == '$' {
+            let mut bs = 0usize;
+            let mut k = i;
+            while k > 0 && chars[k - 1] == '\\' {
+                bs += 1;
+                k -= 1;
+            }
+            if bs.is_multiple_of(2) {
+                let is_double = i + 1 < chars.len() && chars[i + 1] == '$';
+                match (math_mode, is_double) {
+                    (MathMode::None, true) => {
+                        math_mode = MathMode::Display;
+                        out.push_str("$$");
+                        i += 2;
+                    }
+                    (MathMode::Display, true) => {
+                        math_mode = MathMode::None;
+                        out.push_str("$$");
+                        i += 2;
+                    }
+                    (MathMode::None, false) => {
+                        math_mode = MathMode::Inline;
+                        out.push('$');
+                        i += 1;
+                    }
+                    (MathMode::Inline, _) => {
+                        math_mode = MathMode::None;
+                        out.push('$');
+                        i += 1;
+                    }
+                    (MathMode::Display, false) => {
+                        out.push('$');
+                        i += 1;
+                    }
+                }
+                continue;
+            }
         }
-        if in_math {
+        if math_mode != MathMode::None {
             out.push(c);
             i += 1;
             continue;
@@ -654,12 +773,38 @@ pub fn clean_tex_text(raw: &str) -> String {
                 }
             }
             // Letter commands: \c{c}, \v{s}, \H{o}, \u{a}, \l, \L, \o, \O, \ss, \ae, \AE, \oe, \OE, \aa, \AA
+            // and formatting wrappers like \emph{...}, \textit{...}, \textbf{...}.
             if next.is_ascii_alphabetic() {
                 let mut j = i + 1;
                 while j < chars.len() && chars[j].is_ascii_alphabetic() {
                     j += 1;
                 }
                 let cmd: String = chars[i + 1..j].iter().collect();
+                if matches!(
+                    cmd.as_str(),
+                    "emph"
+                        | "textit"
+                        | "textbf"
+                        | "textrm"
+                        | "text"
+                        | "texttt"
+                        | "textsc"
+                        | "textup"
+                        | "textsl"
+                        | "underline"
+                        | "mbox"
+                ) {
+                    let mut k = j;
+                    while k < chars.len() && chars[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    i = if k < chars.len() && chars[k] == '{' {
+                        k
+                    } else {
+                        j
+                    };
+                    continue;
+                }
                 if matches!(cmd.as_str(), "c" | "v" | "H" | "u") {
                     let mut k = j;
                     while k < chars.len() && chars[k].is_ascii_whitespace() {
@@ -812,5 +957,125 @@ mod tests {
         assert_eq!(e.cite_key, "Smith2025");
         assert_eq!(e.field("title"), Some("100% Pure Algebra"));
         assert_eq!(e.clean_url().as_deref(), Some("https://example.org/a%20b"));
+    }
+
+    #[test]
+    fn bibtex_corporate_authors_tex_cleanup_isbn_arxiv_and_malformed_errors() {
+        // 1. Braced corporate authors keep internal `and` and commas intact; `\emph`, `\textit`,
+        //    `$$a_{10}$$`, `\'{\i}`, and ISBN prefix idempotence all work cleanly.
+        let bib = r#"
+@misc{Group2025,
+  author = {{Algebra, Geometry, and Number Theory Group}},
+  title = {A \emph{sharp} and \textit{uniform} bound for $$a_{10}$$ with Poincar\'{\i} accents},
+  isbn = {ISBN: 0-387-90244-9},
+  date = {2025-06-01},
+}
+
+@article{Many2024,
+  editor = {Alice Alpha and Beta, Bob and {Carol and Dan Collective}},
+  title = {\textbf{Spectral} \texttt{Gaps}},
+  eprint = {2401.12345},
+  archiveprefix = {arXiv},
+}
+
+@article{NonArxivEprint,
+  author = {Zoe Zeta},
+  eprint = {2401.12345},
+  eprinttype = {hal},
+  doi = {10.48550/arXiv.2402.54321},
+}
+
+@misc{UrlArxiv,
+  url = {https://arxiv.org/abs/2403.11111v2},
+}
+"#;
+        let entries = parse_bibtex(bib).unwrap();
+        assert_eq!(entries.len(), 4);
+
+        let g = &entries[0];
+        let g_cit = g.format_citation();
+        assert!(
+            g_cit.starts_with("Algebra, Geometry, and Number Theory Group, "),
+            "corporate author must not split on `and` or invert commas: {g_cit}"
+        );
+        assert!(
+            g_cit.contains("A sharp and uniform bound for $$a_{10}$$ with Poincari")
+                || g_cit.contains("A sharp and uniform bound for $$a_{10}$$ with Poincarí"),
+            "formatting commands and display math must clean properly: {g_cit}"
+        );
+        assert!(g_cit.contains("Poincarí"), "dotless i accent: {g_cit}");
+        assert!(g_cit.contains("(2025)"), "date fallback year: {g_cit}");
+        assert_eq!(g.clean_isbn().as_deref(), Some("ISBN 0-387-90244-9"));
+
+        let m = &entries[1];
+        assert_eq!(m.clean_arxiv_id().as_deref(), Some("2401.12345"));
+        assert!(
+            m.format_citation()
+                .starts_with("Alice Alpha et al., Spectral Gaps"),
+            "3+ editors format with et al.: {}",
+            m.format_citation()
+        );
+
+        let na = &entries[2];
+        assert_eq!(
+            na.clean_arxiv_id().as_deref(),
+            Some("2402.54321"),
+            "non-arXiv eprinttype must skip eprint and fall back to arXiv DOI"
+        );
+
+        let ua = &entries[3];
+        assert_eq!(ua.clean_arxiv_id().as_deref(), Some("2403.11111v2"));
+        assert_eq!(
+            ua.format_citation(),
+            "UrlArxiv",
+            "entry without author/title/venue/year falls back to cite key"
+        );
+
+        // 2. Direct helper checks (`clean_tex_text`, `clean_isbn` variants, corporate + person mix).
+        assert_eq!(
+            format_authors("{Stacks Project, Authors} and Smith, Jane"),
+            "Stacks Project, Authors & Jane Smith"
+        );
+        assert_eq!(
+            clean_tex_text(r"\underline{Hello} \textsc{World} $$x_{12} + y^{34}$$ $z_{9}$"),
+            "Hello World $$x_{12} + y^{34}$$ $z_{9}$"
+        );
+
+        // 3. Malformed BibTeX error paths.
+        for bad in [
+            "",
+            "@article{, title = {Missing Key}}",
+            "@article{K, title = {Unterminated}",
+            "@article{K, title = \"Unterminated}",
+            "@comment{unterminated comment",
+            "@article{K, title {Missing Equals}}",
+            "@article{K, title = {A} year = {2020}}",
+        ] {
+            assert!(
+                parse_bibtex(bad).is_err(),
+                "malformed BibTeX must return Err: {bad:?}"
+            );
+        }
+
+        // 4. `MAX_MACROS` cap ignores macros defined past the table limit rather than growing unboundedly.
+        let mut too_many_macros = String::new();
+        for i in 0..=MAX_MACROS {
+            too_many_macros.push_str(&format!("@string{{m{i} = \"expanded-{i}\"}}\n"));
+        }
+        too_many_macros.push_str(&format!("@misc{{k, title = m0, note = m{MAX_MACROS}}}\n"));
+        let capped = parse_bibtex(&too_many_macros).unwrap();
+        assert_eq!(capped[0].field("title"), Some("expanded-0"));
+        assert_eq!(
+            capped[0].field("note"),
+            Some(format!("m{MAX_MACROS}").as_str()),
+            "macro beyond MAX_MACROS must not be inserted into macro table"
+        );
+
+        // 5. `MAX_ENTRIES` cap.
+        let mut too_many_entries = String::new();
+        for i in 0..=MAX_ENTRIES {
+            too_many_entries.push_str(&format!("@misc{{k{i}, title = {{t}}}}\n"));
+        }
+        assert!(parse_bibtex(&too_many_entries).is_err());
     }
 }

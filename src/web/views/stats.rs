@@ -573,18 +573,11 @@ pub fn render_stats_page(
     } else {
         ""
     };
-    let broken_count = ws_stats.falsified + ws_stats.broken_locks;
-    let broken_tone = if broken_count > 0 { "error" } else { "" };
+    let falsified_count = ws_stats.falsified;
+    let falsified_tone = if falsified_count > 0 { "error" } else { "" };
     let queue_count = ws_stats.stale + ws_stats.untested + ws_stats.needs_referee;
 
-    let broken_sub = if ws_stats.broken_locks > 0 {
-        format!(
-            "{} falsified · {} broken locks",
-            ws_stats.falsified, ws_stats.broken_locks
-        )
-    } else {
-        "falsified or cycle".to_string()
-    };
+    let falsified_sub = "falsified or cycle".to_string();
 
     let cards_sub = if ws_stats.dead_ends > 0 {
         format!(
@@ -610,7 +603,17 @@ pub fn render_stats_page(
     } else {
         "no claims yet".to_string()
     };
-    let checks_sub = format!("{} locked", ws_stats.locked_statements);
+    let (checks_sub, checks_sub_tone) = if ws_stats.broken_locks > 0 {
+        (
+            format!(
+                "{} locked · {} broken",
+                ws_stats.locked_statements, ws_stats.broken_locks
+            ),
+            " error",
+        )
+    } else {
+        (format!("{} locked", ws_stats.locked_statements), "")
+    };
 
     // Driver & token ledger section
     let ledger_section = if summary.total_runs == 0 {
@@ -926,9 +929,9 @@ pub fn render_stats_page(
             <div class="stats-kpi-sub">open on current hash</div>
           </div>
           <div class="stats-kpi">
-            <div class="stats-kpi-lbl">Falsified / broken</div>
-            <div class="stats-kpi-val tabular {broken_tone}">{broken_count}</div>
-            <div class="stats-kpi-sub">{broken_sub}</div>
+            <div class="stats-kpi-lbl">Falsified</div>
+            <div class="stats-kpi-val tabular {falsified_tone}">{falsified_count}</div>
+            <div class="stats-kpi-sub">{falsified_sub}</div>
           </div>
           <div class="stats-kpi">
             <div class="stats-kpi-lbl">In queue</div>
@@ -938,7 +941,7 @@ pub fn render_stats_page(
           <div class="stats-kpi">
             <div class="stats-kpi-lbl">Passing checks</div>
             <div class="stats-kpi-val tabular">{passing_checks}/{bound_checks}</div>
-            <div class="stats-kpi-sub tabular">{checks_sub}</div>
+            <div class="stats-kpi-sub tabular{checks_sub_tone}">{checks_sub}</div>
           </div>
         </div>
         {bar_html}

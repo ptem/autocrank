@@ -6485,8 +6485,9 @@ async fn dead_end_cards_morphing_migration_merkle_referee_board_and_stats() {
     assert!(!ref_prompt.contains("Thread-Wide Dead Idea"));
 
     // Manuscript precheck flags citations to DEAD card slugs
-    let mpre = crate::manuscript::run_manuscript_prechecks_in_thread(
+    let mpre = crate::manuscript::run_manuscript_prechecks_for_path(
         "\\section{Main}\nBy \\ref{dead-branch}, we conclude.",
+        "notes/paper.tex",
         ws.threads.get("t1"),
     );
     assert!(mpre.warnings.iter().any(|w| w.code == "dead_end_ref"));
@@ -11127,4 +11128,135 @@ async fn hostile_fixture_html_escaping_json_ids_and_iframes_hold() {
     crate::export::export_static_site(root, out.path(), false).unwrap();
     let exp_c1 = fs::read_to_string(out.path().join("t/t1/c/c1/index.html")).unwrap();
     assert!(exp_c1.contains("class=\"t-err\">weaker</code> (from an earlier statement revision)"));
+}
+
+#[tokio::test]
+async fn invalid_path_slugs_return_400_and_host_origin_referer_fail_closed() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "slug-sec", "t1", VerificationMode::Informal).unwrap();
+
+    let state = Arc::new(AppState::new(
+        root.to_path_buf(),
+        AccessMode::LocalEdit,
+        "tok-sec".into(),
+        vec!["127.0.0.1:8765".into(), "math.example.com:443".into()],
+    ));
+    let app = build_router(state);
+
+    // 1. Invalid / non-ASCII slugs return 400 BAD_REQUEST before touching workspace files or Redirect::to.
+    let bad_slug_posts: &[(&str, &str)] = &[
+        ("/t/bad%20slug/c/c1/priority", "csrf=tok-sec&priority=high"),
+        ("/t/t1/c/bad%20claim/kind", "csrf=tok-sec&kind=claim"),
+        (
+            "/t/bad%20slug/manuscript/verify",
+            "csrf=tok-sec&file=paper.tex&driver=claude",
+        ),
+        (
+            "/t/bad%20slug/conventions/save",
+            "csrf=tok-sec&scope=shared&key=k&symbol=X&definition=D",
+        ),
+        (
+            "/t/bad%20slug/conventions/delete",
+            "csrf=tok-sec&scope=shared&key=k",
+        ),
+        ("/t/bad%20slug/conventions/promote", "csrf=tok-sec&key=k"),
+    ];
+    for (uri, body) in bad_slug_posts {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(*uri)
+            .header(header::HOST, "127.0.0.1:8765")
+            .header(header::ORIGIN, "http://127.0.0.1:8765")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(*body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "invalid slug POST {uri} must return 400"
+        );
+    }
+    assert!(
+        !root.join("conventions.toml").exists(),
+        "rejected shared convention POST must have zero side effects"
+    );
+
+    // 2. Missing Host, non-ASCII Host, non-ASCII Origin, and cross-origin Referer all fail closed (403).
+    let missing_host = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_host.status(), StatusCode::FORBIDDEN);
+
+    let non_ascii_host = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(
+                    header::HOST,
+                    HeaderValue::from_bytes(b"127.0.0.1:\xff").unwrap(),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(non_ascii_host.status(), StatusCode::FORBIDDEN);
+
+    let non_ascii_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/t/t1/conventions/save")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(
+                    header::ORIGIN,
+                    HeaderValue::from_bytes(b"http://127.0.0.1:\xff").unwrap(),
+                )
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok-sec&key=k&symbol=X&definition=D"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(non_ascii_origin.status(), StatusCode::FORBIDDEN);
+
+    let cross_referer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/t/t1/conventions/save")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header(header::REFERER, "https://evil.example/phish")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=tok-sec&key=k&symbol=X&definition=D"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_referer.status(), StatusCode::FORBIDDEN);
+
+    // 3. Explicit `:443` in `allowed_hosts` accepts bare `Host: math.example.com` and `Origin: https://math.example.com`.
+    let ok_443 = app
+        .oneshot(
+            Request::builder()
+                .uri("/t/t1/graph")
+                .header(header::HOST, "math.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_443.status(), StatusCode::OK);
 }

@@ -808,6 +808,9 @@ pub async fn set_priority_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+    }
     let Some(prio) = CardPriority::parse(&form.priority) else {
         let err_enc = crate::web::percent_encode_query(&format!(
             "Invalid priority `{}`",
@@ -842,6 +845,9 @@ pub async fn set_card_kind_handler(
 ) -> Response {
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
+    }
+    if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
     let Some(new_kind) = CardKind::parse(&form.kind) else {
         let err_enc =

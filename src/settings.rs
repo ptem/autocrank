@@ -1058,8 +1058,12 @@ pub fn parse_command_vec(raw: &str) -> Result<Vec<String>> {
 pub fn format_command_vec(cmd: &[String]) -> String {
     cmd.iter()
         .map(|arg| {
-            if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"') {
-                format!("\"{}\"", arg.replace('"', "\\\""))
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+            {
+                format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
             } else {
                 arg.clone()
             }
@@ -1312,5 +1316,27 @@ mod tests {
         fs::write(&local_path, bad_toml).unwrap();
         assert!(grant_repo_unattended_workers(root).is_err());
         assert_eq!(fs::read_to_string(&local_path).unwrap(), bad_toml);
+    }
+
+    #[test]
+    fn format_command_vec_round_trips_single_quotes_backslashes_and_whitespace() {
+        let cases: &[&[&str]] = &[
+            &["python3", "-c", "print('hi')"],
+            &["python3", "-c", r#"print("a\nb")"#],
+            &["foo'bar", r"C:\path\to\bin", ""],
+            &["sh", "-c", r#"echo "hello 'world' \\ done""#],
+            &["gemini", "-p", ""],
+        ];
+        for raw_case in cases {
+            let vec: Vec<String> = raw_case.iter().map(|s| (*s).to_string()).collect();
+            let formatted = format_command_vec(&vec);
+            let parsed = parse_command_vec(&formatted).unwrap_or_else(|e| {
+                panic!("parse_command_vec failed on `{formatted}` (from {vec:?}): {e}")
+            });
+            assert_eq!(
+                parsed, vec,
+                "round-trip mismatch for {vec:?} via `{formatted}`"
+            );
+        }
     }
 }

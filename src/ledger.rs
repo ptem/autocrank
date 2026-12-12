@@ -938,7 +938,7 @@ pub fn render_stats_markdown(
         String::new()
     };
     out.push_str(&format!(
-        "- **Workspace:** {} active cards ({} claims, {} defs, {} examples{suspect_note}) — **{} / {}** ({clean_pct:.0}%) claims clean green, {} passed (flagged), {} gap, {} falsified/broken, {} pending verification\n",
+        "- **Workspace:** {} active cards ({} claims, {} defs, {} examples{suspect_note}) — **{} / {}** ({clean_pct:.0}%) claims clean green, {} passed (flagged), {} gap, {} falsified, {} pending verification\n",
         ws_stats.active_cards,
         ws_stats.claims,
         ws_stats.definitions,
@@ -947,7 +947,7 @@ pub fn render_stats_markdown(
         ws_stats.claims,
         ws_stats.passed_tainted,
         ws_stats.referee_gap + ws_stats.referee_abstain,
-        ws_stats.falsified + ws_stats.broken_locks,
+        ws_stats.falsified,
         ws_stats.stale + ws_stats.untested + ws_stats.needs_referee,
     ));
     out.push_str(&format!(
@@ -1287,6 +1287,7 @@ pub fn render_stats_table(summary: &LedgerSummary, thread_filter: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{CheckReceipt, EvidenceFile, HumanSignoff, RefereeRecord, RefereeVerdict};
     use tempfile::tempdir;
 
     #[test]
@@ -1402,7 +1403,7 @@ mod tests {
             clean_green: 2,
             passed_tainted: 1,
             referee_gap: 1,
-            stale: 1,
+            stale: 0,
             locked_statements: 2,
             bound_checks: 3,
             passing_checks: 3,
@@ -1517,5 +1518,210 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn workspace_progress_stats_compute_separates_falsified_from_broken_locks_and_covers_ledger_edges()
+     {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "stats-compute", "t1", VerificationMode::Hybrid)
+            .unwrap();
+        crate::workspace::create_thread(root, "t2", "T2", "Q2", VerificationMode::Informal)
+            .unwrap();
+        crate::workspace::create_card(root, "t1", "def1", "Def 1", CardKind::Definition).unwrap();
+        crate::workspace::create_card(root, "t1", "ex1", "Ex 1", CardKind::Example).unwrap();
+        crate::workspace::create_card(root, "t1", "dead1", "Dead 1", CardKind::DeadEnd).unwrap();
+        crate::workspace::create_card(root, "t1", "c-fail", "Failed Claim", CardKind::Claim)
+            .unwrap();
+        crate::workspace::create_card(root, "t2", "c-waived", "Waived Claim", CardKind::Claim)
+            .unwrap();
+
+        // Bind checks on c-fail (falsification fail) and c-waived (sanity pass) + break locks on
+        // BOTH def1 (Definition) and c-fail (Falsified Claim) to verify zero double-counting!
+        fs::create_dir_all(root.join("threads/t1/checks")).unwrap();
+        fs::write(root.join("threads/t1/checks/fail.py"), "exit(1)\n").unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c-fail.md"),
+            "+++\ntitle = \"Failed Claim\"\nkind = \"claim\"\n\n[[checks]]\nid = \"f1\"\nkind = \"falsification\"\npath = \"checks/fail.py\"\n+++\n\n## Statement\n\nInitial statement.\n\n## Proof\n\nDraft proof.\n",
+        )
+        .unwrap();
+
+        let ws0 = Workspace::load(root).unwrap();
+        crate::workspace::lock_card_statement(&ws0, "t1", "def1", false).unwrap();
+        crate::workspace::lock_card_statement(&ws0, "t1", "c-fail", false).unwrap();
+        // Break BOTH locks!
+        fs::write(
+            root.join("threads/t1/cards/def1.md"),
+            "+++\ntitle = \"Def 1\"\nkind = \"definition\"\n+++\n\n## Definition\n\nMutated def.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("threads/t1/cards/c-fail.md"),
+            "+++\ntitle = \"Failed Claim\"\nkind = \"claim\"\n\n[[checks]]\nid = \"f1\"\nkind = \"falsification\"\npath = \"checks/fail.py\"\n+++\n\n## Statement\n\nMutated statement.\n\n## Proof\n\nDraft proof.\n",
+        )
+        .unwrap();
+
+        let ws1 = Workspace::load(root).unwrap();
+        let eval1 = crate::merkle::evaluate_workspace(&ws1);
+        let fail_hash = eval1.card("t1", "c-fail").unwrap().merkle_hash.clone();
+        let fail_spec = &ws1.card("t1", "c-fail").unwrap().frontmatter.checks[0];
+        let fail_fh =
+            crate::lean::compute_check_file_hash(&ws1.root, &ws1.threads["t1"].dir, fail_spec)
+                .unwrap();
+        let mut fail_ev = ws1.threads["t1"].evidence["c-fail"].clone();
+        fail_ev.checks.insert(
+            "f1".into(),
+            CheckReceipt {
+                check_id: "f1".into(),
+                kind: CheckKind::Falsification,
+                claim_hash: fail_hash,
+                file_hash: fail_fh,
+                spec_hash: Some(fail_spec.spec_hash()),
+                passed: false,
+                exit_code: 1,
+                duration_ms: 5,
+                ran_at: Utc::now(),
+                stdout_tail: "cx".into(),
+                stderr_tail: String::new(),
+                lean_axioms: None,
+                lean_signature: None,
+                lean_import_hashes: Default::default(),
+            },
+        );
+        ws1.save_evidence("t1", "c-fail", &fail_ev).unwrap();
+
+        // Waived GAP + multi-pass referee on t2/c-waived.
+        let waived_hash = eval1.card("t2", "c-waived").unwrap().merkle_hash.clone();
+        let gap_rec = RefereeRecord {
+            verdict: RefereeVerdict::Gap,
+            claim_hash: waived_hash.clone(),
+            reviewer: "r1".into(),
+            driver: Some("d1".into()),
+            model: Some("m1".into()),
+            model_family: Some("claude".into()),
+            effort: None,
+            notes: "minor gap".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: Default::default(),
+            unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
+        };
+        let gap_fh = gap_rec.finding_hash();
+        let pass_rec = RefereeRecord {
+            verdict: RefereeVerdict::Pass,
+            claim_hash: waived_hash.clone(),
+            reviewer: "r2".into(),
+            driver: Some("d2".into()),
+            model: Some("m2".into()),
+            model_family: Some("codex".into()),
+            effort: None,
+            notes: "ok".into(),
+            recorded_at: Utc::now(),
+            check_file_hashes: Default::default(),
+            unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
+        };
+        let mut w_ev = EvidenceFile::default();
+        w_ev.record_referee_pass(gap_rec);
+        w_ev.record_referee_pass(pass_rec);
+        w_ev.human_signoff = Some(HumanSignoff {
+            claim_hash: waived_hash,
+            note: "accepted gap".into(),
+            signed_at: Utc::now(),
+            signed_by: None,
+            had_override_warnings: Vec::new(),
+            waived_referee_gap_hash: Some(gap_fh),
+        });
+        ws1.save_evidence("t2", "c-waived", &w_ev).unwrap();
+
+        // Write corrupt JSON + `.tmp` leftover under `.ledger/runs/` alongside real ABSTAIN/FAIL runs.
+        let ledger_dir = root.join(".ledger/runs");
+        fs::create_dir_all(&ledger_dir).unwrap();
+        fs::write(ledger_dir.join("corrupt.json"), "{broken").unwrap();
+        fs::write(ledger_dir.join("partial.json.tmp"), "{}").unwrap();
+        for (idx, (th, outc)) in [("t1", "FAIL"), ("t2", "ABSTAIN")].into_iter().enumerate() {
+            let inv = DriverInvocation {
+                text: String::new(),
+                requests: vec![TokenUsage {
+                    input_tokens: 500,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 100,
+                    output_tokens: 200,
+                }],
+                model: Some("gpt-5.4".into()),
+                harness: "cli:codex".into(),
+                wall_ms: 1500 + (idx as u64) * 500,
+                warnings: Vec::new(),
+                policy_flags: Vec::new(),
+                raw_stdout: None,
+            };
+            let e = build_ledger_entry(
+                "referee",
+                "referee",
+                th,
+                Some(if th == "t1" { "c-fail" } else { "c-waived" }),
+                Some("h"),
+                Some("h"),
+                "codex-cli",
+                Some("high"),
+                outc,
+                &inv,
+            );
+            write_run_ledger_entry(root, &e).unwrap();
+        }
+
+        let ws2 = Workspace::load(root).unwrap();
+        let eval2 = crate::merkle::evaluate_workspace(&ws2);
+        let entries = load_run_ledger(root, None);
+        assert_eq!(entries.len(), 2, "corrupt and .tmp files must be skipped");
+
+        let all_stats = WorkspaceProgressStats::compute(&ws2, &eval2, None, &entries);
+        assert_eq!(all_stats.threads, 2);
+        assert_eq!(all_stats.claims, 2);
+        assert_eq!(all_stats.definitions, 1);
+        assert_eq!(all_stats.examples, 1);
+        assert_eq!(all_stats.dead_ends, 1);
+        assert_eq!(all_stats.falsified, 1);
+        assert_eq!(all_stats.broken_locks, 2);
+        assert_eq!(all_stats.waived_gaps, 1);
+        assert_eq!(all_stats.multi_pass_refereed, 1);
+        assert_eq!(all_stats.total_current_referee_passes, 2);
+        assert_eq!(all_stats.checks_by_kind.falsification_bound, 1);
+        assert_eq!(all_stats.checks_by_kind.falsification_passing, 0);
+
+        // Thread-filtered rollup scopes cleanly to t1.
+        let t1_stats = WorkspaceProgressStats::compute(&ws2, &eval2, Some("t1"), &entries);
+        assert_eq!(t1_stats.threads, 1);
+        assert_eq!(t1_stats.claims, 1);
+        assert_eq!(t1_stats.falsified, 1);
+        assert_eq!(t1_stats.broken_locks, 2);
+
+        // Markdown stats must report `1 falsified` (NOT `3 falsified/broken`) alongside `2 locked statements (2 broken)`.
+        let sum = summarize_ledger(&entries);
+        let adv = compute_advanced_ledger_stats(&entries, &sum, &t1_stats);
+        assert_eq!(adv.referee_fail, 1);
+        assert_eq!(adv.referee_abstain, 1);
+        assert!(adv.tokens_per_clean_claim.is_none());
+        let md = render_stats_markdown("stats-compute", "t1", &t1_stats, &sum, &adv);
+        assert!(md.contains("1 falsified,"), "{md}");
+        assert!(!md.contains("3 falsified"), "{md}");
+        assert!(md.contains("2 locked statements (2 broken)"), "{md}");
+
+        // Empty table + formatter boundary checks.
+        let empty_sum = summarize_ledger(&[]);
+        assert!(render_stats_table(&empty_sum, None).contains("No local run ledger entries"));
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(9_999), "9999");
+        assert_eq!(format_tokens(12_500), "12.5k");
+        assert_eq!(format_tokens(2_500_000), "2.50M");
+        assert_eq!(format_duration_ms(450), "450ms");
+        assert_eq!(format_duration_ms(2_500), "2.5s");
+        assert_eq!(format_duration_ms(125_000), "2m 5s");
+        assert_eq!(format_duration_ms(3_720_000), "1h 2m");
     }
 }

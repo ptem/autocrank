@@ -5118,6 +5118,7 @@ EOF
             ignorable: Vec::new(),
             summary: format!("Checked by {reviewer}"),
             verified_at: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
+            extra: BTreeMap::new(),
         };
         let ev_path = crate::manuscript::manuscript_receipt_path(root, "t1", "notes/paper.tex");
         fs::create_dir_all(ev_path.parent().unwrap()).unwrap();

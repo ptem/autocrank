@@ -4,7 +4,7 @@ use crate::web::{
     AppState, form_error_response, load_ws, percent_encode_query, require_thread, verify_mutation,
 };
 use crate::workspace::{
-    add_convention, add_shared_convention, promote_convention, remove_convention,
+    add_convention, add_shared_convention, is_valid_slug, promote_convention, remove_convention,
     remove_shared_convention,
 };
 use axum::{
@@ -56,6 +56,9 @@ pub async fn save_convention_handler(
 ) -> Response {
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
     let ledger_url = format!("/t/{thread}/ledger");
     let key = form.key.trim();
@@ -138,6 +141,9 @@ pub async fn delete_convention_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
     let ledger_url = format!("/t/{thread}/ledger");
     let key = form.key.trim();
     if key.is_empty() {
@@ -194,6 +200,9 @@ pub async fn promote_convention_handler(
 ) -> Response {
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
+    }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
     let ledger_url = format!("/t/{thread}/ledger");
     let key = form.key.trim();
