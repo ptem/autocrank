@@ -577,6 +577,12 @@ pub async fn verify_manuscript_with_lock(
     ManuscriptVerifyReceipt,
     Option<DriverInvocation>,
 )> {
+    if crate::drivers::is_cook_worker_env() {
+        bail!(
+            "refusing to run `autocrank manuscript verify` inside an automated cook/swarm worker (`{}=1`): workers must not invoke nested manuscript referees or write `.evidence/`",
+            crate::drivers::COOK_WORKER_ENV
+        );
+    }
     let td = ws
         .threads
         .get(thread_slug)
@@ -633,7 +639,12 @@ pub async fn verify_manuscript_with_lock(
         cook_worker: true,
         system_prompt: Some(MANUSCRIPT_SYSTEM_PROMPT.into()),
     };
-    let inv = invoke_driver_with_options(cfg, &prompt, &ws.root, &invoke_opts).await?;
+    let inv = tokio::time::timeout(
+        std::time::Duration::from_secs(900),
+        invoke_driver_with_options(cfg, &prompt, &ws.root, &invoke_opts),
+    )
+    .await
+    .map_err(|_| anyhow!("manuscript referee `{driver_name}` timed out after 900s"))??;
     let parsed = parse_manuscript_verdict(&inv.text)?;
     let verdict_str = parsed.verdict.to_string();
     let ledger_entry = crate::ledger::build_ledger_entry(

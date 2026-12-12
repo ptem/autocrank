@@ -454,9 +454,19 @@ pub fn load_local_settings_file_strict(path: &Path) -> Result<LocalSettingsFile>
 }
 
 pub fn load_global_settings() -> LocalSettingsFile {
-    user_settings_path()
-        .map(|p| load_local_settings_file(&p))
-        .unwrap_or_default()
+    #[cfg(test)]
+    {
+        // Prevent the developer's ambient `~/.config/autocrank/settings.toml` from leaking into
+        // deterministic unit tests (global config persistence is covered by E2E tests with
+        // isolated `HOME`/`XDG_CONFIG_HOME`).
+        LocalSettingsFile::default()
+    }
+    #[cfg(not(test))]
+    {
+        user_settings_path()
+            .map(|p| load_local_settings_file(&p))
+            .unwrap_or_default()
+    }
 }
 
 pub fn load_repo_settings(ws_root: &Path) -> LocalSettingsFile {
@@ -596,24 +606,10 @@ pub fn load_effective_settings(ws: &Workspace) -> EffectiveSettings {
     resolve_effective_settings(&ws.config, &global, &repo)
 }
 
-/// Ensures `.autocrank/` is listed in `.git/info/exclude` (local-only ignore) so existing repos
-/// never show `.autocrank/local.toml` as untracked in `git status`.
+/// Ensures `.autocrank/` is listed in `.git/info/exclude` (local-only ignore, including linked
+/// worktrees) so existing repos never show `.autocrank/local.toml` as untracked in `git status`.
 pub fn ensure_local_git_exclude(ws_root: &Path) {
-    let info_dir = ws_root.join(".git").join("info");
-    if !info_dir.is_dir() {
-        return;
-    }
-    let exclude = info_dir.join("exclude");
-    let existing = fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == ".autocrank/") {
-        return;
-    }
-    let mut updated = existing;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    updated.push_str(".autocrank/\n");
-    let _ = fs::write(&exclude, updated);
+    crate::ledger::ensure_git_info_exclude_entry(ws_root, ".autocrank/");
 }
 
 pub fn save_local_settings(

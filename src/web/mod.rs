@@ -25,8 +25,22 @@ use views::AccessMode;
 
 const MAX_JOBS_RETAINED: usize = 50;
 
-type JobRecord = (Vec<String>, broadcast::Sender<String>);
+type JobRecord = (Vec<String>, Option<broadcast::Sender<String>>);
 type JobStore = (VecDeque<String>, HashMap<String, JobRecord>);
+
+pub(crate) struct JobFinishGuard {
+    state: Arc<AppState>,
+    job_id: String,
+}
+
+impl Drop for JobFinishGuard {
+    fn drop(&mut self) {
+        let mut guard = lock_jobs(&self.state);
+        if let Some((_, tx)) = guard.1.get_mut(&self.job_id) {
+            *tx = None;
+        }
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ActiveJobInfo {
@@ -131,25 +145,32 @@ fn lock_jobs(state: &AppState) -> std::sync::MutexGuard<'_, JobStore> {
     state.jobs.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn register_job(state: &AppState, job_id: String) -> broadcast::Sender<String> {
+fn register_job(state: &Arc<AppState>, job_id: String) -> JobFinishGuard {
     let (tx, _) = broadcast::channel::<String>(256);
-    let mut guard = lock_jobs(state);
-    let (ref mut order, ref mut map) = *guard;
-    while order.len() >= MAX_JOBS_RETAINED {
-        if let Some(old) = order.pop_front() {
-            map.remove(&old);
+    {
+        let mut guard = lock_jobs(state);
+        let (ref mut order, ref mut map) = *guard;
+        while order.len() >= MAX_JOBS_RETAINED {
+            if let Some(old) = order.pop_front() {
+                map.remove(&old);
+            }
         }
+        order.push_back(job_id.clone());
+        map.insert(job_id.clone(), (Vec::new(), Some(tx)));
     }
-    order.push_back(job_id.clone());
-    map.insert(job_id, (Vec::new(), tx.clone()));
-    tx
+    JobFinishGuard {
+        state: Arc::clone(state),
+        job_id,
+    }
 }
 
 fn append_job_line(state: &AppState, job_id: &str, line: String) {
     let mut guard = lock_jobs(state);
-    if let Some((buf, tx)) = guard.1.get_mut(job_id) {
+    if let Some((buf, tx_opt)) = guard.1.get_mut(job_id) {
         buf.push(line.clone());
-        let _ = tx.send(line);
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(line);
+        }
     }
 }
 

@@ -1284,6 +1284,12 @@ pub async fn resolve_sync_conflict(
     rel_path: &str,
     side: ConflictSide,
 ) -> Result<String> {
+    if crate::drivers::is_cook_worker_env() {
+        bail!(
+            "refusing to run `autocrank sync --resolve` inside an automated cook/swarm worker (`{}=1`): workers must not mutate sync state",
+            crate::drivers::COOK_WORKER_ENV
+        );
+    }
     if !root.join(".git/MERGE_HEAD").is_file() {
         bail!("no active sync merge in progress");
     }
@@ -1379,6 +1385,12 @@ pub async fn resolve_sync_conflict(
 /// for sync-managed merges and cleanly unwinding any synthetic auto-commit only when `HEAD`
 /// still points to that auto-commit.
 pub async fn abort_sync(root: &Path) -> Result<String> {
+    if crate::drivers::is_cook_worker_env() {
+        bail!(
+            "refusing to run `autocrank sync --abort` inside an automated cook/swarm worker (`{}=1`): workers must not mutate sync state",
+            crate::drivers::COOK_WORKER_ENV
+        );
+    }
     let saved = load_sync_state(root);
     let in_merge = root.join(".git/MERGE_HEAD").is_file();
     if !in_merge && saved.is_none() {
@@ -1821,48 +1833,24 @@ async fn merge_target_ref(
         let Some(kind) = classify_structured_path(path) else {
             continue;
         };
-        match kind.toml_table_key() {
-            Some(table_key) => {
-                let base_txt = git_show_opt(root, &format!("{merge_base}:{path}")).await;
-                let ours_txt = git_show_opt(root, &format!("HEAD:{path}")).await;
-                let theirs_txt = git_show_opt(root, &format!("MERGE_HEAD:{path}")).await;
-                let outcome = match merge_toml_table_3way(
-                    base_txt.as_deref(),
-                    ours_txt.as_deref(),
-                    theirs_txt.as_deref(),
-                    table_key,
-                ) {
-                    Ok(o) => o,
-                    Err(e) => MergeOutcome::Conflict {
-                        reasons: vec![format!("structured TOML merge failed: {e}")],
-                    },
-                };
-                let full = safe_join(root, path)?;
-                match outcome {
-                    MergeOutcome::Clean(merged) => {
-                        atomic_write_bytes(&full, merged.as_bytes())?;
-                        run_git_ok(root, &["add", "--", path], None).await?;
-                        auto_resolved.push(path.clone());
-                    }
-                    MergeOutcome::Deleted => {
-                        let _ = fs::remove_file(&full);
-                        run_git_ok(root, &["rm", "-f", "--ignore-unmatch", "--", path], None)
-                            .await?;
-                        auto_resolved.push(format!("{path} (deleted)"));
-                    }
-                    MergeOutcome::Conflict { reasons } => {
-                        let has_ours = ours_txt.is_some();
-                        let has_theirs = theirs_txt.is_some();
-                        remaining_conflicts.push(SyncConflict {
-                            path: path.clone(),
-                            reason: reasons.join("; "),
-                            has_ours,
-                            has_theirs,
-                        });
-                    }
-                }
+        match kind {
+            StructuredFileKind::ConventionsToml
+            | StructuredFileKind::SourcesToml
+            | StructuredFileKind::RoutesToml => {
+                resolve_structured_toml_path(
+                    root,
+                    &merge_base,
+                    "MERGE_HEAD",
+                    path,
+                    kind,
+                    auto_resolved,
+                    &mut remaining_conflicts,
+                )
+                .await?;
             }
-            None => {
+            StructuredFileKind::CardEvidenceJson
+            | StructuredFileKind::ManuscriptReceiptJson
+            | StructuredFileKind::ExcerptReceiptJson => {
                 deferred_evidence.push((path.clone(), kind));
             }
         }
@@ -1912,7 +1900,59 @@ async fn merge_target_ref(
     Ok((true, remaining_conflicts))
 }
 
-async fn resolve_deferred_evidence(
+pub(crate) async fn resolve_structured_toml_path(
+    root: &Path,
+    merge_base: &str,
+    target_ref: &str,
+    path: &str,
+    kind: StructuredFileKind,
+    auto_resolved: &mut Vec<String>,
+    remaining_conflicts: &mut Vec<SyncConflict>,
+) -> Result<()> {
+    let Some(table_key) = kind.toml_table_key() else {
+        return Ok(());
+    };
+    let base_txt = git_show_opt(root, &format!("{merge_base}:{path}")).await;
+    let ours_txt = git_show_opt(root, &format!("HEAD:{path}")).await;
+    let theirs_txt = git_show_opt(root, &format!("{target_ref}:{path}")).await;
+    let outcome = match merge_toml_table_3way(
+        base_txt.as_deref(),
+        ours_txt.as_deref(),
+        theirs_txt.as_deref(),
+        table_key,
+    ) {
+        Ok(o) => o,
+        Err(e) => MergeOutcome::Conflict {
+            reasons: vec![format!("structured TOML merge failed: {e}")],
+        },
+    };
+    let full = safe_join(root, path)?;
+    match outcome {
+        MergeOutcome::Clean(merged) => {
+            atomic_write_bytes(&full, merged.as_bytes())?;
+            run_git_ok(root, &["add", "--", path], None).await?;
+            auto_resolved.push(path.to_string());
+        }
+        MergeOutcome::Deleted => {
+            let _ = fs::remove_file(&full);
+            run_git_ok(root, &["rm", "-f", "--ignore-unmatch", "--", path], None).await?;
+            auto_resolved.push(format!("{path} (deleted)"));
+        }
+        MergeOutcome::Conflict { reasons } => {
+            let has_ours = ours_txt.is_some();
+            let has_theirs = theirs_txt.is_some();
+            remaining_conflicts.push(SyncConflict {
+                path: path.to_string(),
+                reason: reasons.join("; "),
+                has_ours,
+                has_theirs,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn resolve_deferred_evidence(
     root: &Path,
     merge_base: &str,
     target_ref: &str,
@@ -2122,7 +2162,9 @@ async fn resolve_deferred_evidence(
                     }
                 }
             }
-            _ => {}
+            StructuredFileKind::ConventionsToml
+            | StructuredFileKind::SourcesToml
+            | StructuredFileKind::RoutesToml => {}
         }
     }
     Ok(())
@@ -2259,6 +2301,12 @@ pub async fn run_sync_with_lock(
     opts: &SyncOptions,
     evidence_lock: Option<&tokio::sync::Mutex<()>>,
 ) -> Result<SyncOutcome> {
+    if crate::drivers::is_cook_worker_env() {
+        bail!(
+            "refusing to run `autocrank sync` inside an automated cook/swarm worker (`{}=1`): workers must not commit, merge, or push remote sync state",
+            crate::drivers::COOK_WORKER_ENV
+        );
+    }
     let (branch, _) = verify_git_prereqs(root).await?;
     let mut auto_resolved: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();

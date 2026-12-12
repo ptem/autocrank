@@ -1812,6 +1812,7 @@ pub fn append_cook_worker_instructions(prompt: &mut String, thread: &str, claim:
          - **Do NOT run `autocrank referee run`, `autocrank referee record`, or `autocrank referee fidelity`, and do NOT spawn blind referee subagents.** \
          The harness automatically runs bound checks, persists `.evidence/`, runs prechecks, and launches a fresh blind referee right after you exit.\n\
          - **Never modify `.evidence/`.** You may test bound checks directly or via `autocrank run-check {thread} {claim}` (dry-run mode in worker turns; does not write `.evidence/`) and run `autocrank referee precheck {thread} {claim}`.\n\
+         - **Do NOT run `git add` or `git commit`.** The harness automatically stages and commits your in-scope edits after you exit.\n\
          - **Keep changes strictly in scope** (`threads/{thread}/cards/{claim}.md`, its `proof_file`, its bound checks under `threads/{thread}/checks/`, `conventions.toml`, or draft `library/excerpts/`). Do not leave temporary helper scripts (e.g. `rewrite.py`) in the repository.\n\
          - **Exit immediately** once your edits and checks pass.\n",
         crate::drivers::COOK_WORKER_ENV,
@@ -3127,6 +3128,23 @@ pub async fn prepare_referee_pass_with_diff_base(
     }))
 }
 
+/// Returned when the blind referee CLI/HTTP invocation succeeded at the transport level but its
+/// response text lacked a parseable verdict block even after the one-shot formatting repair retry.
+/// Kept distinct from `DriverStepError` so Swarm does not mistake math text in the response preview
+/// for a provider-wide outage.
+#[derive(Debug)]
+pub struct RefereeParseError {
+    pub message: String,
+}
+
+impl std::fmt::Display for RefereeParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RefereeParseError {}
+
 /// Stage 2 of a unified blind referee run: invoke the locked-down blind referee driver (with 1-shot
 /// formatting-repair retry, optional streaming, optional cancellation, and optional timeout),
 /// write local `.ledger/runs/` telemetry to `ledger_root`, reload the workspace under optional
@@ -3179,9 +3197,11 @@ pub async fn execute_prepared_referee_pass(
             );
             crate::ledger::record_run_ledger_best_effort(opts.ledger_root, &ledger_entry);
             let preview: String = raw_text.trim().chars().take(240).collect();
-            bail!(
-                "blind referee output omitted parseable `VERDICT: PASS | GAP | FAIL | ABSTAIN` after formatting retry (token usage logged; `.evidence/` unchanged): {preview}"
-            );
+            return Err(anyhow::Error::new(RefereeParseError {
+                message: format!(
+                    "blind referee output omitted parseable `VERDICT: PASS | GAP | FAIL | ABSTAIN` after formatting retry (token usage logged; `.evidence/` unchanged): {preview}"
+                ),
+            }));
         }
         Err(_) if opts.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) => {
             return Ok(RefereeExecResult::Cancelled);

@@ -68,8 +68,15 @@ while [ $# -gt 0 ]; do
     --tools|--setting-sources|--system-prompt|--model|--effort|--mcp-config)
       shift 2
       ;;
+    --tools=*|--setting-sources=*|--system-prompt=*|--model=*|--effort=*|--mcp-config=*)
+      shift
+      ;;
     --strict-mcp-config|--disable-slash-commands|--no-session-persistence)
       shift
+      ;;
+    -*)
+      printf 'Error: unknown option: %s\n' "$1" >&2
+      exit 2
       ;;
     *)
       shift

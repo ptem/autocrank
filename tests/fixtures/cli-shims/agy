@@ -87,6 +87,13 @@ while [ $# -gt 0 ]; do
     --mode|--agent|--project|--add-dir|--settings|--json-schema)
       shift 2
       ;;
+    --mode=*|--agent=*|--project=*|--add-dir=*|--settings=*|--json-schema=*)
+      shift
+      ;;
+    -*)
+      printf 'Error: unknown option: %s\n' "$1" >&2
+      exit 2
+      ;;
     *)
       shift
       ;;

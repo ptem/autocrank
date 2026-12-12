@@ -991,7 +991,7 @@ pub async fn run_referee_handler(
         .and_then(|v| v.to_str().ok())
         == Some("1");
     let driver_name = form.driver.trim().to_string();
-    if wants_async && driver_name.is_empty() {
+    if driver_name.is_empty() {
         return (StatusCode::BAD_REQUEST, "Missing referee driver").into_response();
     }
     let card_key = format!("{thread}/{claim}");
@@ -1060,7 +1060,7 @@ pub async fn run_referee_handler(
         key: card_key.clone(),
         job_id: job_id.clone(),
     };
-    let _tx = register_job(&state, job_id.clone());
+    let job_guard = register_job(&state, job_id.clone());
     append_job_line(
         &state,
         &job_id,
@@ -1085,6 +1085,7 @@ pub async fn run_referee_handler(
     let effort_bg = EffortLevel::parse(&form.effort);
     tokio::spawn(async move {
         let _active_guard = active_guard;
+        let _job_guard = job_guard;
         let ws = match Workspace::load(&state_bg.root) {
             Ok(w) => w,
             Err(e) => {
@@ -1180,7 +1181,7 @@ pub async fn run_referee_handler(
             driver: &drv,
             model: model_bg,
             effort: eff_level,
-            step_timeout: None,
+            step_timeout: Some(std::time::Duration::from_secs(900)),
             log_tx: Some(&ref_tx),
             cancel_rx: None,
             evidence_lock: Some(&state_bg.evidence_lock),
@@ -1354,7 +1355,7 @@ pub async fn run_fidelity_handler(
         key: fid_key,
         job_id: job_id.clone(),
     };
-    let _tx = register_job(&state, job_id.clone());
+    let job_guard = register_job(&state, job_id.clone());
     append_job_line(
         &state,
         &job_id,
@@ -1371,6 +1372,7 @@ pub async fn run_fidelity_handler(
     let model_bg = model_raw;
     tokio::spawn(async move {
         let _active_guard = active_guard;
+        let _job_guard = job_guard;
         let root_prep = state_bg.root.clone();
         let thread_prep = thread_bg.clone();
         let claim_prep = claim_bg.clone();
@@ -1634,7 +1636,7 @@ pub async fn run_check_handler(
         return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
     let job_id = format!("check-{}", Utc::now().timestamp_millis());
-    let _tx = register_job(&state, job_id.clone());
+    let job_guard = register_job(&state, job_id.clone());
     append_job_line(
         &state,
         &job_id,
@@ -1650,6 +1652,7 @@ pub async fn run_check_handler(
     let claim_bg = claim.clone();
     let check_bg = form.check_id;
     tokio::spawn(async move {
+        let _job_guard = job_guard;
         let ws = match Workspace::load(&state_bg.root) {
             Ok(w) => w,
             Err(e) => {

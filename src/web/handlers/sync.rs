@@ -204,6 +204,13 @@ pub async fn sync_run_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    if state.swarm.snapshot().is_some_and(|s| s.active) {
+        return (
+            StatusCode::CONFLICT,
+            "Cannot run Sync while a Swarm wave is active; wait for it to finish or cancel it first.",
+        )
+            .into_response();
+    }
     let _guard = state.sync_lock.lock().await;
     let opts = crate::sync::SyncOptions {
         allow_broken_lock: form.allow_broken_lock.is_some(),
@@ -312,6 +319,13 @@ pub async fn sync_resolve_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    if state.swarm.snapshot().is_some_and(|s| s.active) {
+        return (
+            StatusCode::CONFLICT,
+            "Cannot resolve Sync conflicts while a Swarm wave is active; wait for it to finish or cancel it first.",
+        )
+            .into_response();
+    }
     let _guard = state.sync_lock.lock().await;
     let _ev_guard = state.evidence_lock.lock().await;
     let side = match form.side.trim().to_ascii_lowercase().as_str() {
@@ -343,6 +357,13 @@ pub async fn sync_abort_handler(
 ) -> Response {
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
+    }
+    if state.swarm.snapshot().is_some_and(|s| s.active) {
+        return (
+            StatusCode::CONFLICT,
+            "Cannot abort Sync while a Swarm wave is active; wait for it to finish or cancel it first.",
+        )
+            .into_response();
     }
     let _guard = state.sync_lock.lock().await;
     let _ev_guard = state.evidence_lock.lock().await;

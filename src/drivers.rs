@@ -1,5 +1,9 @@
 use crate::model::*;
 use crate::referee::REFEREE_SYSTEM_PROMPT;
+use crate::subprocess::{
+    POST_EXIT_PIPE_GRACE, ProcessGroupGuard, RunOutcome, configure_process_group,
+    run_command_bounded, wait_for_cancel,
+};
 use crate::workspace::find_executable;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -14,11 +18,31 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 
-/// Set in child CLI driver environments launched by `cook`/`swarm` workers.
-/// When `"1"`, `autocrank run-check` executes bound checks in dry-run mode (without mutating
-/// `.evidence/`) and `autocrank referee run`/`record` exit cleanly with instructions to let the
-/// harness run bound checks and a fresh blind referee after the worker exits.
+/// Set in child CLI driver and check environments launched by `cook`/`swarm` workers and
+/// standalone manuscript referees.
+/// When set to any truthy value (non-empty, not `"0"`, not case-insensitive `"false"`),
+/// `autocrank` enforces worker command isolation: mutating/recursive commands (`cook`, `sync`,
+/// `serve`, `lock-statement`, `migrate-hashes`, `manuscript verify`, `verify`, `setup-harness`,
+/// card lifecycle/priority/kind/rewire mutations, and source metadata/transcript edits) are
+/// refused, `autocrank run-check` runs in dry-run mode without writing `.evidence/`, and
+/// `autocrank referee run`/`record` soft-skip so the harness runs bound checks and a fresh
+/// blind referee after the worker exits.
 pub const COOK_WORKER_ENV: &str = "AUTOCRANK_COOK_WORKER";
+
+/// Returns `true` when `val` represents a truthy environment flag (non-empty after trimming,
+/// and neither `"0"` nor case-insensitive `"false"`).
+pub(crate) fn is_truthy_env_value(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Returns `true` when running inside an automated cook/swarm worker or isolated check
+/// environment (`AUTOCRANK_COOK_WORKER` set to a truthy value such as `"1"` or `"true"`).
+pub fn is_cook_worker_env() -> bool {
+    is_truthy_env_value(std::env::var(COOK_WORKER_ENV).ok().as_deref())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DriverRole {
@@ -77,6 +101,17 @@ impl TokenUsage {
     }
 }
 
+impl std::ops::AddAssign<&TokenUsage> for TokenUsage {
+    fn add_assign(&mut self, rhs: &TokenUsage) {
+        self.input_tokens = self.input_tokens.saturating_add(rhs.input_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(rhs.cache_write_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(rhs.cache_read_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DriverInvocation {
     pub text: String,
@@ -86,6 +121,8 @@ pub struct DriverInvocation {
     pub wall_ms: u64,
     pub warnings: Vec<String>,
     pub policy_flags: Vec<String>,
+    #[cfg(test)]
+    pub(crate) raw_stdout: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +135,7 @@ pub struct PreparedCli {
     pub policy_flags: Vec<String>,
     pub stdin_prompt: bool,
     pub stdin_stream_json: bool,
+    pub expects_json: bool,
 }
 
 pub fn detect_cli_family(bin: &str) -> &'static str {
@@ -330,18 +368,6 @@ pub fn prepare_cli_invocation(
                 }
                 DriverRole::Other => {}
             }
-            if opts.role != DriverRole::Referee
-                && !has_cli_flag(&args, "--system-prompt")
-                && let Some(sp) = opts
-                    .system_prompt
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                args.push("--system-prompt".into());
-                args.push(sp.into());
-                policy_flags.push("custom_system_prompt".into());
-            }
             if let Some(ref m) = opts.model
                 && !m.trim().is_empty()
                 && !has_cli_flag(&args, "--model")
@@ -471,18 +497,6 @@ pub fn prepare_cli_invocation(
                 }
                 DriverRole::Other => {}
             }
-            if opts.role != DriverRole::Referee
-                && !has_cli_flag(&args, "--system-prompt")
-                && let Some(sp) = opts
-                    .system_prompt
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                args.push("--system-prompt".into());
-                args.push(sp.into());
-                policy_flags.push("custom_system_prompt".into());
-            }
             if let Some(ref m) = opts.model
                 && !m.trim().is_empty()
                 && !has_cli_flag(&args, "--model")
@@ -512,6 +526,9 @@ pub fn prepare_cli_invocation(
         policy_flags.push("cook_worker_env".into());
     }
 
+    let expects_json = cli_flag_value(&args, "--output-format")
+        .is_some_and(|v| v.eq_ignore_ascii_case("json") || v.eq_ignore_ascii_case("stream-json"));
+
     Ok(PreparedCli {
         bin: bin.clone(),
         args,
@@ -521,6 +538,7 @@ pub fn prepare_cli_invocation(
         policy_flags,
         stdin_prompt,
         stdin_stream_json,
+        expects_json,
     })
 }
 
@@ -629,28 +647,116 @@ fn extract_agy_usage(v: &serde_json::Value) -> Option<TokenUsage> {
     if usage.is_zero() { None } else { Some(usage) }
 }
 
+fn extract_stream_error_message(v: &serde_json::Value) -> String {
+    if let Some(err_obj) = v.get("error").and_then(|x| x.as_object())
+        && let Some(msg) = err_obj
+            .get("message")
+            .and_then(|x| x.as_str())
+            .or_else(|| err_obj.get("detail").and_then(|x| x.as_str()))
+    {
+        return msg.to_string();
+    }
+    if let Some(msg) = v
+        .get("error")
+        .and_then(|x| x.as_str())
+        .or_else(|| v.get("message").and_then(|x| x.as_str()))
+        .or_else(|| v.get("detail").and_then(|x| x.as_str()))
+    {
+        return msg.to_string();
+    }
+    v.to_string()
+}
+
+fn is_known_stream_json_frame(v: &serde_json::Value) -> bool {
+    v.get("event").and_then(|e| e.as_str()).is_some_and(|ev| {
+        matches!(
+            ev,
+            "init"
+                | "step_update"
+                | "turn"
+                | "message"
+                | "assistant"
+                | "thinking"
+                | "content_block_delta"
+                | "result"
+                | "error"
+        )
+    }) || v.get("type").and_then(|t| t.as_str()).is_some_and(|ty| {
+        matches!(
+            ty,
+            "system" | "assistant" | "user" | "stream_event" | "result" | "error"
+        )
+    })
+}
+
 /// Parse structured JSON stdout from `claude -p --output-format json`, `gemini --output-format json`,
 /// or `agy --output-format stream-json|json`, falling back seamlessly to plain raw stdout for other
 /// CLIs or custom mock scripts.
+#[cfg(test)]
 pub fn parse_cli_json_output(raw: &str) -> Result<ParsedCliOutput> {
+    parse_cli_json_output_with_mode(raw, true)
+}
+
+/// Like `parse_cli_json_output`, with an explicit `expects_json` mode derived from whether the CLI
+/// was invoked with `--output-format json|stream-json`. When `expects_json == false`, mixed plain
+/// text that happens to quote a standalone JSON line is returned verbatim instead of being misparsed.
+pub fn parse_cli_json_output_with_mode(raw: &str, expects_json: bool) -> Result<ParsedCliOutput> {
     let trimmed = raw.trim();
-    let parsed_lines: Vec<serde_json::Value> = trimmed
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
-        .collect();
-    let candidate = serde_json::from_str::<serde_json::Value>(trimmed)
-        .ok()
-        .or_else(|| {
-            parsed_lines
-                .iter()
-                .rev()
-                .find(|v| {
-                    v.get("event").and_then(|e| e.as_str()) == Some("result")
-                        || v.get("result").is_some()
-                        || v.get("response").is_some()
-                })
-                .cloned()
+    if trimmed.is_empty() {
+        return Ok(ParsedCliOutput {
+            text: raw.to_string(),
+            usage: None,
+            model: None,
         });
+    }
+
+    let whole_obj = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .filter(|v| v.is_object());
+    let non_empty_lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let parsed_lines: Vec<serde_json::Value> = non_empty_lines
+        .iter()
+        .filter_map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .filter(|v| v.is_object())
+        })
+        .collect();
+    let all_lines_json = !non_empty_lines.is_empty() && parsed_lines.len() == non_empty_lines.len();
+
+    if !expects_json && whole_obj.is_none() && !all_lines_json {
+        return Ok(ParsedCliOutput {
+            text: raw.to_string(),
+            usage: None,
+            model: None,
+        });
+    }
+
+    if let Some(err_frame) = parsed_lines.iter().rev().find(|v| {
+        v.get("event").and_then(|e| e.as_str()) == Some("error")
+            || v.get("type").and_then(|t| t.as_str()) == Some("error")
+    }) {
+        bail!(
+            "CLI driver stream returned error: {}",
+            extract_stream_error_message(err_frame)
+        );
+    }
+
+    let candidate = whole_obj.or_else(|| {
+        parsed_lines
+            .iter()
+            .rev()
+            .find(|v| {
+                v.get("event").and_then(|e| e.as_str()) == Some("result")
+                    || v.get("result").is_some()
+                    || v.get("response").is_some()
+            })
+            .cloned()
+    });
 
     if let Some(v) = candidate {
         if v.get("is_error").and_then(|x| x.as_bool()) == Some(true) {
@@ -739,6 +845,8 @@ pub fn parse_cli_json_output(raw: &str) -> Result<ParsedCliOutput> {
                 model,
             });
         }
+    } else if all_lines_json && parsed_lines.iter().any(is_known_stream_json_frame) {
+        bail!("CLI driver stream-json output truncated before terminal result frame");
     }
 
     Ok(ParsedCliOutput {
@@ -1078,10 +1186,18 @@ impl Default for DriversFile {
 }
 
 pub fn user_drivers_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|d| d.join("autocrank").join("drivers.toml"))
+    #[cfg(test)]
+    {
+        // Isolate deterministic unit tests from the developer's ambient `~/.config/autocrank/drivers.toml`.
+        None
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|d| d.join("autocrank").join("drivers.toml"))
+    }
 }
 
 /// Returns true iff `rel` is currently tracked in Git's index for `ws_root`.
@@ -1698,15 +1814,214 @@ impl StreamSummarizer {
     }
 }
 
-async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
+const HTTP_DRIVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_DRIVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(1200);
+const LOCAL_MODELS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn is_loopback_http_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+        })
+        .unwrap_or(false)
+}
+
+fn http_driver_client(request_timeout: Duration, bypass_proxy: bool) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(HTTP_DRIVER_CONNECT_TIMEOUT)
+        .timeout(request_timeout);
+    if bypass_proxy {
+        builder = builder.no_proxy();
     }
+    builder
+        .build()
+        .context("failed to build HTTP driver client")
+}
+
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    let norm = low.strip_prefix("openai/").unwrap_or(&low);
+    norm == "o1"
+        || norm.starts_with("o1-")
+        || norm.starts_with("o3")
+        || norm.starts_with("o4")
+        || (norm.starts_with("gpt-5") && !norm.starts_with("gpt-5-chat"))
+}
+
+fn openai_model_supports_reasoning_effort(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    let norm = low.strip_prefix("openai/").unwrap_or(&low);
+    is_openai_reasoning_model(norm)
+        && !norm.starts_with("o1-mini")
+        && !norm.starts_with("o1-preview")
+}
+
+fn build_openai_compat_request_body(
+    base_url: &str,
+    eff_model: &str,
+    max_tokens: Option<u32>,
+    effort: Option<EffortLevel>,
+    messages: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": eff_model,
+        "messages": messages,
+    });
+    let is_openai_host = base_url.to_ascii_lowercase().contains("api.openai.com");
+    if is_openai_host && is_openai_reasoning_model(eff_model) {
+        let floor: u32 = match effort {
+            Some(EffortLevel::Low) => 8_192,
+            Some(EffortLevel::Medium) => 12_288,
+            Some(EffortLevel::High) => 20_480,
+            Some(EffortLevel::Max) => 32_768,
+            None => 4_096,
+        };
+        let eff_max = max_tokens.unwrap_or(4_096).max(floor);
+        body["max_completion_tokens"] = serde_json::json!(eff_max);
+        if let Some(e) = effort
+            && openai_model_supports_reasoning_effort(eff_model)
+        {
+            let re = match e {
+                EffortLevel::Low => "low",
+                EffortLevel::Medium => "medium",
+                EffortLevel::High | EffortLevel::Max => "high",
+            };
+            body["reasoning_effort"] = serde_json::json!(re);
+        }
+    } else if let Some(mt) = max_tokens {
+        body["max_tokens"] = serde_json::json!(mt);
+    }
+    body
+}
+
+async fn send_and_read_text_cancellable(
+    req: reqwest::RequestBuilder,
+    url_label: &str,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<(reqwest::StatusCode, String)> {
+    let mut cancel_rx = cancel_rx;
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        bail!("HTTP driver request to {url_label} cancelled");
+    }
+    let resp = if let Some(ref mut crx) = cancel_rx {
+        tokio::select! {
+            res = req.send() => res.with_context(|| format!("HTTP request to {url_label} failed"))?,
+            _ = wait_for_cancel(crx) => bail!("HTTP driver request to {url_label} cancelled"),
+        }
+    } else {
+        req.send()
+            .await
+            .with_context(|| format!("HTTP request to {url_label} failed"))?
+    };
+    let status = resp.status();
+    let text = if let Some(ref mut crx) = cancel_rx {
+        tokio::select! {
+            res = resp.text() => res.with_context(|| format!("failed reading HTTP body from {url_label}"))?,
+            _ = wait_for_cancel(crx) => bail!("HTTP driver request to {url_label} cancelled"),
+        }
+    } else {
+        resp.text()
+            .await
+            .with_context(|| format!("failed reading HTTP body from {url_label}"))?
+    };
+    Ok((status, text))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper separating Anthropic HTTP transport for offline loopback testing"
+)]
+async fn invoke_anthropic_endpoint(
+    endpoint_url: &str,
+    model: &str,
+    api_key: &str,
+    max_tokens: u32,
+    prompt: &str,
+    opts: &InvokeOptions,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    started: Instant,
+) -> Result<DriverInvocation> {
+    let eff_model = opts.model.as_deref().unwrap_or(model).to_string();
+    let thinking_budget: Option<u32> = match opts.effort {
+        Some(EffortLevel::Medium) => Some(4096),
+        Some(EffortLevel::High) => Some(10_000),
+        Some(EffortLevel::Max) => Some(24_000),
+        Some(EffortLevel::Low) | None => None,
+    };
+    let eff_max_tokens = match thinking_budget {
+        Some(b) => max_tokens.max(b + 4096),
+        None => max_tokens,
+    };
+    let mut body = serde_json::json!({
+        "model": eff_model,
+        "max_tokens": eff_max_tokens,
+        "messages": [
+            { "role": "user", "content": prompt }
+        ]
+    });
+    let eff_sp = effective_system_prompt(opts);
+    let custom_sp = opts
+        .system_prompt
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if let Some(sp) = eff_sp {
+        body["system"] = serde_json::json!(sp);
+    }
+    if let Some(budget) = thinking_budget {
+        body["thinking"] = serde_json::json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+        });
+    }
+    let client = http_driver_client(
+        HTTP_DRIVER_REQUEST_TIMEOUT,
+        is_loopback_http_url(endpoint_url),
+    )?;
+    let req = client
+        .post(endpoint_url)
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&body);
+    let (status, text) = send_and_read_text_cancellable(req, "Anthropic API", cancel_rx).await?;
+    if !status.is_success() {
+        bail!("HTTP {status} from Anthropic API: {text}");
+    }
+    let v: serde_json::Value = serde_json::from_str(&text)?;
+    let parts: Vec<&str> = v["content"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item["text"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    if parts.is_empty() {
+        bail!("unexpected Anthropic response shape: {text}");
+    }
+    let requests = extract_claude_usage(&v).into_iter().collect();
+    Ok(DriverInvocation {
+        text: parts.join("\n"),
+        requests,
+        model: v
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string())
+            .or(Some(eff_model)),
+        harness: "api:anthropic".into(),
+        wall_ms: started.elapsed().as_millis() as u64,
+        warnings: Vec::new(),
+        policy_flags: if custom_sp {
+            vec!["custom_system_prompt".into()]
+        } else if eff_sp.is_some() {
+            vec!["referee_system_prompt".into()]
+        } else {
+            Vec::new()
+        },
+        #[cfg(test)]
+        raw_stdout: None,
+    })
 }
 
 /// Invoke a configured driver with role-aware options (effort, model override, locked-down referee flags,
@@ -1722,9 +2037,6 @@ pub async fn invoke_driver_with_options(
 
 /// Like `invoke_driver_with_options`, while streaming compact live CLI progress/stderr lines
 /// into `log_tx` and honoring `cancel_rx` to terminate an in-flight child process immediately.
-#[cfg(test)]
-static LAST_TEST_RAW_STDOUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
 #[expect(
     clippy::too_many_lines,
     reason = "legacy monolith; split incrementally"
@@ -1785,10 +2097,8 @@ pub async fn invoke_driver_with_options_streaming(
             };
             let effective_cwd = isolated_dir.as_ref().map(|d| d.path()).unwrap_or(cwd);
             let mut command = Command::new(&resolved_bin);
-            command
-                .args(&prep.args)
-                .current_dir(effective_cwd)
-                .kill_on_drop(true);
+            command.args(&prep.args).current_dir(effective_cwd);
+            configure_process_group(&mut command);
             if !prep.env_overrides.iter().any(|(k, _)| k == "PATH") {
                 let exe_dir = std::env::current_exe()
                     .ok()
@@ -1810,9 +2120,14 @@ pub async fn invoke_driver_with_options_streaming(
             }
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                bail!("CLI driver `{}` cancelled", prep.bin);
+            }
+
             let mut child = command
                 .spawn()
                 .with_context(|| format!("failed to spawn CLI driver `{}`", prep.bin))?;
+            let mut pg_guard = ProcessGroupGuard::new(&child);
 
             let stdin_task = if prep.stdin_prompt {
                 child.stdin.take().map(|mut stdin| {
@@ -1825,11 +2140,13 @@ pub async fn invoke_driver_with_options_streaming(
                     } else {
                         effective_prompt.as_bytes().to_vec()
                     };
-                    tokio::spawn(async move {
+                    let h = tokio::spawn(async move {
                         let res = stdin.write_all(&payload).await;
                         let _ = stdin.shutdown().await;
                         res
-                    })
+                    });
+                    pg_guard.track_task(h.abort_handle());
+                    h
                 })
             } else {
                 None
@@ -1849,13 +2166,14 @@ pub async fn invoke_driver_with_options_streaming(
             let stdout_task = tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
                 let mut raw = String::new();
-                let mut line = String::new();
+                let mut byte_buf: Vec<u8> = Vec::new();
                 let mut summarizer = StreamSummarizer::default();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
+                    byte_buf.clear();
+                    match reader.read_until(b'\n', &mut byte_buf).await {
                         Ok(0) => break,
                         Ok(_) => {
+                            let line = String::from_utf8_lossy(&byte_buf);
                             raw.push_str(&line);
                             if let Some(ref tx) = out_tx {
                                 for summary in summarizer.summarize_stdout_line(&family_str, &line)
@@ -1869,17 +2187,19 @@ pub async fn invoke_driver_with_options_streaming(
                 }
                 raw
             });
+            pg_guard.track_task(stdout_task.abort_handle());
 
             let err_tx = log_tx.cloned();
             let stderr_task = tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
                 let mut raw = String::new();
-                let mut line = String::new();
+                let mut byte_buf: Vec<u8> = Vec::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
+                    byte_buf.clear();
+                    match reader.read_until(b'\n', &mut byte_buf).await {
                         Ok(0) => break,
                         Ok(_) => {
+                            let line = String::from_utf8_lossy(&byte_buf);
                             raw.push_str(&line);
                             if let Some(ref tx) = err_tx
                                 && let Some(summary) =
@@ -1893,28 +2213,24 @@ pub async fn invoke_driver_with_options_streaming(
                 }
                 raw
             });
+            pg_guard.track_task(stderr_task.abort_handle());
 
-            let status = if let Some(mut crx) = cancel_rx {
+            let mut cancel_rx = cancel_rx;
+            let status = if let Some(ref mut crx) = cancel_rx {
                 if *crx.borrow() {
+                    pg_guard.kill_group_and_abort();
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    stdout_task.abort();
-                    stderr_task.abort();
-                    if let Some(st) = stdin_task {
-                        st.abort();
-                    }
+                    pg_guard.disarm();
                     bail!("CLI driver `{}` cancelled", prep.bin);
                 }
                 tokio::select! {
                     res = child.wait() => res.with_context(|| format!("failed to wait on CLI driver `{}`", prep.bin))?,
-                    _ = wait_for_cancel(&mut crx) => {
+                    _ = wait_for_cancel(crx) => {
+                        pg_guard.kill_group_and_abort();
                         let _ = child.kill().await;
                         let _ = child.wait().await;
-                        stdout_task.abort();
-                        stderr_task.abort();
-                        if let Some(st) = stdin_task {
-                            st.abort();
-                        }
+                        pg_guard.disarm();
                         if let Some(tx) = log_tx {
                             let _ = tx.send(format!("[{family}] cancelled; terminated `{}`.", prep.bin));
                         }
@@ -1928,10 +2244,57 @@ pub async fn invoke_driver_with_options_streaming(
                     .with_context(|| format!("failed to wait on CLI driver `{}`", prep.bin))?
             };
 
-            if let Some(st) = stdin_task
-                && let Ok(Err(e)) = st.await
-                && e.kind() != std::io::ErrorKind::BrokenPipe
-            {
+            // Drain stdout/stderr/stdin bounded by `POST_EXIT_PIPE_GRACE` and `cancel_rx` so a
+            // surviving grandchild that inherited pipes cannot hang post-exit collection.
+            let mut drain_fut = Box::pin(async {
+                let stdin_err = if let Some(st) = stdin_task {
+                    match st.await {
+                        Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => Some(e),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let raw_out = stdout_task.await.unwrap_or_default();
+                let raw_err = stderr_task.await.unwrap_or_default();
+                (stdin_err, raw_out, raw_err)
+            });
+
+            let drained = if let Some(ref mut crx) = cancel_rx {
+                tokio::select! {
+                    res = &mut drain_fut => Some(res),
+                    _ = tokio::time::sleep(POST_EXIT_PIPE_GRACE) => None,
+                    _ = wait_for_cancel(crx) => {
+                        pg_guard.kill_group_and_abort();
+                        pg_guard.disarm();
+                        if let Some(tx) = log_tx {
+                            let _ = tx.send(format!("[{family}] cancelled; terminated `{}`.", prep.bin));
+                        }
+                        bail!("CLI driver `{}` cancelled", prep.bin);
+                    }
+                }
+            } else {
+                tokio::time::timeout(POST_EXIT_PIPE_GRACE, &mut drain_fut)
+                    .await
+                    .ok()
+            };
+
+            let (stdin_err, raw_stdout, raw_stderr) = match drained {
+                Some(res) => {
+                    pg_guard.disarm();
+                    res
+                }
+                None => {
+                    pg_guard.kill_group_only();
+                    let res = tokio::time::timeout(Duration::from_millis(250), &mut drain_fut)
+                        .await
+                        .unwrap_or_default();
+                    pg_guard.kill_group_and_abort();
+                    pg_guard.disarm();
+                    res
+                }
+            };
+            if let Some(e) = stdin_err {
                 return Err(e).with_context(|| {
                     format!(
                         "failed writing prompt to stdin of CLI driver `{}`",
@@ -1939,12 +2302,6 @@ pub async fn invoke_driver_with_options_streaming(
                     )
                 });
             }
-            let raw_stdout = stdout_task.await.unwrap_or_default();
-            #[cfg(test)]
-            if let Ok(mut slot) = LAST_TEST_RAW_STDOUT.lock() {
-                *slot = Some(raw_stdout.clone());
-            }
-            let raw_stderr = stderr_task.await.unwrap_or_default();
 
             if !status.success() {
                 let err_detail = if !raw_stderr.trim().is_empty() {
@@ -1959,7 +2316,7 @@ pub async fn invoke_driver_with_options_streaming(
                     err_detail
                 );
             }
-            let parsed = parse_cli_json_output(&raw_stdout)?;
+            let parsed = parse_cli_json_output_with_mode(&raw_stdout, prep.expects_json)?;
             let requests = parsed.usage.into_iter().collect();
             let model = parsed.model.or_else(|| opts.model.clone());
             Ok(DriverInvocation {
@@ -1970,6 +2327,8 @@ pub async fn invoke_driver_with_options_streaming(
                 wall_ms: started.elapsed().as_millis() as u64,
                 warnings: prep.warnings,
                 policy_flags: prep.policy_flags,
+                #[cfg(test)]
+                raw_stdout: Some(raw_stdout),
             })
         }
         DriverConfig::OpenAiCompat {
@@ -1980,9 +2339,14 @@ pub async fn invoke_driver_with_options_streaming(
             ..
         } => {
             let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-            let client = reqwest::Client::new();
+            let client =
+                http_driver_client(HTTP_DRIVER_REQUEST_TIMEOUT, is_loopback_http_url(&url))?;
             let mut req = client.post(&url);
-            if let Some(env_name) = api_key_env {
+            if let Some(env_name) = api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let key = std::env::var(env_name).with_context(|| {
                     format!("environment variable `{env_name}` not set for OpenAI-compat driver")
                 })?;
@@ -2002,30 +2366,15 @@ pub async fn invoke_driver_with_options_streaming(
                 }));
             }
             messages.push(serde_json::json!({ "role": "user", "content": prompt }));
-            let mut body = serde_json::json!({
-                "model": eff_model,
-                "messages": messages,
-            });
-            if let Some(mt) = max_tokens {
-                body["max_tokens"] = serde_json::json!(mt);
-            }
-            if let Some(e) = opts.effort
-                && base_url.contains("api.openai.com")
-            {
-                let re = match e {
-                    EffortLevel::Low => "low",
-                    EffortLevel::Medium => "medium",
-                    EffortLevel::High | EffortLevel::Max => "high",
-                };
-                body["reasoning_effort"] = serde_json::json!(re);
-            }
-            let resp = req
-                .json(&body)
-                .send()
-                .await
-                .with_context(|| format!("HTTP request to {url} failed"))?;
-            let status = resp.status();
-            let text = resp.text().await?;
+            let body = build_openai_compat_request_body(
+                base_url,
+                &eff_model,
+                *max_tokens,
+                opts.effort,
+                messages,
+            );
+            let (status, text) =
+                send_and_read_text_cancellable(req.json(&body), &url, cancel_rx).await?;
             if !status.is_success() {
                 bail!("HTTP {status} from {url}: {text}");
             }
@@ -2074,6 +2423,8 @@ pub async fn invoke_driver_with_options_streaming(
                 } else {
                     Vec::new()
                 },
+                #[cfg(test)]
+                raw_stdout: None,
             })
         }
         DriverConfig::Anthropic {
@@ -2085,84 +2436,17 @@ pub async fn invoke_driver_with_options_streaming(
             let key = std::env::var(api_key_env).with_context(|| {
                 format!("environment variable `{api_key_env}` not set for Anthropic driver")
             })?;
-            let eff_model = opts.model.as_deref().unwrap_or(model).to_string();
-            let thinking_budget: Option<u32> = match opts.effort {
-                Some(EffortLevel::Medium) => Some(4096),
-                Some(EffortLevel::High) => Some(10_000),
-                Some(EffortLevel::Max) => Some(24_000),
-                Some(EffortLevel::Low) | None => None,
-            };
-            let eff_max_tokens = match thinking_budget {
-                Some(b) => (*max_tokens).max(b + 4096),
-                None => *max_tokens,
-            };
-            let mut body = serde_json::json!({
-                "model": eff_model,
-                "max_tokens": eff_max_tokens,
-                "messages": [
-                    { "role": "user", "content": prompt }
-                ]
-            });
-            let eff_sp = effective_system_prompt(opts);
-            let custom_sp = opts
-                .system_prompt
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-            if let Some(sp) = eff_sp {
-                body["system"] = serde_json::json!(sp);
-            }
-            if let Some(budget) = thinking_budget {
-                body["thinking"] = serde_json::json!({
-                    "type": "enabled",
-                    "budget_tokens": budget,
-                });
-            }
-            let client = reqwest::Client::new();
-            let resp = client
-                .post("https://api.anthropic.com/v1/messages")
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body)
-                .send()
-                .await
-                .context("HTTP request to Anthropic API failed")?;
-            let status = resp.status();
-            let text = resp.text().await?;
-            if !status.is_success() {
-                bail!("HTTP {status} from Anthropic API: {text}");
-            }
-            let v: serde_json::Value = serde_json::from_str(&text)?;
-            let parts: Vec<&str> = v["content"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| item["text"].as_str())
-                        .collect()
-                })
-                .unwrap_or_default();
-            if parts.is_empty() {
-                bail!("unexpected Anthropic response shape: {text}");
-            }
-            let requests = extract_claude_usage(&v).into_iter().collect();
-            Ok(DriverInvocation {
-                text: parts.join("\n"),
-                requests,
-                model: v
-                    .get("model")
-                    .and_then(|m| m.as_str())
-                    .map(|s| s.to_string())
-                    .or(Some(eff_model)),
-                harness: "api:anthropic".into(),
-                wall_ms: started.elapsed().as_millis() as u64,
-                warnings: Vec::new(),
-                policy_flags: if custom_sp {
-                    vec!["custom_system_prompt".into()]
-                } else if eff_sp.is_some() {
-                    vec!["referee_system_prompt".into()]
-                } else {
-                    Vec::new()
-                },
-            })
+            invoke_anthropic_endpoint(
+                "https://api.anthropic.com/v1/messages",
+                model,
+                &key,
+                *max_tokens,
+                prompt,
+                opts,
+                cancel_rx,
+                started,
+            )
+            .await
         }
     }
 }
@@ -2225,12 +2509,64 @@ pub fn format_duration_human(secs: u64) -> String {
     }
 }
 
+fn parse_prose_duration_secs(tail: &str) -> Option<u64> {
+    let mut s = tail.trim_start();
+    let mut total_secs = 0u64;
+    let mut matched_any = false;
+    while !s.is_empty() {
+        let num_len = s
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'.')
+            .count();
+        if num_len == 0 {
+            break;
+        }
+        let Ok(v) = s[..num_len].parse::<f64>() else {
+            break;
+        };
+        s = s[num_len..].trim_start();
+        let unit_len = s.bytes().take_while(u8::is_ascii_alphabetic).count();
+        if unit_len == 0 {
+            break;
+        }
+        let unit = &s[..unit_len];
+        let mult: Option<f64> = match unit {
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600.0),
+            "m" | "min" | "mins" | "minute" | "minutes" => Some(60.0),
+            "s" | "sec" | "secs" | "second" | "seconds" => Some(1.0),
+            _ => None,
+        };
+        let Some(mult) = mult else {
+            break;
+        };
+        if (mult - 1.0).abs() < f64::EPSILON {
+            total_secs = total_secs.saturating_add(v.ceil() as u64);
+        } else {
+            total_secs = total_secs.saturating_add((v * mult) as u64);
+        }
+        matched_any = true;
+        s = s[unit_len..].trim_start_matches([' ', ',']);
+        if let Some(rest) = s.strip_prefix("and ") {
+            s = rest.trim_start();
+        }
+    }
+    if matched_any && total_secs > 0 {
+        Some(total_secs)
+    } else {
+        None
+    }
+}
+
 fn parse_retry_delay_secs(text: &str) -> Option<u64> {
-    // Google RPC style: `retryDelay:22627s` or `retryDelay: 22627s`
-    for marker in ["retryDelay:", "retry_delay:", "retry-after:"] {
-        if let Some(pos) = text.to_ascii_lowercase().find(&marker.to_ascii_lowercase()) {
-            let tail = text[pos + marker.len()..].trim_start();
-            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let low = text.to_ascii_lowercase();
+    // Google RPC / HTTP header style: `retryDelay:22627s` or `retry-after: 90`
+    for marker in ["retrydelay:", "retry_delay:", "retry-after:"] {
+        if let Some(pos) = low.find(marker) {
+            let tail = low[pos + marker.len()..].trim_start();
+            if let Some(secs) = parse_prose_duration_secs(tail) {
+                return Some(secs);
+            }
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
             if let Ok(n) = digits.parse::<u64>()
                 && n > 0
             {
@@ -2238,46 +2574,119 @@ fn parse_retry_delay_secs(text: &str) -> Option<u64> {
             }
         }
     }
-    // Prose style: `Please retry in 6h17m7.39s` or `retry in 45s`
-    let low = text.to_ascii_lowercase();
-    if let Some(pos) = low.find("retry in ") {
-        let tail = &low[pos + "retry in ".len()..];
-        let token: String = tail
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
-            .collect();
-        let mut total_secs = 0u64;
-        let mut cur = String::new();
-        let mut matched_any = false;
-        for ch in token.chars() {
-            if ch.is_ascii_digit() || ch == '.' {
-                cur.push(ch);
-            } else {
-                if let Ok(v) = cur.parse::<f64>() {
-                    match ch {
-                        'h' => {
-                            total_secs += (v * 3600.0) as u64;
-                            matched_any = true;
-                        }
-                        'm' => {
-                            total_secs += (v * 60.0) as u64;
-                            matched_any = true;
-                        }
-                        's' => {
-                            total_secs += v.ceil() as u64;
-                            matched_any = true;
-                        }
-                        _ => break,
-                    }
-                }
-                cur.clear();
-            }
-        }
-        if matched_any && total_secs > 0 {
-            return Some(total_secs);
+    // Prose style: `Please retry in 6h17m7.39s`, `reset after 2h15m.`, `retry after 90 seconds`,
+    // or `try again in 5 minutes`.
+    for marker in ["retry in ", "reset after ", "retry after ", "try again in "] {
+        if let Some(pos) = low.find(marker)
+            && let Some(secs) = parse_prose_duration_secs(&low[pos + marker.len()..])
+        {
+            return Some(secs);
         }
     }
     None
+}
+
+fn contains_http_status_code(low: &str, code: &str) -> bool {
+    let bytes = low.as_bytes();
+    let code_bytes = code.as_bytes();
+    let prefixes = [
+        format!("http {code}"),
+        format!("http/{code}"),
+        format!("status {code}"),
+        format!("status: {code}"),
+        format!("status={code}"),
+        format!("status\":{code}"),
+        format!("status\": {code}"),
+        format!("status_code\":{code}"),
+        format!("status_code\": {code}"),
+        format!("code {code}"),
+        format!("code: {code}"),
+        format!("code={code}"),
+        format!("code\":{code}"),
+        format!("code\": {code}"),
+        format!("error {code}"),
+        format!("error: {code}"),
+        format!("error_code\":{code}"),
+        format!("error_code\": {code}"),
+        format!("({code})"),
+        format!("[{code}]"),
+        format!("{code} too many"),
+        format!("{code} resource_exhausted"),
+        format!("{code} rate limit"),
+        format!("{code} unauthorized"),
+        format!("{code} unauthenticated"),
+        format!("{code} forbidden"),
+        format!("{code} payment required"),
+    ];
+    for pat in &prefixes {
+        let mut start = 0usize;
+        while let Some(rel_idx) = low[start..].find(pat.as_str()) {
+            let idx = start + rel_idx;
+            let after = idx + pat.len();
+            // For patterns ending in the status code digits, ensure the next char is not a digit
+            // (so e.g. `error 4291` does not match `error 429`).
+            let ends_with_code = pat.as_bytes().ends_with(code_bytes);
+            let next_ok = !ends_with_code || !bytes.get(after).is_some_and(u8::is_ascii_digit);
+            if next_ok {
+                return true;
+            }
+            start = idx + 1;
+        }
+    }
+    false
+}
+
+fn has_billing_error_context(low: &str) -> bool {
+    if !low.contains("billing") {
+        return false;
+    }
+    [
+        "account",
+        "disabled",
+        "active",
+        "limit",
+        "quota",
+        "required",
+        "credit",
+        "payment",
+        "plan",
+        "error",
+        "hard",
+        "threshold",
+        "exceeded",
+        "issue",
+        "setup",
+        "enable",
+        "upgrade",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn has_auth_unauthorized_context(low: &str) -> bool {
+    // Never mistake autocrank's own `.evidence/` tamper errors for an HTTP 401/403 auth outage.
+    if low.contains("unauthorized .evidence")
+        || low.contains("unauthorized change")
+        || low.contains("unauthorized removal")
+        || low.contains("unauthorized file")
+        || low.contains("unauthorized erasure")
+    {
+        return false;
+    }
+    let bytes = low.as_bytes();
+    let needle = "unauthorized";
+    let mut start = 0usize;
+    while let Some(rel) = low[start..].find(needle) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after = idx + needle.len();
+        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 fn extract_affected_model_from_error(text: &str) -> Option<String> {
@@ -2322,18 +2731,21 @@ pub fn classify_driver_error(raw: &str) -> ProviderFailureSummary {
     let affected_model = extract_affected_model_from_error(&primary)
         .or_else(|| extract_affected_model_from_error(raw));
 
+    let is_429 = contains_http_status_code(&low, "429");
+    let is_401_403 =
+        contains_http_status_code(&low, "401") || contains_http_status_code(&low, "403");
     let kind = if low.contains("insufficient_quota")
         || low.contains("credit balance")
         || low.contains("payment required")
-        || low.contains("http 402")
-        || low.contains("billing")
+        || contains_http_status_code(&low, "402")
+        || has_billing_error_context(&low)
     {
-        if low.contains("429") || low.contains("resource_exhausted") || low.contains("rate limit") {
+        if is_429 || low.contains("resource_exhausted") || low.contains("rate limit") {
             ProviderFailureKind::QuotaExceeded
         } else {
             ProviderFailureKind::BillingError
         }
-    } else if low.contains("429")
+    } else if is_429
         || low.contains("resource_exhausted")
         || low.contains("quota exceeded")
         || low.contains("rate limit")
@@ -2346,8 +2758,7 @@ pub fn classify_driver_error(raw: &str) -> ProviderFailureSummary {
         || low.contains("quota will reset")
     {
         ProviderFailureKind::QuotaExceeded
-    } else if low.contains("401")
-        || low.contains("403")
+    } else if is_401_403
         || low.contains("unauthenticated")
         || low.contains("invalid_api_key")
         || low.contains("invalid x-api-key")
@@ -2355,7 +2766,7 @@ pub fn classify_driver_error(raw: &str) -> ProviderFailureSummary {
         || low.contains("auth required")
         || low.contains("login required")
         || low.contains("authentication failed")
-        || low.contains("unauthorized")
+        || has_auth_unauthorized_context(&low)
         || low.contains("expired token")
     {
         ProviderFailureKind::AuthError
@@ -2460,19 +2871,17 @@ pub async fn probe_claude_cli_auth(bin: &str) -> Option<ClaudeAuthStatus> {
     if detect_cli_family(bin) != "claude" {
         return None;
     }
-    let out = tokio::time::timeout(
-        Duration::from_secs(2),
-        Command::new(bin)
-            .args(["auth", "status", "--json"])
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut cmd = Command::new(bin);
+    cmd.args(["auth", "status", "--json"]);
+    let RunOutcome::Completed { stdout, stderr, .. } =
+        run_command_bounded(cmd, None, Some(Duration::from_secs(2)), None)
+            .await
+            .ok()?
+    else {
+        return None;
+    };
+    let stdout = String::from_utf8_lossy(&stdout);
+    let stderr = String::from_utf8_lossy(&stderr);
     parse_claude_auth_status_json(&stdout).or_else(|| parse_claude_auth_status_json(&stderr))
 }
 
@@ -2566,19 +2975,54 @@ struct LedgerModelAgg {
     runs: usize,
     ok_runs: usize,
     total_wall_ms: u64,
-    total_in: u64,
-    total_cached: u64,
-    total_out: u64,
+    total_usage: TokenUsage,
     usage_runs: usize,
 }
 
-fn model_matches_key(model_id: &str, key: &str) -> bool {
+fn is_known_model_variant_suffix(suffix: &str) -> bool {
+    if matches!(
+        suffix,
+        "low" | "medium" | "high" | "xhigh" | "max" | "latest"
+    ) {
+        return true;
+    }
+    let b = suffix.as_bytes();
+    if b.len() == 8 && b.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    if b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    false
+}
+
+/// Match two model slugs across case differences and known effort/dated-snapshot suffixes
+/// (`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-latest`, `-YYYYMMDD`, `-YYYY-MM-DD`), while
+/// keeping distinct model families/tiers separate (e.g. `o3` != `o3-mini`,
+/// `claude-opus-4-6` != `claude-opus-4-6-thinking`).
+pub(crate) fn model_matches_key(model_id: &str, key: &str) -> bool {
     if model_id.eq_ignore_ascii_case(key) {
         return true;
     }
     let m_low = model_id.to_ascii_lowercase();
     let k_low = key.to_ascii_lowercase();
-    m_low.starts_with(&format!("{k_low}-")) || k_low.starts_with(&format!("{m_low}-"))
+    if let Some(rest) = m_low.strip_prefix(&format!("{k_low}-"))
+        && is_known_model_variant_suffix(rest)
+    {
+        return true;
+    }
+    if let Some(rest) = k_low.strip_prefix(&format!("{m_low}-"))
+        && is_known_model_variant_suffix(rest)
+    {
+        return true;
+    }
+    false
 }
 
 fn find_cooldown_for_model(
@@ -2684,17 +3128,14 @@ pub async fn probe_driver_catalog_optional_ws(
             .entry((entry.driver.clone(), m_clean.to_string()))
             .or_default();
         bucket.runs += 1;
-        let out_low = entry.raw_outcome.to_ascii_lowercase();
-        if matches!(out_low.as_str(), "ok" | "pass") {
+        if entry.is_success_outcome() {
             bucket.ok_runs += 1;
         }
         bucket.total_wall_ms += entry.wall_ms;
         if !entry.requests.is_empty() {
             bucket.usage_runs += 1;
             for req in &entry.requests {
-                bucket.total_in += req.input_tokens;
-                bucket.total_cached += req.cache_read_tokens;
-                bucket.total_out += req.output_tokens;
+                bucket.total_usage += req;
             }
         }
     }
@@ -2744,19 +3185,21 @@ pub async fn probe_driver_catalog_optional_ws(
                     if runnable && !probe_blocked {
                         match family.as_str() {
                             "agy" => {
-                                match tokio::time::timeout(
-                                    Duration::from_secs(4),
-                                    Command::new(&bin)
-                                        .arg("models")
-                                        .stdin(Stdio::null())
-                                        .kill_on_drop(true)
-                                        .output(),
+                                let mut cmd = Command::new(&bin);
+                                cmd.arg("models");
+                                match run_command_bounded(
+                                    cmd,
+                                    None,
+                                    Some(Duration::from_secs(4)),
+                                    None,
                                 )
                                 .await
                                 {
-                                    Ok(Ok(out)) if out.status.success() => {
+                                    Ok(RunOutcome::Completed { status, stdout, .. })
+                                        if status.success() =>
+                                    {
                                         let parsed = parse_agy_models_output(
-                                            &String::from_utf8_lossy(&out.stdout),
+                                            &String::from_utf8_lossy(&stdout),
                                         );
                                         if parsed.is_empty() {
                                             auth_status =
@@ -2786,13 +3229,13 @@ pub async fn probe_driver_catalog_optional_ws(
                                             }
                                         }
                                     }
-                                    Ok(Ok(out)) => {
-                                        let err = String::from_utf8_lossy(&out.stderr);
+                                    Ok(RunOutcome::Completed { status, stderr, .. }) => {
+                                        let err = String::from_utf8_lossy(&stderr);
                                         let classified = classify_driver_error(&err);
                                         auth_ok = false;
                                         auth_status = format!(
                                             "`agy models` failed (exit {:?}): {}",
-                                            out.status.code(),
+                                            status.code(),
                                             classified.short_line
                                         );
                                     }
@@ -2937,7 +3380,7 @@ pub async fn probe_driver_catalog_optional_ws(
                                 source: "configured".into(),
                                 model_family: None,
                                 tier_note: Some("Pinned in drivers.toml".into()),
-                                effort_baked: family == "agy" && agy_model_has_baked_effort(cm),
+                                effort_baked: family == "agy" && agy_model_disallows_effort_flag(cm),
                                 ledger_runs: 0,
                                 ledger_ok_rate: None,
                                 ledger_avg_wall_s: None,
@@ -2996,15 +3439,20 @@ pub async fn probe_driver_catalog_optional_ws(
                         ledger_avg_tokens: None,
                         cooldown: None,
                     }];
-                    if is_local && runnable {
+                    if is_local
+                        && runnable
+                        && let Ok(client) = http_driver_client(LOCAL_MODELS_PROBE_TIMEOUT, true)
+                    {
                         let url = format!("{}/models", base_url.trim_end_matches('/'));
-                        if let Ok(Ok(resp)) = tokio::time::timeout(
-                            Duration::from_millis(1500),
-                            reqwest::Client::new().get(&url).send(),
-                        )
-                        .await
-                            && resp.status().is_success()
-                            && let Ok(v) = resp.json::<serde_json::Value>().await
+                        let probe_fut = async {
+                            let resp = client.get(&url).send().await.ok()?;
+                            if !resp.status().is_success() {
+                                return None;
+                            }
+                            resp.json::<serde_json::Value>().await.ok()
+                        };
+                        if let Ok(Some(v)) =
+                            tokio::time::timeout(LOCAL_MODELS_PROBE_TIMEOUT, probe_fut).await
                             && let Some(arr) = v.get("data").and_then(|d| d.as_array())
                         {
                             for item in arr {
@@ -3028,7 +3476,11 @@ pub async fn probe_driver_catalog_optional_ws(
                             }
                         }
                     }
-                    let billing_note = if api_key_env.is_some() {
+                    let has_api_key_env = api_key_env
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    let billing_note = if has_api_key_env {
                         Some("Metered API endpoint".into())
                     } else {
                         Some("Local endpoint (no API billing)".into())
@@ -3128,7 +3580,7 @@ pub async fn probe_driver_catalog_optional_ws(
                         source: "ledger".into(),
                         model_family: None,
                         tier_note: Some("Seen in local run ledger".into()),
-                        effort_baked: entry.family == "agy" && agy_model_has_baked_effort(&lm),
+                        effort_baked: entry.family == "agy" && agy_model_disallows_effort_flag(&lm),
                         ledger_runs: 0,
                         ledger_ok_rate: None,
                         ledger_avg_wall_s: None,
@@ -3147,18 +3599,14 @@ pub async fn probe_driver_catalog_optional_ws(
                 let mut total_runs = 0usize;
                 let mut total_ok = 0usize;
                 let mut total_wall = 0u64;
-                let mut total_in = 0u64;
-                let mut total_cached = 0u64;
-                let mut total_out = 0u64;
+                let mut total_usage = TokenUsage::default();
                 let mut usage_runs = 0usize;
                 for ((d, lm), agg) in &agg_by_driver_model {
                     if d == &entry.name && model_matches_key(&m.id, lm) {
                         total_runs += agg.runs;
                         total_ok += agg.ok_runs;
                         total_wall += agg.total_wall_ms;
-                        total_in += agg.total_in;
-                        total_cached += agg.total_cached;
-                        total_out += agg.total_out;
+                        total_usage += &agg.total_usage;
                         usage_runs += agg.usage_runs;
                     }
                 }
@@ -3170,10 +3618,10 @@ pub async fn probe_driver_catalog_optional_ws(
                         Some(((total_wall as f64 / total_runs as f64) / 100.0).round() / 10.0);
                     if usage_runs > 0 {
                         let u = TokenUsage {
-                            input_tokens: total_in / usage_runs as u64,
-                            cache_write_tokens: 0,
-                            cache_read_tokens: total_cached / usage_runs as u64,
-                            output_tokens: total_out / usage_runs as u64,
+                            input_tokens: total_usage.input_tokens / usage_runs as u64,
+                            cache_write_tokens: total_usage.cache_write_tokens / usage_runs as u64,
+                            cache_read_tokens: total_usage.cache_read_tokens / usage_runs as u64,
+                            output_tokens: total_usage.output_tokens / usage_runs as u64,
                         };
                         m.ledger_avg_tokens = Some(format_usage_compact(&u));
                     }
@@ -3422,6 +3870,43 @@ mod tests {
         let p_plain = parse_cli_json_output(plain).unwrap();
         assert_eq!(p_plain.text, plain);
         assert!(p_plain.usage.is_none());
+
+        // Gemini `--output-format json` payload + `extract_gemini_usage` (prompt - cached,
+        // candidates + thoughts, and model extraction).
+        let gemini_json = r#"{"response":"```autocrank-verdict\nVERDICT: PASS\nSUMMARY: Verified.\n```","stats":{"models":{"gemini-2.5-pro":{"tokens":{"prompt":1200,"cached":300,"candidates":210,"thoughts":90}}}}}"#;
+        let pg = parse_cli_json_output(gemini_json).unwrap();
+        assert!(pg.text.contains("VERDICT: PASS"));
+        assert_eq!(pg.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(
+            pg.usage,
+            Some(TokenUsage {
+                input_tokens: 900,
+                cache_write_tokens: 0,
+                cache_read_tokens: 300,
+                output_tokens: 300,
+            })
+        );
+
+        // Gemini `DriverRole::Referee` preparation emits `--output-format json` (`expects_json = true`).
+        let gem_ref = prepare_cli_invocation(
+            &["gemini".into()],
+            true,
+            &InvokeOptions {
+                role: DriverRole::Referee,
+                model: Some("gemini-2.5-pro".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(gem_ref.harness, "cli:gemini");
+        assert!(gem_ref.expects_json);
+        assert!(
+            gem_ref
+                .args
+                .windows(2)
+                .any(|w| w == ["--output-format", "json"])
+        );
     }
 
     #[test]
@@ -4292,10 +4777,34 @@ mod tests {
         );
 
         let log_txt = std::fs::read_to_string(&log_file).unwrap();
-        assert!(log_txt.contains("DISABLE_PROMPT_CACHING=1"));
-        assert!(log_txt.contains("AUTOCRANK_COOK_WORKER=1"));
-        assert!(log_txt.contains("STDIN_NDJSON_OK=1"));
-        assert!(log_txt.contains("MODEL=gemini-3.1-pro-high\nHAS_EFFORT=0"));
+        let blocks: Vec<&str> = log_txt
+            .split("---\n")
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .collect();
+        assert_eq!(
+            blocks.len(),
+            4,
+            "expected 4 distinct shim invocation blocks, got {}:\n{log_txt}",
+            blocks.len()
+        );
+        // Block 0: Claude Referee
+        assert!(blocks[0].contains("CLI=claude\n"));
+        assert!(blocks[0].contains("DISABLE_PROMPT_CACHING=1\n"));
+        assert!(blocks[0].contains("OUTPUT_FORMAT=json\n"));
+        // Block 1: Claude Dev
+        assert!(blocks[1].contains("CLI=claude\n"));
+        assert!(blocks[1].contains("DISABLE_PROMPT_CACHING=\n"));
+        assert!(blocks[1].contains("AUTOCRANK_COOK_WORKER=1\n"));
+        assert!(blocks[1].contains("OUTPUT_FORMAT=stream-json\n"));
+        // Block 2: agy Referee (baked effort slug -> HAS_EFFORT=0)
+        assert!(blocks[2].contains("CLI=agy\n"));
+        assert!(blocks[2].contains("STDIN_NDJSON_OK=1"));
+        assert!(blocks[2].contains("MODEL=gemini-3.1-pro-high\nHAS_EFFORT=0\n"));
+        // Block 3: agy Dev (non-baked effort slug -> HAS_EFFORT=1, cook worker env set)
+        assert!(blocks[3].contains("CLI=agy\n"));
+        assert!(blocks[3].contains("AUTOCRANK_COOK_WORKER=1\n"));
+        assert!(blocks[3].contains("MODEL=claude-sonnet-4-6\nHAS_EFFORT=1\n"));
 
         // 3. Quota / JSON error classification through shims
         let agy_quota_dir = tmp.path().join("agy-quota");
@@ -4317,6 +4826,7 @@ mod tests {
         .unwrap_err();
         let classified = classify_driver_error(&format!("{quota_err:#}"));
         assert_eq!(classified.kind, ProviderFailureKind::QuotaExceeded);
+        assert_eq!(classified.retry_after_secs, Some(8100));
 
         let claude_err_dir = tmp.path().join("claude-err-json");
         std::fs::create_dir_all(&claude_err_dir).unwrap();
@@ -4340,6 +4850,30 @@ mod tests {
             format!("{json_err:#}").contains("rate_limit_error"),
             "expected JSON error payload to surface: {json_err:#}"
         );
+        let claude_classified = classify_driver_error(&format!("{json_err:#}"));
+        assert_eq!(claude_classified.kind, ProviderFailureKind::QuotaExceeded);
+
+        let claude_quota_dir = tmp.path().join("claude-quota");
+        std::fs::create_dir_all(&claude_quota_dir).unwrap();
+        let claude_quota =
+            make_scenario_shim_wrapper(&claude_quota_dir, "claude", &claude_shim, "quota", None);
+        let claude_q_err = invoke_driver_with_options_streaming(
+            &DriverConfig::Cli {
+                cmd: vec![claude_quota.to_string_lossy().to_string(), "-p".into()],
+                stdin_prompt: true,
+                model_family: None,
+            },
+            "test",
+            tmp.path(),
+            &ref_opts,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let claude_q_classified = classify_driver_error(&format!("{claude_q_err:#}"));
+        assert_eq!(claude_q_classified.kind, ProviderFailureKind::QuotaExceeded);
+        assert_eq!(claude_q_classified.retry_after_secs, Some(90));
 
         // 4. Hang + cancel kills shim promptly
         let agy_hang_dir = tmp.path().join("agy-hang");
@@ -4421,26 +4955,61 @@ mod tests {
         }
     }
 
-    fn emitted_flags_for(cfg: &DriverConfig, role: DriverRole, model: &str) -> Vec<String> {
+    fn help_mentions_flag(help_txt: &str, flag: &str) -> bool {
+        let bytes = help_txt.as_bytes();
+        let mut start = 0usize;
+        while let Some(rel) = help_txt[start..].find(flag) {
+            let idx = start + rel;
+            let before_ok = idx == 0
+                || matches!(
+                    bytes[idx - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b',' | b'(' | b'['
+                );
+            let after = idx + flag.len();
+            let after_ok = after >= bytes.len()
+                || matches!(
+                    bytes[after],
+                    b' ' | b'\t' | b'\n' | b'\r' | b',' | b'=' | b'<' | b'[' | b')' | b']'
+                );
+            if before_ok && after_ok {
+                return true;
+            }
+            start = idx + 1;
+        }
+        false
+    }
+
+    fn emitted_flags_for(cfg: &DriverConfig, model: &str) -> Vec<String> {
         let DriverConfig::Cli {
             cmd, stdin_prompt, ..
         } = cfg
         else {
             panic!("expected Cli driver");
         };
-        let opts = InvokeOptions {
-            role,
-            model: Some(model.into()),
-            effort: Some(EffortLevel::Medium),
-            no_session_persistence: role == DriverRole::Referee,
-            cook_worker: role == DriverRole::Dev,
-            system_prompt: None,
-        };
-        let prep = prepare_cli_invocation(cmd, *stdin_prompt, &opts, false).unwrap();
-        prep.args
-            .into_iter()
-            .filter(|a| a.starts_with('-') && a != "-")
-            .collect()
+        let mut flags = Vec::new();
+        for role in [DriverRole::Referee, DriverRole::Dev, DriverRole::Other] {
+            for effort in [EffortLevel::Medium, EffortLevel::Max] {
+                for system_prompt in [None, Some("contract check".to_string())] {
+                    let opts = InvokeOptions {
+                        role,
+                        model: Some(model.into()),
+                        effort: Some(effort),
+                        no_session_persistence: role == DriverRole::Referee,
+                        cook_worker: role == DriverRole::Dev,
+                        system_prompt,
+                    };
+                    let prep = prepare_cli_invocation(cmd, *stdin_prompt, &opts, false).unwrap();
+                    flags.extend(
+                        prep.args
+                            .into_iter()
+                            .filter(|a| a.starts_with('-') && a != "-"),
+                    );
+                }
+            }
+        }
+        flags.sort();
+        flags.dedup();
+        flags
     }
 
     fn redact_json_value(v: &mut serde_json::Value, scrub_paths: &[String]) {
@@ -4449,12 +5018,22 @@ mod tests {
                 for (k, val) in map.iter_mut() {
                     if matches!(
                         k.as_str(),
-                        "session_id" | "conversation_id" | "uuid" | "request_id" | "message_id"
+                        "session_id"
+                            | "conversation_id"
+                            | "uuid"
+                            | "request_id"
+                            | "message_id"
+                            | "orgId"
+                            | "accountUuid"
+                            | "organizationUuid"
+                            | "userId"
                     ) && val.is_string()
                     {
                         *val = serde_json::Value::String(
                             "00000000-0000-0000-0000-000000000000".into(),
                         );
+                    } else if matches!(k.as_str(), "email" | "orgName") && val.is_string() {
+                        *val = serde_json::Value::String("redacted@example.com".into());
                     } else if k == "cwd" && val.is_string() {
                         *val = serde_json::Value::String("/workspace".into());
                     } else {
@@ -4527,13 +5106,10 @@ mod tests {
                     String::from_utf8_lossy(&help.stdout),
                     String::from_utf8_lossy(&help.stderr)
                 );
-                let mut flags = emitted_flags_for(cfg, DriverRole::Referee, "sonnet");
-                flags.extend(emitted_flags_for(cfg, DriverRole::Dev, "sonnet"));
-                flags.sort();
-                flags.dedup();
+                let flags = emitted_flags_for(cfg, "sonnet");
                 for flag in &flags {
                     assert!(
-                        help_txt.contains(flag.as_str()),
+                        help_mentions_flag(&help_txt, flag),
                         "claude --help is missing emitted flag `{flag}` (version: {})",
                         String::from_utf8_lossy(&ver.stdout).trim()
                     );
@@ -4586,13 +5162,10 @@ mod tests {
                     String::from_utf8_lossy(&help.stdout),
                     String::from_utf8_lossy(&help.stderr)
                 );
-                let mut flags = emitted_flags_for(cfg, DriverRole::Referee, "claude-sonnet-4-6");
-                flags.extend(emitted_flags_for(cfg, DriverRole::Dev, "claude-sonnet-4-6"));
-                flags.sort();
-                flags.dedup();
+                let flags = emitted_flags_for(cfg, "claude-sonnet-4-6");
                 for flag in &flags {
                     assert!(
-                        help_txt.contains(flag.as_str()),
+                        help_mentions_flag(&help_txt, flag),
                         "agy --help is missing emitted flag `{flag}` (version: {})",
                         String::from_utf8_lossy(&ver.stdout).trim()
                     );
@@ -4718,8 +5291,8 @@ mod tests {
                     !ref_inv.requests.is_empty(),
                     "live claude referee canary returned no token usage"
                 );
-                if record && let Some(raw) = LAST_TEST_RAW_STDOUT.lock().unwrap().take() {
-                    let redacted = redact_wire_trace(&raw, true, &scrub_paths);
+                if record && let Some(raw) = ref_inv.raw_stdout.as_deref() {
+                    let redacted = redact_wire_trace(raw, true, &scrub_paths);
                     std::fs::write(cassette_dir.join("claude-referee.json"), redacted).unwrap();
                 }
 
@@ -4755,8 +5328,8 @@ mod tests {
                     !logs.is_empty(),
                     "live claude dev canary produced no StreamSummarizer log lines"
                 );
-                if record && let Some(raw) = LAST_TEST_RAW_STDOUT.lock().unwrap().take() {
-                    let redacted = redact_wire_trace(&raw, false, &scrub_paths);
+                if record && let Some(raw) = dev_inv.raw_stdout.as_deref() {
+                    let redacted = redact_wire_trace(raw, false, &scrub_paths);
                     std::fs::write(cassette_dir.join("claude-dev.ndjson"), redacted).unwrap();
                 }
                 eprintln!(
@@ -4844,8 +5417,8 @@ mod tests {
                     !ref_logs.is_empty(),
                     "live agy referee canary produced no StreamSummarizer log lines"
                 );
-                if record && let Some(raw) = LAST_TEST_RAW_STDOUT.lock().unwrap().take() {
-                    let redacted = redact_wire_trace(&raw, false, &scrub_paths);
+                if record && let Some(raw) = ref_inv.raw_stdout.as_deref() {
+                    let redacted = redact_wire_trace(raw, false, &scrub_paths);
                     std::fs::write(cassette_dir.join("agy-referee.ndjson"), redacted).unwrap();
                 }
 
@@ -4881,8 +5454,8 @@ mod tests {
                     !dev_logs.is_empty(),
                     "live agy dev canary produced no StreamSummarizer log lines"
                 );
-                if record && let Some(raw) = LAST_TEST_RAW_STDOUT.lock().unwrap().take() {
-                    let redacted = redact_wire_trace(&raw, false, &scrub_paths);
+                if record && let Some(raw) = dev_inv.raw_stdout.as_deref() {
+                    let redacted = redact_wire_trace(raw, false, &scrub_paths);
                     std::fs::write(cassette_dir.join("agy-dev.ndjson"), redacted).unwrap();
                 }
                 eprintln!(
@@ -5194,5 +5767,723 @@ mod tests {
                 entry.auth_status
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_process_group_kills_grandchildren_on_cancel_timeout_post_exit_and_survives_non_utf8()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let make_exec = |name: &str, body: &str| -> PathBuf {
+            let p = root.join(name);
+            fs::write(&p, body).unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let pid_alive = |pid: &str| -> bool {
+            let exists = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !exists {
+                return false;
+            }
+            // In Linux containers/sandboxes without a reaping PID 1, killed orphans remain as
+            // zombies (`Z`/`X`) for which `kill -0` still returns 0.
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some((_, rest)) = stat.rsplit_once(") ")
+                && rest.starts_with(['Z', 'X'])
+            {
+                return false;
+            }
+            true
+        };
+
+        async fn wait_for_pid_file(p: PathBuf) -> String {
+            for _ in 0..80 {
+                if let Ok(s) = fs::read_to_string(&p)
+                    && !s.trim().is_empty()
+                {
+                    return s.trim().to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("timed out waiting for grandchild pid file {}", p.display());
+        }
+
+        let wait_pid_dead = |pid: String| async move {
+            for _ in 0..80 {
+                if !pid_alive(&pid) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("grandchild process {pid} survived process-group kill!");
+        };
+
+        // 1. Cancel kills grandchild `sleep 30 &` in the driver's process group.
+        let pid_cancel = root.join("gc_cancel.pid");
+        let sh_hang = make_exec(
+            "hang.sh",
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+                pid_cancel.display()
+            ),
+        );
+        let drv_hang = DriverConfig::Cli {
+            cmd: vec![sh_hang.to_string_lossy().to_string()],
+            stdin_prompt: true,
+            model_family: None,
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let pid_cancel_c = pid_cancel.clone();
+        let cancel_trigger = tokio::spawn(async move {
+            let pid = wait_for_pid_file(pid_cancel_c).await;
+            let _ = cancel_tx.send(true);
+            pid
+        });
+        let res_cancel = invoke_driver_with_options_streaming(
+            &drv_hang,
+            "hi",
+            root,
+            &InvokeOptions::default(),
+            None,
+            Some(cancel_rx),
+        )
+        .await;
+        assert!(res_cancel.is_err());
+        let gc_pid_1 = cancel_trigger.await.unwrap();
+        wait_pid_dead(gc_pid_1).await;
+
+        // 2. Outer `tokio::time::timeout` drop aborts reader tasks (so `log_pump.await` does NOT
+        //    deadlock) AND kills the grandchild via `ProcessGroupGuard::drop`.
+        let pid_timeout = root.join("gc_timeout.pid");
+        let sh_timeout = make_exec(
+            "hang_to.sh",
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\necho working\nwait\n",
+                pid_timeout.display()
+            ),
+        );
+        let drv_to = DriverConfig::Cli {
+            cmd: vec![sh_timeout.to_string_lossy().to_string()],
+            stdin_prompt: true,
+            model_family: None,
+        };
+        let (log_tx, mut log_rx) = broadcast::channel::<String>(32);
+        let log_pump = tokio::spawn(async move { while log_rx.recv().await.is_ok() {} });
+        let to_res = tokio::time::timeout(
+            Duration::from_millis(350),
+            invoke_driver_with_options_streaming(
+                &drv_to,
+                "hi",
+                root,
+                &InvokeOptions::default(),
+                Some(&log_tx),
+                None,
+            ),
+        )
+        .await;
+        assert!(to_res.is_err(), "expected outer timeout");
+        drop(log_tx);
+        tokio::time::timeout(Duration::from_secs(2), log_pump)
+            .await
+            .expect("log_pump deadlocked after timeout drop")
+            .unwrap();
+        if let Ok(gc_pid_2) = fs::read_to_string(&pid_timeout)
+            && !gc_pid_2.trim().is_empty()
+        {
+            wait_pid_dead(gc_pid_2.trim().to_string()).await;
+        }
+
+        // 3. Direct child exits 0 after printing JSON while a background grandchild inherits
+        //    stdout -> bounded post-exit pipe drain kills grandchild and returns the parsed text!
+        let pid_post = root.join("gc_post.pid");
+        let sh_post = make_exec(
+            "post_exit.sh",
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nprintf '{{\"type\":\"result\",\"result\":\"POST_OK\"}}\\n'\nexit 0\n",
+                pid_post.display()
+            ),
+        );
+        let drv_post = DriverConfig::Cli {
+            cmd: vec![sh_post.to_string_lossy().to_string()],
+            stdin_prompt: true,
+            model_family: None,
+        };
+        let inv_post = tokio::time::timeout(
+            Duration::from_secs(6),
+            invoke_driver_with_options_streaming(
+                &drv_post,
+                "hi",
+                root,
+                &InvokeOptions::default(),
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("post-exit grandchild must not wedge driver invocation")
+        .unwrap();
+        assert_eq!(inv_post.text.trim(), "POST_OK");
+        let gc_pid_3 = wait_for_pid_file(pid_post).await;
+        wait_pid_dead(gc_pid_3).await;
+
+        // 4. Non-UTF-8 bytes preceding a valid JSON result line must NOT truncate stdout.
+        let sh_bin = make_exec(
+            "non_utf8.sh",
+            "#!/bin/sh\nprintf '\\377\\376\\200 invalid utf8\\n'\nprintf '{\"type\":\"result\",\"result\":\"SURVIVED_UTF8\"}\\n'\n",
+        );
+        let drv_bin = DriverConfig::Cli {
+            cmd: vec![
+                sh_bin.to_string_lossy().to_string(),
+                "--output-format".into(),
+                "json".into(),
+            ],
+            stdin_prompt: true,
+            model_family: None,
+        };
+        let inv_bin = invoke_driver_with_options_streaming(
+            &drv_bin,
+            "hi",
+            root,
+            &InvokeOptions::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inv_bin.text.trim(), "SURVIVED_UTF8");
+    }
+
+    #[test]
+    fn openai_request_shaping_matches_model_capabilities() {
+        let msgs = || vec![serde_json::json!({ "role": "user", "content": "hi" })];
+
+        // 1. Default OpenAI `gpt-4.1` and `gpt-5-chat-latest`: `max_tokens` only, NO `reasoning_effort`.
+        for m in ["gpt-4.1", "gpt-4o", "gpt-5-chat-latest"] {
+            let b = build_openai_compat_request_body(
+                "https://api.openai.com/v1",
+                m,
+                Some(4096),
+                Some(EffortLevel::High),
+                msgs(),
+            );
+            assert_eq!(b["max_tokens"], 4096, "model {m}");
+            assert!(b.get("max_completion_tokens").is_none(), "model {m}");
+            assert!(b.get("reasoning_effort").is_none(), "model {m}");
+        }
+
+        // 2. OpenAI reasoning models (`o3`, `o4-mini`, `gpt-5`, `openai/o3-pro`):
+        //    `max_completion_tokens` (scaled above hidden reasoning budget) + `reasoning_effort`, NO `max_tokens`.
+        for m in ["o3", "o4-mini", "gpt-5", "openai/o3-pro"] {
+            let b = build_openai_compat_request_body(
+                "https://api.openai.com/v1",
+                m,
+                Some(4096),
+                Some(EffortLevel::High),
+                msgs(),
+            );
+            assert!(b.get("max_tokens").is_none(), "model {m}");
+            assert!(
+                b["max_completion_tokens"].as_u64().unwrap() >= 20_480,
+                "model {m}: {b}"
+            );
+            assert_eq!(b["reasoning_effort"], "high", "model {m}");
+        }
+
+        // 3. `o1-mini` / `o1-preview`: `max_completion_tokens` only, NO `reasoning_effort`.
+        for m in ["o1-mini", "o1-preview"] {
+            let b = build_openai_compat_request_body(
+                "https://api.openai.com/v1",
+                m,
+                Some(4096),
+                Some(EffortLevel::Medium),
+                msgs(),
+            );
+            assert!(b.get("max_tokens").is_none(), "model {m}");
+            assert!(b["max_completion_tokens"].as_u64().unwrap() >= 12_288);
+            assert!(b.get("reasoning_effort").is_none(), "model {m}");
+        }
+
+        // 4. Third-party OpenAI-compat hosts (Gemini API, Ollama): keep `max_tokens`, no `reasoning_effort`.
+        for (url, m) in [
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-2.5-pro",
+            ),
+            ("http://127.0.0.1:11434/v1", "o3"),
+        ] {
+            let b = build_openai_compat_request_body(
+                url,
+                m,
+                Some(4096),
+                Some(EffortLevel::High),
+                msgs(),
+            );
+            assert_eq!(b["max_tokens"], 4096);
+            assert!(b.get("max_completion_tokens").is_none());
+            assert!(b.get("reasoning_effort").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn http_drivers_support_loopback_invocation_usage_blank_key_cancel_and_models_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = std::sync::Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = std::sync::Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req_txt.lines().next().unwrap_or("").to_string();
+                    cap.lock().unwrap().push(req_txt.clone());
+
+                    if first_line.starts_with("POST /stall/") {
+                        // Send headers and stall the body indefinitely so cancel_rx is tested.
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n")
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        return;
+                    }
+                    if first_line.starts_with("GET /stall-models/models") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n")
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        return;
+                    }
+                    if first_line.starts_with("POST /v1/chat/completions") {
+                        let body = serde_json::json!({
+                            "model": "qwen2.5:32b",
+                            "choices": [{ "message": { "content": "OPENAI_OK" } }],
+                            "usage": {
+                                "prompt_tokens": 100,
+                                "completion_tokens": 25,
+                                "prompt_tokens_details": { "cached_tokens": 40 }
+                            }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if first_line.starts_with("POST /err/chat/completions") {
+                        let body = "bad request";
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if first_line.starts_with("POST /anthropic") {
+                        let body = serde_json::json!({
+                            "model": "claude-sonnet-4-6",
+                            "content": [
+                                { "type": "thinking", "thinking": "..." },
+                                { "type": "text", "text": "Part 1" },
+                                { "type": "text", "text": "Part 2" }
+                            ],
+                            "usage": {
+                                "input_tokens": 50,
+                                "cache_creation_input_tokens": 120,
+                                "cache_read_input_tokens": 30,
+                                "output_tokens": 15
+                            }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = format!("http://{addr}/v1");
+        // 1. OpenAiCompat with blank `api_key_env: Some("   ")` succeeds & subtracts cached tokens.
+        let oai_drv = DriverConfig::OpenAiCompat {
+            base_url: base,
+            model: "qwen2.5:32b".into(),
+            api_key_env: Some("   ".into()),
+            max_tokens: Some(1024),
+            model_family: None,
+        };
+        let inv = invoke_driver_with_options_streaming(
+            &oai_drv,
+            "prove 1=1",
+            dir.path(),
+            &InvokeOptions::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inv.text, "OPENAI_OK");
+        assert_eq!(inv.requests.len(), 1);
+        assert_eq!(inv.requests[0].input_tokens, 60);
+        assert_eq!(inv.requests[0].cache_read_tokens, 40);
+        assert_eq!(inv.requests[0].output_tokens, 25);
+
+        // 2. OpenAiCompat HTTP 400 surfaces cleanly.
+        let err_drv = DriverConfig::OpenAiCompat {
+            base_url: format!("http://{addr}/err"),
+            model: "m".into(),
+            api_key_env: None,
+            max_tokens: None,
+            model_family: None,
+        };
+        let err = invoke_driver_with_options_streaming(
+            &err_drv,
+            "hi",
+            dir.path(),
+            &InvokeOptions::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("400"));
+
+        // 3. OpenAiCompat honors `cancel_rx` on stalled HTTP response.
+        let stall_drv = DriverConfig::OpenAiCompat {
+            base_url: format!("http://{addr}/stall"),
+            model: "m".into(),
+            api_key_env: None,
+            max_tokens: None,
+            model_family: None,
+        };
+        let (tx1, rx1) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tx1.send(true);
+        });
+        let cancel_err = tokio::time::timeout(
+            Duration::from_secs(3),
+            invoke_driver_with_options_streaming(
+                &stall_drv,
+                "hi",
+                dir.path(),
+                &InvokeOptions::default(),
+                None,
+                Some(rx1),
+            ),
+        )
+        .await
+        .expect("OpenAiCompat cancel timed out")
+        .unwrap_err();
+        assert!(cancel_err.to_string().contains("cancelled"));
+
+        // 4. Anthropic loopback: headers, thinking budget + max_tokens bump, multi-block text, usage, cancel.
+        let anth_inv = invoke_anthropic_endpoint(
+            &format!("http://{addr}/anthropic"),
+            "claude-sonnet-4-6",
+            "test-ant-key",
+            4096,
+            "audit this",
+            &InvokeOptions {
+                role: DriverRole::Referee,
+                effort: Some(EffortLevel::High),
+                ..Default::default()
+            },
+            None,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(anth_inv.text, "Part 1\nPart 2");
+        assert_eq!(anth_inv.requests.len(), 1);
+        assert_eq!(anth_inv.requests[0].cache_write_tokens, 120);
+        assert_eq!(anth_inv.requests[0].output_tokens, 15);
+        {
+            let reqs = captured.lock().unwrap();
+            let anth_req = reqs
+                .iter()
+                .find(|r| r.starts_with("POST /anthropic"))
+                .expect("anthropic request captured");
+            let low = anth_req.to_ascii_lowercase();
+            assert!(low.contains("x-api-key: test-ant-key"));
+            assert!(low.contains("anthropic-version: 2023-06-01"));
+            assert!(anth_req.contains("\"budget_tokens\":10000"));
+            assert!(anth_req.contains("\"max_tokens\":14096"));
+        }
+
+        let (tx2, rx2) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tx2.send(true);
+        });
+        let anth_cancel = tokio::time::timeout(
+            Duration::from_secs(3),
+            invoke_anthropic_endpoint(
+                &format!("http://{addr}/stall/anthropic"),
+                "claude-sonnet-4-6",
+                "k",
+                4096,
+                "hi",
+                &InvokeOptions::default(),
+                Some(rx2),
+                Instant::now(),
+            ),
+        )
+        .await
+        .expect("Anthropic cancel timed out")
+        .unwrap_err();
+        assert!(anth_cancel.to_string().contains("cancelled"));
+
+        // 5. Local `/models` probe times out cleanly even when headers arrive and body stalls.
+        let mut drivers = DriversFile {
+            drivers: BTreeMap::new(),
+        };
+        drivers.drivers.insert(
+            "stall-local".into(),
+            DriverConfig::OpenAiCompat {
+                base_url: format!("http://{addr}/stall-models"),
+                model: "m".into(),
+                api_key_env: Some("  ".into()),
+                max_tokens: None,
+                model_family: None,
+            },
+        );
+        let cat = tokio::time::timeout(
+            Duration::from_secs(4),
+            probe_driver_catalog(dir.path(), &drivers, &BTreeMap::new()),
+        )
+        .await
+        .expect("stalled local /models body must respect 1500ms timeout");
+        assert_eq!(cat.len(), 1);
+        assert_eq!(
+            cat[0].billing_note.as_deref(),
+            Some("Local endpoint (no API billing)")
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ledger_ok_rate_cache_write_tokens_and_agy_dev_system_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let runs_dir = root.join(".ledger/runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+
+        for (i, outcome) in ["GAP", "EQUIVALENT", "NEEDS_REVISION", "parse_error"]
+            .iter()
+            .enumerate()
+        {
+            let entry = crate::ledger::RunLedgerEntry {
+                schema_version: 1,
+                run_id: format!("r{i}"),
+                recorded_at: chrono::Utc::now(),
+                task_type: "referee".into(),
+                role: "referee".into(),
+                thread: "t1".into(),
+                card: Some("c1".into()),
+                claim_hash_before: None,
+                claim_hash_after: None,
+                driver: "agy-cli".into(),
+                model: Some("gemini-3-flash".into()),
+                effort: None,
+                harness: "cli:agy".into(),
+                requests: vec![TokenUsage {
+                    input_tokens: 1000,
+                    cache_write_tokens: 2000,
+                    cache_read_tokens: 500,
+                    output_tokens: 400,
+                }],
+                wall_ms: 1500,
+                raw_outcome: (*outcome).into(),
+                policy_flags: Vec::new(),
+            };
+            fs::write(
+                runs_dir.join(format!("r{i}.json")),
+                serde_json::to_string(&entry).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let mut drivers = DriversFile {
+            drivers: BTreeMap::new(),
+        };
+        drivers.drivers.insert(
+            "agy-cli".into(),
+            DriverConfig::Cli {
+                cmd: vec![
+                    "agy".into(),
+                    "--model".into(),
+                    "gemini-3-orchestrator".into(),
+                ],
+                stdin_prompt: true,
+                model_family: None,
+            },
+        );
+        let cat = probe_driver_catalog(root, &drivers, &BTreeMap::new()).await;
+        let agy = cat.iter().find(|d| d.name == "agy-cli").unwrap();
+        let flash = agy
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-3-flash")
+            .expect("ledger model gemini-3-flash present");
+        assert!(flash.effort_baked, "*-flash must have effort_baked=true");
+        assert_eq!(flash.ledger_ok_rate.as_deref(), Some("75% (3/4)"));
+        assert!(
+            flash
+                .ledger_avg_tokens
+                .as_deref()
+                .is_some_and(|s| s.contains("cwrite=2.0k")),
+            "expected cache_write_tokens in avg tokens, got: {:?}",
+            flash.ledger_avg_tokens
+        );
+        let orch = agy
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-3-orchestrator")
+            .expect("configured orchestrator model present");
+        assert!(
+            orch.effort_baked,
+            "*orchestrator* must have effort_baked=true"
+        );
+
+        // `agy` Dev invocation with `system_prompt: Some(...)` must NOT emit `--system-prompt`.
+        let prep = prepare_cli_invocation(
+            &["agy".into(), "-p".into()],
+            true,
+            &InvokeOptions {
+                role: DriverRole::Dev,
+                system_prompt: Some("extra instructions".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(
+            !prep.args.iter().any(|a| a == "--system-prompt"),
+            "agy does not support --system-prompt; got args: {:?}",
+            prep.args
+        );
+    }
+
+    #[test]
+    fn classify_error_avoids_bare_number_false_positives_and_parses_retry_models_and_streams() {
+        // 1. Bare numbers, dates, line counts, and autocrank's own tamper messages must NOT
+        //    trigger provider-wide wave halts or cooldowns.
+        for benign in [
+            "worktree swarm-20260401-142900 failed on line 403",
+            "context length: 4291 tokens in section 401",
+            "unauthorized .evidence/ tampering detected on t1/c1",
+            "Unauthorized change to `human_signoff` in `.evidence/t1/c1.json`",
+            "example card mentions billing address in Section 2",
+        ] {
+            let c = classify_driver_error(benign);
+            assert_eq!(
+                c.kind,
+                ProviderFailureKind::Other,
+                "expected ProviderFailureKind::Other for `{benign}`, got {:?}",
+                c.kind
+            );
+            assert!(!c.kind.is_provider_wide());
+        }
+
+        // Real status-qualified HTTP / RPC provider errors still classify accurately.
+        assert_eq!(
+            classify_driver_error("HTTP 429 Too Many Requests; try again in 5 minutes").kind,
+            ProviderFailureKind::QuotaExceeded
+        );
+        assert_eq!(
+            classify_driver_error("HTTP 429 Too Many Requests; try again in 5 minutes")
+                .retry_after_secs,
+            Some(300)
+        );
+        assert_eq!(
+            classify_driver_error("Quota will reset after 2h15m.").retry_after_secs,
+            Some(8100)
+        );
+        assert_eq!(
+            classify_driver_error("rate_limit_error: retry after 90 seconds").retry_after_secs,
+            Some(90)
+        );
+        assert_eq!(
+            classify_driver_error("HTTP 403 Forbidden: invalid API key").kind,
+            ProviderFailureKind::AuthError
+        );
+        assert_eq!(
+            classify_driver_error("Your billing account is disabled").kind,
+            ProviderFailureKind::BillingError
+        );
+
+        // 2. Unified model matching handles effort & date suffixes without colliding distinct tiers.
+        assert!(model_matches_key("gemini-3.1-pro", "gemini-3.1-pro-high"));
+        assert!(model_matches_key("gemini-3.1-pro-high", "gemini-3.1-pro"));
+        assert!(model_matches_key(
+            "claude-sonnet-4",
+            "claude-sonnet-4-20250514"
+        ));
+        assert!(model_matches_key("gpt-4.1", "gpt-4.1-2025-04-14"));
+        assert!(!model_matches_key("o3", "o3-mini"));
+        assert!(!model_matches_key("o3-mini", "o3"));
+        assert!(!model_matches_key(
+            "claude-opus-4-6",
+            "claude-opus-4-6-thinking"
+        ));
+
+        // 3. Plain-text CLI output (`expects_json = false`) quoting a standalone JSON line must
+        //    stay verbatim instead of replacing the verdict or failing on `"status":"ERROR"`.
+        let plain_codex = concat!(
+            "Reviewing proof output:\n",
+            "{\"result\": \"42\"}\n",
+            "{\"status\": \"ERROR\", \"error\": \"quoted example\"}\n",
+            "```autocrank-verdict\nVERDICT: PASS\nSUMMARY: Solid.\n```\n"
+        );
+        let parsed_plain = parse_cli_json_output_with_mode(plain_codex, false).unwrap();
+        assert_eq!(parsed_plain.text, plain_codex);
+
+        // 4. Stream-JSON `event: "error"` and truncated streams without a terminal result fail loudly.
+        let err_ndjson = concat!(
+            "{\"event\":\"init\",\"model\":\"gemini-3.1-pro\"}\n",
+            "{\"event\":\"error\",\"error\":{\"message\":\"upstream stream reset\"}}\n"
+        );
+        let stream_err = parse_cli_json_output(err_ndjson).unwrap_err();
+        assert!(
+            stream_err.to_string().contains("upstream stream reset"),
+            "unexpected stream error: {stream_err}"
+        );
+
+        let truncated_ndjson = concat!(
+            "{\"event\":\"init\",\"model\":\"gemini-3.1-pro\"}\n",
+            "{\"event\":\"step_update\",\"step\":1}\n"
+        );
+        let trunc_err = parse_cli_json_output(truncated_ndjson).unwrap_err();
+        assert!(
+            trunc_err.to_string().contains("truncated"),
+            "expected truncated stream error, got: {trunc_err}"
+        );
     }
 }

@@ -539,16 +539,33 @@ fn normalize_lexical(p: &Path) -> PathBuf {
     out
 }
 
+fn canonicalize_nearest_ancestor(p: &Path) -> Option<PathBuf> {
+    let mut cur = p;
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(canon) = cur.canonicalize() {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Some(out);
+        }
+        let name = cur.file_name()?;
+        tail.push(name);
+        cur = cur.parent()?;
+    }
+}
+
 fn rel_to_workspace(target: &Path, ws_root: &Path) -> Option<PathBuf> {
-    if let Ok(rel) = target.strip_prefix(ws_root) {
-        return Some(rel.to_path_buf());
+    if let Ok(wc) = ws_root.canonicalize() {
+        if let Some(tc) = canonicalize_nearest_ancestor(target)
+            && let Ok(rel) = tc.strip_prefix(&wc)
+        {
+            return Some(rel.to_path_buf());
+        }
+        return None;
     }
-    if let (Ok(tc), Ok(wc)) = (target.canonicalize(), ws_root.canonicalize())
-        && let Ok(rel) = tc.strip_prefix(&wc)
-    {
-        return Some(rel.to_path_buf());
-    }
-    None
+    target.strip_prefix(ws_root).ok().map(Path::to_path_buf)
 }
 
 fn is_evidence_path(rel: &Path) -> bool {
@@ -723,6 +740,45 @@ fn check_pre_excerpt_edit_violation(v: &Value, abs_target: &Path) -> Option<Stri
     None
 }
 
+fn check_pre_sources_provenance_violation(
+    old_sources: &std::collections::BTreeMap<String, SourceProvenance>,
+    new_sources: &std::collections::BTreeMap<String, SourceProvenance>,
+    file_label: &str,
+    cli_hint: &str,
+) -> Option<String> {
+    for (sid, old_prov) in old_sources {
+        match new_sources.get(sid) {
+            None => {
+                return Some(format!(
+                    "Blocked by autocrank hook: do not delete or rename existing source `{sid}` in `{file_label}` (prevents provenance laundering).{cli_hint}\n"
+                ));
+            }
+            Some(new_prov) if old_prov != new_prov => {
+                return Some(format!(
+                    "Blocked by autocrank hook: do not change `{sid}` provenance from `{}` to `{}` by editing `{file_label}`.{cli_hint}\n",
+                    old_prov.label(),
+                    new_prov.label()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for (sid, new_prov) in new_sources {
+        if !old_sources.contains_key(sid)
+            && matches!(
+                new_prov,
+                SourceProvenance::LocalPdf | SourceProvenance::OpenedTex
+            )
+        {
+            return Some(format!(
+                "Blocked by autocrank hook: do not introduce or rename `{sid}` with verified provenance `{}` by hand-editing `{file_label}`.{cli_hint}\n",
+                new_prov.label()
+            ));
+        }
+    }
+    None
+}
+
 fn check_pre_index_provenance_violation(v: &Value, abs_target: &Path) -> Option<String> {
     let existing = fs::read_to_string(abs_target).ok();
     let old_idx: LibraryIndex = existing
@@ -731,31 +787,22 @@ fn check_pre_index_provenance_violation(v: &Value, abs_target: &Path) -> Option<
         .unwrap_or_default();
     let simulated = simulate_claude_edit(v, existing.as_deref())?;
     let new_idx: LibraryIndex = toml::from_str(&simulated).ok()?;
-    for (sid, old_src) in &old_idx.sources {
-        if let Some(new_src) = new_idx.sources.get(sid)
-            && old_src.provenance != new_src.provenance
-        {
-            return Some(format!(
-                "Blocked by autocrank hook: do not change `{sid}` provenance from `{}` to `{}` by editing `library/index.toml`. Use `autocrank source add` / `attach` / `edit`.\n",
-                old_src.provenance.label(),
-                new_src.provenance.label()
-            ));
-        }
-    }
-    for (sid, new_src) in &new_idx.sources {
-        if !old_idx.sources.contains_key(sid)
-            && matches!(
-                new_src.provenance,
-                SourceProvenance::LocalPdf | SourceProvenance::OpenedTex
-            )
-        {
-            return Some(format!(
-                "Blocked by autocrank hook: do not introduce or rename `{sid}` with verified provenance `{}` by hand-editing `library/index.toml`. Use `autocrank source add` / `attach`.\n",
-                new_src.provenance.label()
-            ));
-        }
-    }
-    None
+    let old_map = old_idx
+        .sources
+        .into_iter()
+        .map(|(k, v)| (k, v.provenance))
+        .collect();
+    let new_map = new_idx
+        .sources
+        .into_iter()
+        .map(|(k, v)| (k, v.provenance))
+        .collect();
+    check_pre_sources_provenance_violation(
+        &old_map,
+        &new_map,
+        "library/index.toml",
+        " Use `autocrank source add` / `attach` / `edit`.",
+    )
 }
 
 fn is_thread_sources_path(rel: &Path) -> bool {
@@ -774,46 +821,37 @@ fn check_pre_thread_sources_provenance_violation(v: &Value, abs_target: &Path) -
         .unwrap_or_default();
     let simulated = simulate_claude_edit(v, existing.as_deref())?;
     let new_sf: crate::model::SourcesFile = toml::from_str(&simulated).ok()?;
-    for (sid, old_src) in &old_sf.sources {
-        if let Some(new_src) = new_sf.sources.get(sid)
-            && old_src.provenance != new_src.provenance
-        {
-            return Some(format!(
-                "Blocked by autocrank hook: do not change `{sid}` provenance from `{}` to `{}` by editing `sources.toml`.\n",
-                old_src.provenance.label(),
-                new_src.provenance.label()
-            ));
-        }
-    }
-    for (sid, new_src) in &new_sf.sources {
-        if !old_sf.sources.contains_key(sid)
-            && matches!(
-                new_src.provenance,
-                SourceProvenance::LocalPdf | SourceProvenance::OpenedTex
-            )
-        {
-            return Some(format!(
-                "Blocked by autocrank hook: do not introduce or rename `{sid}` with verified provenance `{}` by hand-editing `sources.toml`.\n",
-                new_src.provenance.label()
-            ));
-        }
-    }
-    None
+    let old_map = old_sf
+        .sources
+        .into_iter()
+        .map(|(k, v)| (k, v.provenance))
+        .collect();
+    let new_map = new_sf
+        .sources
+        .into_iter()
+        .map(|(k, v)| (k, v.provenance))
+        .collect();
+    check_pre_sources_provenance_violation(&old_map, &new_map, "sources.toml", "")
 }
 
 fn check_pre_card_kind_violation(v: &Value, abs_target: &Path) -> Option<String> {
     let existing = fs::read_to_string(abs_target).ok()?;
     let (old_fm, _) = crate::workspace::split_frontmatter(&existing).ok()?;
     let simulated = simulate_claude_edit(v, Some(&existing))?;
-    if let Ok((new_fm, _)) = crate::workspace::split_frontmatter(&simulated)
-        && old_fm.kind == CardKind::Claim
-        && new_fm.kind != CardKind::Claim
-    {
-        return Some(format!(
-            "Blocked by autocrank hook: do not downgrade existing `claim` card `{}` to `kind = \"{}\"` (ask the user or archive/supersede it explicitly).\n",
-            old_fm.title,
-            new_fm.kind.label()
-        ));
+    if let Ok((new_fm, _)) = crate::workspace::split_frontmatter(&simulated) {
+        if old_fm.kind == CardKind::Claim && new_fm.kind != CardKind::Claim {
+            return Some(format!(
+                "Blocked by autocrank hook: do not downgrade existing `claim` card `{}` to `kind = \"{}\"` (ask the user or archive/supersede it explicitly).\n",
+                old_fm.title,
+                new_fm.kind.label()
+            ));
+        }
+        if old_fm.lifecycle != new_fm.lifecycle {
+            return Some(format!(
+                "Blocked by autocrank hook: do not change card `{}` lifecycle from `{}` to `{}` by hand-editing frontmatter (ask the user for explicit lifecycle changes).\n",
+                old_fm.title, old_fm.lifecycle, new_fm.lifecycle
+            ));
+        }
     }
     None
 }
@@ -991,6 +1029,12 @@ fn is_safe_git_segment(seg: &str) -> bool {
     if first != "git" && !first.ends_with("/git") {
         return false;
     }
+    if raw_tokens.iter().any(|t| {
+        let low = t.to_ascii_lowercase();
+        low == "--output" || low.starts_with("--output=")
+    }) {
+        return false;
+    }
     let mut i = 1usize;
     while i < raw_tokens.len() {
         let raw_tok = raw_tokens[i];
@@ -1065,12 +1109,6 @@ fn has_shell_file_mutator(low: &str) -> bool {
 }
 
 fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
-    let low = cmd.to_ascii_lowercase();
-    if low.contains(".evidence") && has_shell_file_mutator(&low) {
-        return Some(
-            "Blocked by autocrank hook: never mutate `.evidence/` directly via shell commands. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n",
-        );
-    }
     let mut non_exempt = Vec::new();
     for seg in split_shell_segments(cmd) {
         if is_safe_git_segment(seg) {
@@ -1139,6 +1177,13 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
         }
     }
     let non_exempt_low = non_exempt.join("\n").to_ascii_lowercase();
+    if non_exempt_low.contains(".evidence")
+        && (has_shell_file_mutator(&non_exempt_low) || non_exempt_low.contains("--output"))
+    {
+        return Some(
+            "Blocked by autocrank hook: never mutate `.evidence/` directly via shell commands. Use `autocrank run-check`, `autocrank referee record`, `autocrank manuscript verify`, or `autocrank verify`.\n",
+        );
+    }
     if non_exempt_low.contains("library/excerpts") {
         if contains_word_verified(&non_exempt_low) {
             return Some(
@@ -1151,9 +1196,11 @@ fn bash_command_block_reason(cmd: &str) -> Option<&'static str> {
             );
         }
     }
-    if non_exempt_low.contains("library/index.toml") && has_shell_file_mutator(&non_exempt_low) {
+    if (non_exempt_low.contains("library/index.toml") || non_exempt_low.contains("sources.toml"))
+        && has_shell_file_mutator(&non_exempt_low)
+    {
         return Some(
-            "Blocked by autocrank hook: do not mutate `library/index.toml` via shell commands. Use `autocrank source add`, `autocrank source edit`, or `autocrank source attach`.\n",
+            "Blocked by autocrank hook: do not mutate `library/index.toml` or `sources.toml` via shell commands. Use `autocrank source add`, `autocrank source edit`, or `autocrank source attach`.\n",
         );
     }
     if non_exempt_low.contains("/cards/")
@@ -1180,8 +1227,12 @@ fn is_checked_workspace_path(rel: &Path) -> bool {
     }
 }
 
+fn is_in_git_merge(ws_root: &Path) -> bool {
+    crate::ledger::resolve_git_dir_sync(ws_root).is_some_and(|g| g.join("MERGE_HEAD").is_file())
+}
+
 fn collect_check_errors(ws_root: &Path, edited_rel: &Path) -> Vec<String> {
-    let in_merge = ws_root.join(".git/MERGE_HEAD").is_file();
+    let in_merge = is_in_git_merge(ws_root);
     if in_merge {
         // While resolving a multi-file merge conflict one file at a time, only validate that
         // the file just edited no longer contains raw Git conflict markers.
@@ -1221,7 +1272,7 @@ fn collect_check_errors(ws_root: &Path, edited_rel: &Path) -> Vec<String> {
 }
 
 fn collect_scoped_post_warnings(ws_root: &Path, edited_rel: &Path) -> Vec<String> {
-    if ws_root.join(".git/MERGE_HEAD").is_file() {
+    if is_in_git_merge(ws_root) {
         return Vec::new();
     }
     let mut warnings = Vec::new();
@@ -1485,7 +1536,11 @@ pub fn evaluate_hook(
         cwd.join(raw_p)
     });
 
-    let ws_root = find_ws_root_upward(&abs_target).or_else(|| find_ws_root_upward(&cwd));
+    let ws_root = find_ws_root_upward(&abs_target)
+        .or_else(|| {
+            canonicalize_nearest_ancestor(&abs_target).and_then(|c| find_ws_root_upward(&c))
+        })
+        .or_else(|| find_ws_root_upward(&cwd));
     let Some(ws_root) = ws_root else {
         return ok_noop(event);
     };
@@ -2175,7 +2230,7 @@ mod tests {
         let agy_err_payload = serde_json::json!({
             "cwd": root,
             "error": "Target string not found",
-            "tool_input": { "file_path": card_path }
+            "toolCall": { "name": "edit_file", "args": { "Path": card_path } }
         })
         .to_string();
         let agy_err_out = evaluate_hook(EditHookEvent::AgyPost, &agy_err_payload, root);
@@ -2185,7 +2240,7 @@ mod tests {
         // 3. AgyPost without `"error"` emits clearly non-error advisory wording
         let agy_ok_payload = serde_json::json!({
             "cwd": root,
-            "tool_input": { "file_path": card_path }
+            "toolCall": { "name": "edit_file", "args": { "Path": card_path } }
         })
         .to_string();
         let agy_ok_out = evaluate_hook(EditHookEvent::AgyPost, &agy_ok_payload, root);
@@ -2362,5 +2417,168 @@ mod tests {
         assert!(skill_decompile_md().contains("--lean-file"));
         assert!(skill_decompile_md().contains("cook --for"));
         assert!(skill_referee_md().contains("referee fidelity"));
+    }
+
+    #[test]
+    fn hooks_harden_sources_toml_lifecycle_key_rename_git_output_symlinks_multiedit_and_worktree_merge()
+     {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "hardening", "main", VerificationMode::Informal).unwrap();
+        crate::workspace::create_card(root, "main", "c1", "Claim One", CardKind::Claim).unwrap();
+
+        // 1. ClaudePreBash blocks `sources.toml` shell mutators & `git diff --output=.evidence/...`,
+        //    while allowing benign `git commit -m "fix python .evidence check"`.
+        assert_eq!(
+            evaluate_hook(
+                EditHookEvent::ClaudePreBash,
+                &serde_json::json!({
+                    "cwd": root,
+                    "tool_input": { "command": "sed -i 's/external_ref/local_pdf/' threads/main/sources.toml" }
+                })
+                .to_string(),
+                root,
+            )
+            .exit_code,
+            2
+        );
+        assert_eq!(
+            evaluate_hook(
+                EditHookEvent::ClaudePreBash,
+                &serde_json::json!({
+                    "cwd": root,
+                    "tool_input": { "command": "git diff --output=.evidence/main/c1.json HEAD" }
+                })
+                .to_string(),
+                root,
+            )
+            .exit_code,
+            2
+        );
+        assert_eq!(
+            evaluate_hook(
+                EditHookEvent::ClaudePreBash,
+                &serde_json::json!({
+                    "cwd": root,
+                    "tool_input": { "command": "git commit -m \"fix python .evidence check\"" }
+                })
+                .to_string(),
+                root,
+            )
+            .exit_code,
+            0
+        );
+
+        // 2. ClaudePre blocks direct frontmatter `lifecycle` edits on cards.
+        let card_path = root.join("threads/main/cards/c1.md");
+        let lc_res = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": card_path,
+                    "old_string": "lifecycle = \"active\"",
+                    "new_string": "lifecycle = \"parked\""
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(lc_res.exit_code, 2);
+        assert!(lc_res.stderr.contains("lifecycle"));
+
+        // 3. ClaudePre blocks key-rename provenance laundering (`pre1` -> `pre1_clean`) in index.toml.
+        let idx_path = root.join("library/index.toml");
+        fs::create_dir_all(idx_path.parent().unwrap()).unwrap();
+        fs::write(
+            &idx_path,
+            "[sources.pre1]\ncitation = \"Preprint\"\nprovenance = \"unrefereed_preprint\"\n",
+        )
+        .unwrap();
+        let rename_res = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": idx_path,
+                    "content": "[sources.pre1_clean]\ncitation = \"Preprint\"\nprovenance = \"external_ref\"\n"
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(rename_res.exit_code, 2);
+        assert!(rename_res.stderr.contains("delete or rename"));
+
+        // 4. MultiEdit verified-excerpt verbatim tamper is caught.
+        let ex_path = root.join("library/excerpts/s1/thm1.md");
+        fs::create_dir_all(ex_path.parent().unwrap()).unwrap();
+        fs::write(
+            &ex_path,
+            "+++\nsource = \"s1\"\ntitle = \"Thm 1\"\nstatus = \"verified\"\n+++\n\nFor all $x > 0$, $x^2 > 0$.\n",
+        )
+        .unwrap();
+        let multi_res = evaluate_hook(
+            EditHookEvent::ClaudePre,
+            &serde_json::json!({
+                "cwd": root,
+                "tool_input": {
+                    "file_path": ex_path,
+                    "edits": [
+                        { "old_string": "x > 0", "new_string": "x > 10" }
+                    ]
+                }
+            })
+            .to_string(),
+            root,
+        );
+        assert_eq!(multi_res.exit_code, 2);
+        assert!(multi_res.stderr.contains("already-verified excerpt"));
+
+        // 5. Symlinked paths into `.evidence/` (both in-workspace and external non-existent targets)
+        //    are canonicalized and blocked by ClaudePre.
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(root.join(".evidence/main")).unwrap();
+            let in_ws_link = root.join("threads/main/notes/sneaky-ev");
+            fs::create_dir_all(in_ws_link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(root.join(".evidence"), &in_ws_link).unwrap();
+            let sym_in = evaluate_hook(
+                EditHookEvent::ClaudePre,
+                &serde_json::json!({
+                    "cwd": root,
+                    "tool_input": { "file_path": in_ws_link.join("main/c1.json"), "content": "{}" }
+                })
+                .to_string(),
+                root,
+            );
+            assert_eq!(sym_in.exit_code, 2);
+
+            let ext_dir = tempdir().unwrap();
+            let ext_link = ext_dir.path().join("ev-portal");
+            std::os::unix::fs::symlink(root.join(".evidence"), &ext_link).unwrap();
+            let sym_ext = evaluate_hook(
+                EditHookEvent::ClaudePre,
+                &serde_json::json!({
+                    "cwd": ext_dir.path(),
+                    "tool_input": { "file_path": ext_link.join("main/brand-new.json"), "content": "{}" }
+                })
+                .to_string(),
+                ext_dir.path(),
+            );
+            assert_eq!(sym_ext.exit_code, 2);
+        }
+
+        // 6. Linked-worktree `.git` file (`gitdir:`) with `MERGE_HEAD` is detected by `is_in_git_merge`.
+        let wt_fake = tempdir().unwrap();
+        let git_meta = tempdir().unwrap();
+        fs::write(
+            wt_fake.path().join(".git"),
+            format!("gitdir: {}\n", git_meta.path().display()),
+        )
+        .unwrap();
+        assert!(!is_in_git_merge(wt_fake.path()));
+        fs::write(git_meta.path().join("MERGE_HEAD"), "0123456789abcdef\n").unwrap();
+        assert!(is_in_git_merge(wt_fake.path()));
     }
 }

@@ -665,6 +665,24 @@ fn e2e_cook_worktree_lifecycle_and_evidence_tamper_guard() {
         branches.contains("cook/main/"),
         "expected cook/main/* branch, got:\n{branches}"
     );
+    let cook_branch = branches
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['*', '+']).trim())
+        .find(|l| l.starts_with("cook/main/"))
+        .expect("cook/main/* branch present");
+    let cook_ev = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["show", &format!("{cook_branch}:.evidence/main/c1.json")])
+            .current_dir(root)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        cook_ev.contains("\"verdict\": \"PASS\""),
+        "expected ref-ok PASS verdict committed on cook branch in 1 step, got:\n{cook_ev}"
+    );
 
     // 2. Adversarial dev CLI tampering with `.evidence/` (even committed!) is caught and rejected
     let cook_tamper = run_ac(
@@ -1389,6 +1407,107 @@ fn e2e_cook_worker_env_guards_run_check_referee_and_excludes_stray_files() {
     );
     assert!(!ev_path.exists());
 
+    // 1b. Non-"1" truthy value (`AUTOCRANK_COOK_WORKER=true`) gets the same dry-run/soft-skip
+    //     handling AND centralized blocking across sync, recursive cook, manuscript verify,
+    //     lock-statement, migrate-hashes, serve, and setup-harness while keeping `sync --status`
+    //     read-only access intact.
+    let rc_true = Command::new(bin_path())
+        .args(["--root"])
+        .arg(root)
+        .args(["run-check", "main", "c1"])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "true")
+        .output()
+        .unwrap();
+    assert!(rc_true.status.success());
+    assert!(String::from_utf8_lossy(&rc_true.stdout).contains("dry-run"));
+    assert!(
+        !ev_path.exists(),
+        "AUTOCRANK_COOK_WORKER=true run-check must NOT write .evidence/"
+    );
+
+    let rrec_true = Command::new(bin_path())
+        .args(["--root"])
+        .arg(root)
+        .args([
+            "referee",
+            "record",
+            "main",
+            "c1",
+            "--verdict",
+            "PASS",
+            "--notes",
+            "self",
+        ])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "true")
+        .output()
+        .unwrap();
+    assert!(rrec_true.status.success());
+    assert!(String::from_utf8_lossy(&rrec_true.stdout).contains("skipped `referee record`"));
+    assert!(!ev_path.exists());
+
+    let rrun_true = Command::new(bin_path())
+        .args(["--root"])
+        .arg(root)
+        .args(["referee", "run", "main", "c1"])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "true")
+        .output()
+        .unwrap();
+    assert!(rrun_true.status.success());
+    assert!(String::from_utf8_lossy(&rrun_true.stdout).contains("skipped `referee run`"));
+    assert!(!ev_path.exists());
+
+    let sync_status_ok = Command::new(bin_path())
+        .args(["--root"])
+        .arg(root)
+        .args(["sync", "--status"])
+        .env("HOME", root)
+        .env("AUTOCRANK_COOK_WORKER", "true")
+        .output()
+        .unwrap();
+    assert!(
+        sync_status_ok.status.success(),
+        "read-only `sync --status` must stay allowed in worker mode: {}",
+        String::from_utf8_lossy(&sync_status_ok.stderr)
+    );
+
+    for env_val in ["1", "true"] {
+        for blocked_args in [
+            &["sync"][..],
+            &["sync", "--abort"][..],
+            &["cook", "--thread", "main"][..],
+            &["manuscript", "verify", "main", "notes/paper.tex"][..],
+            &["lock-statement", "main", "c1"][..],
+            &["migrate-hashes"][..],
+            &["serve", "--port", "0"][..],
+            &["setup-harness"][..],
+        ] {
+            let out = Command::new(bin_path())
+                .args(["--root"])
+                .arg(root)
+                .args(blocked_args)
+                .env("HOME", root)
+                .env("AUTOCRANK_COOK_WORKER", env_val)
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success(),
+                "expected {blocked_args:?} to fail under AUTOCRANK_COOK_WORKER={env_val}"
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("AUTOCRANK_COOK_WORKER"),
+                "expected AUTOCRANK_COOK_WORKER refusal for {blocked_args:?} (env={env_val}), got:\n{err}"
+            );
+        }
+    }
+    assert!(
+        !ev_path.exists(),
+        "blocked worker commands must not create .evidence/"
+    );
+
     // 2. End-to-end `cook` where a worker simulates following interactive AGENTS.md
     //    (calls bare `autocrank run-check` & `autocrank referee record` from injected PATH,
     //    edits the card, and drops a stray `rewrite.py`). Cook must succeed, record clean
@@ -1630,6 +1749,8 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
         "+++\ntitle = \"Demo claim 2\"\nlifecycle = \"active\"\ndeps = []\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n^2 \\ge n$.\n\n## Proof\n\nSince $n \\ge 1$, multiplying both sides by $n > 0$ gives $n^2 \\ge n$.\n",
     )
     .unwrap();
+    run_git(root, &["config", "user.name", "Demo User"]);
+    run_git(root, &["config", "user.email", "demo@example.com"]);
     run_git(root, &["add", "-A"]);
     run_git(root, &["commit", "-m", "add demo claims"]);
     let cook_blocked = Command::new(bin_path())
@@ -1670,6 +1791,7 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
         "refused cook run must not write .autocrank/local.toml"
     );
 
+    let log_len_before_cook = fs::read_to_string(&shim_log).unwrap().len();
     let cook_allowed = Command::new(bin_path())
         .arg("--root")
         .arg(root)
@@ -1700,6 +1822,13 @@ fn e2e_cli_shims_claude_and_agy_referee_workflows() {
         "cook with --allow-unattended failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&cook_allowed.stdout),
         String::from_utf8_lossy(&cook_allowed.stderr)
+    );
+    let cook_log_tail = &fs::read_to_string(&shim_log).unwrap()[log_len_before_cook..];
+    assert!(
+        cook_log_tail.contains("CLI=claude\n")
+            && cook_log_tail.contains("AUTOCRANK_COOK_WORKER=1\n")
+            && cook_log_tail.contains("CLI=agy\n"),
+        "expected cook --max-steps 1 on Untested c2 to invoke BOTH claude dev shim and agy referee shim:\n{cook_log_tail}"
     );
     let local_toml = fs::read_to_string(root.join(".autocrank/local.toml")).unwrap();
     assert!(

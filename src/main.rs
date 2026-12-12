@@ -19,6 +19,7 @@ mod proof_file;
 mod referee;
 mod runners;
 mod settings;
+mod subprocess;
 mod swarm;
 mod sync;
 mod web;
@@ -35,8 +36,8 @@ use crate::cook::{
 };
 use crate::digest::render_digest;
 use crate::drivers::{
-    COOK_WORKER_ENV, DriverConfig, detect_cli_family, load_drivers, load_drivers_optional_ws,
-    probe_driver_catalog_optional_ws,
+    COOK_WORKER_ENV, DriverConfig, detect_cli_family, is_cook_worker_env, load_drivers,
+    load_drivers_optional_ws, probe_driver_catalog_optional_ws,
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
@@ -885,11 +886,146 @@ enum RefereeAction {
     },
 }
 
-fn is_cook_worker_env() -> bool {
-    std::env::var(COOK_WORKER_ENV).ok().is_some_and(|v| {
-        let t = v.trim();
-        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
-    })
+/// Centralized command policy enforced whenever `AUTOCRANK_COOK_WORKER` is active.
+///
+/// Exhaustive over `Commands` so any new CLI subcommand must explicitly decide whether
+/// unattended cook/swarm workers may run it.
+fn enforce_cook_worker_command_policy(cmd: &Commands) -> Result<()> {
+    let refuse = |subcmd: &str, detail: &str| -> Result<()> {
+        if detail.is_empty() {
+            bail!(
+                "refusing to run `autocrank {subcmd}` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
+            );
+        }
+        bail!(
+            "refusing to run `autocrank {subcmd}` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`): {detail}"
+        );
+    };
+
+    match cmd {
+        // Blocked outright: remote sync, recursive cook/merge, server launch, direct `.evidence/`
+        // mutations, human-only sign-off, and harness hook rewrites.
+        Commands::MigrateHashes => refuse("migrate-hashes", "workers must not mutate `.evidence/`"),
+        Commands::LockStatement { .. } => {
+            refuse("lock-statement", "workers must not mutate `.evidence/`")
+        }
+        Commands::Verify { .. } => refuse(
+            "verify",
+            "human sign-off cannot run inside an automated worker",
+        ),
+        Commands::Serve { .. } => refuse("serve", "workers must not spawn a web server"),
+        Commands::SetupHarness { .. } => refuse(
+            "setup-harness",
+            "workers must not modify harness hooks or configs",
+        ),
+        Commands::Cook { action, .. } => match action {
+            Some(CookAction::Diff { .. }) => Ok(()),
+            Some(CookAction::Merge { .. }) => {
+                refuse("cook merge", "workers must not merge cook/swarm branches")
+            }
+            None => refuse("cook", "workers must not spawn recursive cook loops"),
+        },
+        Commands::Sync {
+            status,
+            abort,
+            resolve,
+            ..
+        } => {
+            if *status && !*abort && resolve.is_none() {
+                Ok(())
+            } else {
+                refuse(
+                    "sync",
+                    "workers must not commit, merge, resolve, abort, or push remote sync state",
+                )
+            }
+        }
+        Commands::Manuscript { action } => match action {
+            ManuscriptAction::Precheck { .. } | ManuscriptAction::Status { .. } => Ok(()),
+            ManuscriptAction::Verify { .. } => refuse(
+                "manuscript verify",
+                "workers must not invoke nested manuscript referees or write `.evidence/`",
+            ),
+        },
+        Commands::Referee { action } => match action {
+            // `Precheck` is read-only; `Record` and `Run` soft-skip cleanly inside their handlers
+            // so workers following interactive AGENTS.md exit cleanly.
+            RefereeAction::Precheck { .. }
+            | RefereeAction::Record { .. }
+            | RefereeAction::Run { .. } => Ok(()),
+            RefereeAction::Fidelity { .. } => {
+                refuse("referee fidelity", "workers must not write `.evidence/`")
+            }
+        },
+        Commands::Card { action } => match action {
+            ClaimAction::SetLifecycle { .. } => refuse("card set-lifecycle", ""),
+            ClaimAction::SetPriority { .. } => refuse("card set-priority", ""),
+            ClaimAction::SetKind { .. } => refuse("card set-kind", ""),
+            ClaimAction::FromExcerpt { lock, rewire, .. } => {
+                if *lock {
+                    refuse(
+                        "card from-excerpt --lock",
+                        "workers must not write `.evidence/`",
+                    )
+                } else if *rewire {
+                    refuse(
+                        "card from-excerpt --rewire",
+                        "workers must not rewire other cards",
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+        },
+        Commands::Source { action } => match action {
+            SourceAction::Add { transcript, .. } => {
+                if transcript.is_some() {
+                    refuse("source add --transcript", "")
+                } else {
+                    Ok(())
+                }
+            }
+            SourceAction::VerifyExcerpt { .. } => refuse(
+                "source verify-excerpt",
+                "excerpt verification is human-only",
+            ),
+            SourceAction::Suspect { clear: true, .. } => refuse(
+                "source suspect --clear",
+                "clearing suspect flags is human-only",
+            ),
+            SourceAction::AttachTranscript { .. } => refuse("source attach-transcript", ""),
+            SourceAction::Edit { .. } => refuse("source edit", ""),
+            SourceAction::RenderPage { .. }
+            | SourceAction::AddExcerpt { .. }
+            | SourceAction::Suspect { clear: false, .. }
+            | SourceAction::Search { .. }
+            | SourceAction::Fetch { .. }
+            | SourceAction::Attach { .. }
+            | SourceAction::List => Ok(()),
+        },
+        // Allowed read-only inspection, worktree-local authoring, hook execution, and dry-run
+        // check execution (`RunCheck` executes dry-run without writing `.evidence/`).
+        Commands::Init { .. }
+        | Commands::NewThread { .. }
+        | Commands::NewCard { .. }
+        | Commands::MigrateRoutes
+        | Commands::Next { .. }
+        | Commands::Check { .. }
+        | Commands::Status { .. }
+        | Commands::RunCheck { .. }
+        | Commands::CompilePdf { .. }
+        | Commands::Prompt { .. }
+        | Commands::Context { .. }
+        | Commands::Link { .. }
+        | Commands::Convention { .. }
+        | Commands::Doctor { .. }
+        | Commands::Stats { .. }
+        | Commands::Digest { .. }
+        | Commands::Audit { .. }
+        | Commands::Route { .. }
+        | Commands::Export { .. }
+        | Commands::Hook { .. } => Ok(()),
+    }
 }
 
 fn resolve_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
@@ -906,6 +1042,9 @@ fn resolve_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
 )]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if is_cook_worker_env() {
+        enforce_cook_worker_command_policy(&cli.command)?;
+    }
 
     match cli.command {
         Commands::Init {
@@ -1069,9 +1208,6 @@ async fn main() -> Result<()> {
             }
         }
         Commands::MigrateHashes => {
-            if crate::cook::is_cook_worker_env() {
-                bail!("`autocrank migrate-hashes` cannot run inside an autonomous cook worker");
-            }
             let root = resolve_root(cli.root)?;
             let ws = Workspace::load(&root)?;
             let unreceipted = ws.library.unreceipted_verified_count();
@@ -1488,7 +1624,7 @@ async fn main() -> Result<()> {
                 bail!("no checks declared on `{thread}/{claim}`");
             }
             let is_dead_end = doc.frontmatter.kind == CardKind::DeadEnd;
-            let cook_worker = std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1");
+            let cook_worker = is_cook_worker_env();
             let mut any_failed = false;
             for cid in ids {
                 let prev_failing = if cook_worker {
@@ -1602,7 +1738,7 @@ async fn main() -> Result<()> {
                 reviewer,
                 notes,
             } => {
-                if std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1") {
+                if is_cook_worker_env() {
                     println!(
                         "[autocrank] skipped `referee record` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not record referee verdicts or touch `.evidence/`; exit now so the harness runs bound checks and a fresh blind referee."
                     );
@@ -1663,7 +1799,7 @@ async fn main() -> Result<()> {
                 effort,
                 skip_prechecks,
             } => {
-                if std::env::var(COOK_WORKER_ENV).ok().as_deref() == Some("1") {
+                if is_cook_worker_env() {
                     println!(
                         "[autocrank] skipped `referee run` on `{thread}/{claim}` inside automated worker ({COOK_WORKER_ENV}=1): do not run nested referees or spawn referee subagents; exit now so the harness runs bound checks and a fresh blind referee."
                     );
@@ -1720,6 +1856,7 @@ async fn main() -> Result<()> {
                     .drivers
                     .get(&driver_name)
                     .ok_or_else(|| anyhow!("unknown driver `{driver_name}`"))?;
+
                 let exec_opts = RefereeExecOptions {
                     ws_root: &root,
                     ledger_root: &root,
@@ -1727,7 +1864,7 @@ async fn main() -> Result<()> {
                     driver: drv,
                     model,
                     effort: eff_level,
-                    step_timeout: None,
+                    step_timeout: Some(std::time::Duration::from_secs(900)),
                     log_tx: None,
                     cancel_rx: None,
                     evidence_lock: None,
@@ -1783,11 +1920,6 @@ async fn main() -> Result<()> {
                 model,
                 effort,
             } => {
-                if is_cook_worker_env() {
-                    bail!(
-                        "refusing to run `autocrank referee fidelity` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`): workers must not write `.evidence/`"
-                    );
-                }
                 let root = resolve_root(cli.root)?;
                 let ws = Workspace::load(&root)?;
                 let target = if against_excerpt {
@@ -2156,14 +2288,6 @@ async fn main() -> Result<()> {
                 claim,
                 lifecycle,
             } => {
-                if std::env::var(COOK_WORKER_ENV).ok().is_some_and(|v| {
-                    let t = v.trim();
-                    !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
-                }) {
-                    bail!(
-                        "refusing to run `autocrank card set-lifecycle` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
-                    );
-                }
                 let root = resolve_root(cli.root)?;
                 let lc = Lifecycle::parse(&lifecycle).ok_or_else(|| {
                     anyhow!(
@@ -2204,11 +2328,6 @@ async fn main() -> Result<()> {
                 claim,
                 priority,
             } => {
-                if is_cook_worker_env() {
-                    bail!(
-                        "refusing to run `autocrank card set-priority` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
-                    );
-                }
                 let root = resolve_root(cli.root)?;
                 let prio = CardPriority::parse(&priority).ok_or_else(|| {
                     anyhow!("invalid priority `{priority}` (expected high | normal | low)")
@@ -2222,14 +2341,6 @@ async fn main() -> Result<()> {
                 kind,
                 force,
             } => {
-                if std::env::var(COOK_WORKER_ENV).ok().is_some_and(|v| {
-                    let t = v.trim();
-                    !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
-                }) {
-                    bail!(
-                        "refusing to run `autocrank card set-kind` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
-                    );
-                }
                 let root = resolve_root(cli.root)?;
                 let new_kind = CardKind::parse(&kind).ok_or_else(|| {
                     anyhow!(
@@ -2278,16 +2389,6 @@ async fn main() -> Result<()> {
                 force,
                 rewire,
             } => {
-                if lock && is_cook_worker_env() {
-                    bail!(
-                        "refusing to run `autocrank card from-excerpt --lock` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`): workers must not write `.evidence/`"
-                    );
-                }
-                if rewire && is_cook_worker_env() {
-                    bail!(
-                        "refusing to run `autocrank card from-excerpt --rewire` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`): workers must not rewire other cards"
-                    );
-                }
                 let root = resolve_root(cli.root)?;
                 let out = create_card_from_excerpt_with_rewire(
                     &root,
@@ -2826,11 +2927,6 @@ async fn main() -> Result<()> {
                 unrefereed,
             } => {
                 let root = resolve_root(cli.root)?;
-                if transcript.is_some() && is_cook_worker_env() {
-                    bail!(
-                        "refusing to run `autocrank source add --transcript` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
-                    );
-                }
                 let parsed_kind = match kind.as_deref() {
                     Some(raw) => Some(SourceKind::parse(raw).ok_or_else(|| {
                         anyhow!(
@@ -3501,11 +3597,6 @@ async fn main() -> Result<()> {
                 );
             }
             SourceAction::AttachTranscript { id, path } => {
-                if is_cook_worker_env() {
-                    bail!(
-                        "refusing to run `autocrank source attach-transcript` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
-                    );
-                }
                 let root = resolve_root(cli.root)?;
                 let dest = attach_transcript(&root, &id, &path)?;
                 println!("Attached transcript for `{id}` at {}", dest.display());
@@ -3520,11 +3611,6 @@ async fn main() -> Result<()> {
                 note,
                 force,
             } => {
-                if is_cook_worker_env() {
-                    bail!(
-                        "refusing to run `autocrank source edit` inside an automated cook/swarm worker (`{COOK_WORKER_ENV}=1`)"
-                    );
-                }
                 if citation.is_none()
                     && kind.is_none()
                     && doi.is_none()
@@ -4454,5 +4540,163 @@ mod doctor_tests {
             .is_err(),
             "--claim and --for must conflict"
         );
+    }
+
+    #[test]
+    fn cook_worker_command_policy_blocks_escapes_and_allows_safe_worker_commands() {
+        use super::{Cli, enforce_cook_worker_command_policy};
+        use crate::drivers::is_truthy_env_value;
+        use clap::Parser;
+
+        for truthy in ["1", "true", "TRUE", "yes", " 1 ", " True "] {
+            assert!(
+                is_truthy_env_value(Some(truthy)),
+                "expected `{truthy}` to be truthy"
+            );
+        }
+        for falsy in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some(" 0 "),
+            Some("false"),
+            Some("FALSE"),
+        ] {
+            assert!(
+                !is_truthy_env_value(falsy),
+                "expected `{falsy:?}` to be falsy"
+            );
+        }
+
+        let blocked_cases: &[&[&str]] = &[
+            &["autocrank", "sync"],
+            &["autocrank", "sync", "--pull-only"],
+            &["autocrank", "sync", "--abort"],
+            &[
+                "autocrank",
+                "sync",
+                "--resolve",
+                "threads/main/cards/c1.md",
+                "--keep",
+                "mine",
+            ],
+            &["autocrank", "sync", "--status", "--abort"],
+            &["autocrank", "cook", "--thread", "main"],
+            &["autocrank", "cook", "--for", "main/c1"],
+            &["autocrank", "cook", "merge", "cook/main/20261211"],
+            &["autocrank", "serve"],
+            &["autocrank", "serve", "--read-only"],
+            &["autocrank", "migrate-hashes"],
+            &["autocrank", "lock-statement", "main", "c1"],
+            &["autocrank", "lock-statement", "main", "c1", "--unlock"],
+            &[
+                "autocrank",
+                "manuscript",
+                "verify",
+                "main",
+                "notes/paper.tex",
+            ],
+            &["autocrank", "verify", "main", "c1"],
+            &["autocrank", "setup-harness"],
+            &["autocrank", "referee", "fidelity", "main", "c1"],
+            &["autocrank", "card", "set-lifecycle", "main", "c1", "parked"],
+            &["autocrank", "card", "set-priority", "main", "c1", "high"],
+            &["autocrank", "card", "set-kind", "main", "c1", "definition"],
+            &[
+                "autocrank",
+                "card",
+                "from-excerpt",
+                "main",
+                "src#thm",
+                "--lock",
+            ],
+            &[
+                "autocrank",
+                "card",
+                "from-excerpt",
+                "main",
+                "src#thm",
+                "--rewire",
+            ],
+            &[
+                "autocrank",
+                "source",
+                "add",
+                "--citation",
+                "Paper",
+                "--transcript",
+                "t.md",
+            ],
+            &["autocrank", "source", "verify-excerpt", "src", "thm"],
+            &["autocrank", "source", "suspect", "src", "thm", "--clear"],
+            &["autocrank", "source", "attach-transcript", "src", "t.md"],
+            &["autocrank", "source", "edit", "src", "--note", "updated"],
+        ];
+        for argv in blocked_cases {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+            let err = enforce_cook_worker_command_policy(&cli.command)
+                .expect_err(&format!("expected cook worker policy to block {argv:?}"));
+            assert!(
+                err.to_string().contains("AUTOCRANK_COOK_WORKER"),
+                "refusal for {argv:?} should name AUTOCRANK_COOK_WORKER, got: {err}"
+            );
+        }
+
+        let allowed_cases: &[&[&str]] = &[
+            &["autocrank", "sync", "--status"],
+            &["autocrank", "cook", "diff", "cook/main/20261211"],
+            &[
+                "autocrank",
+                "manuscript",
+                "precheck",
+                "main",
+                "notes/paper.tex",
+            ],
+            &[
+                "autocrank",
+                "manuscript",
+                "status",
+                "main",
+                "notes/paper.tex",
+            ],
+            &["autocrank", "run-check", "main", "c1"],
+            &["autocrank", "referee", "precheck", "main", "c1"],
+            &[
+                "autocrank",
+                "referee",
+                "record",
+                "main",
+                "c1",
+                "--verdict",
+                "PASS",
+            ],
+            &["autocrank", "referee", "run", "main", "c1"],
+            &[
+                "autocrank",
+                "new-card",
+                "main",
+                "Dead route",
+                "--kind",
+                "dead_end",
+            ],
+            &["autocrank", "card", "from-excerpt", "main", "src#thm"],
+            &["autocrank", "source", "add", "--citation", "Paper"],
+            &["autocrank", "source", "suspect", "src", "thm"],
+            &["autocrank", "source", "search", "lemma"],
+            &["autocrank", "next"],
+            &["autocrank", "check"],
+            &["autocrank", "status"],
+            &["autocrank", "context", "main"],
+            &["autocrank", "hook", "claude-pre-edit"],
+        ];
+        for argv in allowed_cases {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+            enforce_cook_worker_command_policy(&cli.command).unwrap_or_else(|e| {
+                panic!("expected cook worker policy to allow {argv:?}, got: {e}")
+            });
+        }
     }
 }

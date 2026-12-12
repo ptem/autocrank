@@ -69,6 +69,11 @@ EOF
   esac
 done
 
+if [[ "$RECORD" -eq 1 && "$LIVE" -eq 0 ]]; then
+  echo "Error: --record requires --live so all cassettes are refreshed consistently." >&2
+  exit 2
+fi
+
 export AUTOCRANK_CONTRACT_DRIVERS="$DRIVERS"
 export AUTOCRANK_RECORD_CASSETTES="$RECORD"
 [[ -n "$CLAUDE_MODEL" ]] && export AUTOCRANK_LIVE_CLAUDE_MODEL="$CLAUDE_MODEL"

@@ -52,6 +52,27 @@ pub struct RunLedgerEntry {
     pub policy_flags: Vec<String>,
 }
 
+impl RunLedgerEntry {
+    /// True when the invocation completed with a valid parsed outcome (including valid referee
+    /// `GAP`/`FAIL`/`ABSTAIN`, fidelity verdicts, and manuscript `NEEDS_REVISION`), as opposed to
+    /// transport/CLI/parse failures.
+    pub fn is_success_outcome(&self) -> bool {
+        matches!(
+            self.raw_outcome.trim().to_ascii_lowercase().as_str(),
+            "ok" | "pass"
+                | "gap"
+                | "fail"
+                | "abstain"
+                | "unverifiable"
+                | "equivalent"
+                | "stronger"
+                | "weakened"
+                | "different"
+                | "needs_revision"
+        )
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "ledger entry builder; consolidate into params struct in P2-12"
@@ -93,7 +114,43 @@ pub fn ledger_runs_dir(ws_root: &Path) -> PathBuf {
     ws_root.join(".ledger").join("runs")
 }
 
+/// Pure-Rust resolution of a repository's per-worktree git directory (`.git/` or a linked
+/// worktree's `.git` `gitdir:` file), without spawning a `git` subprocess.
+pub(crate) fn resolve_git_dir_sync(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = fs::read_to_string(&dot_git).ok()?;
+        let line = raw
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+            .trim();
+        if line.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(line);
+        return Some(if p.is_absolute() { p } else { root.join(p) });
+    }
+    None
+}
+
 fn resolve_git_info_exclude(ws_root: &Path) -> Option<PathBuf> {
+    if let Some(git_dir) = resolve_git_dir_sync(ws_root) {
+        let commondir_file = git_dir.join("commondir");
+        if commondir_file.is_file()
+            && let Ok(raw) = fs::read_to_string(&commondir_file)
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                let common = if p.is_absolute() { p } else { git_dir.join(p) };
+                return Some(common.join("info").join("exclude"));
+            }
+        }
+        return Some(git_dir.join("info").join("exclude"));
+    }
     if let Ok(out) = std::process::Command::new("git")
         .arg("-C")
         .arg(ws_root)
@@ -107,29 +164,41 @@ fn resolve_git_info_exclude(ws_root: &Path) -> Option<PathBuf> {
             return Some(if p.is_absolute() { p } else { ws_root.join(p) });
         }
     }
-    let info_dir = ws_root.join(".git").join("info");
-    info_dir.is_dir().then(|| info_dir.join("exclude"))
+    None
+}
+
+/// Append `pattern` to the repository's local `info/exclude` file (supporting linked worktrees
+/// and concurrent in-process writers via an append-only mutex-serialized write instead of `O_TRUNC`).
+pub(crate) fn ensure_git_info_exclude_entry(ws_root: &Path, pattern: &str) {
+    use std::io::Write;
+    static EXCLUDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(exclude) = resolve_git_info_exclude(ws_root) else {
+        return;
+    };
+    let _guard = EXCLUDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = exclude.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let existing = fs::read_to_string(&exclude).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == pattern) {
+        return;
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)
+    {
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            let _ = f.write_all(b"\n");
+        }
+        let _ = writeln!(f, "{pattern}");
+    }
 }
 
 /// Ensures `.ledger/` is listed in the repo's local git `info/exclude` (including linked worktrees
 /// and workspace subdirectories) so `.ledger/runs/*.json` never pollutes `git status`.
 pub fn ensure_ledger_git_exclude(ws_root: &Path) {
-    let Some(exclude) = resolve_git_info_exclude(ws_root) else {
-        return;
-    };
-    if let Some(parent) = exclude.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let existing = fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == ".ledger/") {
-        return;
-    }
-    let mut updated = existing;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    updated.push_str(".ledger/\n");
-    let _ = fs::write(&exclude, updated);
+    ensure_git_info_exclude_entry(ws_root, ".ledger/");
 }
 
 pub fn write_run_ledger_entry(ws_root: &Path, entry: &RunLedgerEntry) -> Result<PathBuf> {
@@ -1323,6 +1392,7 @@ mod tests {
                 "locked_down_referee".into(),
                 "disable_prompt_caching".into(),
             ],
+            raw_stdout: None,
         };
         let e1 = build_ledger_entry(
             "referee",
@@ -1364,6 +1434,7 @@ mod tests {
             wall_ms: 5800,
             warnings: Vec::new(),
             policy_flags: vec!["parse_retry".into()],
+            raw_stdout: None,
         };
         let e2 = build_ledger_entry(
             "referee",
@@ -1452,5 +1523,80 @@ mod tests {
         assert!(md.contains("#### Top card hotspots"));
         assert!(md.contains("| `t2/c2` |"));
         assert!(!md.contains('$'), "markdown stats must stay token-first");
+    }
+
+    #[test]
+    fn git_info_exclude_handles_concurrent_writers_and_linked_worktrees() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(root.join("README.md"), "hi\n").unwrap();
+        for args in [vec!["add", "-A"], vec!["commit", "-m", "init"]] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let wt_dir = root.join(".wt-linked");
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "-b",
+                    "wt-test",
+                    wt_dir.to_str().unwrap(),
+                    "HEAD",
+                ])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mut threads = Vec::new();
+        for i in 0..8 {
+            let p = if i % 2 == 0 {
+                wt_dir.clone()
+            } else {
+                root.to_path_buf()
+            };
+            threads.push(std::thread::spawn(move || {
+                ensure_ledger_git_exclude(&p);
+                crate::settings::ensure_local_git_exclude(&p);
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let exclude = fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            exclude.lines().filter(|l| l.trim() == ".ledger/").count(),
+            1
+        );
+        assert_eq!(
+            exclude
+                .lines()
+                .filter(|l| l.trim() == ".autocrank/")
+                .count(),
+            1
+        );
     }
 }

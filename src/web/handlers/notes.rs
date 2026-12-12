@@ -197,7 +197,7 @@ pub async fn verify_manuscript_handler(
     }
     let rel_path = format!("notes/{}", form.file.trim_start_matches("notes/"));
     let job_id = format!("manuscript-{}", Utc::now().timestamp_millis());
-    register_job(&state, job_id.clone());
+    let job_guard = register_job(&state, job_id.clone());
 
     let state_bg = state;
     let thread_bg = thread.clone();
@@ -206,6 +206,7 @@ pub async fn verify_manuscript_handler(
     let jid_bg = job_id.clone();
 
     tokio::spawn(async move {
+        let _job_guard = job_guard;
         append_job_line(
             &state_bg,
             &jid_bg,

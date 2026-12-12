@@ -1,21 +1,18 @@
-use crate::cook::{CookOptions, CookPhase, CookPhaseCallback, run_cook_with_hooks};
+use crate::cook::{
+    CookOptions, CookPhase, CookPhaseCallback, CookRuntimeHooks, CookWorktreeCallback,
+    run_cook_with_runtime_hooks, worktree_lock,
+};
 use crate::drivers::{
     DriverConfig, ProviderFailureKind, ProviderFailureSummary, classify_driver_error,
     format_duration_human, is_driver_runnable, load_drivers, probe_claude_cli_auth,
 };
-use crate::library::{excerpt_body_hash, parse_source_ref};
-use crate::merge::{
-    MergeOutcome, StructuredFileKind, classify_structured_path, merge_evidence_3way,
-    merge_excerpt_receipt_3way, merge_toml_table_3way,
-};
+use crate::library::parse_source_ref;
+use crate::merge::{StructuredFileKind, classify_structured_path};
 use crate::merkle::{
     check_card_cookable, compute_card_ancestors, compute_card_statement_hash,
-    compute_open_upstream_deps, current_check_file_hashes, evaluate_workspace, parse_card_ref,
+    compute_open_upstream_deps, evaluate_workspace, parse_card_ref,
 };
-use crate::model::{
-    CheckKind, EffortLevel, EvidenceFile, ExcerptVerifyReceipt, StatementAction,
-    StatementHistoryEntry,
-};
+use crate::model::{CheckKind, EffortLevel, StatementAction, StatementHistoryEntry};
 use crate::workspace::{Workspace, find_executable, is_valid_slug, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -153,6 +150,7 @@ struct SwarmCardRuntime {
     worktree: Option<PathBuf>,
     base_sha: Option<String>,
     branch_head_sha: Option<String>,
+    op_in_progress: bool,
     fidelity_running: bool,
     fidelity_result: Option<SwarmFidelityRecord>,
     summary: String,
@@ -160,7 +158,7 @@ struct SwarmCardRuntime {
     review_diff: Option<String>,
     open_upstream_deps: Vec<String>,
     logs: Vec<String>,
-    log_tx: broadcast::Sender<String>,
+    log_tx: Option<broadcast::Sender<String>>,
 }
 
 impl SwarmCardRuntime {
@@ -168,10 +166,21 @@ impl SwarmCardRuntime {
         format!("{}/{}", self.thread, self.card)
     }
 
+    fn is_log_stream_done(&self) -> bool {
+        self.phase.is_terminal() && !self.fidelity_running
+    }
+
+    fn close_log_stream_if_done(&mut self) {
+        if self.is_log_stream_done() {
+            self.log_tx = None;
+        }
+    }
+
     fn snapshot(&self) -> SwarmCardStatus {
         let has_branch = self.branch.is_some();
+        let busy = self.op_in_progress || self.fidelity_running;
         let can_land = has_branch
-            && !self.fidelity_running
+            && !busy
             && matches!(
                 self.phase,
                 SwarmCardPhase::Passed
@@ -180,14 +189,12 @@ impl SwarmCardRuntime {
                     | SwarmCardPhase::Gap
                     | SwarmCardPhase::Abstained
             );
-        let can_discard = has_branch
-            && !self.fidelity_running
-            && self.phase.is_terminal()
-            && self.phase != SwarmCardPhase::Landed;
+        let can_discard =
+            has_branch && !busy && self.phase.is_terminal() && self.phase != SwarmCardPhase::Landed;
         let can_fidelity_check = has_branch
             && self.base_sha.is_some()
             && self.phase == SwarmCardPhase::ReviewRequired
-            && !self.fidelity_running;
+            && !busy;
         SwarmCardStatus {
             key: self.key(),
             thread: self.thread.clone(),
@@ -220,7 +227,9 @@ impl SwarmCardRuntime {
             self.logs.drain(0..excess);
         }
         self.logs.push(line.clone());
-        let _ = self.log_tx.send(line);
+        if let Some(ref tx) = self.log_tx {
+            let _ = tx.send(line);
+        }
     }
 }
 
@@ -240,8 +249,10 @@ struct SwarmRunInternal {
 }
 
 impl SwarmRunInternal {
-    fn any_fidelity_running(&self) -> bool {
-        self.cards.iter().any(|c| c.fidelity_running)
+    fn any_op_in_progress(&self) -> bool {
+        self.cards
+            .iter()
+            .any(|c| c.op_in_progress || c.fidelity_running)
     }
 }
 
@@ -652,13 +663,18 @@ fn detect_in_progress_git_op(git_dir: &Path) -> Option<String> {
 }
 
 async fn git_identity_configured(root: &Path) -> bool {
-    let name_ok = run_git_raw(root, &["config", "user.name"])
+    let env_nonempty = |k: &str| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty());
+    let cfg_name = run_git_raw(root, &["config", "user.name"])
         .await
         .is_ok_and(|o| o.success() && !o.stdout.trim().is_empty());
-    let email_ok = run_git_raw(root, &["config", "user.email"])
+    let cfg_email = run_git_raw(root, &["config", "user.email"])
         .await
         .is_ok_and(|o| o.success() && !o.stdout.trim().is_empty());
-    name_ok && email_ok
+    let author_ok = (cfg_name || env_nonempty("GIT_AUTHOR_NAME"))
+        && (cfg_email || env_nonempty("GIT_AUTHOR_EMAIL") || env_nonempty("EMAIL"));
+    let committer_ok = (cfg_name || env_nonempty("GIT_COMMITTER_NAME"))
+        && (cfg_email || env_nonempty("GIT_COMMITTER_EMAIL") || env_nonempty("EMAIL"));
+    author_ok && committer_ok
 }
 
 fn collect_target_relevant_paths(ws: &Workspace, th_slug: &str, card_id: &str) -> BTreeSet<String> {
@@ -881,6 +897,18 @@ pub async fn inspect_git_preflight(
 
     let can_one_click_commit =
         identity_configured && staged_blocked.is_empty() && !stageable_paths.is_empty();
+
+    if !identity_configured {
+        blockers.push(PreflightIssue {
+            code: "git_missing_identity".into(),
+            message: "Git author/committer identity (`user.name` and `user.email`) is not configured (required for worktree commits).".into(),
+            fix_hint: Some(
+                "Run `git config --global user.name \"Your Name\"` and `git config --global user.email \"you@example.com\"`."
+                    .into(),
+            ),
+            cards: Vec::new(),
+        });
+    }
 
     if !staged_blocked.is_empty() {
         let names: Vec<String> = staged_blocked
@@ -1216,9 +1244,7 @@ fn cooldown_key_matches(requested_model: Option<&str>, stored_key: &str) -> bool
             if stored_key.is_empty() {
                 return false;
             }
-            let ml = m.to_ascii_lowercase();
-            let kl = stored_key.to_ascii_lowercase();
-            ml == kl || ml.starts_with(&format!("{kl}-")) || kl.starts_with(&format!("{ml}-"))
+            crate::drivers::model_matches_key(m, stored_key)
         }
     }
 }
@@ -1378,6 +1404,7 @@ impl SwarmManager {
                 c.push_log(format!(
                     "[swarm] wave halted after provider error: {short_reason}"
                 ));
+                c.close_log_stream_if_done();
             } else if c.phase.is_active() {
                 c.push_log(format!(
                     "[swarm] halting wave after provider error: {short_reason}"
@@ -1397,8 +1424,8 @@ impl SwarmManager {
             if run.active {
                 bail!("Cannot dismiss an active swarm wave; cancel it first.");
             }
-            if run.any_fidelity_running() {
-                bail!("Cannot dismiss swarm wave while a statement-fidelity check is in progress.");
+            if run.any_op_in_progress() {
+                bail!("Cannot dismiss swarm wave while a card action is in progress.");
             }
         }
         *guard = None;
@@ -1410,18 +1437,20 @@ impl SwarmManager {
         run_id: &str,
         thread: &str,
         card: &str,
-    ) -> Option<(Vec<String>, broadcast::Receiver<String>, bool)> {
+    ) -> Option<(Vec<String>, Option<broadcast::Receiver<String>>, bool)> {
         let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
         let run = guard.as_ref()?;
         if run.id != run_id {
             return None;
         }
         let cr = run.find_card(thread, card)?;
-        Some((
-            cr.logs.clone(),
-            cr.log_tx.subscribe(),
-            cr.phase.is_terminal(),
-        ))
+        let is_done = cr.is_log_stream_done();
+        let rx = if is_done {
+            None
+        } else {
+            cr.log_tx.as_ref().map(broadcast::Sender::subscribe)
+        };
+        Some((cr.logs.clone(), rx, is_done))
     }
 
     pub fn cancel(&self, run_id: &str) -> Result<SwarmRunSnapshot> {
@@ -1439,6 +1468,7 @@ impl SwarmManager {
                 c.phase = SwarmCardPhase::Cancelled;
                 c.summary = "Cancelled before start".into();
                 c.push_log("[swarm] cancelled before start.".into());
+                c.close_log_stream_if_done();
             } else if c.phase.is_active() {
                 c.push_log(
                     "[swarm] cancellation requested; halting at next safe boundary...".into(),
@@ -1716,9 +1746,9 @@ impl SwarmManager {
                 if existing.active {
                     bail!("A swarm wave (`{}`) is already running.", existing.id);
                 }
-                if existing.any_fidelity_running() {
+                if existing.any_op_in_progress() {
                     bail!(
-                        "A statement-fidelity check is still running on swarm wave `{}`.",
+                        "A card action is still running on swarm wave `{}`.",
                         existing.id
                     );
                 }
@@ -1744,6 +1774,7 @@ impl SwarmManager {
                         worktree: None,
                         base_sha: None,
                         branch_head_sha: None,
+                        op_in_progress: false,
                         fidelity_running: false,
                         fidelity_result: None,
                         summary: "Queued".into(),
@@ -1751,7 +1782,7 @@ impl SwarmManager {
                         review_diff: None,
                         open_upstream_deps: open_up.clone(),
                         logs: vec![format!("[swarm] queued `{th}/{c}` in wave `{run_id}`")],
-                        log_tx,
+                        log_tx: Some(log_tx),
                     }
                 })
                 .collect();
@@ -1779,10 +1810,16 @@ impl SwarmManager {
         let run_id_bg = run_id.clone();
 
         tokio::spawn(async move {
-            // Safely sweep any previously orphaned zero-commit, clean swarm worktrees before starting.
-            let _ = prune_untouched_swarm_worktrees(&ws_root).await;
+            // Safely sweep any previously orphaned zero-commit, clean swarm worktrees under
+            // `sync_lock` before launching workers so pruning never races with merges or setup.
+            {
+                let _sync_guard = sync_lock.lock().await;
+                let _ = prune_untouched_swarm_worktrees(&ws_root).await;
+            }
             let mut handles = Vec::new();
             for (thread, card, _title, _open_up) in dedup_targets {
+                let handle_thread = thread.clone();
+                let handle_card = card.clone();
                 let mgr_c = Arc::clone(&mgr);
                 let sem_c = Arc::clone(&sem);
                 let sync_c = Arc::clone(&sync_lock);
@@ -1879,13 +1916,28 @@ impl SwarmManager {
                         c.summary = "Starting worktree".into();
                     });
 
-                    let res = run_cook_with_hooks(
+                    let mgr_wt = Arc::clone(&mgr_c);
+                    let rid_wt = run_id_c.clone();
+                    let th_wt = thread.clone();
+                    let cd_wt = card.clone();
+                    let worktree_cb: CookWorktreeCallback = Arc::new(move |wt_path, base_sha| {
+                        mgr_wt.update_card(&rid_wt, &th_wt, &cd_wt, |c| {
+                            c.worktree = Some(wt_path.to_path_buf());
+                            c.base_sha = Some(base_sha.to_string());
+                        });
+                    });
+
+                    let res = run_cook_with_runtime_hooks(
                         &ws_root_c,
                         opts,
-                        Some(branch_name.clone()),
-                        Some(cook_tx),
-                        Some(phase_cb),
-                        Some(cancel_rx_c.clone()),
+                        CookRuntimeHooks {
+                            branch_override: Some(branch_name.clone()),
+                            log_tx: Some(cook_tx),
+                            phase_cb: Some(phase_cb),
+                            worktree_cb: Some(worktree_cb),
+                            cancel_rx: Some(cancel_rx_c.clone()),
+                            sync_lock: Some(Arc::clone(&sync_c)),
+                        },
                     )
                     .await;
                     let _ = log_pump.await;
@@ -1911,6 +1963,35 @@ impl SwarmManager {
                                     c.push_log("[swarm] cancelled.".into());
                                 });
                             } else if outcome.final_phase == CookPhase::Passed {
+                                let tamper_res =
+                                    crate::cook::detect_unauthorized_evidence_tampering_for_card(
+                                        &outcome.worktree,
+                                        &outcome.base_sha,
+                                        "HEAD",
+                                        Some((&thread, &card)),
+                                    )
+                                    .await;
+                                let tamper_findings = match tamper_res {
+                                    Ok(f) => f,
+                                    Err(e) => {
+                                        vec![format!("Failed to audit `.evidence/` integrity: {e}")]
+                                    }
+                                };
+                                if !tamper_findings.is_empty() {
+                                    let reason_summary = tamper_findings.join("; ");
+                                    mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                        c.phase = SwarmCardPhase::Failed;
+                                        c.summary =
+                                            format!("Unauthorized .evidence/ tampering: {reason_summary}");
+                                        c.push_log(
+                                            "[swarm] HALT: unauthorized `.evidence/` tampering detected; landing refused:".into(),
+                                        );
+                                        for r in &tamper_findings {
+                                            c.push_log(format!("  - {r}"));
+                                        }
+                                    });
+                                    return;
+                                }
                                 let drift = crate::cook::detect_card_integrity_drift(
                                     &outcome.worktree,
                                     &outcome.base_sha,
@@ -2059,6 +2140,19 @@ impl SwarmManager {
                                         outcome.branch, c.summary
                                     ));
                                 });
+                            } else if outcome.final_phase == CookPhase::Stopped {
+                                mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                    c.phase = SwarmCardPhase::Gap;
+                                    c.summary = if outcome.summary.is_empty() {
+                                        "Stopped before referee completed (step limit reached; branch preserved)".into()
+                                    } else {
+                                        outcome.summary.clone()
+                                    };
+                                    c.push_log(format!(
+                                        "[swarm] stopped before referee completed (branch `{}` preserved): {}",
+                                        outcome.branch, c.summary
+                                    ));
+                                });
                             } else {
                                 mgr_c.update_card(&run_id_c, &thread, &card, |c| {
                                     c.phase = SwarmCardPhase::Gap;
@@ -2076,7 +2170,6 @@ impl SwarmManager {
                         }
                         Err(e) => {
                             let err_raw = format!("{e:#}");
-                            let classified = classify_driver_error(&err_raw);
                             let branch_exists = run_git_raw(
                                 &ws_root_c,
                                 &[
@@ -2088,44 +2181,89 @@ impl SwarmManager {
                             )
                             .await
                             .is_ok_and(|o| o.code == 0);
-                            let mut failed_during_referee = false;
-                            mgr_c.update_card(&run_id_c, &thread, &card, |c| {
-                                failed_during_referee = c.phase == SwarmCardPhase::Refereeing;
-                                c.phase = SwarmCardPhase::Failed;
-                                if !branch_exists {
-                                    c.branch = None;
-                                    c.worktree = None;
+                            if let Some(dse) = e.downcast_ref::<crate::cook::DriverStepError>() {
+                                let classified = classify_driver_error(&err_raw);
+                                mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                    c.phase = SwarmCardPhase::Failed;
+                                    if !branch_exists {
+                                        c.branch = None;
+                                        c.worktree = None;
+                                    }
+                                    c.summary = classified.short_line.clone();
+                                    c.push_log(format!("[swarm] [error] {err_raw}"));
+                                });
+                                if classified.kind.is_provider_wide() {
+                                    mgr_c.record_provider_cooldown(
+                                        dse.driver.as_str(),
+                                        dse.model.as_deref(),
+                                        &classified,
+                                    );
+                                    mgr_c.halt_wave_on_provider_error(
+                                        &run_id_c,
+                                        &classified.short_line,
+                                    );
                                 }
-                                c.summary = classified.short_line.clone();
-                                c.push_log(format!("[swarm] [error] {err_raw}"));
-                            });
-                            if classified.kind.is_provider_wide() {
-                                let (drv_name, drv_model): (&str, Option<&str>) = if let Some(dse) =
-                                    e.downcast_ref::<crate::cook::DriverStepError>()
-                                {
-                                    (dse.driver.as_str(), dse.model.as_deref())
-                                } else if failed_during_referee {
-                                    (&cfg_c.referee_driver, cfg_c.referee_model.as_deref())
-                                } else {
-                                    (&cfg_c.dev_driver, cfg_c.dev_model.as_deref())
-                                };
-                                mgr_c.record_provider_cooldown(drv_name, drv_model, &classified);
-                                mgr_c
-                                    .halt_wave_on_provider_error(&run_id_c, &classified.short_line);
+                            } else {
+                                // Non-driver errors (git/filesystem/tamper/parse failures) must
+                                // NEVER trigger provider cooldowns or halt sibling cards.
+                                let concise: String = err_raw
+                                    .lines()
+                                    .map(str::trim)
+                                    .find(|l| !l.is_empty())
+                                    .unwrap_or("Cook step failed")
+                                    .chars()
+                                    .take(160)
+                                    .collect();
+                                mgr_c.update_card(&run_id_c, &thread, &card, |c| {
+                                    c.phase = SwarmCardPhase::Failed;
+                                    if !branch_exists {
+                                        c.branch = None;
+                                        c.worktree = None;
+                                    }
+                                    c.summary = concise;
+                                    c.push_log(format!("[swarm] [error] {err_raw}"));
+                                });
                             }
                         }
                     }
                 });
-                handles.push(h);
+                handles.push((handle_thread, handle_card, h));
             }
 
-            for h in handles {
-                let _ = h.await;
+            for (thread, card, h) in handles {
+                if let Err(join_err) = h.await {
+                    let panic_msg = format!("Worker task panicked: {join_err}");
+                    mgr.update_card(&run_id_bg, &thread, &card, |c| {
+                        c.phase = SwarmCardPhase::Failed;
+                        c.summary = "Worker task panicked".into();
+                        c.push_log(format!("[swarm] [error] {panic_msg}"));
+                    });
+                }
             }
             let mut guard = mgr.current.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut run) = *guard
                 && run.id == run_id_bg
             {
+                for c in &mut run.cards {
+                    if c.phase.is_active() {
+                        c.phase = if run.cancelled {
+                            SwarmCardPhase::Cancelled
+                        } else {
+                            SwarmCardPhase::Failed
+                        };
+                        if c.summary.is_empty()
+                            || c.summary == "Queued"
+                            || c.summary == "Starting worktree"
+                        {
+                            c.summary = if run.cancelled {
+                                "Cancelled".into()
+                            } else {
+                                "Worker exited unexpectedly".into()
+                            };
+                        }
+                    }
+                    c.close_log_stream_if_done();
+                }
                 run.active = false;
                 run.finished_at = Some(Utc::now());
             }
@@ -2168,8 +2306,8 @@ impl SwarmManager {
                     c.phase
                 );
             }
-            if c.fidelity_running {
-                bail!("Statement-fidelity check is already running for `{thread}/{card}`");
+            if c.fidelity_running || c.op_in_progress {
+                bail!("Another action is already running for `{thread}/{card}`");
             }
             let branch = c
                 .branch
@@ -2179,7 +2317,10 @@ impl SwarmManager {
                 .base_sha
                 .clone()
                 .ok_or_else(|| anyhow!("No base commit recorded for `{thread}/{card}`"))?;
+            c.op_in_progress = true;
             c.fidelity_running = true;
+            c.log_tx
+                .get_or_insert_with(|| broadcast::channel::<String>(512).0);
             c.push_log(format!(
                 "[fidelity] starting blind statement-fidelity check for branch `{branch}`..."
             ));
@@ -2193,26 +2334,7 @@ impl SwarmManager {
             )
         };
 
-        struct RunningReset<'a> {
-            mgr: &'a SwarmManager,
-            run_id: String,
-            thread: String,
-            card: String,
-        }
-        impl Drop for RunningReset<'_> {
-            fn drop(&mut self) {
-                self.mgr
-                    .update_card(&self.run_id, &self.thread, &self.card, |c| {
-                        c.fidelity_running = false;
-                    });
-            }
-        }
-        let _reset_guard = RunningReset {
-            mgr: self,
-            run_id: run_id.to_string(),
-            thread: thread.to_string(),
-            card: card.to_string(),
-        };
+        let _reset_guard = CardOpGuard::new(self, run_id, thread, card, true);
 
         let head_out = run_git_raw(
             ws_root,
@@ -2386,26 +2508,30 @@ impl SwarmManager {
         card: &str,
     ) -> Result<SwarmRunSnapshot> {
         let (branch, worktree, cached_fidelity, prev_phase) = {
-            let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
             let run = guard
-                .as_ref()
+                .as_mut()
                 .ok_or_else(|| anyhow!("No swarm wave found"))?;
             if run.id != run_id {
                 bail!("Swarm wave `{run_id}` not found");
             }
             let c = run
-                .find_card(thread, card)
+                .find_card_mut(thread, card)
                 .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in swarm wave"))?;
             if c.phase.is_active() {
                 bail!("Card `{thread}/{card}` is still running");
             }
-            if c.fidelity_running {
-                bail!("Statement-fidelity check is still running for `{thread}/{card}`");
+            if c.phase == SwarmCardPhase::Landed {
+                bail!("Card `{thread}/{card}` is already landed");
+            }
+            if c.fidelity_running || c.op_in_progress {
+                bail!("Another action is still running for `{thread}/{card}`");
             }
             let branch = c
                 .branch
                 .clone()
                 .ok_or_else(|| anyhow!("No branch remaining to land for `{thread}/{card}`"))?;
+            c.op_in_progress = true;
             (
                 branch,
                 c.worktree.clone(),
@@ -2413,20 +2539,36 @@ impl SwarmManager {
                 c.phase,
             )
         };
+        let op_guard = CardOpGuard::new(self, run_id, thread, card, false);
 
-        // Fixed lock order (`sync_lock` -> `evidence_lock`) prevents deadlocks and closes races
-        // with Workbench evidence writers.
+        // Fixed lock order (`sync_lock` -> `evidence_lock` -> `worktree_lock()`) prevents
+        // deadlocks and closes races with Workbench evidence writers.
         let _sync_guard = sync_lock.lock().await;
         let _ev_guard = evidence_lock.lock().await;
-        let landed_branch_sha = run_git_raw(
-            ws_root,
-            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-        )
-        .await
-        .ok()
-        .filter(|o| o.success())
-        .map(|o| o.stdout.trim().to_string())
-        .filter(|s| !s.is_empty());
+        let branch_ref = format!("refs/heads/{branch}");
+        let mb_out = run_git_raw(ws_root, &["merge-base", "HEAD", &branch_ref]).await?;
+        if mb_out.success() && !mb_out.stdout.trim().is_empty() {
+            let merge_base = mb_out.stdout.trim();
+            let tamper_findings = crate::cook::detect_unauthorized_evidence_tampering_for_card(
+                ws_root,
+                merge_base,
+                &branch_ref,
+                Some((thread, card)),
+            )
+            .await?;
+            if !tamper_findings.is_empty() {
+                bail!(
+                    "Refusing to land branch `{branch}` due to unauthorized `.evidence/` tampering:\n  - {}",
+                    tamper_findings.join("\n  - ")
+                );
+            }
+        }
+        let landed_branch_sha = run_git_raw(ws_root, &["rev-parse", "--verify", &branch_ref])
+            .await
+            .ok()
+            .filter(|o| o.success())
+            .map(|o| o.stdout.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let pre_sh = Workspace::load(ws_root).ok().and_then(|ws| {
             ws.card(thread, card)
@@ -2434,92 +2576,9 @@ impl SwarmManager {
         });
         match land_branch_into_workspace(ws_root, &branch, worktree.as_deref()).await? {
             LandResult::Landed(msg) => {
-                if let Ok(ws_post) = Workspace::load(ws_root)
-                    && let Some(doc_post) = ws_post.card(thread, card)
-                {
-                    let post_sh = compute_card_statement_hash(
-                        doc_post.frontmatter.kind,
-                        &doc_post.statement_section,
-                    );
-                    let matched_fid = cached_fidelity.as_ref().filter(|f| {
-                        landed_branch_sha.as_deref() == Some(f.branch_head_sha.as_str())
-                            && f.to_statement_hash == post_sh
-                    });
-                    if pre_sh.is_some() && pre_sh.as_deref() != Some(post_sh.as_str()) {
-                        let landed_sha = run_git_raw(ws_root, &["rev-parse", "HEAD"])
-                            .await
-                            .ok()
-                            .filter(|o| o.success())
-                            .map(|o| o.stdout.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        let fid_for_accept = matched_fid
-                            .filter(|f| Some(f.from_statement_hash.as_str()) == pre_sh.as_deref())
-                            .map(|f| f.verdict.clone());
-                        ws_post.update_evidence_strict(thread, card, |ev| {
-                            ev.append_statement_history(StatementHistoryEntry {
-                                from_statement_hash: pre_sh,
-                                to_statement_hash: post_sh,
-                                recorded_at: Utc::now(),
-                                action: StatementAction::AcceptedRevision,
-                                reason: Some(format!(
-                                    "Swarm branch `{branch}` landed after review"
-                                )),
-                                fidelity: fid_for_accept,
-                                git_sha: landed_sha,
-                            });
-                            Ok(())
-                        })?;
-                        let ev_rel = format!(".evidence/{thread}/{card}.json");
-                        let _ = run_git_raw(ws_root, &["add", "--", &ev_rel]).await;
-                        let commit_msg =
-                            format!("Record accepted statement revision for {thread}/{card}");
-                        let commit_out =
-                            run_git_raw(ws_root, &["commit", "-m", &commit_msg]).await?;
-                        if !commit_out.success() {
-                            bail!(
-                                "failed to commit accepted statement revision for `{thread}/{card}`: {}",
-                                commit_out.stderr.trim()
-                            );
-                        }
-                    } else if let Some(fid) = matched_fid {
-                        // Convention-only or Definition-dep ReviewRequired drift: preserve the
-                        // blind fidelity check record in `.evidence/` even though statement text
-                        // stayed identical (`pre_sh == post_sh`).
-                        let landed_sha = run_git_raw(ws_root, &["rev-parse", "HEAD"])
-                            .await
-                            .ok()
-                            .filter(|o| o.success())
-                            .map(|o| o.stdout.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                        ws_post.update_evidence_strict(thread, card, |ev| {
-                            ev.append_statement_history(StatementHistoryEntry {
-                                from_statement_hash: Some(fid.from_statement_hash.clone()),
-                                to_statement_hash: post_sh,
-                                recorded_at: Utc::now(),
-                                action: StatementAction::FidelityCheck,
-                                reason: Some(format!(
-                                    "[swarm branch `{branch}` via {}] {}",
-                                    fid.driver, fid.summary
-                                )),
-                                fidelity: Some(fid.verdict.clone()),
-                                git_sha: landed_sha,
-                            });
-                            Ok(())
-                        })?;
-                        let ev_rel = format!(".evidence/{thread}/{card}.json");
-                        let _ = run_git_raw(ws_root, &["add", "--", &ev_rel]).await;
-                        let commit_msg =
-                            format!("Record statement fidelity check for {thread}/{card}");
-                        let commit_out =
-                            run_git_raw(ws_root, &["commit", "-m", &commit_msg]).await?;
-                        if !commit_out.success() {
-                            bail!(
-                                "failed to commit statement fidelity check for `{thread}/{card}`: {}",
-                                commit_out.stderr.trim()
-                            );
-                        }
-                    }
-                }
+                // Transition to `Landed` immediately once the branch is merged onto HEAD so a
+                // failure in the secondary statement-history commit can never leave `ReviewRequired`
+                // with `can_land = true` pointing at an already-deleted branch.
                 let post_open_up = Workspace::load(ws_root).ok().map(|w| {
                     let ev = evaluate_workspace(&w);
                     compute_open_upstream_deps(&w, &ev, thread, card)
@@ -2547,6 +2606,76 @@ impl SwarmManager {
                     };
                     c.push_log(format!("[swarm] landed: {}", c.summary));
                 });
+
+                if let Ok(ws_post) = Workspace::load(ws_root)
+                    && let Some(doc_post) = ws_post.card(thread, card)
+                {
+                    let post_sh = compute_card_statement_hash(
+                        doc_post.frontmatter.kind,
+                        &doc_post.statement_section,
+                    );
+                    let matched_fid = cached_fidelity.as_ref().filter(|f| {
+                        landed_branch_sha.as_deref() == Some(f.branch_head_sha.as_str())
+                            && f.to_statement_hash == post_sh
+                    });
+                    let history_spec = if pre_sh.is_some()
+                        && pre_sh.as_deref() != Some(post_sh.as_str())
+                    {
+                        let fid_for_accept = matched_fid
+                            .filter(|f| Some(f.from_statement_hash.as_str()) == pre_sh.as_deref())
+                            .map(|f| f.verdict.clone());
+                        Some((
+                            pre_sh,
+                            post_sh,
+                            StatementAction::AcceptedRevision,
+                            format!("Swarm branch `{branch}` landed after review"),
+                            fid_for_accept,
+                            format!("Record accepted statement revision for {thread}/{card}"),
+                        ))
+                    } else {
+                        matched_fid.map(|fid| {
+                            // Convention-only or Definition-dep ReviewRequired drift: preserve the
+                            // blind fidelity check record in `.evidence/` even though statement text
+                            // stayed identical (`pre_sh == post_sh`).
+                            (
+                                Some(fid.from_statement_hash.clone()),
+                                post_sh,
+                                StatementAction::FidelityCheck,
+                                format!(
+                                    "[swarm branch `{branch}` via {}] {}",
+                                    fid.driver, fid.summary
+                                ),
+                                Some(fid.verdict.clone()),
+                                format!("Record statement fidelity check for {thread}/{card}"),
+                            )
+                        })
+                    };
+                    if let Some((from_sh, to_sh, action, reason, fidelity, commit_msg)) =
+                        history_spec
+                        && let Err(e) = commit_statement_history_entry(
+                            &ws_post,
+                            ws_root,
+                            thread,
+                            card,
+                            from_sh,
+                            to_sh,
+                            action,
+                            reason,
+                            fidelity,
+                            &commit_msg,
+                        )
+                        .await
+                    {
+                        self.update_card(run_id, thread, card, |c| {
+                            c.push_log(format!(
+                                "[swarm] [warn] branch landed on main, but recording statement history failed: {e}"
+                            ));
+                        });
+                        bail!(
+                            "branch `{branch}` landed on main, but recording statement history failed: {e}"
+                        );
+                    }
+                }
             }
             LandResult::Conflict(reason) => {
                 self.update_card(run_id, thread, card, |c| {
@@ -2557,6 +2686,7 @@ impl SwarmManager {
                 bail!("{reason}");
             }
         }
+        drop(op_guard);
         self.snapshot()
             .ok_or_else(|| anyhow!("Swarm wave disappeared"))
     }
@@ -2570,27 +2700,32 @@ impl SwarmManager {
         card: &str,
     ) -> Result<SwarmRunSnapshot> {
         let (branch, worktree) = {
-            let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
             let run = guard
-                .as_ref()
+                .as_mut()
                 .ok_or_else(|| anyhow!("No swarm wave found"))?;
             if run.id != run_id {
                 bail!("Swarm wave `{run_id}` not found");
             }
             let c = run
-                .find_card(thread, card)
+                .find_card_mut(thread, card)
                 .ok_or_else(|| anyhow!("Card `{thread}/{card}` not in swarm wave"))?;
             if c.phase.is_active() {
                 bail!("Card `{thread}/{card}` is still running");
             }
-            if c.fidelity_running {
-                bail!("Statement-fidelity check is still running for `{thread}/{card}`");
+            if c.phase == SwarmCardPhase::Landed {
+                bail!("Card `{thread}/{card}` is already landed and cannot be discarded");
             }
+            if c.fidelity_running || c.op_in_progress {
+                bail!("Another action is still running for `{thread}/{card}`");
+            }
+            c.op_in_progress = true;
             (c.branch.clone(), c.worktree.clone())
         };
+        let op_guard = CardOpGuard::new(self, run_id, thread, card, false);
 
         let _guard = sync_lock.lock().await;
-        cleanup_worktree_and_branch(ws_root, branch.as_deref(), worktree.as_deref()).await;
+        cleanup_worktree_and_branch(ws_root, branch.as_deref(), worktree.as_deref()).await?;
 
         self.update_card(run_id, thread, card, |c| {
             c.branch = None;
@@ -2598,6 +2733,7 @@ impl SwarmManager {
             c.summary = "Branch discarded".into();
             c.push_log("[swarm] worktree and branch discarded.".into());
         });
+        drop(op_guard);
         self.snapshot()
             .ok_or_else(|| anyhow!("Swarm wave disappeared"))
     }
@@ -2615,8 +2751,93 @@ impl SwarmManager {
             && let Some(c) = run.find_card_mut(thread, card)
         {
             f(c);
+            c.close_log_stream_if_done();
         }
     }
+}
+
+struct CardOpGuard<'a> {
+    mgr: &'a SwarmManager,
+    run_id: String,
+    thread: String,
+    card: String,
+    clear_fidelity: bool,
+}
+
+impl<'a> CardOpGuard<'a> {
+    fn new(
+        mgr: &'a SwarmManager,
+        run_id: &str,
+        thread: &str,
+        card: &str,
+        clear_fidelity: bool,
+    ) -> Self {
+        Self {
+            mgr,
+            run_id: run_id.to_string(),
+            thread: thread.to_string(),
+            card: card.to_string(),
+            clear_fidelity,
+        }
+    }
+}
+
+impl Drop for CardOpGuard<'_> {
+    fn drop(&mut self) {
+        self.mgr
+            .update_card(&self.run_id, &self.thread, &self.card, |c| {
+                c.op_in_progress = false;
+                if self.clear_fidelity {
+                    c.fidelity_running = false;
+                }
+            });
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring duplicated statement-history evidence commit"
+)]
+async fn commit_statement_history_entry(
+    ws_post: &Workspace,
+    ws_root: &Path,
+    thread: &str,
+    card: &str,
+    from_statement_hash: Option<String>,
+    to_statement_hash: String,
+    action: StatementAction,
+    reason: String,
+    fidelity: Option<String>,
+    commit_msg: &str,
+) -> Result<()> {
+    let landed_sha = run_git_raw(ws_root, &["rev-parse", "HEAD"])
+        .await
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty());
+    ws_post.update_evidence_strict(thread, card, |ev| {
+        ev.append_statement_history(StatementHistoryEntry {
+            from_statement_hash,
+            to_statement_hash,
+            recorded_at: Utc::now(),
+            action,
+            reason: Some(reason),
+            fidelity,
+            git_sha: landed_sha,
+        });
+        Ok(())
+    })?;
+    let ev_rel = format!(".evidence/{thread}/{card}.json");
+    let add_out = run_git_raw(ws_root, &["add", "--", &ev_rel]).await?;
+    if !add_out.success() {
+        bail!("failed to stage `{ev_rel}`: {}", add_out.stderr.trim());
+    }
+    let commit_out = run_git_raw(ws_root, &["commit", "-m", commit_msg]).await?;
+    if !commit_out.success() {
+        bail!("{}", commit_out.stderr.trim());
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -2652,14 +2873,29 @@ async fn run_git_raw(dir: &Path, args: &[&str]) -> Result<GitOut> {
     })
 }
 
-async fn git_show_ref_path(dir: &Path, rev: &str, rel: &str) -> Option<String> {
-    let spec = format!("{rev}:{rel}");
-    let out = run_git_raw(dir, &["show", &spec]).await.ok()?;
-    if out.success() {
-        Some(out.stdout)
-    } else {
-        None
+async fn list_worktrees(ws_root: &Path) -> Result<Vec<(PathBuf, Option<String>)>> {
+    let out = run_git_raw(ws_root, &["worktree", "list", "--porcelain"]).await?;
+    if !out.success() {
+        bail!("git worktree list failed: {}", out.stderr.trim());
     }
+    let mut entries: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_branch: Option<String> = None;
+    for line in out.stdout.lines() {
+        if line.trim().is_empty() {
+            if let Some(p) = cur_path.take() {
+                entries.push((p, cur_branch.take()));
+            }
+        } else if let Some(rest) = line.strip_prefix("worktree ") {
+            cur_path = Some(PathBuf::from(rest.trim()));
+        } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
+            cur_branch = Some(rest.trim().to_string());
+        }
+    }
+    if let Some(p) = cur_path.take() {
+        entries.push((p, cur_branch.take()));
+    }
+    Ok(entries)
 }
 
 /// Returns true iff `candidate` resolves strictly inside `ws_root/.autocrank-worktrees/`
@@ -2679,15 +2915,33 @@ async fn cleanup_worktree_and_branch(
     ws_root: &Path,
     branch: Option<&str>,
     worktree: Option<&Path>,
-) {
-    if let Some(wt) = worktree
-        && is_strictly_inside_autocrank_worktrees(ws_root, wt)
+) -> Result<()> {
+    let _wt_guard = worktree_lock().lock().await;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(wt) = worktree {
+        candidates.push(wt.to_path_buf());
+    }
+    if let Some(br) = branch
+        && !br.trim().is_empty()
+        && !br.starts_with('-')
+        && let Ok(wts) = list_worktrees(ws_root).await
     {
-        if let Some(wt_str) = wt.to_str() {
-            let _ = run_git_raw(ws_root, &["worktree", "remove", "--force", "--", wt_str]).await;
+        for (wt_path, wt_br) in wts {
+            if wt_br.as_deref() == Some(br) && !candidates.contains(&wt_path) {
+                candidates.push(wt_path);
+            }
         }
-        if wt.exists() && is_strictly_inside_autocrank_worktrees(ws_root, wt) {
-            let _ = tokio::fs::remove_dir_all(wt).await;
+    }
+
+    for wt in &candidates {
+        if is_strictly_inside_autocrank_worktrees(ws_root, wt) {
+            if let Some(wt_str) = wt.to_str() {
+                let _ =
+                    run_git_raw(ws_root, &["worktree", "remove", "--force", "--", wt_str]).await;
+            }
+            if wt.exists() && is_strictly_inside_autocrank_worktrees(ws_root, wt) {
+                let _ = tokio::fs::remove_dir_all(wt).await;
+            }
         }
     }
     let _ = run_git_raw(ws_root, &["worktree", "prune"]).await;
@@ -2695,41 +2949,37 @@ async fn cleanup_worktree_and_branch(
         && !br.trim().is_empty()
         && !br.starts_with('-')
     {
-        let _ = run_git_raw(ws_root, &["branch", "-D", "--", br]).await;
+        let del = run_git_raw(ws_root, &["branch", "-D", "--", br]).await?;
+        if !del.success() {
+            let still_exists = run_git_raw(
+                ws_root,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{br}"),
+                ],
+            )
+            .await
+            .is_ok_and(|o| o.success());
+            if still_exists {
+                bail!("failed to delete branch `{br}`: {}", del.stderr.trim());
+            }
+        }
     }
+    Ok(())
 }
 
 /// Remove orphaned `.autocrank-worktrees/swarm-*` worktrees (and their `swarm/*` branches)
 /// ONLY when they have zero commits ahead of `HEAD` and a completely clean working tree.
 pub async fn prune_untouched_swarm_worktrees(ws_root: &Path) -> usize {
-    let Ok(out) = run_git_raw(ws_root, &["worktree", "list", "--porcelain"]).await else {
+    let Ok(entries) = list_worktrees(ws_root).await else {
         return 0;
     };
-    if out.code != 0 {
-        return 0;
-    }
-    let wt_prefix = ws_root.join(".autocrank-worktrees");
-    let mut entries: Vec<(PathBuf, Option<String>)> = Vec::new();
-    let mut cur_path: Option<PathBuf> = None;
-    let mut cur_branch: Option<String> = None;
-    for line in out.stdout.lines() {
-        if line.trim().is_empty() {
-            if let Some(p) = cur_path.take() {
-                entries.push((p, cur_branch.take()));
-            }
-        } else if let Some(rest) = line.strip_prefix("worktree ") {
-            cur_path = Some(PathBuf::from(rest.trim()));
-        } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
-            cur_branch = Some(rest.trim().to_string());
-        }
-    }
-    if let Some(p) = cur_path.take() {
-        entries.push((p, cur_branch.take()));
-    }
 
     let mut pruned = 0usize;
     for (wt_path, branch_opt) in entries {
-        if !wt_path.starts_with(&wt_prefix) {
+        if !is_strictly_inside_autocrank_worktrees(ws_root, &wt_path) {
             continue;
         }
         let Some(branch) = branch_opt.filter(|b| b.starts_with("swarm/")) else {
@@ -2753,8 +3003,12 @@ pub async fn prune_untouched_swarm_worktrees(ws_root: &Path) -> usize {
         if !clean {
             continue;
         }
-        cleanup_worktree_and_branch(ws_root, Some(&branch), Some(&wt_path)).await;
-        pruned += 1;
+        if cleanup_worktree_and_branch(ws_root, Some(&branch), Some(&wt_path))
+            .await
+            .is_ok()
+        {
+            pruned += 1;
+        }
     }
     pruned
 }
@@ -2775,10 +3029,107 @@ pub async fn land_branch_into_workspace(
     land_branch_into_workspace_with_options(ws_root, branch, worktree, false).await
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy monolith; split incrementally"
-)]
+async fn check_linked_worktree_before_cleanup(
+    worktree: Option<&Path>,
+    ahead_is_zero: bool,
+) -> Result<Option<String>> {
+    let Some(wt_dir) = worktree else {
+        return Ok(None);
+    };
+    if !wt_dir.is_dir() {
+        return Ok(None);
+    }
+    if ahead_is_zero {
+        let st = run_git_raw(wt_dir, &["status", "--porcelain", "-uall", "-z"]).await?;
+        if !st.success() {
+            return Ok(Some(format!(
+                "Failed to inspect linked worktree status before cleanup: {}",
+                st.stderr.trim()
+            )));
+        }
+        if !st.stdout.is_empty() {
+            return Ok(Some(
+                "Linked worktree has uncommitted changes with zero commits ahead of HEAD; inspect or discard manually.".into(),
+            ));
+        }
+        return Ok(None);
+    }
+
+    // For `ahead > 0`, refuse to discard any uncommitted tracked/staged edits OR untracked
+    // workspace/evidence files, while still tolerating intentional root scratch helpers (e.g.
+    // `rewrite.py`) left unstaged by `stage_and_commit_worker_changes`.
+    let tracked_st = run_git_raw(
+        wt_dir,
+        &["status", "--porcelain", "--untracked-files=no", "-z"],
+    )
+    .await?;
+    if !tracked_st.success() {
+        return Ok(Some(format!(
+            "Failed to inspect linked worktree status before landing: {}",
+            tracked_st.stderr.trim()
+        )));
+    }
+    if !tracked_st.stdout.is_empty() {
+        return Ok(Some(
+            "Linked worktree has uncommitted tracked/staged changes; inspect or commit before landing."
+                .into(),
+        ));
+    }
+
+    let all_st = run_git_raw(wt_dir, &["status", "--porcelain", "-uall", "-z"]).await?;
+    if !all_st.success() {
+        return Ok(Some(format!(
+            "Failed to inspect linked worktree untracked files before landing: {}",
+            all_st.stderr.trim()
+        )));
+    }
+    let mut dirty_ws_untracked: Vec<String> = Vec::new();
+    let entries: Vec<&str> = all_st
+        .stdout
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut i = 0usize;
+    while i < entries.len() {
+        let entry = entries[i];
+        i += 1;
+        if entry.len() < 4 {
+            continue;
+        }
+        let xy = &entry[..2];
+        let path = &entry[3..];
+        if (xy.starts_with('R') || xy.starts_with('C') || xy.ends_with('R') || xy.ends_with('C'))
+            && i < entries.len()
+        {
+            i += 1;
+        }
+        if xy == "??" {
+            let norm = norm_rel_path(path);
+            let is_ws_path = norm.starts_with(".evidence/")
+                || norm.starts_with("threads/")
+                || norm.starts_with("library/")
+                || matches!(
+                    norm.as_str(),
+                    "project.toml"
+                        | "conventions.toml"
+                        | "lakefile.toml"
+                        | "lakefile.lean"
+                        | "lean-toolchain"
+                );
+            if is_ws_path {
+                dirty_ws_untracked.push(norm);
+            }
+        }
+    }
+    if !dirty_ws_untracked.is_empty() {
+        return Ok(Some(format!(
+            "Linked worktree has uncommitted workspace/evidence file(s) ({}); inspect before landing.",
+            summarize_paths(&dirty_ws_untracked, 3)
+        )));
+    }
+    Ok(None)
+}
+
 pub async fn land_branch_into_workspace_with_options(
     ws_root: &Path,
     branch: &str,
@@ -2814,8 +3165,17 @@ pub async fn land_branch_into_workspace_with_options(
     )
     .await?;
     if ahead.success() && ahead.stdout.trim() == "0" {
-        cleanup_worktree_and_branch(ws_root, delete_branch_opt, worktree).await;
-        return Ok(LandResult::Landed("Already up to date".into()));
+        if let Some(reason) = check_linked_worktree_before_cleanup(worktree, true).await? {
+            return Ok(LandResult::Conflict(reason));
+        }
+        let mut msg = "Already up to date".to_string();
+        if let Err(e) = cleanup_worktree_and_branch(ws_root, delete_branch_opt, worktree).await {
+            msg = format!("{msg} (cleanup warning: {e})");
+        }
+        return Ok(LandResult::Landed(msg));
+    }
+    if let Some(reason) = check_linked_worktree_before_cleanup(worktree, false).await? {
+        return Ok(LandResult::Conflict(reason));
     }
 
     let mb_out = run_git_raw(ws_root, &["merge-base", "HEAD", &branch_ref]).await?;
@@ -2828,20 +3188,23 @@ pub async fn land_branch_into_workspace_with_options(
 
     let ours_changed: BTreeSet<String> = run_git_raw(
         ws_root,
-        &["diff", "--name-only", &format!("{merge_base}..HEAD")],
+        &["diff", "--name-only", "-z", &format!("{merge_base}..HEAD")],
     )
     .await?
     .stdout
-    .lines()
-    .map(str::trim)
+    .split('\0')
     .filter(|s| !s.is_empty())
     .map(String::from)
     .collect();
     if ours_changed.is_empty() {
         let ff = run_git_raw(ws_root, &["merge", "--ff-only", &branch_ref]).await?;
         if ff.success() {
-            cleanup_worktree_and_branch(ws_root, delete_branch_opt, worktree).await;
-            return Ok(LandResult::Landed("Merged cleanly".into()));
+            let mut msg = "Merged cleanly".to_string();
+            if let Err(e) = cleanup_worktree_and_branch(ws_root, delete_branch_opt, worktree).await
+            {
+                msg = format!("{msg} (cleanup warning: {e})");
+            }
+            return Ok(LandResult::Landed(msg));
         }
     }
 
@@ -2850,13 +3213,13 @@ pub async fn land_branch_into_workspace_with_options(
         &[
             "diff",
             "--name-only",
+            "-z",
             &format!("{merge_base}..{branch_ref}"),
         ],
     )
     .await?
     .stdout
-    .lines()
-    .map(str::trim)
+    .split('\0')
     .filter(|s| !s.is_empty())
     .map(String::from)
     .collect();
@@ -2867,312 +3230,149 @@ pub async fn land_branch_into_workspace_with_options(
 
     // Run 3-way merge without committing yet so structured registries and `.evidence/` JSON files
     // always go through semantic 3-way merging whenever modified on BOTH sides (even if Git's
-    // text merger exited 0 on disjoint hunks).
+    // text merger exited 0 on disjoint hunks). Wrap the entire post-merge body so ANY conflict or
+    // `?` error runs `git merge --abort` once in one place.
     let merge = run_git_raw(ws_root, &["merge", "--no-commit", "--no-ff", &branch_ref]).await?;
-    let unmerged_out = run_git_raw(ws_root, &["diff", "--name-only", "--diff-filter=U"]).await?;
-    let unmerged: Vec<String> = unmerged_out
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
+    let merge_res: Result<LandResult> = async {
+        let unmerged_out =
+            run_git_raw(ws_root, &["diff", "--name-only", "--diff-filter=U", "-z"]).await?;
+        let unmerged: Vec<String> = unmerged_out
+            .stdout
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
 
-    if !merge.success() && unmerged.is_empty() {
-        let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-        let msg = if merge.stderr.trim().is_empty() {
-            merge.stdout.trim().to_string()
-        } else {
-            merge.stderr.trim().to_string()
-        };
-        return Ok(LandResult::Conflict(format!("Merge failed: {msg}")));
-    }
-
-    let mut structured_candidates: BTreeSet<String> = unmerged.iter().cloned().collect();
-    for rel in &both_changed {
-        if classify_structured_path(rel).is_some() {
-            structured_candidates.insert(rel.clone());
+        if !merge.success() && unmerged.is_empty() {
+            let msg = if merge.stderr.trim().is_empty() {
+                merge.stdout.trim().to_string()
+            } else {
+                merge.stderr.trim().to_string()
+            };
+            return Ok(LandResult::Conflict(format!("Merge failed: {msg}")));
         }
-    }
 
-    let mut toml_paths = Vec::new();
-    let mut ev_paths = Vec::new();
-    let mut ex_ev_paths = Vec::new();
-    let mut non_structured = Vec::new();
-    for rel in &unmerged {
-        if classify_structured_path(rel).is_none() {
-            non_structured.push(rel.clone());
+        let mut structured_candidates: BTreeSet<String> = unmerged.iter().cloned().collect();
+        for rel in &both_changed {
+            if classify_structured_path(rel).is_some() {
+                structured_candidates.insert(rel.clone());
+            }
         }
-    }
-    for rel in &structured_candidates {
-        match classify_structured_path(rel) {
-            Some(
-                kind @ (StructuredFileKind::ConventionsToml
+
+        let mut toml_paths = Vec::new();
+        let mut deferred_evidence = Vec::new();
+        let mut non_structured = Vec::new();
+        for rel in &unmerged {
+            if classify_structured_path(rel).is_none() {
+                non_structured.push(rel.clone());
+            }
+        }
+        for rel in &structured_candidates {
+            let Some(kind) = classify_structured_path(rel) else {
+                continue;
+            };
+            match kind {
+                StructuredFileKind::ConventionsToml
                 | StructuredFileKind::SourcesToml
-                | StructuredFileKind::RoutesToml),
-            ) => toml_paths.push((rel.clone(), kind)),
-            Some(StructuredFileKind::CardEvidenceJson) => ev_paths.push(rel.clone()),
-            Some(StructuredFileKind::ExcerptReceiptJson) => ex_ev_paths.push(rel.clone()),
-            _ => {}
+                | StructuredFileKind::RoutesToml => toml_paths.push((rel.clone(), kind)),
+                StructuredFileKind::CardEvidenceJson
+                | StructuredFileKind::ManuscriptReceiptJson
+                | StructuredFileKind::ExcerptReceiptJson => {
+                    deferred_evidence.push((rel.clone(), kind));
+                }
+            }
         }
-    }
 
-    if !non_structured.is_empty() {
-        let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-        return Ok(LandResult::Conflict(format!(
-            "Merge conflict in {}",
-            non_structured.join(", ")
-        )));
-    }
+        if !non_structured.is_empty() {
+            return Ok(LandResult::Conflict(format!(
+                "Merge conflict in {}",
+                non_structured.join(", ")
+            )));
+        }
 
-    let mut auto_resolved = Vec::new();
+        let mut auto_resolved = Vec::new();
+        let mut conflicts = Vec::new();
 
-    // Resolve TOML registry files first so post-merge Merkle hashes include merged conventions
-    for (rel, kind) in &toml_paths {
-        let Some(table_key) = kind.toml_table_key() else {
-            let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-            return Ok(LandResult::Conflict(format!("Conflict in {rel}")));
-        };
-        let base = git_show_ref_path(ws_root, &merge_base, rel).await;
-        let ours = git_show_ref_path(ws_root, "HEAD", rel).await;
-        let theirs = git_show_ref_path(ws_root, &branch_ref, rel).await;
-        match merge_toml_table_3way(
-            base.as_deref(),
-            ours.as_deref(),
-            theirs.as_deref(),
-            table_key,
-        ) {
-            Ok(MergeOutcome::Clean(merged)) => {
-                let abs = ws_root.join(rel);
-                if let Some(parent) = abs.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                tokio::fs::write(&abs, merged).await?;
-                let add = run_git_raw(ws_root, &["add", rel]).await?;
-                if !add.success() {
-                    let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-                    return Ok(LandResult::Conflict(format!("Failed to stage {rel}")));
-                }
-                auto_resolved.push(rel.clone());
-            }
-            Ok(MergeOutcome::Deleted) => {
-                let _ = run_git_raw(ws_root, &["rm", "-f", rel]).await;
-                auto_resolved.push(rel.clone());
-            }
-            Ok(MergeOutcome::Conflict { reasons }) => {
-                let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
+        // Resolve TOML registry files first so post-merge Merkle hashes include merged conventions.
+        for (rel, kind) in &toml_paths {
+            crate::sync::resolve_structured_toml_path(
+                ws_root,
+                &merge_base,
+                &branch_ref,
+                rel,
+                *kind,
+                &mut auto_resolved,
+                &mut conflicts,
+            )
+            .await?;
+            if let Some(c) = conflicts.first() {
                 return Ok(LandResult::Conflict(format!(
-                    "Conflict in {rel}: {}",
-                    reasons.join("; ")
+                    "Conflict in {}: {}",
+                    c.path, c.reason
                 )));
             }
-            Err(e) => {
-                let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-                return Ok(LandResult::Conflict(format!("Failed to merge {rel}: {e}")));
-            }
         }
-    }
 
-    // Resolve card and excerpt evidence JSON files using post-merge workspace Merkle hashes
-    if !ev_paths.is_empty() || !ex_ev_paths.is_empty() {
-        let ws_post = Workspace::load(ws_root).ok();
-        let eval_post = ws_post.as_ref().map(evaluate_workspace);
-        fn parse_opt_stage<T: serde::de::DeserializeOwned>(
-            raw: Option<String>,
-            stage: &str,
-            rel: &str,
-        ) -> std::result::Result<Option<T>, String> {
-            match raw {
-                None => Ok(None),
-                Some(s) => serde_json::from_str::<T>(&s)
-                    .map(Some)
-                    .map_err(|e| format!("unparseable {stage} JSON in `{rel}`: {e}")),
-            }
+        // Resolve card, manuscript, and excerpt evidence JSON files using post-merge workspace hashes.
+        crate::sync::resolve_deferred_evidence(
+            ws_root,
+            &merge_base,
+            &branch_ref,
+            &deferred_evidence,
+            &mut auto_resolved,
+            &mut conflicts,
+        )
+        .await?;
+        if let Some(c) = conflicts.first() {
+            return Ok(LandResult::Conflict(format!(
+                "Conflict in {}: {}",
+                c.path, c.reason
+            )));
         }
-        for rel in &ev_paths {
-            let (base, ours, theirs) = match (
-                parse_opt_stage::<EvidenceFile>(
-                    git_show_ref_path(ws_root, &merge_base, rel).await,
-                    "base",
-                    rel,
-                ),
-                parse_opt_stage::<EvidenceFile>(
-                    git_show_ref_path(ws_root, "HEAD", rel).await,
-                    "ours",
-                    rel,
-                ),
-                parse_opt_stage::<EvidenceFile>(
-                    git_show_ref_path(ws_root, &branch_ref, rel).await,
-                    "theirs",
-                    rel,
-                ),
-            ) {
-                (Ok(b), Ok(o), Ok(t)) => (b, o, t),
-                (rb, ro, rt) => {
-                    let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                    let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-                    return Ok(LandResult::Conflict(format!(
-                        "Evidence parse error in {rel}: {}",
-                        reasons.join("; ")
-                    )));
-                }
-            };
-            let mut cur_hash: Option<String> = None;
-            let mut cur_legacy: Option<String> = None;
-            let mut cur_check_hashes: BTreeMap<String, String> = BTreeMap::new();
-            let mut cur_card_kind: Option<crate::model::CardKind> = None;
-            if let Some(rest) = rel.strip_prefix(".evidence/")
-                && let Some((th, fname)) = rest.split_once('/')
-                && let Some(cid) = fname.strip_suffix(".json")
-                && let (Some(ws_p), Some(ev_p)) = (&ws_post, &eval_post)
-                && let Some(st) = ev_p.card(th, cid)
-            {
-                cur_hash = Some(st.merkle_hash.clone());
-                cur_legacy = st.legacy_merkle_hash.clone();
-                if let (Some(td), Some(doc)) = (ws_p.threads.get(th), ws_p.card(th, cid)) {
-                    cur_check_hashes = current_check_file_hashes(td, doc);
-                    cur_card_kind = Some(doc.frontmatter.kind);
-                }
-            }
-            match merge_evidence_3way(
-                base.as_ref(),
-                ours.as_ref(),
-                theirs.as_ref(),
-                cur_hash.as_deref(),
-                cur_legacy.as_deref(),
-                &cur_check_hashes,
-                cur_card_kind,
-            ) {
-                MergeOutcome::Clean(merged) => {
-                    let abs = ws_root.join(rel);
-                    if let Some(parent) = abs.parent() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
-                    let txt = serde_json::to_string_pretty(&merged)? + "\n";
-                    tokio::fs::write(&abs, txt).await?;
-                    let add = run_git_raw(ws_root, &["add", rel]).await?;
-                    if !add.success() {
-                        let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-                        return Ok(LandResult::Conflict(format!("Failed to stage {rel}")));
-                    }
-                    auto_resolved.push(rel.clone());
-                }
-                MergeOutcome::Deleted => {
-                    let _ = run_git_raw(ws_root, &["rm", "-f", rel]).await;
-                    auto_resolved.push(rel.clone());
-                }
-                MergeOutcome::Conflict { reasons } => {
-                    let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-                    return Ok(LandResult::Conflict(format!(
-                        "Evidence conflict in {rel}: {}",
-                        reasons.join("; ")
-                    )));
-                }
-            }
-        }
-        for rel in &ex_ev_paths {
-            let (base, ours, theirs) = match (
-                parse_opt_stage::<ExcerptVerifyReceipt>(
-                    git_show_ref_path(ws_root, &merge_base, rel).await,
-                    "base",
-                    rel,
-                ),
-                parse_opt_stage::<ExcerptVerifyReceipt>(
-                    git_show_ref_path(ws_root, "HEAD", rel).await,
-                    "ours",
-                    rel,
-                ),
-                parse_opt_stage::<ExcerptVerifyReceipt>(
-                    git_show_ref_path(ws_root, &branch_ref, rel).await,
-                    "theirs",
-                    rel,
-                ),
-            ) {
-                (Ok(b), Ok(o), Ok(t)) => (b, o, t),
-                (rb, ro, rt) => {
-                    let reasons: Vec<String> = [rb.err(), ro.err(), rt.err()]
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                    let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-                    return Ok(LandResult::Conflict(format!(
-                        "Excerpt receipt parse error in {rel}: {}",
-                        reasons.join("; ")
-                    )));
-                }
-            };
-            let cur_body_hash = rel
-                .strip_prefix(".evidence/_excerpts/")
-                .and_then(|rest| rest.split_once('/'))
-                .and_then(|(sid, fname)| {
-                    let slug = fname.strip_suffix(".json")?;
-                    let ex = ws_post.as_ref()?.library.excerpts.get(sid)?.get(slug)?;
-                    Some(excerpt_body_hash(&ex.verbatim_body))
-                });
-            match merge_excerpt_receipt_3way(
-                base.as_ref(),
-                ours.as_ref(),
-                theirs.as_ref(),
-                cur_body_hash.as_deref(),
-            ) {
-                MergeOutcome::Clean(merged) => {
-                    let abs = ws_root.join(rel);
-                    if let Some(parent) = abs.parent() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
-                    let txt = serde_json::to_string_pretty(&merged)? + "\n";
-                    tokio::fs::write(&abs, txt).await?;
-                    let add = run_git_raw(ws_root, &["add", rel]).await?;
-                    if !add.success() {
-                        let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-                        return Ok(LandResult::Conflict(format!("Failed to stage {rel}")));
-                    }
-                    auto_resolved.push(rel.clone());
-                }
-                MergeOutcome::Deleted => {
-                    let _ = run_git_raw(ws_root, &["rm", "-f", rel]).await;
-                    auto_resolved.push(rel.clone());
-                }
-                MergeOutcome::Conflict { reasons } => {
-                    let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-                    return Ok(LandResult::Conflict(format!(
-                        "Excerpt receipt conflict in {rel}: {}",
-                        reasons.join("; ")
-                    )));
-                }
-            }
-        }
-    }
 
-    let commit = run_git_raw(ws_root, &["commit", "--no-edit"]).await?;
-    if !commit.success() {
-        let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
-        return Ok(LandResult::Conflict(format!(
-            "Merge commit failed: {}",
-            commit.stderr.trim()
-        )));
-    }
+        let commit = run_git_raw(ws_root, &["commit", "--no-edit"]).await?;
+        if !commit.success() {
+            return Ok(LandResult::Conflict(format!(
+                "Merge commit failed: {}",
+                commit.stderr.trim()
+            )));
+        }
 
-    cleanup_worktree_and_branch(ws_root, delete_branch_opt, worktree).await;
-    if auto_resolved.is_empty() {
-        Ok(LandResult::Landed("Merged cleanly".into()))
-    } else {
-        Ok(LandResult::Landed(format!(
-            "Merged cleanly (auto-merged {})",
-            auto_resolved.join(", ")
-        )))
+        if auto_resolved.is_empty() {
+            Ok(LandResult::Landed("Merged cleanly".into()))
+        } else {
+            Ok(LandResult::Landed(format!(
+                "Merged cleanly (auto-merged {})",
+                auto_resolved.join(", ")
+            )))
+        }
     }
+    .await;
+
+    let mut landed_msg = match merge_res {
+        Ok(LandResult::Landed(msg)) => msg,
+        Ok(LandResult::Conflict(reason)) => {
+            let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
+            return Ok(LandResult::Conflict(reason));
+        }
+        Err(e) => {
+            let _ = run_git_raw(ws_root, &["merge", "--abort"]).await;
+            return Err(e);
+        }
+    };
+
+    if let Err(e) = cleanup_worktree_and_branch(ws_root, delete_branch_opt, worktree).await {
+        landed_msg = format!("{landed_msg} (cleanup warning: {e})");
+    }
+    Ok(LandResult::Landed(landed_msg))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{
-        CardKind, CheckKind, CheckReceipt, EpistemicState, RefereeRecord, RefereeVerdict,
-        VerificationMode,
+        CardKind, CheckKind, CheckReceipt, EpistemicState, EvidenceFile, RefereeRecord,
+        RefereeVerdict, VerificationMode,
     };
     use crate::workspace::{create_card, init_workspace};
     use std::fs;
@@ -3603,6 +3803,34 @@ EOF
         assert!(!wt_empty.exists());
         assert!(wt_dirty.exists());
         assert!(wt_comm.exists());
+
+        // Symlinked `ws_root` (mirroring macOS `/var -> /private/var`) must still prune cleanly.
+        #[cfg(unix)]
+        {
+            let wt_sym_empty = wt_base.join("swarm-empty-sym");
+            run_git_raw(
+                root,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "swarm/wave1/empty-sym",
+                    wt_sym_empty.to_str().unwrap(),
+                    "HEAD",
+                ],
+            )
+            .await
+            .unwrap();
+            let link_parent = tempfile::tempdir().unwrap();
+            let ws_symlink = link_parent.path().join("ws-link");
+            std::os::unix::fs::symlink(root, &ws_symlink).unwrap();
+            let pruned_sym = prune_untouched_swarm_worktrees(&ws_symlink).await;
+            assert_eq!(
+                pruned_sym, 1,
+                "symlinked ws_root must prune untouched swarm worktrees"
+            );
+            assert!(!wt_sym_empty.exists());
+        }
     }
 
     #[test]
@@ -3619,6 +3847,7 @@ EOF
             worktree: None,
             base_sha: None,
             branch_head_sha: None,
+            op_in_progress: false,
             fidelity_running: false,
             fidelity_result: None,
             summary: String::new(),
@@ -3626,7 +3855,7 @@ EOF
             review_diff: None,
             open_upstream_deps: Vec::new(),
             logs: Vec::new(),
-            log_tx,
+            log_tx: Some(log_tx),
         };
         for i in 0..(MAX_SWARM_CARD_LOGS + 40) {
             rt.push_log(format!("line-{i}"));
@@ -4518,6 +4747,7 @@ EOF
                     worktree: None,
                     base_sha: Some(base_sha),
                     branch_head_sha: Some(branch_head),
+                    op_in_progress: false,
                     fidelity_running: false,
                     fidelity_result: None,
                     summary: "Review required: statement changed".into(),
@@ -4525,7 +4755,7 @@ EOF
                     review_diff: None,
                     open_upstream_deps: Vec::new(),
                     logs: Vec::new(),
-                    log_tx,
+                    log_tx: Some(log_tx),
                 }],
             });
         }
@@ -4555,5 +4785,1023 @@ EOF
             .find(|h| h.action == StatementAction::AcceptedRevision)
             .expect("expected AcceptedRevision in statement_history after landing");
         assert_eq!(acc.fidelity.as_deref(), Some("weakened"));
+    }
+
+    #[tokio::test]
+    async fn preflight_blocks_missing_identity_and_land_guards_dirty_worktree_and_tampering() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "guard-test", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+        git_init_commit(root).await;
+
+        // 1. Clean repo with HEAD but empty git identity MUST emit `git_missing_identity` blocker.
+        run_git_raw(root, &["config", "user.name", ""])
+            .await
+            .unwrap();
+        run_git_raw(root, &["config", "user.email", ""])
+            .await
+            .unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let pf_no_id = inspect_git_preflight(&ws, &[("t1".into(), "c1".into())]).await;
+        assert!(
+            !pf_no_id.identity_configured,
+            "empty local git config must report identity_configured=false"
+        );
+        assert!(
+            pf_no_id
+                .blockers
+                .iter()
+                .any(|b| b.code == "git_missing_identity"),
+            "expected git_missing_identity blocker on clean repo, got: {:?}",
+            pf_no_id.blockers
+        );
+        // Restore identity for remaining assertions.
+        run_git_raw(root, &["config", "user.name", "Test User"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["config", "user.email", "test@example.com"])
+            .await
+            .unwrap();
+
+        // 2. Linked worktree with `ahead == 0` and uncommitted edits MUST refuse cleanup & preserve files!
+        let wt_dir = root.join(".autocrank-worktrees/swarm-dirty-zero");
+        fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+        let add_wt = run_git_raw(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "swarm/t1-c1-zero",
+                wt_dir.to_str().unwrap(),
+                "HEAD",
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(add_wt.success(), "worktree add failed: {}", add_wt.stderr);
+        fs::write(
+            wt_dir.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nS.\n\n## Proof\n\nUncommitted work!\n",
+        )
+        .unwrap();
+        let res_zero = land_branch_into_workspace(root, "swarm/t1-c1-zero", Some(&wt_dir))
+            .await
+            .unwrap();
+        assert!(
+            matches!(res_zero, LandResult::Conflict(ref msg) if msg.contains("uncommitted changes")),
+            "expected Conflict preserving dirty ahead==0 worktree, got: {res_zero:?}"
+        );
+        assert!(wt_dir.is_dir(), "dirty worktree must not be deleted");
+        assert!(
+            fs::read_to_string(wt_dir.join("threads/t1/cards/c1.md"))
+                .unwrap()
+                .contains("Uncommitted work!")
+        );
+
+        // 3. `ahead > 0` with uncommitted tracked edit ALSO refuses landing; once committed (even
+        //    with an out-of-scope root `rewrite.py` scratch file), landing succeeds!
+        run_git_raw(&wt_dir, &["add", "threads/t1/cards/c1.md"])
+            .await
+            .unwrap();
+        run_git_raw(&wt_dir, &["commit", "-m", "commit c1"])
+            .await
+            .unwrap();
+        fs::write(
+            wt_dir.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n+++\n\n## Statement\n\nS.\n\n## Proof\n\nMore uncommitted work!\n",
+        )
+        .unwrap();
+        let res_dirty_ahead = land_branch_into_workspace(root, "swarm/t1-c1-zero", Some(&wt_dir))
+            .await
+            .unwrap();
+        assert!(
+            matches!(res_dirty_ahead, LandResult::Conflict(ref msg) if msg.contains("tracked/staged")),
+            "expected Conflict on dirty ahead>0 worktree, got: {res_dirty_ahead:?}"
+        );
+        assert!(wt_dir.is_dir());
+        // Revert the uncommitted tracked edit and drop a harmless stray `rewrite.py` -> lands cleanly!
+        run_git_raw(&wt_dir, &["checkout", "--", "threads/t1/cards/c1.md"])
+            .await
+            .unwrap();
+        fs::write(wt_dir.join("rewrite.py"), "print('scratch')\n").unwrap();
+        let res_clean_stray = land_branch_into_workspace(root, "swarm/t1-c1-zero", Some(&wt_dir))
+            .await
+            .unwrap();
+        assert!(
+            matches!(res_clean_stray, LandResult::Landed(_)),
+            "expected clean land tolerating root rewrite.py, got: {res_clean_stray:?}"
+        );
+
+        // 4. `land_card` refuses a branch carrying forged `human_signoff` in `.evidence/`.
+        let base_sha = run_git_raw(root, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+        run_git_raw(root, &["checkout", "-b", "swarm/t1-c1-tamper"])
+            .await
+            .unwrap();
+        let forged = EvidenceFile {
+            human_signoff: Some(crate::model::HumanSignoff {
+                claim_hash: "fake".into(),
+                signed_at: Utc::now(),
+                note: "forged".into(),
+                signed_by: None,
+                had_override_warnings: Vec::new(),
+                waived_referee_gap_hash: None,
+            }),
+            ..Default::default()
+        };
+        fs::create_dir_all(root.join(".evidence/t1")).unwrap();
+        fs::write(
+            root.join(".evidence/t1/c1.json"),
+            serde_json::to_string_pretty(&forged).unwrap(),
+        )
+        .unwrap();
+        run_git_raw(root, &["add", ".evidence/t1/c1.json"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["commit", "-m", "forged signoff"])
+            .await
+            .unwrap();
+        run_git_raw(root, &["checkout", "main"]).await.unwrap();
+
+        let mgr = Arc::new(SwarmManager::new());
+        {
+            let (cancel_tx, _) = watch::channel(false);
+            let (log_tx, _) = broadcast::channel(8);
+            let mut guard = mgr.current.lock().unwrap();
+            *guard = Some(SwarmRunInternal {
+                id: "run-tamper".into(),
+                started_at: Utc::now(),
+                finished_at: Some(Utc::now()),
+                active: false,
+                cancelled: false,
+                auto_land: true,
+                concurrency: 1,
+                referee_driver: "mock-ref".into(),
+                referee_model: None,
+                referee_effort: EffortLevel::Low,
+                cancel_tx,
+                cards: vec![SwarmCardRuntime {
+                    thread: "t1".into(),
+                    card: "c1".into(),
+                    title: "Claim 1".into(),
+                    phase: SwarmCardPhase::Passed,
+                    step: 1,
+                    max_steps: 2,
+                    branch: Some("swarm/t1-c1-tamper".into()),
+                    worktree: None,
+                    base_sha: Some(base_sha),
+                    branch_head_sha: None,
+                    op_in_progress: false,
+                    fidelity_running: false,
+                    fidelity_result: None,
+                    summary: "Passed".into(),
+                    review_reasons: Vec::new(),
+                    review_diff: None,
+                    open_upstream_deps: Vec::new(),
+                    logs: Vec::new(),
+                    log_tx: Some(log_tx),
+                }],
+            });
+        }
+        let sync_lock = AsyncMutex::new(());
+        let ev_lock = AsyncMutex::new(());
+        let err = mgr
+            .land_card(root, &sync_lock, &ev_lock, "run-tamper", "t1", "c1")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("human_signoff"),
+            "expected land_card to reject forged human_signoff, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn swarm_four_cards_concurrency_two_auto_lands_without_merge_head_race() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "swarm-race", "t1", VerificationMode::Hybrid).unwrap();
+
+        let ok_sh = root.join("threads/t1/checks/ok.sh");
+        fs::create_dir_all(ok_sh.parent().unwrap()).unwrap();
+        fs::write(&ok_sh, "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ok_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let slugs = ["leaf-a", "leaf-b", "leaf-c", "leaf-d"];
+        for slug in slugs {
+            create_card(root, "t1", slug, &format!("Leaf {slug}"), CardKind::Claim).unwrap();
+            let p = root.join(format!("threads/t1/cards/{slug}.md"));
+            fs::write(
+                &p,
+                format!(
+                    r#"+++
+title = "Card {slug}"
+kind = "claim"
+lifecycle = "active"
+[[checks]]
+id = "ok"
+kind = "falsification"
+path = "checks/ok.sh"
+runner = "sh"
++++
+
+## Statement
+
+For every natural number $n \ge 1$, $n + 0 = n$ ({slug}).
+
+## Proof
+
+By the additive identity axiom for $\mathbb{{N}}$, $n + 0 = n$ holds directly for all $n \ge 1$.
+"#
+                ),
+            )
+            .unwrap();
+        }
+
+        let dev_script = r#"#!/bin/sh
+set -eu
+cat >/dev/null
+BR="$(git rev-parse --abbrev-ref HEAD)"
+CARD="$(printf '%s' "$BR" | sed 's/.*t1-//')"
+KEY="sym_$(printf '%s' "$CARD" | tr '-' '_')"
+if ! grep -q "\[symbols\.$KEY\]" "threads/t1/conventions.toml" 2>/dev/null; then
+  cat >> "threads/t1/conventions.toml" <<EOF
+
+[symbols.$KEY]
+symbol = "$KEY"
+definition = "Added by swarm worker for $CARD"
+EOF
+fi
+printf "\nVerified detail for %s.\n" "$CARD" >> "threads/t1/cards/$CARD.md"
+"#;
+        let ref_script = r#"#!/bin/sh
+cat >/dev/null
+cat <<'EOF'
+```autocrank-verdict
+VERDICT: PASS
+CRITICAL_ERRORS:
+- none
+GAPS:
+- none
+UNUSED_HYPOTHESES:
+- none
+SUMMARY: Proof is complete.
+```
+EOF
+"#;
+        write_mock_drivers(root, dev_script, ref_script);
+        fs::write(
+            root.join(".gitignore"),
+            "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
+        )
+        .unwrap();
+        git_init_commit(root).await;
+
+        let mgr = Arc::new(SwarmManager::new());
+        let sync_lock = Arc::new(AsyncMutex::new(()));
+        let ev_lock = Arc::new(AsyncMutex::new(()));
+        let _snap = mgr
+            .start_wave(
+                root.to_path_buf(),
+                Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
+                SwarmConfig {
+                    targets: slugs
+                        .iter()
+                        .map(|s| SwarmTarget {
+                            thread: "t1".into(),
+                            card: (*s).into(),
+                        })
+                        .collect(),
+                    dev_driver: "mock-dev".into(),
+                    referee_driver: "mock-ref".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                    max_steps_per_card: 2,
+                    step_timeout_secs: 30,
+                    concurrency: 2,
+                    auto_land: true,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..300 {
+            if let Some(s) = mgr.snapshot()
+                && !s.active
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let final_snap = mgr.snapshot().unwrap();
+        assert!(!final_snap.active);
+        for c in &final_snap.cards {
+            assert_eq!(
+                c.phase,
+                SwarmCardPhase::Landed,
+                "card {} failed to auto-land cleanly: {} (reasons={:?})",
+                c.key,
+                c.summary,
+                c.review_reasons
+            );
+            assert!(c.branch.is_none());
+        }
+        let ws = Workspace::load(root).unwrap();
+        for k in ["sym_leaf_a", "sym_leaf_b", "sym_leaf_c", "sym_leaf_d"] {
+            assert!(
+                ws.threads["t1"].conventions.symbols.contains_key(k),
+                "expected merged convention `{k}` on main"
+            );
+        }
+        assert!(!root.join(".git/MERGE_HEAD").exists());
+    }
+
+    #[tokio::test]
+    async fn land_branch_merges_manuscript_receipt_and_aborts_merge_head_on_conflict() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "swarm-ms", "t1", VerificationMode::Informal).unwrap();
+        let notes_dir = root.join("threads/t1/notes");
+        fs::create_dir_all(&notes_dir).unwrap();
+        let ms_file = notes_dir.join("paper.tex");
+        fs::write(&ms_file, "\\section{Intro}\nHello.\n").unwrap();
+        let ms_hash = crate::merkle::sha256_file(&ms_file).unwrap();
+
+        let make_rec = |reviewer: &str, secs: i64| crate::manuscript::ManuscriptVerifyReceipt {
+            rel_path: "notes/paper.tex".into(),
+            file_hash: ms_hash.clone(),
+            verdict: crate::manuscript::ManuscriptVerdict::Pass,
+            reviewer: reviewer.into(),
+            must_fix: Vec::new(),
+            ignorable: Vec::new(),
+            summary: format!("Checked by {reviewer}"),
+            verified_at: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
+        };
+        let ev_path = root.join(".evidence/t1/manuscript-paper.json");
+        fs::create_dir_all(ev_path.parent().unwrap()).unwrap();
+        fs::write(
+            &ev_path,
+            serde_json::to_string_pretty(&make_rec("base-rev", 1_700_000_000)).unwrap() + "\n",
+        )
+        .unwrap();
+        git_init_commit(root).await;
+
+        // Branch updates manuscript receipt with a newer timestamp.
+        assert!(
+            run_git_raw(root, &["checkout", "-b", "swarm/ms-branch"])
+                .await
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            &ev_path,
+            serde_json::to_string_pretty(&make_rec("theirs-newer", 1_700_000_200)).unwrap() + "\n",
+        )
+        .unwrap();
+        assert!(run_git_raw(root, &["add", "-A"]).await.unwrap().success());
+        assert!(
+            run_git_raw(root, &["commit", "-m", "theirs manuscript"])
+                .await
+                .unwrap()
+                .success()
+        );
+
+        // Main concurrently updates manuscript receipt with an older timestamp.
+        assert!(
+            run_git_raw(root, &["checkout", "main"])
+                .await
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            &ev_path,
+            serde_json::to_string_pretty(&make_rec("ours-older", 1_700_000_100)).unwrap() + "\n",
+        )
+        .unwrap();
+        assert!(run_git_raw(root, &["add", "-A"]).await.unwrap().success());
+        assert!(
+            run_git_raw(root, &["commit", "-m", "ours manuscript"])
+                .await
+                .unwrap()
+                .success()
+        );
+
+        let res = land_branch_into_workspace(root, "swarm/ms-branch", None)
+            .await
+            .unwrap();
+        match res {
+            LandResult::Landed(msg) => assert!(
+                msg.contains("manuscript-paper.json"),
+                "expected manuscript receipt auto-merge note, got: {msg}"
+            ),
+            LandResult::Conflict(r) => panic!("expected clean manuscript merge, got conflict: {r}"),
+        }
+        let merged: crate::manuscript::ManuscriptVerifyReceipt =
+            serde_json::from_str(&fs::read_to_string(&ev_path).unwrap()).unwrap();
+        assert_eq!(merged.reviewer, "theirs-newer");
+        assert!(!root.join(".git/MERGE_HEAD").exists());
+
+        // Now verify an unresolvable conflict cleanly aborts `MERGE_HEAD`.
+        assert!(
+            run_git_raw(root, &["checkout", "-b", "swarm/conflict-branch"])
+                .await
+                .unwrap()
+                .success()
+        );
+        fs::write(&ms_file, "\\section{Intro}\nBranch line.\n").unwrap();
+        assert!(run_git_raw(root, &["add", "-A"]).await.unwrap().success());
+        assert!(
+            run_git_raw(root, &["commit", "-m", "branch edit"])
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            run_git_raw(root, &["checkout", "main"])
+                .await
+                .unwrap()
+                .success()
+        );
+        fs::write(&ms_file, "\\section{Intro}\nMain conflicting line.\n").unwrap();
+        assert!(run_git_raw(root, &["add", "-A"]).await.unwrap().success());
+        assert!(
+            run_git_raw(root, &["commit", "-m", "main edit"])
+                .await
+                .unwrap()
+                .success()
+        );
+        let conflict = land_branch_into_workspace(root, "swarm/conflict-branch", None)
+            .await
+            .unwrap();
+        assert!(matches!(conflict, LandResult::Conflict(_)));
+        assert!(
+            !root.join(".git/MERGE_HEAD").exists(),
+            "MERGE_HEAD must be aborted after conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_card_after_partial_failure_cleans_worktree_and_rejects_landed() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "swarm-discard", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+
+        let ok_sh = root.join("threads/t1/checks/ok.sh");
+        fs::create_dir_all(ok_sh.parent().unwrap()).unwrap();
+        fs::write(&ok_sh, "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ok_sh, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            r#"+++
+title = "Claim 1"
+kind = "claim"
+lifecycle = "active"
+[[checks]]
+id = "ok"
+kind = "falsification"
+path = "checks/ok.sh"
+runner = "sh"
++++
+
+## Statement
+
+For every natural number $n \ge 1$, $n + 0 = n$.
+
+## Proof
+
+By the additive identity axiom for $\mathbb{N}$, $n + 0 = n$ holds directly for all $n \ge 1$.
+"#,
+        )
+        .unwrap();
+
+        // Step 1 (falsify) commits a small proof edit; step 2 (referee) fails with exit 1.
+        let dev_script = r#"#!/bin/sh
+set -eu
+cat >/dev/null
+printf "\nStep 1 edit.\n" >> "threads/t1/cards/c1.md"
+"#;
+        let ref_script = r#"#!/bin/sh
+cat >/dev/null
+echo "simulated referee crash" >&2
+exit 1
+"#;
+        write_mock_drivers(root, dev_script, ref_script);
+        fs::write(
+            root.join(".gitignore"),
+            "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
+        )
+        .unwrap();
+        git_init_commit(root).await;
+
+        let mgr = Arc::new(SwarmManager::new());
+        let sync_lock = Arc::new(AsyncMutex::new(()));
+        let ev_lock = Arc::new(AsyncMutex::new(()));
+        let snap0 = mgr
+            .start_wave(
+                root.to_path_buf(),
+                Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
+                SwarmConfig {
+                    targets: vec![SwarmTarget {
+                        thread: "t1".into(),
+                        card: "c1".into(),
+                    }],
+                    dev_driver: "mock-dev".into(),
+                    referee_driver: "mock-ref".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                    max_steps_per_card: 2,
+                    step_timeout_secs: 30,
+                    concurrency: 1,
+                    auto_land: false,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let run_id = snap0.id;
+
+        for _ in 0..200 {
+            if let Some(s) = mgr.snapshot()
+                && !s.active
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let failed_snap = mgr.snapshot().unwrap();
+        let card = &failed_snap.cards[0];
+        assert_eq!(card.phase, SwarmCardPhase::Failed);
+        let br = card
+            .branch
+            .clone()
+            .expect("failed branch should be preserved");
+        let wt_path = PathBuf::from(
+            card.worktree
+                .clone()
+                .expect("worktree_cb should record worktree before failure"),
+        );
+        assert!(wt_path.exists());
+
+        // Even if `worktree` were cleared to `None`, `discard_card` must still locate and remove
+        // the linked worktree and branch without silently leaking either.
+        mgr.update_card(&run_id, "t1", "c1", |c| {
+            c.worktree = None;
+        });
+        let discarded = mgr
+            .discard_card(root, &sync_lock, &run_id, "t1", "c1")
+            .await
+            .unwrap();
+        assert!(discarded.cards[0].branch.is_none());
+        assert!(
+            !wt_path.exists(),
+            "linked worktree directory must be removed"
+        );
+        let ref_check = run_git_raw(
+            root,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{br}"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(!ref_check.success(), "branch `{br}` must be deleted");
+
+        // Verify terminal cards close `subscribe_card_logs`, `op_in_progress` blocks `dismiss()`,
+        // and `discard_card` refuses already-`Landed` cards.
+        let (_, rx_opt, is_done) = mgr.subscribe_card_logs(&run_id, "t1", "c1").unwrap();
+        assert!(is_done);
+        assert!(rx_opt.is_none());
+
+        mgr.update_card(&run_id, "t1", "c1", |c| {
+            c.phase = SwarmCardPhase::Landed;
+            c.summary = "Merged cleanly".into();
+        });
+        let err_landed = mgr
+            .discard_card(root, &sync_lock, &run_id, "t1", "c1")
+            .await
+            .unwrap_err();
+        assert!(err_landed.to_string().contains("already landed"));
+        assert_eq!(mgr.snapshot().unwrap().cards[0].summary, "Merged cleanly");
+
+        mgr.update_card(&run_id, "t1", "c1", |c| {
+            c.op_in_progress = true;
+        });
+        assert!(mgr.dismiss().is_err());
+        mgr.update_card(&run_id, "t1", "c1", |c| {
+            c.op_in_progress = false;
+        });
+        mgr.dismiss().unwrap();
+    }
+
+    #[tokio::test]
+    async fn swarm_non_driver_parse_error_with_401_429_does_not_halt_sibling_or_set_cooldown() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "swarm-isolate", "t1", VerificationMode::Informal).unwrap();
+        for slug in ["leaf-a", "leaf-b"] {
+            create_card(root, "t1", slug, &format!("Claim {slug}"), CardKind::Claim).unwrap();
+            fs::write(
+                root.join(format!("threads/t1/cards/{slug}.md")),
+                format!(
+                    "+++\ntitle = \"Claim {slug}\"\nkind = \"claim\"\nlifecycle = \"active\"\n+++\n\n## Statement\n\nFor every natural number $n \\ge 1$, $n + 0 = n$ ({slug}).\n\n## Proof\n\nBy the additive identity axiom for $\\mathbb{{N}}$, $n + 0 = n$ holds directly.\n"
+                ),
+            )
+            .unwrap();
+        }
+        let dev_script = "#!/bin/sh\ncat >/dev/null\n";
+        // For leaf-a: exit 0 with unparseable verdict text containing `HTTP 429` and `Error 401`
+        // so `execute_prepared_referee_pass` returns `RefereeParseError` (not `DriverStepError`).
+        // For leaf-b: sleep briefly so leaf-a fails first, then return a clean PASS verdict.
+        let ref_script = r#"#!/bin/sh
+PROMPT="$(cat)"
+if printf '%s' "$PROMPT" | grep -q 'leaf-a'; then
+  echo "Discussion of leaf-a Error 429 and Error 401 UNAUTHENTICATED without a verdict block."
+  exit 0
+fi
+sleep 0.4
+cat <<'EOF'
+```autocrank-verdict
+VERDICT: PASS
+CRITICAL_ERRORS:
+- none
+GAPS:
+- none
+UNUSED_HYPOTHESES:
+- none
+SUMMARY: Verified cleanly.
+```
+EOF
+"#;
+        write_mock_drivers(root, dev_script, ref_script);
+        fs::write(
+            root.join(".gitignore"),
+            "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
+        )
+        .unwrap();
+        git_init_commit(root).await;
+
+        let mgr = Arc::new(SwarmManager::new());
+        let sync_lock = Arc::new(AsyncMutex::new(()));
+        let ev_lock = Arc::new(AsyncMutex::new(()));
+        let _snap = mgr
+            .start_wave(
+                root.to_path_buf(),
+                Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
+                SwarmConfig {
+                    targets: vec![
+                        SwarmTarget {
+                            thread: "t1".into(),
+                            card: "leaf-a".into(),
+                        },
+                        SwarmTarget {
+                            thread: "t1".into(),
+                            card: "leaf-b".into(),
+                        },
+                    ],
+                    dev_driver: "mock-dev".into(),
+                    referee_driver: "mock-ref".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                    max_steps_per_card: 1,
+                    step_timeout_secs: 30,
+                    concurrency: 2,
+                    auto_land: true,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..200 {
+            if let Some(s) = mgr.snapshot()
+                && !s.active
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let final_snap = mgr.snapshot().unwrap();
+        assert!(!final_snap.active);
+        assert!(
+            !final_snap.cancelled,
+            "non-driver RefereeParseError must NOT halt the Swarm wave"
+        );
+        let ca = final_snap
+            .cards
+            .iter()
+            .find(|c| c.card == "leaf-a")
+            .unwrap();
+        let cb = final_snap
+            .cards
+            .iter()
+            .find(|c| c.card == "leaf-b")
+            .unwrap();
+        assert_eq!(ca.phase, SwarmCardPhase::Failed);
+        assert_eq!(
+            cb.phase,
+            SwarmCardPhase::Landed,
+            "sibling leaf-b must complete and land unaffected: {}",
+            cb.summary
+        );
+        assert!(
+            mgr.matching_cooldown("mock-ref", None).is_none(),
+            "non-driver parse error must not record a provider cooldown"
+        );
+    }
+
+    async fn wait_for_wave_idle(
+        mgr: &SwarmManager,
+        timeout: std::time::Duration,
+    ) -> SwarmRunSnapshot {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(s) = mgr.snapshot()
+                && !s.active
+            {
+                return s;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "swarm wave did not become idle within {timeout:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn swarm_rejects_shared_proof_file_cancels_queued_and_persists_convention_fidelity() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        init_workspace(root, "swarm-life", "t1", VerificationMode::Informal).unwrap();
+        fs::create_dir_all(root.join("threads/t1/notes")).unwrap();
+        fs::write(
+            root.join("threads/t1/notes/shared.tex"),
+            "\\begin{proof}\\label{a}A\\end{proof}\n\\begin{proof}\\label{b}B\\end{proof}\n",
+        )
+        .unwrap();
+        for (slug, frag) in [
+            ("pf-a", "notes/shared.tex#a"),
+            ("pf-b", "notes/shared.tex#b"),
+        ] {
+            create_card(root, "t1", slug, &format!("Proof {slug}"), CardKind::Claim).unwrap();
+            fs::write(
+                root.join(format!("threads/t1/cards/{slug}.md")),
+                format!(
+                    "+++\ntitle = \"Proof {slug}\"\nkind = \"claim\"\nlifecycle = \"active\"\nproof_file = \"{frag}\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n = n$ ({slug}).\n\n## Proof\n\nSee shared proof file.\n"
+                ),
+            )
+            .unwrap();
+        }
+        for slug in ["q1", "q2"] {
+            create_card(root, "t1", slug, &format!("Queue {slug}"), CardKind::Claim).unwrap();
+            fs::write(
+                root.join(format!("threads/t1/cards/{slug}.md")),
+                format!(
+                    "+++\ntitle = \"Queue {slug}\"\nkind = \"claim\"\nlifecycle = \"active\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n + 0 = n$ ({slug}).\n\n## Proof\n\nBy additive identity of integers.\n"
+                ),
+            )
+            .unwrap();
+        }
+        write_mock_drivers(
+            root,
+            "#!/bin/sh\ncat >/dev/null\nsleep 10\n",
+            "#!/bin/sh\ncat >/dev/null\necho ok\n",
+        );
+        fs::write(
+            root.join(".gitignore"),
+            "drivers.toml\nmock_dev.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
+        )
+        .unwrap();
+        git_init_commit(root).await;
+
+        let mgr = Arc::new(SwarmManager::new());
+        let sync_lock = Arc::new(AsyncMutex::new(()));
+        let ev_lock = Arc::new(AsyncMutex::new(()));
+
+        // 1. Two targets sharing one physical `proof_file` (`#a` and `#b`) are rejected upfront.
+        let pf_err = mgr
+            .start_wave(
+                root.to_path_buf(),
+                Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
+                SwarmConfig {
+                    targets: vec![
+                        SwarmTarget {
+                            thread: "t1".into(),
+                            card: "pf-a".into(),
+                        },
+                        SwarmTarget {
+                            thread: "t1".into(),
+                            card: "pf-b".into(),
+                        },
+                    ],
+                    dev_driver: "mock-dev".into(),
+                    referee_driver: "mock-ref".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                    max_steps_per_card: 1,
+                    step_timeout_secs: 30,
+                    concurrency: 2,
+                    auto_land: false,
+                },
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{pf_err:#}").contains("share physical proof_file"));
+
+        // 2. Launching 2 cards at concurrency=1 and immediately calling `cancel` cancels both the
+        //    queued card and the active card cleanly, closing `subscribe_card_logs`.
+        let snap = mgr
+            .start_wave(
+                root.to_path_buf(),
+                Arc::clone(&sync_lock),
+                Arc::clone(&ev_lock),
+                SwarmConfig {
+                    targets: vec![
+                        SwarmTarget {
+                            thread: "t1".into(),
+                            card: "q1".into(),
+                        },
+                        SwarmTarget {
+                            thread: "t1".into(),
+                            card: "q2".into(),
+                        },
+                    ],
+                    dev_driver: "mock-dev".into(),
+                    referee_driver: "mock-ref".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                    max_steps_per_card: 1,
+                    step_timeout_secs: 30,
+                    concurrency: 1,
+                    auto_land: false,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let run_id = snap.id.clone();
+        let cancelled_snap = mgr.cancel(&run_id).unwrap();
+        assert!(cancelled_snap.cancelled);
+        let final_snap = wait_for_wave_idle(&mgr, std::time::Duration::from_secs(10)).await;
+        for c in &final_snap.cards {
+            assert_eq!(c.phase, SwarmCardPhase::Cancelled);
+            let (_, rx_opt, is_done) = mgr.subscribe_card_logs(&run_id, "t1", &c.card).unwrap();
+            assert!(is_done && rx_opt.is_none());
+        }
+        mgr.dismiss().unwrap();
+
+        // 3. Convention-only ReviewRequired branch with cached fidelity check persists
+        //    `StatementAction::FidelityCheck` in `.evidence/` upon `land_card`.
+        let base_sha = run_git_raw(root, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+        assert!(
+            run_git_raw(root, &["checkout", "-b", "swarm/conv-only-fid"])
+                .await
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            root.join("threads/t1/conventions.toml"),
+            "[symbols.k_conv]\nsymbol = \"k\"\ndefinition = \"Positive integer\"\n",
+        )
+        .unwrap();
+        assert!(run_git_raw(root, &["add", "-A"]).await.unwrap().success());
+        assert!(
+            run_git_raw(root, &["commit", "-m", "conv edit"])
+                .await
+                .unwrap()
+                .success()
+        );
+        let branch_head = run_git_raw(root, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+        assert!(
+            run_git_raw(root, &["checkout", "main"])
+                .await
+                .unwrap()
+                .success()
+        );
+
+        let ws_q1 = Workspace::load(root).unwrap();
+        let doc_q1 = ws_q1.card("t1", "q1").unwrap();
+        let sh_q1 = compute_card_statement_hash(doc_q1.frontmatter.kind, &doc_q1.statement_section);
+        {
+            let (cancel_tx, _) = watch::channel(false);
+            let mut g = mgr.current.lock().unwrap();
+            *g = Some(SwarmRunInternal {
+                id: "run-conv-fid".into(),
+                started_at: Utc::now(),
+                finished_at: Some(Utc::now()),
+                active: false,
+                cancelled: false,
+                auto_land: false,
+                concurrency: 1,
+                referee_driver: "mock-ref".into(),
+                referee_model: None,
+                referee_effort: EffortLevel::Low,
+                cancel_tx,
+                cards: vec![SwarmCardRuntime {
+                    thread: "t1".into(),
+                    card: "q1".into(),
+                    title: "Queue q1".into(),
+                    phase: SwarmCardPhase::ReviewRequired,
+                    step: 1,
+                    max_steps: 1,
+                    branch: Some("swarm/conv-only-fid".into()),
+                    worktree: None,
+                    base_sha: Some(base_sha),
+                    branch_head_sha: Some(branch_head.clone()),
+                    op_in_progress: false,
+                    fidelity_running: false,
+                    fidelity_result: Some(SwarmFidelityRecord {
+                        branch_head_sha: branch_head,
+                        from_statement_hash: sh_q1.clone(),
+                        to_statement_hash: sh_q1,
+                        verdict: "equivalent".into(),
+                        summary: "Convention addition preserves meaning".into(),
+                        driver: "mock-ref".into(),
+                    }),
+                    summary: "Review required: convention edited".into(),
+                    review_reasons: vec!["convention edited".into()],
+                    review_diff: None,
+                    open_upstream_deps: Vec::new(),
+                    logs: Vec::new(),
+                    log_tx: None,
+                }],
+            });
+        }
+        let landed = mgr
+            .land_card(root, &sync_lock, &ev_lock, "run-conv-fid", "t1", "q1")
+            .await
+            .unwrap();
+        assert_eq!(landed.cards[0].phase, SwarmCardPhase::Landed);
+        let ev_after = Workspace::load(root)
+            .unwrap()
+            .load_evidence_strict("t1", "q1")
+            .unwrap()
+            .expect("evidence written");
+        assert!(
+            ev_after
+                .statement_history
+                .iter()
+                .any(|e| e.action == StatementAction::FidelityCheck
+                    && e.fidelity.as_deref() == Some("equivalent")),
+            "expected FidelityCheck history entry on convention-only land: {:?}",
+            ev_after.statement_history
+        );
     }
 }

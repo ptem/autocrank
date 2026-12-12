@@ -4920,7 +4920,7 @@ pub fn render_graph_page(
     }}
 
     if (effSel) {{
-      var baked = !!(modelObj && modelObj.effort_baked) || (drv.family === "agy" && selModelId && /-(low|medium|high|xhigh|max)$/i.test(selModelId));
+      var baked = !!(modelObj && modelObj.effort_baked) || (drv.family === "agy" && selModelId && (/-(low|medium|high|xhigh|max|flash)$/i.test(selModelId) || /orchestrator/i.test(selModelId)));
       effSel.disabled = !drv.supports_effort || baked;
       effSel.title = baked ? "Thinking effort is baked into the selected model slug." : (drv.supports_effort ? "" : "Driver does not use --effort.");
     }}

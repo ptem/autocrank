@@ -8677,3 +8677,243 @@ async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
         .unwrap();
     assert_eq!(bad_lib.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn web_guards_block_empty_referee_driver_and_sync_during_active_swarm() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+
+    // Configure an executable mock driver that stays running until cancelled so we can test
+    // `/sync/*` 409 rejection during an active Swarm wave.
+    let mock_sh = root.join("mock_hang.sh");
+    fs::write(&mock_sh, "#!/bin/sh\nsleep 15\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(
+        root.join("drivers.toml"),
+        format!(
+            "[drivers.stub]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+            mock_sh.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "drivers.toml\nmock_hang.sh\n.autocrank-worktrees/\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test User"],
+        vec!["add", "-A"],
+        vec!["commit", "-m", "init"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    let canon = root.canonicalize().unwrap();
+    let state = Arc::new(AppState::new(
+        canon.clone(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(Arc::clone(&state));
+
+    // 1. Non-async `POST /t/t1/c/c1/run-referee` with empty/blank driver returns 400
+    //    WITHOUT creating a precheck `.evidence/` file!
+    for drv_val in ["", "%20%20"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/t1/c/c1/run-referee")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("csrf=tok&driver={drv_val}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for driver `{drv_val}`"
+        );
+        assert!(
+            !canon.join(".evidence/t1/c1.json").exists(),
+            "invalid driver must not run precheck or write .evidence/"
+        );
+    }
+
+    // 2. While a Swarm wave is active, `/sync/run`, `/sync/resolve`, and `/sync/abort` return 409.
+    let start_body = serde_json::json!({
+        "targets": [{ "thread": "t1", "card": "c1" }],
+        "dev_driver": "stub",
+        "referee_driver": "stub",
+        "max_steps": 1,
+        "concurrency": 1,
+        "auto_land": false,
+        "allow_unattended": true
+    })
+    .to_string();
+    let start_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/start")
+                .header(header::HOST, "127.0.0.1:8765")
+                .header("content-type", "application/json")
+                .header("x-autocrank-csrf", "tok")
+                .body(Body::from(start_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    assert!(state.swarm.snapshot().is_some_and(|s| s.active));
+
+    for (uri, body) in [
+        ("/sync/run", "csrf=tok"),
+        (
+            "/sync/resolve",
+            "csrf=tok&path=threads/t1/cards/c1.md&side=mine",
+        ),
+        ("/sync/abort", "csrf=tok"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::CONFLICT,
+            "expected 409 Conflict on {uri} during active Swarm wave"
+        );
+    }
+
+    // Cleanly cancel wave and wait for exit so tempdir drops cleanly.
+    let run_id = state.swarm.snapshot().unwrap().id;
+    let _ = state.swarm.cancel(&run_id);
+    for _ in 0..80 {
+        if state.swarm.snapshot().is_none_or(|s| !s.active) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(state.swarm.snapshot().is_none_or(|s| !s.active));
+}
+
+#[tokio::test]
+async fn sse_streams_exit_promptly_on_disconnect_and_finished_jobs() {
+    let dir = tempdir().unwrap();
+    init_workspace(dir.path(), "sse-test", "t1", VerificationMode::Informal).unwrap();
+    let state = Arc::new(AppState::new(
+        dir.path().to_path_buf(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
+    let app = build_router(Arc::clone(&state));
+
+    // 1. Job SSE stream exits immediately when client drops the response body without needing
+    //    another broadcast line, and finished jobs replay history and reach EOF cleanly.
+    let job_guard = register_job(&state, "job-sse-1".into());
+    append_job_line(&state, "job-sse-1", "line-one".into());
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/jobs/job-sse-1/stream")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Give the spawned stream task a tick to enter `tokio::select!`, then drop the response body.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let receivers_while_open = {
+        let g = lock_jobs(&state);
+        g.1.get("job-sse-1")
+            .and_then(|(_, tx)| {
+                tx.as_ref()
+                    .map(tokio::sync::broadcast::Sender::receiver_count)
+            })
+            .unwrap_or(0)
+    };
+    assert_eq!(receivers_while_open, 1);
+    drop(resp);
+
+    let mut dropped_cleanly = false;
+    for _ in 0..40 {
+        let count = {
+            let g = lock_jobs(&state);
+            g.1.get("job-sse-1")
+                .and_then(|(_, tx)| {
+                    tx.as_ref()
+                        .map(tokio::sync::broadcast::Sender::receiver_count)
+                })
+                .unwrap_or(0)
+        };
+        if count == 0 {
+            dropped_cleanly = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(
+        dropped_cleanly,
+        "job SSE stream task must exit promptly when client disconnects"
+    );
+
+    // Dropping the finish guard marks the job finished so reconnects flush history and close.
+    append_job_line(&state, "job-sse-1", "[done] ok".into());
+    drop(job_guard);
+
+    let finished_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/jobs/job-sse-1/stream")
+                .header(header::HOST, "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished_resp.status(), StatusCode::OK);
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        axum::body::to_bytes(finished_resp.into_body(), 1024 * 64),
+    )
+    .await
+    .expect("finished job SSE stream must terminate promptly")
+    .unwrap();
+    let txt = String::from_utf8_lossy(&body);
+    assert!(txt.contains("line-one") && txt.contains("[done] ok"));
+}

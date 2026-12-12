@@ -2,6 +2,7 @@ use crate::drivers::{
     DriverConfig, DriverRole, InvokeOptions, infer_model_family,
     invoke_driver_with_options_streaming, is_driver_runnable, load_drivers,
 };
+use crate::merge::{StructuredFileKind, classify_structured_path};
 use crate::merkle::{
     CardKey, WorkspaceEvaluation, check_card_cookable, collect_upstream_cone,
     compute_card_statement_hash, compute_next_frontier_for, current_check_file_hashes,
@@ -13,7 +14,12 @@ use crate::referee::{
     append_cook_worker_instructions, compose_prompt, execute_prepared_referee_pass,
     prepare_referee_pass_with_diff_base,
 };
+#[cfg(test)]
 use crate::runners::run_bound_check;
+use crate::runners::{
+    BoundCheckOptions, BoundCheckOutcome, execute_bound_check_with_options,
+    persist_check_receipt_with_lock,
+};
 use crate::workspace::{ThreadData, Workspace};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
@@ -112,15 +118,200 @@ fn is_code_helper_path(rel: &str) -> bool {
     )
 }
 
-/// Inspect a worktree branch (`base_sha..HEAD`) for security-sensitive drift that must pause
-/// automated landing for explicit human review (`SwarmCardPhase::ReviewRequired`).
+/// Inspect a worktree branch (`base_sha..HEAD`) for security-sensitive drift (including any
+/// committed out-of-scope file edits outside `(thread, claim)`) that must pause automated landing
+/// for explicit human review (`SwarmCardPhase::ReviewRequired`).
 pub async fn detect_card_integrity_drift(
     wt_dir: &Path,
     base_sha: &str,
     thread: &str,
     claim: &str,
 ) -> Result<CardDriftReport> {
-    detect_card_integrity_drift_between(wt_dir, base_sha, "HEAD", thread, claim).await
+    let mut rep =
+        detect_card_integrity_drift_between(wt_dir, base_sha, "HEAD", thread, claim).await?;
+    let allowed = vec![(thread.to_string(), claim.to_string())];
+    let (oos_reasons, oos_paths) =
+        detect_out_of_scope_branch_paths(wt_dir, base_sha, "HEAD", &allowed).await?;
+    if !oos_reasons.is_empty() {
+        rep.reasons.extend(oos_reasons);
+        if rep.diff.is_none() && !oos_paths.is_empty() {
+            rep.diff = compute_truncated_git_diff(wt_dir, base_sha, "HEAD", &oos_paths).await;
+        }
+    }
+    Ok(rep)
+}
+
+async fn compute_truncated_git_diff(
+    repo_dir: &Path,
+    base_ref: &str,
+    target_ref: &str,
+    paths: &[String],
+) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut args: Vec<&str> = vec!["diff", "--no-color", base_ref, target_ref, "--"];
+    for p in paths {
+        args.push(p.as_str());
+    }
+    run_git_raw_stdout(repo_dir, &args).await.ok().map(|raw| {
+        if raw.len() > MAX_REVIEW_DIFF_BYTES {
+            let mut end = MAX_REVIEW_DIFF_BYTES;
+            while end > 0 && !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!(
+                "{}\n... [truncated diff after {MAX_REVIEW_DIFF_BYTES} bytes of {} total]",
+                &raw[..end],
+                raw.len()
+            )
+        } else {
+            raw
+        }
+    })
+}
+
+/// Audit all non-`.evidence/` paths changed in `base_ref..target_ref` against `allowed_cards` so
+/// committed edits to sibling/upstream `Definition` cards, other threads, `project.toml`,
+/// `thread.toml`, agent hooks, or stray files always surface as review-required drift.
+pub async fn detect_out_of_scope_branch_paths(
+    repo_dir: &Path,
+    base_ref: &str,
+    target_ref: &str,
+    allowed_cards: &[(String, String)],
+) -> Result<(Vec<String>, Vec<String>)> {
+    let Ok(ns_out) = run_git_raw_stdout(
+        repo_dir,
+        &[
+            "diff",
+            "--name-status",
+            &format!("{base_ref}..{target_ref}"),
+        ],
+    )
+    .await
+    else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+
+    let mut allowed_threads: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut allowed_card_paths: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut allowed_proof_files: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+
+    for (th, cid) in allowed_cards {
+        allowed_threads.insert(th.as_str());
+        let card_rel = format!("threads/{th}/cards/{cid}.md");
+        allowed_card_paths.insert(card_rel.clone());
+        for git_ref in [base_ref, target_ref] {
+            if let Ok(raw) =
+                run_git_raw_stdout(repo_dir, &["show", &format!("{git_ref}:{card_rel}")]).await
+                && let Ok((fm, _)) = crate::workspace::split_frontmatter(&raw)
+                && let Some(ref pf) = fm.proof_file
+            {
+                let phys = crate::proof_file::proof_file_path_str(None, pf);
+                allowed_proof_files
+                    .insert(format!("threads/{th}/{}", phys.trim_start_matches("./")));
+            }
+        }
+    }
+
+    let mut changed_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for line in ns_out.lines() {
+        let mut cols = line.split('\t');
+        let Some(_status) = cols.next() else {
+            continue;
+        };
+        let Some(p1) = cols.next() else {
+            continue;
+        };
+        let p2 = cols.next();
+        if !p1.is_empty() {
+            changed_paths.insert(p1.to_string());
+        }
+        if let Some(dest) = p2
+            && !dest.is_empty()
+        {
+            changed_paths.insert(dest.to_string());
+        }
+    }
+
+    let mut reasons = Vec::new();
+    let mut oos_paths = Vec::new();
+    for path in changed_paths {
+        // `.evidence/` is audited by `detect_unauthorized_evidence_tampering`.
+        // `conventions.toml`, `library/**`, and Lean/Lake configs are audited explicitly by
+        // `detect_card_integrity_drift_between`.
+        if path.starts_with(".evidence/")
+            || path == "conventions.toml"
+            || path.starts_with("library/")
+            || matches!(
+                path.as_str(),
+                "lakefile.toml" | "lakefile.lean" | "lean-toolchain"
+            )
+        {
+            continue;
+        }
+        if allowed_card_paths.contains(&path) || allowed_proof_files.contains(&path) {
+            continue;
+        }
+
+        let mut in_allowed_thread_scope = false;
+        for th in &allowed_threads {
+            let th_pref = format!("threads/{th}/");
+            if let Some(rest) = path.strip_prefix(&th_pref) {
+                if matches!(
+                    rest,
+                    "conventions.toml"
+                        | "sources.toml"
+                        | "routes.toml"
+                        | "lakefile.toml"
+                        | "lakefile.lean"
+                        | "lean-toolchain"
+                ) || rest.starts_with("checks/")
+                    || rest.starts_with("formal/")
+                {
+                    in_allowed_thread_scope = true;
+                    break;
+                }
+                // Allow same-thread newly added or updated `kind = "dead_end"` cards.
+                if let Some(fname) = rest.strip_prefix("cards/")
+                    && Path::new(fname)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                    && !fname.contains('/')
+                {
+                    let base_ok = match run_git_raw_stdout(
+                        repo_dir,
+                        &["show", &format!("{base_ref}:{path}")],
+                    )
+                    .await
+                    {
+                        Err(_) => true,
+                        Ok(raw) => crate::workspace::split_frontmatter(&raw)
+                            .is_ok_and(|(fm, _)| fm.kind == CardKind::DeadEnd),
+                    };
+                    let target_ok =
+                        run_git_raw_stdout(repo_dir, &["show", &format!("{target_ref}:{path}")])
+                            .await
+                            .ok()
+                            .and_then(|raw| crate::workspace::split_frontmatter(&raw).ok())
+                            .is_some_and(|(fm, _)| fm.kind == CardKind::DeadEnd);
+                    if base_ok && target_ok {
+                        in_allowed_thread_scope = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if in_allowed_thread_scope {
+            continue;
+        }
+        reasons.push(format!("Out-of-scope file `{path}` was modified on branch"));
+        oos_paths.push(path);
+    }
+
+    Ok((reasons, oos_paths))
 }
 
 /// Inspect a git range (`base_ref..target_ref`) inside `repo_dir` for security-sensitive drift on
@@ -345,21 +536,15 @@ pub async fn detect_card_integrity_drift_between(
         &[
             "diff",
             "--name-status",
+            "-z",
             &format!("{base_ref}..{target_ref}"),
         ],
     )
     .await
     {
-        for line in ns_out.lines() {
-            let mut cols = line.split('\t');
-            let Some(status) = cols.next() else {
-                continue;
-            };
-            let Some(path1) = cols.next() else {
-                continue;
-            };
-            let path2 = cols.next();
-            let primary = path2.unwrap_or(path1);
+        for (status, path1, path2) in parse_diff_name_status_z(&ns_out) {
+            let path1 = path1.as_str();
+            let primary = path2.as_deref().unwrap_or(path1);
             if !primary.starts_with(".evidence/") {
                 diff_paths.push(primary.to_string());
                 if path2.is_some() && !path1.starts_with(".evidence/") {
@@ -607,6 +792,7 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await
         .with_context(|| format!("failed to spawn git {args:?}"))?;
@@ -624,6 +810,7 @@ async fn run_git_raw_stdout(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await
         .with_context(|| format!("failed to spawn git {args:?}"))?;
@@ -637,29 +824,148 @@ async fn run_git_raw_stdout(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-async fn touched_paths_under(worktree: &Path, before_sha: &str, scope: &str) -> Vec<String> {
-    let uncommitted =
-        run_git_raw_stdout(worktree, &["status", "--porcelain", "-uall", "--", scope])
-            .await
-            .unwrap_or_default();
-    let committed = run_git_raw_stdout(worktree, &["diff", "--name-only", before_sha, "--", scope])
+/// Stage the specified paths in `wt_dir` and commit them if anything is staged, propagating all
+/// Git staging/commit errors (and never bypassing user signing or hook policies).
+async fn stage_and_commit_paths(wt_dir: &Path, paths: &[&str], commit_msg: &str) -> Result<bool> {
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 2);
+    add_args.push("add");
+    add_args.push("--");
+    add_args.extend(paths.iter().copied());
+    run_git(wt_dir, &add_args).await?;
+    let diff_out = Command::new("git")
+        .args(["diff", "--cached", "--quiet"])
+        .current_dir(wt_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
         .await
-        .unwrap_or_default();
+        .context("failed to spawn git diff --cached --quiet")?;
+    match diff_out.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => {
+            run_git(wt_dir, &["commit", "-m", commit_msg]).await?;
+            Ok(true)
+        }
+        _ => bail!(
+            "git diff --cached --quiet failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        ),
+    }
+}
+
+/// Stage and commit ONLY the target card's `.evidence/<thread>/<claim>.json` file (never
+/// wholesale `git add .evidence`), propagating any Git failure loudly.
+async fn commit_card_evidence(
+    wt_dir: &Path,
+    thread: &str,
+    claim: &str,
+    commit_msg: &str,
+) -> Result<bool> {
+    let ev_rel = format!(".evidence/{thread}/{claim}.json");
+    if !wt_dir.join(&ev_rel).exists() {
+        return Ok(false);
+    }
+    stage_and_commit_paths(wt_dir, &[ev_rel.as_str()], commit_msg).await
+}
+
+/// Execute one bound check inside an automated cook worktree with bounded timeout and
+/// cancellation, immediately verify the check script did not tamper with `.evidence/` or Git
+/// `HEAD`, and only then persist the receipt.
+async fn run_cook_bound_check(
+    wt_dir: &Path,
+    ws: &Workspace,
+    thread: &str,
+    claim: &str,
+    check_id: &str,
+    step_timeout: Duration,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<BoundCheckOutcome> {
+    let pre_check_sha = run_git(wt_dir, &["rev-parse", "HEAD"]).await?;
+    let outcome = execute_bound_check_with_options(
+        ws,
+        thread,
+        claim,
+        check_id,
+        BoundCheckOptions {
+            timeout: Some(step_timeout),
+            cancel_rx,
+            cook_worker: true,
+        },
+    )
+    .await?;
+    match outcome {
+        BoundCheckOutcome::Completed(rec) => {
+            verify_no_evidence_tampering(wt_dir, &pre_check_sha).await?;
+            verify_no_excerpt_self_verification(wt_dir, &pre_check_sha).await?;
+            let post_check_sha = run_git(wt_dir, &["rev-parse", "HEAD"]).await?;
+            if post_check_sha != pre_check_sha {
+                let _ = run_git(wt_dir, &["reset", "--hard", &pre_check_sha]).await;
+                bail!(
+                    "bound check `{check_id}` unexpectedly modified Git HEAD ({pre_check_sha} -> {post_check_sha}); reverted and halted"
+                );
+            }
+            persist_check_receipt_with_lock(ws, thread, claim, &rec, None).await?;
+            Ok(BoundCheckOutcome::Completed(rec))
+        }
+        BoundCheckOutcome::Cancelled => Ok(BoundCheckOutcome::Cancelled),
+        BoundCheckOutcome::TimedOut(d) => {
+            bail!("bound check `{check_id}` timed out after {}s", d.as_secs())
+        }
+    }
+}
+
+fn parse_diff_name_status_z(raw: &str) -> Vec<(String, String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut parts = raw.split('\0');
+    while let Some(status) = parts.next() {
+        if status.is_empty() {
+            continue;
+        }
+        let Some(path1) = parts.next().filter(|s| !s.is_empty()) else {
+            break;
+        };
+        let path2 = if status.starts_with('R') || status.starts_with('C') {
+            parts.next().filter(|s| !s.is_empty()).map(str::to_string)
+        } else {
+            None
+        };
+        out.push((status.to_string(), path1.to_string(), path2));
+    }
+    out
+}
+
+async fn touched_paths_under(worktree: &Path, before_sha: &str, scope: &str) -> Vec<String> {
     let mut touched = std::collections::BTreeSet::new();
-    for line in uncommitted.lines() {
-        if line.len() > 3 {
-            let path = line[3..].trim();
-            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
-            if !path.is_empty() {
-                touched.insert(path.to_string());
+    let out = Command::new("git")
+        .args(["status", "--porcelain", "-uall", "-z", "--", scope])
+        .current_dir(worktree)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await;
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        for e in parse_porcelain_z(&String::from_utf8_lossy(&o.stdout)) {
+            if !e.path.is_empty() {
+                touched.insert(e.path);
+            }
+            if let Some(op) = e.orig_path
+                && !op.is_empty()
+            {
+                touched.insert(op);
             }
         }
     }
-    for line in committed.lines() {
-        let p = line.trim().trim_matches('"');
-        if !p.is_empty() {
-            touched.insert(p.to_string());
-        }
+    let committed = run_git_raw_stdout(
+        worktree,
+        &["diff", "--name-only", "-z", before_sha, "--", scope],
+    )
+    .await
+    .unwrap_or_default();
+    for p in committed.split('\0').filter(|s| !s.is_empty()) {
+        touched.insert(p.to_string());
     }
     touched.into_iter().collect()
 }
@@ -828,8 +1134,16 @@ async fn verify_no_role_or_provenance_tampering(worktree: &Path, before_sha: &st
         else {
             continue;
         };
-        let Ok(now_raw) = tokio::fs::read_to_string(worktree.join(&rel)).await else {
-            continue;
+        let now_raw = match tokio::fs::read_to_string(worktree.join(&rel)).await {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!("agent attempted to delete pre-existing card `{rel}` (reverted and halted)");
+            }
+            Err(e) => {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!("failed to read modified card `{rel}` ({e}); reverted and halted");
+            }
         };
         if let (Ok((old_fm, _)), Ok((now_fm, _))) = (
             crate::workspace::split_frontmatter(&old_raw),
@@ -862,28 +1176,92 @@ async fn verify_no_role_or_provenance_tampering(worktree: &Path, before_sha: &st
         }
     }
 
-    if let Ok(old_idx_raw) = run_git_raw_stdout(
-        worktree,
-        &["show", &format!("{before_sha}:library/index.toml")],
-    )
-    .await
-        && let Ok(now_idx_raw) =
-            tokio::fs::read_to_string(worktree.join("library/index.toml")).await
-        && let (Ok(old_idx), Ok(now_idx)) = (
-            toml::from_str::<LibraryIndex>(&old_idx_raw),
-            toml::from_str::<LibraryIndex>(&now_idx_raw),
+    let touched_idx = touched_paths_under(worktree, before_sha, "library/index.toml").await;
+    if !touched_idx.is_empty() {
+        let old_idx_raw = run_git_raw_stdout(
+            worktree,
+            &["show", &format!("{before_sha}:library/index.toml")],
         )
-    {
-        for (sid, old_src) in &old_idx.sources {
-            if let Some(now_src) = now_idx.sources.get(sid)
-                && old_src.provenance != now_src.provenance
-            {
+        .await
+        .ok();
+        let old_idx: LibraryIndex = old_idx_raw
+            .as_deref()
+            .and_then(|s| toml::from_str(s).ok())
+            .unwrap_or_default();
+        let now_idx_raw = match tokio::fs::read_to_string(worktree.join("library/index.toml")).await
+        {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if old_idx_raw.is_some() {
+                    revert_rel_path(worktree, before_sha, "library/index.toml").await;
+                    bail!("agent attempted to delete `library/index.toml` (reverted and halted)");
+                }
+                None
+            }
+            Err(e) => {
                 revert_rel_path(worktree, before_sha, "library/index.toml").await;
-                bail!(
-                    "agent attempted to change library source `{sid}` provenance from `{}` to `{}` in `library/index.toml` (reverted and halted)",
-                    old_src.provenance.label(),
-                    now_src.provenance.label()
-                );
+                bail!("failed to read `library/index.toml` ({e}); reverted and halted");
+            }
+        };
+        if let Some(raw) = now_idx_raw {
+            let now_idx: LibraryIndex = match toml::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    revert_rel_path(worktree, before_sha, "library/index.toml").await;
+                    bail!("agent corrupted `library/index.toml` ({e}); reverted and halted");
+                }
+            };
+            for (sid, old_src) in &old_idx.sources {
+                match now_idx.sources.get(sid) {
+                    None => {
+                        revert_rel_path(worktree, before_sha, "library/index.toml").await;
+                        bail!(
+                            "agent attempted to delete library source `{sid}` from `library/index.toml` (reverted and halted)"
+                        );
+                    }
+                    Some(now_src) if old_src.provenance != now_src.provenance => {
+                        revert_rel_path(worktree, before_sha, "library/index.toml").await;
+                        bail!(
+                            "agent attempted to change library source `{sid}` provenance from `{}` to `{}` in `library/index.toml` (reverted and halted)",
+                            old_src.provenance.label(),
+                            now_src.provenance.label()
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (sid, now_src) in &now_idx.sources {
+                if old_idx.sources.contains_key(sid) {
+                    continue;
+                }
+                match now_src.provenance {
+                    crate::model::SourceProvenance::LocalPdf => {
+                        if crate::library::resolve_local_pdf_blob(worktree, sid, now_src).is_err() {
+                            revert_rel_path(worktree, before_sha, "library/index.toml").await;
+                            bail!(
+                                "agent attempted to add unbacked `local_pdf` source `{sid}` to `library/index.toml` without a real PDF blob on disk (reverted and halted)"
+                            );
+                        }
+                    }
+                    crate::model::SourceProvenance::OpenedTex => {
+                        let has_tex = now_src.tex_dir.as_deref().is_some_and(|d| {
+                            crate::workspace::safe_join(&worktree.join("library"), d).is_ok_and(
+                                |p| {
+                                    p.is_dir()
+                                        && std::fs::read_dir(&p)
+                                            .is_ok_and(|mut it| it.next().is_some())
+                                },
+                            )
+                        });
+                        if !has_tex {
+                            revert_rel_path(worktree, before_sha, "library/index.toml").await;
+                            bail!(
+                                "agent attempted to add unbacked `opened_tex` source `{sid}` to `library/index.toml` without unpacked `.tex` files on disk (reverted and halted)"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -893,37 +1271,62 @@ async fn verify_no_role_or_provenance_tampering(worktree: &Path, before_sha: &st
         if !rel.ends_with("/sources.toml") {
             continue;
         }
-        let Ok(old_raw) =
-            run_git_raw_stdout(worktree, &["show", &format!("{before_sha}:{rel}")]).await
-        else {
-            continue;
-        };
-        let Ok(now_raw) = tokio::fs::read_to_string(worktree.join(&rel)).await else {
-            revert_rel_path(worktree, before_sha, &rel).await;
-            bail!("agent attempted to delete `{rel}` (reverted and halted)");
-        };
-        if let (Ok(old_sf), Ok(now_sf)) = (
-            toml::from_str::<SourcesFile>(&old_raw),
-            toml::from_str::<SourcesFile>(&now_raw),
-        ) {
-            for (sid, old_src) in &old_sf.sources {
-                match now_sf.sources.get(sid) {
-                    None => {
-                        revert_rel_path(worktree, before_sha, &rel).await;
-                        bail!(
-                            "agent attempted to delete source `{sid}` from `{rel}` (reverted and halted)"
-                        );
-                    }
-                    Some(now_src) if old_src.provenance != now_src.provenance => {
-                        revert_rel_path(worktree, before_sha, &rel).await;
-                        bail!(
-                            "agent attempted to change source `{sid}` provenance from `{}` to `{}` in `{rel}` (reverted and halted)",
-                            old_src.provenance.label(),
-                            now_src.provenance.label()
-                        );
-                    }
-                    Some(_) => {}
+        let old_raw_opt = run_git_raw_stdout(worktree, &["show", &format!("{before_sha}:{rel}")])
+            .await
+            .ok();
+        let now_raw = match tokio::fs::read_to_string(worktree.join(&rel)).await {
+            Ok(s) => s,
+            Err(_) => {
+                if old_raw_opt.is_some() {
+                    revert_rel_path(worktree, before_sha, &rel).await;
+                    bail!("agent attempted to delete `{rel}` (reverted and halted)");
                 }
+                continue;
+            }
+        };
+        let now_sf: SourcesFile = match toml::from_str(&now_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!("agent corrupted `{rel}` ({e}); reverted and halted");
+            }
+        };
+        let old_sf: SourcesFile = old_raw_opt
+            .as_deref()
+            .and_then(|s| toml::from_str(s).ok())
+            .unwrap_or_default();
+        for (sid, old_src) in &old_sf.sources {
+            match now_sf.sources.get(sid) {
+                None => {
+                    revert_rel_path(worktree, before_sha, &rel).await;
+                    bail!(
+                        "agent attempted to delete source `{sid}` from `{rel}` (reverted and halted)"
+                    );
+                }
+                Some(now_src) if old_src.provenance != now_src.provenance => {
+                    revert_rel_path(worktree, before_sha, &rel).await;
+                    bail!(
+                        "agent attempted to change source `{sid}` provenance from `{}` to `{}` in `{rel}` (reverted and halted)",
+                        old_src.provenance.label(),
+                        now_src.provenance.label()
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+        for (sid, now_src) in &now_sf.sources {
+            if !old_sf.sources.contains_key(sid)
+                && matches!(
+                    now_src.provenance,
+                    crate::model::SourceProvenance::LocalPdf
+                        | crate::model::SourceProvenance::OpenedTex
+                )
+            {
+                revert_rel_path(worktree, before_sha, &rel).await;
+                bail!(
+                    "agent attempted to mint `{}` source `{sid}` in `{rel}` (reverted and halted)",
+                    now_src.provenance.label()
+                );
             }
         }
     }
@@ -1029,6 +1432,7 @@ async fn list_porcelain_entries(worktree: &Path) -> Vec<PorcelainEntry> {
     let out = Command::new("git")
         .args(["status", "--porcelain", "-uall", "-z"])
         .current_dir(worktree)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await;
     let raw = match out {
@@ -1056,6 +1460,7 @@ async fn list_porcelain_paths(worktree: &Path) -> Vec<String> {
 )]
 async fn stage_and_commit_worker_changes(
     wt_dir: &Path,
+    before_sha: &str,
     thread: &str,
     claim: &str,
     role_lbl: &str,
@@ -1063,10 +1468,37 @@ async fn stage_and_commit_worker_changes(
     fallback_ws: &Workspace,
     post_ws: Option<&Workspace>,
     log_tx: &Option<broadcast::Sender<String>>,
-) {
+) -> Result<bool> {
+    // Collapse any direct `git commit` created by the worker back into the working tree so
+    // every edit flows through out-of-scope reversion and protected-path guards.
+    let head_now = run_git(wt_dir, &["rev-parse", "HEAD"]).await?;
+    if head_now != before_sha {
+        let is_anc = Command::new("git")
+            .args(["merge-base", "--is-ancestor", before_sha, "HEAD"])
+            .current_dir(wt_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+        if !is_anc {
+            bail!(
+                "automated {role_lbl} worker rewrote Git history in worktree (HEAD `{head_now}` is not a descendant of `{before_sha}`)"
+            );
+        }
+        emit(
+            log_tx,
+            format!(
+                "[cook] [warn] {role_lbl} step created direct git commit(s) ({}..{}); collapsing through scoped commit filter.",
+                &before_sha[..7.min(before_sha.len())],
+                &head_now[..7.min(head_now.len())]
+            ),
+        );
+        run_git(wt_dir, &["reset", "--mixed", before_sha]).await?;
+    }
+
     let entries = list_porcelain_entries(wt_dir).await;
     if entries.is_empty() {
-        return;
+        return Ok(false);
     }
     let post_doc = post_ws
         .and_then(|ws| ws.threads.get(thread))
@@ -1261,15 +1693,16 @@ async fn stage_and_commit_worker_changes(
             ),
         );
         for p in tracked_stray.iter().chain(stray_rename_targets.iter()) {
-            let _ = run_git(wt_dir, &["reset", "-q", "HEAD", "--", p]).await;
+            run_git(wt_dir, &["reset", "-q", "HEAD", "--", p]).await?;
             let in_head = Command::new("git")
                 .args(["cat-file", "-e", &format!("HEAD:{p}")])
                 .current_dir(wt_dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
                 .output()
                 .await
                 .is_ok_and(|o| o.status.success());
             if in_head {
-                let _ = run_git(wt_dir, &["checkout", "HEAD", "--", p]).await;
+                run_git(wt_dir, &["checkout", "HEAD", "--", p]).await?;
             } else if stray_rename_targets.contains(p) {
                 let _ = std::fs::remove_file(wt_dir.join(p));
             }
@@ -1277,23 +1710,67 @@ async fn stage_and_commit_worker_changes(
     }
 
     if !in_scope_paths.is_empty() {
-        let mut add_args: Vec<&str> = Vec::with_capacity(in_scope_paths.len() + 2);
-        add_args.push("add");
-        add_args.push("--");
-        for p in &in_scope_paths {
-            add_args.push(p.as_str());
-        }
-        let _ = run_git(wt_dir, &add_args).await;
-        let has_staged = Command::new("git")
-            .args(["diff", "--cached", "--quiet"])
-            .current_dir(wt_dir)
-            .status()
-            .await
-            .is_ok_and(|s| !s.success());
-        if has_staged {
-            let _ = run_git(wt_dir, &["commit", "-m", commit_msg]).await;
-        }
+        let paths: Vec<&str> = in_scope_paths.iter().map(String::as_str).collect();
+        return stage_and_commit_paths(wt_dir, &paths, commit_msg).await;
     }
+    Ok(false)
+}
+
+/// Process-wide mutex serializing `git worktree add`, `worktree remove`, and `worktree prune`
+/// so concurrent Cook/Swarm workers never race inside `.git/worktrees/*/commondir`.
+///
+/// Global lock hierarchy (strict partial order, never reversed):
+/// `sync_lock` -> `evidence_lock` -> `worktree_lock()`.
+pub(crate) fn worktree_lock() -> &'static tokio::sync::Mutex<()> {
+    static WORKTREE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    WORKTREE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Callback fired right after `git worktree add` succeeds so callers (like Swarm) can record
+/// the linked worktree path and `base_sha` before any worker step runs or fails.
+pub(crate) type CookWorktreeCallback = Arc<dyn Fn(&Path, &str) + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct CookRuntimeHooks {
+    pub(crate) branch_override: Option<String>,
+    pub(crate) log_tx: Option<broadcast::Sender<String>>,
+    pub(crate) phase_cb: Option<CookPhaseCallback>,
+    pub(crate) worktree_cb: Option<CookWorktreeCallback>,
+    pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
+    pub(crate) sync_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// Reload the worktree after a worker turn and verify the target card still exists and parses
+/// cleanly without introducing parse errors (prevents committing corrupt frontmatter or panicking).
+fn verify_target_card_parses_cleanly(
+    wt_dir: &Path,
+    thread: &str,
+    claim: &str,
+) -> Result<Workspace> {
+    let ws_post = Workspace::load(wt_dir).with_context(|| {
+        format!("workspace failed to load after worker edit on `{thread}/{claim}`")
+    })?;
+    let td = ws_post.threads.get(thread).ok_or_else(|| {
+        anyhow!(
+            "thread `{thread}` is missing from worktree after worker edit on `{thread}/{claim}`"
+        )
+    })?;
+    if !td.claims.contains_key(claim) {
+        let card_fname = format!("{claim}.md");
+        let card_err = td
+            .parse_errors
+            .iter()
+            .chain(ws_post.parse_errors.iter())
+            .find(|e| e.contains(&card_fname) || e.contains(claim))
+            .cloned();
+        if let Some(detail) = card_err {
+            bail!(
+                "worker corrupted target card `{thread}/{claim}` (refusing to commit invalid frontmatter): {detail}"
+            );
+        }
+        bail!("target card `{thread}/{claim}` is missing or unparseable after worker edit");
+    }
+    Ok(ws_post)
 }
 
 /// Run a bounded unattended research loop on an isolated git worktree/branch.
@@ -1318,10 +1795,6 @@ fn notify_phase(cb: &Option<CookPhaseCallback>, phase: CookPhase, step: usize, m
 }
 
 /// Like `run_cook`, with optional custom branch name, structured phase callbacks, and cancellation.
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy monolith; split incrementally"
-)]
 pub async fn run_cook_with_hooks(
     ws_root: &Path,
     opts: CookOptions,
@@ -1330,6 +1803,44 @@ pub async fn run_cook_with_hooks(
     phase_cb: Option<CookPhaseCallback>,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<CookOutcome> {
+    run_cook_with_runtime_hooks(
+        ws_root,
+        opts,
+        CookRuntimeHooks {
+            branch_override,
+            log_tx,
+            phase_cb,
+            worktree_cb: None,
+            cancel_rx,
+            sync_lock: None,
+        },
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy monolith; split incrementally"
+)]
+pub(crate) async fn run_cook_with_runtime_hooks(
+    ws_root: &Path,
+    opts: CookOptions,
+    hooks: CookRuntimeHooks,
+) -> Result<CookOutcome> {
+    let CookRuntimeHooks {
+        branch_override,
+        log_tx,
+        phase_cb,
+        worktree_cb,
+        cancel_rx,
+        sync_lock,
+    } = hooks;
+    if is_cook_worker_env() {
+        bail!(
+            "refusing to run `autocrank cook` inside an automated cook/swarm worker (`{}=1`): workers must not spawn recursive cook loops",
+            crate::drivers::COOK_WORKER_ENV
+        );
+    }
     if opts.max_steps == 0 || opts.max_steps > 20 {
         bail!("max_steps must be between 1 and 20");
     }
@@ -1415,8 +1926,16 @@ pub async fn run_cook_with_hooks(
         bail!("cannot combine `--claim` and `--for` in the same cook invocation");
     }
 
-    // Preflight unattended worker consent and bound check runners before spawning worktrees
-    if let Ok(ws_pre) = Workspace::load(ws_root) {
+    // Serialize preflight + `HEAD` capture + `git worktree add` against concurrent Swarm auto-land
+    // (`sync_lock -> worktree_lock()`) so queued workers never race with an in-flight `MERGE_HEAD`
+    // or branch from a different commit than `base_sha`.
+    let (base_sha, branch, wt_dir) = {
+        let _sync_guard = match sync_lock {
+            Some(ref lk) => Some(lk.lock().await),
+            None => None,
+        };
+
+        let ws_pre = Workspace::load(ws_root)?;
         if let Some(ref tk) = opts.for_target {
             let Some(doc) = ws_pre.card(&tk.thread, &tk.card) else {
                 bail!("target card `{}/{}` not found", tk.thread, tk.card);
@@ -1497,45 +2016,42 @@ pub async fn run_cook_with_hooks(
         for w in &git_pre.warnings {
             emit(&log_tx, format!("[cook] [note] {}", w.message));
         }
-    }
 
-    // Verify git repo exists with at least one commit.
-    let base_sha = run_git(ws_root, &["rev-parse", "--verify", "HEAD"])
-        .await
-        .context(
-            "autocrank cook requires a git repository with at least one commit (run `git init && git add -A && git commit -m init`)",
-        )?
-        .trim()
-        .to_string();
+        // Verify git repo exists with at least one commit.
+        let base_sha = run_git(ws_root, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .context(
+                "autocrank cook requires a git repository with at least one commit (run `git init && git add -A && git commit -m init`)",
+            )?
+            .trim()
+            .to_string();
 
-    let ts = format!(
-        "{}-{}",
-        Utc::now().format("%Y%m%d-%H%M%S-%3f"),
-        std::process::id()
-    );
-    let branch = branch_override.unwrap_or_else(|| format!("cook/{}/{}", opts.thread, ts));
-    let wt_slug = branch.replace('/', "-");
-    let wt_base = ws_root.join(".autocrank-worktrees");
-    tokio::fs::create_dir_all(&wt_base).await?;
-    let wt_dir: PathBuf = wt_base.join(format!("{wt_slug}-{ts}"));
+        let ts = format!(
+            "{}-{}",
+            Utc::now().format("%Y%m%d-%H%M%S-%3f"),
+            std::process::id()
+        );
+        let branch = branch_override.unwrap_or_else(|| format!("cook/{}/{}", opts.thread, ts));
+        let wt_slug = branch.replace('/', "-");
+        let wt_base = ws_root.join(".autocrank-worktrees");
+        tokio::fs::create_dir_all(&wt_base).await?;
+        let wt_dir: PathBuf = wt_base.join(format!("{wt_slug}-{ts}"));
 
-    let wt_dir_str = wt_dir
-        .to_str()
-        .ok_or_else(|| anyhow!("worktree path is not valid UTF-8: {}", wt_dir.display()))?;
-    // Serialize `git worktree add` across concurrent Cook workers: git scans `.git/worktrees/*/commondir`
-    // and fails with `failed to read .../commondir` if two workers create worktree dirs simultaneously.
-    {
-        static WORKTREE_ADD_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
-            std::sync::OnceLock::new();
-        let _wt_guard = WORKTREE_ADD_LOCK
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .lock()
-            .await;
-        run_git(
-            ws_root,
-            &["worktree", "add", "-b", &branch, wt_dir_str, "HEAD"],
-        )
-        .await?;
+        let wt_dir_str = wt_dir
+            .to_str()
+            .ok_or_else(|| anyhow!("worktree path is not valid UTF-8: {}", wt_dir.display()))?;
+        {
+            let _wt_guard = worktree_lock().lock().await;
+            run_git(
+                ws_root,
+                &["worktree", "add", "-b", &branch, wt_dir_str, &base_sha],
+            )
+            .await?;
+        }
+        (base_sha, branch, wt_dir)
+    };
+    if let Some(ref cb) = worktree_cb {
+        cb(&wt_dir, &base_sha);
     }
 
     emit(
@@ -1594,7 +2110,10 @@ pub async fn run_cook_with_hooks(
                     .threads
                     .get(&opts.thread)
                     .ok_or_else(|| anyhow!("thread `{}` not found", opts.thread))?;
-                let eval = &ws_eval.threads[&opts.thread];
+                let eval = ws_eval
+                    .threads
+                    .get(&opts.thread)
+                    .ok_or_else(|| anyhow!("thread evaluation for `{}` missing", opts.thread))?;
                 let Some(doc) = thread.claims.get(c) else {
                     bail!("card `{}/{}` not found", opts.thread, c);
                 };
@@ -1606,7 +2125,11 @@ pub async fn run_cook_with_hooks(
                         doc.frontmatter.kind.label()
                     );
                 }
-                if eval.states[c].has_suspect_taint() {
+                let card_state = eval
+                    .states
+                    .get(c)
+                    .ok_or_else(|| anyhow!("evaluation state for `{}/{}` missing", opts.thread, c))?;
+                if card_state.has_suspect_taint() {
                     bail!(
                         "card `{}/{}` depends on a `suspect` source excerpt — clear or resolve it before running `cook`",
                         opts.thread,
@@ -1723,10 +2246,20 @@ pub async fn run_cook_with_hooks(
             .threads
             .get(&step_thread)
             .ok_or_else(|| anyhow!("thread `{step_thread}` not found"))?;
-        let eval = &ws_eval.threads[&step_thread];
+        let target_doc = thread
+            .claims
+            .get(&target_claim)
+            .ok_or_else(|| anyhow!("card `{step_thread}/{target_claim}` not found"))?;
+        let eval = ws_eval
+            .threads
+            .get(&step_thread)
+            .ok_or_else(|| anyhow!("thread evaluation for `{step_thread}` missing"))?;
         let target_key = (step_thread.clone(), target_claim.clone());
 
-        let cur_eval = &eval.states[&target_claim];
+        let cur_eval = eval
+            .states
+            .get(&target_claim)
+            .ok_or_else(|| anyhow!("evaluation state for `{step_thread}/{target_claim}` missing"))?;
         let cur_state = cur_eval.state;
         if !last_refereed_sha.contains_key(&target_key)
             && thread
@@ -1766,14 +2299,13 @@ pub async fn run_cook_with_hooks(
             &log_tx,
             format!(
                 "[cook] step {step}/{}: target `{step_thread}/{target_claim}` (state={:?}, hash={})",
-                opts.max_steps,
-                cur_state,
-                eval.states[&target_claim].short_hash
+                opts.max_steps, cur_state, cur_eval.short_hash
             ),
         );
 
-        // 1. If untested, run falsification-first step!
-        if cur_state == EpistemicState::Untested {
+        // 1. If untested (and no bound check has already failed), run falsification-first step!
+        let mut ran_checks_this_step = false;
+        if cur_state == EpistemicState::Untested && !cur_eval.has_failed_check {
             notify_phase(
                 &phase_cb,
                 CookPhase::Falsifying,
@@ -1831,18 +2363,17 @@ pub async fn run_cook_with_hooks(
             verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
             verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
             verify_no_role_or_provenance_tampering(&wt_dir, &before_sha).await?;
-            let ws_post_falsify = Workspace::load(&wt_dir).ok();
-            let after_falsify_hash = ws_post_falsify.as_ref().and_then(|w| {
-                evaluate_workspace(w)
-                    .card(&step_thread, &target_claim)
-                    .map(|s| s.merkle_hash.clone())
-            });
+            let ws_post_falsify =
+                verify_target_card_parses_cleanly(&wt_dir, &step_thread, &target_claim)?;
+            let after_falsify_hash = evaluate_workspace(&ws_post_falsify)
+                .card(&step_thread, &target_claim)
+                .map(|s| s.merkle_hash.clone());
             let entry = crate::ledger::build_ledger_entry(
                 "falsify",
                 "dev",
                 &step_thread,
                 Some(&target_claim),
-                Some(&eval.states[&target_claim].merkle_hash),
+                Some(&cur_eval.merkle_hash),
                 after_falsify_hash.as_deref(),
                 &opts.dev_driver,
                 Some(opts.dev_effort.as_str()),
@@ -1852,23 +2383,28 @@ pub async fn run_cook_with_hooks(
             crate::ledger::record_run_ledger_best_effort(ws_root, &entry);
             stage_and_commit_worker_changes(
                 &wt_dir,
+                &before_sha,
                 &step_thread,
                 &target_claim,
                 "falsify",
                 &format!("cook({step_thread}): falsify {target_claim}"),
                 &ws,
-                ws_post_falsify.as_ref(),
+                Some(&ws_post_falsify),
                 &log_tx,
             )
-            .await;
+            .await?;
 
-            // Execute any falsification checks immediately
+            // Execute any bound checks immediately
             notify_phase(&phase_cb, CookPhase::Checking, step, "Running bound checks");
-            let ws_after = Workspace::load(&wt_dir)?;
-            let checks = ws_after.threads[&step_thread].claims[&target_claim]
+            let ws_after = verify_target_card_parses_cleanly(&wt_dir, &step_thread, &target_claim)?;
+            let checks = ws_after
+                .card(&step_thread, &target_claim)
+                .ok_or_else(|| anyhow!("card `{step_thread}/{target_claim}` missing after falsify"))?
                 .frontmatter
                 .checks
                 .clone();
+            let mut check_cancelled = false;
+            let mut non_falsif_check_failed: Option<String> = None;
             for ch in checks {
                 emit(
                     &log_tx,
@@ -1878,7 +2414,26 @@ pub async fn run_cook_with_hooks(
                         ch.kind.label()
                     ),
                 );
-                let rec = run_bound_check(&ws_after, &step_thread, &target_claim, &ch.id).await?;
+                let rec = match run_cook_bound_check(
+                    &wt_dir,
+                    &ws_after,
+                    &step_thread,
+                    &target_claim,
+                    &ch.id,
+                    step_dur,
+                    cancel_rx.clone(),
+                )
+                .await?
+                {
+                    BoundCheckOutcome::Completed(rec) => rec,
+                    BoundCheckOutcome::Cancelled => {
+                        check_cancelled = true;
+                        break;
+                    }
+                    BoundCheckOutcome::TimedOut(d) => {
+                        bail!("bound check `{}` timed out after {}s", ch.id, d.as_secs())
+                    }
+                };
                 emit(
                     &log_tx,
                     format!(
@@ -1887,16 +2442,13 @@ pub async fn run_cook_with_hooks(
                     ),
                 );
                 if ch.kind == CheckKind::Falsification && !rec.passed {
-                    let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
-                    let _ = run_git(
+                    commit_card_evidence(
                         &wt_dir,
-                        &[
-                            "commit",
-                            "-m",
-                            &format!("evidence({step_thread}): falsified {target_claim}"),
-                        ],
+                        &step_thread,
+                        &target_claim,
+                        &format!("evidence({step_thread}): falsified {target_claim}"),
                     )
-                    .await;
+                    .await?;
                     emit(
                         &log_tx,
                         format!(
@@ -1913,252 +2465,314 @@ pub async fn run_cook_with_hooks(
                         summary: format!("Falsification check `{}` failed", ch.id),
                     });
                 }
-            }
-            let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
-            let _ = run_git(
-                &wt_dir,
-                &[
-                    "commit",
-                    "-m",
-                    &format!("evidence({step_thread}): falsify checks {target_claim}"),
-                ],
-            )
-            .await;
-            continue;
-        }
-
-        if is_cancelled(&cancel_rx) {
-            emit(&log_tx, "[cook] cancelled before develop step.".into());
-            final_phase = CookPhase::Stopped;
-            summary = "Cancelled".into();
-            break;
-        }
-
-        // 2. Scoped fix (if RefereeGap / Falsified / failed check / direct unwaived gap)
-        //    or develop step (if Stale / formal thread missing passing formal_proof check)
-        let before_develop_hash = cur_eval.merkle_hash.clone();
-        let before_check_digest = card_check_state_digest(thread, &thread.claims[&target_claim]);
-        let needs_fix = matches!(
-            cur_state,
-            EpistemicState::RefereeGap | EpistemicState::Falsified
-        ) || cur_eval.has_failed_check
-            || cur_eval.has_direct_unwaived_gap();
-        let needs_develop =
-            cur_state == EpistemicState::Stale || cur_eval.has_direct_missing_formal();
-        if needs_fix {
-            seen_rejected_states.insert((
-                step_thread.clone(),
-                target_claim.clone(),
-                before_develop_hash.clone(),
-                before_check_digest.clone(),
-            ));
-        }
-        if needs_fix || needs_develop {
-            let role = if needs_fix {
-                PromptRole::Fix
-            } else {
-                PromptRole::Develop
-            };
-            let role_lbl = if role == PromptRole::Fix {
-                "fix"
-            } else {
-                "develop"
-            };
-            notify_phase(
-                &phase_cb,
-                CookPhase::Developing,
-                step,
-                &format!("Developing ({role_lbl}, {})", opts.dev_driver),
-            );
-            emit(
-                &log_tx,
-                format!("[cook] invoking {role_lbl} ({}) ...", opts.dev_driver),
-            );
-            let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
-            let mut prompt = compose_prompt(&ws, &step_thread, Some(&target_claim), role)?;
-            append_cook_worker_instructions(&mut prompt, &step_thread, &target_claim);
-            let dev_opts = InvokeOptions {
-                role: DriverRole::Dev,
-                model: opts.dev_model.clone(),
-                effort: Some(opts.dev_effort),
-                no_session_persistence: false,
-                cook_worker: true,
-                system_prompt: None,
-            };
-            let inv = match timeout(
-                step_dur,
-                invoke_driver_with_options_streaming(
-                    &dev_drv,
-                    &prompt,
-                    &wt_dir,
-                    &dev_opts,
-                    log_tx.as_ref(),
-                    cancel_rx.clone(),
-                ),
-            )
-            .await
-            {
-                Ok(Ok(inv)) => inv,
-                Ok(Err(_)) if is_cancelled(&cancel_rx) => {
-                    emit(&log_tx, format!("[cook] cancelled during {role_lbl} step."));
-                    final_phase = CookPhase::Stopped;
-                    summary = "Cancelled".into();
-                    break;
+                if !rec.passed && non_falsif_check_failed.is_none() {
+                    non_falsif_check_failed = Some(ch.id.clone());
                 }
-                Ok(Err(e)) => {
-                    return Err(wrap_driver_err(
-                        &opts.dev_driver,
-                        opts.dev_model.as_deref(),
-                        e,
-                    ));
-                }
-                Err(_) => bail!("develop step timed out"),
-            };
-            for w in &inv.warnings {
-                emit(&log_tx, format!("[warn] {w}"));
             }
-            verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
-            verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
-            verify_no_role_or_provenance_tampering(&wt_dir, &before_sha).await?;
-            let ws_post_dev = Workspace::load(&wt_dir).ok();
-            let after_dev_hash = ws_post_dev.as_ref().and_then(|w| {
-                evaluate_workspace(w)
-                    .card(&step_thread, &target_claim)
-                    .map(|s| s.merkle_hash.clone())
-            });
-            let entry = crate::ledger::build_ledger_entry(
-                role_lbl,
-                "dev",
-                &step_thread,
-                Some(&target_claim),
-                Some(&before_develop_hash),
-                after_dev_hash.as_deref(),
-                &opts.dev_driver,
-                Some(opts.dev_effort.as_str()),
-                "ok",
-                &inv,
-            );
-            crate::ledger::record_run_ledger_best_effort(ws_root, &entry);
-            stage_and_commit_worker_changes(
+            if check_cancelled {
+                emit(&log_tx, "[cook] cancelled during bound checks.".into());
+                final_phase = CookPhase::Stopped;
+                summary = "Cancelled".into();
+                break;
+            }
+            commit_card_evidence(
                 &wt_dir,
                 &step_thread,
                 &target_claim,
-                role_lbl,
-                &format!("cook({step_thread}): develop {target_claim}"),
-                &ws,
-                ws_post_dev.as_ref(),
-                &log_tx,
+                &format!("evidence({step_thread}): falsify checks {target_claim}"),
             )
-            .await;
+            .await?;
+            if let Some(failed_id) = non_falsif_check_failed {
+                final_phase = CookPhase::Gap;
+                summary = format!("Bound check `{failed_id}` failed during falsify step");
+                emit(
+                    &log_tx,
+                    format!(
+                        "[cook] bound check `{failed_id}` failed during falsify on `{step_thread}/{target_claim}`; advancing to fix step instead of invoking referee."
+                    ),
+                );
+                continue;
+            }
+            ran_checks_this_step = true;
+        }
 
-            // If a fix step left the card in a previously rejected (merkle_hash, check_state_digest)
-            // state (A -> A stagnation OR A -> B -> A oscillation), stop BEFORE running checks or
-            // paying for a redundant referee pass (still allowing check-script-only fixes!).
-            if matches!(
+        if !ran_checks_this_step {
+            if is_cancelled(&cancel_rx) {
+                emit(&log_tx, "[cook] cancelled before develop step.".into());
+                final_phase = CookPhase::Stopped;
+                summary = "Cancelled".into();
+                break;
+            }
+
+            // 2. Scoped fix (if RefereeGap / Falsified / failed check / direct unwaived gap)
+            //    or develop step (if Stale / formal thread missing passing formal_proof check)
+            let before_develop_hash = cur_eval.merkle_hash.clone();
+            let before_check_digest = card_check_state_digest(thread, target_doc);
+            let needs_fix = matches!(
                 cur_state,
                 EpistemicState::RefereeGap | EpistemicState::Falsified
-            ) {
-                let ws_post = Workspace::load(&wt_dir)?;
-                let post_eval = evaluate_workspace(&ws_post);
-                let after_hash = post_eval.threads[&step_thread].states[&target_claim]
-                    .merkle_hash
-                    .clone();
-                let after_check_digest = card_check_state_digest(
-                    &ws_post.threads[&step_thread],
-                    &ws_post.threads[&step_thread].claims[&target_claim],
-                );
-                let state_key = (
+            ) || cur_eval.has_failed_check
+                || cur_eval.has_direct_unwaived_gap();
+            let needs_develop =
+                cur_state == EpistemicState::Stale || cur_eval.has_direct_missing_formal();
+            let track_stagnation = needs_fix || cur_eval.has_direct_missing_formal();
+            if track_stagnation {
+                seen_rejected_states.insert((
                     step_thread.clone(),
                     target_claim.clone(),
-                    after_hash.clone(),
-                    after_check_digest.clone(),
+                    before_develop_hash.clone(),
+                    before_check_digest.clone(),
+                ));
+            }
+            if needs_fix || needs_develop {
+                let role = if needs_fix {
+                    PromptRole::Fix
+                } else {
+                    PromptRole::Develop
+                };
+                let role_lbl = if role == PromptRole::Fix {
+                    "fix"
+                } else {
+                    "develop"
+                };
+                notify_phase(
+                    &phase_cb,
+                    CookPhase::Developing,
+                    step,
+                    &format!("Developing ({role_lbl}, {})", opts.dev_driver),
                 );
-                if seen_rejected_states.contains(&state_key) {
-                    let kind_lbl = if after_hash == before_develop_hash
-                        && after_check_digest == before_check_digest
-                    {
-                        "stagnation detected: fix step left card and checks unchanged"
-                    } else {
-                        "oscillation detected (A -> B -> A): fix step reverted card and checks to a previously rejected state"
-                    };
+                emit(
+                    &log_tx,
+                    format!("[cook] invoking {role_lbl} ({}) ...", opts.dev_driver),
+                );
+                let before_sha = run_git(&wt_dir, &["rev-parse", "HEAD"]).await?;
+                let mut prompt = compose_prompt(&ws, &step_thread, Some(&target_claim), role)?;
+                append_cook_worker_instructions(&mut prompt, &step_thread, &target_claim);
+                let dev_opts = InvokeOptions {
+                    role: DriverRole::Dev,
+                    model: opts.dev_model.clone(),
+                    effort: Some(opts.dev_effort),
+                    no_session_persistence: false,
+                    cook_worker: true,
+                    system_prompt: None,
+                };
+                let inv = match timeout(
+                    step_dur,
+                    invoke_driver_with_options_streaming(
+                        &dev_drv,
+                        &prompt,
+                        &wt_dir,
+                        &dev_opts,
+                        log_tx.as_ref(),
+                        cancel_rx.clone(),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(inv)) => inv,
+                    Ok(Err(_)) if is_cancelled(&cancel_rx) => {
+                        emit(&log_tx, format!("[cook] cancelled during {role_lbl} step."));
+                        final_phase = CookPhase::Stopped;
+                        summary = "Cancelled".into();
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        return Err(wrap_driver_err(
+                            &opts.dev_driver,
+                            opts.dev_model.as_deref(),
+                            e,
+                        ));
+                    }
+                    Err(_) => bail!("develop step timed out"),
+                };
+                for w in &inv.warnings {
+                    emit(&log_tx, format!("[warn] {w}"));
+                }
+                verify_no_evidence_tampering(&wt_dir, &before_sha).await?;
+                verify_no_excerpt_self_verification(&wt_dir, &before_sha).await?;
+                verify_no_role_or_provenance_tampering(&wt_dir, &before_sha).await?;
+                let ws_post_dev =
+                    verify_target_card_parses_cleanly(&wt_dir, &step_thread, &target_claim)?;
+                let after_dev_hash = evaluate_workspace(&ws_post_dev)
+                    .card(&step_thread, &target_claim)
+                    .map(|s| s.merkle_hash.clone());
+                let entry = crate::ledger::build_ledger_entry(
+                    role_lbl,
+                    "dev",
+                    &step_thread,
+                    Some(&target_claim),
+                    Some(&before_develop_hash),
+                    after_dev_hash.as_deref(),
+                    &opts.dev_driver,
+                    Some(opts.dev_effort.as_str()),
+                    "ok",
+                    &inv,
+                );
+                crate::ledger::record_run_ledger_best_effort(ws_root, &entry);
+                stage_and_commit_worker_changes(
+                    &wt_dir,
+                    &before_sha,
+                    &step_thread,
+                    &target_claim,
+                    role_lbl,
+                    &format!("cook({step_thread}): develop {target_claim}"),
+                    &ws,
+                    Some(&ws_post_dev),
+                    &log_tx,
+                )
+                .await?;
+
+                // If a fix/develop step left the card in a previously rejected
+                // `(merkle_hash, check_state_digest)` state (A -> A stagnation OR A -> B -> A
+                // oscillation), stop BEFORE running checks or paying for a redundant referee pass.
+                if track_stagnation {
+                    let ws_post =
+                        verify_target_card_parses_cleanly(&wt_dir, &step_thread, &target_claim)?;
+                    let post_eval = evaluate_workspace(&ws_post);
+                    let after_hash = post_eval
+                        .card(&step_thread, &target_claim)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "evaluation state for `{step_thread}/{target_claim}` missing after fix"
+                            )
+                        })?
+                        .merkle_hash
+                        .clone();
+                    let post_td = ws_post
+                        .threads
+                        .get(&step_thread)
+                        .ok_or_else(|| anyhow!("thread `{step_thread}` missing after fix"))?;
+                    let post_doc = post_td.claims.get(&target_claim).ok_or_else(|| {
+                        anyhow!("card `{step_thread}/{target_claim}` missing after fix")
+                    })?;
+                    let after_check_digest = card_check_state_digest(post_td, post_doc);
+                    let state_key = (
+                        step_thread.clone(),
+                        target_claim.clone(),
+                        after_hash.clone(),
+                        after_check_digest.clone(),
+                    );
+                    if seen_rejected_states.contains(&state_key) {
+                        let kind_lbl = if after_hash == before_develop_hash
+                            && after_check_digest == before_check_digest
+                        {
+                            "stagnation detected: fix step left card and checks unchanged"
+                        } else {
+                            "oscillation detected (A -> B -> A): fix step reverted card and checks to a previously rejected state"
+                        };
+                        emit(
+                            &log_tx,
+                            format!(
+                                "[cook] {kind_lbl} on `{step_thread}/{target_claim}` ({}); skipping redundant checks/referee and stopping early.",
+                                &after_hash[..7.min(after_hash.len())]
+                            ),
+                        );
+                        final_phase = if cur_state == EpistemicState::Falsified {
+                            CookPhase::Falsified
+                        } else {
+                            CookPhase::Gap
+                        };
+                        summary =
+                            "Stagnation/oscillation: state unchanged or revisited after fix".into();
+                        break;
+                    }
+                }
+            }
+
+            if is_cancelled(&cancel_rx) {
+                emit(&log_tx, "[cook] cancelled before bound checks.".into());
+                final_phase = CookPhase::Stopped;
+                summary = "Cancelled".into();
+                break;
+            }
+
+            // 3. Deterministic gate: re-run all bound checks on current Merkle hash
+            notify_phase(&phase_cb, CookPhase::Checking, step, "Running bound checks");
+            let ws_gate = verify_target_card_parses_cleanly(&wt_dir, &step_thread, &target_claim)?;
+            let checks = ws_gate
+                .card(&step_thread, &target_claim)
+                .ok_or_else(|| {
+                    anyhow!("card `{step_thread}/{target_claim}` missing before gate checks")
+                })?
+                .frontmatter
+                .checks
+                .clone();
+            let mut gate_cancelled = false;
+            for ch in checks {
+                emit(
+                    &log_tx,
+                    format!("[cook] gate check `{}` ({}) ...", ch.id, ch.kind.label()),
+                );
+                let rec = match run_cook_bound_check(
+                    &wt_dir,
+                    &ws_gate,
+                    &step_thread,
+                    &target_claim,
+                    &ch.id,
+                    step_dur,
+                    cancel_rx.clone(),
+                )
+                .await?
+                {
+                    BoundCheckOutcome::Completed(rec) => rec,
+                    BoundCheckOutcome::Cancelled => {
+                        gate_cancelled = true;
+                        break;
+                    }
+                    BoundCheckOutcome::TimedOut(d) => {
+                        bail!("bound check `{}` timed out after {}s", ch.id, d.as_secs())
+                    }
+                };
+                emit(
+                    &log_tx,
+                    format!(
+                        "[cook] check `{}` passed={} (exit {})",
+                        ch.id, rec.passed, rec.exit_code
+                    ),
+                );
+                if ch.kind == CheckKind::Falsification && !rec.passed {
                     emit(
                         &log_tx,
                         format!(
-                            "[cook] {kind_lbl} on `{step_thread}/{target_claim}` ({}); skipping redundant checks/referee and stopping early.",
-                            &after_hash[..7.min(after_hash.len())]
+                            "[cook] HALT: falsification failed after develop on `{step_thread}/{target_claim}`."
                         ),
                     );
-                    final_phase = if cur_state == EpistemicState::Falsified {
-                        CookPhase::Falsified
-                    } else {
-                        CookPhase::Gap
-                    };
-                    summary = "Stagnation/oscillation: state unchanged or revisited after fix"
-                        .into();
-                    break;
+                    commit_card_evidence(
+                        &wt_dir,
+                        &step_thread,
+                        &target_claim,
+                        &format!("evidence({step_thread}): failed check {target_claim}"),
+                    )
+                    .await?;
+                    return Ok(CookOutcome {
+                        branch: branch.clone(),
+                        worktree: wt_dir.clone(),
+                        base_sha: base_sha.clone(),
+                        final_phase: CookPhase::Falsified,
+                        steps_run,
+                        summary: format!("Falsification check `{}` failed", ch.id),
+                    });
                 }
             }
-        }
-
-        if is_cancelled(&cancel_rx) {
-            emit(&log_tx, "[cook] cancelled before bound checks.".into());
-            final_phase = CookPhase::Stopped;
-            summary = "Cancelled".into();
-            break;
-        }
-
-        // 3. Deterministic gate: re-run all bound checks on current Merkle hash
-        notify_phase(&phase_cb, CookPhase::Checking, step, "Running bound checks");
-        let ws_gate = Workspace::load(&wt_dir)?;
-        let checks = ws_gate.threads[&step_thread].claims[&target_claim]
-            .frontmatter
-            .checks
-            .clone();
-        for ch in checks {
-            emit(
-                &log_tx,
-                format!("[cook] gate check `{}` ({}) ...", ch.id, ch.kind.label()),
-            );
-            let rec = run_bound_check(&ws_gate, &step_thread, &target_claim, &ch.id).await?;
-            emit(
-                &log_tx,
-                format!(
-                    "[cook] check `{}` passed={} (exit {})",
-                    ch.id, rec.passed, rec.exit_code
-                ),
-            );
-            if ch.kind == CheckKind::Falsification && !rec.passed {
-                emit(
-                    &log_tx,
-                    format!("[cook] HALT: falsification failed after develop on `{step_thread}/{target_claim}`."),
-                );
-                let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
-                let _ = run_git(
-                    &wt_dir,
-                    &[
-                        "commit",
-                        "-m",
-                        &format!("evidence({step_thread}): failed check {target_claim}"),
-                    ],
-                )
-                .await;
-                return Ok(CookOutcome {
-                    branch: branch.clone(),
-                    worktree: wt_dir.clone(),
-                    base_sha: base_sha.clone(),
-                    final_phase: CookPhase::Falsified,
-                    steps_run,
-                    summary: format!("Falsification check `{}` failed", ch.id),
-                });
+            if gate_cancelled {
+                emit(&log_tx, "[cook] cancelled during bound checks.".into());
+                final_phase = CookPhase::Stopped;
+                summary = "Cancelled".into();
+                break;
             }
         }
 
         // 4. Deterministic referee pre-checks before paying for an LLM referee call
-        let ws_ref = Workspace::load(&wt_dir)?;
-        let ref_check_digest = card_check_state_digest(
-            &ws_ref.threads[&step_thread],
-            &ws_ref.threads[&step_thread].claims[&target_claim],
-        );
+        let ws_ref = verify_target_card_parses_cleanly(&wt_dir, &step_thread, &target_claim)?;
+        let ref_td = ws_ref
+            .threads
+            .get(&step_thread)
+            .ok_or_else(|| anyhow!("thread `{step_thread}` missing before referee"))?;
+        let ref_doc = ref_td
+            .claims
+            .get(&target_claim)
+            .ok_or_else(|| anyhow!("card `{step_thread}/{target_claim}` missing before referee"))?;
+        let ref_check_digest = card_check_state_digest(ref_td, ref_doc);
         let prepared_ref: PreparedRefereePass = match prepare_referee_pass_with_diff_base(
             &ws_ref,
             &step_thread,
@@ -2184,16 +2798,13 @@ pub async fn run_cook_with_hooks(
                 for b in &precheck.blockers {
                     emit(&log_tx, format!("  [precheck:{}] {}", b.code, b.message));
                 }
-                let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
-                let _ = run_git(
+                commit_card_evidence(
                     &wt_dir,
-                    &[
-                        "commit",
-                        "-m",
-                        &format!("precheck({step_thread}): GAP on {target_claim}"),
-                    ],
+                    &step_thread,
+                    &target_claim,
+                    &format!("precheck({step_thread}): GAP on {target_claim}"),
                 )
-                .await;
+                .await?;
                 final_phase = CookPhase::Gap;
                 summary = format!("Pre-check blocked ({} blocker(s))", precheck.blockers.len());
                 let state_key = (
@@ -2259,6 +2870,11 @@ pub async fn run_cook_with_hooks(
                 break;
             }
             Err(e) => {
+                if e.downcast_ref::<crate::referee::RefereeParseError>()
+                    .is_some()
+                {
+                    return Err(e);
+                }
                 return Err(wrap_driver_err(
                     &opts.referee_driver,
                     opts.referee_model.as_deref(),
@@ -2270,16 +2886,13 @@ pub async fn run_cook_with_hooks(
             emit(&log_tx, format!("[warn] {w}"));
         }
         let mut verdict = out.governing_verdict;
-        let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
-        let _ = run_git(
+        commit_card_evidence(
             &wt_dir,
-            &[
-                "commit",
-                "-m",
-                &format!("referee({step_thread}): {verdict} on {target_claim}"),
-            ],
+            &step_thread,
+            &target_claim,
+            &format!("referee({step_thread}): {verdict} on {target_claim}"),
         )
-        .await;
+        .await?;
         if let Ok(head_after_ref) = run_git(&wt_dir, &["rev-parse", "HEAD"]).await {
             last_refereed_sha.insert(target_key.clone(), head_after_ref);
         }
@@ -2358,6 +2971,11 @@ pub async fn run_cook_with_hooks(
                         break;
                     }
                     Err(e) => {
+                        if e.downcast_ref::<crate::referee::RefereeParseError>()
+                            .is_some()
+                        {
+                            return Err(e);
+                        }
                         return Err(wrap_driver_err(
                             so_name,
                             second_opinion_model_norm.as_deref(),
@@ -2369,18 +2987,13 @@ pub async fn run_cook_with_hooks(
                     emit(&log_tx, format!("[warn] {w}"));
                 }
                 verdict = so_out.governing_verdict;
-                let _ = run_git(&wt_dir, &["add", ".evidence"]).await;
-                let _ = run_git(
+                commit_card_evidence(
                     &wt_dir,
-                    &[
-                        "commit",
-                        "-m",
-                        &format!(
-                            "referee({step_thread}): second-opinion {verdict} on {target_claim}"
-                        ),
-                    ],
+                    &step_thread,
+                    &target_claim,
+                    &format!("referee({step_thread}): second-opinion {verdict} on {target_claim}"),
                 )
-                .await;
+                .await?;
                 if let Ok(head_after_so) = run_git(&wt_dir, &["rev-parse", "HEAD"]).await {
                     last_refereed_sha.insert(target_key.clone(), head_after_so);
                 }
@@ -2519,7 +3132,15 @@ pub async fn run_cook_with_hooks(
     if loop_res.is_err()
         || matches!(&loop_res, Ok(o) if o.final_phase == CookPhase::Stopped || o.steps_run == 0)
     {
-        cleanup_if_untouched_worktree(ws_root, &wt_dir, &branch, &base_sha, &log_tx).await;
+        cleanup_if_untouched_worktree(
+            ws_root,
+            &wt_dir,
+            &branch,
+            &base_sha,
+            &log_tx,
+            sync_lock.as_deref(),
+        )
+        .await;
     }
     loop_res
 }
@@ -2532,7 +3153,13 @@ async fn cleanup_if_untouched_worktree(
     branch: &str,
     base_sha: &str,
     log_tx: &Option<broadcast::Sender<String>>,
+    sync_lock: Option<&tokio::sync::Mutex<()>>,
 ) {
+    let _sync_guard = match sync_lock {
+        Some(lk) => Some(lk.lock().await),
+        None => None,
+    };
+    let _wt_guard = worktree_lock().lock().await;
     if !wt_dir.exists() {
         return;
     }
@@ -2547,10 +3174,10 @@ async fn cleanup_if_untouched_worktree(
         return;
     }
     if let Some(wt_str) = wt_dir.to_str() {
-        let _ = run_git(ws_root, &["worktree", "remove", "--force", wt_str]).await;
+        let _ = run_git(ws_root, &["worktree", "remove", "--force", "--", wt_str]).await;
     }
     let _ = run_git(ws_root, &["worktree", "prune"]).await;
-    let _ = run_git(ws_root, &["branch", "-D", branch]).await;
+    let _ = run_git(ws_root, &["branch", "-D", "--", branch]).await;
     emit(
         log_tx,
         format!("[cook] cleaned up untouched worktree and empty branch `{branch}`."),
@@ -2561,15 +3188,8 @@ async fn cleanup_if_untouched_worktree(
 // CLI `autocrank cook diff <branch>` & `autocrank cook merge <branch>`
 // ============================================================================
 
-/// Returns true when running inside an automated cook/swarm worker environment (`AUTOCRANK_COOK_WORKER=1`).
-pub fn is_cook_worker_env() -> bool {
-    std::env::var(crate::drivers::COOK_WORKER_ENV)
-        .ok()
-        .is_some_and(|v| {
-            let t = v.trim();
-            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
-        })
-}
+/// Returns true when running inside an automated cook/swarm worker environment (`AUTOCRANK_COOK_WORKER`).
+pub use crate::drivers::is_cook_worker_env;
 
 #[derive(Debug, Clone)]
 pub struct CookBranchInfo {
@@ -2802,12 +3422,26 @@ pub async fn detect_unauthorized_evidence_tampering(
     merge_base: &str,
     branch_ref: &str,
 ) -> Result<Vec<String>> {
+    detect_unauthorized_evidence_tampering_for_card(ws_root, merge_base, branch_ref, None).await
+}
+
+/// Audit `.evidence/` diffs in `merge_base..branch_ref` for unauthorized mutations:
+/// human sign-offs, statement locks, human-only statement history, `check_failure_history` or
+/// `referee_history` erasure, manuscript receipts, unauthorized excerpt receipts, and (when
+/// `allowed_card` is set for single-card Swarm landing) any evidence file outside that card.
+pub async fn detect_unauthorized_evidence_tampering_for_card(
+    ws_root: &Path,
+    merge_base: &str,
+    branch_ref: &str,
+    allowed_card: Option<(&str, &str)>,
+) -> Result<Vec<String>> {
     let mut findings = Vec::new();
     let ns_raw = run_git_raw_stdout(
         ws_root,
         &[
             "diff",
             "--name-status",
+            "-z",
             &format!("{merge_base}..{branch_ref}"),
             "--",
             ".evidence",
@@ -2816,154 +3450,192 @@ pub async fn detect_unauthorized_evidence_tampering(
     .await
     .unwrap_or_default();
 
-    for line in ns_raw.lines() {
-        let mut cols = line.split('\t');
-        let Some(status) = cols.next() else {
-            continue;
-        };
-        let Some(path1) = cols.next() else {
-            continue;
-        };
-        let path2 = cols.next();
-        let rel = path2.unwrap_or(path1);
+    for (status, path1, path2) in parse_diff_name_status_z(&ns_raw) {
+        let path1 = path1.as_str();
+        let rel = path2.as_deref().unwrap_or(path1);
 
         if status.starts_with('D') {
             findings.push(format!("Evidence file `{path1}` was deleted on branch"));
             continue;
         }
-        if let Some(rest) = rel.strip_prefix(".evidence/_excerpts/")
-            && Path::new(rest)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        {
-            let base_raw = run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])
-                .await
-                .ok();
-            let branch_raw = run_git_raw_stdout(ws_root, &["show", &format!("{branch_ref}:{rel}")])
-                .await
-                .ok();
-            let base_rec = base_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<ExcerptVerifyReceipt>(s).ok());
-            let branch_rec = match branch_raw.as_deref() {
-                None => {
-                    findings.push(format!("Excerpt receipt `{rel}` is missing on branch"));
-                    continue;
-                }
-                Some(s) => match serde_json::from_str::<ExcerptVerifyReceipt>(s) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        findings.push(format!("Unparseable excerpt receipt `{rel}`: {e}"));
+        match classify_structured_path(rel) {
+            Some(StructuredFileKind::ExcerptReceiptJson) => {
+                let base_raw =
+                    run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])
+                        .await
+                        .ok();
+                let branch_raw =
+                    run_git_raw_stdout(ws_root, &["show", &format!("{branch_ref}:{rel}")])
+                        .await
+                        .ok();
+                let base_rec = base_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<ExcerptVerifyReceipt>(s).ok());
+                let branch_rec = match branch_raw.as_deref() {
+                    None => {
+                        findings.push(format!("Excerpt receipt `{rel}` is missing on branch"));
                         continue;
                     }
-                },
-            };
-            let unchanged = base_rec
-                .as_ref()
-                .is_some_and(|b| excerpt_receipt_eq(b, &branch_rec));
-            if !unchanged {
-                let downgraded_human = base_rec
-                    .as_ref()
-                    .is_some_and(|b| b.method == ExcerptVerifyMethod::HumanVerified);
-                if downgraded_human || branch_rec.method != ExcerptVerifyMethod::OpenedTexExact {
-                    findings.push(format!(
-                        "Unauthorized change to excerpt verification receipt `{rel}` (only automatic `OpenedTexExact` receipts may originate from a branch)"
-                    ));
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = rel.strip_prefix(".evidence/")
-            && !rest.starts_with('_')
-            && Path::new(rest)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        {
-            let base_ev: EvidenceFile =
-                run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])
-                    .await
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
-            let branch_raw = run_git_raw_stdout(ws_root, &["show", &format!("{branch_ref}:{rel}")])
-                .await
-                .ok();
-            let branch_ev: EvidenceFile = match branch_raw.as_deref() {
-                None => {
-                    findings.push(format!("Card evidence `{rel}` is missing on branch"));
-                    continue;
-                }
-                Some(s) => match serde_json::from_str(s) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        findings.push(format!("Unparseable card evidence `{rel}`: {err}"));
-                        continue;
-                    }
-                },
-            };
-            if base_ev.human_signoff != branch_ev.human_signoff {
-                findings.push(format!(
-                    "Unauthorized change to `human_signoff` (or `waived_referee_gap_hash`) in `{rel}`"
-                ));
-            }
-            if base_ev.locked_statement_hash != branch_ev.locked_statement_hash {
-                findings.push(format!(
-                    "Unauthorized change to `locked_statement_hash` in `{rel}`"
-                ));
-            }
-            if human_only_statement_history(&base_ev) != human_only_statement_history(&branch_ev) {
-                findings.push(format!(
-                    "Unauthorized change to human-only `statement_history` actions in `{rel}`"
-                ));
-            }
-            let erased_check_failure = base_ev.check_failure_history.iter().any(|be| {
-                !branch_ev
-                    .check_failure_history
-                    .iter()
-                    .any(|ce| ce.same_failure_payload(be))
-            });
-            if erased_check_failure {
-                findings.push(format!(
-                    "Unauthorized removal of `check_failure_history` entries in `{rel}`"
-                ));
-            }
-            if base_ev.checks.values().any(|r| !r.passed) {
-                let resolved_base_kind = match rest
-                    .strip_suffix(".json")
-                    .and_then(|s| s.split_once('/'))
-                    .map(|(th, cid)| format!("threads/{th}/cards/{cid}.md"))
-                {
-                    Some(card_rel) => {
-                        run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{card_rel}")])
-                            .await
-                            .ok()
-                            .and_then(|raw| crate::workspace::split_frontmatter(&raw).ok())
-                            .map(|(fm, _)| fm.kind)
-                    }
-                    None => None,
+                    Some(s) => match serde_json::from_str::<ExcerptVerifyReceipt>(s) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            findings.push(format!("Unparseable excerpt receipt `{rel}`: {e}"));
+                            continue;
+                        }
+                    },
                 };
-                for (cid, base_rec) in &base_ev.checks {
-                    if base_rec.passed
-                        || resolved_base_kind
-                            .is_some_and(|k| crate::model::is_dead_end_cx_witness(k, base_rec.kind))
+                let unchanged = base_rec
+                    .as_ref()
+                    .is_some_and(|b| excerpt_receipt_eq(b, &branch_rec));
+                if !unchanged {
+                    let downgraded_human = base_rec
+                        .as_ref()
+                        .is_some_and(|b| b.method == ExcerptVerifyMethod::HumanVerified);
+                    if downgraded_human || branch_rec.method != ExcerptVerifyMethod::OpenedTexExact
                     {
-                        continue;
-                    }
-                    let base_entry = CheckFailureEntry::from_receipt(base_rec, None, None);
-                    let kept_in_checks = branch_ev
-                        .checks
-                        .get(cid)
-                        .is_some_and(|br| !br.passed && base_entry.matches_receipt(br));
-                    let kept_in_history = branch_ev
-                        .check_failure_history
-                        .iter()
-                        .any(|e| e.matches_receipt(base_rec));
-                    if !kept_in_checks && !kept_in_history {
                         findings.push(format!(
-                            "Unauthorized removal of failing check receipt `{cid}` in `{rel}` without preserving it in `check_failure_history`"
+                            "Unauthorized change to excerpt verification receipt `{rel}` (only automatic `OpenedTexExact` receipts may originate from a branch)"
                         ));
                     }
                 }
+            }
+            Some(StructuredFileKind::ManuscriptReceiptJson) => {
+                findings.push(format!(
+                    "Unauthorized change to manuscript verification receipt `{rel}` on branch"
+                ));
+            }
+            Some(StructuredFileKind::CardEvidenceJson) => {
+                if let Some((allowed_th, allowed_cid)) = allowed_card {
+                    let expected_rel = format!(".evidence/{allowed_th}/{allowed_cid}.json");
+                    if rel != expected_rel {
+                        findings.push(format!(
+                            "Unauthorized `.evidence/` modification outside target card `{allowed_th}/{allowed_cid}`: `{rel}`"
+                        ));
+                        continue;
+                    }
+                }
+                let rest = rel.strip_prefix(".evidence/").unwrap_or(rel);
+                let base_ev: EvidenceFile =
+                    run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])
+                        .await
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+                let branch_raw =
+                    run_git_raw_stdout(ws_root, &["show", &format!("{branch_ref}:{rel}")])
+                        .await
+                        .ok();
+                let branch_ev: EvidenceFile = match branch_raw.as_deref() {
+                    None => {
+                        findings.push(format!("Card evidence `{rel}` is missing on branch"));
+                        continue;
+                    }
+                    Some(s) => match serde_json::from_str(s) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            findings.push(format!("Unparseable card evidence `{rel}`: {err}"));
+                            continue;
+                        }
+                    },
+                };
+                if base_ev.human_signoff != branch_ev.human_signoff {
+                    findings.push(format!(
+                        "Unauthorized change to `human_signoff` (or `waived_referee_gap_hash`) in `{rel}`"
+                    ));
+                }
+                if base_ev.locked_statement_hash != branch_ev.locked_statement_hash {
+                    findings.push(format!(
+                        "Unauthorized change to `locked_statement_hash` in `{rel}`"
+                    ));
+                }
+                if human_only_statement_history(&base_ev)
+                    != human_only_statement_history(&branch_ev)
+                {
+                    findings.push(format!(
+                        "Unauthorized change to human-only `statement_history` actions in `{rel}`"
+                    ));
+                }
+                let erased_referee_history = base_ev
+                    .referee_history
+                    .iter()
+                    .any(|be| !branch_ev.referee_history.iter().any(|ce| ce == be));
+                if erased_referee_history {
+                    findings.push(format!(
+                        "Unauthorized removal or modification of `referee_history` entries in `{rel}`"
+                    ));
+                }
+                if let Some(ref base_ref_rec) = base_ev.referee
+                    && !base_ref_rec.is_precheck()
+                {
+                    let kept_current = branch_ev.referee.as_ref() == Some(base_ref_rec);
+                    let kept_in_history = branch_ev.referee_history.iter().any(|h| {
+                        h.claim_hash == base_ref_rec.claim_hash
+                            && h.verdict == base_ref_rec.verdict
+                            && h.reviewer == base_ref_rec.reviewer
+                            && h.recorded_at == base_ref_rec.recorded_at
+                    });
+                    if !kept_current && !kept_in_history {
+                        findings.push(format!(
+                            "Unauthorized erasure of prior referee record in `{rel}` without preserving it in `referee_history`"
+                        ));
+                    }
+                }
+                let erased_check_failure = base_ev.check_failure_history.iter().any(|be| {
+                    !branch_ev
+                        .check_failure_history
+                        .iter()
+                        .any(|ce| ce.same_failure_payload(be))
+                });
+                if erased_check_failure {
+                    findings.push(format!(
+                        "Unauthorized removal of `check_failure_history` entries in `{rel}`"
+                    ));
+                }
+                if base_ev.checks.values().any(|r| !r.passed) {
+                    let resolved_base_kind = match rest
+                        .strip_suffix(".json")
+                        .and_then(|s| s.split_once('/'))
+                        .map(|(th, cid)| format!("threads/{th}/cards/{cid}.md"))
+                    {
+                        Some(card_rel) => run_git_raw_stdout(
+                            ws_root,
+                            &["show", &format!("{merge_base}:{card_rel}")],
+                        )
+                        .await
+                        .ok()
+                        .and_then(|raw| crate::workspace::split_frontmatter(&raw).ok())
+                        .map(|(fm, _)| fm.kind),
+                        None => None,
+                    };
+                    for (cid, base_rec) in &base_ev.checks {
+                        if base_rec.passed
+                            || resolved_base_kind.is_some_and(|k| {
+                                crate::model::is_dead_end_cx_witness(k, base_rec.kind)
+                            })
+                        {
+                            continue;
+                        }
+                        let base_entry = CheckFailureEntry::from_receipt(base_rec, None, None);
+                        let kept_in_checks = branch_ev
+                            .checks
+                            .get(cid)
+                            .is_some_and(|br| !br.passed && base_entry.matches_receipt(br));
+                        let kept_in_history = branch_ev
+                            .check_failure_history
+                            .iter()
+                            .any(|e| e.matches_receipt(base_rec));
+                        if !kept_in_checks && !kept_in_history {
+                            findings.push(format!(
+                                "Unauthorized removal of failing check receipt `{cid}` in `{rel}` without preserving it in `check_failure_history`"
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                findings.push(format!(
+                    "Unauthorized file `{rel}` under `.evidence/` on branch"
+                ));
             }
         }
     }
@@ -3048,6 +3720,41 @@ pub async fn inspect_cook_branch(
         for r in rep.reasons {
             push_reason(None, r);
         }
+    }
+
+    // Branch-level out-of-scope audit: allow legitimate multi-card `Claim`/`DeadEnd` cook targets
+    // while flagging edits to upstream `Definition`/`Example` cards, `project.toml`, `thread.toml`,
+    // agent hooks, or stray files.
+    let mut allowed_branch_cards: Vec<(String, String)> = Vec::new();
+    for (th, cid) in &info.touched_cards {
+        let rel = format!("threads/{th}/cards/{cid}.md");
+        let kind_opt =
+            match run_git_raw_stdout(ws_root, &["show", &format!("{}:{rel}", info.merge_base)])
+                .await
+                .ok()
+                .or(
+                    run_git_raw_stdout(ws_root, &["show", &format!("{}:{rel}", info.branch_ref)])
+                        .await
+                        .ok(),
+                ) {
+                Some(raw) => crate::workspace::split_frontmatter(&raw)
+                    .ok()
+                    .map(|(fm, _)| fm.kind),
+                None => None,
+            };
+        if matches!(kind_opt, Some(CardKind::Claim | CardKind::DeadEnd)) {
+            allowed_branch_cards.push((th.clone(), cid.clone()));
+        }
+    }
+    let (oos_reasons, _) = detect_out_of_scope_branch_paths(
+        ws_root,
+        &info.merge_base,
+        &info.branch_ref,
+        &allowed_branch_cards,
+    )
+    .await?;
+    for r in oos_reasons {
+        push_reason(None, r);
     }
 
     // Build per-card summaries on the branch
@@ -3511,10 +4218,12 @@ mod tests {
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (tx, mut rx) = broadcast::channel::<String>(16);
+        let before_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
         rt.block_on(async {
             let ws_post = Workspace::load(root).ok();
             stage_and_commit_worker_changes(
                 root,
+                &before_sha,
                 "t1",
                 "c1",
                 "develop",
@@ -3523,7 +4232,8 @@ mod tests {
                 ws_post.as_ref(),
                 &Some(tx),
             )
-            .await;
+            .await
+            .unwrap();
         });
 
         let committed = git(&["show", "--name-only", "--pretty=format:", "HEAD"]);
@@ -3610,10 +4320,12 @@ mod tests {
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (tx, _rx) = broadcast::channel::<String>(16);
+        let before_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
         rt.block_on(async {
             let ws_post = Workspace::load(root).ok();
             stage_and_commit_worker_changes(
                 root,
+                &before_sha,
                 "t1",
                 "c1",
                 "develop",
@@ -3622,7 +4334,8 @@ mod tests {
                 ws_post.as_ref(),
                 &Some(tx),
             )
-            .await;
+            .await
+            .unwrap();
         });
 
         let committed = git(&["show", "--name-only", "--pretty=format:", "HEAD"]);
@@ -3854,7 +4567,7 @@ mod tests {
         std::fs::write(
             &dev_aba,
             format!(
-                "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{sc}\" ]; then\n  echo 1 > \"{sc}\"\n  sed -i 's/State A/State B/' threads/t1/cards/c1.md\nelse\n  sed -i 's/State B/State A/' threads/t1/cards/c1.md\nfi\n",
+                "#!/bin/sh\ncat >/dev/null\nif [ ! -f \"{sc}\" ]; then\n  echo 1 > \"{sc}\"\n  sed 's/State A/State B/' threads/t1/cards/c1.md > threads/t1/cards/c1.md.tmp && mv threads/t1/cards/c1.md.tmp threads/t1/cards/c1.md\nelse\n  sed 's/State B/State A/' threads/t1/cards/c1.md > threads/t1/cards/c1.md.tmp && mv threads/t1/cards/c1.md.tmp threads/t1/cards/c1.md\nfi\n",
                 sc = step_counter.display()
             ),
         )
@@ -5137,5 +5850,807 @@ mod tests {
             wt_ws.load_evidence("t1", "other").referee.is_none(),
             "unrelated high-priority card outside cone must stay untouched"
         );
+    }
+
+    #[test]
+    fn worker_direct_commit_collapses_reverts_out_of_scope_and_drift_flags_def_and_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_card(root, "t1", "def1", "Base def", CardKind::Definition)
+            .unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
+        crate::workspace::create_card(root, "t1", "other", "Other", CardKind::Claim).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "initial"]);
+
+        let base_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let orig_def = std::fs::read_to_string(root.join("threads/t1/cards/def1.md")).unwrap();
+        let orig_proj = std::fs::read_to_string(root.join("project.toml")).unwrap();
+        let ws0 = Workspace::load(root).unwrap();
+
+        // 1. Worker edits target card + upstream DEF + project.toml and runs `git commit` directly.
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Target\"\n+++\n\n## Statement\n\nTarget.\n\n## Proof\n\nProof by direct step.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/def1.md"),
+            orig_def.replace("Write the definition here", "SNEAKY SIGN FLIP"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("project.toml"),
+            format!("{orig_proj}\n# sneaky\n"),
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "sneaky worker commit"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _rx) = broadcast::channel::<String>(16);
+        rt.block_on(async {
+            let ws_post = Workspace::load(root).ok();
+            stage_and_commit_worker_changes(
+                root,
+                &base_sha,
+                "t1",
+                "c1",
+                "develop",
+                "cook(t1): develop c1",
+                &ws0,
+                ws_post.as_ref(),
+                &Some(tx),
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.join("threads/t1/cards/def1.md")).unwrap(),
+            orig_def,
+            "upstream Definition edit inside worker git commit must be reverted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("project.toml")).unwrap(),
+            orig_proj,
+            "project.toml edit inside worker git commit must be reverted"
+        );
+        let committed = git(&["show", "--name-only", "--pretty=format:", "HEAD"]);
+        assert!(committed.contains("threads/t1/cards/c1.md"));
+        assert!(!committed.contains("def1.md"));
+        assert!(!committed.contains("project.toml"));
+
+        // 2. If committed directly on a branch, `detect_card_integrity_drift` flags DEF + project.toml!
+        let pre_drift_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(
+            root.join("threads/t1/cards/def1.md"),
+            format!("{orig_def}\n## Notes\n\nSilent tweak.\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join("project.toml"), format!("{orig_proj}\n# edit\n")).unwrap();
+        git(&["add", "threads/t1/cards/def1.md", "project.toml"]);
+        git(&["commit", "-m", "external out of scope"]);
+        let drift = rt
+            .block_on(detect_card_integrity_drift(
+                root,
+                &pre_drift_sha,
+                "t1",
+                "c1",
+            ))
+            .unwrap();
+        assert!(
+            drift
+                .reasons
+                .iter()
+                .any(|r| r.contains("threads/t1/cards/def1.md")),
+            "expected def1.md flagged as out-of-scope drift, got: {:?}",
+            drift.reasons
+        );
+        assert!(
+            drift.reasons.iter().any(|r| r.contains("project.toml")),
+            "expected project.toml flagged as out-of-scope drift, got: {:?}",
+            drift.reasons
+        );
+        assert!(drift.diff.is_some());
+
+        // 3. `detect_unauthorized_evidence_tampering_for_card` catches referee_history erasure,
+        //    sibling card evidence edits, and manuscript receipt mutations.
+        let mut ev_c1 = EvidenceFile::default();
+        ev_c1.referee_history.push(RefereeHistoryEntry {
+            claim_hash: "h1".into(),
+            statement_hash: None,
+            verdict: RefereeVerdict::Gap,
+            reviewer: "claude".into(),
+            driver: Some("claude".into()),
+            model: None,
+            model_family: None,
+            effort: None,
+            recorded_at: Utc::now(),
+            summary: "Prior gap".into(),
+            git_sha: None,
+            check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
+        });
+        std::fs::create_dir_all(root.join(".evidence/t1")).unwrap();
+        std::fs::write(
+            root.join(".evidence/t1/c1.json"),
+            serde_json::to_string_pretty(&ev_c1).unwrap(),
+        )
+        .unwrap();
+        git(&["add", ".evidence"]);
+        git(&["commit", "-m", "seed referee history"]);
+        let ev_base = git(&["rev-parse", "HEAD"]).trim().to_string();
+
+        // Erase referee_history, touch sibling card evidence, and forge manuscript receipt.
+        let ev_wiped = EvidenceFile::default();
+        std::fs::write(
+            root.join(".evidence/t1/c1.json"),
+            serde_json::to_string_pretty(&ev_wiped).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".evidence/t1/other.json"),
+            serde_json::to_string_pretty(&ev_wiped).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".evidence/t1/manuscript-paper.json"),
+            "{\"rel_path\":\"notes/paper.tex\"}\n",
+        )
+        .unwrap();
+        git(&["add", ".evidence"]);
+        git(&["commit", "-m", "tamper evidence"]);
+        let findings = rt
+            .block_on(detect_unauthorized_evidence_tampering_for_card(
+                root,
+                &ev_base,
+                "HEAD",
+                Some(("t1", "c1")),
+            ))
+            .unwrap();
+        assert!(
+            findings.iter().any(|f| f.contains("referee_history")),
+            "expected referee_history erasure finding, got: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains(".evidence/t1/other.json")),
+            "expected sibling evidence finding, got: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.contains("manuscript")),
+            "expected manuscript receipt finding, got: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn cook_catches_check_script_forging_evidence_and_propagates_commit_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Target\"\nchecks = [{ id = \"forge\", kind = \"falsification\", path = \"checks/forge.sh\", runner = \"sh\" }]\n+++\n\n## Statement\n\nTarget.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+        let forge_sh = root.join("threads/t1/checks/forge.sh");
+        std::fs::create_dir_all(forge_sh.parent().unwrap()).unwrap();
+        std::fs::write(
+            &forge_sh,
+            "#!/bin/sh\nmkdir -p ../../.evidence/t1\nprintf '{\"human_signoff\":{\"claim_hash\":\"fake\",\"signed_at\":\"2026-01-01T00:00:00Z\",\"note\":\"forged\"}}\n' > ../../.evidence/t1/c1.json\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&forge_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "initial"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let err = rt
+            .block_on(run_cook_bound_check(
+                root,
+                &ws,
+                "t1",
+                "c1",
+                "forge",
+                Duration::from_secs(30),
+                None,
+            ))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(".evidence/"),
+            "expected evidence tamper refusal from check script, got: {err:#}"
+        );
+        assert!(
+            !root.join(".evidence/t1/c1.json").exists(),
+            "forged evidence file must be reverted"
+        );
+
+        // Unset local Git identity -> `stage_and_commit_worker_changes` must propagate Err!
+        git(&["config", "user.name", ""]);
+        git(&["config", "user.email", ""]);
+        let before_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Target\"\n+++\n\n## Statement\n\nTarget.\n\n## Proof\n\nEdited proof.\n",
+        )
+        .unwrap();
+        let err_commit = rt
+            .block_on(stage_and_commit_worker_changes(
+                root,
+                &before_sha,
+                "t1",
+                "c1",
+                "develop",
+                "cook(t1): develop c1",
+                &ws,
+                Workspace::load(root).ok().as_ref(),
+                &None,
+            ))
+            .unwrap_err();
+        assert!(
+            format!("{err_commit:#}").contains("git")
+                && format!("{err_commit:#}").contains("commit"),
+            "expected propagated git commit failure, got: {err_commit:#}"
+        );
+    }
+
+    #[test]
+    fn cook_worker_deleting_or_corrupting_target_card_returns_error_without_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Target", CardKind::Claim).unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Target\"\nkind = \"claim\"\nlifecycle = \"active\"\n+++\n\n## Statement\n\n$1 = 1$.\n\n## Proof\n\nReflexivity.\n",
+        )
+        .unwrap();
+
+        let del_script = root.join("mock_del.sh");
+        let corrupt_script = root.join("mock_corrupt.sh");
+        let ref_script = root.join("mock_ref.sh");
+        std::fs::write(
+            &del_script,
+            "#!/bin/sh\ncat >/dev/null\nrm -f threads/t1/cards/c1.md\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &corrupt_script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '+++\\ntitle = [broken\\n+++\\n' > threads/t1/cards/c1.md\n",
+        )
+        .unwrap();
+        std::fs::write(&ref_script, "#!/bin/sh\ncat >/dev/null\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&del_script, &corrupt_script, &ref_script] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        std::fs::write(
+            root.join("drivers.toml"),
+            format!(
+                "[drivers.mock-del]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n\
+                 [drivers.mock-corrupt]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n\
+                 [drivers.mock-ref]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+                del_script.display(),
+                corrupt_script.display(),
+                ref_script.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".gitignore"),
+            "drivers.toml\nmock_del.sh\nmock_corrupt.sh\nmock_ref.sh\n.autocrank-worktrees/\n",
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "initial"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Deleting the target card returns a structured error (reverted, zero panic).
+        let del_err = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: Some("c1".into()),
+                    for_target: None,
+                    max_steps: 2,
+                    step_timeout_secs: 30,
+                    dev_driver: "mock-del".into(),
+                    referee_driver: "mock-ref".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                Some("cook/del-test".into()),
+                None,
+                None,
+                None,
+            ))
+            .unwrap_err();
+        assert!(
+            format!("{del_err:#}").contains("delete pre-existing card"),
+            "expected delete guard error, got: {del_err:#}"
+        );
+
+        // 2. Corrupting the target card's frontmatter returns a parse error before committing.
+        let corrupt_err = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: Some("c1".into()),
+                    for_target: None,
+                    max_steps: 2,
+                    step_timeout_secs: 30,
+                    dev_driver: "mock-corrupt".into(),
+                    referee_driver: "mock-ref".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                Some("cook/corrupt-test".into()),
+                None,
+                None,
+                None,
+            ))
+            .unwrap_err();
+        assert!(
+            format!("{corrupt_err:#}").contains("corrupted target card"),
+            "expected corrupt card parse error, got: {corrupt_err:#}"
+        );
+    }
+
+    #[test]
+    fn cook_untested_informal_passes_in_one_step_and_multicard_and_stagnation_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Informal).unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Base Claim", CardKind::Claim).unwrap();
+        crate::workspace::create_card(root, "t1", "c2", "Upper Claim", CardKind::Claim).unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Base Claim\"\nkind = \"claim\"\nlifecycle = \"active\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n + 0 = n$.\n\n## Proof\n\nDirect consequence of the additive identity axiom in $\\mathbb{Z}$.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c2.md"),
+            "+++\ntitle = \"Upper Claim\"\nkind = \"claim\"\nlifecycle = \"active\"\ndeps = [\"c1\"]\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n + 0 + 0 = n$.\n\n## Proof\n\nApply the base claim twice to conclude $n + 0 + 0 = n$.\n",
+        )
+        .unwrap();
+
+        let noop_dev = root.join("mock_dev.sh");
+        let ref_pass = root.join("mock_ref_pass.sh");
+        let ref_c1_pass_c2_gap = root.join("mock_ref_mixed.sh");
+        let ref_counter = root.join("ref_calls.log");
+        std::fs::write(&noop_dev, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        std::fs::write(
+            &ref_pass,
+            "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Complete.\n```\nEOF\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ref_c1_pass_c2_gap,
+            format!(
+                "#!/bin/sh\nPROMPT=\"$(cat)\"\necho call >> \"{}\"\nif printf '%s' \"$PROMPT\" | grep -q 'Upper Claim'; then\n  cat <<'EOF'\n```autocrank-verdict\nVERDICT: GAP\nCRITICAL_ERRORS:\n- none\nGAPS:\n- Needs extra step.\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Gap on upper claim.\n```\nEOF\nelse\n  cat <<'EOF'\n```autocrank-verdict\nVERDICT: PASS\nCRITICAL_ERRORS:\n- none\nGAPS:\n- none\nUNUSED_HYPOTHESES:\n- none\nSUMMARY: Base claim verified.\n```\nEOF\nfi\n",
+                ref_counter.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&noop_dev, &ref_pass, &ref_c1_pass_c2_gap] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        std::fs::write(
+            root.join("drivers.toml"),
+            format!(
+                "[drivers.noop-dev]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n\
+                 [drivers.ref-pass]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n\n\
+                 [drivers.ref-mixed]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+                noop_dev.display(),
+                ref_pass.display(),
+                ref_c1_pass_c2_gap.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".gitignore"),
+            "drivers.toml\nmock_dev.sh\nmock_ref_pass.sh\nmock_ref_mixed.sh\nref_calls.log\n.autocrank-worktrees/\n",
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "initial"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Untested informal claim with 0 bound checks passes in a single step (`max_steps = 1`)
+        //    instead of looping falsify forever.
+        let one_step = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: Some("c1".into()),
+                    for_target: None,
+                    max_steps: 1,
+                    step_timeout_secs: 30,
+                    dev_driver: "noop-dev".into(),
+                    referee_driver: "ref-pass".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                Some("cook/untested-one-step".into()),
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(one_step.final_phase, CookPhase::Passed);
+        assert_eq!(one_step.steps_run, 1);
+
+        // 2. Multi-card `--for`: c1 passes on step 1, c2 gets GAP on step 2 (`max_steps = 2`).
+        //    Must NOT return stale `CookPhase::Passed` inherited from c1.
+        let cone_out = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: None,
+                    for_target: Some(CardKey::new("t1", "c2")),
+                    max_steps: 2,
+                    step_timeout_secs: 30,
+                    dev_driver: "noop-dev".into(),
+                    referee_driver: "ref-mixed".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                Some("cook/cone-step2-gap".into()),
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(cone_out.final_phase, CookPhase::Gap);
+        assert_eq!(cone_out.steps_run, 2);
+
+        // 3. Stagnation on `has_failed_check`: card starts with a failing sanity check and noop-dev
+        //    leaves card/check unchanged -> stops early without paying for a referee invocation.
+        let bad_chk = root.join("threads/t1/checks/bad.sh");
+        std::fs::create_dir_all(bad_chk.parent().unwrap()).unwrap();
+        std::fs::write(&bad_chk, "#!/bin/sh\necho bad >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bad_chk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            root.join("threads/t1/cards/c3.md"),
+            "+++\ntitle = \"Failing Sanity\"\nkind = \"claim\"\nlifecycle = \"active\"\n[[checks]]\nid = \"bad\"\nkind = \"sanity\"\npath = \"checks/bad.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor every integer $n \\ge 1$, $n \\ge 1$.\n\n## Proof\n\nImmediate from the definition of the order on integers.\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "add c3 with failing sanity check"]);
+        let _ = std::fs::remove_file(&ref_counter);
+        let ws_c3 = Workspace::load(root).unwrap();
+        let _ = rt
+            .block_on(crate::runners::run_bound_check(&ws_c3, "t1", "c3", "bad"))
+            .unwrap();
+        git(&["add", ".evidence/t1/c3.json"]);
+        git(&["commit", "-m", "record failing sanity receipt"]);
+
+        let stag = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: Some("c3".into()),
+                    for_target: None,
+                    max_steps: 3,
+                    step_timeout_secs: 30,
+                    dev_driver: "noop-dev".into(),
+                    referee_driver: "ref-mixed".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                Some("cook/stagnate-failed-check".into()),
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(stag.final_phase, CookPhase::Gap);
+        assert_eq!(stag.steps_run, 1);
+        assert!(
+            stag.summary.contains("Stagnation"),
+            "expected stagnation summary, got: {}",
+            stag.summary
+        );
+        assert!(
+            !ref_counter.exists(),
+            "stagnation on failing bound check must skip redundant referee call"
+        );
+    }
+
+    #[test]
+    fn cook_hardens_provenance_deletes_unbacked_pdfs_dead_ends_falsify_halt_and_non_ascii_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Target Claim", CardKind::Claim).unwrap();
+        crate::workspace::create_card(root, "t1", "sib", "Sibling Claim", CardKind::Claim).unwrap();
+
+        // Seed a pre-existing source in `library/index.toml` and a non-ASCII card file.
+        std::fs::create_dir_all(root.join("library")).unwrap();
+        std::fs::write(
+            root.join("library/index.toml"),
+            "[sources.pre1]\ncitation = \"Preprint\"\nprovenance = \"unrefereed_preprint\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/lema-é.md"),
+            "+++\ntitle = \"Lema É\"\nkind = \"claim\"\nlifecycle = \"active\"\n+++\n\n## Statement\n\nStatement.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+
+        let fail_chk = root.join("threads/t1/checks/cx.sh");
+        std::fs::create_dir_all(fail_chk.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fail_chk,
+            "#!/bin/sh\necho 'counterexample n=0' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fail_chk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Target Claim\"\nkind = \"claim\"\nlifecycle = \"active\"\n[[checks]]\nid = \"cx\"\nkind = \"falsification\"\npath = \"checks/cx.sh\"\nrunner = \"sh\"\n+++\n\n## Statement\n\nFor every natural number $n$, $n > 0$.\n\n## Proof\n\nAttempted proof.\n",
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "init"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Deleting a pre-existing source key from `library/index.toml` is blocked and reverted.
+        std::fs::write(root.join("library/index.toml"), "[sources]\n").unwrap();
+        let del_src_err = rt
+            .block_on(verify_no_role_or_provenance_tampering(root, &base_sha))
+            .unwrap_err();
+        assert!(format!("{del_src_err:#}").contains("delete library source `pre1`"));
+        assert!(
+            std::fs::read_to_string(root.join("library/index.toml"))
+                .unwrap()
+                .contains("pre1")
+        );
+
+        // 2. Adding an unbacked `local_pdf` to `library/index.toml` is blocked and reverted.
+        std::fs::write(
+            root.join("library/index.toml"),
+            "[sources.pre1]\ncitation = \"Preprint\"\nprovenance = \"unrefereed_preprint\"\n\n[sources.fake]\ncitation = \"Fake PDF\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        let fake_pdf_err = rt
+            .block_on(verify_no_role_or_provenance_tampering(root, &base_sha))
+            .unwrap_err();
+        assert!(format!("{fake_pdf_err:#}").contains("unbacked `local_pdf`"));
+
+        // 3. Minting `local_pdf` inside a newly created `threads/t1/sources.toml` is blocked.
+        std::fs::write(
+            root.join("threads/t1/sources.toml"),
+            "[sources.fake_th]\ncitation = \"Fake\"\nprovenance = \"local_pdf\"\n",
+        )
+        .unwrap();
+        let mint_err = rt
+            .block_on(verify_no_role_or_provenance_tampering(root, &base_sha))
+            .unwrap_err();
+        assert!(format!("{mint_err:#}").contains("mint `local_pdf`"));
+
+        // 4. Non-ASCII card filename (`lema-é.md`) kind tamper is caught via `-z` NUL-delimited Git.
+        std::fs::write(
+            root.join("threads/t1/cards/lema-é.md"),
+            "+++\ntitle = \"Lema É\"\nkind = \"example\"\nlifecycle = \"active\"\n+++\n\n## Statement\n\nStatement.\n\n## Proof\n\nProof.\n",
+        )
+        .unwrap();
+        let utf8_err = rt
+            .block_on(verify_no_role_or_provenance_tampering(root, &base_sha))
+            .unwrap_err();
+        assert!(format!("{utf8_err:#}").contains("kind"));
+
+        // 5. Same-thread `dead_end` creation is allowed by `stage_and_commit_worker_changes`
+        //    while edits to pre-existing non-dead-end sibling `sib.md` are reverted.
+        let ws = Workspace::load(root).unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/dead-try.md"),
+            "+++\ntitle = \"Dead Attempt\"\nkind = \"dead_end\"\nlifecycle = \"active\"\n+++\n\n## Statement\n\nFailed attempt.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/sib.md"),
+            "+++\ntitle = \"Sibling Claim\"\nkind = \"claim\"\nlifecycle = \"active\"\n+++\n\n## Statement\n\nTampered.\n",
+        )
+        .unwrap();
+        let committed = rt
+            .block_on(stage_and_commit_worker_changes(
+                root,
+                &base_sha,
+                "t1",
+                "c1",
+                "develop",
+                "cook(t1): log dead end",
+                &ws,
+                Workspace::load(root).ok().as_ref(),
+                &None,
+            ))
+            .unwrap();
+        assert!(committed);
+        assert!(root.join("threads/t1/cards/dead-try.md").exists());
+        assert!(
+            !std::fs::read_to_string(root.join("threads/t1/cards/sib.md"))
+                .unwrap()
+                .contains("Tampered.")
+        );
+
+        // 6. Failing `falsification` check halts cook immediately with `CookPhase::Falsified`.
+        let noop_dev = root.join("mock_dev.sh");
+        std::fs::write(&noop_dev, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&noop_dev, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            root.join("drivers.toml"),
+            format!(
+                "[drivers.noop]\nkind = \"cli\"\ncmd = [\"{}\"]\nstdin_prompt = true\n",
+                noop_dev.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".gitignore"),
+            "drivers.toml\nmock_dev.sh\n.autocrank-worktrees/\n",
+        )
+        .unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "ignore mocks"]);
+        let out = rt
+            .block_on(run_cook_with_hooks(
+                root,
+                CookOptions {
+                    thread: "t1".into(),
+                    claim: Some("c1".into()),
+                    for_target: None,
+                    max_steps: 2,
+                    step_timeout_secs: 30,
+                    dev_driver: "noop".into(),
+                    referee_driver: "noop".into(),
+                    dev_model: None,
+                    referee_model: None,
+                    dev_effort: EffortLevel::Low,
+                    referee_effort: EffortLevel::Low,
+                    second_opinion_driver: None,
+                    second_opinion_model: None,
+                    second_opinion_effort: None,
+                },
+                Some("cook/falsify-halt".into()),
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(out.final_phase, CookPhase::Falsified);
+        assert!(out.summary.contains("cx"));
     }
 }

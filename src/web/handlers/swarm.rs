@@ -441,7 +441,7 @@ pub async fn swarm_stream_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&card) {
         return (StatusCode::BAD_REQUEST, "Invalid thread or card slug").into_response();
     }
-    let Some((history, mut rx, is_done)) = state.swarm.subscribe_card_logs(&run_id, &thread, &card)
+    let Some((history, rx_opt, is_done)) = state.swarm.subscribe_card_logs(&run_id, &thread, &card)
     else {
         return (StatusCode::NOT_FOUND, "Swarm card stream not found").into_response();
     };
@@ -453,23 +453,30 @@ pub async fn swarm_stream_handler(
                 return;
             }
         }
+        let Some(mut rx) = rx_opt else {
+            return;
+        };
         if is_done {
             return;
         }
         loop {
-            match rx.recv().await {
-                Ok(line) => {
-                    if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
-                        break;
+            tokio::select! {
+                biased;
+                () = mpsc_tx.closed() => break,
+                msg = rx.recv() => match msg {
+                    Ok(line) => {
+                        if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
+                            break;
+                        }
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    let note = format!("[stream] ... skipped {skipped} log line(s) ...");
-                    if mpsc_tx.send(Ok(Event::default().data(note))).await.is_err() {
-                        break;
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        let note = format!("[stream] ... skipped {skipped} log line(s) ...");
+                        if mpsc_tx.send(Ok(Event::default().data(note))).await.is_err() {
+                            break;
+                        }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });

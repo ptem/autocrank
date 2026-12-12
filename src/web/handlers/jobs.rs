@@ -16,10 +16,15 @@ pub async fn stream_job_handler(
     State(state): State<Arc<AppState>>,
     AxPath(job_id): AxPath<String>,
 ) -> Response {
-    let (history, mut rx) = {
+    let (history, rx_opt) = {
         let guard = lock_jobs(&state);
         match guard.1.get(&job_id) {
-            Some((buf, tx)) => (buf.clone(), tx.subscribe()),
+            Some((buf, tx_opt)) => (
+                buf.clone(),
+                tx_opt
+                    .as_ref()
+                    .map(tokio::sync::broadcast::Sender::subscribe),
+            ),
             None => return (StatusCode::NOT_FOUND, "Job not found").into_response(),
         }
     };
@@ -31,20 +36,27 @@ pub async fn stream_job_handler(
                 return;
             }
         }
+        let Some(mut rx) = rx_opt else {
+            return;
+        };
         loop {
-            match rx.recv().await {
-                Ok(line) => {
-                    if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
-                        break;
+            tokio::select! {
+                biased;
+                () = mpsc_tx.closed() => break,
+                msg = rx.recv() => match msg {
+                    Ok(line) => {
+                        if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
+                            break;
+                        }
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    let note = format!("[stream] ... skipped {skipped} log line(s) ...");
-                    if mpsc_tx.send(Ok(Event::default().data(note))).await.is_err() {
-                        break;
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        let note = format!("[stream] ... skipped {skipped} log line(s) ...");
+                        if mpsc_tx.send(Ok(Event::default().data(note))).await.is_err() {
+                            break;
+                        }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });

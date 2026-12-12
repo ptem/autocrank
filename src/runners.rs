@@ -4,15 +4,34 @@ use crate::lean::{
 };
 use crate::merkle::{compute_card_statement_hash, evaluate_workspace};
 use crate::model::*;
+use crate::subprocess::{RunOutcome, run_command_bounded};
 use crate::workspace::{Workspace, git_head_if_card_cone_clean, safe_join};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Instant;
-use tokio::io::AsyncWriteExt;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+use tokio::sync::watch;
+
+/// Generous default upper bound for interactive/web bound checks (accommodating real Mathlib builds).
+pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default per-pass upper bound for `pdflatex` / `typst compile`.
+pub const DEFAULT_COMPILE_PDF_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Debug, Clone, Default)]
+pub struct BoundCheckOptions {
+    pub timeout: Option<Duration>,
+    pub cancel_rx: Option<watch::Receiver<bool>>,
+    pub cook_worker: bool,
+}
+
+#[derive(Debug)]
+pub enum BoundCheckOutcome {
+    Completed(Box<CheckReceipt>),
+    Cancelled,
+    TimedOut(Duration),
+}
 
 const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
 
@@ -421,6 +440,51 @@ pub async fn execute_bound_check(
     claim_id: &str,
     check_id: &str,
 ) -> Result<CheckReceipt> {
+    execute_bound_check_with_env(ws, thread_slug, claim_id, check_id, false).await
+}
+
+/// Like `execute_bound_check`, optionally propagating `AUTOCRANK_COOK_WORKER=1` into the
+/// check subprocess environment during automated `cook`/`swarm` runs.
+pub async fn execute_bound_check_with_env(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: &str,
+    check_id: &str,
+    cook_worker: bool,
+) -> Result<CheckReceipt> {
+    match execute_bound_check_with_options(
+        ws,
+        thread_slug,
+        claim_id,
+        check_id,
+        BoundCheckOptions {
+            timeout: None,
+            cancel_rx: None,
+            cook_worker,
+        },
+    )
+    .await?
+    {
+        BoundCheckOutcome::Completed(rec) => Ok(*rec),
+        BoundCheckOutcome::Cancelled => bail!("bound check `{check_id}` cancelled"),
+        BoundCheckOutcome::TimedOut(dur) => {
+            bail!(
+                "bound check `{check_id}` timed out after {}s",
+                dur.as_secs()
+            )
+        }
+    }
+}
+
+/// Execute a single bound check with process-group cleanup, optional wall-clock timeout
+/// (defaulting to `DEFAULT_CHECK_TIMEOUT`), and optional cancellation.
+pub async fn execute_bound_check_with_options(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: &str,
+    check_id: &str,
+    opts: BoundCheckOptions,
+) -> Result<BoundCheckOutcome> {
     let thread = ws
         .threads
         .get(thread_slug)
@@ -456,9 +520,26 @@ pub async fn execute_bound_check(
     let (file_hash, lean_import_hashes) =
         compute_check_file_hash_and_imports(&ws.root, &thread.dir, spec).unwrap_or_default();
 
+    let eff_timeout = opts.timeout.unwrap_or(DEFAULT_CHECK_TIMEOUT);
     let t0 = Instant::now();
     let (passed, exit_code, stdout, stderr, lean_axioms, lean_sig) = match spec.kind {
-        CheckKind::FormalProof => run_lean_formal_check(ws, thread, spec, &check_path).await?,
+        CheckKind::FormalProof => {
+            match run_lean_formal_check(
+                ws,
+                thread,
+                spec,
+                &check_path,
+                opts.cook_worker,
+                eff_timeout,
+                opts.cancel_rx.clone(),
+            )
+            .await?
+            {
+                LeanCheckOutcome::Completed(res) => res,
+                LeanCheckOutcome::Cancelled => return Ok(BoundCheckOutcome::Cancelled),
+                LeanCheckOutcome::TimedOut => return Ok(BoundCheckOutcome::TimedOut(eff_timeout)),
+            }
+        }
         CheckKind::Falsification | CheckKind::Sanity => {
             let runner_key = spec.runner.clone().unwrap_or_else(|| {
                 check_path
@@ -474,23 +555,33 @@ pub async fn execute_bound_check(
                 .split_first()
                 .ok_or_else(|| anyhow!("empty runner command for `{runner_key}`"))?;
 
-            let output = Command::new(bin)
-                .args(args)
-                .arg(&check_path)
-                .current_dir(&thread.dir)
-                .output()
+            let mut cmd = Command::new(bin);
+            cmd.args(args).arg(&check_path).current_dir(&thread.dir);
+            if opts.cook_worker {
+                cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
+            }
+            match run_command_bounded(cmd, None, Some(eff_timeout), opts.cancel_rx)
                 .await
-                .with_context(|| format!("failed to spawn runner `{bin}` for {}", spec.path))?;
-
-            let code = output.status.code().unwrap_or(-1);
-            let out_s = String::from_utf8_lossy(&output.stdout).to_string();
-            let err_s = String::from_utf8_lossy(&output.stderr).to_string();
-            (code == 0, code, out_s, err_s, None, None)
+                .with_context(|| format!("failed to spawn runner `{bin}` for {}", spec.path))?
+            {
+                RunOutcome::Completed {
+                    status,
+                    stdout,
+                    stderr,
+                } => {
+                    let code = status.code().unwrap_or(-1);
+                    let out_s = String::from_utf8_lossy(&stdout).to_string();
+                    let err_s = String::from_utf8_lossy(&stderr).to_string();
+                    (code == 0, code, out_s, err_s, None, None)
+                }
+                RunOutcome::Cancelled => return Ok(BoundCheckOutcome::Cancelled),
+                RunOutcome::TimedOut => return Ok(BoundCheckOutcome::TimedOut(eff_timeout)),
+            }
         }
     };
     let duration_ms = t0.elapsed().as_millis() as u64;
 
-    Ok(CheckReceipt {
+    Ok(BoundCheckOutcome::Completed(Box::new(CheckReceipt {
         check_id: spec.id.clone(),
         kind: spec.kind,
         claim_hash,
@@ -505,7 +596,7 @@ pub async fn execute_bound_check(
         lean_signature: lean_sig,
         lean_import_hashes,
         spec_hash: Some(spec.spec_hash()),
-    })
+    })))
 }
 
 /// Execute a single bound check for `<thread>/<claim>` and persist the receipt in `.evidence/`.
@@ -518,15 +609,15 @@ pub async fn run_bound_check(
     run_bound_check_with_lock(ws, thread_slug, claim_id, check_id, None).await
 }
 
-/// Like `run_bound_check`, acquiring `evidence_lock` ONLY around the fast `.evidence/`
-/// read-modify-write so unbounded Python/Lean/Sage subprocesses never starve concurrent writers.
-pub async fn run_bound_check_with_lock(
+/// Persist an already-executed `CheckReceipt` into `.evidence/<thread>/<claim>.json`,
+/// acquiring `evidence_lock` strictly around the fast read-modify-write.
+pub async fn persist_check_receipt_with_lock(
     ws: &Workspace,
     thread_slug: &str,
     claim_id: &str,
-    check_id: &str,
+    receipt: &CheckReceipt,
     evidence_lock: Option<&tokio::sync::Mutex<()>>,
-) -> Result<CheckReceipt> {
+) -> Result<()> {
     let (card_kind, statement_hash) = ws
         .threads
         .get(thread_slug)
@@ -542,7 +633,6 @@ pub async fn run_bound_check_with_lock(
         })
         .unwrap_or((CardKind::Claim, None));
 
-    let receipt = execute_bound_check(ws, thread_slug, claim_id, check_id).await?;
     let git_sha = if !receipt.passed && !is_dead_end_cx_witness(card_kind, receipt.kind) {
         git_head_if_card_cone_clean(ws, thread_slug, claim_id)
     } else {
@@ -558,8 +648,36 @@ pub async fn run_bound_check_with_lock(
     ws.update_evidence_strict(thread_slug, claim_id, |ev| {
         ev.record_check_receipt(receipt.clone(), card_kind, statement_hash, git_sha);
         Ok(())
-    })?;
+    })
+}
+
+/// Like `run_bound_check`, acquiring `evidence_lock` ONLY around the fast `.evidence/`
+/// read-modify-write so unbounded Python/Lean/Sage subprocesses never starve concurrent writers.
+pub async fn run_bound_check_with_lock(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: &str,
+    check_id: &str,
+    evidence_lock: Option<&tokio::sync::Mutex<()>>,
+) -> Result<CheckReceipt> {
+    let receipt = execute_bound_check(ws, thread_slug, claim_id, check_id).await?;
+    persist_check_receipt_with_lock(ws, thread_slug, claim_id, &receipt, evidence_lock).await?;
     Ok(receipt)
+}
+
+type LeanCheckFields = (
+    bool,
+    i32,
+    String,
+    String,
+    Option<Vec<String>>,
+    Option<String>,
+);
+
+enum LeanCheckOutcome {
+    Completed(LeanCheckFields),
+    Cancelled,
+    TimedOut,
 }
 
 async fn run_lean_formal_check(
@@ -567,14 +685,13 @@ async fn run_lean_formal_check(
     thread: &crate::workspace::ThreadData,
     spec: &CheckSpec,
     check_path: &PathBuf,
-) -> Result<(
-    bool,
-    i32,
-    String,
-    String,
-    Option<Vec<String>>,
-    Option<String>,
-)> {
+    cook_worker: bool,
+    total_timeout: Duration,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<LeanCheckOutcome> {
+    let deadline = Instant::now() + total_timeout;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+
     let target = spec
         .target
         .as_deref()
@@ -583,7 +700,7 @@ async fn run_lean_formal_check(
     if let Some(ref module) = spec.module {
         validate_lean_ident(module, "module")?;
         if !module_matches_check_path(&ws.root, &thread.dir, module, check_path) {
-            return Ok((
+            return Ok(LeanCheckOutcome::Completed((
                 false,
                 6,
                 String::new(),
@@ -595,7 +712,7 @@ async fn run_lean_formal_check(
                 ),
                 None,
                 None,
-            ));
+            )));
         }
     }
     let runner_key = spec.runner.as_deref().unwrap_or("lean");
@@ -617,14 +734,14 @@ async fn run_lean_formal_check(
         spec.fresh_checker,
         spec.module.is_some(),
     ) {
-        return Ok((
+        return Ok(LeanCheckOutcome::Completed((
             false,
             6,
             String::new(),
             format!("[autocrank] Lean source check failed: {bypass_reason}"),
             None,
             None,
-        ));
+        )));
     }
 
     let nonce = generate_lean_nonce();
@@ -639,7 +756,7 @@ async fn run_lean_formal_check(
     let lake_prefix = split_lake_command_prefix(&cmd_parts);
     let snippet = if let Some(ref module) = spec.module {
         let Some((lake_bin, ref lake_prefix_args)) = lake_prefix else {
-            return Ok((
+            return Ok(LeanCheckOutcome::Completed((
                 false,
                 6,
                 String::new(),
@@ -650,32 +767,49 @@ async fn run_lean_formal_check(
                 ),
                 None,
                 None,
-            ));
+            )));
         };
-        let build_out = Command::new(lake_bin)
+        let rem = remaining();
+        if rem.is_zero() {
+            return Ok(LeanCheckOutcome::TimedOut);
+        }
+        let mut build_cmd = Command::new(lake_bin);
+        build_cmd
             .args(lake_prefix_args)
             .args(["build", module])
-            .current_dir(&workdir)
-            .output()
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to run `{lake_bin} {} build {module}`",
-                    lake_prefix_args.join(" ")
-                )
-            })?;
-        if !build_out.status.success() {
-            return Ok((
+            .current_dir(&workdir);
+        if cook_worker {
+            build_cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
+        }
+        let (build_status, build_stdout, build_stderr) =
+            match run_command_bounded(build_cmd, None, Some(rem), cancel_rx.clone())
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to run `{lake_bin} {} build {module}`",
+                        lake_prefix_args.join(" ")
+                    )
+                })? {
+                RunOutcome::Completed {
+                    status,
+                    stdout,
+                    stderr,
+                } => (status, stdout, stderr),
+                RunOutcome::Cancelled => return Ok(LeanCheckOutcome::Cancelled),
+                RunOutcome::TimedOut => return Ok(LeanCheckOutcome::TimedOut),
+            };
+        if !build_status.success() {
+            return Ok(LeanCheckOutcome::Completed((
                 false,
-                build_out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&build_out.stdout).to_string(),
+                build_status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&build_stdout).to_string(),
                 format!(
                     "[autocrank] `lake build {module}` failed:\n{}",
-                    String::from_utf8_lossy(&build_out.stderr)
+                    String::from_utf8_lossy(&build_stderr)
                 ),
                 None,
                 None,
-            ));
+            )));
         }
         format!("import {module}\n{trailer}")
     } else {
@@ -683,49 +817,60 @@ async fn run_lean_formal_check(
         format!("{src}\n{trailer}")
     };
 
-    let mut child = Command::new(bin)
-        .args(args)
-        .arg("--stdin")
-        .current_dir(&workdir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to spawn Lean runner `{bin}`"))?;
-
-    // Write stdin concurrently while draining stdout/stderr so >64 KiB standalone Lean files
-    // cannot pipe-deadlock and early child exits still surface stderr instead of `BrokenPipe`.
-    let stdin_opt = child.stdin.take();
-    let snippet_bytes = snippet.into_bytes();
-    let write_fut = async move {
-        if let Some(mut stdin) = stdin_opt {
-            let _ = stdin.write_all(&snippet_bytes).await;
-            let _ = stdin.shutdown().await;
-        }
+    let rem = remaining();
+    if rem.is_zero() {
+        return Ok(LeanCheckOutcome::TimedOut);
+    }
+    let mut lean_cmd = Command::new(bin);
+    lean_cmd.args(args).arg("--stdin").current_dir(&workdir);
+    if cook_worker {
+        lean_cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
+    }
+    let (status, raw_stdout, raw_stderr) = match run_command_bounded(
+        lean_cmd,
+        Some(snippet.into_bytes()),
+        Some(rem),
+        cancel_rx.clone(),
+    )
+    .await
+    .with_context(|| format!("failed to spawn Lean runner `{bin}`"))?
+    {
+        RunOutcome::Completed {
+            status,
+            stdout,
+            stderr,
+        } => (status, stdout, stderr),
+        RunOutcome::Cancelled => return Ok(LeanCheckOutcome::Cancelled),
+        RunOutcome::TimedOut => return Ok(LeanCheckOutcome::TimedOut),
     };
-    let (_, wait_res) = tokio::join!(write_fut, child.wait_with_output());
-    let output = wait_res?;
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let code = status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&raw_stdout).to_string();
+    let stderr = String::from_utf8_lossy(&raw_stderr).to_string();
 
     let clean_stdout = strip_lean_sentinels(&stdout, &sig_sentinel, &ax_sentinel);
     if code != 0 {
-        return Ok((false, code, clean_stdout, stderr, None, None));
+        return Ok(LeanCheckOutcome::Completed((
+            false,
+            code,
+            clean_stdout,
+            stderr,
+            None,
+            None,
+        )));
     }
 
     let (sig_region, ax_region) =
         match slice_lean_sentinel_regions(&stdout, &sig_sentinel, &ax_sentinel) {
             Ok(regions) => regions,
             Err(e) => {
-                return Ok((
+                return Ok(LeanCheckOutcome::Completed((
                     false,
                     3,
                     clean_stdout,
                     format!("{stderr}\n[autocrank] {e}"),
                     None,
                     None,
-                ));
+                )));
             }
         };
 
@@ -733,25 +878,32 @@ async fn run_lean_formal_check(
     let (axioms, valid) = match parse_and_validate_lean_axioms(&ax_region, target) {
         Ok(pair) => pair,
         Err(e) => {
-            return Ok((
+            return Ok(LeanCheckOutcome::Completed((
                 false,
                 3,
                 clean_stdout,
                 format!("{stderr}\n[autocrank] {e}"),
                 None,
                 sig,
-            ));
+            )));
         }
     };
 
     if !valid {
-        return Ok((false, 2, clean_stdout, stderr, Some(axioms), sig));
+        return Ok(LeanCheckOutcome::Completed((
+            false,
+            2,
+            clean_stdout,
+            stderr,
+            Some(axioms),
+            sig,
+        )));
     }
 
     // Optional independent fresh-environment kernel replay via `leanchecker --fresh <module>`.
     if spec.fresh_checker {
         let Some(ref module) = spec.module else {
-            return Ok((
+            return Ok(LeanCheckOutcome::Completed((
                 false,
                 4,
                 clean_stdout,
@@ -761,8 +913,12 @@ async fn run_lean_formal_check(
                 ),
                 Some(axioms),
                 sig,
-            ));
+            )));
         };
+        let rem = remaining();
+        if rem.is_zero() {
+            return Ok(LeanCheckOutcome::TimedOut);
+        }
         let (lc_bin, lc_args): (&str, Vec<&str>) = if let Some((lb, ref pref)) = lake_prefix {
             let mut a = pref.clone();
             a.extend(["env", "leanchecker", "--fresh", module.as_str()]);
@@ -770,15 +926,28 @@ async fn run_lean_formal_check(
         } else {
             ("leanchecker", vec!["--fresh", module.as_str()])
         };
-        let lc_out = match Command::new(lc_bin)
-            .args(&lc_args)
-            .current_dir(&workdir)
-            .output()
-            .await
+        let mut lc_cmd = Command::new(lc_bin);
+        lc_cmd.args(&lc_args).current_dir(&workdir);
+        if cook_worker {
+            lc_cmd.env(crate::drivers::COOK_WORKER_ENV, "1");
+        }
+        let (lc_status, lc_raw_out, lc_raw_err) = match run_command_bounded(
+            lc_cmd,
+            None,
+            Some(rem),
+            cancel_rx,
+        )
+        .await
         {
-            Ok(o) => o,
+            Ok(RunOutcome::Completed {
+                status,
+                stdout,
+                stderr,
+            }) => (status, stdout, stderr),
+            Ok(RunOutcome::Cancelled) => return Ok(LeanCheckOutcome::Cancelled),
+            Ok(RunOutcome::TimedOut) => return Ok(LeanCheckOutcome::TimedOut),
             Err(e) => {
-                return Ok((
+                return Ok(LeanCheckOutcome::Completed((
                     false,
                     5,
                     clean_stdout,
@@ -788,29 +957,43 @@ async fn run_lean_formal_check(
                     ),
                     Some(axioms),
                     sig,
-                ));
+                )));
             }
         };
-        let lc_stdout = String::from_utf8_lossy(&lc_out.stdout);
-        let lc_stderr = String::from_utf8_lossy(&lc_out.stderr);
-        if !lc_out.status.success() {
-            return Ok((
+        let lc_stdout = String::from_utf8_lossy(&lc_raw_out);
+        let lc_stderr = String::from_utf8_lossy(&lc_raw_err);
+        if !lc_status.success() {
+            return Ok(LeanCheckOutcome::Completed((
                 false,
-                lc_out.status.code().unwrap_or(5),
+                lc_status.code().unwrap_or(5),
                 format!("{clean_stdout}\n{lc_stdout}"),
                 format!(
                     "{stderr}\n[autocrank] `leanchecker --fresh {module}` failed:\n{lc_stderr}"
                 ),
                 Some(axioms),
                 sig,
-            ));
+            )));
         }
         let combined_out =
             format!("{clean_stdout}\n[autocrank] leanchecker --fresh {module}: OK\n{lc_stdout}");
-        return Ok((true, 0, combined_out, stderr, Some(axioms), sig));
+        return Ok(LeanCheckOutcome::Completed((
+            true,
+            0,
+            combined_out,
+            stderr,
+            Some(axioms),
+            sig,
+        )));
     }
 
-    Ok((true, 0, clean_stdout, stderr, Some(axioms), sig))
+    Ok(LeanCheckOutcome::Completed((
+        true,
+        0,
+        clean_stdout,
+        stderr,
+        Some(axioms),
+        sig,
+    )))
 }
 
 /// Opt-in LaTeX / Typst compilation to PDF (strictly confined to workspace; `-no-shell-escape`).
@@ -852,39 +1035,64 @@ pub async fn compile_pdf(
         .file_name()
         .ok_or_else(|| anyhow!("invalid source filename"))?;
 
-    let mut output = Command::new(bin)
-        .args(args)
-        .arg(fname)
-        .current_dir(parent)
-        .output()
-        .await
-        .with_context(|| format!("failed to spawn PDF compiler `{bin}`"))?;
+    let mut cmd1 = Command::new(bin);
+    cmd1.args(args).arg(fname).current_dir(parent);
+    let (mut status, mut raw_stdout, mut raw_stderr) =
+        match run_command_bounded(cmd1, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), None)
+            .await
+            .with_context(|| format!("failed to spawn PDF compiler `{bin}`"))?
+        {
+            RunOutcome::Completed {
+                status,
+                stdout,
+                stderr,
+            } => (status, stdout, stderr),
+            RunOutcome::TimedOut => bail!(
+                "PDF compiler `{bin}` timed out after {}s",
+                DEFAULT_COMPILE_PDF_TIMEOUT.as_secs()
+            ),
+            RunOutcome::Cancelled => bail!("PDF compilation cancelled"),
+        };
 
     // Standard second pass for LaTeX cross-references / TOC when requested by pdflatex
-    if output.status.success() && ext == "tex" {
-        let out_first = String::from_utf8_lossy(&output.stdout);
+    if status.success() && ext == "tex" {
+        let out_first = String::from_utf8_lossy(&raw_stdout);
         if out_first.contains("Rerun to get cross-references right")
             || out_first.contains("Label(s) may have changed")
         {
-            output = Command::new(bin)
-                .args(args)
-                .arg(fname)
-                .current_dir(parent)
-                .output()
+            let mut cmd2 = Command::new(bin);
+            cmd2.args(args).arg(fname).current_dir(parent);
+            match run_command_bounded(cmd2, None, Some(DEFAULT_COMPILE_PDF_TIMEOUT), None)
                 .await
-                .with_context(|| format!("failed second pass of `{bin}`"))?;
+                .with_context(|| format!("failed second pass of `{bin}`"))?
+            {
+                RunOutcome::Completed {
+                    status: st2,
+                    stdout: out2,
+                    stderr: err2,
+                } => {
+                    status = st2;
+                    raw_stdout = out2;
+                    raw_stderr = err2;
+                }
+                RunOutcome::TimedOut => bail!(
+                    "PDF compiler `{bin}` second pass timed out after {}s",
+                    DEFAULT_COMPILE_PDF_TIMEOUT.as_secs()
+                ),
+                RunOutcome::Cancelled => bail!("PDF compilation cancelled"),
+            }
         }
     }
 
     let combined = format!(
         "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&raw_stdout),
+        String::from_utf8_lossy(&raw_stderr)
     );
-    if !output.status.success() {
+    if !status.success() {
         bail!(
             "PDF compilation failed (exit {:?}):\n{}",
-            output.status.code(),
+            status.code(),
             tail_string(&combined, 2500)
         );
     }
@@ -1344,5 +1552,208 @@ Formal.
         assert!(!rd.passed);
         let ev_dead = Workspace::load(root).unwrap().load_evidence("t1", "d1");
         assert!(ev_dead.check_failure_history.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bound_check_kills_grandchild_on_timeout_and_cancel_and_handles_large_lean_pipes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::init_workspace(root, "demo", "t1", VerificationMode::Hybrid).unwrap();
+        crate::workspace::create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+
+        let make_exec = |path: &Path, body: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let pid_alive = |pid: &str| -> bool {
+            let exists = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !exists {
+                return false;
+            }
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some((_, rest)) = stat.rsplit_once(") ")
+                && rest.starts_with(['Z', 'X'])
+            {
+                return false;
+            }
+            true
+        };
+
+        let pid_to = root.join("chk_to.pid");
+        let pid_can = root.join("chk_can.pid");
+        make_exec(
+            &root.join("threads/t1/checks/hang_to.sh"),
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+                pid_to.display()
+            ),
+        );
+        make_exec(
+            &root.join("threads/t1/checks/hang_can.sh"),
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+                pid_can.display()
+            ),
+        );
+
+        // Large >128 KiB standalone Lean file + mock Lean runners for concurrent pipe & early exit.
+        let mut big_lean = String::from("theorem big_ok : True := by\n");
+        for _ in 0..3000 {
+            big_lean.push_str("  -- padding line to exceed 64 KiB pipe buffer comfortably\n");
+        }
+        big_lean.push_str("  trivial\n");
+        std::fs::create_dir_all(root.join("threads/t1/formal")).unwrap();
+        std::fs::write(root.join("threads/t1/formal/Big.lean"), &big_lean).unwrap();
+
+        let mock_lean_big = root.join("mock_lean_big.sh");
+        make_exec(
+            &mock_lean_big,
+            "#!/bin/sh\n# Emit >128 KiB to stderr while consuming >128 KiB stdin to test concurrent piping\nawk 'BEGIN { s = \"WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\"; for (i = 0; i < 2400; i++) print s > \"/dev/stderr\" } /__AUTOCRANK_SIG_/ { split($0, a, \"\\\"\"); sig = a[2] } /__AUTOCRANK_AXIOMS_/ { split($0, a, \"\\\"\"); ax = a[2] } END { print sig; print \"@big_ok : True\"; print ax; print \"\\047big_ok\\047 does not depend on any axioms\" }'\n",
+        );
+        let mock_lean_early = root.join("mock_lean_early.sh");
+        make_exec(
+            &mock_lean_early,
+            "#!/bin/sh\necho 'early syntax failure before reading stdin' >&2\nexit 1\n",
+        );
+
+        std::fs::write(
+            root.join("threads/t1/thread.toml"),
+            format!(
+                "title = \"t1\"\nquestion = \"test\"\nmode = \"hybrid\"\n\n[runners]\nlean_big = [\"{}\"]\nlean_early = [\"{}\"]\n",
+                mock_lean_big.display(),
+                mock_lean_early.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("threads/t1/cards/c1.md"),
+            "+++\ntitle = \"Claim 1\"\n\n[[checks]]\nid = \"hang_to\"\nkind = \"falsification\"\npath = \"checks/hang_to.sh\"\nrunner = \"sh\"\n\n[[checks]]\nid = \"hang_can\"\nkind = \"falsification\"\npath = \"checks/hang_can.sh\"\nrunner = \"sh\"\n\n[[checks]]\nid = \"big_lean\"\nkind = \"formal_proof\"\npath = \"formal/Big.lean\"\ntarget = \"big_ok\"\nrunner = \"lean_big\"\n\n[[checks]]\nid = \"early_lean\"\nkind = \"formal_proof\"\npath = \"formal/Big.lean\"\ntarget = \"big_ok\"\nrunner = \"lean_early\"\n+++\n\n## Statement\n\nTrue.\n\n## Proof\n\nTrivial.\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. Timeout terminates hanging check AND kills grandchild process group.
+            let out_to = execute_bound_check_with_options(
+                &ws,
+                "t1",
+                "c1",
+                "hang_to",
+                BoundCheckOptions {
+                    timeout: Some(Duration::from_millis(300)),
+                    cancel_rx: None,
+                    cook_worker: true,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(out_to, BoundCheckOutcome::TimedOut(_)));
+            if let Ok(pid) = std::fs::read_to_string(&pid_to)
+                && !pid.trim().is_empty()
+            {
+                for _ in 0..60 {
+                    if !pid_alive(pid.trim()) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(!pid_alive(pid.trim()), "grandchild survived timeout kill");
+            }
+
+            // 2. Cancel terminates hanging check AND kills grandchild process group.
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let pid_can_c = pid_can.clone();
+            let trigger = tokio::spawn(async move {
+                for _ in 0..80 {
+                    if let Ok(s) = std::fs::read_to_string(&pid_can_c)
+                        && !s.trim().is_empty()
+                    {
+                        let _ = cancel_tx.send(true);
+                        return s.trim().to_string();
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                panic!("timed out waiting for hang_can pid file");
+            });
+            let out_can = execute_bound_check_with_options(
+                &ws,
+                "t1",
+                "c1",
+                "hang_can",
+                BoundCheckOptions {
+                    timeout: Some(Duration::from_secs(10)),
+                    cancel_rx: Some(cancel_rx),
+                    cook_worker: true,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(out_can, BoundCheckOutcome::Cancelled));
+            let gc_pid = trigger.await.unwrap();
+            for _ in 0..60 {
+                if !pid_alive(&gc_pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(!pid_alive(&gc_pid), "grandchild survived cancel kill");
+
+            // 3. >128 KiB standalone Lean stdin + >128 KiB stderr passes without pipe deadlock.
+            let out_big = execute_bound_check_with_options(
+                &ws,
+                "t1",
+                "c1",
+                "big_lean",
+                BoundCheckOptions {
+                    timeout: Some(Duration::from_secs(10)),
+                    cancel_rx: None,
+                    cook_worker: false,
+                },
+            )
+            .await
+            .unwrap();
+            let BoundCheckOutcome::Completed(rec_big) = out_big else {
+                panic!("expected Completed for big_lean, got {out_big:?}");
+            };
+            assert!(rec_big.passed, "stderr: {}", rec_big.stderr_tail);
+            assert_eq!(rec_big.lean_signature.as_deref(), Some("@big_ok : True"));
+
+            // 4. Early-exiting Lean process returns failing CheckReceipt with stderr (not BrokenPipe Err).
+            let out_early = execute_bound_check_with_options(
+                &ws,
+                "t1",
+                "c1",
+                "early_lean",
+                BoundCheckOptions {
+                    timeout: Some(Duration::from_secs(10)),
+                    cancel_rx: None,
+                    cook_worker: false,
+                },
+            )
+            .await
+            .unwrap();
+            let BoundCheckOutcome::Completed(rec_early) = out_early else {
+                panic!("expected Completed for early_lean, got {out_early:?}");
+            };
+            assert!(!rec_early.passed);
+            assert!(
+                rec_early
+                    .stderr_tail
+                    .contains("early syntax failure before reading stdin"),
+                "expected captured stderr, got: {}",
+                rec_early.stderr_tail
+            );
+        });
     }
 }
