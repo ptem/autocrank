@@ -1,20 +1,18 @@
 use crate::library::{
-    EditSourceOpts, GroupedRefTarget, ManualSourceOpts, add_arxiv_source, add_doi_source,
+    EditSourceOpts, ManualSourceOpts, SaveExcerptError, add_arxiv_source, add_doi_source,
     add_grouped_reference_excerpt, add_reference_source, add_url_pdf, create_excerpt_with_meta,
-    edit_library_source, excerpt_matches_source_tex, import_bibtex_str, normalize_arxiv_id,
-    normalize_doi, parse_kerodon_tag, parse_locator_input, parse_mathlib_ref, parse_stacks_tag,
-    remove_excerpt_verify_receipt, search_library_in_data, set_excerpt_status,
-    set_excerpt_suspect_with_reason, split_excerpt_body, split_excerpt_frontmatter,
-    verify_all_source_excerpts, write_excerpt_verify_receipt,
+    edit_library_source, import_bibtex_str, normalize_arxiv_id, normalize_doi,
+    parse_grouped_ref_target, parse_locator_input, save_excerpt_raw, search_library_in_data,
+    set_excerpt_status, set_excerpt_suspect_with_reason, verify_all_source_excerpts,
 };
-use crate::merkle::{evaluate_workspace, restamp_legacy_receipts};
-use crate::model::{ExcerptStatus, ExcerptVerifyMethod, SourceKind};
+use crate::model::{ExcerptStatus, SourceKind};
 use crate::web::views;
 use crate::web::{
-    AppState, html_partial_vary, is_partial_request, json_partial_vary, load_ws,
-    require_default_thread, serve_pdf_file, verify_mutation,
+    AppState, html_partial_vary, is_partial_request, json_error, json_partial_vary, load_ws,
+    load_ws_api, percent_encode_query, require_default_thread, serve_pdf_file, verify_mutation,
+    wants_json,
 };
-use crate::workspace::{is_valid_slug, safe_join};
+use crate::workspace::{find_active_audit_cards, is_valid_slug, safe_join};
 use axum::{
     Form,
     extract::{Path as AxPath, Query, State},
@@ -22,7 +20,6 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
-use std::fs;
 use std::sync::Arc;
 
 #[derive(Deserialize, Default)]
@@ -56,30 +53,13 @@ fn append_thread_param(url: &str, t: Option<&str>, root: &std::path::Path) -> St
         return url.to_string();
     }
     let sep = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{sep}t={}", encode_query_val(slug))
-}
-
-fn encode_query_val(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-fn redirect_lib_err(msg: &str) -> Response {
-    let clipped: String = msg.chars().take(280).collect();
-    Redirect::to(&format!("/library?err={}", encode_query_val(&clipped))).into_response()
+    format!("{url}{sep}t={}", percent_encode_query(slug))
 }
 
 fn redirect_lib_err_t(msg: &str, t: Option<&str>, root: &std::path::Path) -> Response {
     let clipped: String = msg.chars().take(280).collect();
     let url = append_thread_param(
-        &format!("/library?err={}", encode_query_val(&clipped)),
+        &format!("/library?err={}", percent_encode_query(&clipped)),
         t,
         root,
     );
@@ -97,12 +77,46 @@ fn redirect_source_err(
     let base = match excerpt {
         Some(ex) => format!(
             "/library/{source}/e/{ex}?err={}",
-            encode_query_val(&clipped)
+            percent_encode_query(&clipped)
         ),
-        None => format!("/library/{source}?err={}", encode_query_val(&clipped)),
+        None => format!("/library/{source}?err={}", percent_encode_query(&clipped)),
     };
     let url = append_thread_param(&base, t, root);
     Redirect::to(&url).into_response()
+}
+
+fn format_bibtex_import_response(
+    root: &std::path::Path,
+    raw_bibtex: &str,
+    unref: bool,
+    t_opt: Option<&str>,
+) -> Response {
+    match import_bibtex_str(root, raw_bibtex, None, None, None, unref) {
+        Ok(rep) => {
+            if let Some((first_slug, _)) = rep.added.first() {
+                let skip_part = if rep.skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} skipped)", rep.skipped.len())
+                };
+                let msg = format!("Imported {} BibTeX source(s){skip_part}", rep.added.len());
+                let url = append_thread_param(
+                    &format!("/library/{first_slug}?msg={}", percent_encode_query(&msg)),
+                    t_opt,
+                    root,
+                );
+                Redirect::to(&url).into_response()
+            } else {
+                let reason = rep
+                    .skipped
+                    .first()
+                    .map(|(k, r)| format!("Skipped `{k}` ({r})"))
+                    .unwrap_or_else(|| "All BibTeX entries already exist.".to_string());
+                redirect_lib_err_t(&reason, t_opt, root)
+            }
+        }
+        Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, root),
+    }
 }
 
 fn looks_like_bibtex(raw: &str) -> bool {
@@ -176,6 +190,7 @@ pub async fn library_index_handler(
         );
         return Ok(json_partial_vary(partial));
     }
+    let chrome = state.page_chrome().await;
     Ok(html_partial_vary(views::render_library_page(
         &ws,
         td,
@@ -185,8 +200,7 @@ pub async fn library_index_handler(
         search_report.as_ref(),
         q.msg.as_deref(),
         q.err.as_deref(),
-        state.mode,
-        &state.csrf_token,
+        chrome,
     )))
 }
 
@@ -200,6 +214,13 @@ pub async fn library_source_handler(
         return Err((StatusCode::BAD_REQUEST, "Invalid source id").into_response());
     }
     let ws = load_ws(&state)?;
+    if !ws.library.index.sources.contains_key(&source) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("Library source `{source}` not found"),
+        )
+            .into_response());
+    }
     let td = resolve_library_thread(&ws, q.t.as_deref())?;
     if is_partial_request(&headers) {
         let partial = views::render_library_partial(
@@ -216,6 +237,7 @@ pub async fn library_source_handler(
         );
         return Ok(json_partial_vary(partial));
     }
+    let chrome = state.page_chrome().await;
     Ok(html_partial_vary(views::render_library_page(
         &ws,
         td,
@@ -225,8 +247,7 @@ pub async fn library_source_handler(
         None,
         q.msg.as_deref(),
         q.err.as_deref(),
-        state.mode,
-        &state.csrf_token,
+        chrome,
     )))
 }
 
@@ -240,6 +261,18 @@ pub async fn library_excerpt_handler(
         return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
     }
     let ws = load_ws(&state)?;
+    if !ws
+        .library
+        .excerpts
+        .get(&source)
+        .is_some_and(|m| m.contains_key(&excerpt))
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("Library excerpt `{source}#{excerpt}` not found"),
+        )
+            .into_response());
+    }
     let td = resolve_library_thread(&ws, q.t.as_deref())?;
     if is_partial_request(&headers) {
         let partial = views::render_library_partial(
@@ -256,6 +289,7 @@ pub async fn library_excerpt_handler(
         );
         return Ok(json_partial_vary(partial));
     }
+    let chrome = state.page_chrome().await;
     Ok(html_partial_vary(views::render_library_page(
         &ws,
         td,
@@ -265,8 +299,7 @@ pub async fn library_excerpt_handler(
         None,
         q.msg.as_deref(),
         q.err.as_deref(),
-        state.mode,
-        &state.csrf_token,
+        chrome,
     )))
 }
 
@@ -277,7 +310,7 @@ pub async fn library_excerpt_context_prompt_handler(
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
     }
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
     let Some(prompt) = crate::workspace::build_excerpt_context_prompt(&ws, &source, &excerpt)
     else {
         return Err((StatusCode::NOT_FOUND, "Excerpt not found").into_response());
@@ -301,7 +334,7 @@ pub async fn library_pdf_handler(
     if !is_valid_slug(&source) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source id").into_response());
     }
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
     let Some(src) = ws.library.index.sources.get(&source) else {
         return Err((StatusCode::NOT_FOUND, "No local PDF for this source").into_response());
     };
@@ -312,34 +345,21 @@ pub async fn library_pdf_handler(
     Ok(serve_pdf_file(&path, &headers, true))
 }
 
-async fn handle_quick_source_target(root: &std::path::Path, raw_target: &str) -> Response {
+async fn handle_quick_source_target(
+    root: &std::path::Path,
+    raw_target: &str,
+    t_opt: Option<&str>,
+) -> Response {
     let target = raw_target.trim();
     if target.is_empty() {
-        return redirect_lib_err(
+        return redirect_lib_err_t(
             "Enter an arXiv ID, DOI, Stacks/Kerodon/Mathlib reference, PDF URL, or BibTeX entry.",
+            t_opt,
+            root,
         );
     }
     if looks_like_bibtex(target) {
-        return match import_bibtex_str(root, target, None, None, None, false) {
-            Ok(rep) => {
-                if let Some((first_slug, _)) = rep.added.first() {
-                    let msg = format!("Imported {} BibTeX source(s)", rep.added.len());
-                    Redirect::to(&format!(
-                        "/library/{first_slug}?msg={}",
-                        encode_query_val(&msg)
-                    ))
-                    .into_response()
-                } else {
-                    let reason = rep
-                        .skipped
-                        .first()
-                        .map(|(k, r)| format!("Skipped `{k}` ({r})"))
-                        .unwrap_or_else(|| "All BibTeX entries already exist.".to_string());
-                    redirect_lib_err(&reason)
-                }
-            }
-            Err(e) => redirect_lib_err(&e.to_string()),
-        };
+        return format_bibtex_import_response(root, target, false, t_opt);
     }
     if let Some(aid) = normalize_arxiv_id(target) {
         return match add_arxiv_source(root, &aid, None).await {
@@ -350,141 +370,81 @@ async fn handle_quick_source_target(root: &std::path::Path, raw_target: &str) ->
                             if let Some(s) = idx.sources.get_mut(&slug) {
                                 s.doi = Some(d);
                                 if let Err(e) = crate::library::save_library_index(root, &idx) {
-                                    return redirect_lib_err(&e.to_string());
+                                    return redirect_lib_err_t(&e.to_string(), t_opt, root);
                                 }
                             }
                         }
-                        Err(e) => return redirect_lib_err(&e.to_string()),
+                        Err(e) => return redirect_lib_err_t(&e.to_string(), t_opt, root),
                     }
                 }
-                Redirect::to(&format!("/library/{slug}?msg=Added%20arXiv%20source")).into_response()
+                let url = append_thread_param(
+                    &format!("/library/{slug}?msg=Added%20arXiv%20source"),
+                    t_opt,
+                    root,
+                );
+                Redirect::to(&url).into_response()
             }
-            Err(e) => redirect_lib_err(&e.to_string()),
+            Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, root),
         };
     }
-    if let Some(tag) = parse_stacks_tag(target) {
-        return match add_grouped_reference_excerpt(
-            root,
-            &GroupedRefTarget::Stacks { tag: tag.clone() },
-            None,
-            None,
-            None,
-        ) {
+    if let Some((grouped, label, loc)) = parse_grouped_ref_target(target) {
+        return match add_grouped_reference_excerpt(root, &grouped, None, None, None) {
             Ok(out) => {
                 let verb = if out.reused_excerpt {
                     "Opened"
                 } else {
                     "Added"
                 };
-                let msg = format!("{verb} Stacks Project Tag {tag}");
-                if let Some(ex) = out.excerpt_slug {
-                    Redirect::to(&format!(
+                let msg = format!("{verb} {label} {loc}");
+                let base = if let Some(ex) = out.excerpt_slug {
+                    format!(
                         "/library/{}/e/{ex}?msg={}",
                         out.source_id,
-                        encode_query_val(&msg)
-                    ))
-                    .into_response()
+                        percent_encode_query(&msg)
+                    )
                 } else {
-                    Redirect::to(&format!(
+                    format!(
                         "/library/{}?msg={}",
                         out.source_id,
-                        encode_query_val(&msg)
-                    ))
-                    .into_response()
-                }
-            }
-            Err(e) => redirect_lib_err(&e.to_string()),
-        };
-    }
-    if let Some(tag) = parse_kerodon_tag(target) {
-        return match add_grouped_reference_excerpt(
-            root,
-            &GroupedRefTarget::Kerodon { tag: tag.clone() },
-            None,
-            None,
-            None,
-        ) {
-            Ok(out) => {
-                let verb = if out.reused_excerpt {
-                    "Opened"
-                } else {
-                    "Added"
+                        percent_encode_query(&msg)
+                    )
                 };
-                let msg = format!("{verb} Kerodon Tag {tag}");
-                if let Some(ex) = out.excerpt_slug {
-                    Redirect::to(&format!(
-                        "/library/{}/e/{ex}?msg={}",
-                        out.source_id,
-                        encode_query_val(&msg)
-                    ))
-                    .into_response()
-                } else {
-                    Redirect::to(&format!(
-                        "/library/{}?msg={}",
-                        out.source_id,
-                        encode_query_val(&msg)
-                    ))
-                    .into_response()
-                }
+                let url = append_thread_param(&base, t_opt, root);
+                Redirect::to(&url).into_response()
             }
-            Err(e) => redirect_lib_err(&e.to_string()),
-        };
-    }
-    if let Some((module, decl)) = parse_mathlib_ref(target) {
-        return match add_grouped_reference_excerpt(
-            root,
-            &GroupedRefTarget::Mathlib {
-                module,
-                decl: decl.clone(),
-            },
-            None,
-            None,
-            None,
-        ) {
-            Ok(out) => {
-                let verb = if out.reused_excerpt {
-                    "Opened"
-                } else {
-                    "Added"
-                };
-                let msg = format!("{verb} Mathlib {decl}");
-                if let Some(ex) = out.excerpt_slug {
-                    Redirect::to(&format!(
-                        "/library/{}/e/{ex}?msg={}",
-                        out.source_id,
-                        encode_query_val(&msg)
-                    ))
-                    .into_response()
-                } else {
-                    Redirect::to(&format!(
-                        "/library/{}?msg={}",
-                        out.source_id,
-                        encode_query_val(&msg)
-                    ))
-                    .into_response()
-                }
-            }
-            Err(e) => redirect_lib_err(&e.to_string()),
+            Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, root),
         };
     }
     if normalize_doi(target).is_some() {
         return match add_doi_source(root, target, None, None, None, false).await {
             Ok((slug, _)) => {
-                Redirect::to(&format!("/library/{slug}?msg=Added%20DOI%20source")).into_response()
+                let url = append_thread_param(
+                    &format!("/library/{slug}?msg=Added%20DOI%20source"),
+                    t_opt,
+                    root,
+                );
+                Redirect::to(&url).into_response()
             }
-            Err(e) => redirect_lib_err(&e.to_string()),
+            Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, root),
         };
     }
     if target.starts_with("https://") || target.starts_with("http://") {
         return match add_url_pdf(root, target, None, None).await {
             Ok((slug, _)) => {
-                Redirect::to(&format!("/library/{slug}?msg=Added%20PDF%20source")).into_response()
+                let url = append_thread_param(
+                    &format!("/library/{slug}?msg=Added%20PDF%20source"),
+                    t_opt,
+                    root,
+                );
+                Redirect::to(&url).into_response()
             }
-            Err(e) => redirect_lib_err(&e.to_string()),
+            Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, root),
         };
     }
-    redirect_lib_err(
+    redirect_lib_err_t(
         "Unrecognized target. Enter an arXiv ID, DOI (`10.xxxx/...`), `stacks:<TAG>`, `kerodon:<TAG>`, `mathlib:<Decl>`, direct PDF URL, or paste BibTeX (`@...`). For manual books or notes switch to Manual reference in `+ Add source`.",
+        t_opt,
+        root,
     )
 }
 
@@ -502,7 +462,7 @@ pub async fn library_add_arxiv_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
-    handle_quick_source_target(&state.root, &form.arxiv_id).await
+    handle_quick_source_target(&state.root, &form.arxiv_id, None).await
 }
 
 #[derive(Deserialize, Default)]
@@ -584,48 +544,8 @@ pub async fn library_add_source_handler(
                 Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, &state.root),
             }
         }
-        "bibtex" => match import_bibtex_str(&state.root, &form.bibtex, None, None, None, unref) {
-            Ok(rep) => {
-                if let Some((first_slug, _)) = rep.added.first() {
-                    let skip_part = if rep.skipped.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({} skipped)", rep.skipped.len())
-                    };
-                    let msg = format!("Imported {} BibTeX source(s){skip_part}", rep.added.len());
-                    let url = append_thread_param(
-                        &format!("/library/{first_slug}?msg={}", encode_query_val(&msg)),
-                        t_opt,
-                        &state.root,
-                    );
-                    Redirect::to(&url).into_response()
-                } else {
-                    let reason = rep
-                        .skipped
-                        .first()
-                        .map(|(k, r)| format!("Skipped `{k}` ({r})"))
-                        .unwrap_or_else(|| "No new BibTeX entries imported.".to_string());
-                    redirect_lib_err_t(&reason, t_opt, &state.root)
-                }
-            }
-            Err(e) => redirect_lib_err_t(&e.to_string(), t_opt, &state.root),
-        },
-        _ => {
-            let mut resp = handle_quick_source_target(&state.root, &form.target).await;
-            if let Some(t_val) = t_opt
-                && let Some(loc) = resp
-                    .headers()
-                    .get(axum::http::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string)
-            {
-                let with_t = append_thread_param(&loc, Some(t_val), &state.root);
-                if let Ok(hv) = axum::http::HeaderValue::from_str(&with_t) {
-                    resp.headers_mut().insert(axum::http::header::LOCATION, hv);
-                }
-            }
-            resp
-        }
+        "bibtex" => format_bibtex_import_response(&state.root, &form.bibtex, unref, t_opt),
+        _ => handle_quick_source_target(&state.root, &form.target, t_opt).await,
     }
 }
 
@@ -707,8 +627,8 @@ pub async fn library_edit_source_handler(
                 "Updated source metadata"
             };
             let base = match valid_excerpt {
-                Some(ex) => format!("/library/{source}/e/{ex}?msg={}", encode_query_val(msg)),
-                None => format!("/library/{source}?msg={}", encode_query_val(msg)),
+                Some(ex) => format!("/library/{source}/e/{ex}?msg={}", percent_encode_query(msg)),
+                None => format!("/library/{source}?msg={}", percent_encode_query(msg)),
             };
             let url = append_thread_param(&base, t_opt, &state.root);
             Redirect::to(&url).into_response()
@@ -774,6 +694,7 @@ pub async fn library_new_excerpt_handler(
 #[derive(Deserialize)]
 pub struct SaveExcerptForm {
     csrf: String,
+    expected_sha256: String,
     raw_text: String,
     #[serde(default)]
     verify: Option<String>,
@@ -794,98 +715,39 @@ pub async fn library_save_excerpt_handler(
         return (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response();
     }
     let _ev_guard = state.evidence_lock.lock().await;
-    let (mut fm, body) = match split_excerpt_frontmatter(&form.raw_text) {
-        Ok(v) => v,
+    let want_verify = form.verify.as_deref() == Some("1");
+    let root_bg = state.root.clone();
+    let src_bg = source.clone();
+    let ex_bg = excerpt.clone();
+    let raw_bg = form.raw_text;
+    let sha_bg = form.expected_sha256;
+    let res = tokio::task::spawn_blocking(move || {
+        save_excerpt_raw(&root_bg, &src_bg, &ex_bg, &raw_bg, &sha_bg, want_verify)
+    })
+    .await;
+    let outcome = match res {
+        Ok(Ok(out)) => out,
+        Ok(Err(SaveExcerptError::BadInput(m))) => {
+            return (StatusCode::BAD_REQUEST, m).into_response();
+        }
+        Ok(Err(SaveExcerptError::NotFound(m))) => {
+            return (StatusCode::NOT_FOUND, m).into_response();
+        }
+        Ok(Err(SaveExcerptError::Conflict(m))) => {
+            return (StatusCode::CONFLICT, m).into_response();
+        }
+        Ok(Err(SaveExcerptError::Internal(e))) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
         Err(e) => {
             return (
-                StatusCode::BAD_REQUEST,
-                format!("Invalid excerpt frontmatter: {e}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task failed: {e}"),
             )
                 .into_response();
         }
     };
-    let pre_eval = crate::workspace::Workspace::load(&state.root)
-        .ok()
-        .map(|w| evaluate_workspace(&w));
-    let path = state
-        .root
-        .join("library")
-        .join("excerpts")
-        .join(&source)
-        .join(format!("{excerpt}.md"));
-    let matches_tex = excerpt_matches_source_tex(&state.root, &source, &body);
-    let want_verify = form.verify.as_deref() == Some("1");
-    let auto_verified = fm.status != ExcerptStatus::Verified && matches_tex;
-    let need_rewrite_fm = auto_verified || (want_verify && fm.status != ExcerptStatus::Verified);
-    let to_write = if need_rewrite_fm {
-        fm.status = ExcerptStatus::Verified;
-        match toml::to_string_pretty(&fm) {
-            Ok(fm_str) => format!("+++\n{fm_str}+++\n{body}"),
-            Err(_) => form.raw_text.replace("\r\n", "\n"),
-        }
-    } else {
-        form.raw_text.replace("\r\n", "\n")
-    };
-    if let Err(e) = fs::write(&path, to_write) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-    }
-    if fm.status == ExcerptStatus::Verified {
-        let (verbatim, _) = split_excerpt_body(&body);
-        let new_hash = crate::library::excerpt_body_hash(&verbatim);
-        let existing = crate::library::load_library(&state.root)
-            .excerpt_receipts
-            .get(&source)
-            .and_then(|m| m.get(&excerpt))
-            .cloned();
-        if matches_tex {
-            if let Err(e) = write_excerpt_verify_receipt(
-                &state.root,
-                &source,
-                &excerpt,
-                &verbatim,
-                ExcerptVerifyMethod::OpenedTexExact,
-                None,
-            ) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-            }
-        } else if want_verify {
-            let signer = match existing {
-                Some(ref prev)
-                    if prev.method == ExcerptVerifyMethod::HumanVerified
-                        && prev.body_hash == new_hash =>
-                {
-                    prev.signed_by
-                        .clone()
-                        .or_else(|| crate::workspace::resolve_git_user_name(&state.root))
-                }
-                _ => crate::workspace::resolve_git_user_name(&state.root),
-            };
-            if let Err(e) = write_excerpt_verify_receipt(
-                &state.root,
-                &source,
-                &excerpt,
-                &verbatim,
-                ExcerptVerifyMethod::HumanVerified,
-                signer,
-            ) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-            }
-        }
-        // Plain `Save` without `want_verify` and without an exact OpenedTex match intentionally
-        // leaves `.evidence/_excerpts/` untouched: `## Notes`-only edits preserve the existing
-        // receipt (`OpenedTexExact` or original `HumanVerified` attribution), while edits to
-        // `verbatim_body` or forged `status = "verified"` frontmatter surface cleanly as `MOD`
-        // or missing-receipt until explicitly re-verified.
-    } else {
-        remove_excerpt_verify_receipt(&state.root, &source, &excerpt);
-    }
-    if let Some(pre) = pre_eval
-        && let Ok(ws_after) = crate::workspace::Workspace::load(&state.root)
-    {
-        let post = evaluate_workspace(&ws_after);
-        let _ = restamp_legacy_receipts(&ws_after, &pre, &post);
-    }
-    let msg = if want_verify || auto_verified {
+    let msg = if outcome.verified {
         "Saved%20%26%20verified"
     } else {
         "Saved"
@@ -945,27 +807,12 @@ pub async fn library_audit_excerpt_handler(
         )
             .into_response();
     };
-    let mut existing_active: Option<(String, String)> = None;
-    for (t_slug, td) in &ws.threads {
-        for (c_id, cdoc) in &td.claims {
-            if cdoc.frontmatter.lifecycle != crate::model::Lifecycle::Active {
-                continue;
-            }
-            let audits_this = cdoc
-                .frontmatter
-                .audited_excerpt
-                .as_deref()
-                .is_some_and(|raw| {
-                    let (s, e) = crate::library::parse_source_ref(raw);
-                    s == source && e == Some(excerpt.as_str())
-                });
-            if audits_this
-                && (existing_active.is_none() || t_slug.as_str() == target_thread.as_str())
-            {
-                existing_active = Some((t_slug.clone(), c_id.clone()));
-            }
-        }
-    }
+    let active_audits = find_active_audit_cards(&ws, &source, &excerpt);
+    let existing_active = active_audits
+        .iter()
+        .find(|(t, _)| t == &target_thread)
+        .or_else(|| active_audits.first())
+        .cloned();
     let want_rewire = matches!(
         form.rewire
             .as_deref()
@@ -995,7 +842,7 @@ pub async fn library_audit_excerpt_handler(
     ) {
         Ok(out) => {
             let msg = if want_rewire && !out.rewired_citers.is_empty() {
-                encode_query_val(&format!(
+                percent_encode_query(&format!(
                     "Created audit card (rewired {} citer(s))",
                     out.rewired_citers.len()
                 ))
@@ -1024,27 +871,33 @@ pub async fn library_suspect_excerpt_handler(
     AxPath((source, excerpt)): AxPath<(String, String)>,
     Form(form): Form<SetExcerptSuspectForm>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
+    let json_mode = wants_json(&headers);
+    let err_resp = |code: StatusCode, msg: String| {
+        if json_mode {
+            json_error(code, msg)
+        } else {
+            (code, msg).into_response()
+        }
+    };
+    if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return err_resp(code, msg);
     }
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
-        return (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response();
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Invalid source or excerpt slug".into(),
+        );
     }
     let flag = match form.suspect.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => true,
         "0" | "false" | "no" | "off" => false,
         other => {
-            return (
+            return err_resp(
                 StatusCode::BAD_REQUEST,
                 format!("Invalid suspect value `{other}`"),
-            )
-                .into_response();
+            );
         }
     };
-    let wants_json = headers
-        .get(axum::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.contains("application/json"));
     match set_excerpt_suspect_with_reason(
         &state.root,
         &source,
@@ -1052,7 +905,7 @@ pub async fn library_suspect_excerpt_handler(
         flag,
         form.reason.as_deref(),
     ) {
-        Ok(()) if wants_json => axum::Json(serde_json::json!({
+        Ok(()) if json_mode => axum::Json(serde_json::json!({
             "ok": true,
             "source": source,
             "excerpt": excerpt,
@@ -1072,7 +925,7 @@ pub async fn library_suspect_excerpt_handler(
             );
             Redirect::to(&dest).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1093,30 +946,55 @@ pub async fn library_verify_excerpt_handler(
     AxPath((source, excerpt)): AxPath<(String, String)>,
     Form(form): Form<VerifyExcerptForm>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
+    let json_mode = wants_json(&headers);
+    let err_resp = |code: StatusCode, msg: String| {
+        if json_mode {
+            json_error(code, msg)
+        } else {
+            (code, msg).into_response()
+        }
+    };
+    if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return err_resp(code, msg);
+    }
+    if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Invalid source or excerpt slug".into(),
+        );
     }
     let target_status = match form.status.as_deref().map(str::trim) {
         None | Some("") | Some("verified") => ExcerptStatus::Verified,
         Some("draft") => ExcerptStatus::Draft,
         Some("ocr_unverified") => ExcerptStatus::OcrUnverified,
         Some(other) => {
-            return (
+            return err_resp(
                 StatusCode::BAD_REQUEST,
                 format!(
                     "Invalid excerpt status `{other}` (expected verified, draft, or ocr_unverified)"
                 ),
-            )
-                .into_response();
+            );
         }
     };
-    let wants_json = headers
-        .get(axum::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.contains("application/json"));
     let _ev_guard = state.evidence_lock.lock().await;
-    match set_excerpt_status(&state.root, &source, &excerpt, target_status) {
-        Ok(_) if wants_json => axum::Json(serde_json::json!({
+    let root_bg = state.root.clone();
+    let src_bg = source.clone();
+    let ex_bg = excerpt.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        set_excerpt_status(&root_bg, &src_bg, &ex_bg, target_status)
+    })
+    .await;
+    let res = match res {
+        Ok(r) => r,
+        Err(e) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task failed: {e}"),
+            );
+        }
+    };
+    match res {
+        Ok(_) if json_mode => axum::Json(serde_json::json!({
             "ok": true,
             "source": source,
             "excerpt": excerpt,
@@ -1157,7 +1035,7 @@ pub async fn library_verify_excerpt_handler(
             );
             Redirect::to(&dest).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1178,7 +1056,21 @@ pub async fn library_verify_all_excerpts_handler(
         return e.into_response();
     }
     let _ev_guard = state.evidence_lock.lock().await;
-    match verify_all_source_excerpts(&state.root, &source) {
+    let root_bg = state.root.clone();
+    let src_bg = source.clone();
+    let res =
+        tokio::task::spawn_blocking(move || verify_all_source_excerpts(&root_bg, &src_bg)).await;
+    let res = match res {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task failed: {e}"),
+            )
+                .into_response();
+        }
+    };
+    match res {
         Ok((n_ex, _)) => {
             let dest = append_thread_param(
                 &format!("/library/{source}?msg=Verified%20{n_ex}%20excerpt(s)"),
@@ -1199,7 +1091,19 @@ pub async fn excerpt_preview_drawer_handler(
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response());
     }
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
+    if !ws
+        .library
+        .excerpts
+        .get(&source)
+        .is_some_and(|m| m.contains_key(&excerpt))
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("Library excerpt `{source}#{excerpt}` not found"),
+        )
+            .into_response());
+    }
     let td = resolve_library_thread(&ws, q.t.as_deref())?;
     let html = views::render_excerpt_preview_drawer(&ws, &td.slug, &source, &excerpt);
     Ok(Html(html).into_response())
@@ -1213,7 +1117,14 @@ pub async fn source_preview_drawer_handler(
     if !is_valid_slug(&source) {
         return Err((StatusCode::BAD_REQUEST, "Invalid source slug").into_response());
     }
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
+    if !ws.library.index.sources.contains_key(&source) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("Library source `{source}` not found"),
+        )
+            .into_response());
+    }
     let td = resolve_library_thread(&ws, q.t.as_deref())?;
     let html = views::render_source_preview_drawer(&ws, &td.slug, &source);
     Ok(Html(html).into_response())

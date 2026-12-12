@@ -1,4 +1,4 @@
-use super::shell::{AccessMode, page_shell, render_status_chip};
+use super::shell::{AccessMode, PageChrome, page_shell, render_status_chip};
 use crate::graph::excerpt_status_glyph;
 use crate::library::{MAX_TRANSCRIPT_BYTES, SearchReport, excerpt_canonical_url, parse_source_ref};
 use crate::markdown::{escape_html, render_markdown_in_workspace};
@@ -647,8 +647,8 @@ pub fn render_library_partial(
             } else {
                 let prompt_url = format!(
                     "/library/{}/e/{}/context-prompt",
-                    crate::web::percent_encode_query(sid),
-                    crate::web::percent_encode_query(ex_slug),
+                    crate::web::state::percent_encode_query(sid),
+                    crate::web::state::percent_encode_query(ex_slug),
                 );
                 format!(
                     r#"<button type="button" data-copy-prompt-url="{}" data-copy-prompt-label="Copied excerpt">Copy excerpt</button>"#,
@@ -862,9 +862,11 @@ pub fn render_library_partial(
                 } else {
                     String::new()
                 };
+                let raw_sha = crate::merkle::sha256_bytes(ex_doc.raw_text.as_bytes());
                 format!(
                     r##"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/save" class="ws-editor-col" style="min-height:0">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
+  <input type="hidden" name="expected_sha256" value="{raw_sha}" />
   <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
   {meta_strip}
   <div class="col-bar">
@@ -1190,9 +1192,10 @@ pub fn render_library_page(
     search_report: Option<&SearchReport>,
     flash: Option<&str>,
     flash_err: Option<&str>,
-    mode: AccessMode,
-    csrf_token: &str,
+    chrome: PageChrome<'_>,
 ) -> String {
+    let mode = chrome.mode;
+    let csrf_token = chrome.csrf_token;
     let csrf_esc = escape_html(csrf_token);
     let q_val = search_query.unwrap_or("");
     let partial = render_library_partial(
@@ -1827,13 +1830,5 @@ pub fn render_library_page(
     let body_inner = format!(
         r#"<div class="shell-lib">{left_rail}<div class="sash" data-sash="lib" role="separator" aria-orientation="vertical" aria-label="Resize library sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{main_html}</div>{lib_dialogs}"#
     );
-    page_shell(
-        ws,
-        active_thread,
-        "library",
-        "Library",
-        mode,
-        csrf_token,
-        &body_inner,
-    )
+    page_shell(ws, active_thread, "library", "Library", chrome, &body_inner)
 }

@@ -501,7 +501,22 @@ pub fn parse_manuscript_verdict(raw: &str) -> Result<ParsedManuscriptVerdict> {
 }
 
 pub fn manuscript_receipt_path(root: &Path, thread_slug: &str, rel_path: &str) -> PathBuf {
-    let key = slugify(rel_path);
+    let norm = rel_path.trim_start_matches("./");
+    let key = slugify(norm);
+    let hash8 = &crate::merkle::sha256_bytes(norm.as_bytes())[..8];
+    root.join(".evidence")
+        .join("_manuscripts")
+        .join(thread_slug)
+        .join(format!("{key}-{hash8}.json"))
+}
+
+pub(crate) fn legacy_manuscript_receipt_path(
+    root: &Path,
+    thread_slug: &str,
+    rel_path: &str,
+) -> PathBuf {
+    let norm = rel_path.trim_start_matches("./");
+    let key = slugify(norm);
     root.join(".evidence")
         .join(thread_slug)
         .join(format!("manuscript-{key}.json"))
@@ -513,8 +528,17 @@ pub fn load_manuscript_receipt(
     rel_path: &str,
 ) -> Option<ManuscriptVerifyReceipt> {
     let p = manuscript_receipt_path(root, thread_slug, rel_path);
-    let txt = fs::read_to_string(p).ok()?;
-    serde_json::from_str(&txt).ok()
+    if let Ok(txt) = fs::read_to_string(&p)
+        && let Ok(rec) = serde_json::from_str::<ManuscriptVerifyReceipt>(&txt)
+    {
+        return Some(rec);
+    }
+    let legacy = legacy_manuscript_receipt_path(root, thread_slug, rel_path);
+    let txt = fs::read_to_string(legacy).ok()?;
+    let rec: ManuscriptVerifyReceipt = serde_json::from_str(&txt).ok()?;
+    let norm_want = rel_path.trim_start_matches("./");
+    let norm_have = rec.rel_path.trim_start_matches("./");
+    (norm_have == norm_want).then_some(rec)
 }
 
 pub fn save_manuscript_receipt(
@@ -530,7 +554,7 @@ pub fn save_manuscript_receipt(
 }
 
 /// Run deterministic pre-checks and (if clear or skipped) the standalone whole-manuscript seam referee,
-/// saving a content-hashed receipt under `.evidence/<thread>/manuscript-*.json`.
+/// saving a content-hashed receipt under `.evidence/_manuscripts/<thread>/<slug>-<hash8>.json`.
 pub async fn verify_manuscript(
     ws: &Workspace,
     thread_slug: &str,
@@ -805,5 +829,89 @@ SUMMARY: Self-contained and logically sound.
         assert!(body.contains("Real theorem body."));
         assert!(!body.contains("\\documentclass"));
         assert!(!body.contains("Scratch TODO notes"));
+    }
+
+    #[test]
+    fn manuscript_receipts_use_collision_free_namespace_with_legacy_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let make_rec = |rel: &str, hash: &str| ManuscriptVerifyReceipt {
+            rel_path: rel.into(),
+            file_hash: hash.into(),
+            verdict: ManuscriptVerdict::Pass,
+            reviewer: "blind-ref".into(),
+            must_fix: Vec::new(),
+            ignorable: Vec::new(),
+            summary: format!("Verified {rel}"),
+            verified_at: Utc::now(),
+        };
+
+        // 1. Paths with colliding `slugify` outputs write distinct hashed files under `.evidence/_manuscripts/`.
+        let p_under = manuscript_receipt_path(root, "main", "notes/paper_v1.tex");
+        let p_dash = manuscript_receipt_path(root, "main", "notes/paper-v1.tex");
+        assert_ne!(p_under, p_dash);
+        assert!(p_under.starts_with(root.join(".evidence/_manuscripts/main")));
+        assert!(p_dash.starts_with(root.join(".evidence/_manuscripts/main")));
+
+        save_manuscript_receipt(
+            root,
+            "main",
+            "notes/paper_v1.tex",
+            &make_rec("notes/paper_v1.tex", "h1"),
+        )
+        .unwrap();
+        save_manuscript_receipt(
+            root,
+            "main",
+            "notes/paper-v1.tex",
+            &make_rec("notes/paper-v1.tex", "h2"),
+        )
+        .unwrap();
+        assert_eq!(
+            load_manuscript_receipt(root, "main", "notes/paper_v1.tex")
+                .unwrap()
+                .file_hash,
+            "h1"
+        );
+        assert_eq!(
+            load_manuscript_receipt(root, "main", "notes/paper-v1.tex")
+                .unwrap()
+                .file_hash,
+            "h2"
+        );
+
+        // 2. Legacy `.evidence/<thread>/manuscript-<slug>.json` reads back only for exact `rel_path`.
+        let legacy_path = legacy_manuscript_receipt_path(root, "main", "notes/old_draft.tex");
+        let legacy_rec = make_rec("notes/old_draft.tex", "legacy-h");
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        fs::write(
+            &legacy_path,
+            serde_json::to_string_pretty(&legacy_rec).unwrap() + "\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_manuscript_receipt(root, "main", "notes/old_draft.tex")
+                .unwrap()
+                .file_hash,
+            "legacy-h"
+        );
+        // Same slugify key but different `rel_path` must NOT read the legacy receipt.
+        assert!(load_manuscript_receipt(root, "main", "notes/old-draft.tex").is_none());
+
+        // 3. Re-saving to the new namespace takes precedence over the legacy file.
+        save_manuscript_receipt(
+            root,
+            "main",
+            "notes/old_draft.tex",
+            &make_rec("notes/old_draft.tex", "new-h"),
+        )
+        .unwrap();
+        assert_eq!(
+            load_manuscript_receipt(root, "main", "notes/old_draft.tex")
+                .unwrap()
+                .file_hash,
+            "new-h"
+        );
     }
 }

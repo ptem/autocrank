@@ -1,9 +1,9 @@
 use crate::library::{excerpt_body_hash, hydrate_arxiv_source, hydrate_url_pdf, load_library};
 use crate::manuscript::ManuscriptVerifyReceipt;
 use crate::merge::{
-    MergeOutcome, StructuredFileKind, classify_structured_path, has_conflict_markers,
-    merge_evidence_3way, merge_excerpt_receipt_3way, merge_manuscript_3way, merge_toml_table_3way,
-    scan_workspace_conflict_markers,
+    MergeOutcome, StructuredFileKind, classify_structured_path, classify_structured_path_in_repo,
+    has_conflict_markers, merge_evidence_3way, merge_excerpt_receipt_3way, merge_manuscript_3way,
+    merge_toml_table_3way, scan_workspace_conflict_markers,
 };
 use crate::merkle::{
     WorkspaceEvaluation, current_check_file_hashes, evaluate_workspace, sha256_file,
@@ -881,36 +881,56 @@ fn read_git_ref_sha(git_dir: &Path, ref_name: &str) -> Option<String> {
     None
 }
 
-/// Fast synchronous topbar sync indicator (zero network I/O; 0 subprocesses in the common clean case).
-pub fn quick_sync_indicator(root: &Path) -> SyncNavIndicator {
+enum QuickSyncCheck {
+    Resolved(SyncNavIndicator),
+    NeedRevList { remote_ref: String },
+}
+
+fn quick_sync_check_refs(root: &Path) -> QuickSyncCheck {
     let Some(dirs) = crate::git::resolve_git_dirs(root) else {
-        return SyncNavIndicator::Clean;
+        return QuickSyncCheck::Resolved(SyncNavIndicator::Clean);
     };
     if dirs.git_dir.join("MERGE_HEAD").is_file() {
-        return SyncNavIndicator::Conflict;
+        return QuickSyncCheck::Resolved(SyncNavIndicator::Conflict);
     }
     let Ok(head_raw) = fs::read_to_string(dirs.git_dir.join("HEAD")) else {
-        return SyncNavIndicator::Clean;
+        return QuickSyncCheck::Resolved(SyncNavIndicator::Clean);
     };
     let Some(branch) = head_raw.trim().strip_prefix("ref: refs/heads/") else {
-        return SyncNavIndicator::Clean;
+        return QuickSyncCheck::Resolved(SyncNavIndicator::Clean);
     };
     let local_sha = read_git_ref_sha(&dirs.common_dir, &format!("refs/heads/{branch}"));
     let remote_ref = format!("refs/remotes/origin/{branch}");
     let remote_sha = read_git_ref_sha(&dirs.common_dir, &remote_ref);
     if let (Some(l), Some(r)) = (local_sha, remote_sha)
         && l != r
-        && let Ok(out) = std::process::Command::new("git")
-            .args(["rev-list", "--count", &format!("HEAD..{remote_ref}")])
-            .current_dir(root)
-            .output()
-        && out.status.success()
-        && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
-        && n > 0
     {
-        return SyncNavIndicator::Behind(n);
+        return QuickSyncCheck::NeedRevList { remote_ref };
     }
-    SyncNavIndicator::Clean
+    QuickSyncCheck::Resolved(SyncNavIndicator::Clean)
+}
+
+/// Async topbar sync indicator for Tokio web handlers (zero network I/O; 0 subprocesses in
+/// the common clean case, non-blocking `tokio::process::Command` when local and remote refs differ).
+pub async fn quick_sync_indicator_async(root: &Path) -> SyncNavIndicator {
+    match quick_sync_check_refs(root) {
+        QuickSyncCheck::Resolved(ind) => ind,
+        QuickSyncCheck::NeedRevList { remote_ref } => {
+            if let Ok(out) = Command::new("git")
+                .args(["rev-list", "--count", &format!("HEAD..{remote_ref}")])
+                .current_dir(root)
+                .kill_on_drop(true)
+                .output()
+                .await
+                && out.status.success()
+                && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
+                && n > 0
+            {
+                return SyncNavIndicator::Behind(n);
+            }
+            SyncNavIndicator::Clean
+        }
+    }
 }
 
 fn read_fetch_head_unix(root: &Path) -> Option<i64> {
@@ -1433,7 +1453,8 @@ pub async fn resolve_sync_conflict(
             }
         }
     };
-    let is_evidence = classify_structured_path(rel_path).is_some_and(is_evidence_structured_kind);
+    let is_evidence =
+        classify_structured_path_in_repo(root, rel_path).is_some_and(is_evidence_structured_kind);
     if let Some(mut st) = saved {
         st.conflicts.retain(|c| c.path != rel_path);
         st.paused_hashes.remove(rel_path);
@@ -1791,10 +1812,10 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
         };
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() != 2
+            || parts[0].starts_with('_')
             || !Path::new(parts[1])
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            || parts[1].starts_with("manuscript-")
         {
             continue;
         }
@@ -1828,7 +1849,7 @@ async fn broken_locks_in_ref(root: &Path, git_ref: &str) -> BTreeSet<String> {
 
 /// Merge `target_ref` into `HEAD` cleanly, running structured TOML mergers on ALL registries touched
 /// by both sides (catching clean Git merges that produce duplicate TOML keys) and post-merge
-/// hash-aware `.evidence/` + `manuscript-*.json` mergers after cards/scripts are resolved.
+/// hash-aware `.evidence/` + `_manuscripts/` receipt mergers after cards/scripts are resolved.
 async fn merge_target_ref(
     root: &Path,
     target_ref: &str,
@@ -1923,7 +1944,7 @@ async fn merge_target_ref(
 
     // Phase 1: Resolve structured TOML registries (`conventions.toml`, `library/index.toml`, `routes.toml`, `sources.toml`).
     for path in &structured_candidates {
-        let Some(kind) = classify_structured_path(path) else {
+        let Some(kind) = classify_structured_path_in_repo(root, path) else {
             continue;
         };
         match kind {
@@ -1953,7 +1974,7 @@ async fn merge_target_ref(
     let unmerged_after_toml = unmerged_paths_with_stages(root).await?;
     for (path, (_, has_ours, has_theirs)) in &unmerged_after_toml {
         if matches!(
-            classify_structured_path(path),
+            classify_structured_path_in_repo(root, path),
             Some(
                 StructuredFileKind::CardEvidenceJson
                     | StructuredFileKind::ManuscriptReceiptJson
@@ -1979,7 +2000,7 @@ async fn merge_target_ref(
     }
 
     // Phase 3: Now every card, convention, source, and script on disk is cleanly resolved!
-    // Evaluate post-merge Merkle hashes and resolve `.evidence/` + `manuscript-*.json`.
+    // Evaluate post-merge Merkle hashes and resolve `.evidence/` + `_manuscripts/` receipts.
     resolve_deferred_evidence(
         root,
         &merge_base,
@@ -2161,9 +2182,13 @@ pub(crate) async fn resolve_deferred_evidence(
                     .or(t.as_ref())
                     .or(b.as_ref())
                     .map(|r| r.rel_path.as_str());
-                let thread_slug = path
-                    .strip_prefix(".evidence/")
-                    .and_then(|r| r.split('/').next());
+                let thread_slug = path.strip_prefix(".evidence/").and_then(|r| {
+                    let mut it = r.split('/');
+                    match it.next() {
+                        Some("_manuscripts") => it.next(),
+                        other => other,
+                    }
+                });
                 let cur_file_hash = match (thread_slug, rel_ms) {
                     (Some(ts), Some(rel)) => safe_join(&root.join("threads").join(ts), rel)
                         .ok()
@@ -2634,7 +2659,7 @@ fn collect_resume_conflicts(
 
     for (path, (_, has_ours, has_theirs)) in unmerged {
         let full = root.join(path);
-        if let Some(kind) = classify_structured_path(path)
+        if let Some(kind) = classify_structured_path_in_repo(root, path)
             && is_evidence_structured_kind(kind)
         {
             if let Some(paused_h) = saved.and_then(|s| s.paused_hashes.get(path)) {
@@ -2739,7 +2764,7 @@ fn collect_resume_conflicts(
                 continue;
             }
             let full = root.join(&sc.path);
-            if let Some(kind) = classify_structured_path(&sc.path)
+            if let Some(kind) = classify_structured_path_in_repo(root, &sc.path)
                 && is_evidence_structured_kind(kind)
             {
                 if resolved_evidence.contains(&sc.path) {
@@ -2897,7 +2922,7 @@ async fn resume_sync_merge(
             if !ours_set.contains(p) || resolved_evidence.contains(p) {
                 continue;
             }
-            if let Some(kind) = classify_structured_path(p)
+            if let Some(kind) = classify_structured_path_in_repo(root, p)
                 && is_evidence_structured_kind(kind)
                 && !deferred_evidence.iter().any(|(existing, _)| existing == p)
             {
@@ -3614,7 +3639,10 @@ mod tests {
                 ..Default::default()
             };
 
-            assert_eq!(quick_sync_indicator(&bob), SyncNavIndicator::Clean);
+            assert_eq!(
+                quick_sync_indicator_async(&bob).await,
+                SyncNavIndicator::Clean
+            );
 
             // Alice edits c1 AND adds a convention, then pushes
             let a_c1 = alice.join("threads/main/cards/c1.md");
@@ -3646,7 +3674,10 @@ mod tests {
             // Read-only probe_upstream fetches origin refs cleanly without touching Bob's edits
             let probe = probe_upstream(&bob).await;
             assert!(probe.ok, "expected probe ok, got {:?}", probe);
-            assert_eq!(quick_sync_indicator(&bob), SyncNavIndicator::Behind(1));
+            assert_eq!(
+                quick_sync_indicator_async(&bob).await,
+                SyncNavIndicator::Behind(1)
+            );
 
             let st = get_sync_status(&bob).await;
             assert!(st.has_origin);
@@ -4830,7 +4861,10 @@ mod tests {
             run_git_ok(&bob_wt, &["fetch", "origin", "--prune"], None)
                 .await
                 .unwrap();
-            assert_eq!(quick_sync_indicator(&bob_wt), SyncNavIndicator::Behind(1));
+            assert_eq!(
+                quick_sync_indicator_async(&bob_wt).await,
+                SyncNavIndicator::Behind(1)
+            );
 
             // 3. Bob makes a conflicting edit inside `bob-wt` -> sync pauses, writes SyncState in `git_dir`,
             // `quick_sync_indicator` reports Conflict, `resolve_sync_conflict` + resume pushes cleanly.
@@ -4855,7 +4889,10 @@ mod tests {
             assert!(matches!(paused, SyncOutcome::Conflicts { .. }));
             assert!(wt_dirs.git_dir.join("MERGE_HEAD").is_file());
             assert!(wt_dirs.git_dir.join("autocrank-sync-state.json").is_file());
-            assert_eq!(quick_sync_indicator(&bob_wt), SyncNavIndicator::Conflict);
+            assert_eq!(
+                quick_sync_indicator_async(&bob_wt).await,
+                SyncNavIndicator::Conflict
+            );
             let status = get_sync_status(&bob_wt).await;
             assert!(status.in_merge_conflict);
 
@@ -4878,7 +4915,10 @@ mod tests {
             .unwrap();
             assert!(matches!(resumed, SyncOutcome::Synced { pushed: true, .. }));
             assert!(!crate::git::is_git_merge_in_progress(&bob_wt));
-            assert_eq!(quick_sync_indicator(&bob_wt), SyncNavIndicator::Clean);
+            assert_eq!(
+                quick_sync_indicator_async(&bob_wt).await,
+                SyncNavIndicator::Clean
+            );
 
             // 4. `settings::ensure_local_git_exclude` in linked worktree writes to `common_dir/info/exclude`.
             crate::settings::ensure_local_git_exclude(&bob_wt);
@@ -5103,6 +5143,162 @@ mod tests {
             assert!(load_sync_state(&bob).is_some());
             abort_sync(&bob).await.unwrap();
             assert!(!crate::git::is_git_merge_in_progress(&bob));
+        });
+    }
+
+    #[test]
+    fn sync_resolves_manuscripts_namespace_file_hash_and_checks_manuscript_card_locks() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let bare = tmp.path().join("remote.git");
+            let alice = tmp.path().join("alice");
+            let bob = tmp.path().join("bob");
+            fs::create_dir_all(&bare).unwrap();
+            fs::create_dir_all(&alice).unwrap();
+
+            run_git_ok(&bare, &["init", "--bare", "-b", "main"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["init", "-b", "main"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["config", "user.name", "Alice"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["config", "user.email", "alice@example.test"], None)
+                .await
+                .unwrap();
+            crate::workspace::init_workspace(
+                &alice,
+                "ms-sync",
+                "main",
+                crate::model::VerificationMode::Informal,
+            )
+            .unwrap();
+            crate::workspace::create_card(
+                &alice,
+                "main",
+                "manuscript-intro",
+                "Manuscript Intro",
+                crate::model::CardKind::Claim,
+            )
+            .unwrap();
+            let ws_alice = Workspace::load(&alice).unwrap();
+            crate::workspace::lock_card_statement(&ws_alice, "main", "manuscript-intro", false)
+                .unwrap();
+            let paper = alice.join("threads/main/notes/paper.tex");
+            fs::write(&paper, "\\documentclass{article}\n\\begin{document}V1\\end{document}\n")
+                .unwrap();
+            let h1 = sha256_file(&paper).unwrap();
+            let make_rec = |file_hash: &str, reviewer: &str, secs: i64| ManuscriptVerifyReceipt {
+                rel_path: "notes/paper.tex".into(),
+                file_hash: file_hash.into(),
+                verdict: crate::manuscript::ManuscriptVerdict::Pass,
+                reviewer: reviewer.into(),
+                must_fix: Vec::new(),
+                ignorable: Vec::new(),
+                summary: format!("Checked by {reviewer}"),
+                verified_at: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
+            };
+            crate::manuscript::save_manuscript_receipt(
+                &alice,
+                "main",
+                "notes/paper.tex",
+                &make_rec(&h1, "base", 1_700_000_000),
+            )
+            .unwrap();
+            run_git_ok(&alice, &["add", "-A"], None).await.unwrap();
+            run_git_ok(&alice, &["commit", "-m", "init"], None)
+                .await
+                .unwrap();
+            run_git_ok(
+                &alice,
+                &["remote", "add", "origin", bare.to_str().unwrap()],
+                None,
+            )
+            .await
+            .unwrap();
+            run_git_ok(&alice, &["push", "-u", "origin", "main"], None)
+                .await
+                .unwrap();
+
+            run_git_ok(
+                tmp.path(),
+                &["clone", bare.to_str().unwrap(), bob.to_str().unwrap()],
+                None,
+            )
+            .await
+            .unwrap();
+            run_git_ok(&bob, &["config", "user.name", "Bob"], None)
+                .await
+                .unwrap();
+            run_git_ok(&bob, &["config", "user.email", "bob@example.test"], None)
+                .await
+                .unwrap();
+
+            // Alice updates `paper.tex` to V2 and verifies it at an earlier timestamp (`t=100`).
+            fs::write(&paper, "\\documentclass{article}\n\\begin{document}V2\\end{document}\n")
+                .unwrap();
+            let h2 = sha256_file(&paper).unwrap();
+            crate::manuscript::save_manuscript_receipt(
+                &alice,
+                "main",
+                "notes/paper.tex",
+                &make_rec(&h2, "alice-current", 1_700_000_100),
+            )
+            .unwrap();
+            run_git_ok(&alice, &["add", "-A"], None).await.unwrap();
+            run_git_ok(&alice, &["commit", "-m", "alice v2"], None)
+                .await
+                .unwrap();
+            run_git_ok(&alice, &["push", "origin", "main"], None)
+                .await
+                .unwrap();
+
+            // Bob re-verifies stale V1 at a LATER timestamp (`t=200`).
+            crate::manuscript::save_manuscript_receipt(
+                &bob,
+                "main",
+                "notes/paper.tex",
+                &make_rec(&h1, "bob-stale-newer", 1_700_000_200),
+            )
+            .unwrap();
+
+            let res = run_sync(
+                &bob,
+                &SyncOptions {
+                    skip_source_fetch: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(res, SyncOutcome::Synced { pushed: true, .. }),
+                "expected clean manuscript receipt merge, got {res:?}"
+            );
+            // Because `resolve_deferred_evidence` extracts thread_slug = "main" (not "_manuscripts"),
+            // `cur_file_hash` matches `h2`, preferring Alice's receipt over Bob's newer stale V1 receipt!
+            let merged =
+                crate::manuscript::load_manuscript_receipt(&bob, "main", "notes/paper.tex")
+                    .unwrap();
+            assert_eq!(merged.file_hash, h2);
+            assert_eq!(merged.reviewer, "alice-current");
+
+            // A card literally slugged `manuscript-intro` still gets checked by `broken_locks_in_ref`.
+            let card_p = bob.join("threads/main/cards/manuscript-intro.md");
+            let card_raw = fs::read_to_string(&card_p).unwrap();
+            fs::write(&card_p, card_raw.replace("## Statement", "## Statement\nMutated!")).unwrap();
+            run_git_ok(&bob, &["add", "-A"], None).await.unwrap();
+            run_git_ok(&bob, &["commit", "-m", "break lock on manuscript-intro"], None)
+                .await
+                .unwrap();
+            let broken = broken_locks_in_ref(&bob, "HEAD").await;
+            assert!(
+                broken.contains("main/manuscript-intro"),
+                "broken_locks_in_ref must detect broken locks on `manuscript-*` cards, got {broken:?}"
+            );
         });
     }
 }

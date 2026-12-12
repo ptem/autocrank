@@ -37,6 +37,7 @@ pub async fn stats_page_handler(
         .as_deref()
         .is_some_and(|d| d.eq_ignore_ascii_case("full") || d.eq_ignore_ascii_case("detailed"));
     let csrf = state.csrf_token.clone();
+    let sync_ind = state.sync_indicator().await;
 
     let html = tokio::task::spawn_blocking(move || {
         let ws_eval = evaluate_workspace(&ws);
@@ -55,7 +56,7 @@ pub async fn stats_page_handler(
             audit_report.as_ref(),
             scope_thread_only,
             detailed_view,
-            &csrf,
+            views::PageChrome::local_edit(&csrf, sync_ind),
         )
     })
     .await

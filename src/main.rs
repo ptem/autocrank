@@ -41,14 +41,14 @@ use crate::drivers::{
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
-    EditSourceOpts, GroupedRefTarget, ManualSourceOpts, PdfAddOptions, add_arxiv_source,
-    add_doi_source, add_grouped_reference_excerpt, add_local_pdf_with_options,
-    add_reference_source, add_url_pdf_with_options, attach_local_pdf, attach_transcript,
-    backfill_excerpt_receipts, check_human_excerpt_verify_gate, check_human_only_gate,
-    collect_pdf_files, create_excerpt_with_meta, edit_library_source, hydrate_arxiv_source,
+    EditSourceOpts, ManualSourceOpts, PdfAddOptions, add_arxiv_source, add_doi_source,
+    add_grouped_reference_excerpt, add_local_pdf_with_options, add_reference_source,
+    add_url_pdf_with_options, attach_local_pdf, attach_transcript, backfill_excerpt_receipts,
+    check_human_excerpt_verify_gate, check_human_only_gate, collect_pdf_files,
+    create_excerpt_with_meta, edit_library_source, hydrate_arxiv_source,
     hydrate_local_pdfs_from_paths, hydrate_url_pdf, import_bibtex_str, load_library,
-    normalize_arxiv_id, normalize_doi, parse_kerodon_tag, parse_mathlib_ref, parse_stacks_tag,
-    render_pdf_pages, search_library_detailed, set_excerpt_status, set_excerpt_suspect_with_reason,
+    normalize_arxiv_id, normalize_doi, parse_grouped_ref_target, render_pdf_pages,
+    search_library_detailed, set_excerpt_status, set_excerpt_suspect_with_reason,
     verify_all_source_excerpts,
 };
 use crate::manuscript::{
@@ -1909,6 +1909,15 @@ async fn main() -> Result<()> {
                 }
                 let root = resolve_root(cli.root)?;
                 let ws = Workspace::load(&root)?;
+                let eff = crate::settings::load_effective_settings(&ws);
+                let eff_level = match effort.as_deref() {
+                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
+                        anyhow!(
+                            "invalid `--effort` value `{raw}` (expected low | medium | high | max)"
+                        )
+                    })?,
+                    None => eff.default_referee_effort,
+                };
                 let prepared = match prepare_referee_pass(
                     &ws,
                     &thread,
@@ -1941,18 +1950,9 @@ async fn main() -> Result<()> {
                     }
                 };
 
-                let eff = crate::settings::load_effective_settings(&ws);
                 let driver_name = driver
                     .or(eff.default_referee_driver)
                     .unwrap_or_else(|| "claude-code".into());
-                let eff_level = match effort.as_deref() {
-                    Some(raw) => EffortLevel::parse(raw).ok_or_else(|| {
-                        anyhow!(
-                            "invalid `--effort` value `{raw}` (expected low | medium | high | max)"
-                        )
-                    })?,
-                    None => eff.default_referee_effort,
-                };
                 let drivers = load_drivers(&root)?;
                 let drv = drivers
                     .drivers
@@ -3164,10 +3164,12 @@ async fn main() -> Result<()> {
                                 entry.provenance.label(),
                                 entry.citation
                             );
-                        } else if let Some(tag) = parse_stacks_tag(&target) {
+                        } else if let Some((grouped, label, loc)) =
+                            parse_grouped_ref_target(&target)
+                        {
                             let mut out = add_grouped_reference_excerpt(
                                 &root,
-                                &GroupedRefTarget::Stacks { tag: tag.clone() },
+                                &grouped,
                                 id.as_deref(),
                                 title.as_deref(),
                                 citation.as_deref(),
@@ -3187,86 +3189,10 @@ async fn main() -> Result<()> {
                                 } else {
                                     "Added"
                                 };
-                                println!(
-                                    "{verb} Stacks Project excerpt `{}#{ex}` (Tag {tag})",
-                                    out.source_id
-                                );
+                                println!("{verb} {label} excerpt `{}#{ex}` ({loc})", out.source_id);
                             } else {
                                 println!(
-                                    "Added Stacks Project source `{}` [{}] — {}",
-                                    out.source_id,
-                                    out.source.provenance.label(),
-                                    out.source.citation
-                                );
-                            }
-                        } else if let Some(tag) = parse_kerodon_tag(&target) {
-                            let mut out = add_grouped_reference_excerpt(
-                                &root,
-                                &GroupedRefTarget::Kerodon { tag: tag.clone() },
-                                id.as_deref(),
-                                title.as_deref(),
-                                citation.as_deref(),
-                            )?;
-                            if let Some(updated) = apply_source_metadata_overrides(
-                                &root,
-                                &out.source_id,
-                                url.as_deref(),
-                                identifier.as_deref(),
-                                note.as_deref(),
-                            )? {
-                                out.source = updated;
-                            }
-                            if let Some(ex) = out.excerpt_slug {
-                                let verb = if out.reused_excerpt {
-                                    "Reused"
-                                } else {
-                                    "Added"
-                                };
-                                println!(
-                                    "{verb} Kerodon excerpt `{}#{ex}` (Tag {tag})",
-                                    out.source_id
-                                );
-                            } else {
-                                println!(
-                                    "Added Kerodon source `{}` [{}] — {}",
-                                    out.source_id,
-                                    out.source.provenance.label(),
-                                    out.source.citation
-                                );
-                            }
-                        } else if let Some((module, decl)) = parse_mathlib_ref(&target) {
-                            let mut out = add_grouped_reference_excerpt(
-                                &root,
-                                &GroupedRefTarget::Mathlib {
-                                    module,
-                                    decl: decl.clone(),
-                                },
-                                id.as_deref(),
-                                title.as_deref(),
-                                citation.as_deref(),
-                            )?;
-                            if let Some(updated) = apply_source_metadata_overrides(
-                                &root,
-                                &out.source_id,
-                                url.as_deref(),
-                                identifier.as_deref(),
-                                note.as_deref(),
-                            )? {
-                                out.source = updated;
-                            }
-                            if let Some(ex) = out.excerpt_slug {
-                                let verb = if out.reused_excerpt {
-                                    "Reused"
-                                } else {
-                                    "Added"
-                                };
-                                println!(
-                                    "{verb} Mathlib excerpt `{}#{ex}` ({decl})",
-                                    out.source_id
-                                );
-                            } else {
-                                println!(
-                                    "Added Mathlib source `{}` [{}] — {}",
+                                    "Added {label} source `{}` [{}] — {}",
                                     out.source_id,
                                     out.source.provenance.label(),
                                     out.source.citation

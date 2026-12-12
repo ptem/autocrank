@@ -1,5 +1,6 @@
 use super::shell::{
-    AccessMode, badge_class, card_kind_code, page_shell, render_left_rail, render_status_chip,
+    AccessMode, PageChrome, badge_class, card_kind_code, page_shell, render_left_rail,
+    render_status_chip,
 };
 use crate::audit::{FamilyCoverage, summarize_card_referee_audit};
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
@@ -41,7 +42,7 @@ pub fn render_claim_panes(
     cid_raw: &str,
     flash: Option<&str>,
     err_flash: Option<&str>,
-    active_job_id: Option<&str>,
+    active_job: Option<(&str, bool)>,
     mode: AccessMode,
     csrf_token: &str,
 ) -> ClaimPanes {
@@ -76,17 +77,18 @@ pub fn render_claim_panes(
         ));
     }
 
-    let job_stream_html = if let Some(jid) = active_job_id {
+    let job_stream_html = if let Some((jid, auto_refresh)) = active_job {
         let jid_esc = escape_html(&jid.replace(['\r', '\n'], " "));
-        let stream_url_js = crate::web::json_for_script(&format!(
+        let stream_url_js = crate::web::state::json_for_script(&format!(
             "/api/jobs/{}/stream",
-            crate::web::percent_encode_query(jid)
+            crate::web::state::percent_encode_query(jid)
         ));
-        let card_url_js = crate::web::json_for_script(&format!(
+        let card_url_js = crate::web::state::json_for_script(&format!(
             "/t/{}/c/{}",
-            crate::web::percent_encode_query(&td.slug),
-            crate::web::percent_encode_query(cid_raw)
+            crate::web::state::percent_encode_query(&td.slug),
+            crate::web::state::percent_encode_query(cid_raw)
         ));
+        let auto_refresh_js = if auto_refresh { "true" } else { "false" };
         format!(
             r#"<div style="flex:0 0 auto;border-bottom:1px solid var(--border);background:var(--surface)">
   <div class="col-bar">
@@ -103,7 +105,7 @@ pub fn render_claim_panes(
     var pre = document.getElementById("job-live-log");
     var st = document.getElementById("job-live-status");
     var refBtn = document.getElementById("job-live-refresh");
-    var openedAt = Date.now();
+    var autoRefresh = {auto_refresh_js};
     var es = new EventSource({stream_url_js});
     window.__autocrankJobES = es;
     es.onmessage = function (e) {{
@@ -112,9 +114,9 @@ pub fn render_claim_panes(
       if (e.data.indexOf("[done]") === 0) {{
         es.close();
         if (refBtn) refBtn.hidden = false;
-        if (Date.now() - openedAt >= 300) {{
+        if (autoRefresh) {{
           st.textContent = "Finished — refreshing...";
-          setTimeout(function () {{ window.location = {card_url_js}; }}, 1200);
+          setTimeout(function () {{ window.location = {card_url_js}; }}, 800);
         }} else {{
           st.textContent = "Finished";
         }}
@@ -1021,8 +1023,8 @@ pub fn render_claim_panes(
     } else {
         crate::settings::load_effective_settings(ws).default_referee_driver
     };
-    let slug_pct = crate::web::percent_encode_query(&td.slug);
-    let cid_pct = crate::web::percent_encode_query(cid_raw);
+    let slug_pct = crate::web::state::percent_encode_query(&td.slug);
+    let cid_pct = crate::web::state::percent_encode_query(cid_raw);
     let ctx_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/context-prompt"));
     let ref_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/referee-prompt"));
     let fid_prompt_url = escape_html(&format!("/t/{slug_pct}/c/{cid_pct}/fidelity-prompt"));
@@ -3188,10 +3190,11 @@ pub fn render_claim_workbench(
     show_inactive: bool,
     flash: Option<&str>,
     err_flash: Option<&str>,
-    active_job_id: Option<&str>,
-    mode: AccessMode,
-    csrf_token: &str,
+    active_job: Option<(&str, bool)>,
+    chrome: PageChrome<'_>,
 ) -> String {
+    let mode = chrome.mode;
+    let csrf_token = chrome.csrf_token;
     let left_rail = render_left_rail(
         ws,
         td,
@@ -3233,20 +3236,11 @@ pub fn render_claim_workbench(
         let body_inner = format!(
             r#"<div class="shell-3col">{left_rail}<div class="sash" data-sash="left" role="separator" aria-orientation="vertical" aria-label="Resize cards sidebar" title="Drag to resize · <120px to collapse · double-click to reset ([)"><span class="sash-tip"></span></div>{empty_center}</div>"#
         );
-        return page_shell(ws, td, "workbench", &td.slug, mode, csrf_token, &body_inner);
+        return page_shell(ws, td, "workbench", &td.slug, chrome, &body_inner);
     };
 
     let panes = render_claim_panes(
-        ws,
-        td,
-        ws_eval,
-        drivers,
-        cid_raw,
-        flash,
-        err_flash,
-        active_job_id,
-        mode,
-        csrf_token,
+        ws, td, ws_eval, drivers, cid_raw, flash, err_flash, active_job, mode, csrf_token,
     );
     let slug_esc = escape_html(&td.slug);
     let body_inner = format!(
@@ -3259,8 +3253,7 @@ pub fn render_claim_workbench(
         td,
         "workbench",
         &format!("{} — {}", td.claims[cid_raw].frontmatter.title, td.slug),
-        mode,
-        csrf_token,
+        chrome,
         &body_inner,
     )
 }

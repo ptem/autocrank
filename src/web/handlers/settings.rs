@@ -67,6 +67,7 @@ pub async fn settings_page_handler(
         .as_deref()
         .map(SettingsScope::parse)
         .unwrap_or(SettingsScope::Global);
+    let chrome = state.page_chrome().await;
     let html = views::render_settings_page(
         &ws,
         td,
@@ -74,7 +75,7 @@ pub async fn settings_page_handler(
         scope,
         q.msg.as_deref(),
         q.err.as_deref(),
-        &state.csrf_token,
+        chrome,
     );
     Ok(Html(html).into_response())
 }

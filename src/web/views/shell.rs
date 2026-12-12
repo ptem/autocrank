@@ -4,31 +4,7 @@ use crate::model::*;
 use crate::workspace::{ThreadData, Workspace};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccessMode {
-    LocalEdit,
-    ReadOnly,
-    StaticExport { include_pdfs: bool },
-}
-
-impl AccessMode {
-    pub fn is_read_only(self) -> bool {
-        matches!(self, AccessMode::ReadOnly | AccessMode::StaticExport { .. })
-    }
-
-    pub fn is_static_export(self) -> bool {
-        matches!(self, AccessMode::StaticExport { .. })
-    }
-
-    pub fn static_omits_library_pdfs(self) -> bool {
-        matches!(
-            self,
-            AccessMode::StaticExport {
-                include_pdfs: false
-            }
-        )
-    }
-}
+pub use crate::web::state::{AccessMode, PageChrome};
 
 pub fn badge_class(tone: BadgeTone) -> &'static str {
     match tone {
@@ -784,10 +760,11 @@ pub fn page_shell(
     active_thread: &ThreadData,
     active_tab: &str,
     title: &str,
-    mode: AccessMode,
-    csrf_token: &str,
+    chrome: PageChrome<'_>,
     body_inner: &str,
 ) -> String {
+    let mode = chrome.mode;
+    let csrf_token = chrome.csrf_token;
     let thread_opts: String = ws
         .threads
         .iter()
@@ -838,7 +815,7 @@ pub fn page_shell(
     let sync_nav = if mode.is_read_only() {
         String::new()
     } else {
-        let sync_dot = match crate::sync::quick_sync_indicator(&ws.root) {
+        let sync_dot = match chrome.sync_indicator {
             crate::sync::SyncNavIndicator::Conflict => {
                 r#"<span class="sync-nav-dot err" title="Sync paused with conflict" aria-label="Sync conflict"></span>"#
                     .to_string()
@@ -1610,6 +1587,28 @@ pub fn page_shell(
           }}
         }});
       }}
+      function parseStripJson(r) {{
+        return r.text().then(function (txt) {{
+          try {{
+            return {{ ok: r.ok, status: r.status, body: txt ? JSON.parse(txt) : null }};
+          }} catch (_) {{
+            var msg = (txt || "").trim();
+            if (r.status === 403 && /csrf/i.test(msg)) {{
+              msg = "Session expired after server restart. Reload the page and try again.";
+            }}
+            return {{ ok: r.ok, status: r.status, body: {{ error: msg || ("HTTP " + r.status) }} }};
+          }}
+        }});
+      }}
+      function showStripError(msg) {{
+        var strip = document.getElementById("swarm-strip");
+        var metaEl = document.getElementById("swarm-strip-meta");
+        if (strip) {{
+          strip.hidden = false;
+          strip.classList.add("tone-error");
+        }}
+        if (metaEl) metaEl.textContent = msg || "Request failed.";
+      }}
       var stripCancel = document.getElementById("swarm-strip-cancel");
       if (stripCancel) {{
         stripCancel.addEventListener("click", function () {{
@@ -1620,18 +1619,25 @@ pub fn page_shell(
             method: "POST",
             headers: {{ "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }}
           }})
-            .then(function (r) {{ return r.ok ? r.json() : null; }})
-            .then(function (next) {{
+            .then(parseStripJson)
+            .then(function (res) {{
               stripCancel.disabled = false;
-              if (next) {{
+              if (!res.ok) {{
+                showStripError((res.body && res.body.error) || ("Cancel failed (HTTP " + res.status + ")"));
+                return;
+              }}
+              if (res.body) {{
                 if (typeof window.autocrankBoardOnSwarmUpdate === "function") {{
-                  window.autocrankBoardOnSwarmUpdate(next);
+                  window.autocrankBoardOnSwarmUpdate(res.body);
                 }} else {{
-                  window.autocrankSyncSwarmIndicator(next);
+                  window.autocrankSyncSwarmIndicator(res.body);
                 }}
               }}
             }})
-            .catch(function () {{ stripCancel.disabled = false; }});
+            .catch(function (err) {{
+              stripCancel.disabled = false;
+              showStripError("Cancel failed: " + err);
+            }});
         }});
       }}
       var stripRefresh = document.getElementById("swarm-strip-refresh");
@@ -1652,15 +1658,23 @@ pub fn page_shell(
             method: "POST",
             headers: {{ "X-Autocrank-Csrf": window.AUTOCRANK_CSRF || "" }}
           }})
-            .then(function () {{
+            .then(parseStripJson)
+            .then(function (res) {{
               stripDismiss.disabled = false;
+              if (!res.ok) {{
+                showStripError((res.body && res.body.error) || ("Dismiss failed (HTTP " + res.status + ")"));
+                return;
+              }}
               if (typeof window.autocrankBoardOnSwarmUpdate === "function") {{
                 window.autocrankBoardOnSwarmUpdate(null);
               }} else {{
                 window.autocrankSyncSwarmIndicator(null);
               }}
             }})
-            .catch(function () {{ stripDismiss.disabled = false; }});
+            .catch(function (err) {{
+              stripDismiss.disabled = false;
+              showStripError("Dismiss failed: " + err);
+            }});
         }});
       }}
     }});
@@ -2042,6 +2056,48 @@ pub fn page_shell(
       renderAutocrankMath(e.detail && e.detail.target);
       if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
     }});
+    document.addEventListener("htmx:responseError", function (e) {{
+      var xhr = e.detail && e.detail.xhr;
+      var status = xhr ? xhr.status : 0;
+      var raw = xhr && typeof xhr.responseText === "string" ? xhr.responseText.trim() : "";
+      var msg = raw;
+      if (raw && raw.charAt(0) === "{{") {{
+        try {{
+          var parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.error === "string") msg = parsed.error;
+        }} catch (_) {{}}
+      }}
+      if (status === 403 && (!msg || /csrf/i.test(msg))) {{
+        msg = "Session expired after server restart. Reload the page and try again.";
+      }}
+      if (!msg) msg = status ? ("Request failed (HTTP " + status + ").") : "Request failed.";
+      var target = e.detail && e.detail.target;
+      if (target) {{
+        var box = document.createElement("span");
+        box.className = "small";
+        box.style.color = "var(--error)";
+        box.setAttribute("role", "alert");
+        box.textContent = msg;
+        target.replaceChildren(box);
+      }} else {{
+        var frame = document.querySelector(".app-frame");
+        if (frame) {{
+          var banner = document.getElementById("htmx-err-banner");
+          if (!banner) {{
+            banner = document.createElement("div");
+            banner.id = "htmx-err-banner";
+            banner.className = "alert error";
+            banner.setAttribute("role", "alert");
+            banner.style.margin = "0";
+            banner.style.borderRadius = "0";
+            var topbar = frame.querySelector(".topbar");
+            if (topbar && topbar.nextSibling) frame.insertBefore(banner, topbar.nextSibling);
+            else frame.prepend(banner);
+          }}
+          banner.textContent = msg;
+        }}
+      }}
+    }});
     {cook_pan_script}
     {soft_nav_script}
   </script>
@@ -2111,7 +2167,7 @@ pub fn page_shell(
         {
             ""
         } else {
-            r#"if (typeof fetch === "function" && location.protocol !== "file:" && !location.search.includes("job=")) {
+            r#"if (typeof fetch === "function" && location.protocol !== "file:") {
         var lastFp = null;
         var pollTimer = null;
         window.__autocrankPendingReload = false;
@@ -2573,7 +2629,7 @@ pub(super) fn render_left_rail(
             r#"<a href="/t/{slug}/notes?file={fq}" class="rail-item{act_cls}">
   <div class="rail-item-title">{f}</div>
 </a>"#,
-            fq = crate::web::percent_encode_query(&n.slug),
+            fq = crate::web::state::percent_encode_query(&n.slug),
             f = escape_html(&n.slug),
         ));
     }

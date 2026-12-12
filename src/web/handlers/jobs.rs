@@ -12,23 +12,11 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 
-pub async fn stream_job_handler(
-    State(state): State<Arc<AppState>>,
-    AxPath(job_id): AxPath<String>,
+pub(crate) fn stream_broadcast_logs(
+    history: Vec<String>,
+    rx_opt: Option<tokio::sync::broadcast::Receiver<String>>,
+    is_done: bool,
 ) -> Response {
-    let (history, rx_opt) = {
-        let guard = lock_jobs(&state);
-        match guard.1.get(&job_id) {
-            Some((buf, tx_opt)) => (
-                buf.clone(),
-                tx_opt
-                    .as_ref()
-                    .map(tokio::sync::broadcast::Sender::subscribe),
-            ),
-            None => return (StatusCode::NOT_FOUND, "Job not found").into_response(),
-        }
-    };
-
     let (mpsc_tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
     tokio::spawn(async move {
         for line in history {
@@ -39,6 +27,9 @@ pub async fn stream_job_handler(
         let Some(mut rx) = rx_opt else {
             return;
         };
+        if is_done {
+            return;
+        }
         loop {
             tokio::select! {
                 biased;
@@ -67,4 +58,24 @@ pub async fn stream_job_handler(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+pub async fn stream_job_handler(
+    State(state): State<Arc<AppState>>,
+    AxPath(job_id): AxPath<String>,
+) -> Response {
+    let (history, rx_opt) = {
+        let guard = lock_jobs(&state);
+        match guard.1.get(&job_id) {
+            Some(rec) => (
+                rec.lines.clone(),
+                rec.tx
+                    .as_ref()
+                    .map(tokio::sync::broadcast::Sender::subscribe),
+            ),
+            None => return (StatusCode::NOT_FOUND, "Job not found").into_response(),
+        }
+    };
+    let is_done = rx_opt.is_none();
+    stream_broadcast_logs(history, rx_opt, is_done)
 }

@@ -974,6 +974,36 @@ fn is_four_char_tag(s: &str) -> bool {
     s.len() == 4 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Parse a grouped online reference target (`stacks:...`, `kerodon:...`, `mathlib:...`, or
+/// their canonical web URLs) into `(target, collection_label, display_locator)`.
+pub fn parse_grouped_ref_target(raw: &str) -> Option<(GroupedRefTarget, &'static str, String)> {
+    if let Some(tag) = parse_stacks_tag(raw) {
+        return Some((
+            GroupedRefTarget::Stacks { tag: tag.clone() },
+            "Stacks Project",
+            format!("Tag {tag}"),
+        ));
+    }
+    if let Some(tag) = parse_kerodon_tag(raw) {
+        return Some((
+            GroupedRefTarget::Kerodon { tag: tag.clone() },
+            "Kerodon",
+            format!("Tag {tag}"),
+        ));
+    }
+    if let Some((module, decl)) = parse_mathlib_ref(raw) {
+        return Some((
+            GroupedRefTarget::Mathlib {
+                module,
+                decl: decl.clone(),
+            },
+            "Mathlib",
+            decl,
+        ));
+    }
+    None
+}
+
 /// Parse `stacks:004Z` or `https://stacks.math.columbia.edu/tag/004Z` (never matches PDF download URLs).
 pub fn parse_stacks_tag(input: &str) -> Option<String> {
     let s = input.trim();
@@ -4220,6 +4250,151 @@ where
     check_human_only_gate("source verify-excerpt", is_tty, env_lookup)
 }
 
+#[derive(Debug)]
+pub enum SaveExcerptError {
+    BadInput(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for SaveExcerptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaveExcerptError::BadInput(m)
+            | SaveExcerptError::NotFound(m)
+            | SaveExcerptError::Conflict(m) => f.write_str(m),
+            SaveExcerptError::Internal(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveExcerptOutcome {
+    pub auto_verified: bool,
+    pub verified: bool,
+}
+
+/// Save raw Markdown/frontmatter edits to an existing library excerpt with optimistic concurrency,
+/// `OpenedTexExact` / `HumanVerified` receipt synchronization, and legacy card restamping.
+/// Writes the verification receipt before updating `status = "verified"` on disk so receipt write
+/// failures never leave an unreceipted verified excerpt claiming `"Saved & verified"`.
+pub fn save_excerpt_raw(
+    root: &Path,
+    source_id: &str,
+    excerpt_slug: &str,
+    raw_text: &str,
+    expected_sha256: &str,
+    want_verify: bool,
+) -> std::result::Result<SaveExcerptOutcome, SaveExcerptError> {
+    if !is_valid_slug(source_id) || !is_valid_slug(excerpt_slug) {
+        return Err(SaveExcerptError::BadInput(
+            "Invalid source or excerpt slug".into(),
+        ));
+    }
+    let path = safe_join(
+        &root.join("library").join("excerpts"),
+        &format!("{source_id}/{excerpt_slug}.md"),
+    )
+    .map_err(|e| SaveExcerptError::BadInput(e.to_string()))?;
+    if !path.is_file() {
+        return Err(SaveExcerptError::NotFound(format!(
+            "Excerpt `{source_id}#{excerpt_slug}` not found (it may have been deleted or renamed)."
+        )));
+    }
+    let existing_bytes = fs::read(&path).map_err(|e| SaveExcerptError::Internal(e.into()))?;
+    let cur_sha = crate::merkle::sha256_bytes(&existing_bytes);
+    if cur_sha != expected_sha256 {
+        return Err(SaveExcerptError::Conflict(
+            "Excerpt changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering."
+                .into(),
+        ));
+    }
+    let (mut fm, body) = split_excerpt_frontmatter(raw_text)
+        .map_err(|e| SaveExcerptError::BadInput(format!("Invalid excerpt frontmatter: {e}")))?;
+    let pre_eval = crate::workspace::Workspace::load(root)
+        .ok()
+        .map(|w| crate::merkle::evaluate_workspace(&w));
+    let matches_tex = excerpt_matches_source_tex(root, source_id, &body);
+    let auto_verified = fm.status != ExcerptStatus::Verified && matches_tex;
+    let need_rewrite_fm = auto_verified || (want_verify && fm.status != ExcerptStatus::Verified);
+    let to_write = if need_rewrite_fm {
+        fm.status = ExcerptStatus::Verified;
+        match toml::to_string_pretty(&fm) {
+            Ok(fm_str) => format!("+++\n{fm_str}+++\n{body}"),
+            Err(_) => raw_text.replace("\r\n", "\n"),
+        }
+    } else {
+        raw_text.replace("\r\n", "\n")
+    };
+
+    if fm.status == ExcerptStatus::Verified {
+        let (verbatim, _) = split_excerpt_body(&body);
+        let new_hash = excerpt_body_hash(&verbatim);
+        let existing = load_library(root)
+            .excerpt_receipts
+            .get(source_id)
+            .and_then(|m| m.get(excerpt_slug))
+            .cloned();
+        if matches_tex {
+            write_excerpt_verify_receipt(
+                root,
+                source_id,
+                excerpt_slug,
+                &verbatim,
+                ExcerptVerifyMethod::OpenedTexExact,
+                None,
+            )
+            .map_err(SaveExcerptError::Internal)?;
+        } else if want_verify {
+            let signer = match existing {
+                Some(ref prev)
+                    if prev.method == ExcerptVerifyMethod::HumanVerified
+                        && prev.body_hash == new_hash =>
+                {
+                    prev.signed_by
+                        .clone()
+                        .or_else(|| crate::workspace::resolve_git_user_name(root))
+                }
+                _ => crate::workspace::resolve_git_user_name(root),
+            };
+            write_excerpt_verify_receipt(
+                root,
+                source_id,
+                excerpt_slug,
+                &verbatim,
+                ExcerptVerifyMethod::HumanVerified,
+                signer,
+            )
+            .map_err(SaveExcerptError::Internal)?;
+        }
+        // Plain `Save` without `want_verify` and without an exact OpenedTex match intentionally
+        // leaves `.evidence/_excerpts/` untouched: `## Notes`-only edits preserve the existing
+        // receipt (`OpenedTexExact` or original `HumanVerified` attribution), while edits to
+        // `verbatim_body` or forged `status = "verified"` frontmatter surface cleanly as `MOD`
+        // or missing-receipt until explicitly re-verified.
+        crate::workspace::atomic_write_bytes(&path, to_write.as_bytes())
+            .map_err(SaveExcerptError::Internal)?;
+    } else {
+        crate::workspace::atomic_write_bytes(&path, to_write.as_bytes())
+            .map_err(SaveExcerptError::Internal)?;
+        remove_excerpt_verify_receipt(root, source_id, excerpt_slug);
+    }
+
+    if let Some(pre) = pre_eval
+        && let Ok(ws_after) = crate::workspace::Workspace::load(root)
+    {
+        let post = crate::merkle::evaluate_workspace(&ws_after);
+        crate::merkle::restamp_legacy_receipts(&ws_after, &pre, &post)
+            .map_err(SaveExcerptError::Internal)?;
+    }
+
+    Ok(SaveExcerptOutcome {
+        auto_verified,
+        verified: want_verify || auto_verified,
+    })
+}
+
 pub fn set_excerpt_status(
     root: &Path,
     source_id: &str,
@@ -4240,7 +4415,6 @@ pub fn set_excerpt_status(
     let (mut fm, body) = split_excerpt_frontmatter(&raw)?;
     fm.status = status;
     let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
-    fs::write(&p, updated)?;
     if status == ExcerptStatus::Verified {
         let (verbatim, _) = split_excerpt_body(&body);
         let signer = crate::workspace::resolve_git_user_name(root);
@@ -4252,14 +4426,16 @@ pub fn set_excerpt_status(
             ExcerptVerifyMethod::HumanVerified,
             signer,
         )?;
+        crate::workspace::atomic_write_bytes(&p, updated.as_bytes())?;
     } else {
+        crate::workspace::atomic_write_bytes(&p, updated.as_bytes())?;
         remove_excerpt_verify_receipt(root, source_id, excerpt_slug);
     }
     if let Some(pre) = pre_eval
         && let Ok(ws_after) = crate::workspace::Workspace::load(root)
     {
         let post = crate::merkle::evaluate_workspace(&ws_after);
-        let _ = crate::merkle::restamp_legacy_receipts(&ws_after, &pre, &post);
+        crate::merkle::restamp_legacy_receipts(&ws_after, &pre, &post)?;
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-use super::shell::{AccessMode, page_shell};
+use super::shell::{PageChrome, page_shell};
 use crate::audit::{AuditReport, render_audit_markdown};
 use crate::ledger::{
     AdvancedLedgerStats, LEDGER_SCHEMA_VERSION, StatsShareSnapshot, WorkspaceProgressStats,
@@ -465,7 +465,7 @@ pub fn render_stats_page(
     audit_report: Option<&AuditReport>,
     scope_thread_only: bool,
     detailed_view: bool,
-    csrf_token: &str,
+    chrome: PageChrome<'_>,
 ) -> String {
     let slug_esc = escape_html(&td.slug);
     let thread_filter = if scope_thread_only {
@@ -1004,8 +1004,7 @@ pub fn render_stats_page(
         td,
         "stats",
         &format!("Stats · {}", ws.config.name),
-        AccessMode::LocalEdit,
-        csrf_token,
+        chrome,
         &body,
     )
 }

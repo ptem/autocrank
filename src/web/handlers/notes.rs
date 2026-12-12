@@ -5,8 +5,8 @@ use crate::merkle::evaluate_workspace;
 use crate::runners::compile_pdf;
 use crate::web::views;
 use crate::web::{
-    AppState, append_job_line, load_ws, percent_encode_query, register_job, require_thread,
-    serve_pdf_file, verify_mutation,
+    AppState, append_job_line, load_ws, load_ws_api, next_job_id, percent_encode_query,
+    register_job, require_thread, serve_pdf_file, try_claim_active_job, verify_mutation,
 };
 use crate::workspace::{Workspace, create_note, is_valid_slug, safe_join};
 use axum::{
@@ -15,7 +15,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
 };
-use chrono::Utc;
 use serde::Deserialize;
 use std::fs;
 use std::sync::Arc;
@@ -37,6 +36,12 @@ pub async fn notes_handler(
     let td = require_thread(&ws, &thread)?;
     let ws_eval = evaluate_workspace(&ws);
     let drivers = load_drivers(&state.root).unwrap_or_default();
+    let active_job = if state.mode.is_read_only() {
+        None
+    } else {
+        q.job.as_deref()
+    };
+    let chrome = state.page_chrome().await;
     let html = views::render_notes_workbench(
         &ws,
         td,
@@ -45,9 +50,8 @@ pub async fn notes_handler(
         q.file.as_deref(),
         q.msg.as_deref(),
         q.err.as_deref(),
-        q.job.as_deref(),
-        state.mode,
-        &state.csrf_token,
+        active_job,
+        chrome,
     );
     Ok(Html(html).into_response())
 }
@@ -58,7 +62,7 @@ pub async fn pdf_handler(
     AxPath((thread, rel)): AxPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
     let td = require_thread(&ws, &thread)?;
     let clean = rel.trim_start_matches('/');
     let resolved = safe_join(&td.dir, clean)
@@ -115,6 +119,7 @@ pub async fn new_note_handler(
 pub struct SaveNoteForm {
     csrf: String,
     file: String,
+    expected_sha256: String,
     raw_text: String,
 }
 
@@ -130,12 +135,49 @@ pub async fn save_note_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
+    if form.file.contains('/') || form.file.contains('\\') || form.file.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "Invalid note filename").into_response();
+    }
+    let allowed_ext = std::path::Path::new(&form.file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("md")
+                || e.eq_ignore_ascii_case("tex")
+                || e.eq_ignore_ascii_case("typ")
+        });
+    if !allowed_ext {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Only .md, .tex, and .typ notes can be edited here",
+        )
+            .into_response();
+    }
     let notes_dir = state.root.join("threads").join(&thread).join("notes");
     let path = match safe_join(&notes_dir, &form.file) {
         Ok(p) => p,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    if let Err(e) = fs::write(&path, form.raw_text.replace("\r\n", "\n")) {
+    if !path.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            "Note file not found (it may have been deleted or renamed).",
+        )
+            .into_response();
+    }
+    let existing = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if crate::merkle::sha256_bytes(&existing) != form.expected_sha256 {
+        return (
+            StatusCode::CONFLICT,
+            "Note changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering.",
+        )
+            .into_response();
+    }
+    let normalized = form.raw_text.replace("\r\n", "\n");
+    if let Err(e) = crate::workspace::atomic_write_bytes(&path, normalized.as_bytes()) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     Redirect::to(&format!(
@@ -157,7 +199,7 @@ pub async fn compile_pdf_handler(
     Form(form): Form<CompilePdfForm>,
 ) -> Result<Response, Response> {
     verify_mutation(&state, &headers, None).map_err(IntoResponse::into_response)?;
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
     match compile_pdf(&ws, &thread, &form.source).await {
         Ok((pdf, _)) => {
             let mut hdrs = HeaderMap::new();
@@ -195,8 +237,22 @@ pub async fn verify_manuscript_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    if !is_valid_slug(&thread) {
+        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+    }
     let rel_path = format!("notes/{}", form.file.trim_start_matches("notes/"));
-    let job_id = format!("manuscript-{}", Utc::now().timestamp_millis());
+    let job_id = next_job_id("manuscript");
+    let active_key = format!("manuscript:{thread}/{rel_path}");
+    let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
+        Ok(g) => g,
+        Err(existing_job_id) => {
+            let f_enc = percent_encode_query(&form.file);
+            return Redirect::to(&format!(
+                "/t/{thread}/notes?file={f_enc}&job={existing_job_id}"
+            ))
+            .into_response();
+        }
+    };
     let job_guard = register_job(&state, job_id.clone());
 
     let state_bg = state;
@@ -206,6 +262,7 @@ pub async fn verify_manuscript_handler(
     let jid_bg = job_id.clone();
 
     tokio::spawn(async move {
+        let _active_guard = active_guard;
         let _job_guard = job_guard;
         append_job_line(
             &state_bg,
@@ -217,11 +274,18 @@ pub async fn verify_manuscript_handler(
         match Workspace::load(&state_bg.root) {
             Ok(ws) => {
                 let eff = crate::settings::load_effective_settings(&ws);
+                let resolved_driver = if driver_bg.trim().is_empty() {
+                    eff.default_referee_driver
+                        .clone()
+                        .unwrap_or_else(|| "claude-code".into())
+                } else {
+                    driver_bg.trim().to_string()
+                };
                 match verify_manuscript_with_lock(
                     &ws,
                     &thread_bg,
                     &rel_bg,
-                    &driver_bg,
+                    &resolved_driver,
                     None,
                     eff.default_referee_effort,
                     false,

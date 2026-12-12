@@ -1,4 +1,4 @@
-use super::shell::{AccessMode, page_shell};
+use super::shell::{PageChrome, page_shell};
 use crate::graph::excerpt_status_glyph;
 use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
 use crate::model::{CardKind, Convention};
@@ -236,9 +236,10 @@ pub fn render_ledger_page(
     ws: &Workspace,
     td: &ThreadData,
     flash: Option<&str>,
-    mode: AccessMode,
-    csrf_token: &str,
+    chrome: PageChrome<'_>,
 ) -> String {
+    let mode = chrome.mode;
+    let csrf_token = chrome.csrf_token;
     let slug = escape_html(&td.slug);
     let csrf = escape_html(csrf_token);
     let read_only = mode.is_read_only();
@@ -247,7 +248,10 @@ pub fn render_ledger_page(
         if is_static {
             format!("../../../{}/index.html", abs.trim_start_matches('/'))
         } else if abs.starts_with("/library") {
-            format!("{abs}?t={}", crate::web::percent_encode_query(&td.slug))
+            format!(
+                "{abs}?t={}",
+                crate::web::state::percent_encode_query(&td.slug)
+            )
         } else {
             abs
         }
@@ -1684,8 +1688,7 @@ pub fn render_ledger_page(
         td,
         "ledger",
         &format!("{} — Conventions", td.slug),
-        mode,
-        csrf_token,
+        chrome,
         &body_inner,
     )
 }

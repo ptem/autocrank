@@ -4,7 +4,7 @@ use crate::markdown::escape_html;
 use crate::merkle::evaluate_workspace;
 use crate::web::assets;
 use crate::web::views::{
-    AccessMode, render_claim_workbench, render_graph_page, render_ledger_page, render_library_page,
+    PageChrome, render_claim_workbench, render_graph_page, render_ledger_page, render_library_page,
     render_notes_workbench,
 };
 use crate::workspace::{Workspace, safe_join};
@@ -33,7 +33,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
 
     fs::create_dir_all(out_dir)?;
     let mut stats = ExportStats::default();
-    let mode = AccessMode::StaticExport { include_pdfs };
+    let chrome = PageChrome::static_export(include_pdfs);
     let drivers = DriversFile::default();
 
     // 1. Write bundled offline CSS/JS/brand/KaTeX fonts
@@ -55,8 +55,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             None,
             None,
             None,
-            mode,
-            "",
+            chrome,
         );
         write_page(out_dir, &format!("t/{slug}"), &index_html, &mut stats)?;
 
@@ -72,17 +71,16 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                 None,
                 None,
                 None,
-                mode,
-                "",
+                chrome,
             );
             write_page(out_dir, &format!("t/{slug}/c/{cid}"), &html, &mut stats)?;
         }
 
         let graph_html =
-            render_graph_page(&ws, td, &ws_eval, GraphScope::Thread(slug), None, mode, "");
+            render_graph_page(&ws, td, &ws_eval, GraphScope::Thread(slug), None, chrome);
         write_page(out_dir, &format!("t/{slug}/graph"), &graph_html, &mut stats)?;
 
-        let ledger_html = render_ledger_page(&ws, td, None, mode, "");
+        let ledger_html = render_ledger_page(&ws, td, None, chrome);
         write_page(
             out_dir,
             &format!("t/{slug}/ledger"),
@@ -90,9 +88,8 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             &mut stats,
         )?;
 
-        let notes_default_html = render_notes_workbench(
-            &ws, td, &ws_eval, &drivers, None, None, None, None, mode, "",
-        );
+        let notes_default_html =
+            render_notes_workbench(&ws, td, &ws_eval, &drivers, None, None, None, None, chrome);
         write_page(
             out_dir,
             &format!("t/{slug}/notes"),
@@ -110,8 +107,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                 None,
                 None,
                 None,
-                mode,
-                "",
+                chrome,
             );
             let ns = note_file_slug(&n.slug);
             write_page(out_dir, &format!("t/{slug}/notes/{ns}"), &nh, &mut stats)?;
@@ -128,8 +124,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         &ws_eval,
         GraphScope::Workspace,
         None,
-        mode,
-        "",
+        chrome,
     );
     write_page(out_dir, "graph", &ws_graph_html, &mut stats)?;
 
@@ -142,8 +137,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
         None,
         None,
         None,
-        mode,
-        "",
+        chrome,
     );
     write_page(out_dir, "library", &lib_index_html, &mut stats)?;
 
@@ -160,8 +154,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             None,
             None,
             None,
-            mode,
-            "",
+            chrome,
         );
         write_page(out_dir, &format!("library/{sid}"), &src_html, &mut stats)?;
 
@@ -176,8 +169,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
                     None,
                     None,
                     None,
-                    mode,
-                    "",
+                    chrome,
                 );
                 write_page(
                     out_dir,

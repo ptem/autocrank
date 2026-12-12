@@ -406,6 +406,7 @@ fn is_path_in_thread_cone(
     }
     if norm.starts_with(&format!("threads/{thread_slug}/"))
         || norm.starts_with(&format!(".evidence/{thread_slug}/"))
+        || norm.starts_with(&format!(".evidence/_manuscripts/{thread_slug}/"))
         || norm.starts_with(".evidence/_excerpts/")
     {
         return true;

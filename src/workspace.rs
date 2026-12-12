@@ -576,15 +576,27 @@ impl Workspace {
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_string();
-                // Whole-manuscript verification receipts live alongside card receipts under
-                // `.evidence/<thread>/manuscript-<slug>.json` with their own schema.
-                if id.starts_with("manuscript-") {
+                let raw = match fs::read_to_string(&p) {
+                    Ok(raw) => raw,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        parse_errors.push(format!(".evidence/{slug}/{id}.json: {msg}"));
+                        invalid_evidence.insert(id, msg);
+                        continue;
+                    }
+                };
+                // Legacy whole-manuscript verification receipts lived under
+                // `.evidence/<thread>/manuscript-<slug>.json` before moving to
+                // `.evidence/_manuscripts/<thread>/<slug>-<hash8>.json`. Skip them only when
+                // no real card shares that slug and the file parses as a manuscript receipt.
+                if id.starts_with("manuscript-")
+                    && !claims.contains_key(&id)
+                    && serde_json::from_str::<crate::manuscript::ManuscriptVerifyReceipt>(&raw)
+                        .is_ok()
+                {
                     continue;
                 }
-                match fs::read_to_string(&p)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|raw| Ok(serde_json::from_str::<EvidenceFile>(&raw)?))
-                {
+                match serde_json::from_str::<EvidenceFile>(&raw) {
                     Ok(ev) => {
                         evidence.insert(id, ev);
                     }
@@ -1226,7 +1238,7 @@ pub fn create_thread(
     question: &str,
     mode: VerificationMode,
 ) -> Result<()> {
-    if !is_valid_slug(slug) || slug == "_excerpts" {
+    if !is_valid_slug(slug) || slug == "_excerpts" || slug == "_manuscripts" {
         bail!("invalid thread slug `{slug}`");
     }
     let tdir = root.join("threads").join(slug);
@@ -2008,7 +2020,7 @@ fn upsert_convention_file(
         },
     );
     let body = toml::to_string_pretty(&cf)?;
-    fs::write(cpath, body)?;
+    atomic_write_bytes(cpath, body.as_bytes())?;
     Ok(())
 }
 
@@ -2061,6 +2073,56 @@ pub fn add_shared_convention(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoveConventionOutcome {
+    pub reverted_override: bool,
+}
+
+fn check_convention_unused(ws: &Workspace, scope_thread: Option<&str>, key: &str) -> Result<bool> {
+    let is_shared = scope_thread.is_none();
+    let reverted_override = !is_shared && ws.conventions.symbols.contains_key(key);
+    if reverted_override {
+        return Ok(true);
+    }
+    let mut card_refs = 0usize;
+    if is_shared {
+        for otd in ws.threads.values() {
+            if otd.conventions.symbols.contains_key(key) {
+                continue;
+            }
+            for oc in otd.claims.values() {
+                if oc.frontmatter.conventions.iter().any(|k| k == key) {
+                    card_refs += 1;
+                }
+            }
+        }
+    } else if let Some(thread) = scope_thread
+        && let Some(td) = ws.threads.get(thread)
+    {
+        for oc in td.claims.values() {
+            if oc.frontmatter.conventions.iter().any(|k| k == key) {
+                card_refs += 1;
+            }
+        }
+    }
+    let mut excerpt_refs = 0usize;
+    if is_shared {
+        for ex_map in ws.library.excerpts.values() {
+            for ex_doc in ex_map.values() {
+                if ex_doc.frontmatter.conventions.iter().any(|k| k == key) {
+                    excerpt_refs += 1;
+                }
+            }
+        }
+    }
+    if card_refs > 0 || excerpt_refs > 0 {
+        bail!(
+            "Cannot delete convention `{key}`: still referenced by {card_refs} card(s) and {excerpt_refs} excerpt(s)"
+        );
+    }
+    Ok(false)
+}
+
 fn remove_from_convention_file(cpath: &Path, key: &str) -> Result<()> {
     if !cpath.is_file() {
         bail!("convention `{key}` not found in {}", cpath.display());
@@ -2071,12 +2133,13 @@ fn remove_from_convention_file(cpath: &Path, key: &str) -> Result<()> {
         bail!("convention `{key}` not found in {}", cpath.display());
     }
     let body = toml::to_string_pretty(&cf)?;
-    fs::write(cpath, body)?;
+    atomic_write_bytes(cpath, body.as_bytes())?;
     Ok(())
 }
 
-/// Remove a symbol entry from `threads/<thread>/conventions.toml`.
-pub fn remove_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
+/// Remove a symbol entry from `threads/<thread>/conventions.toml`, blocking removal if cards
+/// still reference it unless a workspace-root shared definition takes over.
+pub fn remove_convention(root: &Path, thread: &str, key: &str) -> Result<RemoveConventionOutcome> {
     if !is_valid_slug(thread) || !is_valid_slug(key) {
         bail!("invalid thread slug `{thread}` or convention key `{key}`");
     }
@@ -2084,15 +2147,22 @@ pub fn remove_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
     if !tdir.join("thread.toml").is_file() {
         bail!("unknown thread `{thread}`");
     }
-    remove_from_convention_file(&tdir.join("conventions.toml"), key)
+    let ws = Workspace::load(root)?;
+    let reverted_override = check_convention_unused(&ws, Some(thread), key)?;
+    remove_from_convention_file(&tdir.join("conventions.toml"), key)?;
+    Ok(RemoveConventionOutcome { reverted_override })
 }
 
-/// Remove a symbol entry from `<root>/conventions.toml`.
-pub fn remove_shared_convention(root: &Path, key: &str) -> Result<()> {
+/// Remove a symbol entry from `<root>/conventions.toml`, blocking removal while any non-overriding
+/// card or library excerpt references it.
+pub fn remove_shared_convention(root: &Path, key: &str) -> Result<RemoveConventionOutcome> {
     if !is_valid_slug(key) {
         bail!("invalid convention key `{key}`");
     }
-    remove_from_convention_file(&root.join("conventions.toml"), key)
+    let ws = Workspace::load(root)?;
+    let reverted_override = check_convention_unused(&ws, None, key)?;
+    remove_from_convention_file(&root.join("conventions.toml"), key)?;
+    Ok(RemoveConventionOutcome { reverted_override })
 }
 
 /// Promote a thread-local convention into `<root>/conventions.toml` and remove the thread copy.
@@ -2118,7 +2188,7 @@ pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
         cv.katex_macro,
         cv.source_notation,
     )?;
-    fs::write(&tpath, toml::to_string_pretty(&tcf)?)?;
+    atomic_write_bytes(&tpath, toml::to_string_pretty(&tcf)?.as_bytes())?;
     Ok(())
 }
 
@@ -3077,6 +3147,35 @@ pub fn create_card_from_excerpt(
     )
 }
 
+/// Return all active, non-`DeadEnd` cards across the workspace whose `audited_excerpt` points
+/// to `<source_id>#<excerpt_slug>`.
+pub fn find_active_audit_cards(
+    ws: &Workspace,
+    source_id: &str,
+    excerpt_slug: &str,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (ot_slug, otd) in &ws.threads {
+        for (oc_id, ocdoc) in &otd.claims {
+            if !ocdoc.is_active_work_card() {
+                continue;
+            }
+            if ocdoc
+                .frontmatter
+                .audited_excerpt
+                .as_deref()
+                .is_some_and(|raw| {
+                    let (s, e) = crate::library::parse_source_ref(raw);
+                    s == source_id && e == Some(excerpt_slug)
+                })
+            {
+                out.push((ot_slug.clone(), oc_id.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// Same as `create_card_from_excerpt`, with an opt-in `rewire` flag that rewrites every direct
 /// active non-`DeadEnd` citer from `sources = ["<source>#<excerpt>"]` to `deps = ["<card>"]`.
 #[expect(
@@ -3132,25 +3231,10 @@ pub fn create_card_from_excerpt_with_rewire(
     let canonical_ae = format!("{source_id}#{ex_slug}");
 
     if !force {
-        let mut existing_audits = Vec::new();
-        for (ot_slug, otd) in &ws.threads {
-            for (oc_id, ocdoc) in &otd.claims {
-                if !ocdoc.is_active_work_card() {
-                    continue;
-                }
-                if ocdoc
-                    .frontmatter
-                    .audited_excerpt
-                    .as_deref()
-                    .is_some_and(|raw| {
-                        let (s, e) = crate::library::parse_source_ref(raw);
-                        s == source_id && e == Some(ex_slug)
-                    })
-                {
-                    existing_audits.push(format!("{ot_slug}/{oc_id}"));
-                }
-            }
-        }
+        let existing_audits: Vec<String> = find_active_audit_cards(&ws, source_id, ex_slug)
+            .into_iter()
+            .map(|(t, c)| format!("{t}/{c}"))
+            .collect();
         if !existing_audits.is_empty() {
             bail!(
                 "excerpt `{canonical_ae}` is already audited by active card(s): {} (pass `--force` to create an additional audit card)",
@@ -4750,6 +4834,41 @@ mod tests {
             !ws.threads["main"]
                 .evidence
                 .contains_key("manuscript-notes-paper-tex")
+        );
+
+        // Real cards literally slugged `manuscript-*` still load their `.evidence/` receipts and locks.
+        create_card(
+            dir.path(),
+            "main",
+            "manuscript-intro",
+            "Manuscript Intro Lemma",
+            CardKind::Claim,
+        )
+        .unwrap();
+        let ws_lock = Workspace::load(dir.path()).unwrap();
+        lock_card_statement(&ws_lock, "main", "manuscript-intro", false).unwrap();
+        let ws2 = Workspace::load(dir.path()).unwrap();
+        assert!(ws2.parse_errors.is_empty());
+        assert!(ws2.threads["main"].parse_errors.is_empty());
+        assert!(
+            ws2.threads["main"]
+                .evidence
+                .get("manuscript-intro")
+                .and_then(|ev| ev.locked_statement_hash.as_ref())
+                .is_some(),
+            "card slugged `manuscript-intro` must keep its loaded evidence and statement lock"
+        );
+
+        // `_manuscripts` is reserved alongside `_excerpts` for thread creation.
+        assert!(
+            create_thread(
+                dir.path(),
+                "_manuscripts",
+                "Reserved",
+                "",
+                VerificationMode::Informal
+            )
+            .is_err()
         );
     }
 

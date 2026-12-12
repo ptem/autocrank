@@ -5,22 +5,16 @@ use crate::swarm::{
     SwarmConfig, SwarmTarget, commit_workspace_changes_for_swarm, inspect_git_preflight,
     inspect_targets_env_preflight,
 };
-use crate::web::{AppState, verify_mutation};
+use crate::web::{AppState, json_error, verify_mutation_json};
 use crate::workspace::{Workspace, is_valid_slug};
 use axum::{
     Json,
     extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode, header},
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
+    response::{IntoResponse, Response},
 };
-use futures_core::Stream;
 use serde::Deserialize;
-use std::convert::Infallible;
 use std::sync::Arc;
-use tokio_stream::wrappers::ReceiverStream;
 
 #[derive(Deserialize)]
 pub struct StartSwarmRequest {
@@ -58,8 +52,8 @@ pub async fn start_swarm_handler(
     headers: HeaderMap,
     Json(req): Json<StartSwarmRequest>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
+    if let Err(resp) = verify_mutation_json(&state, &headers, None) {
+        return resp;
     }
 
     let (def_dev_effort, def_ref_effort) = match crate::workspace::Workspace::load(&state.root) {
@@ -249,8 +243,8 @@ pub async fn swarm_clear_cooldowns_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
+    if let Err(resp) = verify_mutation_json(&state, &headers, None) {
+        return resp;
     }
     state.swarm.clear_cooldowns();
     (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
@@ -260,16 +254,12 @@ pub async fn swarm_commit_workspace_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
+    if let Err(resp) = verify_mutation_json(&state, &headers, None) {
+        return resp;
     }
     match commit_workspace_changes_for_swarm(&state.root, &state.sync_lock, &state.swarm).await {
         Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -278,16 +268,12 @@ pub async fn swarm_cancel_handler(
     headers: HeaderMap,
     AxPath(run_id): AxPath<String>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
+    if let Err(resp) = verify_mutation_json(&state, &headers, None) {
+        return resp;
     }
     match state.swarm.cancel(&run_id) {
         Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -295,16 +281,12 @@ pub async fn swarm_dismiss_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
+    if let Err(resp) = verify_mutation_json(&state, &headers, None) {
+        return resp;
     }
     match state.swarm.dismiss() {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -313,11 +295,11 @@ pub async fn swarm_land_handler(
     headers: HeaderMap,
     AxPath((run_id, thread, card)): AxPath<(String, String, String)>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
+    if let Err(resp) = verify_mutation_json(&state, &headers, None) {
+        return resp;
     }
     if !is_valid_slug(&thread) || !is_valid_slug(&card) {
-        return (StatusCode::BAD_REQUEST, "Invalid thread or card slug").into_response();
+        return json_error(StatusCode::BAD_REQUEST, "Invalid thread or card slug");
     }
     match state
         .swarm
@@ -359,11 +341,11 @@ pub async fn swarm_fidelity_handler(
     AxPath((run_id, thread, card)): AxPath<(String, String, String)>,
     body: Option<Json<SwarmFidelityReq>>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
+    if let Err(resp) = verify_mutation_json(&state, &headers, None) {
+        return resp;
     }
     if !is_valid_slug(&thread) || !is_valid_slug(&card) {
-        return (StatusCode::BAD_REQUEST, "Invalid thread or card slug").into_response();
+        return json_error(StatusCode::BAD_REQUEST, "Invalid thread or card slug");
     }
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let effort = match req
@@ -414,11 +396,11 @@ pub async fn swarm_discard_handler(
     headers: HeaderMap,
     AxPath((run_id, thread, card)): AxPath<(String, String, String)>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, None) {
-        return e.into_response();
+    if let Err(resp) = verify_mutation_json(&state, &headers, None) {
+        return resp;
     }
     if !is_valid_slug(&thread) || !is_valid_slug(&card) {
-        return (StatusCode::BAD_REQUEST, "Invalid thread or card slug").into_response();
+        return json_error(StatusCode::BAD_REQUEST, "Invalid thread or card slug");
     }
     match state
         .swarm
@@ -426,11 +408,7 @@ pub async fn swarm_discard_handler(
         .await
     {
         Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -445,45 +423,5 @@ pub async fn swarm_stream_handler(
     else {
         return (StatusCode::NOT_FOUND, "Swarm card stream not found").into_response();
     };
-
-    let (mpsc_tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
-    tokio::spawn(async move {
-        for line in history {
-            if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
-                return;
-            }
-        }
-        let Some(mut rx) = rx_opt else {
-            return;
-        };
-        if is_done {
-            return;
-        }
-        loop {
-            tokio::select! {
-                biased;
-                () = mpsc_tx.closed() => break,
-                msg = rx.recv() => match msg {
-                    Ok(line) => {
-                        if mpsc_tx.send(Ok(Event::default().data(line))).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        let note = format!("[stream] ... skipped {skipped} log line(s) ...");
-                        if mpsc_tx.send(Ok(Event::default().data(note))).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }
-    });
-
-    let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
-        Box::pin(ReceiverStream::new(mpsc_rx));
-    Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    super::jobs::stream_broadcast_logs(history, rx_opt, is_done)
 }

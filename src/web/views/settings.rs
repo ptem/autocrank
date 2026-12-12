@@ -1,4 +1,4 @@
-use super::shell::{AccessMode, page_shell};
+use super::shell::{PageChrome, page_shell};
 use crate::markdown::escape_html;
 use crate::model::{EffortLevel, VerificationMode};
 use crate::settings::{
@@ -81,8 +81,9 @@ pub fn render_settings_page(
     scope: SettingsScope,
     flash: Option<&str>,
     err: Option<&str>,
-    csrf_token: &str,
+    chrome: PageChrome<'_>,
 ) -> String {
+    let csrf_token = chrome.csrf_token;
     let sec = match section {
         "workspace" | "thread" | "env" => section,
         _ => "local",
@@ -1270,13 +1271,5 @@ pub fn render_settings_page(
 </div>"#
     );
 
-    page_shell(
-        ws,
-        td,
-        "settings",
-        "Settings",
-        AccessMode::LocalEdit,
-        csrf_token,
-        &body_inner,
-    )
+    page_shell(ws, td, "settings", "Settings", chrome, &body_inner)
 }

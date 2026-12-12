@@ -1,4 +1,4 @@
-use super::shell::{AccessMode, page_shell, render_left_rail};
+use super::shell::{PageChrome, page_shell, render_left_rail};
 use crate::drivers::{DriversFile, runnable_drivers};
 use crate::manuscript::{
     ManuscriptVerdict, load_manuscript_receipt, run_manuscript_prechecks_in_thread,
@@ -25,9 +25,10 @@ pub fn render_notes_workbench(
     flash: Option<&str>,
     flash_err: Option<&str>,
     active_job: Option<&str>,
-    mode: AccessMode,
-    csrf_token: &str,
+    chrome: PageChrome<'_>,
 ) -> String {
+    let mode = chrome.mode;
+    let csrf_token = chrome.csrf_token;
     let active_note = selected_file
         .and_then(|f| td.notes.iter().find(|n| n.slug == f))
         .or_else(|| td.notes.first());
@@ -62,15 +63,15 @@ pub fn render_notes_workbench(
     let note_refresh_href = match active_slug {
         Some(f) => format!(
             "/t/{slug}/notes?file={}",
-            crate::web::percent_encode_query(f)
+            crate::web::state::percent_encode_query(f)
         ),
         None => format!("/t/{slug}/notes"),
     };
     let job_stream_html = active_job
         .map(|jid| {
-            let stream_url_js = crate::web::json_for_script(&format!(
+            let stream_url_js = crate::web::state::json_for_script(&format!(
                 "/api/jobs/{}/stream",
-                crate::web::percent_encode_query(jid)
+                crate::web::state::percent_encode_query(jid)
             ));
             format!(
                 r#"<div class="rail-block">
@@ -119,6 +120,7 @@ pub fn render_notes_workbench(
 
     let (title_str, center_main) = if let Some(note) = active_note {
         let f_esc = escape_html(&note.slug);
+        let raw_sha = crate::merkle::sha256_bytes(note.raw_text.as_bytes());
         if note.is_manuscript() {
             let is_typ = note.is_typ();
             let compile_label = if is_typ {
@@ -160,6 +162,7 @@ pub fn render_notes_workbench(
                     r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f_esc}" />
+  <input type="hidden" name="expected_sha256" value="{raw_sha}" />
   <div class="col-bar">
     <span><code>notes/{f_esc}</code></span>
     <div style="display:flex;gap:6px">{compile_btn}<button type="submit" class="primary">{save_label}</button></div>
@@ -210,6 +213,7 @@ pub fn render_notes_workbench(
                     r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="split" data-keep-editor="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f_esc}" />
+  <input type="hidden" name="expected_sha256" value="{raw_sha}" />
   <div class="ws-editor-col">
     <div class="col-bar"><span><code>notes/{f_esc}</code></span><button type="submit" class="primary">Save</button></div>
     <textarea name="raw_text" class="code-ed" spellcheck="false"
@@ -502,8 +506,7 @@ pub fn render_notes_workbench(
         td,
         "workbench",
         &format!("{} — {}", title_str, td.slug),
-        mode,
-        csrf_token,
+        chrome,
         &body_inner,
     )
 }

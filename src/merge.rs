@@ -112,7 +112,7 @@ pub enum StructuredFileKind {
     RoutesToml,
     /// `.evidence/<t>/<card>.json` (`EvidenceFile`)
     CardEvidenceJson,
-    /// `.evidence/<t>/manuscript-<slug>.json` (`ManuscriptVerifyReceipt`)
+    /// `.evidence/_manuscripts/<t>/<slug>-<hash8>.json` (and legacy `.evidence/<t>/manuscript-<slug>.json`)
     ManuscriptReceiptJson,
     /// `.evidence/_excerpts/<source>/<slug>.json` (`ExcerptVerifyReceipt`)
     ExcerptReceiptJson,
@@ -147,6 +147,14 @@ pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
         {
             return Some(StructuredFileKind::ExcerptReceiptJson);
         }
+        if parts.len() == 3
+            && parts[0] == "_manuscripts"
+            && Path::new(parts[2])
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            return Some(StructuredFileKind::ManuscriptReceiptJson);
+        }
         if parts.len() == 2
             && Path::new(parts[1])
                 .extension()
@@ -159,6 +167,35 @@ pub fn classify_structured_path(rel_path: &str) -> Option<StructuredFileKind> {
         }
     }
     None
+}
+
+/// Classify a structured path using repository context so a real card literally slugged
+/// `manuscript-*` (`threads/<thread>/cards/<stem>.md`) classifies as `CardEvidenceJson`
+/// rather than a legacy `.evidence/<thread>/manuscript-*.json` manuscript receipt.
+pub fn classify_structured_path_in_repo(root: &Path, rel_path: &str) -> Option<StructuredFileKind> {
+    let kind = classify_structured_path(rel_path)?;
+    if kind == StructuredFileKind::ManuscriptReceiptJson {
+        let p = rel_path.trim_start_matches("./");
+        if let Some(rest) = p.strip_prefix(".evidence/") {
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() == 2 {
+                let stem = Path::new(parts[1])
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if root
+                    .join("threads")
+                    .join(parts[0])
+                    .join("cards")
+                    .join(format!("{stem}.md"))
+                    .is_file()
+                {
+                    return Some(StructuredFileKind::CardEvidenceJson);
+                }
+            }
+        }
+    }
+    Some(kind)
 }
 
 impl StructuredFileKind {
@@ -712,7 +749,8 @@ pub fn merge_evidence_3way(
     })
 }
 
-/// Hash-aware, conservative 3-way merger for `.evidence/<thread>/manuscript-*.json`.
+/// Hash-aware, conservative 3-way merger for `.evidence/_manuscripts/<thread>/*.json`
+/// (and legacy `.evidence/<thread>/manuscript-*.json` receipts).
 pub fn merge_manuscript_3way(
     base: Option<&ManuscriptVerifyReceipt>,
     ours: Option<&ManuscriptVerifyReceipt>,
@@ -1128,6 +1166,10 @@ mod tests {
             Some(StructuredFileKind::SourcesToml)
         );
         assert_eq!(
+            classify_structured_path(".evidence/_manuscripts/main/notes-paper-tex-deadbeef.json"),
+            Some(StructuredFileKind::ManuscriptReceiptJson)
+        );
+        assert_eq!(
             classify_structured_path(".evidence/main/manuscript-notes-paper-tex.json"),
             Some(StructuredFileKind::ManuscriptReceiptJson)
         );
@@ -1140,6 +1182,30 @@ mod tests {
             Some(StructuredFileKind::ExcerptReceiptJson)
         );
         assert_eq!(classify_structured_path("threads/main/cards/c1.md"), None);
+
+        // Repo-aware classification disambiguates a real `manuscript-*` card from legacy receipts.
+        let dir = tempfile::tempdir().unwrap();
+        let card = dir.path().join("threads/main/cards/manuscript-intro.md");
+        std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+        std::fs::write(&card, "---\ntitle: \"Intro\"\n---\n").unwrap();
+        assert_eq!(
+            classify_structured_path_in_repo(dir.path(), ".evidence/main/manuscript-intro.json"),
+            Some(StructuredFileKind::CardEvidenceJson)
+        );
+        assert_eq!(
+            classify_structured_path_in_repo(
+                dir.path(),
+                ".evidence/main/manuscript-notes-paper-tex.json"
+            ),
+            Some(StructuredFileKind::ManuscriptReceiptJson)
+        );
+        assert_eq!(
+            classify_structured_path_in_repo(
+                dir.path(),
+                ".evidence/_manuscripts/main/notes-paper-tex-deadbeef.json"
+            ),
+            Some(StructuredFileKind::ManuscriptReceiptJson)
+        );
     }
 
     #[test]

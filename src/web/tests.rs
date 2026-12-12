@@ -1,12 +1,226 @@
 use super::*;
 use crate::merkle::evaluate_workspace;
 use crate::model::*;
+use crate::web::views::PageChrome;
 use crate::workspace::{create_card, init_workspace};
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
+use std::collections::BTreeMap;
 use tempfile::tempdir;
 use tower::ServiceExt;
+
+struct TestApp {
+    state: Arc<AppState>,
+    router: Router,
+    host: String,
+}
+
+impl TestApp {
+    fn new(
+        root: &std::path::Path,
+        mode: AccessMode,
+        csrf: &str,
+        allowed_hosts: Vec<String>,
+    ) -> Self {
+        let host = allowed_hosts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1:8765".into());
+        let state = Arc::new(AppState::new(
+            root.canonicalize().unwrap(),
+            mode,
+            csrf.into(),
+            allowed_hosts,
+        ));
+        let router = build_router(Arc::clone(&state));
+        Self {
+            state,
+            router,
+            host,
+        }
+    }
+
+    fn local_edit(root: &std::path::Path) -> Self {
+        Self::new(
+            root,
+            AccessMode::LocalEdit,
+            "test-csrf",
+            vec!["127.0.0.1:8765".into()],
+        )
+    }
+
+    fn read_only(root: &std::path::Path) -> Self {
+        Self::new(
+            root,
+            AccessMode::ReadOnly,
+            "",
+            vec!["127.0.0.1:8765".into()],
+        )
+    }
+
+    async fn body_text(resp: Response) -> String {
+        String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
+    async fn get(&self, uri: &str) -> Response {
+        self.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header(header::HOST, &self.host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn get_status(&self, uri: &str) -> StatusCode {
+        self.get(uri).await.status()
+    }
+
+    async fn get_ok(&self, uri: &str) -> String {
+        let resp = self.get(uri).await;
+        assert_eq!(resp.status(), StatusCode::OK, "GET {uri} must return 200");
+        Self::body_text(resp).await
+    }
+
+    async fn post_form(&self, uri: &str, body: &str) -> Response {
+        self.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, &self.host)
+                    .header(header::ORIGIN, format!("http://{}", self.host))
+                    .header("x-autocrank-csrf", &self.state.csrf_token)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn post_json(&self, uri: &str, body: &str) -> Response {
+        self.router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, &self.host)
+                    .header(header::ORIGIN, format!("http://{}", self.host))
+                    .header(header::ACCEPT, "application/json")
+                    .header("x-autocrank-csrf", &self.state.csrf_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+}
+
+fn materialize_route_path(pattern: &str) -> String {
+    let uri = pattern
+        .replace("{thread}", "t1")
+        .replace("{claim}", "c1")
+        .replace("{source}", "book-1990")
+        .replace("{excerpt}", "theorem-1")
+        .replace("{id}", "s1")
+        .replace("{card}", "c1")
+        .replace("{job_id}", "j1");
+    assert!(
+        !uri.contains('{'),
+        "unsubstituted path parameter in route pattern `{pattern}` -> `{uri}`"
+    );
+    uri
+}
+
+fn sample_post_payload(pattern: &str, csrf: &str) -> (&'static str, String) {
+    let form = "application/x-www-form-urlencoded";
+    let json = "application/json";
+    match pattern {
+        "/threads/new" => (form, format!("csrf={csrf}&title=T&mode=hybrid")),
+        "/library/add-arxiv" => (form, format!("csrf={csrf}&arxiv_id=2401.00001")),
+        "/library/add-source"
+        | "/library/{source}/edit"
+        | "/library/{source}/excerpts/verify-all"
+        | "/library/{source}/e/{excerpt}/verify"
+        | "/library/{source}/e/{excerpt}/audit"
+        | "/t/{thread}/c/{claim}/lock-statement"
+        | "/t/{thread}/c/{claim}/run-fidelity"
+        | "/t/{thread}/c/{claim}/verify"
+        | "/sync/check"
+        | "/sync/run"
+        | "/sync/abort"
+        | "/settings/local" => (form, format!("csrf={csrf}")),
+        "/library/{source}/excerpts/new"
+        | "/t/{thread}/cards/new"
+        | "/t/{thread}/cards/new-dead-end" => (form, format!("csrf={csrf}&title=T")),
+        "/library/{source}/e/{excerpt}/save" | "/t/{thread}/c/{claim}/save" => {
+            (form, format!("csrf={csrf}&expected_sha256=x&raw_text=x"))
+        }
+        "/library/{source}/e/{excerpt}/suspect" => (form, format!("csrf={csrf}&suspect=1")),
+        "/t/{thread}/notes/new" => (form, format!("csrf={csrf}&name=x.md")),
+        "/t/{thread}/conventions/save" => {
+            (form, format!("csrf={csrf}&key=k&symbol=s&definition=d"))
+        }
+        "/t/{thread}/conventions/delete" | "/t/{thread}/conventions/promote" => {
+            (form, format!("csrf={csrf}&key=k"))
+        }
+        "/t/{thread}/c/{claim}/lifecycle" => (form, format!("csrf={csrf}&lifecycle=active")),
+        "/t/{thread}/c/{claim}/priority" => (form, format!("csrf={csrf}&priority=high")),
+        "/t/{thread}/c/{claim}/kind" => (form, format!("csrf={csrf}&kind=claim")),
+        "/t/{thread}/c/{claim}/links" => (form, format!("csrf={csrf}&op=add")),
+        "/t/{thread}/c/{claim}/run-check" => (form, format!("csrf={csrf}&check_id=c1")),
+        "/t/{thread}/c/{claim}/run-referee" => (form, format!("csrf={csrf}&driver=claude")),
+        "/t/{thread}/c/{claim}/referee" => {
+            (form, format!("csrf={csrf}&verdict=PASS&reviewer=r&notes=n"))
+        }
+        "/t/{thread}/notes/save" => (
+            form,
+            format!("csrf={csrf}&file=scratch.md&expected_sha256=x&raw_text=x"),
+        ),
+        "/t/{thread}/manuscript/verify" => {
+            (form, format!("csrf={csrf}&file=paper.tex&driver=claude"))
+        }
+        "/t/{thread}/compile-pdf" => (form, "source=notes/paper.tex".into()),
+        "/t/{thread}/api/preview"
+        | "/t/{thread}/api/preview-md"
+        | "/t/{thread}/api/preview-excerpt" => (form, "raw_text=hi".into()),
+        "/api/swarm/start" => (
+            json,
+            r#"{"targets":[],"dev_driver":"claude","referee_driver":"claude"}"#.into(),
+        ),
+        "/api/swarm/cooldowns/clear"
+        | "/api/swarm/commit-workspace"
+        | "/api/swarm/dismiss"
+        | "/api/swarm/{id}/cancel"
+        | "/api/swarm/{id}/land/{thread}/{card}"
+        | "/api/swarm/{id}/fidelity/{thread}/{card}"
+        | "/api/swarm/{id}/discard/{thread}/{card}" => (json, "{}".into()),
+        "/sync/resolve" => (form, format!("csrf={csrf}&path=x&side=mine")),
+        "/settings/driver" => (form, format!("csrf={csrf}&name=claude")),
+        "/settings/workspace" => (form, format!("csrf={csrf}&name=demo")),
+        "/settings/runner" => (form, format!("csrf={csrf}&ext=py")),
+        "/settings/thread" => (form, format!("csrf={csrf}&thread=t1&title=T&mode=hybrid")),
+        other => panic!("Add sample_post_payload entry for new LocalEdit POST route `{other}`"),
+    }
+}
 
 #[tokio::test]
 async fn csrf_and_readonly_boundaries_are_enforced() {
@@ -15,19 +229,12 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
     create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
     // 1. LocalEdit rejects POST without CSRF token
-    let st = Arc::new(AppState {
-        root: dir.path().canonicalize().unwrap(),
-        mode: AccessMode::LocalEdit,
-        csrf_token: "secret-token-123".into(),
-        allowed_hosts: vec!["127.0.0.1:8765".into()],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "secret-token-123".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
     let app = build_router(Arc::clone(&st));
 
     let req = Request::builder()
@@ -53,19 +260,12 @@ async fn csrf_and_readonly_boundaries_are_enforced() {
     assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
 
     // 3. ReadOnly mode omits mutating & runs routes completely
-    let ro_st = Arc::new(AppState {
-        root: dir.path().canonicalize().unwrap(),
-        mode: AccessMode::ReadOnly,
-        csrf_token: String::new(),
-        allowed_hosts: vec![],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let ro_st = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::ReadOnly,
+        String::new(),
+        vec![],
+    ));
     let ro_app = build_router(ro_st);
     let req3 = Request::builder()
         .method("GET")
@@ -232,19 +432,12 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
     .unwrap();
     assert_eq!(ex_slug, "proposition-2");
 
-    let st = Arc::new(AppState {
-        root: dir.path().canonicalize().unwrap(),
-        mode: AccessMode::LocalEdit,
-        csrf_token: "tok".into(),
-        allowed_hosts: vec!["127.0.0.1:8765".into()],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
     let app = build_router(st);
 
     // Link upstream claim and library excerpt using unified `packed` selector
@@ -328,8 +521,7 @@ async fn packed_premise_link_and_right_rail_blockers_render() {
         None,
         None,
         None,
-        AccessMode::LocalEdit,
-        "tok",
+        PageChrome::local_edit("tok", crate::sync::SyncNavIndicator::Clean),
     );
     assert!(
         html_stale.contains("(stale (edited))"),
@@ -343,19 +535,12 @@ async fn routes_board_and_deterministic_referee_precheck_work() {
     init_workspace(dir.path(), "test", "t1", VerificationMode::Hybrid).unwrap();
     create_card(dir.path(), "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
-    let st = Arc::new(AppState {
-        root: dir.path().canonicalize().unwrap(),
-        mode: AccessMode::LocalEdit,
-        csrf_token: "tok".into(),
-        allowed_hosts: vec!["127.0.0.1:8765".into()],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
     let app = build_router(st);
 
     // 1. Log a DEAD card targeting c1 via POST /t/t1/cards/new-dead-end and confirm it renders
@@ -593,19 +778,12 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
         "assets/app.css must remain 100% offline (no external URLs)"
     );
 
-    let st = Arc::new(AppState {
-        root: dir.path().canonicalize().unwrap(),
-        mode: AccessMode::LocalEdit,
-        csrf_token: "tok".into(),
-        allowed_hosts: vec!["127.0.0.1:8765".into()],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
     let app = build_router(st);
 
     crate::workspace::create_dead_end_card(
@@ -749,22 +927,15 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
     )
     .unwrap();
 
-    let ro_st = Arc::new(AppState {
-        root: dir.path().canonicalize().unwrap(),
-        mode: AccessMode::ReadOnly,
-        csrf_token: String::new(),
-        allowed_hosts: vec![],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let ro_st = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::ReadOnly,
+        String::new(),
+        vec![],
+    ));
     let ro_app = build_router(ro_st);
 
-    // 1. Zero `<form method="post"` rendered on any read-only page
+    // 1. Zero `<form method="post"` or `hx-post=` rendered on any read-only page or fragment
     for uri in [
         "/t/t1",
         "/t/t1/c/c1",
@@ -774,6 +945,15 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
         "/library",
         "/library/book-1990",
         "/library/book-1990/e/theorem-1",
+        "/graph",
+        "/t/t1/graph",
+        "/signoff-modal",
+        "/t/t1/signoff-modal",
+        "/t/t1/c/c1/signoff-modal",
+        "/t/t1/c/c1/preview-drawer",
+        "/library/book-1990/preview-drawer",
+        "/library/book-1990/e/theorem-1/preview-drawer",
+        "/t/t1/c/c1/diff",
     ] {
         let resp = ro_app
             .clone()
@@ -796,82 +976,98 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
             "read-only page `{uri}` unexpectedly rendered a POST form"
         );
         assert!(
+            !html.contains("hx-post="),
+            "read-only page `{uri}` unexpectedly rendered an hx-post action"
+        );
+        assert!(
             !html.contains(r#"href="/settings"#),
             "read-only page `{uri}` unexpectedly rendered a Settings link"
         );
     }
 
-    // ReadOnly also hides GET /settings
-    let r_set = ro_app
+    // ReadOnly smoke-checks for root redirect, /api/version, and static assets
+    let r_root = ro_app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_root.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        r_root
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/t/t1")
+    );
+    let r_ver = ro_app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/settings")
+                .uri("/api/version")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(r_set.status(), StatusCode::NOT_FOUND);
-
-    // 2. Every mutating route is unregistered (404/405/403) in ReadOnly mode
-    let mutating_posts = [
-        "/threads/new",
-        "/library/add-source",
-        "/library/add-arxiv",
-        "/library/book-1990/edit",
-        "/library/book-1990/excerpts/new",
-        "/library/book-1990/e/theorem-1/save",
-        "/library/book-1990/e/theorem-1/verify",
-        "/library/book-1990/e/theorem-1/audit",
-        "/t/t1/api/preview-excerpt",
-        "/t/t1/cards/new",
-        "/t/t1/cards/new-dead-end",
-        "/t/t1/notes/new",
-        "/t/t1/conventions/save",
-        "/t/t1/conventions/delete",
-        "/t/t1/conventions/promote",
-        "/t/t1/c/c1/save",
-        "/t/t1/c/c1/lifecycle",
-        "/t/t1/c/c1/priority",
-        "/t/t1/c/c1/kind",
-        "/t/t1/c/c1/lock-statement",
-        "/t/t1/c/c1/links",
-        "/t/t1/c/c1/run-check",
-        "/t/t1/c/c1/run-referee",
-        "/t/t1/c/c1/run-fidelity",
-        "/t/t1/c/c1/referee",
-        "/t/t1/c/c1/verify",
-        "/api/swarm/s1/fidelity/t1/c1",
-        "/t/t1/notes/save",
-        "/t/t1/manuscript/verify",
-        "/t/t1/compile-pdf",
-        "/api/swarm/start",
-        "/settings/local",
-        "/settings/driver",
-        "/settings/workspace",
-        "/settings/runner",
-        "/settings/thread",
-    ];
-    for uri in mutating_posts {
-        let resp = ro_app
+    assert_eq!(r_ver.status(), StatusCode::OK);
+    let ver_body = TestApp::body_text(r_ver).await;
+    assert_eq!(ver_body.len(), 16);
+    assert!(ver_body.bytes().all(|b| b.is_ascii_hexdigit()));
+    for asset_uri in ["/assets/babel.jpg", "/assets/auto-render.min.js"] {
+        let r_asset = ro_app
             .clone()
             .oneshot(
                 Request::builder()
-                    .method("POST")
-                    .uri(uri)
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from("csrf="))
+                    .uri(asset_uri)
+                    .body(Body::empty())
                     .unwrap(),
             )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_asset.status(),
+            StatusCode::OK,
+            "asset failed: {asset_uri}"
+        );
+        assert!(
+            !r_asset
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty(),
+            "asset `{asset_uri}` was empty"
+        );
+    }
+
+    // 2. Every LocalEdit route (GET and POST) from the single-source table is unregistered in ReadOnly
+    let specs = local_edit_route_specs();
+    assert!(
+        specs.len() >= 58,
+        "expected full LocalEdit route table (got {} entries)",
+        specs.len()
+    );
+    for (pattern, method) in specs {
+        let uri = materialize_route_path(pattern);
+        let mut req = Request::builder().method(method.clone()).uri(&uri);
+        let body = if method == Method::POST {
+            req = req.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            Body::from("csrf=")
+        } else {
+            Body::empty()
+        };
+        let resp = ro_app
+            .clone()
+            .oneshot(req.body(body).unwrap())
             .await
             .unwrap();
         assert!(
             matches!(
                 resp.status(),
-                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::FORBIDDEN
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
             ),
-            "mutating route `{uri}` was not blocked in ReadOnly mode (got {})",
+            "LocalEdit route `{method} {pattern}` (`{uri}`) was mounted in ReadOnly mode (got {})",
             resp.status()
         );
     }
@@ -888,19 +1084,12 @@ async fn claim_diff_and_workspace_fingerprint_detect_edits() {
     let claim_path = root.join("threads/t1/cards/c1.md");
     let orig = fs::read_to_string(&claim_path).unwrap();
 
-    let st = Arc::new(AppState {
-        root: root.canonicalize().unwrap(),
-        mode: AccessMode::ReadOnly,
-        csrf_token: String::new(),
-        allowed_hosts: vec![],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::ReadOnly,
+        String::new(),
+        vec![],
+    ));
     let app = build_router(st);
 
     // Non-git workspace reports gracefully
@@ -971,19 +1160,12 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
     )
     .unwrap();
 
-    let st = Arc::new(AppState {
-        root: root.canonicalize().unwrap(),
-        mode: AccessMode::LocalEdit,
-        csrf_token: "tok".into(),
-        allowed_hosts: vec![],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
     let app = build_router(st);
 
     // Blind referee prompt endpoint returns text/plain without unhashed Notes
@@ -1061,8 +1243,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         None,
         None,
         None,
-        AccessMode::LocalEdit,
-        "tok",
+        PageChrome::local_edit("tok", crate::sync::SyncNavIndicator::Clean),
     );
     assert!(html_none.contains("Copy blind referee prompt"));
     assert!(html_none.contains("Copy card context"));
@@ -1082,8 +1263,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         None,
         None,
         None,
-        AccessMode::LocalEdit,
-        "tok",
+        PageChrome::local_edit("tok", crate::sync::SyncNavIndicator::Clean),
     );
     assert!(html_def.contains("Copy card context"));
     assert!(html_def.contains("/t/t1/c/d1/context-prompt"));
@@ -1100,8 +1280,11 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         None,
         None,
         None,
-        AccessMode::ReadOnly,
-        "",
+        PageChrome::new(
+            AccessMode::ReadOnly,
+            "",
+            crate::sync::SyncNavIndicator::Clean,
+        ),
     );
     assert!(html_ro_claim.contains("Copy card context"));
     assert!(html_ro_claim.contains("Copy blind referee prompt"));
@@ -1122,10 +1305,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         None,
         None,
         None,
-        AccessMode::StaticExport {
-            include_pdfs: false,
-        },
-        "",
+        PageChrome::static_export(false),
     );
     assert!(!html_static.contains("Copy card context"));
     assert!(!html_static.contains("Copy blind referee prompt"));
@@ -1150,8 +1330,7 @@ async fn referee_prompt_endpoint_and_driver_aware_actions() {
         None,
         None,
         None,
-        AccessMode::LocalEdit,
-        "tok",
+        PageChrome::local_edit("tok", crate::sync::SyncNavIndicator::Clean),
     );
     assert!(html_some.contains("name=\"driver\""));
     assert!(html_some.contains("local-sh (CLI)"));
@@ -1167,19 +1346,12 @@ async fn browser_conventions_editor_and_claim_lifecycle_handlers() {
     init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
     create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
 
-    let st = Arc::new(AppState {
-        root: root.canonicalize().unwrap(),
-        mode: AccessMode::LocalEdit,
-        csrf_token: "tok".into(),
-        allowed_hosts: vec![],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
     let app = build_router(st);
 
     // Save convention via browser POST
@@ -1292,19 +1464,12 @@ async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_header
     let root = dir.path();
     init_workspace(root, "test", "t1", VerificationMode::Hybrid).unwrap();
 
-    let st = Arc::new(AppState {
-        root: root.canonicalize().unwrap(),
-        mode: AccessMode::ReadOnly,
-        csrf_token: String::new(),
-        allowed_hosts: vec!["127.0.0.1:8765".into(), "math.example.com".into()],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::ReadOnly,
+        String::new(),
+        vec!["127.0.0.1:8765".into(), "math.example.com".into()],
+    ));
     let app = build_router(st);
 
     // 1. Disallowed Host rejected with 403
@@ -1376,7 +1541,7 @@ async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_header
     assert!(!lib_html.contains("data-lib-search-mode"));
     assert!(!lib_html.contains("arXiv theorem matches"));
 
-    // 3. Outbound theorem-search / preview-arxiv endpoints are removed entirely (no outbound proxy)
+    // 3. Outbound theorem-search / preview-arxiv endpoints are removed entirely (returns 404, no outbound proxy)
     let proxy_resp = app
         .clone()
         .oneshot(
@@ -1388,6 +1553,7 @@ async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_header
         )
         .await
         .unwrap();
+    assert_eq!(proxy_resp.status(), StatusCode::NOT_FOUND);
     let proxy_html = String::from_utf8(
         proxy_resp
             .into_body()
@@ -1444,6 +1610,23 @@ async fn readonly_hardening_blocks_outbound_proxies_checks_hosts_and_sets_header
         .await
         .unwrap();
     assert_eq!(sync_get.status(), StatusCode::NOT_FOUND);
+    let sync_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/sync/run")
+                .header(header::HOST, "math.example.com:443")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("csrf="))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        sync_post.status(),
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    ));
 }
 
 #[tokio::test]
@@ -1510,7 +1693,7 @@ async fn sync_page_survives_broken_thread_toml_conflict_and_redirects_from_workb
         )
         .await
         .unwrap();
-    assert_eq!(r_wb.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(r_wb.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         r_wb.headers()
             .get(header::LOCATION)
@@ -1562,19 +1745,12 @@ async fn settings_routes_and_right_rail_tabs_work() {
     .unwrap();
     crate::workspace::update_claim_link(root, "t1", "c1", "conventions", "gamma_f", true).unwrap();
 
-    let st = Arc::new(AppState {
-        root: root.canonicalize().unwrap(),
-        mode: AccessMode::LocalEdit,
-        csrf_token: "tok".into(),
-        allowed_hosts: vec![],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
     let app = build_router(st);
 
     // 1. All 4 Settings sections render cleanly with zero /api/version poller
@@ -3409,10 +3585,7 @@ async fn unified_src_excerpts_suspect_toggle_board_sources_and_signoff_modal_wor
         &eval_exp,
         crate::graph::GraphScope::Thread("t1"),
         None,
-        AccessMode::StaticExport {
-            include_pdfs: false,
-        },
-        "",
+        PageChrome::static_export(false),
     );
     assert!(!static_board_html.contains(r#"<dialog id="cb-signoff-modal""#));
     assert!(!static_board_html.contains(r#"<button type="button" id="cb-insp-signoff-btn""#));
@@ -5408,7 +5581,7 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
 }
 
 #[tokio::test]
-async fn dom_hidden_rule_cook_xss_escape_and_notes_sse_refresh() {
+async fn css_hidden_rule_retired_runs_and_notes_job_refresh() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     init_workspace(root, "test", "t1", VerificationMode::Informal).unwrap();
@@ -5810,19 +5983,12 @@ async fn conventions_ledger_renders_index_rosetta_and_handles_promote_revert_del
     crate::workspace::update_claim_link(dir.path(), "t1", "c1", "conventions", "laplacian", true)
         .unwrap();
 
-    let st = Arc::new(AppState {
-        root: dir.path().canonicalize().unwrap(),
-        mode: AccessMode::LocalEdit,
-        csrf_token: "tok".into(),
-        allowed_hosts: vec![],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        dir.path().canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        "tok".into(),
+        vec![],
+    ));
     let app = build_router(st);
 
     // 1. Ledger page renders the 2A shell, hides empty legacy sources, and includes shadowed override
@@ -6358,19 +6524,12 @@ async fn workbench_check_failure_memory_empty_output_readonly_export_and_dead_en
     .unwrap();
 
     let mk_router = |mode: AccessMode, csrf: &str| {
-        let st = Arc::new(AppState {
-            root: root.canonicalize().unwrap(),
+        let st = Arc::new(AppState::new(
+            root.canonicalize().unwrap(),
             mode,
-            csrf_token: csrf.into(),
-            allowed_hosts: vec!["127.0.0.1:8765".into()],
-            evidence_lock: Arc::new(AsyncMutex::new(())),
-            sync_lock: Arc::new(AsyncMutex::new(())),
-            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-            active_referees: Mutex::new(HashMap::new()),
-            swarm: Arc::new(crate::swarm::SwarmManager::new()),
-            last_sync: Mutex::new(None),
-            last_probe: Mutex::new(None),
-        });
+            csrf.into(),
+            vec!["127.0.0.1:8765".into()],
+        ));
         build_router(st)
     };
     let fetch_html = |router: axum::Router, uri: &'static str| async move {
@@ -6604,19 +6763,12 @@ async fn signed_by_attribution_renders_in_details_panels_only_and_handles_unset_
     .unwrap();
 
     let csrf = "attr-csrf";
-    let st = Arc::new(AppState {
-        root: root.canonicalize().unwrap(),
-        mode: AccessMode::LocalEdit,
-        csrf_token: csrf.into(),
-        allowed_hosts: vec!["127.0.0.1:8765".into()],
-        evidence_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-        active_referees: Mutex::new(HashMap::new()),
-        swarm: Arc::new(crate::swarm::SwarmManager::new()),
-        last_sync: Mutex::new(None),
-        last_probe: Mutex::new(None),
-    });
+    let st = Arc::new(AppState::new(
+        root.canonicalize().unwrap(),
+        AccessMode::LocalEdit,
+        csrf.into(),
+        vec!["127.0.0.1:8765".into()],
+    ));
     let app = build_router(st);
 
     let verify_resp = app
@@ -6769,19 +6921,12 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
     .unwrap();
 
     let mk_router = |mode: AccessMode| {
-        let st = Arc::new(AppState {
-            root: root.canonicalize().unwrap(),
+        let st = Arc::new(AppState::new(
+            root.canonicalize().unwrap(),
             mode,
-            csrf_token: "lean-csrf".into(),
-            allowed_hosts: vec!["127.0.0.1:8765".into()],
-            evidence_lock: Arc::new(AsyncMutex::new(())),
-            sync_lock: Arc::new(AsyncMutex::new(())),
-            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-            active_referees: Mutex::new(HashMap::new()),
-            swarm: Arc::new(crate::swarm::SwarmManager::new()),
-            last_sync: Mutex::new(None),
-            last_probe: Mutex::new(None),
-        });
+            "lean-csrf".into(),
+            vec!["127.0.0.1:8765".into()],
+        ));
         build_router(st)
     };
     let fetch = |router: axum::Router, uri: &'static str| async move {
@@ -7103,9 +7248,12 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
     assert!(!lib_stub_html.contains("Audit as claim"));
 
     // 4. Save & Verify updates frontmatter status = "verified", writes receipt, and redirects cleanly.
+    let ex_path = root.join("library/excerpts/paper/draft-theorem.md");
+    let sha_now = || crate::merkle::sha256_bytes(&fs::read(&ex_path).unwrap());
     let save_body = format!(
-        "csrf={}&verify=1&raw_text={}",
+        "csrf={}&expected_sha256={}&verify=1&raw_text={}",
         pct_encode(csrf),
+        sha_now(),
         pct_encode(
             "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"draft\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 \\ge 0$.\n"
         )
@@ -7144,12 +7292,12 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
         None,
     )
     .unwrap();
+    let notes_raw = "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"verified\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 \\ge 0$.\n\n## Notes\n\nHelpful human remark.\n";
     let notes_save_body = format!(
-        "csrf={}&raw_text={}",
+        "csrf={}&expected_sha256={}&raw_text={}",
         pct_encode(csrf),
-        pct_encode(
-            "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"verified\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 \\ge 0$.\n\n## Notes\n\nHelpful human remark.\n"
-        )
+        sha_now(),
+        pct_encode(notes_raw)
     );
     let notes_resp = app
         .clone()
@@ -7160,7 +7308,7 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
                 .header(header::HOST, "127.0.0.1:8765")
                 .header(header::ORIGIN, "http://127.0.0.1:8765")
                 .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(notes_save_body.clone()))
+                .body(Body::from(notes_save_body))
                 .unwrap(),
         )
         .await
@@ -7176,8 +7324,9 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
     // Plain `Save` (without verify=1) that modifies verbatim_body MUST NOT silently mint a fresh
     // HumanVerified receipt; the existing receipt stays stale (`MOD`) until explicit Save & Verify.
     let tamper_save_body = format!(
-        "csrf={}&raw_text={}",
+        "csrf={}&expected_sha256={}&raw_text={}",
         pct_encode(csrf),
+        sha_now(),
         pct_encode(
             "+++\ntitle = \"Draft Theorem\"\npages = \"4\"\npage = 4\nstatus = \"verified\"\n+++\n\nFor every $x \\in \\mathbb{R}$, $x^2 > 0$.\n\n## Notes\n\nHelpful human remark.\n"
         )
@@ -7213,6 +7362,12 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
 
     // Deleting the receipt and hitting plain `Save` with `status = "verified"` MUST NOT forge a receipt.
     crate::library::remove_excerpt_verify_receipt(root, "paper", "draft-theorem");
+    let forge_body = format!(
+        "csrf={}&expected_sha256={}&raw_text={}",
+        pct_encode(csrf),
+        sha_now(),
+        pct_encode(notes_raw)
+    );
     let forge_resp = app
         .clone()
         .oneshot(
@@ -7222,7 +7377,7 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
                 .header(header::HOST, "127.0.0.1:8765")
                 .header(header::ORIGIN, "http://127.0.0.1:8765")
                 .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(notes_save_body.clone()))
+                .body(Body::from(forge_body))
                 .unwrap(),
         )
         .await
@@ -7233,7 +7388,12 @@ async fn library_preview_save_verify_audit_and_workbench_premise_status_work() {
     assert!(!lib_forged.is_excerpt_verified("paper", "draft-theorem"));
 
     // Explicit `Save & Verify` restores a fresh HumanVerified receipt cleanly.
-    let reverify_body = format!("{notes_save_body}&verify=1");
+    let reverify_body = format!(
+        "csrf={}&expected_sha256={}&raw_text={}&verify=1",
+        pct_encode(csrf),
+        sha_now(),
+        pct_encode(notes_raw)
+    );
     let reverify_resp = app
         .clone()
         .oneshot(
@@ -7347,19 +7507,12 @@ async fn library_non_arxiv_sources_dialog_transcript_locators_and_static_export(
 
     let csrf = "test-csrf-nonarxiv";
     let mk_router = |mode: AccessMode| {
-        let st = Arc::new(AppState {
-            root: root.canonicalize().unwrap(),
+        let st = Arc::new(AppState::new(
+            root.canonicalize().unwrap(),
             mode,
-            csrf_token: csrf.into(),
-            allowed_hosts: vec!["127.0.0.1:8765".into()],
-            evidence_lock: Arc::new(AsyncMutex::new(())),
-            sync_lock: Arc::new(AsyncMutex::new(())),
-            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-            active_referees: Mutex::new(HashMap::new()),
-            swarm: Arc::new(crate::swarm::SwarmManager::new()),
-            last_sync: Mutex::new(None),
-            last_probe: Mutex::new(None),
-        });
+            csrf.into(),
+            vec!["127.0.0.1:8765".into()],
+        ));
         build_router(st)
     };
     let app = mk_router(AccessMode::LocalEdit);
@@ -7663,19 +7816,12 @@ async fn library_copy_excerpt_thread_query_and_verify_next_workflow() {
 
     let csrf = "csrf-wf-4";
     let mk_router = |mode: AccessMode| {
-        let st = Arc::new(AppState {
-            root: root.canonicalize().unwrap(),
+        let st = Arc::new(AppState::new(
+            root.canonicalize().unwrap(),
             mode,
-            csrf_token: csrf.into(),
-            allowed_hosts: vec!["127.0.0.1:8765".into()],
-            evidence_lock: Arc::new(AsyncMutex::new(())),
-            sync_lock: Arc::new(AsyncMutex::new(())),
-            jobs: Mutex::new((VecDeque::new(), HashMap::new())),
-            active_referees: Mutex::new(HashMap::new()),
-            swarm: Arc::new(crate::swarm::SwarmManager::new()),
-            last_sync: Mutex::new(None),
-            last_probe: Mutex::new(None),
-        });
+            csrf.into(),
+            vec!["127.0.0.1:8765".into()],
+        ));
         build_router(st)
     };
     let app = mk_router(AccessMode::LocalEdit);
@@ -8917,8 +9063,9 @@ async fn sse_streams_exit_promptly_on_disconnect_and_finished_jobs() {
     let receivers_while_open = {
         let g = lock_jobs(&state);
         g.1.get("job-sse-1")
-            .and_then(|(_, tx)| {
-                tx.as_ref()
+            .and_then(|rec| {
+                rec.tx
+                    .as_ref()
                     .map(tokio::sync::broadcast::Sender::receiver_count)
             })
             .unwrap_or(0)
@@ -8931,8 +9078,9 @@ async fn sse_streams_exit_promptly_on_disconnect_and_finished_jobs() {
         let count = {
             let g = lock_jobs(&state);
             g.1.get("job-sse-1")
-                .and_then(|(_, tx)| {
-                    tx.as_ref()
+                .and_then(|rec| {
+                    rec.tx
+                        .as_ref()
                         .map(tokio::sync::broadcast::Sender::receiver_count)
                 })
                 .unwrap_or(0)
@@ -9192,33 +9340,8 @@ async fn typst_notes_render_and_left_rail_percent_encodes_special_filenames() {
     let ctx = crate::workspace::render_thread_context(&ws, "t1", None).unwrap();
     assert!(!ctx.contains("#let x = 1"));
 
-    let st = Arc::new(AppState::new(
-        root.canonicalize().unwrap(),
-        AccessMode::LocalEdit,
-        "test-csrf".into(),
-        vec!["127.0.0.1:8765".into()],
-    ));
-    let app = build_router(st);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/t/t1/notes?file=paper.typ")
-                .header(header::HOST, "127.0.0.1:8765")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let app = TestApp::local_edit(root);
+    let html = app.get_ok("/t/t1/notes?file=paper.typ").await;
     assert!(
         html.contains("Compile Typst"),
         "missing Compile Typst button"
@@ -9231,5 +9354,934 @@ async fn typst_notes_render_and_left_rail_percent_encodes_special_filenames() {
     assert!(
         html.contains("/t/t1/notes?file=a%2Bb%231.md"),
         "left rail must percent-encode `+` and `#` in note query links"
+    );
+}
+
+#[tokio::test]
+async fn merge_head_returns_303_on_post_409_on_api_and_jobs_have_unique_ids_caps_and_auto_refresh()
+{
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "p122", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "c1", "Claim One", CardKind::Claim).unwrap();
+    let app = TestApp::local_edit(root);
+
+    // 1. Monotonic `next_job_id` never collides even in a tight loop.
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..32 {
+        assert!(ids.insert(next_job_id("check")));
+    }
+
+    // 2. Bounded job log buffer caps runaway lines while always preserving terminal `[done]`.
+    let cap_id = next_job_id("cap");
+    {
+        let _guard = register_job(&app.state, cap_id.clone());
+        for i in 0..(crate::web::state::MAX_JOB_LOG_LINES + 50) {
+            append_job_line(&app.state, &cap_id, format!("line {i}"));
+        }
+        append_job_line(&app.state, &cap_id, "[done] ok".into());
+        // While running, Workbench renders `autoRefresh = true` (even for fast <300ms jobs!).
+        let running_html = app.get_ok(&format!("/t/t1/c/c1?job={cap_id}")).await;
+        assert!(running_html.contains("var autoRefresh = true;"));
+        assert!(!running_html.contains("Date.now() - openedAt >= 300"));
+    }
+    // After JobFinishGuard drops: buffer is capped, terminal `[done]` is preserved, and revisiting
+    // the finished `?job=` URL renders `autoRefresh = false` so it never reload-loops.
+    {
+        let guard = lock_jobs(&app.state);
+        let rec = &guard.1[&cap_id];
+        assert!(rec.truncated);
+        assert!(rec.lines.len() <= crate::web::state::MAX_JOB_LOG_LINES + 2);
+        assert_eq!(rec.lines.last().map(String::as_str), Some("[done] ok"));
+    }
+    let done_html = app.get_ok(&format!("/t/t1/c/c1?job={cap_id}")).await;
+    assert!(done_html.contains("var autoRefresh = false;"));
+
+    // 3. Invalid `{thread}` on `/t/{thread}/manuscript/verify` returns `400 Bad Request`.
+    let bad_ms = app
+        .post_form(
+            "/t/bad%20thread/manuscript/verify",
+            "csrf=test-csrf&file=paper.tex&driver=claude",
+        )
+        .await;
+    assert_eq!(bad_ms.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Active job dedup redirects back to the existing `job_id`.
+    let dedup_guard = try_claim_active_job(
+        &app.state,
+        "manuscript:t1/notes/paper.tex".into(),
+        "manuscript-existing-1",
+    )
+    .unwrap();
+    let dup_ms = app
+        .post_form(
+            "/t/t1/manuscript/verify",
+            "csrf=test-csrf&file=paper.tex&driver=claude",
+        )
+        .await;
+    assert_eq!(dup_ms.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        dup_ms
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/t/t1/notes?file=paper.tex&job=manuscript-existing-1")
+    );
+    drop(dedup_guard);
+
+    // 5. During `MERGE_HEAD` with broken TOML:
+    //    - Page GET and HTML form POST return `303 See Other` -> `/sync` (never `307` -> `405`).
+    //    - Non-page prompt/drawer/modal/PDF/HTMX endpoints return `409 Conflict` (never `/sync` HTML).
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git/MERGE_HEAD"), "0123456789abcdef\n").unwrap();
+    fs::write(
+        root.join("threads/t1/thread.toml"),
+        "<<<<<<< HEAD\ntitle = \"A\"\n=======\ntitle = \"B\"\n>>>>>>> origin/main\n",
+    )
+    .unwrap();
+
+    let post_lock = app
+        .post_form("/t/t1/c/c1/lock-statement", "csrf=test-csrf&op=lock")
+        .await;
+    assert_eq!(post_lock.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        post_lock
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/sync")
+    );
+
+    for api_uri in [
+        "/t/t1/c/c1/referee-prompt",
+        "/t/t1/c/c1/context-prompt",
+        "/t/t1/c/c1/fidelity-prompt",
+        "/t/t1/c/c1/preview-drawer",
+        "/t/t1/c/c1/signoff-modal",
+        "/t/t1/signoff-modal",
+        "/signoff-modal",
+        "/t/t1/pdf/notes/paper.pdf",
+        "/library/pdf/src1",
+        "/library/src1/e/ex1/context-prompt",
+        "/library/src1/e/ex1/preview-drawer",
+        "/library/src1/preview-drawer",
+    ] {
+        assert_eq!(
+            app.get_status(api_uri).await,
+            StatusCode::CONFLICT,
+            "GET {api_uri} during MERGE_HEAD must return 409 Conflict"
+        );
+    }
+    let compile_resp = app
+        .post_form("/t/t1/compile-pdf", "source=notes/paper.tex")
+        .await;
+    assert_eq!(compile_resp.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn polling_symlink_cycle_ignore_dirs_and_readonly_job_suppression() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "poll-test", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "c1", "Claim One", CardKind::Claim).unwrap();
+    let app = TestApp::local_edit(root);
+    let ro = TestApp::read_only(root);
+
+    // 1. ReadOnly suppresses `?job=` on both Workbench and Notes so no broken SSE `EventSource` mounts.
+    let ro_wb = ro.get_ok("/t/t1/c/c1?job=evil-job-1").await;
+    assert!(
+        !ro_wb.contains(r#"id="job-live-log""#)
+            && !ro_wb.contains("EventSource")
+            && !ro_wb.contains("/api/jobs/"),
+        "ReadOnly workbench must ignore ?job="
+    );
+    let ro_notes = ro.get_ok("/t/t1/notes?job=evil-job-1").await;
+    assert!(
+        !ro_notes.contains(r#"id="job-live-log""#)
+            && !ro_notes.contains("EventSource")
+            && !ro_notes.contains("/api/jobs/"),
+        "ReadOnly notes must ignore ?job="
+    );
+
+    // 2. `.lake/` and `__pycache__/` writes must not change `workspace_fingerprint`, while card edits do.
+    let fp_before = workspace_fingerprint(root);
+    fs::create_dir_all(root.join("formal/.lake/build")).unwrap();
+    fs::write(root.join("formal/.lake/build/foo.olean"), b"bytes").unwrap();
+    fs::create_dir_all(root.join("threads/t1/__pycache__")).unwrap();
+    fs::write(root.join("threads/t1/__pycache__/check.pyc"), b"pyc").unwrap();
+    assert_eq!(
+        workspace_fingerprint(root),
+        fp_before,
+        "ignored cache/build directories must not churn /api/version"
+    );
+    let ver_resp = app.get_ok("/api/version").await;
+    assert_eq!(ver_resp.len(), 16);
+
+    // 3. Symlink cycle under `threads/` must not hang or stack-overflow `workspace_fingerprint`.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("threads"), root.join("threads/t1/cycle_link"))
+            .unwrap();
+        let _fp_with_cycle = workspace_fingerprint(root);
+        let ver_after = app.get_ok("/api/version").await;
+        assert_eq!(ver_after.len(), 16);
+    }
+
+    // 4. `/api/referee-status` skips `Workspace::load` completely (still 200 OK on corrupt `project.toml`).
+    fs::write(root.join("project.toml"), "this is = [broken toml").unwrap();
+    let ref_status = app.get_ok("/api/referee-status").await;
+    let parsed: serde_json::Value = serde_json::from_str(&ref_status).unwrap();
+    assert_eq!(parsed["running"], serde_json::json!({}));
+    assert_eq!(parsed["details"], serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn htmx_json_errors_optimistic_locks_and_real_library_404s() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "p124", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "c1", "Claim One", CardKind::Claim).unwrap();
+    crate::workspace::create_note(root, "t1", "paper.tex").unwrap();
+    crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("p1"),
+            citation: "Paper One (2025)",
+            kind: SourceKind::Paper,
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    crate::library::create_excerpt_with_body(
+        root,
+        "p1",
+        "Theorem 1",
+        Some("p. 1"),
+        Some(1),
+        ExcerptStatus::Draft,
+        Some("Every $n \\ge 0$ satisfies $n^2 \\ge 0$."),
+    )
+    .unwrap();
+    let app = TestApp::local_edit(root);
+
+    // 1. Rendered pages expose global `htmx:responseError` handler and `expected_sha256` on notes & excerpts.
+    let wb_html = app.get_ok("/t/t1/c/c1").await;
+    assert!(wb_html.contains("htmx:responseError"));
+    let notes_md_html = app.get_ok("/t/t1/notes?file=scratch.md").await;
+    assert!(notes_md_html.contains(r#"name="expected_sha256""#));
+    let notes_tex_html = app.get_ok("/t/t1/notes?file=paper.tex").await;
+    assert!(notes_tex_html.contains(r#"name="expected_sha256""#));
+    let ex_html = app.get_ok("/library/p1/e/theorem-1").await;
+    assert!(ex_html.contains(r#"name="expected_sha256""#));
+
+    // 2. `/api/swarm/*` returns JSON `{ "error": ... }` on 403 CSRF mismatch and 400 invalid slug.
+    for (uri, body) in [
+        ("/api/swarm/dismiss", "{}"),
+        ("/api/swarm/commit-workspace", "{}"),
+        ("/api/swarm/cooldowns/clear", "{}"),
+        ("/api/swarm/r1/cancel", "{}"),
+    ] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, &app.host)
+                    .header(header::ORIGIN, format!("http://{}", app.host))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-autocrank-csrf", "wrong-csrf")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "POST {uri}");
+        let v: serde_json::Value = serde_json::from_str(&TestApp::body_text(resp).await).unwrap();
+        assert!(
+            v["error"].as_str().is_some(),
+            "expected JSON error on {uri}"
+        );
+    }
+    let bad_slug_land = app.post_json("/api/swarm/r1/land/bad%20t/c1", "{}").await;
+    assert_eq!(bad_slug_land.status(), StatusCode::BAD_REQUEST);
+    let land_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(bad_slug_land).await).unwrap();
+    assert!(land_json["error"].as_str().unwrap().contains("Invalid"));
+
+    // 3. Library verify/suspect return JSON `{ "error": ... }` on 403/400 when `Accept: application/json`.
+    let bad_csrf_verify = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/p1/e/theorem-1/verify")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=wrong&status=verified"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf_verify.status(), StatusCode::FORBIDDEN);
+    let v_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(bad_csrf_verify).await).unwrap();
+    assert!(v_json["error"].as_str().is_some());
+
+    let bad_suspect_val = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/library/p1/e/theorem-1/suspect")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, format!("http://{}", app.host))
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("csrf=test-csrf&suspect=maybe"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_suspect_val.status(), StatusCode::BAD_REQUEST);
+    let s_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(bad_suspect_val).await).unwrap();
+    assert!(
+        s_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid suspect")
+    );
+
+    // 4. Optimistic locking & non-resurrection on claim, note, and excerpt saves.
+    let card_raw = fs::read_to_string(root.join("threads/t1/cards/c1.md")).unwrap();
+    let card_missing = app
+        .post_form(
+            "/t/t1/c/deleted-card/save",
+            &format!(
+                "csrf=test-csrf&expected_sha256=deadbeef&raw_text={}",
+                percent_encode_query(&card_raw)
+            ),
+        )
+        .await;
+    assert_eq!(card_missing.status(), StatusCode::NOT_FOUND);
+    assert!(!root.join("threads/t1/cards/deleted-card.md").exists());
+
+    let note_path = root.join("threads/t1/notes/scratch.md");
+    let note_sha = crate::merkle::sha256_bytes(&fs::read(&note_path).unwrap());
+    let note_conflict = app
+        .post_form(
+            "/t/t1/notes/save",
+            "csrf=test-csrf&file=scratch.md&expected_sha256=stale&raw_text=hi",
+        )
+        .await;
+    assert_eq!(note_conflict.status(), StatusCode::CONFLICT);
+    let note_missing = app
+        .post_form(
+            "/t/t1/notes/save",
+            "csrf=test-csrf&file=nonexistent.md&expected_sha256=stale&raw_text=hi",
+        )
+        .await;
+    assert_eq!(note_missing.status(), StatusCode::NOT_FOUND);
+    let note_bad_ext = app
+        .post_form(
+            "/t/t1/notes/save",
+            "csrf=test-csrf&file=evil.sh&expected_sha256=stale&raw_text=hi",
+        )
+        .await;
+    assert_eq!(note_bad_ext.status(), StatusCode::BAD_REQUEST);
+    let note_ok = app
+        .post_form(
+            "/t/t1/notes/save",
+            &format!(
+                "csrf=test-csrf&file=scratch.md&expected_sha256={note_sha}&raw_text=Updated+note"
+            ),
+        )
+        .await;
+    assert_eq!(note_ok.status(), StatusCode::SEE_OTHER);
+    assert_eq!(fs::read_to_string(&note_path).unwrap(), "Updated note");
+
+    let ex_path = root.join("library/excerpts/p1/theorem-1.md");
+    let ex_raw = fs::read_to_string(&ex_path).unwrap();
+    let ex_conflict = app
+        .post_form(
+            "/library/p1/e/theorem-1/save",
+            &format!(
+                "csrf=test-csrf&expected_sha256=stale&raw_text={}",
+                percent_encode_query(&ex_raw)
+            ),
+        )
+        .await;
+    assert_eq!(ex_conflict.status(), StatusCode::CONFLICT);
+    let ex_missing = app
+        .post_form(
+            "/library/p1/e/missing-ex/save",
+            &format!(
+                "csrf=test-csrf&expected_sha256=stale&raw_text={}",
+                percent_encode_query(&ex_raw)
+            ),
+        )
+        .await;
+    assert_eq!(ex_missing.status(), StatusCode::NOT_FOUND);
+
+    // 5. Real 404 on missing Library source, excerpt, and preview drawers.
+    for uri in [
+        "/library/no-such-source",
+        "/library/p1/e/no-such-excerpt",
+        "/library/no-such-source/preview-drawer",
+        "/library/p1/e/no-such-excerpt/preview-drawer",
+    ] {
+        assert_eq!(
+            app.get_status(uri).await,
+            StatusCode::NOT_FOUND,
+            "GET {uri} must return 404 NOT_FOUND"
+        );
+    }
+
+    // 6. `workspace::remove_convention` enforces card reference checks directly outside HTTP handlers.
+    crate::workspace::add_convention(root, "t1", "alpha", "\\alpha", "test sym", None, None)
+        .unwrap();
+    crate::workspace::update_claim_link(root, "t1", "c1", "conventions", "alpha", true).unwrap();
+    let rm_err = crate::workspace::remove_convention(root, "t1", "alpha")
+        .unwrap_err()
+        .to_string();
+    assert!(rm_err.contains("still referenced by 1 card(s)"));
+}
+
+#[tokio::test]
+async fn all_local_edit_post_routes_enforce_csrf_origin_referer_and_host_headers() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "sec", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    let app = TestApp::local_edit(root);
+
+    let post_specs: Vec<&'static str> = local_edit_route_specs()
+        .into_iter()
+        .filter_map(|(path, method)| (method == Method::POST).then_some(path))
+        .collect();
+    assert_eq!(
+        post_specs.len(),
+        50,
+        "update sample_post_payload when adding or removing LocalEdit POST routes"
+    );
+
+    for pattern in &post_specs {
+        let uri = materialize_route_path(pattern);
+
+        // (a) Wrong CSRF token -> 403
+        let (ct_bad, body_bad) = sample_post_payload(pattern, "wrong-csrf");
+        let r_bad_csrf = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header(header::HOST, &app.host)
+                    .header(header::ORIGIN, format!("http://{}", app.host))
+                    .header("x-autocrank-csrf", "wrong-csrf")
+                    .header(header::CONTENT_TYPE, ct_bad)
+                    .body(Body::from(body_bad))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_bad_csrf.status(),
+            StatusCode::FORBIDDEN,
+            "POST {pattern} accepted wrong CSRF token"
+        );
+
+        // (b) Missing CSRF token -> 403
+        let (ct_empty, body_empty) = sample_post_payload(pattern, "");
+        let r_no_csrf = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header(header::HOST, &app.host)
+                    .header(header::ORIGIN, format!("http://{}", app.host))
+                    .header(header::CONTENT_TYPE, ct_empty)
+                    .body(Body::from(body_empty))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_no_csrf.status(),
+            StatusCode::FORBIDDEN,
+            "POST {pattern} accepted missing CSRF token"
+        );
+
+        // (c) Cross-origin Origin -> 403 even with valid CSRF
+        let (ct_ok, body_ok) = sample_post_payload(pattern, "test-csrf");
+        let r_bad_origin = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header(header::HOST, &app.host)
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header("x-autocrank-csrf", "test-csrf")
+                    .header(header::CONTENT_TYPE, ct_ok)
+                    .body(Body::from(body_ok.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_bad_origin.status(),
+            StatusCode::FORBIDDEN,
+            "POST {pattern} accepted cross-origin Origin"
+        );
+
+        // (d) Cross-origin Referer without Origin -> 403 even with valid CSRF
+        let r_bad_ref = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header(header::HOST, &app.host)
+                    .header(header::REFERER, "https://evil.example/csrf")
+                    .header("x-autocrank-csrf", "test-csrf")
+                    .header(header::CONTENT_TYPE, ct_ok)
+                    .body(Body::from(body_ok))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_bad_ref.status(),
+            StatusCode::FORBIDDEN,
+            "POST {pattern} accepted cross-origin Referer"
+        );
+    }
+
+    // Fail-closed Host / Origin / Referer edge cases: missing Host, Origin: null, non-ASCII headers.
+    let r_no_host_get = app
+        .router
+        .clone()
+        .oneshot(Request::builder().uri("/t/t1").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_no_host_get.status(), StatusCode::FORBIDDEN);
+
+    let r_null_origin = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/swarm/dismiss")
+                .header(header::HOST, &app.host)
+                .header(header::ORIGIN, "null")
+                .header("x-autocrank-csrf", "test-csrf")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_null_origin.status(), StatusCode::FORBIDDEN);
+
+    let mut bad_host_hdrs = HeaderMap::new();
+    bad_host_hdrs.insert(
+        header::HOST,
+        HeaderValue::from_bytes(b"127.0.0.1:\xff").unwrap(),
+    );
+    assert_eq!(
+        validate_host_header(&app.state.allowed_hosts, &bad_host_hdrs)
+            .unwrap_err()
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let mut bad_origin_hdrs = HeaderMap::new();
+    bad_origin_hdrs.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8765"));
+    bad_origin_hdrs.insert(
+        header::ORIGIN,
+        HeaderValue::from_bytes(b"http://127.0.0.1:8765/\xff").unwrap(),
+    );
+    bad_origin_hdrs.insert("x-autocrank-csrf", HeaderValue::from_static("test-csrf"));
+    assert_eq!(
+        verify_mutation(&app.state, &bad_origin_hdrs, None)
+            .unwrap_err()
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let mut bad_ref_hdrs = HeaderMap::new();
+    bad_ref_hdrs.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8765"));
+    bad_ref_hdrs.insert(
+        header::REFERER,
+        HeaderValue::from_bytes(b"http://127.0.0.1:8765/\xff").unwrap(),
+    );
+    bad_ref_hdrs.insert("x-autocrank-csrf", HeaderValue::from_static("test-csrf"));
+    assert_eq!(
+        verify_mutation(&app.state, &bad_ref_hdrs, None)
+            .unwrap_err()
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let mut good_ref_hdrs = HeaderMap::new();
+    good_ref_hdrs.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8765"));
+    good_ref_hdrs.insert(
+        header::REFERER,
+        HeaderValue::from_static("http://127.0.0.1:8765/t/t1/c/c1"),
+    );
+    good_ref_hdrs.insert("x-autocrank-csrf", HeaderValue::from_static("test-csrf"));
+    assert!(verify_mutation(&app.state, &good_ref_hdrs, None).is_ok());
+
+    // Host/port matching edge cases: default ports, IPv6 bracketed hosts, mismatched ports.
+    let bare_allowed = vec!["math.example.com".to_string()];
+    assert!(is_host_allowed(&bare_allowed, "math.example.com"));
+    assert!(is_host_allowed(&bare_allowed, "math.example.com:80"));
+    assert!(is_host_allowed(&bare_allowed, "math.example.com:443"));
+    assert!(!is_host_allowed(&bare_allowed, "math.example.com:8765"));
+
+    let port80_allowed = vec!["math.example.com:80".to_string()];
+    assert!(is_host_allowed(&port80_allowed, "math.example.com"));
+    assert!(!is_host_allowed(&port80_allowed, "math.example.com:443"));
+
+    let ipv6_allowed = vec!["[::1]:8765".to_string()];
+    assert!(is_host_allowed(&ipv6_allowed, "[::1]:8765"));
+    assert!(!is_host_allowed(&ipv6_allowed, "[::1]"));
+    assert!(!is_host_allowed(&ipv6_allowed, "[::1]:9999"));
+}
+
+#[tokio::test]
+async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "contracts", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    let mut cfg = fs::read_to_string(root.join("project.toml")).unwrap();
+    cfg.push_str(
+        "\npdf_compiler = [\"sh\", \"-c\", \"printf '%PDF-1.4\\n' > \\\"${1%.tex}.pdf\\\"\", \"--\"]\n",
+    );
+    fs::write(root.join("project.toml"), cfg).unwrap();
+    fs::write(
+        root.join("threads/t1/notes/paper.tex"),
+        "\\documentclass{article}\n\\begin{document}Hi\\end{document}\n",
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+
+    // 1. POST /t/t1/c/c1/save: valid save, invalid frontmatter (400), stale sha (409)
+    let card_path = root.join("threads/t1/cards/c1.md");
+    let orig_raw = fs::read_to_string(&card_path).unwrap();
+    let orig_sha = crate::merkle::sha256_bytes(orig_raw.as_bytes());
+    let bad_fm = app
+        .post_form(
+            "/t/t1/c/c1/save",
+            &format!("csrf=test-csrf&expected_sha256={orig_sha}&raw_text=no+frontmatter"),
+        )
+        .await;
+    assert_eq!(bad_fm.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read_to_string(&card_path).unwrap(), orig_raw);
+
+    let updated_raw = format!("{orig_raw}\nExtra proof line.\n");
+    let save_ok = app
+        .post_form(
+            "/t/t1/c/c1/save",
+            &format!(
+                "csrf=test-csrf&expected_sha256={orig_sha}&raw_text={}",
+                percent_encode_query(&updated_raw)
+            ),
+        )
+        .await;
+    assert_eq!(save_ok.status(), StatusCode::SEE_OTHER);
+    assert!(
+        fs::read_to_string(&card_path)
+            .unwrap()
+            .contains("Extra proof line.")
+    );
+
+    let save_stale = app
+        .post_form(
+            "/t/t1/c/c1/save",
+            &format!(
+                "csrf=test-csrf&expected_sha256={orig_sha}&raw_text={}",
+                percent_encode_query(&updated_raw)
+            ),
+        )
+        .await;
+    assert_eq!(save_stale.status(), StatusCode::CONFLICT);
+
+    // 2. POST /t/t1/c/c1/referee: invalid verdict (400), empty-reason ABSTAIN (400), AUTO (303 + receipt)
+    let bad_verdict = app
+        .post_form(
+            "/t/t1/c/c1/referee",
+            "csrf=test-csrf&verdict=MAYBE&reviewer=alice&notes=ok",
+        )
+        .await;
+    assert_eq!(bad_verdict.status(), StatusCode::BAD_REQUEST);
+
+    let empty_abstain = app
+        .post_form(
+            "/t/t1/c/c1/referee",
+            "csrf=test-csrf&verdict=ABSTAIN&reviewer=alice&notes=+++",
+        )
+        .await;
+    assert_eq!(empty_abstain.status(), StatusCode::BAD_REQUEST);
+
+    let auto_notes = "VERDICT: PASS\nPROOF_AUDIT: PASS\nCHECK_AUDIT: NA\nEXCERPT_COVERAGE: NA\nNOTES: Sound argument.";
+    let rec_ok = app
+        .post_form(
+            "/t/t1/c/c1/referee",
+            &format!(
+                "csrf=test-csrf&verdict=AUTO&reviewer=blind-bot&notes={}",
+                percent_encode_query(auto_notes)
+            ),
+        )
+        .await;
+    assert_eq!(rec_ok.status(), StatusCode::SEE_OTHER);
+    let ev_raw = fs::read_to_string(root.join(".evidence/t1/c1.json")).unwrap();
+    assert!(ev_raw.contains("blind-bot"));
+
+    // 3. POST /t/t1/notes/new
+    let new_note = app
+        .post_form("/t/t1/notes/new", "csrf=test-csrf&name=ideas.md")
+        .await;
+    assert_eq!(new_note.status(), StatusCode::SEE_OTHER);
+    assert!(root.join("threads/t1/notes/ideas.md").is_file());
+
+    // 4. POST /t/t1/api/preview and /t/t1/api/preview-md
+    let prev_card = app
+        .post_form(
+            "/t/t1/api/preview",
+            &format!("raw_text={}", percent_encode_query(&updated_raw)),
+        )
+        .await;
+    assert_eq!(prev_card.status(), StatusCode::OK);
+    assert!(
+        TestApp::body_text(prev_card)
+            .await
+            .contains("Extra proof line.")
+    );
+
+    let prev_md = app
+        .post_form("/t/t1/api/preview-md", "raw_text=**Bold+preview**")
+        .await;
+    assert_eq!(prev_md.status(), StatusCode::OK);
+    assert!(
+        TestApp::body_text(prev_md)
+            .await
+            .contains("<strong>Bold preview</strong>")
+    );
+
+    // 5. POST /threads/new and POST /settings/workspace
+    let new_thr = app
+        .post_form(
+            "/threads/new",
+            "csrf=test-csrf&title=Second+Thread&mode=hybrid&question=Does+X+hold%3F",
+        )
+        .await;
+    assert_eq!(new_thr.status(), StatusCode::SEE_OTHER);
+    assert!(root.join("threads/second-thread/thread.toml").is_file());
+
+    let save_ws = app
+        .post_form(
+            "/settings/workspace",
+            "csrf=test-csrf&name=Renamed+Workspace&description=Updated+desc",
+        )
+        .await;
+    assert_eq!(save_ws.status(), StatusCode::SEE_OTHER);
+    let ws_toml = fs::read_to_string(root.join("project.toml")).unwrap();
+    assert!(ws_toml.contains("Renamed Workspace"));
+
+    // 6. POST /t/t1/compile-pdf (offline stub compiler)
+    let compile = app
+        .post_form("/t/t1/compile-pdf", "source=notes/paper.tex")
+        .await;
+    assert_eq!(compile.status(), StatusCode::OK);
+    assert_eq!(
+        compile
+            .headers()
+            .get("HX-Refresh")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert!(root.join("threads/t1/notes/paper.pdf").is_file());
+
+    // 7. POST /t/t1/c/c1/run-fidelity (invalid mode -> inline error redirect) and /library/add-arxiv (empty -> error redirect)
+    let bad_fid = app
+        .post_form("/t/t1/c/c1/run-fidelity", "csrf=test-csrf&mode=bogus-mode")
+        .await;
+    assert_eq!(bad_fid.status(), StatusCode::SEE_OTHER);
+    assert!(
+        bad_fid
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("err=")
+    );
+
+    let empty_arxiv = app
+        .post_form("/library/add-arxiv", "csrf=test-csrf&arxiv_id=")
+        .await;
+    assert_eq!(empty_arxiv.status(), StatusCode::SEE_OTHER);
+    assert!(
+        empty_arxiv
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("err=")
+    );
+}
+
+#[tokio::test]
+async fn local_edit_sync_and_swarm_route_contracts() {
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("remote.git");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&repo_a).unwrap();
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+    run_git(&repo_a, &["init", "-b", "main"]);
+    run_git(&repo_a, &["config", "user.name", "Alice"]);
+    run_git(&repo_a, &["config", "user.email", "alice@example.test"]);
+    init_workspace(&repo_a, "sync-test", "t1", VerificationMode::Informal).unwrap();
+    create_card(&repo_a, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    run_git(&repo_a, &["add", "."]);
+    run_git(&repo_a, &["commit", "-m", "init"]);
+    run_git(
+        &repo_a,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    run_git(&repo_a, &["push", "-u", "origin", "main"]);
+
+    run_git(
+        tmp.path(),
+        &["clone", bare.to_str().unwrap(), repo_b.to_str().unwrap()],
+    );
+    run_git(&repo_b, &["config", "user.name", "Bob"]);
+    run_git(&repo_b, &["config", "user.email", "bob@example.test"]);
+
+    let app_a = TestApp::local_edit(&repo_a);
+    let ro_a = TestApp::read_only(&repo_a);
+    assert_eq!(ro_a.get_status("/sync").await, StatusCode::NOT_FOUND);
+    assert!(app_a.get_ok("/sync").await.contains("Sync"));
+
+    // 1. POST /sync/check and clean POST /sync/run
+    let chk = app_a.post_form("/sync/check", "csrf=test-csrf").await;
+    assert_eq!(chk.status(), StatusCode::SEE_OTHER);
+    let run_ok = app_a.post_form("/sync/run", "csrf=test-csrf").await;
+    assert_eq!(run_ok.status(), StatusCode::SEE_OTHER);
+
+    // 2. Divergent edits to notes/scratch.md -> conflict pause -> POST /sync/resolve
+    fs::write(repo_b.join("threads/t1/notes/scratch.md"), "Remote line\n").unwrap();
+    run_git(&repo_b, &["add", "threads/t1/notes/scratch.md"]);
+    run_git(&repo_b, &["commit", "-m", "remote edit"]);
+    run_git(&repo_b, &["push"]);
+
+    fs::write(repo_a.join("threads/t1/notes/scratch.md"), "Local line\n").unwrap();
+    run_git(&repo_a, &["add", "threads/t1/notes/scratch.md"]);
+    run_git(&repo_a, &["commit", "-m", "local edit"]);
+
+    let run_conflict = app_a.post_form("/sync/run", "csrf=test-csrf").await;
+    assert_eq!(run_conflict.status(), StatusCode::SEE_OTHER);
+    assert!(repo_a.join(".git/MERGE_HEAD").exists());
+
+    let bad_side = app_a
+        .post_form(
+            "/sync/resolve",
+            "csrf=test-csrf&path=threads/t1/notes/scratch.md&side=bogus",
+        )
+        .await;
+    assert_eq!(bad_side.status(), StatusCode::BAD_REQUEST);
+
+    let resolve_mine = app_a
+        .post_form(
+            "/sync/resolve",
+            "csrf=test-csrf&path=threads/t1/notes/scratch.md&side=mine",
+        )
+        .await;
+    assert_eq!(resolve_mine.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        fs::read_to_string(repo_a.join("threads/t1/notes/scratch.md")).unwrap(),
+        "Local line\n"
+    );
+
+    // 3. POST /sync/abort clears MERGE_HEAD cleanly
+    let abort = app_a.post_form("/sync/abort", "csrf=test-csrf").await;
+    assert_eq!(abort.status(), StatusCode::SEE_OTHER);
+    assert!(!repo_a.join(".git/MERGE_HEAD").exists());
+
+    // 4. Swarm LocalEdit API contracts: dismiss, cancel, land, fidelity, discard, stream
+    let dismiss = app_a.post_json("/api/swarm/dismiss", "{}").await;
+    assert_eq!(dismiss.status(), StatusCode::OK);
+    let dismiss_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(dismiss).await).unwrap();
+    assert_eq!(dismiss_json["ok"], true);
+
+    let cancel = app_a.post_json("/api/swarm/s1/cancel", "{}").await;
+    assert_eq!(cancel.status(), StatusCode::BAD_REQUEST);
+    let cancel_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(cancel).await).unwrap();
+    assert!(cancel_json["error"].as_str().is_some());
+
+    let land = app_a.post_json("/api/swarm/s1/land/t1/c1", "{}").await;
+    assert_eq!(land.status(), StatusCode::CONFLICT);
+    let land_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(land).await).unwrap();
+    assert!(land_json["error"].as_str().is_some());
+
+    let fid_bad_effort = app_a
+        .post_json("/api/swarm/s1/fidelity/t1/c1", r#"{"effort":"extreme"}"#)
+        .await;
+    assert_eq!(fid_bad_effort.status(), StatusCode::BAD_REQUEST);
+    let fid_missing = app_a.post_json("/api/swarm/s1/fidelity/t1/c1", "{}").await;
+    assert_eq!(fid_missing.status(), StatusCode::BAD_REQUEST);
+
+    let discard = app_a.post_json("/api/swarm/s1/discard/t1/c1", "{}").await;
+    assert_eq!(discard.status(), StatusCode::BAD_REQUEST);
+    let discard_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(discard).await).unwrap();
+    assert!(discard_json["error"].as_str().is_some());
+
+    assert_eq!(
+        app_a.get_status("/api/swarm/s1/stream/t1/c1").await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app_a.get_status("/api/swarm/s1/stream/bad..slug/c1").await,
+        StatusCode::BAD_REQUEST
     );
 }

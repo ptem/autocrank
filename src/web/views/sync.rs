@@ -1,4 +1,4 @@
-use super::shell::{AccessMode, inline_wordmark_svg, page_shell};
+use super::shell::{PageChrome, inline_wordmark_svg, page_shell};
 use crate::markdown::escape_html;
 use crate::workspace::{ThreadData, Workspace};
 
@@ -12,16 +12,7 @@ pub struct SyncConflictView {
     pub theirs_text: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct SyncWebReport {
-    pub ok: bool,
-    pub headline: String,
-    pub committed_message: Option<String>,
-    pub auto_resolved: Vec<String>,
-    pub warnings: Vec<String>,
-    pub skipped_files: Vec<(String, String)>,
-    pub changelog: crate::sync::SyncChangelog,
-}
+pub use crate::web::state::SyncWebReport;
 
 fn render_inline_code(s: &str) -> String {
     let parts: Vec<&str> = s.split('`').collect();
@@ -1030,8 +1021,8 @@ git push -u origin main</pre>
     };
 
     let auto_script = if auto_check_needed {
-        let csrf_js = crate::web::json_for_script(&csrf_token);
-        let slug_js = crate::web::json_for_script(&active_slug);
+        let csrf_js = crate::web::state::json_for_script(&csrf_token);
+        let slug_js = crate::web::state::json_for_script(&active_slug);
         format!(
             r#"<script>
   (function () {{
@@ -1085,13 +1076,19 @@ git push -u origin main</pre>
     );
 
     if let Some((ws, active_thread)) = ws_ctx {
+        let sync_ind = if status.in_merge_conflict {
+            crate::sync::SyncNavIndicator::Conflict
+        } else if status.behind_count > 0 {
+            crate::sync::SyncNavIndicator::Behind(status.behind_count)
+        } else {
+            crate::sync::SyncNavIndicator::Clean
+        };
         return page_shell(
             ws,
             active_thread,
             "sync",
             "Sync",
-            AccessMode::LocalEdit,
-            csrf_token,
+            PageChrome::local_edit(csrf_token, sync_ind),
             &body_inner,
         );
     }

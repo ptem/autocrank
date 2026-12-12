@@ -2,7 +2,7 @@ use crate::drivers::{
     DriverConfig, DriverRole, InvokeOptions, infer_model_family,
     invoke_driver_with_options_streaming, is_driver_runnable, load_drivers,
 };
-use crate::merge::{StructuredFileKind, classify_structured_path};
+use crate::merge::{StructuredFileKind, classify_structured_path_in_repo};
 use crate::merkle::{
     CardKey, WorkspaceEvaluation, check_card_cookable, collect_upstream_cone,
     compute_card_statement_hash, compute_next_frontier_for, current_check_file_hashes,
@@ -3571,7 +3571,13 @@ pub async fn detect_unauthorized_evidence_tampering_for_card(
             findings.push(format!("Evidence file `{path1}` was deleted on branch"));
             continue;
         }
-        match classify_structured_path(rel) {
+        let kind =
+            if allowed_card.is_some_and(|(th, cid)| rel == format!(".evidence/{th}/{cid}.json")) {
+                Some(StructuredFileKind::CardEvidenceJson)
+            } else {
+                classify_structured_path_in_repo(ws_root, rel)
+            };
+        match kind {
             Some(StructuredFileKind::ExcerptReceiptJson) => {
                 let base_raw =
                     run_git_raw_stdout(ws_root, &["show", &format!("{merge_base}:{rel}")])
@@ -6130,6 +6136,9 @@ mod tests {
             serde_json::to_string_pretty(&ev_wiped).unwrap(),
         )
         .unwrap();
+        let ms_new = crate::manuscript::manuscript_receipt_path(root, "t1", "notes/paper.tex");
+        std::fs::create_dir_all(ms_new.parent().unwrap()).unwrap();
+        std::fs::write(&ms_new, "{\"rel_path\":\"notes/paper.tex\"}\n").unwrap();
         std::fs::write(
             root.join(".evidence/t1/manuscript-paper.json"),
             "{\"rel_path\":\"notes/paper.tex\"}\n",
@@ -6156,8 +6165,14 @@ mod tests {
             "expected sibling evidence finding, got: {findings:?}"
         );
         assert!(
-            findings.iter().any(|f| f.contains("manuscript")),
-            "expected manuscript receipt finding, got: {findings:?}"
+            findings
+                .iter()
+                .any(|f| f.contains(".evidence/_manuscripts/t1/")),
+            "expected new-namespace manuscript receipt finding, got: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.contains("manuscript-paper.json")),
+            "expected legacy manuscript receipt finding, got: {findings:?}"
         );
     }
 

@@ -12,9 +12,11 @@ use crate::referee::{
 use crate::runners::run_bound_check_with_lock;
 use crate::web::views;
 use crate::web::{
-    ActiveJobInfo, AppState, append_job_line, html_partial_vary, is_partial_request,
-    json_partial_vary, load_ws, register_job, require_default_thread, require_thread,
-    snapshot_active_referee_details, snapshot_active_referees, verify_mutation,
+    ActiveJobInfo, AppState, append_job_line, html_partial_vary, is_job_running,
+    is_partial_request, json_partial_vary, load_ws, load_ws_api, merge_conflict_api_response,
+    next_job_id, register_job, require_default_thread, require_thread,
+    snapshot_active_referee_details, snapshot_active_referees, try_claim_active_job,
+    verify_mutation,
 };
 use crate::workspace::{
     Workspace, create_card_with_seed, create_dead_end_card, create_thread, is_valid_slug,
@@ -27,13 +29,9 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
-use chrono::Utc;
 use serde::Deserialize;
 use std::fs;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static REF_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct ActiveRefGuard {
     state: Arc<AppState>,
@@ -108,6 +106,7 @@ pub async fn thread_workbench_handler(
         return Ok(json_partial_vary(panes));
     }
 
+    let chrome = state.page_chrome().await;
     let html = views::render_claim_workbench(
         &ws,
         td,
@@ -119,8 +118,7 @@ pub async fn thread_workbench_handler(
         None,
         None,
         None,
-        state.mode,
-        &state.csrf_token,
+        chrome,
     );
     Ok(html_partial_vary(html))
 }
@@ -165,14 +163,14 @@ pub async fn thread_graph_handler(
         }),
         _ => None,
     };
+    let chrome = state.page_chrome().await;
     let html = views::render_graph_page(
         &ws,
         td,
         &ws_eval,
         crate::graph::GraphScope::Thread(&thread),
         live,
-        state.mode,
-        &state.csrf_token,
+        chrome,
     );
     Ok(Html(html).into_response())
 }
@@ -216,14 +214,14 @@ pub async fn workspace_graph_handler(
         }),
         _ => None,
     };
+    let chrome = state.page_chrome().await;
     let html = views::render_graph_page(
         &ws,
         td,
         &ws_eval,
         crate::graph::GraphScope::Workspace,
         live,
-        state.mode,
-        &state.csrf_token,
+        chrome,
     );
     Ok(Html(html).into_response())
 }
@@ -235,7 +233,7 @@ pub async fn card_preview_drawer_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
@@ -252,7 +250,7 @@ pub async fn card_signoff_modal_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
@@ -278,7 +276,7 @@ pub async fn thread_signoff_modal_handler(
     if !is_valid_slug(&thread) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread slug").into_response());
     }
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
     let _td = require_thread(&ws, &thread)?;
     let ws_eval = evaluate_workspace(&ws);
     let html = views::render_signoff_modal_fragment(
@@ -294,7 +292,7 @@ pub async fn thread_signoff_modal_handler(
 pub async fn workspace_signoff_modal_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, Response> {
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
     let ws_eval = evaluate_workspace(&ws);
     let html = views::render_signoff_modal_fragment(
         &ws,
@@ -309,9 +307,14 @@ pub async fn workspace_signoff_modal_handler(
 pub async fn referee_status_handler(State(state): State<Arc<AppState>>) -> Response {
     let running = snapshot_active_referees(&state);
     let raw_details = snapshot_active_referee_details(&state);
-    let show_full = Workspace::load(&state.root)
-        .map(|ws| crate::settings::load_effective_settings(&ws).show_full_model_slugs)
-        .unwrap_or(false);
+    let show_full = if raw_details.is_empty() {
+        false
+    } else {
+        crate::settings::load_repo_settings(&state.root)
+            .show_full_model_slugs
+            .or_else(|| crate::settings::load_global_settings().show_full_model_slugs)
+            .unwrap_or(false)
+    };
     let details: std::collections::BTreeMap<String, serde_json::Value> = raw_details
         .into_iter()
         .map(|(k, info)| {
@@ -349,16 +352,16 @@ pub async fn workbench_handler(
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
-            return Err(Redirect::temporary("/sync").into_response());
+            return Err(Redirect::to("/sync").into_response());
         }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
     let ws_eval = evaluate_workspace(&ws);
     let drivers = load_drivers(&state.root).unwrap_or_default();
-    let active_job_id = q.job.clone().or_else(|| {
-        if state.mode.is_read_only() {
-            None
-        } else {
+    let active_job_id = if state.mode.is_read_only() {
+        None
+    } else {
+        q.job.clone().or_else(|| {
             let key = format!("{thread}/{claim}");
             state
                 .active_referees
@@ -366,8 +369,8 @@ pub async fn workbench_handler(
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&key)
                 .map(|j| j.job_id.clone())
-        }
-    });
+        })
+    };
     if is_partial_request(&headers) && active_job_id.is_none() {
         let panes = views::render_claim_panes(
             &ws,
@@ -383,6 +386,10 @@ pub async fn workbench_handler(
         );
         return Ok(json_partial_vary(panes));
     }
+    let active_job = active_job_id
+        .as_deref()
+        .map(|jid| (jid, is_job_running(&state, jid)));
+    let chrome = state.page_chrome().await;
     let html = views::render_claim_workbench(
         &ws,
         td,
@@ -393,9 +400,8 @@ pub async fn workbench_handler(
         q.inactive.is_some(),
         q.msg.as_deref(),
         q.err.as_deref(),
-        active_job_id.as_deref(),
-        state.mode,
-        &state.csrf_token,
+        active_job,
+        chrome,
     );
     Ok(html_partial_vary(html))
 }
@@ -407,11 +413,11 @@ pub async fn referee_prompt_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
-            return Err(Redirect::temporary("/sync").into_response());
+            return Err(merge_conflict_api_response());
         }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
@@ -435,11 +441,11 @@ pub async fn context_prompt_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return Err((StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response());
     }
-    let ws = load_ws(&state)?;
+    let ws = load_ws_api(&state)?;
     let td = require_thread(&ws, &thread)?;
     if !td.claims.contains_key(&claim) {
         if !state.mode.is_read_only() && crate::git::is_git_merge_in_progress(&state.root) {
-            return Err(Redirect::temporary("/sync").into_response());
+            return Err(merge_conflict_api_response());
         }
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
@@ -573,10 +579,10 @@ pub async fn fidelity_prompt_handler(
             prompt,
         )
             .into_response()),
-        Err((StatusCode::NOT_FOUND, _))
+        Err((StatusCode::NOT_FOUND | StatusCode::INTERNAL_SERVER_ERROR, _))
             if !is_ro && crate::git::is_git_merge_in_progress(&state.root) =>
         {
-            Err(Redirect::temporary("/sync").into_response())
+            Err(merge_conflict_api_response())
         }
         Err((code, msg)) => Err((code, msg).into_response()),
     }
@@ -595,14 +601,24 @@ pub async fn claim_diff_handler(
         return (StatusCode::NOT_FOUND, "Claim file not found").into_response();
     }
 
-    let git_out = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(&state.root)
-            .output()
+    let run_git = |args: Vec<String>| {
+        let root = state.root.clone();
+        async move {
+            tokio::process::Command::new("git")
+                .args(&args)
+                .current_dir(&root)
+                .kill_on_drop(true)
+                .output()
+                .await
+        }
     };
 
-    let in_git = git_out(&["rev-parse", "--is-inside-work-tree"]).is_ok_and(|o| o.status.success());
+    let in_git = run_git(vec![
+        "rev-parse".to_string(),
+        "--is-inside-work-tree".to_string(),
+    ])
+    .await
+    .is_ok_and(|o| o.status.success());
     if !in_git {
         return Html(
             r#"<div class="diff-meta">Not a git repository yet. Initialize git (<code>git init</code>) to inspect claim diffs here.</div>"#
@@ -611,7 +627,14 @@ pub async fn claim_diff_handler(
         .into_response();
     }
 
-    let (heading, raw_diff) = match git_out(&["diff", "HEAD", "--", &rel]) {
+    let (heading, raw_diff) = match run_git(vec![
+        "diff".to_string(),
+        "HEAD".to_string(),
+        "--".to_string(),
+        rel.clone(),
+    ])
+    .await
+    {
         Ok(o) if o.status.success() && !o.stdout.is_empty() => (
             format!(
                 "Uncommitted changes vs HEAD (<code>{}</code>)",
@@ -619,7 +642,15 @@ pub async fn claim_diff_handler(
             ),
             String::from_utf8_lossy(&o.stdout).to_string(),
         ),
-        _ => match git_out(&["diff", "HEAD~1", "HEAD", "--", &rel]) {
+        _ => match run_git(vec![
+            "diff".to_string(),
+            "HEAD~1".to_string(),
+            "HEAD".to_string(),
+            "--".to_string(),
+            rel.clone(),
+        ])
+        .await
+        {
             Ok(o) if o.status.success() && !o.stdout.is_empty() => (
                 format!(
                     "Last commit diff (<code>HEAD~1..HEAD</code> on <code>{}</code>)",
@@ -690,7 +721,20 @@ pub async fn lock_statement_handler(
     let _guard = state.evidence_lock.lock().await;
     let ws = load_ws(&state)?;
     let unlock = form.op.trim().eq_ignore_ascii_case("unlock");
-    match lock_card_statement(&ws, &thread, &claim, unlock) {
+    let thread_bg = thread.clone();
+    let claim_bg = claim.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        lock_card_statement(&ws, &thread_bg, &claim_bg, unlock)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        )
+            .into_response()
+    })?;
+    match res {
         Ok(Some(_)) => Ok(
             Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Statement%20locked")).into_response(),
         ),
@@ -995,8 +1039,7 @@ pub async fn run_referee_handler(
         return (StatusCode::BAD_REQUEST, "Missing referee driver").into_response();
     }
     let card_key = format!("{thread}/{claim}");
-    let seq = REF_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-    let new_job_id = format!("ref-{}-{seq}", Utc::now().timestamp_millis());
+    let new_job_id = next_job_id("ref");
     let model_override = form.model.trim();
     let model_raw = if !model_override.is_empty() {
         model_override.to_string()
@@ -1323,8 +1366,7 @@ pub async fn run_fidelity_handler(
     let effort_bg = EffortLevel::parse(&form.effort);
 
     let fid_key = format!("fidelity:{thread}/{claim}");
-    let seq = REF_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-    let new_job_id = format!("fid-{}-{seq}", Utc::now().timestamp_millis());
+    let new_job_id = next_job_id("fid");
     let existing_job = {
         let mut active = state
             .active_referees
@@ -1528,17 +1570,27 @@ pub async fn save_claim_handler(
         .join(&thread)
         .join("cards")
         .join(format!("{claim}.md"));
-    if let Ok(existing) = fs::read(&path) {
-        let cur_sha = sha256_bytes(&existing);
-        if cur_sha != form.expected_sha256 {
-            return (
-                StatusCode::CONFLICT,
-                "File changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering.",
-            )
-                .into_response();
-        }
+    if !path.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            "Claim file not found (it may have been deleted or renamed).",
+        )
+            .into_response();
     }
-    if let Err(e) = fs::write(&path, form.raw_text.replace("\r\n", "\n")) {
+    let existing = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let cur_sha = sha256_bytes(&existing);
+    if cur_sha != form.expected_sha256 {
+        return (
+            StatusCode::CONFLICT,
+            "File changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering.",
+        )
+            .into_response();
+    }
+    let normalized = form.raw_text.replace("\r\n", "\n");
+    if let Err(e) = crate::workspace::atomic_write_bytes(&path, normalized.as_bytes()) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Saved")).into_response()
@@ -1635,7 +1687,15 @@ pub async fn run_check_handler(
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
         return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
     }
-    let job_id = format!("check-{}", Utc::now().timestamp_millis());
+    let job_id = next_job_id("check");
+    let active_key = format!("check:{thread}/{claim}/{}", form.check_id);
+    let active_guard = match try_claim_active_job(&state, active_key, &job_id) {
+        Ok(g) => g,
+        Err(existing_job_id) => {
+            return Redirect::to(&format!("/t/{thread}/c/{claim}?job={existing_job_id}"))
+                .into_response();
+        }
+    };
     let job_guard = register_job(&state, job_id.clone());
     append_job_line(
         &state,
@@ -1652,6 +1712,7 @@ pub async fn run_check_handler(
     let claim_bg = claim.clone();
     let check_bg = form.check_id;
     tokio::spawn(async move {
+        let _active_guard = active_guard;
         let _job_guard = job_guard;
         let ws = match Workspace::load(&state_bg.root) {
             Ok(w) => w,
@@ -1664,6 +1725,11 @@ pub async fn run_check_handler(
                 return;
             }
         };
+        let is_dead_end = ws
+            .threads
+            .get(&thread_bg)
+            .and_then(|t| t.claims.get(&claim_bg))
+            .is_some_and(|c| c.frontmatter.kind == CardKind::DeadEnd);
         match run_bound_check_with_lock(
             &ws,
             &thread_bg,
@@ -1674,12 +1740,18 @@ pub async fn run_check_handler(
         .await
         {
             Ok(rec) => {
+                let status_lbl = if is_dead_end && rec.kind == CheckKind::Falsification {
+                    if !rec.passed { "CX WITNESS" } else { "NO CX" }
+                } else if rec.passed {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
                 append_job_line(
                     &state_bg,
                     &jid_bg,
                     format!(
-                        "[check] {} ({}) exit={} {}ms",
-                        if rec.passed { "PASS" } else { "FAIL" },
+                        "[check] {status_lbl} ({}) exit={} {}ms",
                         rec.kind.label(),
                         rec.exit_code,
                         rec.duration_ms
@@ -1805,8 +1877,21 @@ pub async fn verify_claim_handler(
         .waive_gap
         .as_deref()
         .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-    let out = crate::workspace::record_human_signoff(&ws, &thread, &claim, &form.note, waive_gap)
-        .map_err(|err| match err {
+    let thread_bg = thread.clone();
+    let claim_bg = claim.clone();
+    let note_bg = form.note;
+    let out = tokio::task::spawn_blocking(move || {
+        crate::workspace::record_human_signoff(&ws, &thread_bg, &claim_bg, &note_bg, waive_gap)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("task failed: {e}"),
+        )
+            .into_response()
+    })?
+    .map_err(|err| match err {
         crate::workspace::HumanSignoffError::NotFound(m) => {
             (StatusCode::NOT_FOUND, m).into_response()
         }

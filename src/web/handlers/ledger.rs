@@ -21,14 +21,8 @@ pub async fn ledger_handler(
 ) -> Result<Response, Response> {
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
-    Ok(Html(views::render_ledger_page(
-        &ws,
-        td,
-        q.msg.as_deref(),
-        state.mode,
-        &state.csrf_token,
-    ))
-    .into_response())
+    let chrome = state.page_chrome().await;
+    Ok(Html(views::render_ledger_page(&ws, td, q.msg.as_deref(), chrome)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -139,61 +133,18 @@ pub async fn delete_convention_handler(
     }
 
     let is_shared = form.scope.trim().eq_ignore_ascii_case("shared");
-    let is_reverting_override = !is_shared && ws.conventions.symbols.contains_key(key);
-
-    if !is_reverting_override {
-        let mut card_refs = 0usize;
-        if is_shared {
-            for otd in ws.threads.values() {
-                if otd.conventions.symbols.contains_key(key) {
-                    continue;
-                }
-                for oc in otd.claims.values() {
-                    if oc.frontmatter.conventions.iter().any(|k| k == key) {
-                        card_refs += 1;
-                    }
-                }
-            }
-        } else if let Some(td) = ws.threads.get(&thread) {
-            for oc in td.claims.values() {
-                if oc.frontmatter.conventions.iter().any(|k| k == key) {
-                    card_refs += 1;
-                }
-            }
-        }
-        let mut excerpt_refs = 0usize;
-        if is_shared {
-            for ex_map in ws.library.excerpts.values() {
-                for ex_doc in ex_map.values() {
-                    if ex_doc.frontmatter.conventions.iter().any(|k| k == key) {
-                        excerpt_refs += 1;
-                    }
-                }
-            }
-        }
-        if card_refs > 0 || excerpt_refs > 0 {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "Cannot delete convention `{key}`: still referenced by {card_refs} card(s) and {excerpt_refs} excerpt(s)"
-                ),
-            )
-                .into_response();
-        }
-    }
-
     let res = if is_shared {
         remove_shared_convention(&state.root, key)
     } else {
         remove_convention(&state.root, &thread, key)
     };
     match res {
-        Ok(()) if is_reverting_override => Redirect::to(&format!(
+        Ok(out) if out.reverted_override => Redirect::to(&format!(
             "/t/{thread}/ledger?msg=Reverted%20override%20to%20shared#shared-conv-{}",
             percent_encode_query(key)
         ))
         .into_response(),
-        Ok(()) => {
+        Ok(_) => {
             Redirect::to(&format!("/t/{thread}/ledger?msg=Removed%20convention")).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),

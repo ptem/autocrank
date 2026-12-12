@@ -1,5 +1,6 @@
 use super::shell::{
-    AccessMode, badge_class, card_kind_code, page_shell, render_live_chip, render_status_chip,
+    AccessMode, PageChrome, badge_class, card_kind_code, page_shell, render_live_chip,
+    render_status_chip,
 };
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::graph::{GraphScope, build_dag_layout};
@@ -1063,7 +1064,7 @@ pub fn render_source_preview_drawer(
 pub struct GraphLiveControls<'a> {
     pub drivers: &'a DriversFile,
     pub active_referees: &'a BTreeMap<String, String>,
-    pub active_details: &'a BTreeMap<String, crate::web::ActiveJobInfo>,
+    pub active_details: &'a BTreeMap<String, crate::web::state::ActiveJobInfo>,
     pub swarm_snapshot: Option<&'a crate::swarm::SwarmRunSnapshot>,
 }
 
@@ -1078,9 +1079,10 @@ pub fn render_graph_page(
     ws_eval: &WorkspaceEvaluation,
     scope: GraphScope<'_>,
     live: Option<GraphLiveControls<'_>>,
-    mode: AccessMode,
-    csrf_token: &str,
+    chrome: PageChrome<'_>,
 ) -> String {
+    let mode = chrome.mode;
+    let csrf_token = chrome.csrf_token;
     let layout = build_dag_layout(ws, ws_eval, scope);
     let slug_esc = escape_html(&active_thread.slug);
     let is_workspace = matches!(scope, GraphScope::Workspace);
@@ -1294,7 +1296,7 @@ pub fn render_graph_page(
             format!(
                 "{}?t={}",
                 n.href,
-                crate::web::percent_encode_query(&active_thread.slug)
+                crate::web::state::percent_encode_query(&active_thread.slug)
             )
         } else {
             n.href.clone()
@@ -5285,14 +5287,41 @@ pub fn render_graph_page(
     if (swarmRecheckBtn) {{
       swarmRecheckBtn.addEventListener("click", function () {{ loadSwarmPreflight(true); }});
     }}
+    function parseBoardJsonResponse(r) {{
+      return r.text().then(function (txt) {{
+        try {{
+          return {{ ok: r.ok, status: r.status, body: txt ? JSON.parse(txt) : null }};
+        }} catch (_) {{
+          var msg = (txt || "").trim();
+          if (r.status === 403 && /csrf/i.test(msg)) {{
+            msg = "Session expired after server restart. Reload the page and try again.";
+          }}
+          return {{ ok: r.ok, status: r.status, body: {{ error: msg || ("HTTP " + r.status) }} }};
+        }}
+      }});
+    }}
     if (swarmClearCdBtn) {{
       swarmClearCdBtn.addEventListener("click", function () {{
+        if (swarmErr) swarmErr.hidden = true;
         fetch("/api/swarm/cooldowns/clear", {{
           method: "POST",
           headers: {{ "X-Autocrank-Csrf": DATA.csrf }}
         }})
-          .then(function () {{ loadSwarmPreflight(true); }})
-          .catch(function () {{ loadSwarmPreflight(true); }});
+          .then(parseBoardJsonResponse)
+          .then(function (res) {{
+            if (!res.ok && swarmErr) {{
+              swarmErr.textContent = (res.body && res.body.error) || ("Failed to clear cooldowns (HTTP " + res.status + ").");
+              swarmErr.hidden = false;
+            }}
+            loadSwarmPreflight(true);
+          }})
+          .catch(function (err) {{
+            if (swarmErr) {{
+              swarmErr.textContent = "Failed to clear cooldowns: " + err;
+              swarmErr.hidden = false;
+            }}
+            loadSwarmPreflight(true);
+          }});
       }});
     }}
     if (swarmCommitWsBtn) {{
@@ -5304,9 +5333,7 @@ pub fn render_graph_page(
           method: "POST",
           headers: {{ "X-Autocrank-Csrf": DATA.csrf }}
         }})
-          .then(function (r) {{
-            return r.json().then(function (body) {{ return {{ ok: r.ok, body: body }}; }});
-          }})
+          .then(parseBoardJsonResponse)
           .then(function (res) {{
             swarmCommitWsBtn.disabled = false;
             if (!res.ok) {{
@@ -5500,6 +5527,28 @@ pub fn render_graph_page(
       b.textContent = busy ? "Landing…" : "Land branch";
     }});
   }}
+  function readSwarmJson(r) {{
+    return r.text().then(function (txt) {{
+      try {{
+        return {{ ok: r.ok, status: r.status, body: txt ? JSON.parse(txt) : null }};
+      }} catch (_) {{
+        var msg = (txt || "").trim();
+        if (r.status === 403 && /csrf/i.test(msg)) {{
+          msg = "Session expired after server restart. Reload the page and try again.";
+        }}
+        return {{ ok: r.ok, status: r.status, body: {{ error: msg || ("HTTP " + r.status) }} }};
+      }}
+    }});
+  }}
+  function reportSwarmDrawerError(msg) {{
+    if (swarmFidelityOut) {{
+      swarmFidelityOut.hidden = false;
+      swarmFidelityOut.textContent = "Error: " + (msg || "Request failed.");
+      return;
+    }}
+    var metaEl = document.getElementById("swarm-strip-meta");
+    if (metaEl) metaEl.textContent = "Error: " + (msg || "Request failed.");
+  }}
   function runSwarmLand() {{
     if (!swarmRun || !swarmSelectedKey) return;
     var cardObj = swarmRun.cards.find(function (c) {{ return c.key === swarmSelectedKey; }});
@@ -5507,12 +5556,7 @@ pub fn render_graph_page(
     setSwarmLandBusy(true);
     var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/land/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
     fetch(url, {{ method: "POST", headers: {{ "X-Autocrank-Csrf": DATA.csrf }} }})
-      .then(function (r) {{
-        return r.text().then(function (txt) {{
-          try {{ return {{ ok: r.ok, body: txt ? JSON.parse(txt) : null }}; }}
-          catch (_) {{ return {{ ok: r.ok, body: {{ error: (txt || "").trim() || ("HTTP " + r.status) }} }}; }}
-        }});
-      }})
+      .then(readSwarmJson)
       .then(function (res) {{
         setSwarmLandBusy(false);
         if (res.ok) {{
@@ -5520,12 +5564,14 @@ pub fn render_graph_page(
           saveRestoreState();
           if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
           window.location.reload();
-        }} else if (res.body && res.body.run) {{
-          renderSwarmState(res.body.run);
+        }} else {{
+          if (res.body && res.body.run) renderSwarmState(res.body.run);
+          reportSwarmDrawerError((res.body && res.body.error) || ("Land failed (HTTP " + res.status + ")."));
         }}
       }})
-      .catch(function () {{
+      .catch(function (err) {{
         setSwarmLandBusy(false);
+        reportSwarmDrawerError("Land failed: " + err);
       }});
   }}
   if (swarmLandBtn) swarmLandBtn.addEventListener("click", runSwarmLand);
@@ -5546,29 +5592,23 @@ pub fn render_graph_page(
         }},
         body: "{{}}"
       }})
-        .then(function (r) {{
-          return r.text().then(function (txt) {{
-            try {{ return {{ ok: r.ok, body: txt ? JSON.parse(txt) : null }}; }}
-            catch (_) {{ return {{ ok: r.ok, body: {{ error: (txt || "").trim() || ("HTTP " + r.status) }} }}; }}
-          }});
-        }})
+        .then(readSwarmJson)
         .then(function (res) {{
           if (res.ok && res.body) {{
             renderSwarmState(res.body);
-          }} else if (res.body && res.body.run) {{
-            renderSwarmState(res.body.run);
-            if (swarmFidelityOut && res.body.error) {{
-              swarmFidelityOut.hidden = false;
-              swarmFidelityOut.textContent = "Error: " + res.body.error;
-            }}
           }} else {{
-            swarmFidelityBtn.disabled = false;
-            swarmFidelityBtn.textContent = "Check fidelity";
+            if (res.body && res.body.run) renderSwarmState(res.body.run);
+            else {{
+              swarmFidelityBtn.disabled = false;
+              swarmFidelityBtn.textContent = "Check fidelity";
+            }}
+            reportSwarmDrawerError((res.body && res.body.error) || ("Fidelity check failed (HTTP " + res.status + ")."));
           }}
         }})
-        .catch(function () {{
+        .catch(function (err) {{
           swarmFidelityBtn.disabled = false;
           swarmFidelityBtn.textContent = "Check fidelity";
+          reportSwarmDrawerError("Fidelity check failed: " + err);
         }});
     }});
   }}
@@ -5584,12 +5624,19 @@ pub fn render_graph_page(
     setSwarmDiscardBusy(true);
     var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/discard/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
     fetch(url, {{ method: "POST", headers: {{ "X-Autocrank-Csrf": DATA.csrf }} }})
-      .then(function (r) {{ return r.ok ? r.json() : null; }})
-      .then(function (next) {{
+      .then(readSwarmJson)
+      .then(function (res) {{
         setSwarmDiscardBusy(false);
-        if (next) renderSwarmState(next);
+        if (res.ok && res.body) {{
+          renderSwarmState(res.body);
+        }} else {{
+          reportSwarmDrawerError((res.body && res.body.error) || ("Discard failed (HTTP " + res.status + ")."));
+        }}
       }})
-      .catch(function () {{ setSwarmDiscardBusy(false); }});
+      .catch(function (err) {{
+        setSwarmDiscardBusy(false);
+        reportSwarmDrawerError("Discard failed: " + err);
+      }});
   }}
   if (swarmDiscardBtn) swarmDiscardBtn.addEventListener("click", runSwarmDiscard);
   if (swarmRevDiscardBtn) swarmRevDiscardBtn.addEventListener("click", runSwarmDiscard);
@@ -5615,13 +5662,5 @@ pub fn render_graph_page(
     } else {
         format!("Crank Board — {}", active_thread.slug)
     };
-    page_shell(
-        ws,
-        active_thread,
-        "graph",
-        &title,
-        mode,
-        csrf_token,
-        &body_inner,
-    )
+    page_shell(ws, active_thread, "graph", &title, chrome, &body_inner)
 }

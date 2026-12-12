@@ -7,7 +7,7 @@ use crate::drivers::{
     format_duration_human, is_driver_runnable, load_drivers, probe_claude_cli_auth,
 };
 use crate::library::parse_source_ref;
-use crate::merge::{StructuredFileKind, classify_structured_path};
+use crate::merge::{StructuredFileKind, classify_structured_path_in_repo};
 use crate::merkle::{
     check_card_cookable, compute_card_ancestors, compute_card_statement_hash,
     compute_open_upstream_deps, evaluate_workspace, parse_card_ref,
@@ -3215,7 +3215,7 @@ pub async fn land_branch_into_workspace_with_options(
 
         let mut structured_candidates: BTreeSet<String> = unmerged.iter().cloned().collect();
         for rel in &both_changed {
-            if classify_structured_path(rel).is_some() {
+            if classify_structured_path_in_repo(ws_root, rel).is_some() {
                 structured_candidates.insert(rel.clone());
             }
         }
@@ -3224,12 +3224,12 @@ pub async fn land_branch_into_workspace_with_options(
         let mut deferred_evidence = Vec::new();
         let mut non_structured = Vec::new();
         for rel in &unmerged {
-            if classify_structured_path(rel).is_none() {
+            if classify_structured_path_in_repo(ws_root, rel).is_none() {
                 non_structured.push(rel.clone());
             }
         }
         for rel in &structured_candidates {
-            let Some(kind) = classify_structured_path(rel) else {
+            let Some(kind) = classify_structured_path_in_repo(ws_root, rel) else {
                 continue;
             };
             match kind {
@@ -5119,7 +5119,7 @@ EOF
             summary: format!("Checked by {reviewer}"),
             verified_at: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
         };
-        let ev_path = root.join(".evidence/t1/manuscript-paper.json");
+        let ev_path = crate::manuscript::manuscript_receipt_path(root, "t1", "notes/paper.tex");
         fs::create_dir_all(ev_path.parent().unwrap()).unwrap();
         fs::write(
             &ev_path,
@@ -5173,7 +5173,7 @@ EOF
             .unwrap();
         match res {
             LandResult::Landed(msg) => assert!(
-                msg.contains("manuscript-paper.json"),
+                msg.contains(".evidence/_manuscripts/t1/notes-paper-tex-"),
                 "expected manuscript receipt auto-merge note, got: {msg}"
             ),
             LandResult::Conflict(r) => panic!("expected clean manuscript merge, got conflict: {r}"),
