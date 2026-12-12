@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::lean::STANDARD_LEAN_AXIOMS;
@@ -310,24 +310,34 @@ pub struct AuditReport {
     pub checks_summary: AuditChecksSummary,
 }
 
-fn sanitize_audit_text(ws_root: &Path, raw: &str) -> String {
-    let root_str = ws_root.display().to_string();
-    let with_slash = if root_str.ends_with('/') {
-        root_str.clone()
-    } else {
-        format!("{root_str}/")
-    };
-    let mut out = raw.replace(&with_slash, "").replace(&root_str, ".");
-    if let Ok(canon) = ws_root.canonicalize() {
-        let canon_str = canon.display().to_string();
-        if canon_str != root_str {
-            let canon_slash = if canon_str.ends_with('/') {
-                canon_str.clone()
-            } else {
-                format!("{canon_str}/")
-            };
-            out = out.replace(&canon_slash, "").replace(&canon_str, ".");
+fn sanitize_audit_text(ws: &Workspace, raw: &str) -> String {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_root = |p: &Path| {
+        let s = p.display().to_string();
+        let trimmed = s.trim_end_matches('/');
+        if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
+            candidates.push(trimmed.to_string());
         }
+    };
+    push_root(&ws.root);
+    if let Some(alias) = &ws.root_alias {
+        push_root(alias);
+    }
+    // On macOS, `/var`, `/tmp`, and `/etc` symlink under `/private/...`, so subprocesses may
+    // emit the unprefixed spelling even when `ws.root` was opened via its canonical path.
+    let root_str = ws.root.display().to_string();
+    if let Some(rest) = root_str.strip_prefix("/private/") {
+        let unprefixed = PathBuf::from(format!("/{rest}"));
+        if unprefixed.canonicalize().ok().as_deref() == Some(ws.root.as_path()) {
+            push_root(&unprefixed);
+        }
+    }
+    // Redact longest paths first so `/private/var/x` is stripped before `/var/x`.
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    let mut out = raw.to_string();
+    for root_prefix in &candidates {
+        let with_slash = format!("{root_prefix}/");
+        out = out.replace(&with_slash, "").replace(root_prefix, ".");
     }
     out
 }
@@ -1016,20 +1026,20 @@ fn collect_integrity_and_parse_errors(
         if in_scope {
             integrity_set.insert(format!(
                 "Unresolved Git conflict markers in `{}`",
-                sanitize_audit_text(&ws.root, &conflict_path)
+                sanitize_audit_text(ws, &conflict_path)
             ));
         }
     }
 
     for err in ws.parse_errors.iter().chain(ws.library.parse_errors.iter()) {
-        let clean = sanitize_audit_text(&ws.root, err);
+        let clean = sanitize_audit_text(ws, err);
         parse_err_set.insert(clean.clone());
         integrity_set.insert(format!("Parse error: {clean}"));
     }
     for t_slug in cone_threads {
         if let Some(td) = ws.threads.get(t_slug) {
             for err in &td.parse_errors {
-                let clean = sanitize_audit_text(&ws.root, err);
+                let clean = sanitize_audit_text(ws, err);
                 parse_err_set.insert(clean.clone());
                 integrity_set.insert(format!("Parse error (`{t_slug}`): {clean}"));
             }
@@ -1110,7 +1120,7 @@ fn collect_integrity_and_parse_errors(
                     });
                     !in_scope_origin_claim && !direct_inactive_origin
                 })
-                .map(|t| sanitize_audit_text(&ws.root, &t.message))
+                .map(|t| sanitize_audit_text(ws, &t.message))
                 .collect();
             if !blocking_msgs.is_empty() {
                 integrity_set.insert(format!(
@@ -1123,14 +1133,14 @@ fn collect_integrity_and_parse_errors(
                 integrity_set.insert(format!(
                     "{} `{key}` diagnostic: {}",
                     doc.frontmatter.kind.label(),
-                    sanitize_audit_text(&ws.root, diag)
+                    sanitize_audit_text(ws, diag)
                 ));
             }
         } else {
             for diag in &st.diagnostics {
                 integrity_set.insert(format!(
                     "Claim `{key}` diagnostic: {}",
-                    sanitize_audit_text(&ws.root, diag)
+                    sanitize_audit_text(ws, diag)
                 ));
             }
         }
@@ -1156,7 +1166,7 @@ fn collect_integrity_and_parse_errors(
             integrity_set.insert(format!(
                 "Upstream {} `{key}` diagnostic: {}",
                 doc.frontmatter.kind.label(),
-                sanitize_audit_text(&ws.root, diag)
+                sanitize_audit_text(ws, diag)
             ));
         }
         if st.check_modified_since_referee {
@@ -1275,7 +1285,7 @@ fn collect_claim_audit_summaries(
                         }
                     }
                 }
-                let sanitized = sanitize_audit_text(&ws.root, &raw_excerpt);
+                let sanitized = sanitize_audit_text(ws, &raw_excerpt);
                 let single_line = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
                 let excerpt = if single_line.is_empty() {
                     "(no output)".to_string()
@@ -1332,7 +1342,7 @@ fn collect_claim_audit_summaries(
                     title: doc.frontmatter.title.clone(),
                     state: st.label.clone(),
                     reason,
-                    detail: sanitize_audit_text(&ws.root, &detail),
+                    detail: sanitize_audit_text(ws, &detail),
                 });
             }
             ClaimTier::PassedWithCaveats => {
@@ -2540,6 +2550,29 @@ mod tests {
         let md = render_audit_markdown(&report);
         assert!(md.contains("Recorded check failures / counterexamples (1)"));
         assert!(!md.contains("\n## Injected Heading"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitize_audit_text_redacts_symlinked_and_canonical_workspace_roots() {
+        let tmp = tempdir().unwrap();
+        let real_ws = tmp.path().join("real-workspace");
+        init_workspace(&real_ws, "sym-audit", "t1", VerificationMode::Informal).unwrap();
+        let sym_ws = tmp.path().join("sym");
+        std::os::unix::fs::symlink(&real_ws, &sym_ws).unwrap();
+
+        let ws = Workspace::load(&sym_ws).unwrap();
+        assert_eq!(ws.root, real_ws.canonicalize().unwrap());
+        assert_eq!(ws.root_alias.as_deref(), Some(sym_ws.as_path()));
+
+        let raw = format!(
+            "alias={}/threads/t1/a.py real={}/threads/t1/b.py bare={}",
+            sym_ws.display(),
+            ws.root.display(),
+            sym_ws.display()
+        );
+        let cleaned = sanitize_audit_text(&ws, &raw);
+        assert_eq!(cleaned, "alias=threads/t1/a.py real=threads/t1/b.py bare=.");
     }
 
     #[test]

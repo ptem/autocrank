@@ -86,6 +86,10 @@ impl<'a> ResolvedSource<'a> {
 #[derive(Debug, Clone)]
 pub struct Workspace {
     pub root: PathBuf,
+    /// Uncanonicalized absolute workspace path as opened when different from `root`
+    /// (for example under a symlinked parent such as macOS `/var/folders -> /private/var/folders`),
+    /// so audit text redaction strips both spellings.
+    pub root_alias: Option<PathBuf>,
     pub config: ProjectConfig,
     /// Optional workspace-wide shared conventions from `<root>/conventions.toml`.
     pub conventions: ConventionsFile,
@@ -266,10 +270,15 @@ impl Workspace {
         }
     }
 
-    pub fn load(root: &Path) -> Result<Self> {
-        let root = root
+    pub fn load(raw_root: &Path) -> Result<Self> {
+        let root = raw_root
             .canonicalize()
-            .with_context(|| format!("canonicalize workspace {}", root.display()))?;
+            .with_context(|| format!("canonicalize workspace {}", raw_root.display()))?;
+        let root_alias = if raw_root.is_absolute() && raw_root != root {
+            Some(raw_root.to_path_buf())
+        } else {
+            None
+        };
         let proj_path = root.join("project.toml");
         let proj_str = fs::read_to_string(&proj_path)
             .with_context(|| format!("read {}", proj_path.display()))?;
@@ -309,6 +318,7 @@ impl Workspace {
 
         Ok(Self {
             root,
+            root_alias,
             config,
             conventions,
             threads,
