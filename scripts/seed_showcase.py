@@ -17,15 +17,89 @@ thread), two real multi-page readable PDFs with 7 excerpts, two-tier conventions
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 from typing import Any
+
+_AGENT_CLI_NAMES = frozenset({"claude", "codex", "agy", "gemini"})
+_STRIPPED_ENV_KEYS = (
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "CLAUDECODE",
+    "CODEX_CI",
+    "AGY_ACCOUNT",
+)
+_HARNESS_BY_DRIVER: dict[str, str] = {
+    "claude-code": "cli:claude",
+    "codex-cli": "cli:codex",
+    "agy-cli": "cli:agy",
+}
+_HERMETIC_ENV_CACHE: dict[str, str] | None = None
+
+
+def _hermetic_env() -> dict[str, str]:
+    """Build a deterministic subprocess environment free of host git config, AI CLIs, and API keys."""
+    global _HERMETIC_ENV_CACHE
+    if _HERMETIC_ENV_CACHE is not None:
+        return dict(_HERMETIC_ENV_CACHE)
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="autocrank-seed-env-"))
+    atexit.register(shutil.rmtree, tmp_root, True)
+    home_dir = tmp_root / "home"
+    xdg_dir = tmp_root / "xdg"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    xdg_dir.mkdir(parents=True, exist_ok=True)
+
+    env = dict(os.environ)
+    for k in _STRIPPED_ENV_KEYS:
+        env.pop(k, None)
+    env["HOME"] = str(home_dir)
+    env["XDG_CONFIG_HOME"] = str(xdg_dir)
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+
+    raw_path = env.get("PATH", "")
+    clean_entries: list[str] = []
+    shadow_idx = 0
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        p = Path(entry)
+        try:
+            has_agent_cli = p.is_dir() and any((p / cli).exists() for cli in _AGENT_CLI_NAMES)
+        except OSError:
+            continue
+        if not has_agent_cli:
+            clean_entries.append(entry)
+            continue
+        shadow_dir = tmp_root / f"bin-{shadow_idx}"
+        shadow_idx += 1
+        shadow_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            for child in p.iterdir():
+                if child.name in _AGENT_CLI_NAMES:
+                    continue
+                try:
+                    os.symlink(child, shadow_dir / child.name)
+                except OSError:
+                    pass
+        except OSError:
+            continue
+        clean_entries.append(str(shadow_dir))
+
+    env["PATH"] = os.pathsep.join(clean_entries)
+    _HERMETIC_ENV_CACHE = env
+    return dict(env)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -221,6 +295,7 @@ def _run(cmd: list[str], cwd: Path | None = None, input_text: str | None = None)
         cmd,
         cwd=str(cwd) if cwd else None,
         input=input_text,
+        env=_hermetic_env(),
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -232,6 +307,44 @@ def _run(cmd: list[str], cwd: Path | None = None, input_text: str | None = None)
             f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         )
     return res.stdout
+
+
+def _git_commit(repo: Path, message: str) -> None:
+    _run([
+        "git",
+        "-c", "commit.gpgsign=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-C", str(repo),
+        "commit", "-q", "-m", message,
+    ])
+
+
+def _make_human_signoff(claim_hash: str, note: str, signed_at: str) -> dict[str, Any]:
+    return {
+        "claim_hash": claim_hash,
+        "note": note,
+        "signed_at": signed_at,
+        "had_override_warnings": [],
+    }
+
+
+def _write_human_signoff(
+    ws: Path,
+    thread: str,
+    card: str,
+    note: str,
+    *,
+    signed_at: str | None = None,
+) -> None:
+    ev_path = ws / ".evidence" / thread / f"{card}.json"
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    ref = ev["referee"]
+    ev["human_signoff"] = _make_human_signoff(
+        ref["claim_hash"],
+        note,
+        signed_at or ref["recorded_at"],
+    )
+    ev_path.write_text(json.dumps(ev, indent=2) + "\n", encoding="utf-8")
 
 
 def _write_excerpt_verified(ws: Path, source_id: str, slug: str, verified_at: str) -> None:
@@ -399,12 +512,19 @@ def _build_draft_note_pdf(path: Path) -> None:
     )
 
 
-def seed_showcase(target: Path, ac_bin: Path) -> None:
+def seed_showcase(target: Path, ac_bin: Path, *, require_lean: bool = False) -> None:
     """Seed the rich 3-thread `spectral-expansion` showcase workspace."""
     if target.exists():
         shutil.rmtree(target)
 
-    _run([str(ac_bin), "init", "--name", "spectral-expansion", "--thread", "spectral-gap", "--mode", "hybrid", str(target)])
+    _run([
+        str(ac_bin), "init",
+        "--name", "spectral-expansion",
+        "--thread", "spectral-gap",
+        "--mode", "hybrid",
+        "--nix", "--tools", "python,lean4",
+        str(target),
+    ])
     sg_toml = target / "threads" / "spectral-gap" / "thread.toml"
     sg_toml.write_text(
         sg_toml.read_text(encoding="utf-8").replace(
@@ -1403,7 +1523,15 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
     )
 
     # Helper to stamp Lean check receipt with exact hash + axioms
-    def stamp_lean_receipt(thread: str, card: str, check_id: str, lean_rel: str, sig: str, ran_at: str) -> None:
+    def stamp_lean_receipt(
+        thread: str,
+        card: str,
+        check_id: str,
+        lean_rel: str,
+        sig: str,
+        axioms: list[str],
+        ran_at: str,
+    ) -> None:
         ev_path = target / ".evidence" / thread / f"{card}.json"
         ev = json.loads(ev_path.read_text(encoding="utf-8"))
         # Grab claim_hash from an existing check or referee receipt on the same card
@@ -1415,6 +1543,11 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
             claim_hash = ev["referee"]["claim_hash"]
         assert claim_hash, f"missing claim_hash on {thread}/{card}"
         lean_bytes = (target / "threads" / thread / lean_rel).read_bytes()
+        decl_name = sig.split(" :", 1)[0].strip()
+        if axioms:
+            axiom_line = f"'{decl_name}' depends on axioms: [{', '.join(axioms)}]"
+        else:
+            axiom_line = f"'{decl_name}' does not depend on any axioms"
         ev.setdefault("checks", {})[check_id] = {
             "check_id": check_id,
             "kind": "formal_proof",
@@ -1422,11 +1555,11 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
             "file_hash": sha256_bytes(lean_bytes),
             "passed": True,
             "exit_code": 0,
-            "duration_ms": 342,
+            "duration_ms": 110,
             "ran_at": ran_at,
-            "stdout_tail": f"Verified {sig} (0 sorry, 0 custom axioms).",
+            "stdout_tail": f"{sig}\n{axiom_line}",
             "stderr_tail": "",
-            "lean_axioms": ["propext", "Quot.sound"],
+            "lean_axioms": axioms,
             "lean_signature": sig,
         }
         ev_path.write_text(json.dumps(ev, indent=2) + "\n", encoding="utf-8")
@@ -1487,12 +1620,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         ev["referee_history"] = hist_entries
 
         if human_signoff_note is not None:
-            ev["human_signoff"] = {
-                "claim_hash": ch,
-                "note": human_signoff_note,
-                "signed_at": governing["recorded_at"],
-                "had_override_warnings": [],
-            }
+            ev["human_signoff"] = _make_human_signoff(ch, human_signoff_note, governing["recorded_at"])
         if statement_history_extra:
             sh = ev.get("statement_history", [])
             sh.extend(statement_history_extra)
@@ -1514,16 +1642,26 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
 
     # Run Lean 4 formal checks via real `autocrank run-check` when `lean` is on PATH;
     # fall back to deterministic receipts only on minimal hosts without Lean installed.
-    if shutil.which("lean"):
+    lean_bin = shutil.which("lean", path=_hermetic_env().get("PATH"))
+    if lean_bin:
         _run([str(ac_bin), "--root", str(target), "run-check", "spectral-gap", "cheeger-inequality", "--check", "cheeger-lean"])
         _run([str(ac_bin), "--root", str(target), "run-check", "spectral-gap", "quasirandom-multiplicity", "--check", "frobenius-lean"])
     else:
+        if require_lean:
+            raise RuntimeError(
+                "`lean` not found on PATH (run inside `nix develop .#qa` or pass --allow-mock-lean)"
+            )
+        print(
+            "warning: `lean` not found on PATH; stamping synthetic Lean 4 receipts for showcase fixture",
+            file=sys.stderr,
+        )
         stamp_lean_receipt(
             "spectral-gap",
             "cheeger-inequality",
             "cheeger-lean",
             "checks/CheegerBound.lean",
-            "SpectralGap.cheeger_lower_bound",
+            "SpectralGap.cheeger_lower_bound : ∀ (d h lam1 : Nat), 0 < d → d * (h * h) ≤ 2 * d * lam1 → h * h / 2 ≤ lam1",
+            ["propext", "Quot.sound"],
             "2026-04-09T14:10:00Z",
         )
         stamp_lean_receipt(
@@ -1531,14 +1669,15 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
             "quasirandom-multiplicity",
             "frobenius-lean",
             "checks/FrobeniusBound.lean",
-            "SpectralGap.frobenius_multiplicity_trace",
+            "SpectralGap.frobenius_multiplicity_trace : ∀ (p mult term trace_excess : Nat), (p - 1) / 2 ≤ mult → mult * term ≤ trace_excess → (p - 1) / 2 * term ≤ trace_excess",
+            [],
             "2026-04-09T14:22:00Z",
         )
 
     # Record referee passes + locks on Commit 1 baseline
     _run([
         str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "cheeger-inequality",
-        "--verdict", "PASS", "--reviewer", "claude-cli",
+        "--verdict", "PASS", "--reviewer", "driver:claude-code",
         "--notes", "Verified upper cut test function, discrete coarea step, and Cauchy-Schwarz inequality.",
     ])
     enrich_referee(
@@ -1547,8 +1686,8 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         passes=[
             {
                 "verdict": "PASS",
-                "reviewer": "claude-cli",
-                "driver": "claude-cli",
+                "reviewer": "driver:claude-code",
+                "driver": "claude-code",
                 "model": "claude-opus-4-6",
                 "model_family": "anthropic",
                 "effort": "high",
@@ -1557,7 +1696,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
             },
             {
                 "verdict": "PASS",
-                "reviewer": "codex-cli",
+                "reviewer": "driver:codex-cli",
                 "driver": "codex-cli",
                 "model": "gpt-5.4",
                 "model_family": "openai",
@@ -1573,7 +1712,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
     # flattening-lemma: cross-family 2-pass PASS + audited_excerpt + fidelity EQUIVALENT
     _run([
         str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "flattening-lemma",
-        "--verdict", "PASS", "--reviewer", "claude-cli",
+        "--verdict", "PASS", "--reviewer", "driver:claude-code",
         "--notes", "Verified BSG reduction and Helfgott triple-product contradiction against non-concentration.",
     ])
     fl_md = (sg_cards / "flattening-lemma.md").read_text(encoding="utf-8")
@@ -1588,8 +1727,8 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         passes=[
             {
                 "verdict": "PASS",
-                "reviewer": "claude-cli",
-                "driver": "claude-cli",
+                "reviewer": "driver:claude-code",
+                "driver": "claude-code",
                 "model": "claude-opus-4-6",
                 "model_family": "anthropic",
                 "effort": "high",
@@ -1598,7 +1737,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
             },
             {
                 "verdict": "PASS",
-                "reviewer": "codex-cli",
+                "reviewer": "driver:codex-cli",
                 "driver": "codex-cli",
                 "model": "gpt-5.4",
                 "model_family": "openai",
@@ -1611,8 +1750,8 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
             {
                 "claim_hash": "9c21ab0483f10a44",
                 "verdict": "GAP",
-                "reviewer": "claude-cli",
-                "driver": "claude-cli",
+                "reviewer": "driver:claude-code",
+                "driver": "claude-code",
                 "model": "claude-opus-4-6",
                 "model_family": "anthropic",
                 "effort": "high",
@@ -1635,7 +1774,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
     # quasirandom-multiplicity: PASS + lock in Commit 1, then edited in Commit 2 so it becomes STALE (edited)!
     _run([
         str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "quasirandom-multiplicity",
-        "--verdict", "PASS", "--reviewer", "claude-cli",
+        "--verdict", "PASS", "--reviewer", "driver:claude-code",
         "--notes", "Verified right-regular commutativity, Frobenius lower bound (p-1)/2, and trace drop step.",
     ])
     enrich_referee(
@@ -1644,8 +1783,8 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         passes=[
             {
                 "verdict": "PASS",
-                "reviewer": "claude-cli",
-                "driver": "claude-cli",
+                "reviewer": "driver:claude-code",
+                "driver": "claude-code",
                 "model": "claude-opus-4-6",
                 "model_family": "anthropic",
                 "effort": "high",
@@ -1659,7 +1798,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
     # small-prime-constant: ABSTAIN verdict
     _run([
         str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "small-prime-constant",
-        "--verdict", "ABSTAIN", "--reviewer", "claude-cli",
+        "--verdict", "ABSTAIN", "--reviewer", "driver:claude-code",
         "--notes", (
             "Abstain reason: Cannot certify the explicit constant 1/12 for p = 5, 7 because "
             "draft-note-2025#prop-3 is flagged suspect and omits the order-5 generator relation.\n\n"
@@ -1672,8 +1811,8 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         passes=[
             {
                 "verdict": "ABSTAIN",
-                "reviewer": "claude-cli",
-                "driver": "claude-cli",
+                "reviewer": "driver:claude-code",
+                "driver": "claude-code",
                 "model": "claude-opus-4-6",
                 "model_family": "anthropic",
                 "effort": "high",
@@ -1690,7 +1829,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
     # character-sums referees
     _run([
         str(ac_bin), "--root", str(target), "referee", "record", "character-sums", "weil-kloosterman-bound",
-        "--verdict", "PASS", "--reviewer", "claude-cli",
+        "--verdict", "PASS", "--reviewer", "driver:claude-code",
         "--notes", "Verified Weil bound citation and exact numerical checks across p <= 13.",
     ])
     enrich_referee(
@@ -1699,8 +1838,8 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         passes=[
             {
                 "verdict": "PASS",
-                "reviewer": "claude-cli",
-                "driver": "claude-cli",
+                "reviewer": "driver:claude-code",
+                "driver": "claude-code",
                 "model": "claude-opus-4-6",
                 "model_family": "anthropic",
                 "effort": "high",
@@ -1714,7 +1853,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
 
     _run([
         str(ac_bin), "--root", str(target), "referee", "record", "character-sums", "kloosterman-cancellation",
-        "--verdict", "PASS", "--reviewer", "claude-cli",
+        "--verdict", "PASS", "--reviewer", "driver:claude-code",
         "--notes", "Verified Bruhat cell decomposition and reduction to normalized Kloosterman sums.",
     ])
     enrich_referee(
@@ -1723,8 +1862,8 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         passes=[
             {
                 "verdict": "PASS",
-                "reviewer": "claude-cli",
-                "driver": "claude-cli",
+                "reviewer": "driver:claude-code",
+                "driver": "claude-code",
                 "model": "claude-opus-4-6",
                 "model_family": "anthropic",
                 "effort": "high",
@@ -1733,7 +1872,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
             },
             {
                 "verdict": "PASS",
-                "reviewer": "codex-cli",
+                "reviewer": "driver:codex-cli",
                 "driver": "codex-cli",
                 "model": "gpt-5.4",
                 "model_family": "openai",
@@ -1747,7 +1886,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
     # random-walks referee
     _run([
         str(ac_bin), "--root", str(target), "referee", "record", "random-walks", "l2-to-l1-reduction",
-        "--verdict", "PASS", "--reviewer", "claude-cli",
+        "--verdict", "PASS", "--reviewer", "driver:claude-code",
         "--notes", "Elementary Cauchy-Schwarz inequality verified cleanly.",
     ])
     enrich_referee(
@@ -1756,8 +1895,8 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         passes=[
             {
                 "verdict": "PASS",
-                "reviewer": "claude-cli",
-                "driver": "claude-cli",
+                "reviewer": "driver:claude-code",
+                "driver": "claude-code",
                 "model": "claude-opus-4-6",
                 "model_family": "anthropic",
                 "effort": "medium",
@@ -1877,23 +2016,23 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         encoding="utf-8",
     )
 
-    # Realistic 14-run local ledger for /stats (spanning cook, fix, referee, fidelity, manuscript_verify)
+    # Realistic 14-run local ledger for /stats (spanning develop, fix, referee, fidelity_check)
     ledger_dir = target / ".ledger" / "runs"
     ledger_dir.mkdir(parents=True, exist_ok=True)
     demo_runs = [
-        ("2026-04-08T17-10-00Z-cook-cheeger", "2026-04-08T17:10:00Z", "cook", "develop", "spectral-gap", "cheeger-inequality", "claude-cli", "claude-sonnet-4-6", "high", 42100, "ok", [], 8400, 19200, 148000, 4120),
-        ("2026-04-08T18-05-00Z-cook-flattening", "2026-04-08T18:05:00Z", "cook", "develop", "spectral-gap", "flattening-lemma", "claude-cli", "claude-sonnet-4-6", "high", 58400, "ok", [], 10200, 26400, 224000, 5680),
-        ("2026-04-08T19-12-00Z-cook-frobenius", "2026-04-08T19:12:00Z", "cook", "develop", "spectral-gap", "quasirandom-multiplicity", "claude-cli", "claude-sonnet-4-6", "high", 51300, "ok", [], 9100, 21800, 196000, 4890),
-        ("2026-04-09T13-30-00Z-referee-l2l1", "2026-04-09T13:30:00Z", "referee", "referee", "random-walks", "l2-to-l1-reduction", "claude-cli", "claude-opus-4-6", "medium", 14800, "PASS", ["no-cache"], 14200, 0, 0, 920),
-        ("2026-04-09T13-45-00Z-referee-weil", "2026-04-09T13:45:00Z", "referee", "referee", "character-sums", "weil-kloosterman-bound", "claude-cli", "claude-opus-4-6", "high", 21600, "PASS", ["no-cache"], 23400, 0, 0, 1180),
-        ("2026-04-09T14-02-00Z-referee-kloos-1", "2026-04-09T14:02:00Z", "referee", "referee", "character-sums", "kloosterman-cancellation", "claude-cli", "claude-opus-4-6", "high", 24900, "PASS", ["no-cache"], 26100, 0, 0, 1340),
+        ("2026-04-08T17-10-00Z-develop-cheeger", "2026-04-08T17:10:00Z", "develop", "dev", "spectral-gap", "cheeger-inequality", "claude-code", "claude-sonnet-4-6", "high", 42100, "ok", [], 8400, 19200, 148000, 4120),
+        ("2026-04-08T18-05-00Z-develop-flattening", "2026-04-08T18:05:00Z", "develop", "dev", "spectral-gap", "flattening-lemma", "claude-code", "claude-sonnet-4-6", "high", 58400, "ok", [], 10200, 26400, 224000, 5680),
+        ("2026-04-08T19-12-00Z-develop-frobenius", "2026-04-08T19:12:00Z", "develop", "dev", "spectral-gap", "quasirandom-multiplicity", "claude-code", "claude-sonnet-4-6", "high", 51300, "ok", [], 9100, 21800, 196000, 4890),
+        ("2026-04-09T13-30-00Z-referee-l2l1", "2026-04-09T13:30:00Z", "referee", "referee", "random-walks", "l2-to-l1-reduction", "claude-code", "claude-opus-4-6", "medium", 14800, "PASS", ["no-cache"], 14200, 0, 0, 920),
+        ("2026-04-09T13-45-00Z-referee-weil", "2026-04-09T13:45:00Z", "referee", "referee", "character-sums", "weil-kloosterman-bound", "claude-code", "claude-opus-4-6", "high", 21600, "PASS", ["no-cache"], 23400, 0, 0, 1180),
+        ("2026-04-09T14-02-00Z-referee-kloos-1", "2026-04-09T14:02:00Z", "referee", "referee", "character-sums", "kloosterman-cancellation", "claude-code", "claude-opus-4-6", "high", 24900, "PASS", ["no-cache"], 26100, 0, 0, 1340),
         ("2026-04-09T14-09-00Z-referee-kloos-2", "2026-04-09T14:09:00Z", "referee", "referee", "character-sums", "kloosterman-cancellation", "codex-cli", "gpt-5.4", "high", 31200, "PASS", ["no-cache"], 28400, 0, 0, 1620),
-        ("2026-04-09T14-12-00Z-referee-cheeger-1", "2026-04-09T14:12:00Z", "referee", "referee", "spectral-gap", "cheeger-inequality", "claude-cli", "claude-opus-4-6", "high", 19400, "PASS", ["no-cache"], 22800, 0, 0, 1140),
+        ("2026-04-09T14-12-00Z-referee-cheeger-1", "2026-04-09T14:12:00Z", "referee", "referee", "spectral-gap", "cheeger-inequality", "claude-code", "claude-opus-4-6", "high", 19400, "PASS", ["no-cache"], 22800, 0, 0, 1140),
         ("2026-04-09T14-18-00Z-referee-cheeger-2", "2026-04-09T14:18:00Z", "referee", "referee", "spectral-gap", "cheeger-inequality", "codex-cli", "gpt-5.4", "high", 26800, "PASS", ["no-cache"], 25100, 0, 0, 1480),
-        ("2026-04-09T14-40-00Z-referee-flat-gap", "2026-04-09T14:40:00Z", "referee", "referee", "spectral-gap", "flattening-lemma", "claude-cli", "claude-opus-4-6", "high", 28100, "GAP", ["no-cache"], 29400, 0, 0, 1890),
-        ("2026-04-09T14-52-00Z-fix-flattening", "2026-04-09T14:52:00Z", "fix", "fix", "spectral-gap", "flattening-lemma", "claude-cli", "claude-sonnet-4-6", "medium", 39200, "ok", [], 5800, 15200, 128000, 3210),
-        ("2026-04-09T15-18-00Z-fidelity-flat", "2026-04-09T15:18:00Z", "fidelity", "fidelity", "spectral-gap", "flattening-lemma", "agy-cli", "gemini-2.5-pro", "high", 16200, "EQUIVALENT", ["no-cache"], 12400, 0, 0, 740),
-        ("2026-04-09T15-30-00Z-referee-smallp", "2026-04-09T15:30:00Z", "referee", "referee", "spectral-gap", "small-prime-constant", "claude-cli", "claude-opus-4-6", "high", 22900, "ABSTAIN", ["no-cache"], 24800, 0, 0, 1380),
+        ("2026-04-09T14-40-00Z-referee-flat-gap", "2026-04-09T14:40:00Z", "referee", "referee", "spectral-gap", "flattening-lemma", "claude-code", "claude-opus-4-6", "high", 28100, "GAP", ["no-cache"], 29400, 0, 0, 1890),
+        ("2026-04-09T14-52-00Z-fix-flattening", "2026-04-09T14:52:00Z", "fix", "dev", "spectral-gap", "flattening-lemma", "claude-code", "claude-sonnet-4-6", "medium", 39200, "ok", [], 5800, 15200, 128000, 3210),
+        ("2026-04-09T15-18-00Z-fidelity-flat", "2026-04-09T15:18:00Z", "fidelity_check", "fidelity", "spectral-gap", "flattening-lemma", "agy-cli", "gemini-2.5-pro", "high", 16200, "EQUIVALENT", ["no-cache"], 12400, 0, 0, 740),
+        ("2026-04-09T15-30-00Z-referee-smallp", "2026-04-09T15:30:00Z", "referee", "referee", "spectral-gap", "small-prime-constant", "claude-code", "claude-opus-4-6", "high", 22900, "ABSTAIN", ["no-cache"], 24800, 0, 0, 1380),
         ("2026-04-09T16-04-00Z-referee-mixing", "2026-04-09T16:04:00Z", "referee", "referee", "spectral-gap", "mixing-time-corollary", "codex-cli", "gpt-5.4", "high", 34500, "GAP", ["no-cache"], 33200, 0, 0, 2040),
     ]
     for (
@@ -1911,7 +2050,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
             "driver": drv,
             "model": model,
             "effort": eff,
-            "harness": drv,
+            "harness": _HARNESS_BY_DRIVER[drv],
             "wall_ms": wall_ms,
             "raw_outcome": outcome,
             "policy_flags": flags,
@@ -1927,12 +2066,12 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         (ledger_dir / f"{run_id}.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     # Git Commit 1: baseline before editing quasirandom-multiplicity
-    if shutil.which("git"):
+    if shutil.which("git", path=_hermetic_env().get("PATH")):
         _run(["git", "-C", str(target), "init", "-b", "main"])
         _run(["git", "-C", str(target), "config", "user.name", "autocrank-showcase"])
         _run(["git", "-C", str(target), "config", "user.email", "showcase@autocrank.local"])
         _run(["git", "-C", str(target), "add", "-A"])
-        _run(["git", "-C", str(target), "commit", "-q", "-m", "Seed spectral-expansion baseline cards and evidence"])
+        _git_commit(target, "Seed spectral-expansion baseline cards and evidence")
 
     # Git Commit 2: refine quasirandom-multiplicity proof (keeps statement locked, makes card STALE (edited) + populates git Diff & --against HEAD~1!)
     qm_updated = qm_initial.replace(
@@ -1953,7 +2092,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
     )
     _run([
         str(ac_bin), "--root", str(target), "referee", "record", "spectral-gap", "mixing-time-corollary",
-        "--verdict", "GAP", "--reviewer", "codex-cli", "--notes", gap_notes,
+        "--verdict", "GAP", "--reviewer", "driver:codex-cli", "--notes", gap_notes,
     ])
     enrich_referee(
         "spectral-gap",
@@ -1961,7 +2100,7 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         passes=[
             {
                 "verdict": "GAP",
-                "reviewer": "codex-cli",
+                "reviewer": "driver:codex-cli",
                 "driver": "codex-cli",
                 "model": "gpt-5.4",
                 "model_family": "openai",
@@ -1974,8 +2113,8 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
             {
                 "claim_hash": "4a12e8f7b0019c11",
                 "verdict": "GAP",
-                "reviewer": "claude-cli",
-                "driver": "claude-cli",
+                "reviewer": "driver:claude-code",
+                "driver": "claude-code",
                 "model": "claude-opus-4-6",
                 "model_family": "anthropic",
                 "effort": "high",
@@ -1985,12 +2124,17 @@ def seed_showcase(target: Path, ac_bin: Path) -> None:
         ],
     )
 
-    if shutil.which("git"):
+    if shutil.which("git", path=_hermetic_env().get("PATH")):
         _run(["git", "-C", str(target), "add", "-A"])
-        _run(["git", "-C", str(target), "commit", "-q", "-m", "Clarify even-power trace positivity step in quasirandom-multiplicity"])
+        _git_commit(target, "Clarify even-power trace positivity step in quasirandom-multiplicity")
 
-    # Verify workspace loads cleanly with autocrank check
+    # Verify workspace and seeded ledger parse cleanly
     _run([str(ac_bin), "--root", str(target), "check"])
+    stats_out = _run([str(ac_bin), "--root", str(target), "stats", "--json"])
+    stats_summary = json.loads(stats_out)
+    assert stats_summary.get("total_runs") == len(demo_runs), (
+        f"expected {len(demo_runs)} ledger runs in stats --json, got {stats_summary.get('total_runs')!r}"
+    )
 
 
 def seed_stress_workspace(target: Path, ac_bin: Path) -> None:
@@ -2005,7 +2149,7 @@ def seed_stress_workspace(target: Path, ac_bin: Path) -> None:
         ("product-growth", "Approximate Subgroups & Product Theorems", 11),
         ("mixing-cutoff", "Random Walks, Cutoff & Diameter Bounds", 11),
     ]
-    _run([str(ac_bin), "init", "--name", "expansion-stress", "--thread", threads[0][0], "--mode", "hybrid", str(target)])
+    _run([str(ac_bin), "init", "--name", "expansion-stress", "--thread", threads[0][0], "--mode", "hybrid", "--no-nix", str(target)])
     st_toml = target / "threads" / "spectral-gap" / "thread.toml"
     st_toml.write_text(
         st_toml.read_text(encoding="utf-8").replace(
@@ -2053,8 +2197,8 @@ def seed_stress_workspace(target: Path, ac_bin: Path) -> None:
             ("bruhat-decomp", "claim", "Big Bruhat cell Fourier expansion", ["unipotent-orth"], "pass"),
             ("bessel-kernel", "claim", "Finite-field Bessel kernel formula", ["bruhat-decomp", "weil-kloos"], "pass"),
             ("kloos-cancel", "claim", "Uniform parabolic character cancellation", ["bessel-kernel"], "pass"),
-            ("salié-sum", "claim", "Salie sum explicit evaluation", ["gauss-modulus"], "pass"),
-            ("twisted-kloos", "claim", "Multiplicatively twisted Kloosterman sum", ["weil-kloos", "salié-sum"], "gap"),
+            ("salie-sum", "claim", "Salie sum explicit evaluation", ["gauss-modulus"], "pass"),
+            ("twisted-kloos", "claim", "Multiplicatively twisted Kloosterman sum", ["weil-kloos", "salie-sum"], "gap"),
             ("parseval-coset", "claim", "Coset Parseval energy identity", ["kloos-cancel"], "draft"),
             ("hecke-char-bound", "claim", "Finite Hecke operator trace bound", ["twisted-kloos", "parseval-coset"], "draft"),
             ("equidist-angles", "claim", "Equidistribution of Kloosterman angles", ["hecke-char-bound", "computational-tables/kloos-histogram"], "draft"),
@@ -2115,18 +2259,10 @@ def seed_stress_workspace(target: Path, ac_bin: Path) -> None:
             }[verdict]
             _run([
                 str(ac_bin), "--root", str(target), "referee", "record", th, cid,
-                "--verdict", verdict, "--reviewer", "claude-cli", "--notes", notes,
+                "--verdict", verdict, "--reviewer", "driver:claude-code", "--notes", notes,
             ])
             if state == "verified":
-                ev_p = target / ".evidence" / th / f"{cid}.json"
-                ev = json.loads(ev_p.read_text(encoding="utf-8"))
-                ev["human_signoff"] = {
-                    "claim_hash": ev["referee"]["claim_hash"],
-                    "note": "Verified clean.",
-                    "signed_at": ev["referee"]["recorded_at"],
-                    "had_override_warnings": [],
-                }
-                ev_p.write_text(json.dumps(ev, indent=2) + "\n", encoding="utf-8")
+                _write_human_signoff(target, th, cid, "Verified clean.")
             elif state == "stale":
                 p = target / "threads" / th / "cards" / f"{cid}.md"
                 p.write_text(p.read_text(encoding="utf-8") + "\nRefined constant bound.\n", encoding="utf-8")
@@ -2150,7 +2286,7 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
         sasha = root / "sasha"
         root.mkdir(parents=True, exist_ok=True)
         _run(["git", "init", "--bare", "-b", "main", str(origin)])
-        _run([str(ac_bin), "init", "--name", "spectral-expansion", "--thread", "spectral-gap", "--mode", "hybrid", str(alex)])
+        _run([str(ac_bin), "init", "--name", "spectral-expansion", "--thread", "spectral-gap", "--mode", "hybrid", "--no-nix", str(alex)])
         _run([str(ac_bin), "--root", str(alex), "new-thread", "random-walks", "--slug", "random-walks", "--mode", "hybrid"])
 
         cards = alex / "threads" / "spectral-gap" / "cards"
@@ -2167,23 +2303,15 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
             encoding="utf-8",
         )
         for cid in ("cheeger-inequality", "flattening-lemma"):
-            _run([str(ac_bin), "--root", str(alex), "referee", "record", "spectral-gap", cid, "--verdict", "PASS", "--reviewer", "claude-cli", "--notes", "Verified."])
-            ev_p = alex / ".evidence" / "spectral-gap" / f"{cid}.json"
-            ev = json.loads(ev_p.read_text(encoding="utf-8"))
-            ev["human_signoff"] = {
-                "claim_hash": ev["referee"]["claim_hash"],
-                "note": "Verified clean.",
-                "signed_at": ev["referee"]["recorded_at"],
-                "had_override_warnings": [],
-            }
-            ev_p.write_text(json.dumps(ev, indent=2) + "\n", encoding="utf-8")
+            _run([str(ac_bin), "--root", str(alex), "referee", "record", "spectral-gap", cid, "--verdict", "PASS", "--reviewer", "driver:claude-code", "--notes", "Verified."])
+            _write_human_signoff(alex, "spectral-gap", cid, "Verified clean.")
 
         _run(["git", "-C", str(alex), "init", "-b", "main"])
         _run(["git", "-C", str(alex), "config", "user.name", "Alex"])
         _run(["git", "-C", str(alex), "config", "user.email", "alex@math.local"])
         _run(["git", "-C", str(alex), "remote", "add", "origin", str(origin)])
         _run(["git", "-C", str(alex), "add", "-A"])
-        _run(["git", "-C", str(alex), "commit", "-q", "-m", "init spectral-expansion"])
+        _git_commit(alex, "init spectral-expansion")
         _run(["git", "-C", str(alex), "push", "-q", "-u", "origin", "main"])
 
         _run(["git", "clone", "-q", str(origin), str(sasha)])
@@ -2202,7 +2330,7 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
     )
     ch_path = sasha_cl / "threads" / "spectral-gap" / "cards" / "cheeger-inequality.md"
     ch_path.write_text(ch_path.read_text(encoding="utf-8") + "\nAdded explicit Fiedler truncation sign convention.\n", encoding="utf-8")
-    _run([str(ac_bin), "--root", str(sasha_cl), "referee", "record", "spectral-gap", "mixing-time-corollary", "--verdict", "PASS", "--reviewer", "claude-cli", "--notes", "Verified L^2-to-TV bound."])
+    _run([str(ac_bin), "--root", str(sasha_cl), "referee", "record", "spectral-gap", "mixing-time-corollary", "--verdict", "PASS", "--reviewer", "driver:claude-code", "--notes", "Verified L^2-to-TV bound."])
     (sasha_cl / "conventions.toml").write_text(
         '[symbols.spectral_gap]\nsymbol = "$\\\\lambda_1(\\\\mathcal{L}_G)$"\ndefinition = "First nontrivial eigenvalue of the normalized graph Laplacian."\n',
         encoding="utf-8",
@@ -2213,7 +2341,7 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
         encoding="utf-8",
     )
     _run(["git", "-C", str(sasha_cl), "add", "-A"])
-    _run(["git", "-C", str(sasha_cl), "commit", "-q", "-m", "Add cutoff-window, refine Cheeger proof, pass mixing-time"])
+    _git_commit(sasha_cl, "Add cutoff-window, refine Cheeger proof, pass mixing-time")
     _run(["git", "-C", str(sasha_cl), "push", "-q", "origin", "main"])
 
     # Alex has a non-conflicting local edit + untracked PDF
@@ -2228,7 +2356,7 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
         encoding="utf-8",
     )
     _run(["git", "-C", str(sasha_cf), "add", "-A"])
-    _run(["git", "-C", str(sasha_cf), "commit", "-q", "-m", "Sasha: direct spectral decomposition proof"])
+    _git_commit(sasha_cf, "Sasha: direct spectral decomposition proof")
     _run(["git", "-C", str(sasha_cf), "push", "-q", "origin", "main"])
 
     a_mix = alex_cf / "threads" / "spectral-gap" / "cards" / "mixing-time-corollary.md"
@@ -2237,6 +2365,9 @@ def seed_sync_fixtures(base_dir: Path, ac_bin: Path) -> tuple[Path, Path]:
         encoding="utf-8",
     )
     (alex_cf / "Unpublished_Notes.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    for sync_ws in (alex_cl, sasha_cl, alex_cf, sasha_cf):
+        _run([str(ac_bin), "--root", str(sync_ws), "check"])
 
     return alex_cl, alex_cf
 
@@ -2249,9 +2380,28 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
-    ac_bin = Path(args.bin or os.environ.get("AUTOCRANK_BIN", str(repo_root / "target" / "debug" / "autocrank")))
-    if not (ac_bin.exists() and os.access(ac_bin, os.X_OK)):
-        subprocess.run(["cargo", "build", "--offline", "--manifest-path", str(repo_root / "Cargo.toml"), "--bin", "autocrank"], check=True)
+    explicit_bin = args.bin or os.environ.get("AUTOCRANK_BIN")
+    if explicit_bin:
+        ac_bin = Path(explicit_bin)
+        if not (ac_bin.exists() and os.access(ac_bin, os.X_OK)):
+            raise SystemExit(f"error: specified autocrank binary is not executable: {ac_bin}")
+    else:
+        ac_bin = repo_root / "target" / "debug" / "autocrank"
+        needs_build = not (ac_bin.exists() and os.access(ac_bin, os.X_OK))
+        if not needs_build:
+            bin_mtime = ac_bin.stat().st_mtime
+            watch_files = [repo_root / "Cargo.toml", repo_root / "Cargo.lock"]
+            for d in (repo_root / "src", repo_root / "assets"):
+                if d.is_dir():
+                    watch_files.append(d)
+                    watch_files.extend(d.rglob("*"))
+            if any(p.exists() and p.stat().st_mtime > bin_mtime for p in watch_files):
+                needs_build = True
+        if needs_build:
+            subprocess.run(
+                ["cargo", "build", "--offline", "--manifest-path", str(repo_root / "Cargo.toml"), "--bin", "autocrank"],
+                check=True,
+            )
 
     target = Path(args.target)
     if args.kind == "stress":

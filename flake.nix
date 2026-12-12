@@ -7,8 +7,20 @@
 
   outputs = { self, nixpkgs }:
     let
+      version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
+      mkRustSrc = pkgs:
+        pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./Cargo.toml
+            ./Cargo.lock
+            ./src
+            ./assets
+            ./tests
+          ];
+        };
 
       # Composable tool bundles for math research repositories.
       # Keeps the core autocrank binary lightweight while letting each math project
@@ -61,50 +73,58 @@
         inherit mkResearchShell;
       };
 
-      packages = forAllSystems (system: pkgs: rec {
-        autocrank = pkgs.rustPlatform.buildRustPackage {
-          pname = "autocrank";
-          version = "0.1.2";
-          src = self;
-          cargoLock = {
-            lockFile = ./Cargo.lock;
+      packages = forAllSystems (system: pkgs:
+        let
+          rustSrc = mkRustSrc pkgs;
+        in
+        rec {
+          autocrank = pkgs.rustPlatform.buildRustPackage {
+            pname = "autocrank";
+            inherit version;
+            src = rustSrc;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+            };
+            # Tests that spawn git or bind localhost sockets (e.g. `autocrank serve --port 0`)
+            # require Darwin local loopback access in the Nix macOS sandbox.
+            __darwinAllowLocalNetworking = true;
+            nativeBuildInputs = [ pkgs.git ];
           };
-          # Tests that spawn git or bind localhost sockets (e.g. `autocrank serve --port 0`)
-          # require Darwin local loopback access in the Nix macOS sandbox.
-          __darwinAllowLocalNetworking = true;
-          nativeBuildInputs = [ pkgs.git ];
-        };
-        default = autocrank;
-      });
+          default = autocrank;
+        });
 
-      checks = forAllSystems (system: pkgs: {
-        autocrank = self.packages.${system}.autocrank;
-        fmt = pkgs.runCommand "autocrank-fmt-check" {
-          nativeBuildInputs = [ pkgs.rustfmt ];
-        } ''
-          cd ${self}
-          rustfmt --edition 2024 --check src/*.rs src/web/*.rs src/web/views/*.rs src/web/handlers/*.rs tests/*.rs
-          mkdir -p $out
-        '';
-        clippy = pkgs.rustPlatform.buildRustPackage {
-          pname = "autocrank-clippy";
-          version = "0.1.2";
-          src = self;
-          cargoLock = {
-            lockFile = ./Cargo.lock;
-          };
-          nativeBuildInputs = [ pkgs.clippy pkgs.git ];
-          buildPhase = ''
-            runHook preBuild
-            cargo clippy --offline --all-targets -- -D warnings
-            runHook postBuild
-          '';
-          installPhase = ''
+      checks = forAllSystems (system: pkgs:
+        let
+          rustSrc = mkRustSrc pkgs;
+        in
+        {
+          autocrank = self.packages.${system}.autocrank;
+          fmt = pkgs.runCommand "autocrank-fmt-check" {
+            nativeBuildInputs = [ pkgs.rustfmt ];
+          } ''
+            cd ${rustSrc}
+            find src tests -name '*.rs' -exec rustfmt --edition 2024 --check {} +
             mkdir -p $out
           '';
-          doCheck = false;
-        };
-      });
+          clippy = pkgs.rustPlatform.buildRustPackage {
+            pname = "autocrank-clippy";
+            inherit version;
+            src = rustSrc;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+            };
+            nativeBuildInputs = [ pkgs.clippy pkgs.git ];
+            buildPhase = ''
+              runHook preBuild
+              cargo clippy --offline --all-targets -- -D warnings
+              runHook postBuild
+            '';
+            installPhase = ''
+              mkdir -p $out
+            '';
+            doCheck = false;
+          };
+        });
 
       apps = forAllSystems (system: _pkgs: {
         default = {
