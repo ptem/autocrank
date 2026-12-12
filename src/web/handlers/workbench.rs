@@ -4,10 +4,11 @@ use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown
 use crate::merkle::{compute_next_frontier, evaluate_workspace, sha256_bytes};
 use crate::model::*;
 use crate::referee::{
-    FidelityExecOptions, FidelityExecResult, FidelityTarget, PromptRole, RefereeExecOptions,
-    RefereeExecResult, RefereePrep, compose_fidelity_prompt, compose_prompt, execute_fidelity_pass,
-    execute_prepared_referee_pass, is_read_only_safe_git_ref, parse_referee_output_detailed,
-    prepare_fidelity_pass, prepare_referee_pass, record_manual_referee_pass_with_subchecks,
+    FidelityExecOptions, FidelityExecResult, FidelityTarget, ManualRefereeSubchecks, PromptRole,
+    RefereeExecOptions, RefereeExecResult, RefereePrep, compose_fidelity_prompt, compose_prompt,
+    execute_fidelity_pass, execute_prepared_referee_pass, is_read_only_safe_git_ref,
+    parse_referee_output_detailed, prepare_fidelity_pass, prepare_referee_pass,
+    record_manual_referee_pass_with_subchecks,
 };
 use crate::runners::run_bound_check_with_lock;
 use crate::web::views;
@@ -19,9 +20,9 @@ use crate::web::{
     try_claim_active_job, verify_mutation, wants_html,
 };
 use crate::workspace::{
-    Workspace, create_card_with_seed, create_dead_end_card, create_thread, is_valid_slug,
-    lock_card_statement, set_card_kind, set_claim_lifecycle, set_claim_priority, slugify,
-    split_frontmatter, unique_slug_in, update_claim_link,
+    DeadEndCardSpec, Workspace, create_card_with_seed, create_dead_end_card, create_thread,
+    is_valid_slug, lock_card_statement, set_card_kind, set_claim_lifecycle, set_claim_priority,
+    slugify, split_frontmatter, unique_slug_in, update_claim_link,
 };
 use axum::{
     Form,
@@ -1036,13 +1037,16 @@ pub async fn new_dead_end_handler(
     match create_dead_end_card(
         &state.root,
         &thread,
-        title,
-        form.approach.trim(),
-        form.obstruction.trim(),
-        revisit_opt,
-        deps,
-        targets,
-        None,
+        DeadEndCardSpec {
+            title,
+            approach: form.approach.trim(),
+            obstruction: form.obstruction.trim(),
+            revisit_when: revisit_opt,
+            deps,
+            targets,
+            explicit_slug: None,
+            notes: None,
+        },
     ) {
         Ok((slug, _)) => {
             Redirect::to(&format!("/t/{thread}/c/{slug}?msg=Dead%20end%20logged")).into_response()
@@ -1906,9 +1910,11 @@ pub async fn record_referee_handler(
         verdict,
         form.reviewer.trim().to_string(),
         notes,
-        proof_audit,
-        check_audit,
-        excerpt_coverage,
+        ManualRefereeSubchecks {
+            proof_audit,
+            check_audit,
+            excerpt_coverage,
+        },
     )
     .map_err(|e| {
         form_error_response(

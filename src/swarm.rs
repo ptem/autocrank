@@ -6,11 +6,10 @@ use crate::drivers::{
     DriverConfig, ProviderFailureKind, ProviderFailureSummary, classify_driver_error,
     format_duration_human, is_driver_runnable, load_drivers, probe_claude_cli_auth,
 };
-use crate::library::parse_source_ref;
 use crate::merge::{StructuredFileKind, classify_structured_path_in_repo};
 use crate::merkle::{
-    check_card_cookable, compute_card_ancestors, compute_card_statement_hash,
-    compute_open_upstream_deps, evaluate_workspace, parse_card_ref,
+    CardKey, check_card_cookable, compute_card_ancestors, compute_card_statement_hash,
+    compute_open_upstream_deps, evaluate_workspace,
 };
 use crate::model::{CheckKind, EffortLevel, StatementAction, StatementHistoryEntry};
 use crate::workspace::{Workspace, find_executable, is_valid_slug, safe_join};
@@ -639,106 +638,18 @@ async fn git_identity_configured(root: &Path) -> bool {
 }
 
 fn collect_target_relevant_paths(ws: &Workspace, th_slug: &str, card_id: &str) -> BTreeSet<String> {
-    let mut paths = BTreeSet::new();
-    for global in [
-        "project.toml",
-        "conventions.toml",
-        "library/index.toml",
-        "lakefile.toml",
-        "lakefile.lean",
-        "lean-toolchain",
-    ] {
-        paths.insert(global.to_string());
-    }
-
-    let mut visited_cards: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut queue: Vec<(String, String)> = vec![(th_slug.to_string(), card_id.to_string())];
-    let mut visited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
-
-    while let Some((t, c)) = queue.pop() {
-        if !visited_cards.insert((t.clone(), c.clone())) {
-            continue;
-        }
-        paths.insert(format!("threads/{t}/thread.toml"));
-        paths.insert(format!("threads/{t}/conventions.toml"));
-        paths.insert(format!("threads/{t}/sources.toml"));
-        paths.insert(format!("threads/{t}/routes.toml"));
-        paths.insert(format!("threads/{t}/lakefile.toml"));
-        paths.insert(format!("threads/{t}/lakefile.lean"));
-        paths.insert(format!("threads/{t}/lean-toolchain"));
-        paths.insert(format!("threads/{t}/cards/{c}.md"));
-        paths.insert(format!(".evidence/{t}/{c}.json"));
-
-        let Some(doc) = ws.card(&t, &c) else {
-            continue;
-        };
-        let td_dir = ws.threads.get(&t).map(|td| td.dir.as_path());
-        if let Some(ref pf) = doc.frontmatter.proof_file {
-            let phys = crate::proof_file::proof_file_path_str(td_dir, pf);
-            paths.insert(norm_rel_path(&format!("threads/{t}/{phys}")));
-        }
-        if let Some(ref lf) = doc.frontmatter.lean_file {
-            paths.insert(norm_rel_path(&format!("threads/{t}/{lf}")));
-            if let Some(td_d) = td_dir
-                && let Ok(abs) = crate::workspace::safe_join(td_d, lf)
-            {
-                let cl = crate::lean::resolve_local_lean_imports(&ws.root, td_d, &abs, None);
-                for imp_rel in cl.imports.keys() {
-                    paths.insert(imp_rel.clone());
-                }
-            }
-        }
-        for spec in &doc.frontmatter.checks {
-            paths.insert(norm_rel_path(&format!("threads/{t}/{}", spec.path)));
-            if spec.kind == crate::model::CheckKind::FormalProof
-                && let Some(td_d) = td_dir
-                && let Ok(abs) = crate::workspace::safe_join(td_d, &spec.path)
-            {
-                let cl = crate::lean::resolve_local_lean_imports(
-                    &ws.root,
-                    td_d,
-                    &abs,
-                    spec.module.as_deref(),
-                );
-                for imp_rel in cl.imports.keys() {
-                    paths.insert(imp_rel.clone());
-                }
-            }
-        }
-        let mut ex_queue: Vec<(String, String)> = Vec::new();
-        for raw_src in &doc.frontmatter.sources {
-            let (src_id, ex_opt) = parse_source_ref(raw_src);
-            if let Some(ex_slug) = ex_opt {
-                ex_queue.push((src_id.to_string(), ex_slug.to_string()));
-            }
-        }
-        while let Some((src_id, ex_slug)) = ex_queue.pop() {
-            if !visited_excerpts.insert((src_id.clone(), ex_slug.clone())) {
-                continue;
-            }
-            paths.insert(format!("library/excerpts/{src_id}/{ex_slug}.md"));
-            paths.insert(format!(".evidence/_excerpts/{src_id}/{ex_slug}.json"));
-            if let Some(ex_doc) = ws
-                .library
-                .excerpts
-                .get(&src_id)
-                .and_then(|m| m.get(&ex_slug))
-            {
-                for ctx in &ex_doc.frontmatter.context {
-                    let (cs, ce) = parse_source_ref(ctx);
-                    let target_ex = ce.unwrap_or(ctx.as_str());
-                    let target_src = if ce.is_some() { cs } else { src_id.as_str() };
-                    ex_queue.push((target_src.to_string(), target_ex.to_string()));
-                }
-            }
-        }
-        for raw_dep in &doc.frontmatter.deps {
-            let (dt, dc) = parse_card_ref(&t, raw_dep);
-            queue.push((dt.to_string(), dc.to_string()));
-        }
-    }
-
-    paths
+    crate::workspace::collect_card_cone_paths(
+        ws,
+        [CardKey::new(th_slug, card_id)],
+        crate::workspace::ConePathOptions {
+            include_global_configs: true,
+            include_thread_configs: true,
+            include_evidence: true,
+            include_routes: true,
+            ..crate::workspace::ConePathOptions::default()
+        },
+    )
+    .paths
 }
 
 /// Async Git readiness preflight for Swarm and Cook worktrees.

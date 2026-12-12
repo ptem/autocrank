@@ -543,13 +543,16 @@ mod tests {
         crate::workspace::create_dead_end_card(
             dir.path(),
             "t1",
-            "Pruned Bound",
-            "Try direct elementary bound.",
-            "Fails on boundary case.",
-            Some("Only if stronger constant holds"),
-            vec!["c1".into()],
-            vec!["c2".into()],
-            Some("dead-pruned"),
+            crate::workspace::DeadEndCardSpec {
+                title: "Pruned Bound",
+                approach: "Try direct elementary bound.",
+                obstruction: "Fails on boundary case.",
+                revisit_when: Some("Only if stronger constant holds"),
+                deps: vec!["c1".into()],
+                targets: vec!["c2".into()],
+                explicit_slug: Some("dead-pruned"),
+                notes: None,
+            },
         )
         .unwrap();
         create_note(dir.path(), "t1", "draft.tex").unwrap();

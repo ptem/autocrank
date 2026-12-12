@@ -315,11 +315,11 @@ pub fn excerpt_status_glyph(
     }
 }
 
-/// Counts active workspace cards that directly depend on `thread/card`.
-pub fn count_direct_card_uses(ws: &Workspace, target_thread: &str, target_card: &str) -> usize {
-    let mut uses = 0usize;
+/// Lists active non-`DeadEnd` workspace cards (`"thread/card"`) that directly depend on `target_thread/target_card`.
+pub fn direct_card_uses(ws: &Workspace, target_thread: &str, target_card: &str) -> Vec<String> {
+    let mut uses = Vec::new();
     for (t_slug, td) in &ws.threads {
-        for doc in td.claims.values() {
+        for (c_id, doc) in &td.claims {
             if doc.frontmatter.lifecycle != Lifecycle::Active
                 || doc.frontmatter.kind == CardKind::DeadEnd
             {
@@ -329,11 +329,38 @@ pub fn count_direct_card_uses(ws: &Workspace, target_thread: &str, target_card: 
                 let (dt, dc) = parse_card_ref(t_slug, raw);
                 dt == target_thread && dc == target_card
             }) {
-                uses += 1;
+                uses.push(format!("{t_slug}/{c_id}"));
             }
         }
     }
     uses
+}
+
+/// Counts active workspace cards that directly depend on `thread/card`.
+pub fn count_direct_card_uses(ws: &Workspace, target_thread: &str, target_card: &str) -> usize {
+    direct_card_uses(ws, target_thread, target_card).len()
+}
+
+fn precompute_direct_uses(ws: &Workspace) -> BTreeMap<CardKey, usize> {
+    let mut counts: BTreeMap<CardKey, usize> = BTreeMap::new();
+    for (t_slug, td) in &ws.threads {
+        for doc in td.claims.values() {
+            if doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind == CardKind::DeadEnd
+            {
+                continue;
+            }
+            let mut seen_for_card = BTreeSet::new();
+            for raw in &doc.frontmatter.deps {
+                let (dt, dc) = parse_card_ref(t_slug, raw);
+                let target = CardKey::new(dt, dc);
+                if seen_for_card.insert(target.clone()) {
+                    *counts.entry(target).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    counts
 }
 
 /// Computes compact bottom-slot telemetry (`left`, `right`, `left_is_err`, `right_tone`) for a workspace card.
@@ -733,17 +760,20 @@ pub fn card_blockers(st: &DerivedClaimState, ev: Option<&EvidenceFile>) -> Vec<S
     blockers
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy monolith; split incrementally"
-)]
-pub fn build_dag_layout(
+struct CardGeometry {
+    layer_of: BTreeMap<CardKey, i32>,
+    pos_of: BTreeMap<CardKey, (f64, f64)>,
+    lanes: Vec<ThreadLane>,
+    raw_card_edges: Vec<(CardKey, CardKey)>,
+    back_edges: BTreeSet<(CardKey, CardKey)>,
+}
+
+/// Phase 1: collect active in-scope card keys (in `Thread` scope, also include 1-hop cross-thread
+/// neighbors as external portal cards so cross-thread dependencies remain visible).
+fn collect_scope_cards(
     ws: &Workspace,
-    ws_eval: &WorkspaceEvaluation,
     scope: GraphScope<'_>,
-) -> DagLayout {
-    // 1. Collect in-scope card keys (active cards; in Thread scope, also include 1-hop cross-thread
-    //    neighbors as external portal cards so cross-thread dependencies remain visible).
+) -> (BTreeSet<CardKey>, BTreeSet<CardKey>, BTreeSet<CardKey>) {
     let mut primary_cards: BTreeSet<CardKey> = BTreeSet::new();
     let mut external_cards: BTreeSet<CardKey> = BTreeSet::new();
 
@@ -768,7 +798,6 @@ pub fn build_dag_layout(
                         primary_cards.insert(CardKey::new(slug, cid));
                     }
                 }
-                // Include cross-thread upstream deps of this thread's active cards
                 for cid in primary_cards
                     .iter()
                     .map(|k| k.card.clone())
@@ -786,7 +815,6 @@ pub fn build_dag_layout(
                         }
                     }
                 }
-                // Include cross-thread downstream cards that depend on this thread's active cards
                 for (ot_slug, otd) in &ws.threads {
                     if ot_slug == slug {
                         continue;
@@ -809,36 +837,26 @@ pub fn build_dag_layout(
 
     let mut all_cards: BTreeSet<CardKey> = primary_cards.clone();
     all_cards.extend(external_cards.iter().cloned());
+    (primary_cards, external_cards, all_cards)
+}
 
-    // 2. Compute frontier ranks (using the exact same deterministic `compute_next_frontier`).
-    let thread_filter = match scope {
-        GraphScope::Thread(slug) => Some(slug),
-        GraphScope::Workspace => None,
-    };
-    let frontier = compute_next_frontier(ws, ws_eval, thread_filter);
-    let mut frontier_map: BTreeMap<CardKey, (usize, String)> = BTreeMap::new();
-    for (idx, item) in frontier.iter().enumerate() {
-        frontier_map.insert(
-            CardKey::new(&item.thread, &item.card),
-            (idx + 1, item.suggested_action.clone()),
-        );
-    }
-    let signoff = compute_signoff_queue(ws, ws_eval, thread_filter);
-    let mut signoff_map: BTreeMap<CardKey, usize> = BTreeMap::new();
-    for (idx, item) in signoff.iter().enumerate() {
-        signoff_map.insert(CardKey::new(&item.thread, &item.card), idx + 1);
-    }
-    let eff_prio_map = compute_effective_priorities(ws, None);
-
-    // 3. Build directed card edges `u -> v` (v depends on u).
+/// Phases 3-5: build directed card edges, compute cycle-safe Kahn topological order + longest-path
+/// layers, and assign 2D canvas or per-thread swimlane coordinates with 3 barycenter sweeps.
+fn assign_layers_and_positions(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    scope: GraphScope<'_>,
+    all_cards: &BTreeSet<CardKey>,
+    external_cards: &BTreeSet<CardKey>,
+) -> CardGeometry {
     let mut preds: BTreeMap<CardKey, BTreeSet<CardKey>> = BTreeMap::new();
     let mut succs: BTreeMap<CardKey, BTreeSet<CardKey>> = BTreeMap::new();
-    for k in &all_cards {
+    for k in all_cards {
         preds.entry(k.clone()).or_default();
         succs.entry(k.clone()).or_default();
     }
     let mut raw_card_edges: Vec<(CardKey, CardKey)> = Vec::new();
-    for k in &all_cards {
+    for k in all_cards {
         if let Some(doc) = ws.card(&k.thread, &k.card) {
             for raw_dep in &doc.frontmatter.deps {
                 let (dt, dc) = parse_card_ref(&k.thread, raw_dep);
@@ -854,8 +872,6 @@ pub fn build_dag_layout(
         }
     }
 
-    // 4. Deterministic cycle-safe topological ordering & longest-path layer assignment.
-    //    Kahn's algorithm; if a cycle leaves remaining nodes, break cleanly at the smallest key.
     let mut indeg: BTreeMap<CardKey, usize> = all_cards
         .iter()
         .map(|k| (k.clone(), preds[k].len()))
@@ -881,8 +897,6 @@ pub fn build_dag_layout(
                 }
             }
         } else {
-            // Cycle present: deterministically pick the lexicographically smallest unplaced node,
-            // mark incoming edges from unplaced nodes as cycle back-edges, and continue.
             let Some(break_key) = all_cards.iter().find(|k| !placed.contains(*k)).cloned() else {
                 break;
             };
@@ -918,18 +932,13 @@ pub fn build_dag_layout(
     }
 
     let max_layer = layer_of.values().copied().max().unwrap_or(0);
-
-    // 5. Assign coordinates:
-    //    - Workspace scope: horizontal swimlanes per thread (globally aligned by `layer_of`),
-    //      with 3 barycenter sweeps per (thread, layer) bucket to minimize crossings.
-    //    - Thread scope: single clean canvas with 3 global barycenter sweeps across layers.
     let mut pos_of: BTreeMap<CardKey, (f64, f64)> = BTreeMap::new();
     let mut lanes: Vec<ThreadLane> = Vec::new();
 
     match scope {
         GraphScope::Thread(_) => {
             let mut cols: BTreeMap<i32, Vec<CardKey>> = BTreeMap::new();
-            for k in &all_cards {
+            for k in all_cards {
                 cols.entry(layer_of[k]).or_default().push(k.clone());
             }
             for vec in cols.values_mut() {
@@ -967,8 +976,6 @@ pub fn build_dag_layout(
             let lane_w =
                 ((max_layer + 1).max(1) as f64 - 1.0) * COL_STEP + CARD_W + LANE_PAD_X * 2.0;
 
-            // Sort threads by topological flow (average card layer ascending) so foundational
-            // threads sit above downstream threads, minimizing long cross-lane wire crossings.
             let mut ordered_threads: Vec<(
                 &String,
                 &crate::workspace::ThreadData,
@@ -1059,12 +1066,36 @@ pub fn build_dag_layout(
         }
     }
 
-    // 6. Materialize card GraphNodes
+    CardGeometry {
+        layer_of,
+        pos_of,
+        lanes,
+        raw_card_edges,
+        back_edges,
+    }
+}
+
+struct CardRankingContext {
+    frontier_map: BTreeMap<CardKey, (usize, String)>,
+    signoff_map: BTreeMap<CardKey, usize>,
+    eff_prio_map: BTreeMap<CardKey, CardPriority>,
+    direct_uses: BTreeMap<CardKey, usize>,
+}
+
+/// Phase 6: materialize card `GraphNode`s with precomputed $O(V + E)$ direct-use counts.
+fn build_card_nodes(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    all_cards: &BTreeSet<CardKey>,
+    external_cards: &BTreeSet<CardKey>,
+    geom: &CardGeometry,
+    ranks: &CardRankingContext,
+) -> (Vec<GraphNode>, BTreeMap<String, usize>, usize) {
     let mut nodes: Vec<GraphNode> = Vec::new();
     let mut node_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut blocker_count = 0usize;
 
-    for k in &all_cards {
+    for k in all_cards {
         let Some(td) = ws.threads.get(&k.thread) else {
             continue;
         };
@@ -1074,7 +1105,7 @@ pub fn build_dag_layout(
         let Some(st) = ws_eval.card(&k.thread, &k.card) else {
             continue;
         };
-        let (x, y) = pos_of.get(k).copied().unwrap_or((0.0, 0.0));
+        let (x, y) = geom.pos_of.get(k).copied().unwrap_or((0.0, 0.0));
         let (w, h) = (CARD_W, CARD_H);
         let has_unchanged_ref_block = st.referee_current
             && !st.check_modified_since_referee
@@ -1099,14 +1130,15 @@ pub fn build_dag_layout(
                 || st.has_direct_broken_ref()
                 || st.has_direct_corrupt_evidence());
 
-        let (frontier_rank, frontier_action) = frontier_map
+        let (frontier_rank, frontier_action) = ranks
+            .frontier_map
             .get(k)
             .map_or((None, None), |(r, a)| (Some(*r), Some(a.clone())));
-        let signoff_rank = signoff_map.get(k).copied();
+        let signoff_rank = ranks.signoff_map.get(k).copied();
 
         let id = card_node_id(&k.thread, &k.card);
         let glyph = card_status_glyph(st);
-        let direct_uses = count_direct_card_uses(ws, &k.thread, &k.card);
+        let direct_uses = ranks.direct_uses.get(k).copied().unwrap_or(0);
         let (foot_left, foot_right, foot_left_err, foot_right_tone) = card_slot_telemetry(
             td,
             doc,
@@ -1137,7 +1169,8 @@ pub fn build_dag_layout(
             frontier_rank,
             frontier_action,
             raw_priority: doc.frontmatter.priority,
-            effective_priority: eff_prio_map
+            effective_priority: ranks
+                .eff_prio_map
                 .get(k)
                 .copied()
                 .unwrap_or(doc.frontmatter.priority),
@@ -1159,7 +1192,7 @@ pub fn build_dag_layout(
             source_pages: None,
             source_blob: None,
             cite_count: direct_uses,
-            layer: layer_of.get(k).copied().unwrap_or(0),
+            layer: geom.layer_of.get(k).copied().unwrap_or(0),
             x,
             y,
             w,
@@ -1167,11 +1200,203 @@ pub fn build_dag_layout(
         });
     }
 
-    // 7. Collect cited sources / excerpts into Layer -1 (at x = SRC_X, centered near their citers).
-    // Key thread-local bare sources by `(Some(thread), sid)` so distinct thread-local `sources.toml`
-    // entries sharing a key never collide across threads or shadow another thread's library source.
+    (nodes, node_index, blocker_count)
+}
+
+fn source_entry_blob_badge(s: &LibrarySource, sid: &str) -> String {
+    if s.tex_dir.is_some() {
+        "TeX".to_string()
+    } else if s.effective_pdf_blob(sid).is_some() {
+        "PDF".to_string()
+    } else if s.transcript.is_some() {
+        "TXT".to_string()
+    } else {
+        s.effective_kind().short_badge().to_string()
+    }
+}
+
+struct RawSourceEdge {
+    from_node_id: String,
+    to_card: CardKey,
+    severity: EdgeSeverity,
+    is_suspect_source: bool,
+}
+
+struct SourceNodesOutput {
+    source_count: usize,
+    suspect_source_count: usize,
+    source_edges: Vec<RawSourceEdge>,
+}
+
+struct SourceNodeClassification {
+    title: String,
+    state_label: String,
+    tone: BadgeTone,
+    severity: EdgeSeverity,
+    href: String,
+    blockers: Vec<String>,
+    is_suspect: bool,
+}
+
+fn classify_source_node(
+    ws: &Workspace,
+    sid: &str,
+    ex_opt: Option<&str>,
+    raw_ref: &str,
+    first_thread: &str,
+) -> SourceNodeClassification {
+    if let Some(ex) = ex_opt {
+        if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
+            let eff_status = ws.library.effective_excerpt_status(sid, ex);
+            let suspect = ex_doc.frontmatter.suspect;
+            let src_caveat = ws
+                .library
+                .index
+                .sources
+                .get(sid)
+                .is_some_and(|s| s.provenance.is_caveat_source());
+            let has_pdf = ws
+                .library
+                .index
+                .sources
+                .get(sid)
+                .is_some_and(|s| s.expects_pdf_blob());
+            let target_lbl = if has_pdf { "PDF" } else { "source" };
+            let mut blockers = Vec::new();
+            if suspect {
+                blockers.push("Flagged as suspect — pauses downstream Frontier/Cook".into());
+            }
+            match eff_status {
+                EffectiveExcerptStatus::UnreadableReceipt => {
+                    blockers.push(format!(
+                        "Unreadable verification receipt — re-verify against {target_lbl}"
+                    ));
+                }
+                EffectiveExcerptStatus::ModifiedAfterVerify => {
+                    blockers.push(format!(
+                        "Modified after verification — re-verify against {target_lbl}"
+                    ));
+                }
+                EffectiveExcerptStatus::MissingReceipt => {
+                    blockers.push(format!(
+                        "Marked verified without receipt — re-verify against {target_lbl}"
+                    ));
+                }
+                EffectiveExcerptStatus::Draft | EffectiveExcerptStatus::OcrUnverified => {
+                    blockers.push(format!(
+                        "{} excerpt (verify against {target_lbl})",
+                        eff_status.short_label()
+                    ));
+                }
+                EffectiveExcerptStatus::Verified | EffectiveExcerptStatus::Missing => {}
+            }
+            if src_caveat {
+                blockers.push("Caveat source provenance".into());
+            }
+            let (state_label, tone, severity) = if suspect {
+                (
+                    "suspect".to_string(),
+                    BadgeTone::Error,
+                    EdgeSeverity::Blocker,
+                )
+            } else {
+                match eff_status {
+                    EffectiveExcerptStatus::UnreadableReceipt => (
+                        eff_status.short_label().to_string(),
+                        BadgeTone::Error,
+                        EdgeSeverity::Blocker,
+                    ),
+                    EffectiveExcerptStatus::ModifiedAfterVerify
+                    | EffectiveExcerptStatus::MissingReceipt
+                    | EffectiveExcerptStatus::Draft
+                    | EffectiveExcerptStatus::OcrUnverified
+                    | EffectiveExcerptStatus::Missing => (
+                        eff_status.short_label().to_string(),
+                        BadgeTone::Warning,
+                        EdgeSeverity::Warn,
+                    ),
+                    EffectiveExcerptStatus::Verified if src_caveat => (
+                        eff_status.short_label().to_string(),
+                        BadgeTone::Warning,
+                        EdgeSeverity::Warn,
+                    ),
+                    EffectiveExcerptStatus::Verified => (
+                        eff_status.short_label().to_string(),
+                        BadgeTone::Success,
+                        EdgeSeverity::Clean,
+                    ),
+                }
+            };
+            return SourceNodeClassification {
+                title: format!("{sid}: {}", ex_doc.frontmatter.title),
+                state_label,
+                tone,
+                severity,
+                href: format!("/library/{sid}/e/{ex}"),
+                blockers,
+                is_suspect: suspect,
+            };
+        }
+        return SourceNodeClassification {
+            title: raw_ref.to_string(),
+            state_label: "missing excerpt".into(),
+            tone: BadgeTone::Error,
+            severity: EdgeSeverity::Blocker,
+            href: "/library".into(),
+            blockers: vec![format!("Missing library excerpt `{raw_ref}`")],
+            is_suspect: false,
+        };
+    }
+
+    if let Some(resolved) = ws.resolve_source(first_thread, sid) {
+        let (tone, severity, blockers) = if resolved.provenance().is_tainted() {
+            (
+                BadgeTone::Warning,
+                EdgeSeverity::Warn,
+                vec![format!("{} source", resolved.provenance().label())],
+            )
+        } else {
+            (BadgeTone::Muted, EdgeSeverity::Clean, vec![])
+        };
+        let href = match resolved {
+            crate::workspace::ResolvedSource::ThreadLocal(_) => {
+                format!("/t/{first_thread}/ledger")
+            }
+            crate::workspace::ResolvedSource::Library(_) => format!("/library/{sid}"),
+        };
+        return SourceNodeClassification {
+            title: resolved.citation().to_string(),
+            state_label: resolved.provenance().label().to_string(),
+            tone,
+            severity,
+            href,
+            blockers,
+            is_suspect: false,
+        };
+    }
+
+    SourceNodeClassification {
+        title: raw_ref.to_string(),
+        state_label: "undefined source".into(),
+        tone: BadgeTone::Error,
+        severity: EdgeSeverity::Blocker,
+        href: "/library".into(),
+        blockers: vec![format!("Undefined source `{raw_ref}`")],
+        is_suspect: false,
+    }
+}
+
+/// Phase 7: collect cited sources and excerpts into Layer -1 (at `x = SRC_X`), centered near their
+/// citing cards without vertical overlap.
+fn append_source_nodes(
+    ws: &Workspace,
+    all_cards: &BTreeSet<CardKey>,
+    pos_of: &BTreeMap<CardKey, (f64, f64)>,
+    nodes: &mut Vec<GraphNode>,
+    node_index: &mut BTreeMap<String, usize>,
+) -> SourceNodesOutput {
     let mut source_citers: BTreeMap<(Option<String>, String), Vec<CardKey>> = BTreeMap::new();
-    for k in &all_cards {
+    for k in all_cards {
         if let Some(doc) = ws.card(&k.thread, &k.card) {
             let mut seen_card_refs = BTreeSet::new();
             for raw_ref in &doc.frontmatter.sources {
@@ -1223,9 +1448,8 @@ pub fn build_dag_layout(
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    // Prevent vertical overlap among source provenance nodes
     let mut prev_bottom = f64::NEG_INFINITY;
-    let mut source_edges_raw: Vec<(String, CardKey, EdgeSeverity, bool)> = Vec::new();
+    let mut source_edges: Vec<RawSourceEdge> = Vec::new();
     let source_count = src_items.len();
     let mut suspect_source_count = 0usize;
 
@@ -1242,145 +1466,10 @@ pub fn build_dag_layout(
             .as_deref()
             .or_else(|| citers.first().map(|c| c.thread.as_str()))
             .unwrap_or("");
-        let (title, state_label, tone, sev, href, blockers, is_suspect) = if let Some(ex) = ex_opt {
-            if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                let eff_status = ws.library.effective_excerpt_status(sid, ex);
-                let suspect = ex_doc.frontmatter.suspect;
-                let src_caveat = ws
-                    .library
-                    .index
-                    .sources
-                    .get(sid)
-                    .is_some_and(|s| s.provenance.is_caveat_source());
-                let has_pdf = ws
-                    .library
-                    .index
-                    .sources
-                    .get(sid)
-                    .is_some_and(|s| s.expects_pdf_blob());
-                let target_lbl = if has_pdf { "PDF" } else { "source" };
-                let mut bl = Vec::new();
-                if suspect {
-                    suspect_source_count += 1;
-                    bl.push("Flagged as suspect — pauses downstream Frontier/Cook".into());
-                }
-                match eff_status {
-                    EffectiveExcerptStatus::UnreadableReceipt => {
-                        bl.push(format!(
-                            "Unreadable verification receipt — re-verify against {target_lbl}"
-                        ));
-                    }
-                    EffectiveExcerptStatus::ModifiedAfterVerify => {
-                        bl.push(format!(
-                            "Modified after verification — re-verify against {target_lbl}"
-                        ));
-                    }
-                    EffectiveExcerptStatus::MissingReceipt => {
-                        bl.push(format!(
-                            "Marked verified without receipt — re-verify against {target_lbl}"
-                        ));
-                    }
-                    EffectiveExcerptStatus::Draft | EffectiveExcerptStatus::OcrUnverified => {
-                        bl.push(format!(
-                            "{} excerpt (verify against {target_lbl})",
-                            eff_status.short_label()
-                        ));
-                    }
-                    EffectiveExcerptStatus::Verified | EffectiveExcerptStatus::Missing => {}
-                }
-                if src_caveat {
-                    bl.push("Caveat source provenance".into());
-                }
-                let (state_lbl, tone, sev) = if suspect {
-                    (
-                        "suspect".to_string(),
-                        BadgeTone::Error,
-                        EdgeSeverity::Blocker,
-                    )
-                } else {
-                    match eff_status {
-                        EffectiveExcerptStatus::UnreadableReceipt => (
-                            eff_status.short_label().to_string(),
-                            BadgeTone::Error,
-                            EdgeSeverity::Blocker,
-                        ),
-                        EffectiveExcerptStatus::ModifiedAfterVerify
-                        | EffectiveExcerptStatus::MissingReceipt
-                        | EffectiveExcerptStatus::Draft
-                        | EffectiveExcerptStatus::OcrUnverified
-                        | EffectiveExcerptStatus::Missing => (
-                            eff_status.short_label().to_string(),
-                            BadgeTone::Warning,
-                            EdgeSeverity::Warn,
-                        ),
-                        EffectiveExcerptStatus::Verified if src_caveat => (
-                            eff_status.short_label().to_string(),
-                            BadgeTone::Warning,
-                            EdgeSeverity::Warn,
-                        ),
-                        EffectiveExcerptStatus::Verified => (
-                            eff_status.short_label().to_string(),
-                            BadgeTone::Success,
-                            EdgeSeverity::Clean,
-                        ),
-                    }
-                };
-                (
-                    format!("{sid}: {}", ex_doc.frontmatter.title),
-                    state_lbl,
-                    tone,
-                    sev,
-                    format!("/library/{sid}/e/{ex}"),
-                    bl,
-                    suspect,
-                )
-            } else {
-                (
-                    raw_ref.clone(),
-                    "missing excerpt".into(),
-                    BadgeTone::Error,
-                    EdgeSeverity::Blocker,
-                    "/library".into(),
-                    vec![format!("Missing library excerpt `{raw_ref}`")],
-                    false,
-                )
-            }
-        } else if let Some(resolved) = ws.resolve_source(first_thread, sid) {
-            let (tone, sev, bl) = if resolved.provenance().is_tainted() {
-                (
-                    BadgeTone::Warning,
-                    EdgeSeverity::Warn,
-                    vec![format!("{} source", resolved.provenance().label())],
-                )
-            } else {
-                (BadgeTone::Muted, EdgeSeverity::Clean, vec![])
-            };
-            let href = match resolved {
-                crate::workspace::ResolvedSource::ThreadLocal(_) => {
-                    format!("/t/{first_thread}/ledger")
-                }
-                crate::workspace::ResolvedSource::Library(_) => format!("/library/{sid}"),
-            };
-            (
-                resolved.citation().to_string(),
-                resolved.provenance().label().to_string(),
-                tone,
-                sev,
-                href,
-                bl,
-                false,
-            )
-        } else {
-            (
-                raw_ref.clone(),
-                "undefined source".into(),
-                BadgeTone::Error,
-                EdgeSeverity::Blocker,
-                "/library".into(),
-                vec![format!("Undefined source `{raw_ref}`")],
-                false,
-            )
-        };
+        let cls = classify_source_node(ws, sid, ex_opt, &raw_ref, first_thread);
+        if cls.is_suspect {
+            suspect_source_count += 1;
+        }
 
         let nid = match local_thread.as_deref() {
             Some(lt) => source_node_id(&format!("{lt}/{raw_ref}")),
@@ -1392,17 +1481,7 @@ pub fn build_dag_layout(
             let cit = src_entry
                 .map(|s| s.citation.clone())
                 .unwrap_or_else(|| sid.to_string());
-            let blob = src_entry.map(|s| {
-                if s.tex_dir.is_some() {
-                    "TeX".to_string()
-                } else if s.effective_pdf_blob(sid).is_some() {
-                    "PDF".to_string()
-                } else if s.transcript.is_some() {
-                    "TXT".to_string()
-                } else {
-                    s.effective_kind().short_badge().to_string()
-                }
-            });
+            let blob = src_entry.map(|s| source_entry_blob_badge(s, sid));
             (cit, blob)
         } else {
             match ws.resolve_source(first_thread, sid) {
@@ -1410,16 +1489,7 @@ pub fn build_dag_layout(
                     (ts.citation.clone(), None)
                 }
                 Some(crate::workspace::ResolvedSource::Library(s)) => {
-                    let blob = if s.tex_dir.is_some() {
-                        "TeX".to_string()
-                    } else if s.effective_pdf_blob(sid).is_some() {
-                        "PDF".to_string()
-                    } else if s.transcript.is_some() {
-                        "TXT".to_string()
-                    } else {
-                        s.effective_kind().short_badge().to_string()
-                    };
-                    (s.citation.clone(), Some(blob))
+                    (s.citation.clone(), Some(source_entry_blob_badge(s, sid)))
                 }
                 None => (sid.to_string(), None),
             }
@@ -1438,11 +1508,11 @@ pub fn build_dag_layout(
                         human_verified: false,
                     },
                     None,
-                    title.clone(),
+                    cls.title.clone(),
                 )
             }
         } else {
-            let g = match tone {
+            let g = match cls.tone {
                 BadgeTone::Error => CardStatusGlyph {
                     tone: "err",
                     quiet_code: "MISS",
@@ -1462,9 +1532,9 @@ pub fn build_dag_layout(
                     human_verified: false,
                 },
             };
-            (g, None, title.clone())
+            (g, None, cls.title.clone())
         };
-        let src_foot_left = if is_suspect {
+        let src_foot_left = if cls.is_suspect {
             "blocks frontier".to_string()
         } else {
             sid.to_string()
@@ -1487,16 +1557,16 @@ pub fn build_dag_layout(
             slug: raw_ref.clone(),
             title: display_title,
             card_kind: None,
-            state_label,
-            tone,
+            state_label: cls.state_label,
+            tone: cls.tone,
             short_hash: "src".into(),
-            href,
+            href: cls.href,
             is_external: false,
             statement_locked: false,
             statement_lock_broken: false,
             check_modified_since_referee: false,
             has_unchanged_ref_block: false,
-            is_suspect,
+            is_suspect: cls.is_suspect,
             needs_proof_work: false,
             frontier_rank: None,
             frontier_action: None,
@@ -1505,15 +1575,15 @@ pub fn build_dag_layout(
             signoff_rank: None,
             direct_signoff_count: 0,
             inherited_signoff_count: 0,
-            blockers,
+            blockers: cls.blockers,
             status_tone: src_glyph.tone.to_string(),
             quiet_code: src_glyph.quiet_code.to_string(),
             header_code: src_glyph.header_code.to_string(),
             human_verified: false,
             foot_left: src_foot_left,
-            foot_left_err: is_suspect || src_glyph.tone == "err",
+            foot_left_err: cls.is_suspect || src_glyph.tone == "err",
             foot_right: src_foot_right,
-            foot_right_tone: if is_suspect || src_glyph.tone == "err" {
+            foot_right_tone: if cls.is_suspect || src_glyph.tone == "err" {
                 "t-err".to_string()
             } else {
                 "t-sub".to_string()
@@ -1532,16 +1602,43 @@ pub fn build_dag_layout(
         });
 
         for ck in citers {
-            source_edges_raw.push((nid.clone(), ck, sev, is_suspect));
+            source_edges.push(RawSourceEdge {
+                from_node_id: nid.clone(),
+                to_card: ck,
+                severity: cls.severity,
+                is_suspect_source: cls.is_suspect,
+            });
         }
     }
 
-    // 8. Build SVG edges + full transitive upstream/downstream cone maps.
+    SourceNodesOutput {
+        source_count,
+        suspect_source_count,
+        source_edges,
+    }
+}
+
+struct EdgesAndConesOutput {
+    edges: Vec<GraphEdge>,
+    card_edge_count: usize,
+    upstream: BTreeMap<String, Vec<String>>,
+    downstream: BTreeMap<String, Vec<String>>,
+}
+
+/// Phase 8: build SVG edges and cycle-safe transitive upstream/downstream node cone maps.
+fn build_edges_and_cones(
+    ws_eval: &WorkspaceEvaluation,
+    nodes: &[GraphNode],
+    node_index: &BTreeMap<String, usize>,
+    raw_card_edges: &[(CardKey, CardKey)],
+    back_edges: &BTreeSet<(CardKey, CardKey)>,
+    source_edges: Vec<RawSourceEdge>,
+) -> EdgesAndConesOutput {
     let mut edges: Vec<GraphEdge> = Vec::new();
     let mut fwd_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut rev_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-    for (u, v) in &raw_card_edges {
+    for (u, v) in raw_card_edges {
         let uid = card_node_id(&u.thread, &u.card);
         let vid = card_node_id(&v.thread, &v.card);
         let Some(&ui) = node_index.get(&uid) else {
@@ -1578,8 +1675,9 @@ pub fn build_dag_layout(
 
     let card_edge_count = edges.len();
 
-    for (src_nid, ck, sev, is_suspect_source) in source_edges_raw {
-        let vid = card_node_id(&ck.thread, &ck.card);
+    for raw in source_edges {
+        let src_nid = raw.from_node_id;
+        let vid = card_node_id(&raw.to_card.thread, &raw.to_card.card);
         let Some(&ui) = node_index.get(&src_nid) else {
             continue;
         };
@@ -1590,11 +1688,11 @@ pub fn build_dag_layout(
         edges.push(GraphEdge {
             from: src_nid.clone(),
             to: vid.clone(),
-            severity: sev,
+            severity: raw.severity,
             is_cross_thread: false,
             is_cycle: false,
             is_source: true,
-            is_suspect_source,
+            is_suspect_source: raw.is_suspect_source,
             path_d,
         });
         fwd_all
@@ -1604,7 +1702,6 @@ pub fn build_dag_layout(
         rev_all.entry(vid).or_default().push(src_nid);
     }
 
-    // BFS transitive cones for every node (safe against cycles via `seen` set)
     let bfs = |start: &str, adj: &BTreeMap<String, Vec<String>>| -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut q = VecDeque::new();
@@ -1626,12 +1723,72 @@ pub fn build_dag_layout(
 
     let mut upstream = BTreeMap::new();
     let mut downstream = BTreeMap::new();
-    for n in &nodes {
+    for n in nodes {
         upstream.insert(n.id.clone(), bfs(&n.id, &rev_all));
         downstream.insert(n.id.clone(), bfs(&n.id, &fwd_all));
     }
 
-    // Bounding box of active cards + lanes (plus any always-visible suspect SRC nodes).
+    EdgesAndConesOutput {
+        edges,
+        card_edge_count,
+        upstream,
+        downstream,
+    }
+}
+
+pub fn build_dag_layout(
+    ws: &Workspace,
+    ws_eval: &WorkspaceEvaluation,
+    scope: GraphScope<'_>,
+) -> DagLayout {
+    let (primary_cards, external_cards, all_cards) = collect_scope_cards(ws, scope);
+
+    let thread_filter = match scope {
+        GraphScope::Thread(slug) => Some(slug),
+        GraphScope::Workspace => None,
+    };
+    let frontier = compute_next_frontier(ws, ws_eval, thread_filter);
+    let mut frontier_map: BTreeMap<CardKey, (usize, String)> = BTreeMap::new();
+    for (idx, item) in frontier.iter().enumerate() {
+        frontier_map.insert(
+            CardKey::new(&item.thread, &item.card),
+            (idx + 1, item.suggested_action.clone()),
+        );
+    }
+    let signoff = compute_signoff_queue(ws, ws_eval, thread_filter);
+    let mut signoff_map: BTreeMap<CardKey, usize> = BTreeMap::new();
+    for (idx, item) in signoff.iter().enumerate() {
+        signoff_map.insert(CardKey::new(&item.thread, &item.card), idx + 1);
+    }
+    let ranks = CardRankingContext {
+        frontier_map,
+        signoff_map,
+        eff_prio_map: compute_effective_priorities(ws, None),
+        direct_uses: precompute_direct_uses(ws),
+    };
+
+    let geom = assign_layers_and_positions(ws, ws_eval, scope, &all_cards, &external_cards);
+    let (mut nodes, mut node_index, blocker_count) =
+        build_card_nodes(ws, ws_eval, &all_cards, &external_cards, &geom, &ranks);
+    let SourceNodesOutput {
+        source_count,
+        suspect_source_count,
+        source_edges,
+    } = append_source_nodes(ws, &all_cards, &geom.pos_of, &mut nodes, &mut node_index);
+    let EdgesAndConesOutput {
+        edges,
+        card_edge_count,
+        upstream,
+        downstream,
+    } = build_edges_and_cones(
+        ws_eval,
+        &nodes,
+        &node_index,
+        &geom.raw_card_edges,
+        &geom.back_edges,
+        source_edges,
+    );
+
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -1645,7 +1802,7 @@ pub fn build_dag_layout(
         max_x = max_x.max(n.x + n.w);
         max_y = max_y.max(n.y + n.h);
     }
-    for lane in &lanes {
+    for lane in &geom.lanes {
         min_x = min_x.min(lane.x);
         min_y = min_y.min(lane.y);
         max_x = max_x.max(lane.x + lane.w);
@@ -1668,7 +1825,7 @@ pub fn build_dag_layout(
         signoff_count: signoff.len(),
         nodes,
         edges,
-        lanes,
+        lanes: geom.lanes,
         upstream,
         downstream,
         min_x,

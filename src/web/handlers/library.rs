@@ -1,9 +1,10 @@
 use crate::library::{
-    EditSourceOpts, ManualSourceOpts, SaveExcerptError, add_arxiv_source, add_doi_source,
-    add_grouped_reference_excerpt, add_reference_source, add_url_pdf, create_excerpt_with_meta,
-    edit_library_source, import_bibtex_str, normalize_arxiv_id, normalize_doi,
-    parse_grouped_ref_target, parse_locator_input, save_excerpt_raw, search_library_in_data,
-    set_excerpt_status, set_excerpt_suspect_with_reason, verify_all_source_excerpts,
+    CreateExcerptOpts, EditSourceOpts, ManualSourceOpts, SaveExcerptError, add_arxiv_source,
+    add_doi_source, add_grouped_reference_excerpt, add_reference_source, add_url_pdf,
+    create_excerpt_with_meta, edit_library_source, import_bibtex_str, normalize_arxiv_id,
+    normalize_doi, parse_grouped_ref_target, parse_locator_input, save_excerpt_raw,
+    search_library_in_data, set_excerpt_status, set_excerpt_suspect_with_reason,
+    verify_all_source_excerpts,
 };
 use crate::model::{ExcerptStatus, SourceKind};
 use crate::web::views;
@@ -671,13 +672,13 @@ pub async fn library_new_excerpt_handler(
         &state.root,
         &source,
         form.title.trim(),
-        pages.as_deref(),
-        page_num,
-        locator.as_deref(),
-        ExcerptStatus::Draft,
-        None,
-        &[],
-        &[],
+        CreateExcerptOpts {
+            pages: pages.as_deref(),
+            page_start: page_num,
+            locator: locator.as_deref(),
+            initial_status: ExcerptStatus::Draft,
+            ..CreateExcerptOpts::default()
+        },
     ) {
         Ok((ex_slug, _)) => {
             let dest = append_thread_param(
@@ -843,15 +844,14 @@ pub async fn library_audit_excerpt_handler(
         return Redirect::to(&format!("/t/{ot}/c/{oc}?msg={msg}")).into_response();
     }
     let ex_ref = format!("{source}#{excerpt}");
-    match crate::workspace::create_card_from_excerpt_with_rewire(
+    match crate::workspace::create_card_from_excerpt(
         &state.root,
         &target_thread,
         &ex_ref,
-        None,
-        None,
-        false,
-        false,
-        want_rewire,
+        crate::workspace::FromExcerptOptions {
+            rewire: want_rewire,
+            ..Default::default()
+        },
     ) {
         Ok(out) => {
             let msg = if want_rewire && !out.rewired_citers.is_empty() {

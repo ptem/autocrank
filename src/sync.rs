@@ -1,4 +1,4 @@
-use crate::library::{excerpt_body_hash, hydrate_arxiv_source, hydrate_url_pdf, load_library};
+use crate::library::{excerpt_body_hash, hydrate_remote_sources};
 use crate::manuscript::ManuscriptVerifyReceipt;
 use crate::merge::{
     MergeOutcome, StructuredFileKind, classify_structured_path, classify_structured_path_in_repo,
@@ -2330,47 +2330,18 @@ fn extract_card_hashes_for_evidence(
 }
 
 async fn hydrate_new_sources_readonly(root: &Path, changelog: &mut SyncChangelog) {
-    let lib = load_library(root);
-    for (slug, src) in &lib.index.sources {
-        let missing_pdf = src.expects_pdf_blob()
-            && crate::library::resolve_local_pdf_blob(root, slug, src).is_err();
-        let missing_tex = src
-            .tex_dir
-            .as_ref()
-            .is_some_and(|d| !root.join("library").join(d).is_dir());
-        if !missing_pdf && !missing_tex {
-            continue;
-        }
-        if let Some(ref aid) = src.arxiv_id {
-            match hydrate_arxiv_source(root, slug, src).await {
-                Ok(()) => changelog
-                    .hydrated_sources
-                    .push(format!("{slug} (arXiv:{aid})")),
-                Err(e) => changelog
-                    .hydrate_warnings
-                    .push(format!("could not fetch `{slug}` (arXiv:{aid}): {e}")),
-            }
-        } else if let Some(url) = src.downloadable_pdf_url() {
-            match hydrate_url_pdf(root, slug, src).await {
-                Ok(warn) => {
-                    changelog.hydrated_sources.push(format!("{slug} ({url})"));
-                    if let Some(w) = warn {
-                        changelog.hydrate_warnings.push(w);
-                    }
-                }
-                Err(e) => changelog
-                    .hydrate_warnings
-                    .push(format!("could not fetch `{slug}` ({url}): {e}")),
-            }
-        } else if missing_pdf {
-            let sha_short = src
-                .sha256
-                .as_deref()
-                .map_or("unknown", |h| &h[..12.min(h.len())]);
-            changelog
-                .missing_local_pdfs
-                .push(format!("{slug} (sha256 {sha_short}) — {}", src.citation));
-        }
+    let rep = hydrate_remote_sources(root).await;
+    for (slug, origin) in rep.hydrated {
+        changelog
+            .hydrated_sources
+            .push(format!("{slug} ({origin})"));
+    }
+    changelog.hydrate_warnings.extend(rep.warnings);
+    for (slug, citation, sha) in rep.missing_local_pdfs {
+        let sha_short = sha.as_deref().map_or("unknown", |h| &h[..12.min(h.len())]);
+        changelog
+            .missing_local_pdfs
+            .push(format!("{slug} (sha256 {sha_short}) — {citation}"));
     }
 }
 

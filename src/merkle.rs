@@ -1,9 +1,9 @@
+pub use crate::frontier::*;
 use crate::library::{EffectiveExcerptStatus, parse_source_ref, resolve_excerpt_context_ref};
 use crate::model::*;
 use crate::workspace::{ThreadData, Workspace, safe_join};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -244,20 +244,18 @@ pub fn evaluate_workspace(ws: &Workspace) -> WorkspaceEvaluation {
     }
 
     // 2. Compute derived epistemic state and transitive typed taint propagation across threads.
+    let derive_ctx = DeriveContext {
+        ws,
+        hashes: &hashes,
+        legacy_hashes: &legacy_hashes,
+        cycles: &cycles,
+    };
     let mut all_states: BTreeMap<CardKey, DerivedClaimState> = BTreeMap::new();
     for (t_slug, td) in &ws.threads {
         for c_id in td.claims.keys() {
             let key = CardKey::new(t_slug, c_id);
             let mut visiting = BTreeSet::new();
-            derive_card(
-                ws,
-                &key,
-                &mut visiting,
-                &hashes,
-                &legacy_hashes,
-                &cycles,
-                &mut all_states,
-            );
+            derive_card(&derive_ctx, &key, &mut visiting, &mut all_states);
         }
     }
 
@@ -914,95 +912,66 @@ fn flagged_reason_and_tone(
     ("source caveat", BadgeTone::Warning)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy monolith; split incrementally"
-)]
-fn derive_card(
-    ws: &Workspace,
-    key: &CardKey,
-    visiting: &mut BTreeSet<CardKey>,
-    hashes: &BTreeMap<CardKey, String>,
-    legacy_hashes: &BTreeMap<CardKey, String>,
-    cycles: &BTreeSet<CardKey>,
-    states: &mut BTreeMap<CardKey, DerivedClaimState>,
-) -> DerivedClaimState {
-    if let Some(st) = states.get(key) {
-        return st.clone();
-    }
+struct DeriveContext<'a> {
+    ws: &'a Workspace,
+    hashes: &'a BTreeMap<CardKey, String>,
+    legacy_hashes: &'a BTreeMap<CardKey, String>,
+    cycles: &'a BTreeSet<CardKey>,
+}
 
-    let thread = &ws.threads[&key.thread];
-    let claim = &thread.claims[&key.card];
-    let kind = claim.frontmatter.kind;
-    let statement_hash = compute_card_statement_hash(kind, &claim.statement_section);
-    let merkle_hash = hashes.get(key).cloned().unwrap_or_else(|| "0000000".into());
-    let legacy_merkle_hash = legacy_hashes
-        .get(key)
-        .filter(|lh| *lh != &merkle_hash)
-        .cloned();
-    let short_hash = merkle_hash.chars().take(7).collect::<String>();
+#[derive(Default)]
+struct CardTaintAcc {
+    entries: Vec<TaintEntry>,
+    diagnostics: Vec<String>,
+}
 
-    let matches_receipt = |rec_hash: &str| -> bool {
-        rec_hash == merkle_hash || legacy_merkle_hash.as_deref() == Some(rec_hash)
-    };
+struct CardEvidenceSummary {
+    has_failed_falsify: bool,
+    has_passed_falsification: bool,
+    has_passed_formal: bool,
+    has_passed_sanity: bool,
+    has_any_passed_check: bool,
+    has_failed_check: bool,
+    referee_current: bool,
+    referee_stale: bool,
+    referee_verdict: Option<RefereeVerdict>,
+    human_current: bool,
+    human_stale: bool,
+    referee_gap_waived: bool,
+    check_modified_since_referee: bool,
+}
 
-    let ev = thread.evidence.get(&key.card);
-    let statement_locked = ev
-        .and_then(|e| e.locked_statement_hash.as_deref())
-        .is_some();
-    let statement_lock_broken = ev
-        .and_then(|e| e.locked_statement_hash.as_deref())
-        .is_some_and(|lh| lh != statement_hash);
-
-    if cycles.contains(key) || !visiting.insert(key.clone()) {
-        let cyc_entry = TaintEntry {
+fn push_direct_structural_ref_error(acc: &mut CardTaintAcc, msg: String) {
+    acc.diagnostics.push(msg.clone());
+    push_taint_entry(
+        &mut acc.entries,
+        TaintEntry {
             category: TaintCategory::Structural,
-            kind: TaintKind::DependencyCycle,
-            message: "dependency cycle".into(),
+            kind: TaintKind::BrokenReference,
+            message: msg,
             direct: true,
             origin: None,
             excerpt_ref: None,
-        };
-        let st = DerivedClaimState {
-            merkle_hash,
-            legacy_merkle_hash,
-            short_hash,
-            statement_hash,
-            kind,
-            state: EpistemicState::Cycle,
-            label: "Dependency cycle".into(),
-            tone: BadgeTone::Error,
-            is_clean_green: false,
-            taints: vec![cyc_entry.message.clone()],
-            taint_entries: vec![cyc_entry],
-            diagnostics: vec!["circular dependency detected".into()],
-            referee_current: false,
-            referee_stale: false,
-            human_current: false,
-            human_stale: false,
-            referee_gap_waived: false,
-            has_passed_falsification: false,
-            has_passed_formal: false,
-            has_any_passed_check: false,
-            has_cx_witness: false,
-            has_failed_check: false,
-            statement_locked,
-            statement_lock_broken,
-            check_modified_since_referee: false,
-        };
-        states.insert(key.clone(), st.clone());
-        return st;
-    }
+        },
+    );
+}
 
-    let mut taint_entries: Vec<TaintEntry> = Vec::new();
-    let mut diagnostics: Vec<String> = Vec::new();
-
+/// Phase 1 of `derive_card`: validate locks, corrupt evidence, proof_file, conventions,
+/// cited sources/excerpts, audited_excerpt, check paths, and lean_file.
+fn validate_card_references(
+    ws: &Workspace,
+    key: &CardKey,
+    thread: &ThreadData,
+    claim: &ClaimDoc,
+    statement_lock_broken: bool,
+    acc: &mut CardTaintAcc,
+) {
     if statement_lock_broken {
-        diagnostics.push(
+        acc.diagnostics.push(
             "statement lock broken: statement changed while locked (revert edit or run `autocrank lock-statement --unlock`)".into(),
         );
         push_taint_entry(
-            &mut taint_entries,
+            &mut acc.entries,
             TaintEntry {
                 category: TaintCategory::Structural,
                 kind: TaintKind::StatementLockBroken,
@@ -1015,12 +984,12 @@ fn derive_card(
     }
 
     if let Some(ev_err) = thread.invalid_evidence.get(&key.card) {
-        diagnostics.push(format!(
+        acc.diagnostics.push(format!(
             "corrupt evidence receipt `.evidence/{}/{}.json`: {ev_err}",
             key.thread, key.card
         ));
         push_taint_entry(
-            &mut taint_entries,
+            &mut acc.entries,
             TaintEntry {
                 category: TaintCategory::Structural,
                 kind: TaintKind::CorruptEvidence,
@@ -1032,14 +1001,13 @@ fn derive_card(
         );
     }
 
-    // Check missing files, broken `#label` fragments, or references
     if let Some(ref pf) = claim.frontmatter.proof_file
         && let Err(err) = crate::proof_file::resolve_proof_file(&thread.dir, pf)
     {
         let msg = err.to_string();
-        diagnostics.push(msg.clone());
+        acc.diagnostics.push(msg.clone());
         push_taint_entry(
-            &mut taint_entries,
+            &mut acc.entries,
             TaintEntry {
                 category: TaintCategory::Structural,
                 kind: TaintKind::BrokenProofFile,
@@ -1052,9 +1020,10 @@ fn derive_card(
     }
     for cid in &claim.frontmatter.conventions {
         if ws.resolve_convention(&key.thread, cid).is_none() {
-            diagnostics.push(format!("undefined convention `{cid}`"));
+            acc.diagnostics
+                .push(format!("undefined convention `{cid}`"));
             push_taint_entry(
-                &mut taint_entries,
+                &mut acc.entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
                     kind: TaintKind::BrokenReference,
@@ -1075,9 +1044,10 @@ fn derive_card(
         if let Some(ex_slug) = ex_opt {
             match excerpt_doc {
                 None => {
-                    diagnostics.push(format!("missing library excerpt `{sid}#{ex_slug}`"));
+                    acc.diagnostics
+                        .push(format!("missing library excerpt `{sid}#{ex_slug}`"));
                     push_taint_entry(
-                        &mut taint_entries,
+                        &mut acc.entries,
                         TaintEntry {
                             category: TaintCategory::Structural,
                             kind: TaintKind::BrokenReference,
@@ -1103,8 +1073,8 @@ fn derive_card(
                         ex_slug,
                         d,
                         &mut seen_ctx,
-                        &mut taint_entries,
-                        &mut diagnostics,
+                        &mut acc.entries,
+                        &mut acc.diagnostics,
                     );
                 }
             }
@@ -1125,7 +1095,7 @@ fn derive_card(
                 {
                     let (cat, tk) = source_taint_cat(src.provenance);
                     push_taint_entry(
-                        &mut taint_entries,
+                        &mut acc.entries,
                         TaintEntry {
                             category: cat,
                             kind: tk,
@@ -1139,36 +1109,14 @@ fn derive_card(
                 if let Some(ref sp) = src.path {
                     match safe_join(&thread.dir, sp) {
                         Ok(p) if p.is_file() => {}
-                        Ok(_) => {
-                            let msg = format!("source `{sid}` missing file `{sp}`");
-                            diagnostics.push(msg.clone());
-                            push_taint_entry(
-                                &mut taint_entries,
-                                TaintEntry {
-                                    category: TaintCategory::Structural,
-                                    kind: TaintKind::BrokenReference,
-                                    message: msg,
-                                    direct: true,
-                                    origin: None,
-                                    excerpt_ref: None,
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            let msg = format!("source `{sid}` invalid path: {e}");
-                            diagnostics.push(msg.clone());
-                            push_taint_entry(
-                                &mut taint_entries,
-                                TaintEntry {
-                                    category: TaintCategory::Structural,
-                                    kind: TaintKind::BrokenReference,
-                                    message: msg,
-                                    direct: true,
-                                    origin: None,
-                                    excerpt_ref: None,
-                                },
-                            );
-                        }
+                        Ok(_) => push_direct_structural_ref_error(
+                            acc,
+                            format!("source `{sid}` missing file `{sp}`"),
+                        ),
+                        Err(e) => push_direct_structural_ref_error(
+                            acc,
+                            format!("source `{sid}` invalid path: {e}"),
+                        ),
                     }
                 }
             }
@@ -1181,7 +1129,7 @@ fn derive_card(
                 {
                     let (cat, tk) = source_taint_cat(lsrc.provenance);
                     push_taint_entry(
-                        &mut taint_entries,
+                        &mut acc.entries,
                         TaintEntry {
                             category: cat,
                             kind: tk,
@@ -1194,9 +1142,9 @@ fn derive_card(
                 }
             }
             None => {
-                diagnostics.push(format!("undefined source `{sid}`"));
+                acc.diagnostics.push(format!("undefined source `{sid}`"));
                 push_taint_entry(
-                    &mut taint_entries,
+                    &mut acc.entries,
                     TaintEntry {
                         category: TaintCategory::Structural,
                         kind: TaintKind::BrokenReference,
@@ -1219,123 +1167,66 @@ fn derive_card(
                 .is_some()
         });
         if !resolved {
-            let msg = format!("unresolved audited_excerpt `{raw_ae}`");
-            diagnostics.push(msg.clone());
-            push_taint_entry(
-                &mut taint_entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::BrokenReference,
-                    message: msg,
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: None,
-                },
-            );
+            push_direct_structural_ref_error(acc, format!("unresolved audited_excerpt `{raw_ae}`"));
         }
     }
     for ch in &claim.frontmatter.checks {
         match safe_join(&thread.dir, &ch.path) {
             Ok(p) if p.is_file() => {}
-            Ok(_) => {
-                let msg = format!("check `{}` missing file `{}`", ch.id, ch.path);
-                diagnostics.push(msg.clone());
-                push_taint_entry(
-                    &mut taint_entries,
-                    TaintEntry {
-                        category: TaintCategory::Structural,
-                        kind: TaintKind::BrokenReference,
-                        message: msg,
-                        direct: true,
-                        origin: None,
-                        excerpt_ref: None,
-                    },
-                );
-            }
-            Err(e) => {
-                let msg = format!("check `{}` invalid path: {e}", ch.id);
-                diagnostics.push(msg.clone());
-                push_taint_entry(
-                    &mut taint_entries,
-                    TaintEntry {
-                        category: TaintCategory::Structural,
-                        kind: TaintKind::BrokenReference,
-                        message: msg,
-                        direct: true,
-                        origin: None,
-                        excerpt_ref: None,
-                    },
-                );
-            }
+            Ok(_) => push_direct_structural_ref_error(
+                acc,
+                format!("check `{}` missing file `{}`", ch.id, ch.path),
+            ),
+            Err(e) => push_direct_structural_ref_error(
+                acc,
+                format!("check `{}` invalid path: {e}", ch.id),
+            ),
         }
         if ch.kind == CheckKind::FormalProof && ch.target.is_none() {
-            let msg = format!(
-                "formal_proof check `{}` requires `target` theorem name",
-                ch.id
-            );
-            diagnostics.push(msg.clone());
-            push_taint_entry(
-                &mut taint_entries,
-                TaintEntry {
-                    category: TaintCategory::Structural,
-                    kind: TaintKind::BrokenReference,
-                    message: msg,
-                    direct: true,
-                    origin: None,
-                    excerpt_ref: None,
-                },
+            push_direct_structural_ref_error(
+                acc,
+                format!(
+                    "formal_proof check `{}` requires `target` theorem name",
+                    ch.id
+                ),
             );
         }
     }
     if let Some(ref lf) = claim.frontmatter.lean_file {
         match safe_join(&thread.dir, lf) {
             Ok(p) if p.is_file() => {}
-            Ok(_) => {
-                let msg = format!("lean_file `{lf}` not found");
-                diagnostics.push(msg.clone());
-                push_taint_entry(
-                    &mut taint_entries,
-                    TaintEntry {
-                        category: TaintCategory::Structural,
-                        kind: TaintKind::BrokenReference,
-                        message: msg,
-                        direct: true,
-                        origin: None,
-                        excerpt_ref: None,
-                    },
-                );
-            }
+            Ok(_) => push_direct_structural_ref_error(acc, format!("lean_file `{lf}` not found")),
             Err(e) => {
-                let msg = format!("lean_file invalid path `{lf}`: {e}");
-                diagnostics.push(msg.clone());
-                push_taint_entry(
-                    &mut taint_entries,
-                    TaintEntry {
-                        category: TaintCategory::Structural,
-                        kind: TaintKind::BrokenReference,
-                        message: msg,
-                        direct: true,
-                        origin: None,
-                        excerpt_ref: None,
-                    },
-                );
+                push_direct_structural_ref_error(acc, format!("lean_file invalid path `{lf}`: {e}"))
             }
         }
     }
+}
 
-    // Upstream dependency evaluation & transitive typed taint propagation (local and cross-thread)
+/// Phase 2 of `derive_card`: recursively derive upstream deps and propagate typed taints.
+fn propagate_upstream_taints(
+    ctx: &DeriveContext<'_>,
+    key: &CardKey,
+    claim: &ClaimDoc,
+    visiting: &mut BTreeSet<CardKey>,
+    states: &mut BTreeMap<CardKey, DerivedClaimState>,
+    acc: &mut CardTaintAcc,
+) {
+    let kind = claim.frontmatter.kind;
     for raw_dep in &claim.frontmatter.deps {
         let (dep_t, dep_c) = parse_card_ref(&key.thread, raw_dep);
         let dk = CardKey::new(dep_t, dep_c);
         let dep_disp = dk.display_for(&key.thread);
-        let exists = ws
+        let exists = ctx
+            .ws
             .threads
             .get(dep_t)
             .is_some_and(|td| td.claims.contains_key(dep_c));
         if !exists {
-            diagnostics.push(format!("missing upstream card `{dep_disp}`"));
+            acc.diagnostics
+                .push(format!("missing upstream card `{dep_disp}`"));
             push_taint_entry(
-                &mut taint_entries,
+                &mut acc.entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
                     kind: TaintKind::BrokenReference,
@@ -1350,7 +1241,7 @@ fn derive_card(
         if kind == CardKind::DeadEnd {
             continue;
         }
-        let up = derive_card(ws, &dk, visiting, hashes, legacy_hashes, cycles, states);
+        let up = derive_card(ctx, &dk, visiting, states);
         let up_clean_role = matches!(
             up.state,
             EpistemicState::RefereedPass
@@ -1360,9 +1251,10 @@ fn derive_card(
                 | EpistemicState::Example
         );
         if up.state == EpistemicState::DeadEnd {
-            diagnostics.push(format!("depends on DEAD card `{dep_disp}`"));
+            acc.diagnostics
+                .push(format!("depends on DEAD card `{dep_disp}`"));
             push_taint_entry(
-                &mut taint_entries,
+                &mut acc.entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
                     kind: TaintKind::DeadDep,
@@ -1375,11 +1267,11 @@ fn derive_card(
             continue;
         }
         if claim.frontmatter.lifecycle == Lifecycle::Active
-            && let Some(dep_doc) = ws.card(dep_t, dep_c)
+            && let Some(dep_doc) = ctx.ws.card(dep_t, dep_c)
             && dep_doc.frontmatter.lifecycle != Lifecycle::Active
         {
             push_taint_entry(
-                &mut taint_entries,
+                &mut acc.entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
                     kind: TaintKind::UpstreamStatus,
@@ -1391,7 +1283,7 @@ fn derive_card(
             );
         } else if !up_clean_role {
             push_taint_entry(
-                &mut taint_entries,
+                &mut acc.entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
                     kind: TaintKind::UpstreamStatus,
@@ -1403,7 +1295,7 @@ fn derive_card(
             );
         } else if up.has_failed_check {
             push_taint_entry(
-                &mut taint_entries,
+                &mut acc.entries,
                 TaintEntry {
                     category: TaintCategory::Structural,
                     kind: TaintKind::UpstreamStatus,
@@ -1432,7 +1324,7 @@ fn derive_card(
                 ut.message.clone()
             };
             push_taint_entry(
-                &mut taint_entries,
+                &mut acc.entries,
                 TaintEntry {
                     category: ut.category,
                     kind: ut.kind,
@@ -1444,8 +1336,23 @@ fn derive_card(
             );
         }
     }
+}
 
-    // Evaluate bound checks against canonical or read-time legacy Merkle hash
+/// Phase 3 of `derive_card`: evaluate bound checks, referee receipt, human sign-off, and
+/// evidence-level structural taints (duplicate check IDs, formal thread requirements, waivers).
+fn evaluate_card_evidence(
+    thread: &ThreadData,
+    claim: &ClaimDoc,
+    ev: Option<&EvidenceFile>,
+    merkle_hash: &str,
+    legacy_merkle_hash: Option<&str>,
+    acc: &mut CardTaintAcc,
+) -> CardEvidenceSummary {
+    let kind = claim.frontmatter.kind;
+    let matches_receipt = |rec_hash: &str| -> bool {
+        rec_hash == merkle_hash || legacy_merkle_hash == Some(rec_hash)
+    };
+
     let mut has_failed_falsify = false;
     let mut has_passed_falsification = false;
     let mut has_passed_formal = false;
@@ -1462,9 +1369,10 @@ fn derive_card(
         }
     }
     for dup_id in &duplicate_check_ids {
-        diagnostics.push(format!("duplicate check id `{dup_id}`"));
+        acc.diagnostics
+            .push(format!("duplicate check id `{dup_id}`"));
         push_taint_entry(
-            &mut taint_entries,
+            &mut acc.entries,
             TaintEntry {
                 category: TaintCategory::Structural,
                 kind: TaintKind::DuplicateCheckId,
@@ -1508,10 +1416,10 @@ fn derive_card(
         }
     }
 
-    // Evaluate referee & human sign-off against canonical or legacy Merkle hash
     let referee = ev.and_then(|e| e.referee.as_ref());
     let referee_current = referee.is_some_and(|r| matches_receipt(&r.claim_hash));
     let referee_stale = referee.is_some_and(|r| !matches_receipt(&r.claim_hash));
+    let referee_verdict = referee.map(|r| r.verdict);
 
     let check_modified_since_referee = referee_current
         && referee.is_some_and(|rr| {
@@ -1535,11 +1443,10 @@ fn derive_card(
         && is_formal_thread
         && claim.frontmatter.lifecycle == Lifecycle::Active
         && !has_passed_formal
-        && (human_current
-            || (referee_current && referee.is_some_and(|r| r.verdict == RefereeVerdict::Pass)))
+        && (human_current || (referee_current && referee_verdict == Some(RefereeVerdict::Pass)))
     {
         push_taint_entry(
-            &mut taint_entries,
+            &mut acc.entries,
             TaintEntry {
                 category: TaintCategory::Structural,
                 kind: TaintKind::MissingFormalCheck,
@@ -1552,7 +1459,7 @@ fn derive_card(
     }
     if kind == CardKind::Claim && has_passed_formal && check_modified_since_referee {
         push_taint_entry(
-            &mut taint_entries,
+            &mut acc.entries,
             TaintEntry {
                 category: TaintCategory::Structural,
                 kind: TaintKind::FormalCheckModified,
@@ -1576,11 +1483,11 @@ fn derive_card(
     if kind == CardKind::Claim
         && human_current
         && referee_current
-        && referee.is_some_and(|r| r.verdict == RefereeVerdict::Gap)
+        && referee_verdict == Some(RefereeVerdict::Gap)
         && !referee_gap_waived
     {
         push_taint_entry(
-            &mut taint_entries,
+            &mut acc.entries,
             TaintEntry {
                 category: TaintCategory::Structural,
                 kind: TaintKind::OpenRefereeGap,
@@ -1594,11 +1501,11 @@ fn derive_card(
     if kind == CardKind::Claim
         && human_current
         && referee_current
-        && referee.is_some_and(|r| r.verdict == RefereeVerdict::Abstain)
+        && referee_verdict == Some(RefereeVerdict::Abstain)
         && human.is_some_and(|h| h.note.trim().is_empty())
     {
         push_taint_entry(
-            &mut taint_entries,
+            &mut acc.entries,
             TaintEntry {
                 category: TaintCategory::Structural,
                 kind: TaintKind::AbstainSignoffNoteRequired,
@@ -1610,17 +1517,41 @@ fn derive_card(
         );
     }
 
-    // Compute raw epistemic state based on CardKind
+    CardEvidenceSummary {
+        has_failed_falsify,
+        has_passed_falsification,
+        has_passed_formal,
+        has_passed_sanity,
+        has_any_passed_check,
+        has_failed_check,
+        referee_current,
+        referee_stale,
+        referee_verdict,
+        human_current,
+        human_stale,
+        referee_gap_waived,
+        check_modified_since_referee,
+    }
+}
+
+/// Phase 4 of `derive_card`: classify `(EpistemicState, label, tone, is_clean_green)`.
+fn classify_epistemic_state(
+    kind: CardKind,
+    ev: &CardEvidenceSummary,
+    acc: &CardTaintAcc,
+    statement_lock_broken: bool,
+    has_corrupt_evidence: bool,
+) -> (EpistemicState, String, BadgeTone, bool) {
     let state = match kind {
         CardKind::Definition => {
-            if has_failed_falsify {
+            if ev.has_failed_falsify {
                 EpistemicState::Falsified
             } else {
                 EpistemicState::Definition
             }
         }
         CardKind::Example => {
-            if has_failed_check {
+            if ev.has_failed_check {
                 EpistemicState::Falsified
             } else {
                 EpistemicState::Example
@@ -1628,29 +1559,26 @@ fn derive_card(
         }
         CardKind::DeadEnd => EpistemicState::DeadEnd,
         CardKind::Claim => {
-            if has_failed_falsify
-                || (referee_current && referee.is_some_and(|r| r.verdict == RefereeVerdict::Fail))
+            if ev.has_failed_falsify
+                || (ev.referee_current && ev.referee_verdict == Some(RefereeVerdict::Fail))
             {
                 EpistemicState::Falsified
-            } else if human_current {
+            } else if ev.human_current {
                 EpistemicState::HumanVerified
-            } else if has_passed_formal
-                && referee_current
-                && referee.is_some_and(|r| r.verdict == RefereeVerdict::Pass)
+            } else if ev.has_passed_formal
+                && ev.referee_current
+                && ev.referee_verdict == Some(RefereeVerdict::Pass)
             {
                 EpistemicState::FormalProved
-            } else if referee_current && referee.is_some_and(|r| r.verdict == RefereeVerdict::Gap) {
+            } else if ev.referee_current && ev.referee_verdict == Some(RefereeVerdict::Gap) {
                 EpistemicState::RefereeGap
-            } else if referee_current
-                && referee.is_some_and(|r| r.verdict == RefereeVerdict::Abstain)
-            {
+            } else if ev.referee_current && ev.referee_verdict == Some(RefereeVerdict::Abstain) {
                 EpistemicState::RefereeAbstain
-            } else if referee_current && referee.is_some_and(|r| r.verdict == RefereeVerdict::Pass)
-            {
+            } else if ev.referee_current && ev.referee_verdict == Some(RefereeVerdict::Pass) {
                 EpistemicState::RefereedPass
-            } else if human_stale || referee_stale {
+            } else if ev.human_stale || ev.referee_stale {
                 EpistemicState::Stale
-            } else if has_passed_falsification || has_passed_formal {
+            } else if ev.has_passed_falsification || ev.has_passed_formal {
                 EpistemicState::NeedsReferee
             } else {
                 EpistemicState::Untested
@@ -1658,16 +1586,14 @@ fn derive_card(
         }
     };
 
-    let taints: Vec<String> = taint_entries.iter().map(|e| e.message.clone()).collect();
-
     // NEVER render a green badge if any flag, failed check, structural diagnostic, or broken lock exists!
-    let flagged = !taint_entries.is_empty() || has_failed_check || !diagnostics.is_empty();
-    let (flag_reason, flag_tone) = flagged_reason_and_tone(&taint_entries, has_failed_check);
+    let flagged = !acc.entries.is_empty() || ev.has_failed_check || !acc.diagnostics.is_empty();
+    let (flag_reason, flag_tone) = flagged_reason_and_tone(&acc.entries, ev.has_failed_check);
     let (mut label, mut tone, mut is_clean_green) = match state {
         EpistemicState::Definition => {
             if statement_lock_broken {
                 ("Definition (lock broken)".into(), BadgeTone::Error, false)
-            } else if has_failed_check {
+            } else if ev.has_failed_check {
                 ("Definition (check failed)".into(), BadgeTone::Error, false)
             } else if flagged {
                 (format!("Definition ({flag_reason})"), flag_tone, false)
@@ -1680,14 +1606,14 @@ fn derive_card(
                 ("Example (lock broken)".into(), BadgeTone::Error, false)
             } else if flagged {
                 (format!("Example ({flag_reason})"), flag_tone, false)
-            } else if has_any_passed_check {
+            } else if ev.has_any_passed_check {
                 ("Example (checked)".into(), BadgeTone::Primary, false)
             } else {
                 ("Example".into(), BadgeTone::Muted, false)
             }
         }
         EpistemicState::DeadEnd => {
-            if has_failed_falsify || has_passed_sanity {
+            if ev.has_failed_falsify || ev.has_passed_sanity {
                 ("Dead end (cx witness)".into(), BadgeTone::Muted, false)
             } else {
                 ("Dead end".into(), BadgeTone::Muted, false)
@@ -1723,19 +1649,19 @@ fn derive_card(
         EpistemicState::HumanVerified => {
             if flagged {
                 (format!("Verified ({flag_reason})"), flag_tone, false)
-            } else if has_passed_formal && referee_gap_waived {
+            } else if ev.has_passed_formal && ev.referee_gap_waived {
                 (
                     "Verified (formal + human, gap waived)".into(),
                     BadgeTone::Success,
                     true,
                 )
-            } else if referee_gap_waived {
+            } else if ev.referee_gap_waived {
                 (
                     "Verified (human, gap waived)".into(),
                     BadgeTone::Success,
                     true,
                 )
-            } else if has_passed_formal {
+            } else if ev.has_passed_formal {
                 ("Verified (formal + human)".into(), BadgeTone::Success, true)
             } else {
                 ("Verified (human)".into(), BadgeTone::Success, true)
@@ -1743,7 +1669,7 @@ fn derive_card(
         }
     };
 
-    if thread.invalid_evidence.contains_key(&key.card) {
+    if has_corrupt_evidence {
         tone = BadgeTone::Error;
         is_clean_green = false;
         if !label.contains("corrupt receipt") {
@@ -1767,6 +1693,103 @@ fn derive_card(
         }
     }
 
+    (state, label, tone, is_clean_green)
+}
+
+fn derive_card(
+    ctx: &DeriveContext<'_>,
+    key: &CardKey,
+    visiting: &mut BTreeSet<CardKey>,
+    states: &mut BTreeMap<CardKey, DerivedClaimState>,
+) -> DerivedClaimState {
+    if let Some(st) = states.get(key) {
+        return st.clone();
+    }
+
+    let thread = &ctx.ws.threads[&key.thread];
+    let claim = &thread.claims[&key.card];
+    let kind = claim.frontmatter.kind;
+    let statement_hash = compute_card_statement_hash(kind, &claim.statement_section);
+    let merkle_hash = ctx
+        .hashes
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| "0000000".into());
+    let legacy_merkle_hash = ctx
+        .legacy_hashes
+        .get(key)
+        .filter(|lh| *lh != &merkle_hash)
+        .cloned();
+    let short_hash = merkle_hash.chars().take(7).collect::<String>();
+
+    let ev = thread.evidence.get(&key.card);
+    let statement_locked = ev
+        .and_then(|e| e.locked_statement_hash.as_deref())
+        .is_some();
+    let statement_lock_broken = ev
+        .and_then(|e| e.locked_statement_hash.as_deref())
+        .is_some_and(|lh| lh != statement_hash);
+
+    if ctx.cycles.contains(key) || !visiting.insert(key.clone()) {
+        let cyc_entry = TaintEntry {
+            category: TaintCategory::Structural,
+            kind: TaintKind::DependencyCycle,
+            message: "dependency cycle".into(),
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+        };
+        let st = DerivedClaimState {
+            merkle_hash,
+            legacy_merkle_hash,
+            short_hash,
+            statement_hash,
+            kind,
+            state: EpistemicState::Cycle,
+            label: "Dependency cycle".into(),
+            tone: BadgeTone::Error,
+            is_clean_green: false,
+            taints: vec![cyc_entry.message.clone()],
+            taint_entries: vec![cyc_entry],
+            diagnostics: vec!["circular dependency detected".into()],
+            referee_current: false,
+            referee_stale: false,
+            human_current: false,
+            human_stale: false,
+            referee_gap_waived: false,
+            has_passed_falsification: false,
+            has_passed_formal: false,
+            has_any_passed_check: false,
+            has_cx_witness: false,
+            has_failed_check: false,
+            statement_locked,
+            statement_lock_broken,
+            check_modified_since_referee: false,
+        };
+        states.insert(key.clone(), st.clone());
+        return st;
+    }
+
+    let mut acc = CardTaintAcc::default();
+    validate_card_references(ctx.ws, key, thread, claim, statement_lock_broken, &mut acc);
+    propagate_upstream_taints(ctx, key, claim, visiting, states, &mut acc);
+    let ev_summary = evaluate_card_evidence(
+        thread,
+        claim,
+        ev,
+        &merkle_hash,
+        legacy_merkle_hash.as_deref(),
+        &mut acc,
+    );
+    let (state, label, tone, is_clean_green) = classify_epistemic_state(
+        kind,
+        &ev_summary,
+        &acc,
+        statement_lock_broken,
+        thread.invalid_evidence.contains_key(&key.card),
+    );
+    let taints: Vec<String> = acc.entries.iter().map(|e| e.message.clone()).collect();
+
     visiting.remove(key);
     let st = DerivedClaimState {
         merkle_hash,
@@ -1779,1042 +1802,25 @@ fn derive_card(
         tone,
         is_clean_green,
         taints,
-        taint_entries,
-        diagnostics,
-        referee_current,
-        referee_stale,
-        human_current,
-        human_stale,
-        referee_gap_waived,
-        has_passed_falsification,
-        has_passed_formal,
-        has_any_passed_check,
-        has_cx_witness: kind == CardKind::DeadEnd && (has_failed_falsify || has_passed_sanity),
-        has_failed_check,
+        taint_entries: acc.entries,
+        diagnostics: acc.diagnostics,
+        referee_current: ev_summary.referee_current,
+        referee_stale: ev_summary.referee_stale,
+        human_current: ev_summary.human_current,
+        human_stale: ev_summary.human_stale,
+        referee_gap_waived: ev_summary.referee_gap_waived,
+        has_passed_falsification: ev_summary.has_passed_falsification,
+        has_passed_formal: ev_summary.has_passed_formal,
+        has_any_passed_check: ev_summary.has_any_passed_check,
+        has_cx_witness: kind == CardKind::DeadEnd
+            && (ev_summary.has_failed_falsify || ev_summary.has_passed_sanity),
+        has_failed_check: ev_summary.has_failed_check,
         statement_locked,
         statement_lock_broken,
-        check_modified_since_referee,
+        check_modified_since_referee: ev_summary.check_modified_since_referee,
     };
     states.insert(key.clone(), st.clone());
     st
-}
-
-// ---------- Deterministic Bottom-Up Frontier Queue (`autocrank next`) ----------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FrontierReason {
-    /// Failed check, falsified verdict, cycle, missing upstream dep, or broken statement lock.
-    Broken,
-    /// Unblocked active claim with an open blind-referee GAP.
-    RefereeGap,
-    /// Unblocked active claim staled by an edit or upstream change.
-    Stale,
-    /// Unblocked active claim with passing checks awaiting a blind referee pass.
-    NeedsReferee,
-    /// Unblocked active claim with no checks or referee pass yet.
-    Untested,
-}
-
-impl FrontierReason {
-    pub fn label(self) -> &'static str {
-        match self {
-            FrontierReason::Broken => "broken",
-            FrontierReason::RefereeGap => "referee_gap",
-            FrontierReason::Stale => "stale",
-            FrontierReason::NeedsReferee => "needs_referee",
-            FrontierReason::Untested => "untested",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FrontierItem {
-    pub thread: String,
-    pub card: String,
-    pub title: String,
-    pub kind: CardKind,
-    /// Effective steering priority (`high` inherits upward from active downstream dependents;
-    /// `low` stays direct so a `normal` dependent does not erase explicit `low`).
-    #[serde(default)]
-    pub priority: crate::model::CardPriority,
-    pub reason: FrontierReason,
-    pub state: EpistemicState,
-    pub label: String,
-    pub short_hash: String,
-    /// Number of unique active downstream cards that transitively depend on this card
-    /// (in-cone count when scoped by `--for <card>`, workspace-wide otherwise).
-    pub unblocks_count: usize,
-    pub detail: String,
-    pub suggested_action: String,
-}
-
-/// Collect the upstream dependency cone of `target` (inclusive of `target`), cycle-safe and
-/// cross-thread aware. Returns an empty cone when `target` itself is inactive or a `dead_end`,
-/// and stops traversal at inactive (`parked`/`superseded`/`abandoned`) or `dead_end` cards so
-/// broken active dependents are surfaced without surfacing parked or pruned subtrees.
-pub fn collect_upstream_cone(ws: &Workspace, target: &CardKey) -> BTreeSet<CardKey> {
-    let mut cone = BTreeSet::new();
-    let Some(target_doc) = ws.card(&target.thread, &target.card) else {
-        return cone;
-    };
-    if target_doc.frontmatter.lifecycle != Lifecycle::Active
-        || target_doc.frontmatter.kind == CardKind::DeadEnd
-    {
-        return cone;
-    }
-    let mut q = VecDeque::new();
-    if cone.insert(target.clone()) {
-        q.push_back(target.clone());
-    }
-    while let Some(cur) = q.pop_front() {
-        let Some(doc) = ws.card(&cur.thread, &cur.card) else {
-            continue;
-        };
-        if cur != *target
-            && (doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd)
-        {
-            continue;
-        }
-        for raw_dep in &doc.frontmatter.deps {
-            let (dt, dc) = parse_card_ref(&cur.thread, raw_dep);
-            let dk = CardKey::new(dt, dc);
-            if cone.insert(dk.clone()) {
-                q.push_back(dk);
-            }
-        }
-    }
-    cone
-}
-
-/// Count `(direct_citers, total_affected_cards)` across direct citers and their transitive
-/// downstream `deps` cone for a Library source `source_id`, plus whether any affected card
-/// currently holds check, referee, or human sign-off receipts that would stale on a `citation`
-/// change. Includes inactive (`parked`/`superseded`/`abandoned`) citers because `compute_hash`
-/// still hashes upstream `deps` regardless of lifecycle.
-pub fn source_citation_blast_radius(ws: &Workspace, source_id: &str) -> (usize, usize, bool) {
-    let mut rev_all: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
-    let mut direct: BTreeSet<CardKey> = BTreeSet::new();
-    for (t_slug, td) in &ws.threads {
-        for (c_id, doc) in &td.claims {
-            if doc.frontmatter.kind == CardKind::DeadEnd {
-                continue;
-            }
-            let me = CardKey::new(t_slug, c_id);
-            for raw_dep in &doc.frontmatter.deps {
-                let (dt, dc) = parse_card_ref(t_slug, raw_dep);
-                rev_all
-                    .entry(CardKey::new(dt, dc))
-                    .or_default()
-                    .push(me.clone());
-            }
-            let cites = doc.frontmatter.sources.iter().any(|raw| {
-                let (sid, _) = parse_source_ref(raw);
-                sid == source_id
-            });
-            if cites {
-                direct.insert(me);
-            }
-        }
-    }
-    let mut all = direct.clone();
-    all.extend(collect_downstream_cards(&rev_all, direct.iter().cloned()));
-    let has_receipts = all.iter().any(|k| {
-        ws.threads
-            .get(&k.thread)
-            .and_then(|td| td.evidence.get(&k.card))
-            .is_some_and(|ev| {
-                !ev.checks.is_empty() || ev.referee.is_some() || ev.human_signoff.is_some()
-            })
-    });
-    (direct.len(), all.len(), has_receipts)
-}
-
-/// Build workspace-wide reverse dependency adjacency map (`upstream -> [active non-dead-end downstream cards]`).
-pub fn build_reverse_adjacency(ws: &Workspace) -> BTreeMap<CardKey, Vec<CardKey>> {
-    let mut rev_adj: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
-    for (t_slug, td) in &ws.threads {
-        for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd
-            {
-                continue;
-            }
-            let me = CardKey::new(t_slug, c_id);
-            for raw_dep in &doc.frontmatter.deps {
-                let (dt, dc) = parse_card_ref(t_slug, raw_dep);
-                rev_adj
-                    .entry(CardKey::new(dt, dc))
-                    .or_default()
-                    .push(me.clone());
-            }
-        }
-    }
-    rev_adj
-}
-
-/// Collect every unique active downstream card transitively reachable from `seeds` via `rev_adj`
-/// (excluding the seeds themselves unless reachable via a cycle).
-pub fn collect_downstream_cards(
-    rev_adj: &BTreeMap<CardKey, Vec<CardKey>>,
-    seeds: impl IntoIterator<Item = CardKey>,
-) -> BTreeSet<CardKey> {
-    let mut seen = BTreeSet::new();
-    let mut q = VecDeque::new();
-    for start in seeds {
-        if let Some(nbrs) = rev_adj.get(&start) {
-            for n in nbrs {
-                if seen.insert(n.clone()) {
-                    q.push_back(n.clone());
-                }
-            }
-        }
-    }
-    while let Some(cur) = q.pop_front() {
-        if let Some(nbrs) = rev_adj.get(&cur) {
-            for n in nbrs {
-                if seen.insert(n.clone()) {
-                    q.push_back(n.clone());
-                }
-            }
-        }
-    }
-    seen
-}
-
-/// Compute the deterministic bottom-up actionable frontier across the workspace (or a single thread).
-/// Priority: Broken > Unblocked RefereeGap > Unblocked Stale > Unblocked NeedsReferee > Unblocked Untested.
-/// Ties break by effective priority (`High` inherits upward from active dependents; `Low` stays direct),
-/// then transitive downstream `unblocks_count` descending, then `(thread, card)` ascending.
-pub fn compute_next_frontier(
-    ws: &Workspace,
-    eval: &WorkspaceEvaluation,
-    thread_filter: Option<&str>,
-) -> Vec<FrontierItem> {
-    compute_next_frontier_for(ws, eval, thread_filter, None)
-}
-
-/// Compute effective priority (`High` inherits upward from active `Claim` dependents; `Low` stays
-/// direct) for a single card given a prebuilt reverse adjacency map and optional cone filter.
-fn effective_priority_with_rev(
-    ws: &Workspace,
-    rev_adj: &BTreeMap<CardKey, Vec<CardKey>>,
-    cone: Option<&BTreeSet<CardKey>>,
-    key: &CardKey,
-    own: crate::model::CardPriority,
-) -> crate::model::CardPriority {
-    if own == crate::model::CardPriority::High {
-        return crate::model::CardPriority::High;
-    }
-    let ds = collect_downstream_cards(rev_adj, [key.clone()]);
-    let inherited_high = ds.iter().any(|dk| {
-        if let Some(c) = cone
-            && !c.contains(dk)
-        {
-            return false;
-        }
-        ws.card(&dk.thread, &dk.card).is_some_and(|d| {
-            d.frontmatter.lifecycle == Lifecycle::Active
-                && d.frontmatter.kind == CardKind::Claim
-                && d.frontmatter.priority == crate::model::CardPriority::High
-        })
-    });
-    if inherited_high {
-        crate::model::CardPriority::High
-    } else {
-        own
-    }
-}
-
-/// Workspace-wide effective priority map for every active non-`DeadEnd` card (`High` inherits
-/// upward across threads from active downstream `Claim` dependents; `Low` stays direct).
-pub fn compute_effective_priorities(
-    ws: &Workspace,
-    cone: Option<&BTreeSet<CardKey>>,
-) -> BTreeMap<CardKey, crate::model::CardPriority> {
-    let rev_adj = build_reverse_adjacency(ws);
-    let mut out = BTreeMap::new();
-    for (t_slug, td) in &ws.threads {
-        for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd
-            {
-                continue;
-            }
-            let key = CardKey::new(t_slug, c_id);
-            let eff =
-                effective_priority_with_rev(ws, &rev_adj, cone, &key, doc.frontmatter.priority);
-            out.insert(key, eff);
-        }
-    }
-    out
-}
-
-/// Cone-aware variant of `compute_next_frontier`. When `target` is `Some`, restricts the frontier
-/// to `collect_upstream_cone(ws, target)` across threads (ignoring `thread_filter` so cross-thread
-/// upstream blockers are never hidden) and ranks ties by in-cone downstream count.
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy monolith; split incrementally"
-)]
-pub fn compute_next_frontier_for(
-    ws: &Workspace,
-    eval: &WorkspaceEvaluation,
-    thread_filter: Option<&str>,
-    target: Option<&CardKey>,
-) -> Vec<FrontierItem> {
-    // 1. Build reverse adjacency across the whole workspace for downstream counts and High inheritance.
-    let rev_adj = build_reverse_adjacency(ws);
-    let cone: Option<BTreeSet<CardKey>> = target.map(|t| collect_upstream_cone(ws, t));
-    let count_downstream = |start: &CardKey| -> usize {
-        let ds = collect_downstream_cards(&rev_adj, [start.clone()]);
-        match cone {
-            Some(ref c) => ds.iter().filter(|k| c.contains(*k)).count(),
-            None => ds.len(),
-        }
-    };
-    let effective_priority =
-        |key: &CardKey, own: crate::model::CardPriority| -> crate::model::CardPriority {
-            effective_priority_with_rev(ws, &rev_adj, cone.as_ref(), key, own)
-        };
-
-    // Helper: is an upstream card (and its own ancestors) ready so downstream claims are unblocked?
-    fn is_upstream_tree_ready(
-        ws: &Workspace,
-        eval: &WorkspaceEvaluation,
-        key: &CardKey,
-        memo: &mut BTreeMap<CardKey, bool>,
-        visiting: &mut BTreeSet<CardKey>,
-    ) -> bool {
-        if let Some(&res) = memo.get(key) {
-            return res;
-        }
-        if !visiting.insert(key.clone()) {
-            return false;
-        }
-        let Some(td) = ws.threads.get(&key.thread) else {
-            visiting.remove(key);
-            return false;
-        };
-        let Some(doc) = td.claims.get(&key.card) else {
-            visiting.remove(key);
-            return false;
-        };
-        if doc.frontmatter.lifecycle != Lifecycle::Active {
-            visiting.remove(key);
-            memo.insert(key.clone(), false);
-            return false;
-        }
-        let Some(st) = eval.card(&key.thread, &key.card) else {
-            visiting.remove(key);
-            return false;
-        };
-
-        let self_ok = matches!(
-            st.state,
-            EpistemicState::RefereedPass
-                | EpistemicState::FormalProved
-                | EpistemicState::HumanVerified
-                | EpistemicState::Definition
-                | EpistemicState::Example
-        ) && !st.statement_lock_broken
-            && !st.has_failed_check
-            && !st.has_blocking_taint();
-
-        let deps_ok = self_ok
-            && doc.frontmatter.deps.iter().all(|raw| {
-                let (dt, dc) = parse_card_ref(&key.thread, raw);
-                is_upstream_tree_ready(ws, eval, &CardKey::new(dt, dc), memo, visiting)
-            });
-
-        visiting.remove(key);
-        memo.insert(key.clone(), deps_ok);
-        deps_ok
-    }
-
-    let mut ready_memo = BTreeMap::new();
-    let mut items = Vec::new();
-
-    for (t_slug, td) in &ws.threads {
-        if cone.is_none()
-            && let Some(tf) = thread_filter
-            && t_slug != tf
-        {
-            continue;
-        }
-        for (c_id, doc) in &td.claims {
-            if doc.frontmatter.lifecycle != Lifecycle::Active
-                || doc.frontmatter.kind == CardKind::DeadEnd
-            {
-                continue;
-            }
-            let key = CardKey::new(t_slug, c_id);
-            if let Some(ref c) = cone
-                && !c.contains(&key)
-            {
-                continue;
-            }
-            let Some(st) = eval.card(t_slug, c_id) else {
-                continue;
-            };
-            let eff_prio = effective_priority(&key, doc.frontmatter.priority);
-
-            // Check broken conditions first (apply to ALL CardKinds including Definition & Example)
-            let missing_dep = doc.frontmatter.deps.iter().find_map(|raw| {
-                let (dt, dc) = parse_card_ref(t_slug, raw);
-                let exists = ws
-                    .threads
-                    .get(dt)
-                    .is_some_and(|t| t.claims.contains_key(dc));
-                if exists {
-                    None
-                } else {
-                    Some(CardKey::new(dt, dc).display_for(t_slug))
-                }
-            });
-            let dead_dep = doc.frontmatter.deps.iter().find_map(|raw| {
-                let (dt, dc) = parse_card_ref(t_slug, raw);
-                let is_dead = ws
-                    .card(dt, dc)
-                    .is_some_and(|d| d.frontmatter.kind == CardKind::DeadEnd);
-                if is_dead {
-                    Some(CardKey::new(dt, dc).display_for(t_slug))
-                } else {
-                    None
-                }
-            });
-            let inactive_dep = doc.frontmatter.deps.iter().find_map(|raw| {
-                let (dt, dc) = parse_card_ref(t_slug, raw);
-                ws.card(dt, dc).and_then(|d| {
-                    (d.frontmatter.kind != CardKind::DeadEnd
-                        && d.frontmatter.lifecycle != Lifecycle::Active)
-                        .then(|| {
-                            (
-                                CardKey::new(dt, dc).display_for(t_slug),
-                                d.frontmatter.lifecycle,
-                            )
-                        })
-                })
-            });
-
-            if st.statement_lock_broken {
-                items.push(FrontierItem {
-                    thread: t_slug.clone(),
-                    card: c_id.clone(),
-                    title: doc.frontmatter.title.clone(),
-                    kind: doc.frontmatter.kind,
-                    priority: eff_prio,
-                    reason: FrontierReason::Broken,
-                    state: st.state,
-                    label: st.label.clone(),
-                    short_hash: st.short_hash.clone(),
-                    unblocks_count: count_downstream(&key),
-                    detail: "statement edited while locked".into(),
-                    suggested_action: format!(
-                        "revert statement edit or run `autocrank lock-statement {t_slug} {c_id} --unlock`"
-                    ),
-                });
-                continue;
-            }
-            if st.state == EpistemicState::Cycle {
-                items.push(FrontierItem {
-                    thread: t_slug.clone(),
-                    card: c_id.clone(),
-                    title: doc.frontmatter.title.clone(),
-                    kind: doc.frontmatter.kind,
-                    priority: eff_prio,
-                    reason: FrontierReason::Broken,
-                    state: st.state,
-                    label: st.label.clone(),
-                    short_hash: st.short_hash.clone(),
-                    unblocks_count: count_downstream(&key),
-                    detail: "circular dependency in `deps`".into(),
-                    suggested_action: "break the cycle in card frontmatter `deps`".into(),
-                });
-                continue;
-            }
-            if st.state == EpistemicState::Falsified || st.has_failed_check {
-                items.push(FrontierItem {
-                    thread: t_slug.clone(),
-                    card: c_id.clone(),
-                    title: doc.frontmatter.title.clone(),
-                    kind: doc.frontmatter.kind,
-                    priority: eff_prio,
-                    reason: FrontierReason::Broken,
-                    state: st.state,
-                    label: st.label.clone(),
-                    short_hash: st.short_hash.clone(),
-                    unblocks_count: count_downstream(&key),
-                    detail: "failed check or falsified referee verdict".into(),
-                    suggested_action: format!(
-                        "inspect failure (`autocrank context {t_slug} {c_id}`) and fix or park"
-                    ),
-                });
-                continue;
-            }
-            if let Some(mdep) = missing_dep {
-                items.push(FrontierItem {
-                    thread: t_slug.clone(),
-                    card: c_id.clone(),
-                    title: doc.frontmatter.title.clone(),
-                    kind: doc.frontmatter.kind,
-                    priority: eff_prio,
-                    reason: FrontierReason::Broken,
-                    state: st.state,
-                    label: st.label.clone(),
-                    short_hash: st.short_hash.clone(),
-                    unblocks_count: count_downstream(&key),
-                    detail: format!("missing upstream dependency `{mdep}`"),
-                    suggested_action: format!("create `{mdep}` or fix `deps` on `{t_slug}/{c_id}`"),
-                });
-                continue;
-            }
-            if let Some(ddep) = dead_dep {
-                items.push(FrontierItem {
-                    thread: t_slug.clone(),
-                    card: c_id.clone(),
-                    title: doc.frontmatter.title.clone(),
-                    kind: doc.frontmatter.kind,
-                    priority: eff_prio,
-                    reason: FrontierReason::Broken,
-                    state: st.state,
-                    label: st.label.clone(),
-                    short_hash: st.short_hash.clone(),
-                    unblocks_count: count_downstream(&key),
-                    detail: format!("depends on DEAD card `{ddep}`"),
-                    suggested_action: format!(
-                        "replace or remove `{ddep}` from `deps` on `{t_slug}/{c_id}`"
-                    ),
-                });
-                continue;
-            }
-            if let Some((idep, ilc)) = inactive_dep {
-                items.push(FrontierItem {
-                    thread: t_slug.clone(),
-                    card: c_id.clone(),
-                    title: doc.frontmatter.title.clone(),
-                    kind: doc.frontmatter.kind,
-                    priority: eff_prio,
-                    reason: FrontierReason::Broken,
-                    state: st.state,
-                    label: st.label.clone(),
-                    short_hash: st.short_hash.clone(),
-                    unblocks_count: count_downstream(&key),
-                    detail: format!("depends on {ilc} card `{idep}`"),
-                    suggested_action: format!(
-                        "re-activate `{idep}` or unlink it from `deps` on `{t_slug}/{c_id}`"
-                    ),
-                });
-                continue;
-            }
-            // Check direct broken references or corrupt evidence on ALL CardKinds (including DEF/EX)
-            // so a broken Definition or Example never deadlocks downstream claims out of `next`.
-            if let Some(direct_broken) = st.taint_entries.iter().find(|t| {
-                t.is_direct_broken_ref()
-                    || (t.direct
-                        && t.category == TaintCategory::Structural
-                        && t.kind == TaintKind::CorruptEvidence)
-            }) {
-                items.push(FrontierItem {
-                    thread: t_slug.clone(),
-                    card: c_id.clone(),
-                    title: doc.frontmatter.title.clone(),
-                    kind: doc.frontmatter.kind,
-                    priority: eff_prio,
-                    reason: FrontierReason::Broken,
-                    state: st.state,
-                    label: st.label.clone(),
-                    short_hash: st.short_hash.clone(),
-                    unblocks_count: count_downstream(&key),
-                    detail: direct_broken.message.clone(),
-                    suggested_action: format!(
-                        "resolve `{}` on `{t_slug}/{c_id}`",
-                        direct_broken.message
-                    ),
-                });
-                continue;
-            }
-
-            // Definitions and Examples do not require proof or referee work once structurally healthy.
-            if doc.frontmatter.kind != CardKind::Claim {
-                continue;
-            }
-
-            // Active suspect SRC excerpt pauses this claim and its downstream cone from Frontier/Swarm
-            // until a human resolves or clears `suspect` in Sign-off.
-            if st.has_suspect_taint() {
-                continue;
-            }
-
-            // Already passed/verified claims need agent work ONLY if they carry a direct agent-actionable
-            // structural taint (never `AbstainSignoffNoteRequired`, which belongs in human Sign-off).
-            if matches!(
-                st.state,
-                EpistemicState::RefereedPass
-                    | EpistemicState::FormalProved
-                    | EpistemicState::HumanVerified
-            ) {
-                if let Some(direct_struct) = st.taint_entries.iter().find(|t| {
-                    t.category == TaintCategory::Structural
-                        && t.direct
-                        && t.kind != TaintKind::AbstainSignoffNoteRequired
-                }) {
-                    let reason = match direct_struct.kind {
-                        TaintKind::BrokenProofFile
-                        | TaintKind::BrokenReference
-                        | TaintKind::DeadDep
-                        | TaintKind::CorruptEvidence
-                        | TaintKind::DuplicateCheckId => FrontierReason::Broken,
-                        TaintKind::OpenRefereeGap => FrontierReason::RefereeGap,
-                        _ => FrontierReason::Stale,
-                    };
-                    items.push(FrontierItem {
-                        thread: t_slug.clone(),
-                        card: c_id.clone(),
-                        title: doc.frontmatter.title.clone(),
-                        kind: doc.frontmatter.kind,
-                        priority: eff_prio,
-                        reason,
-                        state: st.state,
-                        label: st.label.clone(),
-                        short_hash: st.short_hash.clone(),
-                        unblocks_count: count_downstream(&key),
-                        detail: direct_struct.message.clone(),
-                        suggested_action: format!(
-                            "resolve `{}` on `{t_slug}/{c_id}` and re-verify",
-                            direct_struct.message
-                        ),
-                    });
-                } else if st.check_modified_since_referee && !st.has_direct_abstain_note_taint() {
-                    items.push(FrontierItem {
-                        thread: t_slug.clone(),
-                        card: c_id.clone(),
-                        title: doc.frontmatter.title.clone(),
-                        kind: doc.frontmatter.kind,
-                        priority: eff_prio,
-                        reason: FrontierReason::Stale,
-                        state: st.state,
-                        label: st.label.clone(),
-                        short_hash: st.short_hash.clone(),
-                        unblocks_count: count_downstream(&key),
-                        detail: "bound check script modified since last referee pass".into(),
-                        suggested_action: format!(
-                            "re-run checks and blind referee on `{t_slug}/{c_id}`"
-                        ),
-                    });
-                }
-                continue;
-            }
-
-            // Bottom-up rule: only include open claims whose upstream dependencies are ALL ready.
-            let unblocked = doc.frontmatter.deps.iter().all(|raw| {
-                let (dt, dc) = parse_card_ref(t_slug, raw);
-                let mut visiting = BTreeSet::new();
-                is_upstream_tree_ready(
-                    ws,
-                    eval,
-                    &CardKey::new(dt, dc),
-                    &mut ready_memo,
-                    &mut visiting,
-                )
-            });
-            if !unblocked {
-                continue;
-            }
-
-            let (reason, detail, suggested_action) = match st.state {
-                EpistemicState::RefereeGap => {
-                    let ref_rec = td.evidence.get(c_id).and_then(|e| e.referee.as_ref());
-                    let detail = match ref_rec {
-                        Some(r) if r.is_precheck() => r
-                            .lead_finding(110)
-                            .map(|l| format!("pre-check blocked: {l}"))
-                            .unwrap_or_else(|| "pre-check blocked".into()),
-                        Some(r) => r
-                            .lead_finding(110)
-                            .map(|l| format!("referee gap: {l}"))
-                            .unwrap_or_else(|| "open blind-referee gap".into()),
-                        None => "open blind-referee gap".into(),
-                    };
-                    (
-                        FrontierReason::RefereeGap,
-                        detail,
-                        format!(
-                            "expand proof, split helper lemma, or pin verified #excerpt in `{t_slug}/{c_id}`, then re-run checks & blind referee"
-                        ),
-                    )
-                }
-                EpistemicState::Stale => (
-                    FrontierReason::Stale,
-                    "evidence staled by edit or upstream change".into(),
-                    format!("re-run `autocrank run-check {t_slug} {c_id}` and blind referee"),
-                ),
-                EpistemicState::NeedsReferee => (
-                    FrontierReason::NeedsReferee,
-                    "checks passed; awaiting blind referee".into(),
-                    format!("run `autocrank prompt referee {t_slug} {c_id}` with a blind reviewer"),
-                ),
-                EpistemicState::Untested => (
-                    FrontierReason::Untested,
-                    "unblocked leaf with no checks or referee pass yet".into(),
-                    format!("add/run check (`autocrank run-check {t_slug} {c_id}`) and proof"),
-                ),
-                _ => continue,
-            };
-
-            items.push(FrontierItem {
-                thread: t_slug.clone(),
-                card: c_id.clone(),
-                title: doc.frontmatter.title.clone(),
-                kind: doc.frontmatter.kind,
-                priority: eff_prio,
-                reason,
-                state: st.state,
-                label: st.label.clone(),
-                short_hash: st.short_hash.clone(),
-                unblocks_count: count_downstream(&key),
-                detail,
-                suggested_action,
-            });
-        }
-    }
-
-    items.sort_by(|a, b| {
-        a.reason
-            .cmp(&b.reason)
-            .then_with(|| a.priority.cmp(&b.priority))
-            .then_with(|| b.unblocks_count.cmp(&a.unblocks_count))
-            .then_with(|| a.thread.cmp(&b.thread))
-            .then_with(|| a.card.cmp(&b.card))
-    });
-    items
-}
-
-/// Single eligibility predicate used identically by `SwarmManager::start_wave`,
-/// `/api/swarm/preflight`, Board modal checklists, and `BoardNodeMeta`.
-/// Returns `Ok(())` when `thread/card` is an active Claim card with direct work an automated
-/// cook + blind-referee pass can resolve (including non-frontier claims with open upstream deps).
-pub fn check_card_cookable(
-    ws: &Workspace,
-    eval: &WorkspaceEvaluation,
-    thread: &str,
-    card: &str,
-) -> Result<(), String> {
-    let doc = ws
-        .card(thread, card)
-        .ok_or_else(|| format!("Card `{thread}/{card}` not found"))?;
-    let st = eval
-        .card(thread, card)
-        .ok_or_else(|| format!("Card `{thread}/{card}` not found in evaluation"))?;
-    if doc.frontmatter.lifecycle != Lifecycle::Active {
-        return Err(format!(
-            "Card `{thread}/{card}` is inactive ({:?}); only active Claim cards can be cooked",
-            doc.frontmatter.lifecycle
-        ));
-    }
-    if doc.frontmatter.kind != CardKind::Claim {
-        return Err(format!(
-            "Card `{thread}/{card}` is a {} card; only Claim cards can be cooked",
-            doc.frontmatter.kind
-        ));
-    }
-    if ws
-        .threads
-        .get(thread)
-        .is_some_and(|td| td.invalid_evidence.contains_key(card))
-    {
-        return Err(format!(
-            "Card `{thread}/{card}` has a corrupt `.evidence/` receipt; repair or inspect it before cooking"
-        ));
-    }
-    if st.statement_lock_broken {
-        return Err(format!(
-            "Card `{thread}/{card}` has a broken statement lock; revert or unlock before cooking"
-        ));
-    }
-    if st.state == EpistemicState::Cycle {
-        return Err(format!(
-            "Card `{thread}/{card}` is in a dependency cycle; break the cycle in `deps` first"
-        ));
-    }
-    if let Some(mdep) = doc.frontmatter.deps.iter().find_map(|raw| {
-        let (dt, dc) = parse_card_ref(thread, raw);
-        ws.card(dt, dc)
-            .is_none()
-            .then(|| CardKey::new(dt, dc).display_for(thread))
-    }) {
-        return Err(format!(
-            "Card `{thread}/{card}` has missing upstream dependency `{mdep}`"
-        ));
-    }
-    if let Some(ddep) = doc.frontmatter.deps.iter().find_map(|raw| {
-        let (dt, dc) = parse_card_ref(thread, raw);
-        ws.card(dt, dc)
-            .is_some_and(|d| d.frontmatter.kind == CardKind::DeadEnd)
-            .then(|| CardKey::new(dt, dc).display_for(thread))
-    }) {
-        return Err(format!(
-            "Card `{thread}/{card}` depends on DEAD card `{ddep}`; unlink or revive it before cooking"
-        ));
-    }
-    if st.has_direct_broken_ref() {
-        return Err(format!(
-            "Card `{thread}/{card}` has a broken proof_file, convention, source, or check reference; resolve it before cooking"
-        ));
-    }
-    if st.has_suspect_taint() {
-        return Err(format!(
-            "Card `{thread}/{card}` is paused on a suspect source excerpt; resolve in Sign-off first"
-        ));
-    }
-    if st.state == EpistemicState::RefereeAbstain || st.has_direct_abstain_note_taint() {
-        return Err(format!(
-            "Card `{thread}/{card}` is paused on RefereeAbstain; resolve in human review first"
-        ));
-    }
-    if !st.needs_direct_cook_work() {
-        return Err(format!(
-            "Card `{thread}/{card}` is already refereed ({})",
-            st.label
-        ));
-    }
-    Ok(())
-}
-
-/// Workspace-wide, card-only transitive ancestor map derived directly from raw `doc.frontmatter.deps`
-/// across ALL cards regardless of `lifecycle` (matching `compute_hash` so an inactive intermediate
-/// card cannot bypass same-wave ancestor/descendant rejection).
-/// Keys and values are canonical `"thread/card"` strings.
-pub fn compute_card_ancestors(ws: &Workspace) -> BTreeMap<String, Vec<String>> {
-    let mut out = BTreeMap::new();
-    for (t_slug, td) in &ws.threads {
-        for c_id in td.claims.keys() {
-            let start = CardKey::new(t_slug, c_id);
-            let mut visited: BTreeSet<CardKey> = BTreeSet::new();
-            let mut stack: Vec<CardKey> = vec![start.clone()];
-            visited.insert(start.clone());
-            let mut ancs: BTreeSet<String> = BTreeSet::new();
-            while let Some(cur) = stack.pop() {
-                let Some(doc) = ws.card(&cur.thread, &cur.card) else {
-                    continue;
-                };
-                for raw in &doc.frontmatter.deps {
-                    let (dt, dc) = parse_card_ref(&cur.thread, raw);
-                    let dk = CardKey::new(dt, dc);
-                    if ws.card(dt, dc).is_some() && visited.insert(dk.clone()) {
-                        ancs.insert(dk.to_string());
-                        stack.push(dk);
-                    }
-                }
-            }
-            out.insert(start.to_string(), ancs.into_iter().collect());
-        }
-    }
-    out
-}
-
-fn is_card_directly_unsettled(st: &DerivedClaimState) -> bool {
-    !matches!(
-        st.state,
-        EpistemicState::RefereedPass
-            | EpistemicState::FormalProved
-            | EpistemicState::HumanVerified
-            | EpistemicState::Definition
-            | EpistemicState::Example
-    ) || st.statement_lock_broken
-        || st.has_failed_check
-        || st.taint_entries.iter().any(|t| {
-            t.direct
-                && matches!(
-                    t.category,
-                    TaintCategory::Structural | TaintCategory::SuspectSource
-                )
-        })
-}
-
-/// Compute the sorted display names of unsettled upstream ancestor cards (relative to `thread`)
-/// that keep `thread/card` from turning clean green even if its own checks and blind referee pass.
-pub fn compute_open_upstream_deps(
-    ws: &Workspace,
-    eval: &WorkspaceEvaluation,
-    thread: &str,
-    card: &str,
-) -> Vec<String> {
-    let start = CardKey::new(thread, card);
-    let mut visited: BTreeSet<CardKey> = BTreeSet::new();
-    visited.insert(start.clone());
-    let mut stack: Vec<CardKey> = vec![start];
-    let mut blockers: BTreeSet<String> = BTreeSet::new();
-
-    while let Some(cur) = stack.pop() {
-        let Some(doc) = ws.card(&cur.thread, &cur.card) else {
-            continue;
-        };
-        for raw in &doc.frontmatter.deps {
-            let (dt, dc) = parse_card_ref(&cur.thread, raw);
-            let dk = CardKey::new(dt, dc);
-            if !visited.insert(dk.clone()) {
-                continue;
-            }
-            match eval.card(dt, dc) {
-                Some(up_st) => {
-                    let is_inactive = ws
-                        .card(dt, dc)
-                        .is_some_and(|d| d.frontmatter.lifecycle != Lifecycle::Active);
-                    if is_inactive || is_card_directly_unsettled(up_st) {
-                        blockers.insert(dk.display_for(thread));
-                    }
-                    stack.push(dk);
-                }
-                None => {
-                    blockers.insert(dk.display_for(thread));
-                }
-            }
-        }
-    }
-
-    if blockers.is_empty()
-        && let Some(st) = eval.card(thread, card)
-        && st.has_upstream_structural_taint()
-        && let Some(doc) = ws.card(thread, card)
-    {
-        for raw in &doc.frontmatter.deps {
-            let (dt, dc) = parse_card_ref(thread, raw);
-            blockers.insert(CardKey::new(dt, dc).display_for(thread));
-        }
-    }
-
-    blockers.into_iter().collect()
-}
-
-/// Root card awaiting human sign-off (direct draft/OCR/tampered excerpts, scanned PDF source,
-/// or a cited `SRC` excerpt flagged `suspect`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignoffItem {
-    pub thread: String,
-    pub card: String,
-    pub title: String,
-    pub kind: CardKind,
-    pub is_suspect: bool,
-    #[serde(default)]
-    pub is_abstained: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub abstain_reason: Option<String>,
-    pub suspect_excerpts: Vec<(String, String)>,
-    pub direct_excerpts: Vec<(String, String)>,
-    pub direct_count: usize,
-    /// Number of unique active downstream cards transitively tainted by this root card.
-    pub blast_radius: usize,
-}
-
-/// Compute the deterministic human sign-off queue: root active cards introducing direct
-/// `HumanSignoff` or `SuspectSource` taints, sorted by `is_suspect` first then transitive
-/// `blast_radius` descending.
-pub fn compute_signoff_queue(
-    ws: &Workspace,
-    eval: &WorkspaceEvaluation,
-    thread_filter: Option<&str>,
-) -> Vec<SignoffItem> {
-    compute_signoff_queue_for(ws, eval, thread_filter, None)
-}
-
-/// Cone-aware variant of `compute_signoff_queue` (used by `autocrank next --for <card>`).
-pub fn compute_signoff_queue_for(
-    ws: &Workspace,
-    eval: &WorkspaceEvaluation,
-    thread_filter: Option<&str>,
-    target: Option<&CardKey>,
-) -> Vec<SignoffItem> {
-    let rev_adj = build_reverse_adjacency(ws);
-    let cone: Option<BTreeSet<CardKey>> = target.map(|t| collect_upstream_cone(ws, t));
-    let count_downstream = |start: &CardKey| -> usize {
-        let ds = collect_downstream_cards(&rev_adj, [start.clone()]);
-        match cone {
-            Some(ref c) => ds.iter().filter(|k| c.contains(*k)).count(),
-            None => ds.len(),
-        }
-    };
-
-    let mut items = Vec::new();
-    for (t_slug, td) in &ws.threads {
-        if cone.is_none()
-            && let Some(tf) = thread_filter
-            && t_slug != tf
-        {
-            continue;
-        }
-        for (c_id, doc) in &td.claims {
-            if !doc.is_active_work_card() {
-                continue;
-            }
-            let key = CardKey::new(t_slug, c_id);
-            if let Some(ref c) = cone
-                && !c.contains(&key)
-            {
-                continue;
-            }
-            let Some(st) = eval.card(t_slug, c_id) else {
-                continue;
-            };
-            let mut suspect_excerpts: Vec<(String, String)> = st
-                .taint_entries
-                .iter()
-                .filter(|t| t.category == TaintCategory::SuspectSource && t.direct)
-                .filter_map(|t| t.excerpt_ref.clone())
-                .collect();
-            suspect_excerpts.sort();
-            suspect_excerpts.dedup();
-            let mut direct_excerpts: Vec<(String, String)> = st
-                .taint_entries
-                .iter()
-                .filter(|t| t.category == TaintCategory::HumanSignoff && t.direct)
-                .filter_map(|t| t.excerpt_ref.clone())
-                .collect();
-            direct_excerpts.sort();
-            direct_excerpts.dedup();
-            let direct_count = st.direct_human_signoff_count();
-            let is_suspect = !suspect_excerpts.is_empty();
-            let is_abstained =
-                st.state == EpistemicState::RefereeAbstain || st.has_direct_abstain_note_taint();
-            let abstain_reason = if is_abstained {
-                td.evidence
-                    .get(c_id)
-                    .and_then(|e| e.referee.as_ref())
-                    .and_then(|r| r.lead_finding(160))
-            } else {
-                None
-            };
-            if !is_suspect && !is_abstained && direct_count == 0 {
-                continue;
-            }
-            let key = CardKey::new(t_slug, c_id);
-            items.push(SignoffItem {
-                thread: t_slug.clone(),
-                card: c_id.clone(),
-                title: doc.frontmatter.title.clone(),
-                kind: doc.frontmatter.kind,
-                is_suspect,
-                is_abstained,
-                abstain_reason,
-                suspect_excerpts,
-                direct_excerpts,
-                direct_count,
-                blast_radius: count_downstream(&key),
-            });
-        }
-    }
-
-    items.sort_by(|a, b| {
-        (b.is_suspect || b.is_abstained)
-            .cmp(&(a.is_suspect || a.is_abstained))
-            .then_with(|| b.is_suspect.cmp(&a.is_suspect))
-            .then_with(|| b.blast_radius.cmp(&a.blast_radius))
-            .then_with(|| b.direct_count.cmp(&a.direct_count))
-            .then_with(|| a.thread.cmp(&b.thread))
-            .then_with(|| a.card.cmp(&b.card))
-    });
-    items
 }
 
 #[cfg(test)]
@@ -3698,26 +2704,30 @@ mod tests {
             dir.path(),
             "zanello",
             "Standing Notation 1.0",
-            Some("1"),
-            Some(1),
-            None,
-            ExcerptStatus::Verified,
-            Some("Throughout Section 2, $a, b, c, d$ are positive integers with $a \\le b$."),
-            &[],
-            &["q_diff".into()],
+            crate::library::CreateExcerptOpts {
+                pages: Some("1"),
+                page_start: Some(1),
+                initial_status: ExcerptStatus::Verified,
+                body: Some(
+                    "Throughout Section 2, $a, b, c, d$ are positive integers with $a \\le b$.",
+                ),
+                conventions: &["q_diff".into()],
+                ..Default::default()
+            },
         )
         .unwrap();
         let (ex_slug, ex_path) = crate::library::create_excerpt_with_meta(
             dir.path(),
             "zanello",
             "Theorem 1.1",
-            Some("3"),
-            Some(3),
-            None,
-            ExcerptStatus::Draft,
-            Some("For $a = 3$, the polynomial $F_{3,b}(q)$ is unimodal.\n\n## Notes\n\nTranslates directly to `q_diff`."),
-            std::slice::from_ref(&ctx_slug),
-            &["q_diff".into()],
+            crate::library::CreateExcerptOpts {
+                pages: Some("3"),
+                page_start: Some(3),
+                body: Some("For $a = 3$, the polynomial $F_{3,b}(q)$ is unimodal.\n\n## Notes\n\nTranslates directly to `q_diff`."),
+                context: std::slice::from_ref(&ctx_slug),
+                conventions: &["q_diff".into()],
+                ..Default::default()
+            },
         )
         .unwrap();
 
@@ -4191,13 +3201,13 @@ mod tests {
             root,
             "hartshorne",
             "Theorem II.5.1",
-            Some("112"),
-            Some(112),
-            Some("§II.5, p. 112"),
-            ExcerptStatus::Draft,
-            Some("For a Noetherian scheme $X$, $\\widetilde{M}$ is coherent."),
-            &[],
-            &[],
+            crate::library::CreateExcerptOpts {
+                pages: Some("112"),
+                page_start: Some(112),
+                locator: Some("§II.5, p. 112"),
+                body: Some("For a Noetherian scheme $X$, $\\widetilde{M}$ is coherent."),
+                ..Default::default()
+            },
         )
         .unwrap();
 
@@ -4370,13 +3380,11 @@ mod tests {
             root,
             "serre",
             "Thm 1",
-            None,
-            None,
-            Some("§1"),
-            ExcerptStatus::Draft,
-            Some("Serre statement."),
-            &[],
-            &[],
+            crate::library::CreateExcerptOpts {
+                locator: Some("§1"),
+                body: Some("Serre statement."),
+                ..Default::default()
+            },
         )
         .unwrap();
 
@@ -5623,15 +4631,14 @@ Formal.
         );
 
         // DeadEnd with audited_excerpt must NOT block creating a real audit card without --force
-        let from_ex = crate::workspace::create_card_from_excerpt_with_rewire(
+        let from_ex = crate::workspace::create_card_from_excerpt(
             root,
             "t1",
             "p1#e1",
-            Some("real-audit"),
-            None,
-            false,
-            false,
-            false,
+            crate::workspace::FromExcerptOptions {
+                explicit_slug: Some("real-audit"),
+                ..Default::default()
+            },
         );
         assert!(
             from_ex.is_ok(),

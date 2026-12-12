@@ -6,11 +6,11 @@ use crate::merkle::{
     current_check_file_hashes, is_check_receipt_current_for_state, parse_card_ref, sha256_file,
 };
 use crate::model::*;
-use crate::workspace::{ThreadData, Workspace, normalize_repo_rel_path, safe_join};
+use crate::workspace::{ThreadData, Workspace, safe_join};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -988,171 +988,29 @@ fn compute_math_merkle_root(
     hex::encode(h.finalize())
 }
 
-/// Build the complete deterministic hand-off audit report for either the whole workspace or a
-/// single validated thread slug.
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy monolith; split incrementally"
-)]
-pub fn build_audit_report(
+struct ClaimAuditSummaries {
+    counts: ClaimTierCounts,
+    open_blockers: Vec<SectionZeroBlockerItem>,
+    statement_revisions: Vec<StatementRevisionItem>,
+    referee_scrutiny: RefereeScrutinySummary,
+    checks_summary: AuditChecksSummary,
+}
+
+fn collect_integrity_and_parse_errors(
     ws: &Workspace,
     eval: &WorkspaceEvaluation,
-    drivers: &DriversFile,
     thread_filter: Option<&str>,
-) -> Result<AuditReport> {
-    if let Some(tf) = thread_filter
-        && !ws.threads.contains_key(tf)
-    {
-        bail!("unknown thread `{tf}`");
-    }
-
-    let in_scope_threads: BTreeSet<String> = match thread_filter {
-        Some(tf) => [tf.to_string()].into_iter().collect(),
-        None => ws.threads.keys().cloned().collect(),
-    };
-
-    // 1. Collect all active in-scope cards + transitive upstream cone (including cross-thread deps).
-    let mut in_scope_active: BTreeSet<CardKey> = BTreeSet::new();
-    for t_slug in &in_scope_threads {
-        if let Some(td) = ws.threads.get(t_slug) {
-            for (c_id, doc) in &td.claims {
-                if doc.frontmatter.lifecycle == Lifecycle::Active {
-                    in_scope_active.insert(CardKey::new(t_slug, c_id));
-                }
-            }
-        }
-    }
-
-    let mut cone_cards: BTreeSet<CardKey> = BTreeSet::new();
-    let mut cone_threads: BTreeSet<String> = in_scope_threads.clone();
-    let mut cone_paths: BTreeSet<String> = BTreeSet::new();
-    let mut q: VecDeque<CardKey> = in_scope_active.iter().cloned().collect();
-    while let Some(key) = q.pop_front() {
-        if !cone_cards.insert(key.clone()) {
-            continue;
-        }
-        cone_threads.insert(key.thread.clone());
-        cone_paths.insert(format!("threads/{}/cards/{}.md", key.thread, key.card));
-        cone_paths.insert(format!(".evidence/{}/{}.json", key.thread, key.card));
-        let Some(td) = ws.threads.get(&key.thread) else {
-            continue;
-        };
-        let Some(doc) = td.claims.get(&key.card) else {
-            continue;
-        };
-        if let Some(ref pf) = doc.frontmatter.proof_file {
-            let pf_phys = crate::proof_file::proof_file_path_str(Some(&td.dir), pf);
-            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, pf_phys) {
-                cone_paths.insert(rel);
-            }
-            if let Ok(resolved) = crate::proof_file::resolve_proof_file(&td.dir, pf) {
-                for inc in &resolved.included_paths {
-                    if let Some(rel) = crate::workspace::repo_rel_for_abs_path(&ws.root, inc) {
-                        cone_paths.insert(rel);
-                    }
-                }
-            }
-        }
-        if let Some(ref lf) = doc.frontmatter.lean_file {
-            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, lf) {
-                cone_paths.insert(rel);
-            }
-            if let Ok(abs) = safe_join(&td.dir, lf) {
-                let cl = crate::lean::resolve_local_lean_imports(&ws.root, &td.dir, &abs, None);
-                for imp_rel in cl.imports.keys() {
-                    cone_paths.insert(imp_rel.clone());
-                }
-            }
-        }
-        for spec in &doc.frontmatter.checks {
-            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, &spec.path) {
-                cone_paths.insert(rel);
-            }
-            if spec.kind == CheckKind::FormalProof
-                && let Ok(abs) = safe_join(&td.dir, &spec.path)
-            {
-                let cl = crate::lean::resolve_local_lean_imports(
-                    &ws.root,
-                    &td.dir,
-                    &abs,
-                    spec.module.as_deref(),
-                );
-                for imp_rel in cl.imports.keys() {
-                    cone_paths.insert(imp_rel.clone());
-                }
-                for cfg_name in ["lakefile.toml", "lakefile.lean", "lean-toolchain"] {
-                    cone_paths.insert(format!("threads/{}/{cfg_name}", key.thread));
-                }
-            }
-        }
-        if doc.frontmatter.kind != CardKind::DeadEnd {
-            for raw_dep in &doc.frontmatter.deps {
-                let (dt, dc) = parse_card_ref(&key.thread, raw_dep);
-                if ws.card(dt, dc).is_some() {
-                    q.push_back(CardKey::new(dt, dc));
-                }
-            }
-        }
-        // Track transitive excerpt files and cited source transcripts in cone_paths for accurate
-        // thread-cone git dirty and conflict-marker checks.
-        let mut cited_sids: BTreeSet<String> = BTreeSet::new();
-        let skip_ae = doc.frontmatter.audited_excerpt.as_deref().and_then(|ae| {
-            let (ae_sid, ae_ex) = parse_source_ref(ae);
-            cited_sids.insert(ae_sid.to_string());
-            ae_ex.map(|ae_slug| (ae_sid, ae_slug))
-        });
-        let mut direct_seeds: Vec<(String, String)> = Vec::new();
-        for raw_src in &doc.frontmatter.sources {
-            let (sid, ex_opt) = parse_source_ref(raw_src);
-            cited_sids.insert(sid.to_string());
-            if let Some(ex_slug) = ex_opt {
-                direct_seeds.push((sid.to_string(), ex_slug.to_string()));
-            }
-        }
-        for v in ws.library.walk_excerpt_bfs(direct_seeds, skip_ae) {
-            cited_sids.insert(v.source_id.clone());
-            cone_paths.insert(format!(
-                "library/excerpts/{}/{}.md",
-                v.source_id, v.excerpt_slug
-            ));
-            cone_paths.insert(format!(
-                ".evidence/_excerpts/{}/{}.json",
-                v.source_id, v.excerpt_slug
-            ));
-        }
-        for sid in cited_sids {
-            let default_rel = format!("transcripts/{sid}.md");
-            let tr_rel = ws
-                .library
-                .index
-                .sources
-                .get(&sid)
-                .and_then(|s| s.transcript.as_deref())
-                .unwrap_or(&default_rel);
-            let tr_norm = tr_rel.trim().trim_start_matches("./");
-            if !tr_norm.is_empty() && !tr_norm.contains("..") {
-                let rel_path = format!("library/{tr_norm}");
-                if ws.root.join(&rel_path).is_file()
-                    || ws
-                        .library
-                        .index
-                        .sources
-                        .get(&sid)
-                        .is_some_and(|s| s.transcript.is_some())
-                {
-                    cone_paths.insert(rel_path);
-                }
-            }
-        }
-    }
-
-    // 2. Structural & workspace integrity errors (top of Section 0).
+    in_scope_active: &BTreeSet<CardKey>,
+    cone_cards: &BTreeSet<CardKey>,
+    cone_threads: &BTreeSet<String>,
+    cone_paths: &BTreeSet<String>,
+) -> (Vec<String>, Vec<String>) {
     let mut integrity_set: BTreeSet<String> = BTreeSet::new();
     let mut parse_err_set: BTreeSet<String> = BTreeSet::new();
 
     for conflict_path in scan_workspace_conflict_markers(&ws.root) {
         let in_scope = match thread_filter {
-            Some(tf) => is_path_in_thread_cone(&conflict_path, tf, &cone_threads, &cone_paths),
+            Some(tf) => is_path_in_thread_cone(&conflict_path, tf, cone_threads, cone_paths),
             None => true,
         };
         if in_scope {
@@ -1168,7 +1026,7 @@ pub fn build_audit_report(
         parse_err_set.insert(clean.clone());
         integrity_set.insert(format!("Parse error: {clean}"));
     }
-    for t_slug in &cone_threads {
+    for t_slug in cone_threads {
         if let Some(td) = ws.threads.get(t_slug) {
             for err in &td.parse_errors {
                 let clean = sanitize_audit_text(&ws.root, err);
@@ -1179,7 +1037,7 @@ pub fn build_audit_report(
     }
 
     // Active cards depending on Parked/Superseded/Abandoned cards, plus broken Definitions/Examples.
-    for key in &in_scope_active {
+    for key in in_scope_active {
         let td = &ws.threads[&key.thread];
         let doc = &td.claims[&key.card];
         let st = &eval.threads[&key.thread].states[&key.card];
@@ -1281,7 +1139,7 @@ pub fn build_audit_report(
     // Surface upstream cross-thread diagnostics and modified check scripts that live outside
     // `in_scope_active` (in `cone_cards \ in_scope_active`) so `audit <downstream> --strict`
     // cannot pass when an upstream premise has structural diagnostics or unreviewed check edits.
-    for key in cone_cards.difference(&in_scope_active) {
+    for key in cone_cards.difference(in_scope_active) {
         let Some(td) = ws.threads.get(&key.thread) else {
             continue;
         };
@@ -1309,30 +1167,25 @@ pub fn build_audit_report(
         }
     }
 
-    let sanitized_parse_errors: Vec<String> = parse_err_set.into_iter().collect();
-    let integrity_errors: Vec<String> = integrity_set.into_iter().collect();
+    (
+        parse_err_set.into_iter().collect(),
+        integrity_set.into_iter().collect(),
+    )
+}
 
-    // 3. Deterministic math_merkle_root and Git audit status.
-    let math_merkle_root = compute_math_merkle_root(
-        ws,
-        eval,
-        thread_filter,
-        &cone_threads,
-        &cone_cards,
-        &sanitized_parse_errors,
-    );
-    let short_math_root = math_merkle_root[..12.min(math_merkle_root.len())].to_string();
-    let git = probe_git_audit_info(ws, thread_filter, &cone_threads, &cone_paths);
-
-    // 4. Classify every active in-scope card into mutually exclusive tiers, collect revisions,
-    //    referee scrutiny, and check rigor summary.
+fn collect_claim_audit_summaries(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    drivers: &DriversFile,
+    in_scope_active: &BTreeSet<CardKey>,
+) -> ClaimAuditSummaries {
     let mut counts = ClaimTierCounts::default();
     let mut open_blockers = Vec::new();
     let mut statement_revisions = Vec::new();
     let mut referee_scrutiny = RefereeScrutinySummary::default();
     let mut checks_summary = AuditChecksSummary::default();
 
-    for key in &in_scope_active {
+    for key in in_scope_active {
         let td = &ws.threads[&key.thread];
         let doc = &td.claims[&key.card];
         let st = &eval.threads[&key.thread].states[&key.card];
@@ -1570,13 +1423,26 @@ pub fn build_audit_report(
         }
     }
 
-    // 5. Transitive excerpt & bare-source blast radius (1 multi-source BFS per excerpt, zero diamond double-counting).
+    ClaimAuditSummaries {
+        counts,
+        open_blockers,
+        statement_revisions,
+        referee_scrutiny,
+        checks_summary,
+    }
+}
+
+fn collect_source_blast_radii(
+    ws: &Workspace,
+    in_scope_active: &BTreeSet<CardKey>,
+    cone_cards: &BTreeSet<CardKey>,
+) -> (Vec<ExcerptAuditRow>, Vec<BareSourceAuditRow>) {
     let rev_adj = build_reverse_adjacency(ws);
     let mut excerpt_seeds: BTreeMap<(String, String), BTreeSet<CardKey>> = BTreeMap::new();
     let mut bare_source_seeds: BTreeMap<String, (String, String, BTreeSet<CardKey>)> =
         BTreeMap::new();
 
-    for key in &cone_cards {
+    for key in cone_cards {
         let Some(td) = ws.threads.get(&key.thread) else {
             continue;
         };
@@ -1735,6 +1601,93 @@ pub fn build_audit_report(
             .cmp(&a.blast_radius)
             .then_with(|| a.source_id.cmp(&b.source_id))
     });
+
+    (excerpts, bare_sources)
+}
+
+/// Build the complete deterministic hand-off audit report for either the whole workspace or a
+/// single validated thread slug.
+pub fn build_audit_report(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    drivers: &DriversFile,
+    thread_filter: Option<&str>,
+) -> Result<AuditReport> {
+    if let Some(tf) = thread_filter
+        && !ws.threads.contains_key(tf)
+    {
+        bail!("unknown thread `{tf}`");
+    }
+
+    let in_scope_threads: BTreeSet<String> = match thread_filter {
+        Some(tf) => [tf.to_string()].into_iter().collect(),
+        None => ws.threads.keys().cloned().collect(),
+    };
+
+    // 1. Collect all active in-scope cards + transitive upstream cone (including cross-thread deps).
+    let mut in_scope_active: BTreeSet<CardKey> = BTreeSet::new();
+    for t_slug in &in_scope_threads {
+        if let Some(td) = ws.threads.get(t_slug) {
+            for (c_id, doc) in &td.claims {
+                if doc.frontmatter.lifecycle == Lifecycle::Active {
+                    in_scope_active.insert(CardKey::new(t_slug, c_id));
+                }
+            }
+        }
+    }
+
+    let cone = crate::workspace::collect_card_cone_paths(
+        ws,
+        in_scope_active.iter().cloned(),
+        crate::workspace::ConePathOptions {
+            include_formal_thread_configs: true,
+            include_evidence: true,
+            include_transcripts: true,
+            skip_dead_end_expansion: true,
+            only_existing_deps: true,
+            skip_audited_excerpt: true,
+            ..crate::workspace::ConePathOptions::default()
+        },
+    );
+    let cone_cards = cone.cards;
+    let mut cone_threads = in_scope_threads.clone();
+    cone_threads.extend(cone.threads);
+    let cone_paths = cone.paths;
+
+    // 2. Structural & workspace integrity errors (top of Section 0).
+    let (sanitized_parse_errors, integrity_errors) = collect_integrity_and_parse_errors(
+        ws,
+        eval,
+        thread_filter,
+        &in_scope_active,
+        &cone_cards,
+        &cone_threads,
+        &cone_paths,
+    );
+
+    // 3. Deterministic math_merkle_root and Git audit status.
+    let math_merkle_root = compute_math_merkle_root(
+        ws,
+        eval,
+        thread_filter,
+        &cone_threads,
+        &cone_cards,
+        &sanitized_parse_errors,
+    );
+    let short_math_root = math_merkle_root[..12.min(math_merkle_root.len())].to_string();
+    let git = probe_git_audit_info(ws, thread_filter, &cone_threads, &cone_paths);
+
+    // 4. Classify active claims, revisions, referee scrutiny, and check rigor summary.
+    let ClaimAuditSummaries {
+        counts,
+        open_blockers,
+        statement_revisions,
+        referee_scrutiny,
+        checks_summary,
+    } = collect_claim_audit_summaries(ws, eval, drivers, &in_scope_active);
+
+    // 5. Transitive excerpt & bare-source blast radius.
+    let (excerpts, bare_sources) = collect_source_blast_radii(ws, &in_scope_active, &cone_cards);
 
     let strict_failed = !integrity_errors.is_empty() || !open_blockers.is_empty();
 
@@ -2111,26 +2064,25 @@ mod tests {
             root,
             "paper25",
             "Standing Notation",
-            Some("1"),
-            Some(1),
-            None,
-            ExcerptStatus::Draft,
-            Some("Notation body."),
-            &[],
-            &[],
+            crate::library::CreateExcerptOpts {
+                pages: Some("1"),
+                page_start: Some(1),
+                body: Some("Notation body."),
+                ..Default::default()
+            },
         )
         .unwrap();
         let (ex_slug, _) = crate::library::create_excerpt_with_meta(
             root,
             "paper25",
             "Main Theorem",
-            Some("2"),
-            Some(2),
-            None,
-            ExcerptStatus::Draft,
-            Some("Main theorem body."),
-            &[ctx_slug],
-            &[],
+            crate::library::CreateExcerptOpts {
+                pages: Some("2"),
+                page_start: Some(2),
+                body: Some("Main theorem body."),
+                context: &[ctx_slug],
+                ..Default::default()
+            },
         )
         .unwrap();
         fs::write(

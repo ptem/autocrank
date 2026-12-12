@@ -1154,7 +1154,7 @@ impl RefereeRecord {
         };
         if let Some(prefix) = primary_prefix
             && let Some(section) = extract_labeled_section(raw, prefix)
-            && !is_trivial_none(&section)
+            && !is_none_like(&section)
         {
             return Some(truncate_finding_text(&section, max_chars));
         }
@@ -1177,7 +1177,7 @@ impl RefereeRecord {
                 .or_else(|| t.strip_prefix("* "))
                 .unwrap_or(t)
                 .trim();
-            if !stripped.is_empty() && !is_trivial_none(stripped) {
+            if !stripped.is_empty() && !is_none_like(stripped) {
                 return Some(truncate_finding_text(stripped, max_chars));
             }
         }
@@ -1185,12 +1185,41 @@ impl RefereeRecord {
     }
 }
 
-fn is_trivial_none(s: &str) -> bool {
-    let norm = s
-        .trim()
-        .trim_matches(|c: char| matches!(c, '.' | '-' | '*' | '`' | ' '))
+/// Return true when a verdict finding field or section contains only trivial empty/none markers
+/// (`none`, `n/a`, `nil`, `null`, `[]`, `0`, `no`, `none found`, `none detected`, or punctuation).
+pub(crate) fn is_none_like(s: &str) -> bool {
+    let mut cur = s.trim();
+    if let Some(rest) = cur
+        .strip_prefix("- ")
+        .or_else(|| cur.strip_prefix("* "))
+        .or_else(|| cur.strip_prefix("• "))
+    {
+        cur = rest.trim();
+    } else {
+        cur = cur.trim_start_matches(['-', '*', '•']).trim();
+    }
+    let norm = cur
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '*' | '_' | '.' | ',' | ';' | '(' | ')' | '[' | ']' | '-' | ' '
+            )
+        })
         .to_ascii_lowercase();
-    norm.is_empty() || matches!(norm.as_str(), "none" | "n/a" | "na" | "nil")
+    norm.is_empty()
+        || matches!(
+            norm.as_str(),
+            "none"
+                | "n/a"
+                | "na"
+                | "nil"
+                | "null"
+                | "[]"
+                | "0"
+                | "no"
+                | "none found"
+                | "none detected"
+        )
 }
 
 fn extract_labeled_section(raw: &str, prefix_lower: &str) -> Option<String> {

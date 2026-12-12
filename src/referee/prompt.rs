@@ -1,0 +1,1479 @@
+use super::{
+    AuditCorpus, FidelityTarget, MAX_CHECK_DIFF_BYTES, MAX_INLINED_CHECK_BYTES,
+    MAX_INLINED_PROOF_FILE_BYTES, PromptRole, compose_fidelity_prompt, fence_lang_for_path,
+    format_numbered_source, git_show_file_bytes, render_unified_diff, sha256_bytes_hex,
+};
+use crate::library::{parse_source_ref, resolve_excerpt_context_ref};
+use crate::merkle::{
+    CardKey, ThreadEvaluation, WorkspaceEvaluation, compute_next_frontier,
+    current_check_file_hashes, evaluate_workspace, parse_card_ref,
+};
+use crate::model::*;
+use crate::prechecks::run_referee_prechecks;
+use crate::workspace::{ThreadData, Workspace, normalize_repo_rel_path, safe_join};
+use anyhow::{Result, anyhow, bail};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+
+/// Build a neutral, verdict-free `CHECK_MODIFIED` section for blind referees decoupled from
+/// `referee_current`: compares current bound check hashes against the latest non-precheck
+/// referee audit on a different `(claim_hash, check_file_hashes)` revision.
+fn render_check_modified_section(
+    ws: &Workspace,
+    thread: &ThreadData,
+    claim_id: &str,
+    st: &DerivedClaimState,
+    explicit_before_sha: Option<&str>,
+    mut corpus: Option<&mut AuditCorpus>,
+) -> Option<String> {
+    let claim = thread.claims.get(claim_id)?;
+    let ev = thread.evidence.get(claim_id)?;
+    let cur_hashes = current_check_file_hashes(thread, claim);
+    let is_current_rev = |h: &RefereeHistoryEntry| {
+        st.matches_receipt_hash(&h.claim_hash) && h.check_file_hashes == cur_hashes
+    };
+    let prior = ev
+        .effective_referee_history()
+        .into_iter()
+        .rev()
+        .find(|h| !h.is_precheck() && !is_current_rev(h))?;
+
+    // Avoid false alarms on legacy receipts recorded before `check_file_hashes` existed
+    // or when transitioning from 0 checks to 1+ checks.
+    if prior.check_file_hashes.is_empty() {
+        return None;
+    }
+
+    let mut modified: Vec<(&str, &str, &str)> = Vec::new();
+    let mut removed: Vec<(&str, &str)> = Vec::new();
+    for (id, prior_hash) in &prior.check_file_hashes {
+        match cur_hashes.get(id) {
+            Some(cur_hash) if cur_hash != prior_hash => {
+                modified.push((id.as_str(), prior_hash.as_str(), cur_hash.as_str()));
+            }
+            None => removed.push((id.as_str(), prior_hash.as_str())),
+            _ => {}
+        }
+    }
+    if modified.is_empty() && removed.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    out.push_str("## Check script changes since prior blind audit (CHECK_MODIFIED)\n\n");
+    out.push_str("Bound check scripts changed since the previous blind audit. Inspect whether assertions, test coverage, Lean targets, or axioms were weakened or made tautological.\n\n");
+
+    for (id, prior_hash) in &removed {
+        let short = &prior_hash[..8.min(prior_hash.len())];
+        let line = format!(
+            "**Removed bound check `{id}`** (previous sha256 `{short}` is no longer declared on this card)."
+        );
+        if let Some(c) = corpus.as_deref_mut() {
+            out.push_str(&format!("- {}\n", c.push_line("DIFF", &line)));
+        } else {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    if !removed.is_empty() && !modified.is_empty() {
+        out.push('\n');
+    }
+
+    let mut candidate_refs: Vec<&str> = Vec::new();
+    for r in [explicit_before_sha, prior.git_sha.as_deref(), Some("HEAD")]
+        .into_iter()
+        .flatten()
+    {
+        if crate::workspace::is_safe_git_oid_or_head(r) && !candidate_refs.contains(&r) {
+            candidate_refs.push(r);
+        }
+    }
+
+    for (id, prior_hash, cur_hash) in modified {
+        let p_short = &prior_hash[..8.min(prior_hash.len())];
+        let c_short = &cur_hash[..8.min(cur_hash.len())];
+        let spec = claim.frontmatter.checks.iter().find(|c| c.id == id);
+        let rel_path = spec.and_then(|s| normalize_repo_rel_path(&ws.root, &thread.dir, &s.path));
+        let cur_bytes = spec
+            .and_then(|s| safe_join(&thread.dir, &s.path).ok())
+            .and_then(|p| fs::read(p).ok());
+
+        let mut matched_old: Option<Vec<u8>> = None;
+        let mut emitted_formal_closure_diff = false;
+        if let Some(s) = spec
+            && s.kind == CheckKind::FormalProof
+            && let Ok(check_path) = safe_join(&thread.dir, &s.path)
+            && check_path.is_file()
+        {
+            let mut cur_files: BTreeMap<String, String> = BTreeMap::new();
+            if let Some(main_rel) = crate::lean::workspace_rel_path(&ws.root, &check_path)
+                && let Ok(txt) = fs::read_to_string(&check_path)
+            {
+                cur_files.insert(main_rel, txt);
+            }
+            let closure = crate::lean::resolve_local_lean_imports(
+                &ws.root,
+                &thread.dir,
+                &check_path,
+                s.module.as_deref(),
+            );
+            for imp_p in &closure.import_paths {
+                if let Some(imp_rel) = crate::lean::workspace_rel_path(&ws.root, imp_p)
+                    && let Ok(txt) = fs::read_to_string(imp_p)
+                {
+                    cur_files.insert(imp_rel, txt);
+                }
+            }
+            for git_ref in &candidate_refs {
+                if let Some((old_h, old_files)) =
+                    crate::lean::resolve_git_lean_closure(&ws.root, &thread.slug, s, git_ref)
+                    && old_h == prior_hash
+                {
+                    let mut all_rels: std::collections::BTreeSet<String> =
+                        old_files.keys().cloned().collect();
+                    all_rels.extend(cur_files.keys().cloned());
+                    let mut combined = String::new();
+                    let mut budget = MAX_CHECK_DIFF_BYTES;
+                    for rel in all_rels {
+                        let old_t = old_files.get(&rel).map(String::as_str).unwrap_or("");
+                        let cur_t = cur_files.get(&rel).map(String::as_str).unwrap_or("");
+                        if old_t == cur_t {
+                            continue;
+                        }
+                        if budget == 0 {
+                            combined.push_str("... [additional Lean import diffs truncated]\n");
+                            break;
+                        }
+                        let d = render_unified_diff(&rel, old_t, cur_t, budget);
+                        budget = budget.saturating_sub(d.len());
+                        combined.push_str(&d);
+                    }
+                    if !combined.is_empty() {
+                        let rendered_diff = if let Some(c) = corpus.as_deref_mut() {
+                            c.push_multiline("DIFF", &combined)
+                        } else {
+                            combined
+                        };
+                        let disp = rel_path.as_deref().unwrap_or(s.path.as_str());
+                        out.push_str(&format!(
+                            "### Modified check `{id}` (`{disp}`, `{p_short}` -> `{c_short}`)\n```diff\n{rendered_diff}```\n\n"
+                        ));
+                        emitted_formal_closure_diff = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if emitted_formal_closure_diff {
+            continue;
+        }
+        if let Some(ref rel) = rel_path {
+            for git_ref in &candidate_refs {
+                if let Some(old_bytes) = git_show_file_bytes(&ws.root, git_ref, rel)
+                    && sha256_bytes_hex(&old_bytes) == prior_hash
+                {
+                    matched_old = Some(old_bytes);
+                    break;
+                }
+            }
+        }
+
+        let display_path = rel_path
+            .as_deref()
+            .or_else(|| spec.map(|s| s.path.as_str()))
+            .unwrap_or("<unknown>");
+        if let (Some(old_b), Some(cur_b)) = (matched_old, cur_bytes) {
+            let old_txt = String::from_utf8_lossy(&old_b);
+            let cur_txt = String::from_utf8_lossy(&cur_b);
+            let diff = render_unified_diff(display_path, &old_txt, &cur_txt, MAX_CHECK_DIFF_BYTES);
+            if !diff.is_empty() {
+                let rendered_diff = if let Some(c) = corpus.as_deref_mut() {
+                    c.push_multiline("DIFF", &diff)
+                } else {
+                    diff
+                };
+                out.push_str(&format!(
+                    "### Modified check `{id}` (`{display_path}`, `{p_short}` -> `{c_short}`)\n```diff\n{rendered_diff}```\n\n"
+                ));
+                continue;
+            }
+        }
+        let formal_note = if spec.is_some_and(|s| s.kind == CheckKind::FormalProof) {
+            " (local Lean imports are included in the check hash)"
+        } else {
+            ""
+        };
+        let fallback = format!(
+            "**Modified check `{id}`** (`{display_path}`): sha256 changed `{p_short}` -> `{c_short}`{formal_note} (prior revision unavailable at a hash-verified git commit; audit the full inlined check source carefully)."
+        );
+        if let Some(c) = corpus.as_deref_mut() {
+            out.push_str(&format!("- {}\n\n", c.push_line("DIFF", &fallback)));
+        } else {
+            out.push_str(&format!("- {fallback}\n\n"));
+        }
+    }
+
+    Some(out)
+}
+
+/// Compose a self-contained prompt packet for either HITL copy-paste or automated driver runs.
+pub fn compose_prompt(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: Option<&str>,
+    role: PromptRole,
+) -> Result<String> {
+    if role == PromptRole::Fidelity {
+        let cid =
+            claim_id.ok_or_else(|| anyhow!("role `fidelity` requires a specific `<card>` slug"))?;
+        return Ok(compose_fidelity_prompt(ws, thread_slug, cid, &FidelityTarget::Auto, 50)?.0);
+    }
+    Ok(compose_prompt_with_corpus(ws, thread_slug, claim_id, role, None)?.0)
+}
+
+/// Compose a blind referee prompt packet together with its monotonic line-anchored `AuditCorpus`.
+pub fn compose_referee_packet(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: &str,
+    explicit_check_diff_base: Option<&str>,
+) -> Result<(String, AuditCorpus)> {
+    compose_prompt_with_corpus(
+        ws,
+        thread_slug,
+        Some(claim_id),
+        PromptRole::Referee,
+        explicit_check_diff_base,
+    )
+}
+
+fn push_anchored_bullet(
+    out: &mut String,
+    corpus: Option<&mut AuditCorpus>,
+    tag: &'static str,
+    text: &str,
+    bullet_prefix: &str,
+    cont_prefix: &str,
+) {
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return;
+    };
+    match corpus {
+        Some(c) => {
+            out.push_str(bullet_prefix);
+            out.push_str(&c.push_line(tag, first));
+            out.push('\n');
+            for rest in lines {
+                out.push_str(cont_prefix);
+                out.push_str(&c.push_line(tag, rest));
+                out.push('\n');
+            }
+        }
+        None => {
+            out.push_str(bullet_prefix);
+            out.push_str(first);
+            out.push('\n');
+            for rest in lines {
+                out.push_str(cont_prefix);
+                out.push_str(rest);
+                out.push('\n');
+            }
+        }
+    }
+}
+
+struct PromptCtx<'a> {
+    ws: &'a Workspace,
+    ws_eval: &'a WorkspaceEvaluation,
+    thread: &'a ThreadData,
+    eval: &'a ThreadEvaluation,
+    role: PromptRole,
+    use_anchors: bool,
+}
+
+fn render_conventions_section(
+    ctx: &PromptCtx<'_>,
+    claim_id: Option<&str>,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) -> BTreeSet<String> {
+    let thread_slug = ctx.thread.slug.as_str();
+    let eff_convs = ctx.ws.effective_conventions(thread_slug);
+    let linked_convs: Option<BTreeSet<String>> = if ctx.role == PromptRole::Referee
+        && let Some(cid) = claim_id
+        && let Some(cl) = ctx.thread.claims.get(cid)
+    {
+        // Blind referees see ONLY the conventions hashed into this card's mathematical cone
+        // (its own declared `conventions` plus conventions declared by same-thread direct `deps`),
+        // even when that set is empty, so unhashed ambient conventions never mask gaps.
+        let mut set: BTreeSet<String> = cl.frontmatter.conventions.iter().cloned().collect();
+        for raw_dep in &cl.frontmatter.deps {
+            let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
+            if dt == thread_slug
+                && let Some(dc) = ctx.ws.card(dt, dc_id)
+            {
+                for ck in &dc.frontmatter.conventions {
+                    set.insert(ck.clone());
+                }
+            }
+        }
+        Some(set)
+    } else if matches!(ctx.role, PromptRole::Fix | PromptRole::Context)
+        && let Some(cid) = claim_id
+        && let Some(cl) = ctx.thread.claims.get(cid)
+        && !cl.frontmatter.conventions.is_empty()
+    {
+        let mut set: BTreeSet<String> = cl.frontmatter.conventions.iter().cloned().collect();
+        for raw_dep in &cl.frontmatter.deps {
+            let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
+            if dt == thread_slug
+                && let Some(dc) = ctx.ws.card(dt, dc_id)
+            {
+                for ck in &dc.frontmatter.conventions {
+                    set.insert(ck.clone());
+                }
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
+
+    let mut emitted_shared_convs: BTreeSet<String> = BTreeSet::new();
+    if !eff_convs.is_empty() {
+        let filtered: Vec<_> = eff_convs
+            .iter()
+            .filter(|(k, _)| {
+                linked_convs
+                    .as_ref()
+                    .is_none_or(|set| set.contains(k.as_str()))
+            })
+            .collect();
+        if !filtered.is_empty() {
+            out.push_str("## Conventions (do not deviate silently)\n");
+            for (k, (cv, is_shared, shadows)) in filtered {
+                if *is_shared {
+                    emitted_shared_convs.insert(k.clone());
+                }
+                let scope = if *is_shared {
+                    " [shared]"
+                } else if *shadows {
+                    " [overrides shared]"
+                } else {
+                    ""
+                };
+                let src = cv
+                    .source_notation
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(" [source notation: {}]", s.trim()))
+                    .unwrap_or_default();
+                let entry = format!("`{k}` ({}): {}{scope}{src}", cv.symbol, cv.definition);
+                push_anchored_bullet(
+                    out,
+                    ctx.use_anchors.then_some(&mut *corpus),
+                    "CONV",
+                    &entry,
+                    "- ",
+                    "  ",
+                );
+            }
+            out.push('\n');
+        }
+    }
+    emitted_shared_convs
+}
+
+fn render_frontier_and_dead_ends(ctx: &PromptCtx<'_>, claim_id: Option<&str>, out: &mut String) {
+    let thread_slug = ctx.thread.slug.as_str();
+    if !matches!(
+        ctx.role,
+        PromptRole::Referee | PromptRole::Fix | PromptRole::Context
+    ) {
+        let frontier = compute_next_frontier(ctx.ws, ctx.ws_eval, Some(thread_slug));
+        let target_in_frontier = claim_id.is_none_or(|cid| {
+            frontier
+                .iter()
+                .any(|f| f.thread == thread_slug && f.card == cid)
+        });
+        if target_in_frontier && !frontier.is_empty() {
+            out.push_str("## Next unblocked frontier (work bottom-up)\n");
+            for item in frontier.iter().take(5) {
+                let unblocks = if item.unblocks_count > 0 {
+                    format!(" | unblocks {}", item.unblocks_count)
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "- `{}` [{}]{unblocks} — {} ({})\n",
+                    item.card, item.label, item.title, item.suggested_action
+                ));
+            }
+            out.push('\n');
+        }
+    }
+    if ctx.role != PromptRole::Referee {
+        let dead_cards: Vec<(&str, &str, &ClaimDoc)> = match claim_id {
+            Some(cid) => ctx.ws.dead_ends_for_prompt(thread_slug, cid),
+            None => ctx
+                .thread
+                .claims
+                .iter()
+                .filter(|(_, d)| {
+                    d.frontmatter.kind == CardKind::DeadEnd
+                        && d.frontmatter.lifecycle == Lifecycle::Active
+                })
+                .map(|(cid, d)| (thread_slug, cid.as_str(), d))
+                .collect(),
+        };
+        let matching_routes: Vec<_> = ctx
+            .thread
+            .routes
+            .routes
+            .iter()
+            .filter(|(_, r)| {
+                if ctx.role != PromptRole::Context {
+                    return true;
+                }
+                r.claims.is_empty() || claim_id.is_some_and(|cid| r.claims.iter().any(|c| c == cid))
+            })
+            .collect();
+
+        if !dead_cards.is_empty() || !matching_routes.is_empty() {
+            out.push_str("## Pruned approaches & dead ends (do not repeat refuted paths)\n");
+            for (dts, dcid, ddoc) in dead_cards {
+                let dref = if dts == thread_slug {
+                    dcid.to_string()
+                } else {
+                    format!("{dts}/{dcid}")
+                };
+                out.push_str(&format!(
+                    "- `{dref}` [dead_end] **{}**",
+                    ddoc.frontmatter.title
+                ));
+                if !ddoc.statement_section.trim().is_empty() {
+                    out.push_str(&format!(" — {}", ddoc.statement_section.trim()));
+                }
+                if !ddoc.proof_section.trim().is_empty() {
+                    out.push_str(&format!(
+                        "\n  Obstruction/counterexample: {}",
+                        ddoc.proof_section.trim()
+                    ));
+                }
+                if let Some(ref rw) = ddoc.frontmatter.revisit_when
+                    && !rw.trim().is_empty()
+                {
+                    out.push_str(&format!("\n  Revisit when: {}", rw.trim()));
+                }
+                if !ddoc.frontmatter.targets.is_empty() {
+                    out.push_str(&format!(
+                        "\n  Targets: {}",
+                        ddoc.frontmatter.targets.join(", ")
+                    ));
+                }
+                out.push('\n');
+            }
+            for (rid, r) in matching_routes {
+                out.push_str(&format!("- `{rid}` [{}] **{}**", r.status.label(), r.title));
+                if !r.summary.trim().is_empty() {
+                    out.push_str(&format!(" — {}", r.summary.trim()));
+                }
+                if !r.obstacle.trim().is_empty() {
+                    out.push_str(&format!(
+                        "\n  Obstacle/counterexample: {}",
+                        r.obstacle.trim()
+                    ));
+                }
+                if !r.revisit_when.trim().is_empty() {
+                    out.push_str(&format!("\n  Revisit when: {}", r.revisit_when.trim()));
+                }
+                if !r.claims.is_empty() {
+                    out.push_str(&format!("\n  Cards: {}", r.claims.join(", ")));
+                }
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+    }
+}
+
+fn render_target_card_body(
+    ctx: &PromptCtx<'_>,
+    cid: &str,
+    claim: &ClaimDoc,
+    st: &DerivedClaimState,
+    explicit_check_diff_base: Option<&str>,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    let lock_tag = if st.statement_lock_broken {
+        " | STATEMENT LOCK BROKEN"
+    } else if st.statement_locked {
+        " | statement locked"
+    } else {
+        ""
+    };
+    if ctx.role == PromptRole::Referee {
+        // Keep blind referees unaware of prior pass/gap derived status so second opinions
+        // audit the mathematical packet strictly on its merits.
+        out.push_str(&format!(
+            "## Target card: `{}/{}` ({}, Merkle hash `{}`{lock_tag})\n\n",
+            ctx.thread.slug,
+            cid,
+            claim.frontmatter.kind.label(),
+            st.short_hash,
+        ));
+    } else {
+        out.push_str(&format!(
+            "## Target card: `{}/{}` ({}, Merkle hash `{}` | current derived state: {}{lock_tag})\n\n",
+            ctx.thread.slug,
+            cid,
+            claim.frontmatter.kind.label(),
+            st.short_hash,
+            st.label
+        ));
+    }
+    let active_flags: Vec<&str> = if ctx.role == PromptRole::Referee {
+        st.taint_entries
+            .iter()
+            .filter(|t| {
+                t.direct
+                    && !matches!(
+                        t.kind,
+                        crate::model::TaintKind::OpenRefereeGap
+                            | crate::model::TaintKind::AbstainSignoffNoteRequired
+                    )
+            })
+            .map(|t| t.message.as_str())
+            .collect()
+    } else {
+        st.taints.iter().map(String::as_str).collect()
+    };
+    if !active_flags.is_empty() {
+        out.push_str(&format!(
+            "**Active flags:** {}\n\n",
+            active_flags.join("; ")
+        ));
+    }
+    if ctx.role == PromptRole::Referee {
+        if let Some(diff_sec) = render_check_modified_section(
+            ctx.ws,
+            ctx.thread,
+            cid,
+            st,
+            explicit_check_diff_base,
+            Some(&mut *corpus),
+        ) {
+            out.push_str(&diff_sec);
+        }
+    } else if st.check_modified_since_referee {
+        out.push_str(
+            "**Warning:** A bound check script was modified since the last blind referee pass.\n\n",
+        );
+    }
+    if ctx.role == PromptRole::Referee {
+        // Keep the referee strictly blind to unhashed `## Notes` so verdicts
+        // grade only the Merkle-hashed mathematical statement and proof.
+        let stmt_heading = match claim.frontmatter.kind {
+            CardKind::Definition => "Definition",
+            CardKind::Example => "Example",
+            CardKind::DeadEnd => "Approach",
+            CardKind::Claim => "Statement",
+        };
+        let stmt_anchored = corpus.push_multiline("S", claim.statement_section.trim());
+        let proof_anchored = corpus.push_multiline("P", claim.proof_section.trim());
+        out.push_str("```markdown\n");
+        out.push_str(&format!(
+            "# {}\n\n## {stmt_heading}\n\n{stmt_anchored}\n## Proof\n\n{proof_anchored}",
+            claim.frontmatter.title,
+        ));
+        out.push_str("```\n\n");
+    } else {
+        out.push_str("```markdown\n");
+        out.push_str(claim.raw_text.trim());
+        out.push_str("\n```\n\n");
+    }
+
+    if let Some(ref pf) = claim.frontmatter.proof_file {
+        match crate::proof_file::resolve_proof_file(&ctx.thread.dir, pf) {
+            Ok(resolved) => {
+                let formatted = resolved.format_for_prompt();
+                let trimmed = formatted.trim();
+                let fence_lang = resolved.fence_lang();
+                let body = if ctx.role == PromptRole::Context
+                    && trimmed.len() > MAX_INLINED_PROOF_FILE_BYTES
+                {
+                    let mut end = MAX_INLINED_PROOF_FILE_BYTES;
+                    while end > 0 && !trimmed.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!(
+                        "{}\n% ... [truncated external proof_file after {MAX_INLINED_PROOF_FILE_BYTES} bytes of {} total]",
+                        &trimmed[..end],
+                        trimmed.len()
+                    )
+                } else {
+                    trimmed.to_string()
+                };
+                if ctx.use_anchors {
+                    let pf_anchored = corpus.push_multiline("PF", &body);
+                    out.push_str(&format!(
+                        "### External proof file (`{pf}`)\n```{fence_lang}\n{pf_anchored}```\n\n",
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "### External proof file (`{pf}`)\n```{fence_lang}\n{body}\n```\n\n",
+                    ));
+                }
+            }
+            Err(err) => {
+                out.push_str(&format!(
+                    "### External proof file (`{pf}`)\n[UNRESOLVED proof_file: {err}]\n\n",
+                ));
+            }
+        }
+    }
+}
+
+fn render_target_deps_and_sources(
+    ctx: &PromptCtx<'_>,
+    cid: &str,
+    claim: &ClaimDoc,
+    emitted_shared_convs: &mut BTreeSet<String>,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    let thread_slug = ctx.thread.slug.as_str();
+    if !claim.frontmatter.deps.is_empty() {
+        let mut project_deps = Vec::new();
+        let mut cross_convs: BTreeSet<(String, String)> = BTreeSet::new();
+        for raw_dep in &claim.frontmatter.deps {
+            let (dt, dc_id) = parse_card_ref(thread_slug, raw_dep);
+            let disp = CardKey::new(dt, dc_id).display_for(thread_slug);
+            if let (Some(dc), Some(dst)) = (ctx.ws.card(dt, dc_id), ctx.ws_eval.card(dt, dc_id)) {
+                if dt != thread_slug {
+                    for ck in &dc.frontmatter.conventions {
+                        cross_convs.insert((dt.to_string(), ck.clone()));
+                    }
+                }
+                if ctx.role == PromptRole::Referee {
+                    project_deps.push(format!(
+                        "`{disp}` ({} | hash `{}`): {}",
+                        dc.frontmatter.kind.label(),
+                        dst.short_hash,
+                        dc.statement_section.trim()
+                    ));
+                } else {
+                    project_deps.push(format!(
+                        "`{disp}` ({} | {} | hash `{}`): {}",
+                        dc.frontmatter.kind.label(),
+                        dst.label,
+                        dst.short_hash,
+                        dc.statement_section.trim()
+                    ));
+                }
+            } else {
+                project_deps.push(format!("`{disp}` [MISSING]"));
+            }
+        }
+        if !project_deps.is_empty() {
+            out.push_str("### Upstream dependencies\n");
+            for l in &project_deps {
+                push_anchored_bullet(
+                    out,
+                    ctx.use_anchors.then_some(&mut *corpus),
+                    "DEP",
+                    l,
+                    "- ",
+                    "  ",
+                );
+            }
+            out.push('\n');
+        }
+
+        if !cross_convs.is_empty() {
+            let mut lines = Vec::new();
+            for (other_t, ck) in &cross_convs {
+                if let Some((cv, is_shared)) = ctx.ws.resolve_convention(other_t, ck) {
+                    if is_shared && emitted_shared_convs.contains(ck) {
+                        continue;
+                    }
+                    if is_shared {
+                        emitted_shared_convs.insert(ck.clone());
+                    }
+                    let src = cv
+                        .source_notation
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| format!(" [source notation: {}]", s.trim()))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "[from thread `{other_t}`] `{ck}` ({}): {}{src}",
+                        cv.symbol, cv.definition
+                    ));
+                }
+            }
+            if !lines.is_empty() {
+                out.push_str("### Cross-thread upstream conventions\n");
+                for l in &lines {
+                    push_anchored_bullet(
+                        out,
+                        ctx.use_anchors.then_some(&mut *corpus),
+                        "CONV",
+                        l,
+                        "- ",
+                        "  ",
+                    );
+                }
+                out.push('\n');
+            }
+        }
+    }
+
+    if ctx.role == PromptRole::Context {
+        let mut used_by = Vec::new();
+        for (ot_slug, ot_data) in &ctx.ws.threads {
+            for (oc_id, oc_doc) in &ot_data.claims {
+                if ot_slug == thread_slug && oc_id == cid {
+                    continue;
+                }
+                if oc_doc
+                    .frontmatter
+                    .deps
+                    .iter()
+                    .any(|raw| parse_card_ref(ot_slug, raw) == (thread_slug, cid))
+                {
+                    let disp = CardKey::new(ot_slug, oc_id).display_for(thread_slug);
+                    used_by.push(format!("`{disp}`"));
+                }
+            }
+        }
+        if !used_by.is_empty() {
+            out.push_str(&format!("**Used by:** {}\n\n", used_by.join(", ")));
+        }
+    }
+
+    if ctx.role != PromptRole::Referee
+        && ctx.role != PromptRole::Fidelity
+        && let Some(ref ae) = claim.frontmatter.audited_excerpt
+    {
+        let (ae_sid, ae_ex_opt) = parse_source_ref(ae);
+        if let Some(ae_ex) = ae_ex_opt
+            && let Some(ex_doc) = ctx
+                .ws
+                .library
+                .excerpts
+                .get(ae_sid)
+                .and_then(|m| m.get(ae_ex))
+        {
+            let cit = ctx
+                .ws
+                .library
+                .index
+                .sources
+                .get(ae_sid)
+                .map_or(ae_sid, |s| s.citation.as_str());
+            let susp = if ex_doc.frontmatter.suspect {
+                ", SUSPECT"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "### Audited excerpt provenance\n- `{ae}` ({}, {}{susp}): {cit}\n",
+                ex_doc.frontmatter.title,
+                ctx.ws
+                    .library
+                    .effective_excerpt_status(ae_sid, ae_ex)
+                    .prompt_tag(),
+            ));
+            if !ex_doc.notes_section.trim().is_empty() {
+                out.push_str("\n#### Excerpt notes (unhashed; hidden from blind referees)\n");
+                out.push_str(ex_doc.notes_section.trim());
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+    }
+
+    if !claim.frontmatter.sources.is_empty() {
+        out.push_str("### Cited sources & excerpts\n");
+        let mut excerpt_shared_convs: BTreeSet<String> = BTreeSet::new();
+        let mut seen_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
+        if let Some(ref ae) = claim.frontmatter.audited_excerpt {
+            let (ae_sid, ae_ex) = parse_source_ref(ae);
+            if let Some(ae_slug) = ae_ex {
+                seen_excerpts.insert((ae_sid.to_string(), ae_slug.to_string()));
+            }
+        }
+        for raw_ref in &claim.frontmatter.sources {
+            let (sid, ex_opt) = parse_source_ref(raw_ref);
+            if let Some(resolved) = ctx.ws.resolve_source(thread_slug, sid) {
+                let meta =
+                    if ctx.role == PromptRole::Referee || resolved.ref_note().trim().is_empty() {
+                        format!(
+                            "`{raw_ref}` [{}]: {}",
+                            resolved.provenance().label(),
+                            resolved.citation()
+                        )
+                    } else {
+                        format!(
+                            "`{raw_ref}` [{}]: {} ({})",
+                            resolved.provenance().label(),
+                            resolved.citation(),
+                            resolved.ref_note()
+                        )
+                    };
+                push_anchored_bullet(
+                    out,
+                    ctx.use_anchors.then_some(&mut *corpus),
+                    "EX",
+                    &meta,
+                    "- ",
+                    "  ",
+                );
+            }
+            if let Some(ex_slug) = ex_opt
+                && let Some(ex) = ctx
+                    .ws
+                    .library
+                    .excerpts
+                    .get(sid)
+                    .and_then(|m| m.get(ex_slug))
+            {
+                let mut queue = std::collections::VecDeque::new();
+                if seen_excerpts.insert((sid.to_string(), ex_slug.to_string())) {
+                    queue.push_back((sid.to_string(), ex_slug.to_string(), false));
+                }
+                while let Some((cur_sid, cur_slug, is_ctx)) = queue.pop_front() {
+                    let Some(cur_ex) = ctx
+                        .ws
+                        .library
+                        .excerpts
+                        .get(&cur_sid)
+                        .and_then(|m| m.get(&cur_slug))
+                    else {
+                        let missing = format!("Context excerpt `{cur_sid}#{cur_slug}` [MISSING]");
+                        push_anchored_bullet(
+                            out,
+                            ctx.use_anchors.then_some(&mut *corpus),
+                            "EX",
+                            &missing,
+                            "  > ",
+                            "  > ",
+                        );
+                        continue;
+                    };
+                    for ck in &cur_ex.frontmatter.conventions {
+                        excerpt_shared_convs.insert(ck.clone());
+                    }
+                    let status_tag = ctx
+                        .ws
+                        .library
+                        .effective_excerpt_status(&cur_sid, &cur_slug)
+                        .prompt_tag();
+                    let suspect_tag = if cur_ex.frontmatter.suspect {
+                        " [SUSPECT — DO NOT TRUST]"
+                    } else {
+                        ""
+                    };
+                    let role_tag = if is_ctx { "Context excerpt" } else { "Excerpt" };
+                    let excerpt_text = if ctx.role == PromptRole::Referee {
+                        cur_ex.verbatim_body.trim()
+                    } else {
+                        cur_ex.body.trim()
+                    };
+                    let loc_part = cur_ex
+                        .frontmatter
+                        .display_locator()
+                        .map(|l| format!(", {l}"))
+                        .unwrap_or_default();
+                    let ex_hdr = format!(
+                        "{role_tag} `{cur_sid}#{cur_slug}` ({}{loc_part}, status={status_tag}{suspect_tag}):",
+                        cur_ex.frontmatter.title
+                    );
+                    if ctx.use_anchors {
+                        out.push_str(&format!("  > {}\n", corpus.push_line("EX", &ex_hdr)));
+                        for line in excerpt_text.lines() {
+                            out.push_str(&format!("  > {}\n", corpus.push_line("EX", line)));
+                        }
+                    } else {
+                        out.push_str(&format!(
+                            "  > {ex_hdr}\n  > {}\n",
+                            excerpt_text.replace('\n', "\n  > ")
+                        ));
+                    }
+                    for raw_ctx in &cur_ex.frontmatter.context {
+                        let (csid, cex) = resolve_excerpt_context_ref(&cur_sid, raw_ctx);
+                        if seen_excerpts.insert((csid.to_string(), cex.to_string())) {
+                            queue.push_back((csid.to_string(), cex.to_string(), true));
+                        }
+                    }
+                }
+                let _ = ex;
+            }
+        }
+        out.push('\n');
+
+        if !excerpt_shared_convs.is_empty() {
+            let mut conv_lines = Vec::new();
+            for ck in &excerpt_shared_convs {
+                if emitted_shared_convs.contains(ck) {
+                    continue;
+                }
+                if let Some(cv) = ctx.ws.conventions.symbols.get(ck) {
+                    let src = cv
+                        .source_notation
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| format!(" [source notation: {}]", s.trim()))
+                        .unwrap_or_default();
+                    conv_lines.push(format!("`{ck}` ({}): {}{src}", cv.symbol, cv.definition));
+                } else {
+                    conv_lines.push(format!("`{ck}` [MISSING SHARED CONVENTION]"));
+                }
+            }
+            if !conv_lines.is_empty() {
+                out.push_str("### Shared conventions referenced by cited excerpts\n");
+                for l in &conv_lines {
+                    push_anchored_bullet(
+                        out,
+                        ctx.use_anchors.then_some(&mut *corpus),
+                        "CONV",
+                        l,
+                        "- ",
+                        "  ",
+                    );
+                }
+                out.push('\n');
+            }
+        }
+    }
+}
+
+fn render_target_checks_and_history(
+    ctx: &PromptCtx<'_>,
+    cid: &str,
+    claim: &ClaimDoc,
+    st: &DerivedClaimState,
+    out: &mut String,
+    corpus: &mut AuditCorpus,
+) {
+    let ev_opt = ctx.thread.evidence.get(cid);
+    let mut shown_failing_receipts: Vec<&CheckReceipt> = Vec::new();
+    if !claim.frontmatter.checks.is_empty() {
+        out.push_str("### Bound checks & receipts\n");
+        for spec in &claim.frontmatter.checks {
+            match ev_opt.and_then(|e| e.checks.get(&spec.id)) {
+                Some(rec) => {
+                    let current = crate::merkle::is_check_receipt_current_for_state(
+                        ctx.thread, spec, rec, st,
+                    );
+                    let fresh = if current { "current" } else { "STALE" };
+                    let status_line = format!(
+                        "`{}` (`{}`, {}, {}): passed={} (exit {})",
+                        spec.id,
+                        spec.path,
+                        spec.kind.label(),
+                        fresh,
+                        rec.passed,
+                        rec.exit_code
+                    );
+                    push_anchored_bullet(
+                        out,
+                        ctx.use_anchors.then_some(&mut *corpus),
+                        "CHK",
+                        &status_line,
+                        "- ",
+                        "  ",
+                    );
+                    if let Some(ref sig) = rec.lean_signature {
+                        let sig_line = format!("Lean signature: `{sig}`");
+                        push_anchored_bullet(
+                            out,
+                            ctx.use_anchors.then_some(&mut *corpus),
+                            "CHK",
+                            &sig_line,
+                            "  ",
+                            "  ",
+                        );
+                    }
+                    if let Some(ref ax) = rec.lean_axioms {
+                        let ax_line = format!("Lean axioms: {ax:?}");
+                        push_anchored_bullet(
+                            out,
+                            ctx.use_anchors.then_some(&mut *corpus),
+                            "CHK",
+                            &ax_line,
+                            "  ",
+                            "  ",
+                        );
+                    }
+                    let show_tails = ctx.role == PromptRole::Context
+                        || (!rec.passed
+                            && matches!(
+                                ctx.role,
+                                PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify
+                            ));
+                    if show_tails {
+                        if !rec.passed {
+                            shown_failing_receipts.push(rec);
+                        }
+                        if !rec.stderr_tail.trim().is_empty() {
+                            let fenced = fence_markdown_block("text", rec.stderr_tail.trim())
+                                .replace('\n', "\n  ");
+                            out.push_str(&format!("  stderr tail:\n  {fenced}\n"));
+                        }
+                        if !rec.passed && !rec.stdout_tail.trim().is_empty() {
+                            let fenced = fence_markdown_block("text", rec.stdout_tail.trim())
+                                .replace('\n', "\n  ");
+                            out.push_str(&format!("  stdout tail:\n  {fenced}\n"));
+                        }
+                    }
+                }
+                None => {
+                    let unrun_line = format!(
+                        "`{}` (`{}`, {}, UNRUN): no receipt recorded yet",
+                        spec.id,
+                        spec.path,
+                        spec.kind.label()
+                    );
+                    push_anchored_bullet(
+                        out,
+                        ctx.use_anchors.then_some(&mut *corpus),
+                        "CHK",
+                        &unrun_line,
+                        "- ",
+                        "  ",
+                    );
+                }
+            }
+            if matches!(
+                ctx.role,
+                PromptRole::Referee | PromptRole::Fix | PromptRole::Context
+            ) {
+                match safe_join(&ctx.thread.dir, &spec.path)
+                    .and_then(|p| Ok(fs::read_to_string(p)?))
+                {
+                    Ok(src_code) => {
+                        let lang = fence_lang_for_path(&spec.path);
+                        let rendered_src = if ctx.use_anchors {
+                            corpus.push_truncated_source("CHK", &src_code, MAX_INLINED_CHECK_BYTES)
+                        } else {
+                            format_numbered_source(&src_code)
+                        };
+                        out.push_str(&format!(
+                            "\n#### Check script source: `{}` (`{}`)\n```{lang}\n{rendered_src}```\n",
+                            spec.id, spec.path,
+                        ));
+                        if spec.kind == CheckKind::FormalProof
+                            && let Ok(check_path) = safe_join(&ctx.thread.dir, &spec.path)
+                        {
+                            let closure = crate::lean::resolve_local_lean_imports(
+                                &ctx.ws.root,
+                                &ctx.thread.dir,
+                                &check_path,
+                                spec.module.as_deref(),
+                            );
+                            let mut rem_budget = MAX_INLINED_CHECK_BYTES;
+                            for imp_path in &closure.import_paths {
+                                if rem_budget == 0 {
+                                    out.push_str("\n> [Additional local Lean imports truncated due to byte budget]\n");
+                                    break;
+                                }
+                                let imp_rel =
+                                    crate::lean::workspace_rel_path(&ctx.ws.root, imp_path)
+                                        .unwrap_or_else(|| imp_path.display().to_string());
+                                if let Ok(imp_src) = fs::read_to_string(imp_path) {
+                                    let slice_budget = rem_budget.min(MAX_INLINED_CHECK_BYTES);
+                                    let rendered_imp = if ctx.use_anchors {
+                                        corpus.push_truncated_source("CHK", &imp_src, slice_budget)
+                                    } else {
+                                        let capped = if imp_src.len() > slice_budget {
+                                            let mut cut = slice_budget;
+                                            while cut > 0 && !imp_src.is_char_boundary(cut) {
+                                                cut -= 1;
+                                            }
+                                            format!("{}\n-- [truncated]\n", &imp_src[..cut])
+                                        } else {
+                                            imp_src
+                                        };
+                                        format_numbered_source(&capped)
+                                    };
+                                    rem_budget = rem_budget.saturating_sub(rendered_imp.len());
+                                    out.push_str(&format!(
+                                        "\n#### Local Lean import: `{imp_rel}` (for `{}`)\n```lean\n{rendered_imp}```\n",
+                                        spec.id
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let missing =
+                            format!("[MISSING/UNREADABLE CHECK FILE `{}`: {e}]", spec.path);
+                        push_anchored_bullet(
+                            out,
+                            ctx.use_anchors.then_some(&mut *corpus),
+                            "CHK",
+                            &missing,
+                            "  > ",
+                            "  > ",
+                        );
+                    }
+                }
+            }
+        }
+        out.push('\n');
+    }
+
+    // Inject preserved prior check failure history (counterexamples & errors) into dev/context
+    // roles ONLY (strictly omitted from blind Referee, Fidelity, and Scout prompts).
+    if let Some(ev) = ev_opt
+        && matches!(
+            ctx.role,
+            PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify | PromptRole::Context
+        )
+    {
+        let prior_failures: Vec<&CheckFailureEntry> = ev
+            .check_failure_history
+            .iter()
+            .rev()
+            .filter(|entry| {
+                !shown_failing_receipts
+                    .iter()
+                    .any(|r| entry.matches_receipt(r))
+            })
+            .collect();
+        if !prior_failures.is_empty() {
+            out.push_str(&format!(
+                "### Prior check failure history ({} recorded)\n",
+                prior_failures.len()
+            ));
+            for entry in prior_failures.iter().take(5) {
+                let stmt_lbl = match entry.statement_hash.as_deref() {
+                    Some(s) if s == st.statement_hash => "current stmt".to_string(),
+                    Some(s) => format!("prior stmt {}", &s[..7.min(s.len())]),
+                    None => "stmt unknown".to_string(),
+                };
+                let git_lbl = entry
+                    .git_sha
+                    .as_deref()
+                    .map(|g| format!(", git {}", &g[..7.min(g.len())]))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- `{}` ({}, exit {}, {}, {}{})\n",
+                    entry.check_id,
+                    entry.kind.label(),
+                    entry.exit_code,
+                    entry.ran_at.format("%Y-%m-%d %H:%M UTC"),
+                    stmt_lbl,
+                    git_lbl
+                ));
+                if let Some(ref ax) = entry.lean_axioms {
+                    out.push_str(&format!("  Lean axioms: {ax:?}\n"));
+                }
+                if let Some(combined) =
+                    format_check_output_tails(&entry.stdout_tail, &entry.stderr_tail)
+                {
+                    let fenced = fence_markdown_block("text", &combined).replace('\n', "\n  ");
+                    out.push_str(&format!("  {fenced}\n"));
+                }
+            }
+            if prior_failures.len() > 5 {
+                out.push_str(&format!(
+                    "- ... and {} earlier failure(s) preserved in `.evidence/`\n",
+                    prior_failures.len() - 5
+                ));
+            }
+            out.push('\n');
+        }
+    }
+
+    // Inject prior referee bug report(s) into Fix/Develop/Falsify/Context prompts so revisions address all findings.
+    if let Some(ev) = ev_opt
+        && matches!(
+            ctx.role,
+            PromptRole::Fix | PromptRole::Develop | PromptRole::Falsify | PromptRole::Context
+        )
+    {
+        let non_pass: Vec<&RefereeRecord> = ev
+            .all_referee_passes()
+            .into_iter()
+            .filter(|r| r.verdict != RefereeVerdict::Pass)
+            .collect();
+        for r in &non_pass {
+            let fresh = if st.matches_receipt_hash(&r.claim_hash) {
+                "current hash"
+            } else {
+                "prior hash"
+            };
+            out.push_str(&format!(
+                "### Prior referee bug report ({} by {}, {})\n{}\n\n",
+                r.verdict,
+                r.meta_summary(),
+                fresh,
+                r.notes.trim()
+            ));
+        }
+        if ctx.role == PromptRole::Context
+            && non_pass.is_empty()
+            && let Some(r) = ev.referee.as_ref()
+        {
+            let fresh = if st.matches_receipt_hash(&r.claim_hash) {
+                "current hash"
+            } else {
+                "prior hash"
+            };
+            out.push_str(&format!(
+                "### Latest blind referee verdict\n- {} by {} ({})\n\n",
+                r.verdict,
+                r.meta_summary(),
+                fresh
+            ));
+        }
+    }
+
+    if ctx.role == PromptRole::Referee {
+        let pre = run_referee_prechecks(ctx.ws, ctx.thread, ctx.eval, cid);
+        if !pre.blockers.is_empty() || !pre.warnings.is_empty() {
+            out.push_str("### Deterministic pre-check notes\n");
+            for b in &pre.blockers {
+                out.push_str(&format!("- [BLOCKER:{}] {}\n", b.code, b.message));
+            }
+            for w in &pre.warnings {
+                out.push_str(&format!("- [WARN:{}] {}\n", w.code, w.message));
+            }
+            out.push('\n');
+        }
+    }
+}
+
+fn render_role_instructions(ctx: &PromptCtx<'_>, claim_id: Option<&str>, out: &mut String) {
+    match ctx.role {
+        PromptRole::Context => {
+            out.push_str(
+                "## Context notes\n\
+                 Self-contained card context exported from `autocrank` (statement/definition, proof, working notes, \
+                 linked conventions, upstream premises, cited excerpts, bound checks, and logged dead ends).\n\
+                 Follow the linked conventions above, preserve all stated hypotheses, and avoid repeating logged dead ends.\n",
+            );
+        }
+        PromptRole::Scout => {
+            out.push_str(
+                "## Instructions (Scout)\n\
+                 Map 3-5 distinct candidate approaches to the thread question (<=150 words each): \
+                 core idea, key dependencies (mark recalled citations `[UNVERIFIED]`), and cheapest falsification test. \
+                 Check `Pruned approaches & dead ends` above and skip already-refuted paths unless their revisit condition now holds. \
+                 Do not write proofs yet.\n",
+            );
+        }
+        PromptRole::Falsify => {
+            out.push_str(
+                "## Instructions (Falsification First)\n\
+                 Your ONLY goal is to BREAK the target claim on small, boundary, or degenerate cases.\n\
+                 Write a runnable falsification script under `checks/` (and register it with `kind = \"falsification\"` in frontmatter).\n\
+                 If you find a counterexample, record it as a `DEAD` card (`autocrank new-card <thread> \"<title>\" --kind dead_end --target <claim>`).\n\
+                 Do not edit `.evidence/`, do not run `autocrank referee run`/`record` or spawn referee subagents, and do not leave stray scratch scripts outside `checks/`.\n\
+                 Exit non-zero if a counterexample is found.\n",
+            );
+        }
+        PromptRole::Develop => {
+            let pf_scope_note = claim_id
+                .and_then(|cid| ctx.thread.claims.get(cid))
+                .and_then(|c| c.frontmatter.proof_file.as_deref())
+                .and_then(|pf| {
+                    crate::proof_file::split_proof_file_ref_checked(Some(&ctx.thread.dir), pf).ok()
+                })
+                .and_then(|r| {
+                    r.fragment.map(|frag| {
+                        format!(
+                            "- This card scopes its `proof_file` to label `{frag}` inside `threads/{}/{}`. Edit ONLY that labeled section/proof and leave sibling sections untouched.\n",
+                            ctx.thread.slug, r.path_str
+                        )
+                    })
+                })
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "## Instructions (Develop)\n\
+                 Develop the proof of ONLY this claim (or its `proof_file` / Lean target if formal/hybrid).\n\
+                 {pf_scope_note}\
+                 - Never edit `.evidence/` (state is derived by autocrank).\n\
+                 - Never run `autocrank referee run`/`record` or spawn blind referee subagents during a development turn — a separate fresh referee audits once you finish.\n\
+                 - Do NOT leave stray temporary scripts (e.g. `rewrite.py`) in the repository root or edit unrelated files.\n\
+                 - Keep working remarks in `## Notes`; put rigorous mathematics in `## Statement` and `## Proof`.\n\
+                 - Register every load-bearing external paper in `library/` (or `sources.toml`) with honest provenance and `#excerpt` pins. \
+                 Leave newly transcribed excerpts in `draft`/`ocr_unverified` status and pause cleanly for the repository owner to verify them (never run `autocrank source verify-excerpt` or set `status = \"verified\"` yourself).\n\
+                 - If a prior referee bug report is attached above: fix every genuine error or gap rigorously. \
+                 If you believe a referee item misunderstood a valid step, do NOT blindly rewrite it—add an explicit justification right where the confusion arose so a fresh referee cannot misread it.\n\
+                 - If this approach hits a decisive obstruction, log it as a `DEAD` card (`autocrank new-card <thread> \"<title>\" --kind dead_end --target <claim>`) instead of papering over the gap.\n"
+            ));
+        }
+        PromptRole::Fix => {
+            let cid = claim_id.unwrap_or("<claim>");
+            let pf_target_desc = claim_id
+                .and_then(|cid| ctx.thread.claims.get(cid))
+                .and_then(|c| c.frontmatter.proof_file.as_deref())
+                .and_then(|pf| {
+                    crate::proof_file::split_proof_file_ref_checked(Some(&ctx.thread.dir), pf).ok()
+                })
+                .map(|r| match r.fragment {
+                    Some(frag) => format!(
+                        "`threads/{}/{}` (ONLY within the `{frag}` section/proof)",
+                        ctx.thread.slug, r.path_str
+                    ),
+                    None => format!("`threads/{}/{}`", ctx.thread.slug, r.path_str),
+                })
+                .unwrap_or_else(|| "its declared `proof_file` (if any)".into());
+            out.push_str(&format!(
+                "## Instructions (Scoped Fixer — Pre-Packed Context)\n\
+                 Everything you need to resolve the referee findings above (the full target card, referee report(s), \
+                 linked conventions, upstream dependency statements, cited excerpts, and numbered check script sources) \
+                 is ALREADY inlined above.\n\
+                 - Do NOT waste turns re-reading `AGENTS.md`, `project.toml`, or running `autocrank context` / `autocrank status`.\n\
+                 - Edit ONLY `threads/{t}/cards/{cid}.md`, {pf_target_desc}, and its bound check script(s) under `threads/{t}/checks/`.\n\
+                 - Do NOT create stray draft, scratch, or helper scripts (e.g. `rewrite.py`) under `notes/` or elsewhere in the repository.\n\
+                 - Never edit `.evidence/`, never run `autocrank referee run`/`record` or spawn referee subagents, and never run `autocrank source verify-excerpt` or set `status = \"verified\"` in `library/excerpts/`. \
+                 If fixing a gap requires an unverified or missing excerpt, add/update it as `draft` and state clearly that repository owner verification is required.\n\
+                 - Fix every genuine mathematical error, gap, or weak/tautological check script. If a referee item misunderstood a valid step, add an explicit justification right where the confusion arose.\n\
+                 - Before finishing, test your bound check script(s) directly (or via `autocrank run-check {t} {cid}`, which runs dry-run without touching `.evidence/` inside automated workers) and run `autocrank referee precheck {t} {cid}` to verify zero mechanical blockers, then exit.\n",
+                t = ctx.thread.slug,
+            ));
+        }
+        PromptRole::Referee => {
+            out.push_str(
+                "## Instructions (Adversarial Referee — Bug Report Only)\n\
+                 Your job is to FIND ERRORS and GAPS, NOT to agree and NOT to rewrite or fix the proof.\n\
+                 Do NOT call external tools, read workspace files, inspect git history, or search the web; audit strictly from the self-contained packet above.\n\
+                 Audit systematically:\n\
+                 1. **Step-by-step logical validity (`PROOF_AUDIT`):** flag every unjustified leap, handwave, sign/normalization slip, or circular step. Mark `PROOF_AUDIT: FAIL` if any logical defect, unjustified transition, or unexplained unused hypothesis is found. Treat every listed upstream dependency statement in `### Upstream dependencies` as an assumed premise for this card's conditional proof; do NOT reject a valid conditional proof solely because an upstream card is unproved elsewhere in the workspace (upstream readiness is tracked separately by autocrank).\n\
+                 2. **Unused-hypothesis audit:** list every assumption stated in `## Statement`. If any assumption is never used in `## Proof`, judge whether it is genuinely redundant or signals a missing argument/gap.\n\
+                 3. **External citation & definition expansion (`EXCERPT_COVERAGE`):** for every cited source or `#excerpt`, check that the cited theorem's local definitions and hypotheses (including any inlined context excerpts and `source_notation` mappings) match this thread's conventions and ambient objects. Mark `EXCERPT_COVERAGE: FAIL` if any load-bearing cited source lacks a pinned `#excerpt`, is flagged `[SUSPECT]`, or mismatches how the proof invokes it. Do NOT fail `EXCERPT_COVERAGE` solely because a pinned excerpt has `status=draft` or `status=ocr_unverified`—human PDF verification is tracked separately; audit the excerpt's stated hypotheses and application on its merits (use `N/A` only when no external sources are cited).\n\
+                 4. **Bound checks & Lean signatures (`CHECK_AUDIT`):** inspect the actual inlined check script source code above (do not trust exit codes alone!). Actively hunt for **oracle circularity and degenerate testing**: flag scripts that compute both sides of an assertion from the proof's own derived formula instead of an independent ground-truth definition, construct inputs backward from expected outputs, test only trivial/abelian/diagonal/coboundary/small hardcoded instances, swallow exceptions or skip assertions on failure, or omit boundary/non-trivial cases. If Lean is present, verify that the Lean statement matches the prose statement without vacuous/unsatisfiable hypotheses, hardcoded bridges, or `sorry`/custom axioms, and flag any `UNRUN` or `STALE` checks. Mark `CHECK_AUDIT: FAIL` if any bound check is circular, tautological, degenerate, mismatched, `UNRUN`/`STALE`, or incomplete (use `N/A` only when no checks are bound).\n\n\
+                 **Anchored-quote requirement (`GAP` / `FAIL`):** every auditable line above carries a monotonic section anchor (`[S:N]`, `[P:N]`, `[PF:N]`, `[DEP:N]`, `[CONV:N]`, `[EX:N]`, `[CHK:N]`, `[DIFF:N]`). Every item in `CRITICAL_ERRORS` and `GAPS` MUST cite its exact `[SECTION:LINE]` (or `[SECTION:A-B]`) anchor paired with a verbatim `\"quoted snippet\"` copied from that line (e.g., `[P:4] \"multiplying both sides by $n > 0$\"` or `[CHK:12] \"assert True\"`). Findings without verified anchored quotes are flagged as unanchored.\n\
+                 Strict verdict rule: return `PASS` ONLY if `CRITICAL_ERRORS` and `GAPS` are both `none`, AND none of `PROOF_AUDIT`, `CHECK_AUDIT`, or `EXCERPT_COVERAGE` is `FAIL` or `ABSTAIN`. Return `ABSTAIN` (with a concrete `ABSTAIN_REASON:`) ONLY when you genuinely cannot verify the proof from this self-contained packet (e.g., an essential definition or computation is missing, or verification requires an external CAS/Lean computation not provided here) and you have found no concrete `CRITICAL_ERRORS` or `GAPS`.\n\
+                 End your response with this exact fenced verdict block so autocrank can record it:\n\
+                 ```autocrank-verdict\n\
+                 VERDICT: PASS | GAP | FAIL | ABSTAIN\n\
+                 PROOF_AUDIT: PASS | FAIL | ABSTAIN\n\
+                 CHECK_AUDIT: PASS | FAIL | ABSTAIN | N/A\n\
+                 EXCERPT_COVERAGE: PASS | FAIL | ABSTAIN | N/A\n\
+                 CRITICAL_ERRORS: none | <[SECTION:LINE] \"verbatim quote\" — concrete logical error>\n\
+                 GAPS: none | <[SECTION:LINE] \"verbatim quote\" — missing step or weak/circular check>\n\
+                 ABSTAIN_REASON: none | <required when VERDICT is ABSTAIN: concrete reason verification is impossible from this packet>\n\
+                 UNUSED_HYPOTHESES: none | <any hypothesis in Statement not used in Proof>\n\
+                 SUMMARY: <concise technical findings>\n\
+                 ```\n",
+            );
+        }
+        PromptRole::Fidelity => {
+            unreachable!("PromptRole::Fidelity is handled by compose_fidelity_prompt")
+        }
+    }
+}
+
+fn compose_prompt_with_corpus(
+    ws: &Workspace,
+    thread_slug: &str,
+    claim_id: Option<&str>,
+    role: PromptRole,
+    explicit_check_diff_base: Option<&str>,
+) -> Result<(String, AuditCorpus)> {
+    let mut corpus = AuditCorpus::default();
+    let use_anchors = role == PromptRole::Referee;
+    let thread = ws
+        .threads
+        .get(thread_slug)
+        .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
+    let ws_eval = evaluate_workspace(ws);
+    let eval = &ws_eval.threads[thread_slug];
+
+    if matches!(role, PromptRole::Fix | PromptRole::Context) && claim_id.is_none() {
+        let lbl = if role == PromptRole::Context {
+            "context"
+        } else {
+            "fix"
+        };
+        bail!("prompt role `{lbl}` requires a target `<claim>` id");
+    }
+
+    let ctx = PromptCtx {
+        ws,
+        ws_eval: &ws_eval,
+        thread,
+        eval,
+        role,
+        use_anchors,
+    };
+
+    let mut out = String::new();
+    if role == PromptRole::Context {
+        let cid = claim_id.unwrap_or_default();
+        out.push_str(&format!(
+            "# autocrank card context: `{}/{}`\n\n",
+            thread.slug, cid
+        ));
+    } else {
+        out.push_str(&format!(
+            "# autocrank task: {:?} on thread `{}`\n\n",
+            role, thread.slug
+        ));
+    }
+    out.push_str(&format!(
+        "**Thread question:** {}\n",
+        thread.config.question
+    ));
+    out.push_str(&format!(
+        "**Verification mode:** {}\n\n",
+        thread.config.mode
+    ));
+
+    let mut emitted_shared_convs =
+        render_conventions_section(&ctx, claim_id, &mut out, &mut corpus);
+    render_frontier_and_dead_ends(&ctx, claim_id, &mut out);
+
+    if let Some(cid) = claim_id {
+        let claim = thread
+            .claims
+            .get(cid)
+            .ok_or_else(|| anyhow!("unknown card `{thread_slug}/{cid}`"))?;
+        let st = &eval.states[cid];
+        render_target_card_body(
+            &ctx,
+            cid,
+            claim,
+            st,
+            explicit_check_diff_base,
+            &mut out,
+            &mut corpus,
+        );
+        render_target_deps_and_sources(
+            &ctx,
+            cid,
+            claim,
+            &mut emitted_shared_convs,
+            &mut out,
+            &mut corpus,
+        );
+        render_target_checks_and_history(&ctx, cid, claim, st, &mut out, &mut corpus);
+    }
+
+    render_role_instructions(&ctx, claim_id, &mut out);
+    Ok((out, corpus))
+}
+
+/// Append explicit automated-worker guardrails to a `cook`/`swarm` dev/falsify/fix prompt so
+/// interactive instructions in repository `AGENTS.md` (running `autocrank referee` or spawning
+/// blind referee subagents) cannot trick the worker into touching `.evidence/` or doubling load.
+pub fn append_cook_worker_instructions(prompt: &mut String, thread: &str, claim: &str) {
+    prompt.push_str(&format!(
+        "\n## Automated Worker Turn (`{}=1` — Overrides Interactive `AGENTS.md`)\n\
+         You are executing inside an automated `autocrank cook` / Swarm worker turn.\n\
+         - **Do NOT run `autocrank referee run`, `autocrank referee record`, or `autocrank referee fidelity`, and do NOT spawn blind referee subagents.** \
+         The harness automatically runs bound checks, persists `.evidence/`, runs prechecks, and launches a fresh blind referee right after you exit.\n\
+         - **Never modify `.evidence/`.** You may test bound checks directly or via `autocrank run-check {thread} {claim}` (dry-run mode in worker turns; does not write `.evidence/`) and run `autocrank referee precheck {thread} {claim}`.\n\
+         - **Do NOT run `git add` or `git commit`.** The harness automatically stages and commits your in-scope edits after you exit.\n\
+         - **Keep changes strictly in scope** (`threads/{thread}/cards/{claim}.md`, its `proof_file`, its bound checks under `threads/{thread}/checks/`, `conventions.toml`, or draft `library/excerpts/`). Do not leave temporary helper scripts (e.g. `rewrite.py`) in the repository.\n\
+         - **Exit immediately** once your edits and checks pass.\n",
+        crate::drivers::COOK_WORKER_ENV,
+    ));
+}

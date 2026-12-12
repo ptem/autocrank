@@ -1,3 +1,13 @@
+mod card_doc;
+mod cone;
+mod context;
+mod init;
+
+pub use card_doc::*;
+pub use cone::*;
+pub use context::*;
+pub use init::*;
+
 use crate::library::{LibraryData, load_library};
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
@@ -85,6 +95,8 @@ pub struct Workspace {
 }
 
 /// Atomically write `bytes` to `path` via a unique same-directory `NamedTempFile` and rename.
+/// On Unix, preserves existing file permissions if `path` exists or uses `0o644` for new files
+/// so shared lab workstations and separate-user `--read-only` servers can read workspace artifacts.
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
         anyhow!(
@@ -93,12 +105,38 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         )
     })?;
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+    #[cfg(unix)]
+    let target_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".autocrank-tmp-")
+        .tempfile_in(parent)
         .with_context(|| format!("create temp file in {}", parent.display()))?;
     tmp.write_all(bytes)
         .with_context(|| format!("write temp file for {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = target_perms.unwrap_or_else(|| fs::Permissions::from_mode(0o644));
+        let _ = tmp.as_file().set_permissions(perms);
+    }
     tmp.persist(path)
         .map_err(|e| anyhow!("persist {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+/// Create a brand-new file exclusively (`O_CREAT | O_EXCL`) so concurrent creates cannot clobber
+/// an existing card or note.
+pub(crate) fn write_new_file_exclusive(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("create new file {}", path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 
@@ -193,356 +231,23 @@ pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
     }
     Ok(cur)
 }
-
-/// Split an already-normalized (`\n`, BOM-stripped) file with `+++` or `---` frontmatter into
-/// `(frontmatter_str, body_str, body_line_offset)` where `body_line_offset` is the exact count of
-/// preceding newlines so 1-based line numbers inside `body_str` map to 1-based file line numbers.
-/// Returns `Ok(None)` when no valid opening delimiter is present, or `Err` when unterminated.
-pub(crate) fn strip_frontmatter_block(norm: &str) -> Result<Option<(&str, &str, usize)>> {
-    let mut lines = norm.split_inclusive('\n');
-    let Some(first) = lines.next() else {
-        return Ok(None);
-    };
-    let delim = match first.trim() {
-        "+++" => "+++",
-        "---" => "---",
-        _ => return Ok(None),
-    };
-
-    let fm_start = first.len();
-    let mut consumed = first.len();
-    let mut fm_end = fm_start;
-    let mut closed = false;
-    for line in lines {
-        if line.trim() == delim {
-            fm_end = consumed;
-            consumed += line.len();
-            closed = true;
-            break;
-        }
-        consumed += line.len();
+fn load_optional_toml<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    rel_label: &str,
+    parse_errors: &mut Vec<String>,
+) -> T {
+    if !path.is_file() {
+        return T::default();
     }
-    if !closed {
-        bail!("unterminated frontmatter block (missing closing `{delim}`)");
-    }
-    let line_offset = norm.as_bytes()[..consumed]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count();
-    Ok(Some((
-        &norm[fm_start..fm_end],
-        &norm[consumed..],
-        line_offset,
-    )))
-}
-
-/// Split TOML frontmatter delimited by `+++` (canonical) or `---` from markdown body.
-pub fn split_frontmatter(raw: &str) -> Result<(ClaimFrontmatter, String)> {
-    let stripped_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let norm = stripped_bom.replace("\r\n", "\n");
-    if norm.is_empty() {
-        bail!("empty claim file (missing TOML frontmatter)");
-    }
-    let Some((fm_str, body_str, _)) = strip_frontmatter_block(&norm)? else {
-        bail!("missing TOML frontmatter (expected opening `+++` or `---`)");
-    };
-    let body = body_str.to_string();
-
-    let fm: ClaimFrontmatter = toml::from_str(fm_str).map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("reference") {
-            anyhow!(
-                "invalid TOML frontmatter: `kind = \"reference\"` was removed in favor of unified `SRC` excerpts under `library/excerpts/<source>/<slug>.md` (cite them via `sources = [\"source#slug\"]`, or use `kind = \"definition\"` / `kind = \"claim\"`): {e}"
-            )
-        } else {
-            anyhow!("invalid TOML frontmatter: {e}")
-        }
-    })?;
-    Ok((fm, body))
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct FenceState {
-    active: Option<(u8, usize)>,
-}
-
-impl FenceState {
-    /// Feed one line and return `true` if this line is inside (or opens/closes) a CommonMark
-    /// fenced code block (` ``` ` or `~~~`, >= 3 fence chars, up to 3 leading spaces).
-    pub(crate) fn step(&mut self, line: &str) -> bool {
-        let bytes = line.as_bytes();
-        let mut indent = 0usize;
-        while indent < bytes.len() && bytes[indent] == b' ' {
-            indent += 1;
-        }
-        if indent <= 3 && indent < bytes.len() {
-            let ch = bytes[indent];
-            if ch == b'`' || ch == b'~' {
-                let run = bytes[indent..].iter().take_while(|&&b| b == ch).count();
-                if run >= 3 {
-                    let after = &line[indent + run..];
-                    match self.active {
-                        None => {
-                            if ch == b'~' || !after.contains('`') {
-                                self.active = Some((ch, run));
-                                return true;
-                            }
-                        }
-                        Some((fch, flen))
-                            if fch == ch && run >= flen && after.trim().is_empty() =>
-                        {
-                            self.active = None;
-                            return true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        self.active.is_some()
-    }
-}
-
-/// Return true if `line` is a CommonMark top-level `## ` heading (at most 3 leading spaces).
-pub(crate) fn is_h2_heading(line: &str) -> bool {
-    let lead_ws = line.len() - line.trim_start().len();
-    lead_ws <= 3 && line[lead_ws..].starts_with("## ")
-}
-
-/// Match a top-level `## <keyword>...` Markdown heading with an ASCII word boundary after the
-/// keyword (allowing EOL, whitespace, `:`, `(`, `-`, etc., while rejecting `## Statements`).
-/// Returns `(prefix_before_keyword, matched_keyword, suffix_after_keyword)`.
-pub(crate) fn match_h2_keyword<'a>(
-    line: &'a str,
-    keywords: &[&str],
-) -> Option<(&'a str, &'a str, &'a str)> {
-    let lead_ws = line.len() - line.trim_start().len();
-    if lead_ws > 3 {
-        return None;
-    }
-    let rest = &line[lead_ws..];
-    let after_hashes = rest.strip_prefix("## ")?;
-    let ws_after = after_hashes.len() - after_hashes.trim_start().len();
-    let title = &after_hashes[ws_after..];
-    let prefix_len = lead_ws + 3 + ws_after;
-    for &kw in keywords {
-        if title.len() >= kw.len()
-            && title.is_char_boundary(kw.len())
-            && title[..kw.len()].eq_ignore_ascii_case(kw)
-        {
-            let suffix = &title[kw.len()..];
-            let boundary_ok = suffix.is_empty()
-                || suffix
-                    .chars()
-                    .next()
-                    .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_');
-            if boundary_ok {
-                return Some((&line[..prefix_len], &title[..kw.len()], suffix));
-            }
+    match fs::read_to_string(path).and_then(|s| {
+        toml::from_str::<T>(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }) {
+        Ok(val) => val,
+        Err(e) => {
+            parse_errors.push(format!("{rel_label}: {e}"));
+            T::default()
         }
     }
-    None
-}
-
-fn primary_heading_keyword(kind: CardKind) -> &'static str {
-    match kind {
-        CardKind::Claim => "statement",
-        CardKind::Definition => "definition",
-        CardKind::Example => "example",
-        CardKind::DeadEnd => "approach",
-    }
-}
-
-/// Partition markdown body into `## Statement` (or `## Definition` / `## Example` / `## Approach`),
-/// `## Proof` (or `## Obstruction`), and `## Notes` (case-insensitive heading match outside CommonMark
-/// code fences). ONLY `## Notes` is excluded from the Merkle hash; any subsequent non-Notes `## `
-/// heading (such as `## Appendix` or `## Proof (continued)`) switches back into `Proof` so it is hashed.
-/// Once inside `## Proof` / `## Obstruction`, sub-headings such as `## Example` or `## Definition`
-/// stay verbatim inside `proof` rather than hijacking `statement_section`.
-pub fn split_body_sections_for_kind(body: &str, kind: CardKind) -> (String, String, String) {
-    let primary_kw = primary_heading_keyword(kind);
-    let mut statement = Vec::new();
-    let mut proof = Vec::new();
-    let mut notes = Vec::new();
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Sec {
-        Pre,
-        Statement,
-        Proof,
-        Notes,
-    }
-    let mut cur = Sec::Pre;
-    let mut fence = FenceState::default();
-
-    for line in body.lines() {
-        if !fence.step(line) {
-            if match_h2_keyword(line, &["proof", "obstruction"]).is_some() {
-                cur = Sec::Proof;
-                continue;
-            } else if match_h2_keyword(line, &["notes"]).is_some() {
-                cur = Sec::Notes;
-                continue;
-            } else if cur == Sec::Pre
-                && match_h2_keyword(line, &["statement", "definition", "example", "approach"])
-                    .is_some()
-            {
-                cur = Sec::Statement;
-                continue;
-            } else if cur == Sec::Statement && match_h2_keyword(line, &[primary_kw]).is_some() {
-                continue;
-            } else if cur == Sec::Notes && is_h2_heading(line) {
-                // Any non-Notes top-level heading after `## Notes` is treated as mathematical content.
-                cur = Sec::Proof;
-            }
-        }
-        match cur {
-            Sec::Pre | Sec::Statement => statement.push(line),
-            Sec::Proof => proof.push(line),
-            Sec::Notes => notes.push(line),
-        }
-    }
-
-    (
-        statement.join("\n").trim().to_string(),
-        proof.join("\n").trim().to_string(),
-        notes.join("\n").trim().to_string(),
-    )
-}
-
-/// Kind-agnostic shorthand for `split_body_sections_for_kind(body, CardKind::Claim)`.
-pub fn split_body_sections(body: &str) -> (String, String, String) {
-    split_body_sections_for_kind(body, CardKind::Claim)
-}
-
-/// Warn when a card's primary `## Statement`/`## Definition`/`## Example`/`## Approach` heading
-/// carries a trailing qualifier containing math or quantifier cues, because heading suffixes are
-/// rendered in UI previews while excluded from `statement_section`, statement locks, and blind
-/// referee prompts (preserving backward compatibility with benign labels like `(Theorem 3.1)`).
-pub fn statement_heading_qualifier_warning(body: &str) -> Option<(usize, String)> {
-    let mut fence = FenceState::default();
-    for (idx, line) in body.lines().enumerate() {
-        if fence.step(line) {
-            continue;
-        }
-        if match_h2_keyword(line, &["proof", "obstruction", "notes"]).is_some() {
-            break;
-        }
-        if let Some((_, kw, suffix)) =
-            match_h2_keyword(line, &["statement", "definition", "example", "approach"])
-        {
-            let trimmed = suffix.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let has_math_symbol = trimmed
-                .chars()
-                .any(|c| matches!(c, '$' | '=' | '<' | '>' | '\\'));
-            let has_quantifier = trimmed
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .any(|w| {
-                    matches!(
-                        w.to_ascii_lowercase().as_str(),
-                        "for"
-                            | "if"
-                            | "assuming"
-                            | "when"
-                            | "only"
-                            | "where"
-                            | "suppose"
-                            | "let"
-                            | "all"
-                            | "every"
-                            | "unless"
-                            | "provided"
-                    )
-                });
-            if has_math_symbol || has_quantifier {
-                return Some((
-                    idx + 1,
-                    format!(
-                        "`## {kw} {trimmed}` puts a mathematical qualifier on the heading line, which is NOT hashed into `statement_section`, statement locks, or blind referee prompts; move hypotheses into the body"
-                    ),
-                ));
-            }
-            return None;
-        }
-    }
-    None
-}
-
-pub fn parse_claim_file(raw: &str) -> Result<ClaimDoc> {
-    let (frontmatter, body) = split_frontmatter(raw)?;
-    let (statement_section, proof_section, _notes_section) =
-        split_body_sections_for_kind(&body, frontmatter.kind);
-    Ok(ClaimDoc {
-        raw_text: raw.to_string(),
-        frontmatter,
-        body,
-        statement_section,
-        proof_section,
-    })
-}
-
-pub fn is_valid_slug(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-        && !s.starts_with('-')
-}
-
-/// Derive a clean URL/file-safe slug from a human title (max 48 chars, hyphen-separated).
-pub fn slugify(title: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = true;
-    for ch in title.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_end_matches('-');
-    if trimmed.is_empty() {
-        return "untitled".to_string();
-    }
-    if trimmed.len() <= 48 {
-        return trimmed.to_string();
-    }
-    let cut = &trimmed[..48];
-    match cut.rfind('-') {
-        Some(idx) if idx >= 12 => cut[..idx].to_string(),
-        _ => cut.trim_end_matches('-').to_string(),
-    }
-}
-
-/// Pick a unique slug inside `dir` (checking `<slug><suffix>`), appending `-2`, `-3`, ... on collision
-/// while guaranteeing the resulting slug stays within `is_valid_slug`'s 64-character limit.
-pub fn unique_slug_in(dir: &Path, base: &str, suffix: &str) -> String {
-    let clean = if is_valid_slug(base) {
-        base.to_string()
-    } else {
-        slugify(base)
-    };
-    if !dir.join(format!("{clean}{suffix}")).exists() {
-        return clean;
-    }
-    let capped = if clean.len() > 58 {
-        let cut = clean[..58].trim_end_matches('-');
-        if cut.is_empty() { "card" } else { cut }
-    } else {
-        clean.as_str()
-    };
-    for n in 2..1000 {
-        let cand = format!("{capped}-{n}");
-        if !dir.join(format!("{cand}{suffix}")).exists() {
-            return cand;
-        }
-    }
-    format!("{capped}-new")
 }
 
 impl Workspace {
@@ -572,23 +277,11 @@ impl Workspace {
             toml::from_str(&proj_str).with_context(|| format!("parse {}", proj_path.display()))?;
 
         let mut parse_errors = Vec::new();
-        let conventions = {
-            let p = root.join("conventions.toml");
-            if p.is_file() {
-                match fs::read_to_string(&p).and_then(|s| {
-                    toml::from_str::<ConventionsFile>(&s)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                }) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        parse_errors.push(format!("conventions.toml: {e}"));
-                        ConventionsFile::default()
-                    }
-                }
-            } else {
-                ConventionsFile::default()
-            }
-        };
+        let conventions: ConventionsFile = load_optional_toml(
+            &root.join("conventions.toml"),
+            "conventions.toml",
+            &mut parse_errors,
+        );
 
         let mut threads = BTreeMap::new();
         let threads_dir = root.join("threads");
@@ -632,59 +325,21 @@ impl Workspace {
         )
         .with_context(|| format!("parse {}", tc_path.display()))?;
 
-        let conventions = {
-            let p = dir.join("conventions.toml");
-            if p.is_file() {
-                match fs::read_to_string(&p).and_then(|s| {
-                    toml::from_str::<ConventionsFile>(&s)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                }) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        parse_errors.push(format!("threads/{slug}/conventions.toml: {e}"));
-                        ConventionsFile::default()
-                    }
-                }
-            } else {
-                ConventionsFile::default()
-            }
-        };
-
-        let sources = {
-            let p = dir.join("sources.toml");
-            if p.is_file() {
-                match fs::read_to_string(&p).and_then(|s| {
-                    toml::from_str::<SourcesFile>(&s)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                }) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        parse_errors.push(format!("threads/{slug}/sources.toml: {e}"));
-                        SourcesFile::default()
-                    }
-                }
-            } else {
-                SourcesFile::default()
-            }
-        };
-
-        let routes = {
-            let p = dir.join("routes.toml");
-            if p.is_file() {
-                match fs::read_to_string(&p).and_then(|s| {
-                    toml::from_str::<RoutesFile>(&s)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                }) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        parse_errors.push(format!("threads/{slug}/routes.toml: {e}"));
-                        RoutesFile::default()
-                    }
-                }
-            } else {
-                RoutesFile::default()
-            }
-        };
+        let conventions: ConventionsFile = load_optional_toml(
+            &dir.join("conventions.toml"),
+            &format!("threads/{slug}/conventions.toml"),
+            &mut parse_errors,
+        );
+        let sources: SourcesFile = load_optional_toml(
+            &dir.join("sources.toml"),
+            &format!("threads/{slug}/sources.toml"),
+            &mut parse_errors,
+        );
+        let routes: RoutesFile = load_optional_toml(
+            &dir.join("routes.toml"),
+            &format!("threads/{slug}/routes.toml"),
+            &mut parse_errors,
+        );
 
         let mut claims = BTreeMap::new();
         let cards_dir = dir.join("cards");
@@ -1032,446 +687,101 @@ impl Workspace {
         out
     }
 }
-
-/// Locate an executable binary on `PATH` without spawning a shell subprocess.
-pub fn find_executable(bin: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(bin);
-        if cand.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(md) = fs::metadata(&cand)
-                    && (md.permissions().mode() & 0o111) != 0
-                {
-                    return Some(cand);
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-/// Pure helper for choosing default `(dev_driver, referee_driver)` from detected CLIs and API keys.
-/// Always prefers subscription CLIs over metered API keys (falling back to API keys only if no CLI
-/// is installed), and prefers a cross-family CLI for the referee when multiple CLIs exist.
-pub fn detect_default_drivers_from(
-    installed_clis: &[(&str, &str)],
-    configured_apis: &[(&str, &str)],
-) -> (String, String) {
-    let (dev, dev_family) = installed_clis
-        .first()
-        .copied()
-        .unwrap_or(("claude-code", "anthropic"));
-
-    let referee = installed_clis
-        .iter()
-        .find(|(_, fam)| *fam != dev_family)
-        .or_else(|| installed_clis.first())
-        .map(|(drv, _)| (*drv).to_string())
-        .or_else(|| {
-            configured_apis
-                .iter()
-                .find(|(_, fam)| *fam != dev_family)
-                .or_else(|| configured_apis.first())
-                .map(|(drv, _)| (*drv).to_string())
-        })
-        .unwrap_or_else(|| "claude-code".to_string());
-
-    (dev.to_string(), referee)
-}
-
-/// Choose sensible default `(dev_driver, referee_driver)` based on installed subscription CLIs
-/// and API keys, preferring subscription CLIs over metered APIs and cross-family CLIs when available.
-pub fn detect_default_drivers() -> (String, String) {
-    let cli_candidates = [
-        ("claude", "claude-code", "anthropic"),
-        ("codex", "codex-cli", "openai"),
-        ("agy", "agy-cli", "google"),
-        ("gemini", "gemini-cli", "google"),
-    ];
-    let installed_clis: Vec<(&str, &str)> = cli_candidates
-        .iter()
-        .filter(|(bin, _, _)| find_executable(bin).is_some())
-        .map(|(_, drv, fam)| (*drv, *fam))
-        .collect();
-
-    let api_candidates = [
-        ("ANTHROPIC_API_KEY", "anthropic-api", "anthropic"),
-        ("OPENAI_API_KEY", "openai-api", "openai"),
-        ("GEMINI_API_KEY", "gemini-api", "google"),
-    ];
-    let configured_apis: Vec<(&str, &str)> = api_candidates
-        .iter()
-        .filter(|(env_k, _, _)| std::env::var(env_k).is_ok_and(|v| !v.trim().is_empty()))
-        .map(|(_, drv, fam)| (*drv, *fam))
-        .collect();
-
-    detect_default_drivers_from(&installed_clis, &configured_apis)
-}
-
-pub const VALID_NIX_TOOLS: &[&str] = &[
-    "python", "sympy", "numpy", "scipy", "mpmath", "pari", "sage", "lean4", "elan", "typst", "tex",
-];
-
-#[derive(Debug, Clone)]
-pub struct InitOptions {
-    pub name: String,
-    pub thread_slug: String,
-    pub mode: VerificationMode,
-    pub theme: Option<String>,
-    pub tools: Vec<String>,
-    pub with_nix: bool,
-    pub init_git: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct InitReport {
-    pub nix_scaffolded: bool,
-    pub git_initialized: bool,
-    pub tools: Vec<String>,
-}
-
-fn default_nix_tools(mode: VerificationMode) -> Vec<String> {
-    match mode {
-        VerificationMode::Informal => vec!["python".into()],
-        VerificationMode::Hybrid => vec!["python".into(), "lean4".into()],
-        VerificationMode::Formal => vec!["lean4".into()],
-    }
-}
-
-fn has_git_ancestor(dir: &Path) -> bool {
-    let mut cur = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    loop {
-        if cur.join(".git").exists() {
-            return true;
-        }
-        if !cur.pop() {
-            return false;
-        }
-    }
-}
-
-fn render_project_flake(name: &str, tools: &[String]) -> String {
-    let tools_nix = tools
-        .iter()
-        .map(|t| format!("\"{t}\""))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let safe_desc = name
-        .replace(['\r', '\n'], " ")
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace("${", "\\${");
-    format!(
-        r#"{{
-  description = "autocrank math research workspace ({safe_desc})";
-
-  inputs = {{
-    autocrank.url = "github:ptem/autocrank";
-    nixpkgs.follows = "autocrank/nixpkgs";
-  }};
-
-  outputs = {{ self, nixpkgs, autocrank }}:
-    let
-      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems f;
-    in
-    {{
-      devShells = forAllSystems (system: {{
-        default = autocrank.lib.mkResearchShell {{
-          inherit system;
-          pkgs = nixpkgs.legacyPackages.${{system}};
-          # Available keys: "python" "sympy" "numpy" "scipy" "mpmath" "pari" "sage" "lean4" "elan" "typst" "tex"
-          tools = [ {tools_nix} ];
-          extraPackages = pkgs: [ ];
-        }};
-      }});
-    }};
-}}
-"#
-    )
-}
-
-fn render_workspace_readme(name: &str, with_nix: bool) -> String {
-    let nix_block = if with_nix {
-        r#"### With Nix (Linux / NixOS / macOS)
-
-```bash
-direnv allow          # or: nix develop
-autocrank source fetch
-autocrank check
-autocrank serve
-```
-
-### Without Nix (macOS / Linux / WSL)
-"#
-    } else {
-        "### Local setup\n"
-    };
-    format!(
-        r#"# {name}
-
-Mathematics research workspace managed by [autocrank](https://ptem.github.io/autocrank/).
-
-## Quick start (collaborators)
-
-{nix_block}
-```bash
-# Install prebuilt binary (or from source: cargo install --git https://github.com/ptem/autocrank --locked)
-curl -fsSL https://raw.githubusercontent.com/ptem/autocrank/main/install.sh | sh
-autocrank doctor         # optional OS-specific install hints for PDF/math tools
-autocrank source fetch
-autocrank check
-autocrank serve
-```
-
-Open `http://127.0.0.1:8765` (click **Board** for the full dependency DAG at `/graph`), and run `autocrank next` to see which unblocked cards are ready for work.
-
-## Using with coding agents
-
-Open this repository directly in your agent (keep `autocrank serve` open beside it for live sync):
-
-- **Claude Code:** run `claude` in this folder (`/autocrank-orient`, `/autocrank-ingest`, `/autocrank-decompile`, `/autocrank-referee`; hooks in `.claude/settings.json` run automatically).
-- **OpenAI Codex:** run `codex` (or open this folder in the Codex app); reads `AGENTS.md` and `.agents/skills/` automatically.
-- **Antigravity:** open this folder directly; reads `AGENTS.md`, `.agents/skills/`, and `.agents/hooks.json`.
-
-## Rules
-
-- Do not edit `.evidence/` by hand — receipts and statement locks are written by `autocrank`.
-- Sync progress with `autocrank sync` (or the **Sync** tab at `/sync` in the workbench) instead of raw `git push`/`pull`.
-- Put personal scratch notes in your own file under `threads/<thread>/notes/<name>.md` to avoid scratchpad conflicts.
-- Full workflow and team docs: [ptem.github.io/autocrank](https://ptem.github.io/autocrank/sharing.html)
-"#
-    )
-}
-
-/// Initialize a clean `autocrank` math research repository with default library options
-/// (no implicit `flake.nix` or `git init` — deterministic for tests and programmatic callers).
-#[cfg(test)]
-pub fn init_workspace(
-    root: &Path,
-    name: &str,
-    thread_slug: &str,
-    mode: VerificationMode,
-) -> Result<()> {
-    init_workspace_with_options(
-        root,
-        &InitOptions {
-            name: name.to_string(),
-            thread_slug: thread_slug.to_string(),
-            mode,
-            theme: None,
-            tools: Vec::new(),
-            with_nix: false,
-            init_git: false,
-        },
-    )?;
-    Ok(())
-}
-
-/// Initialize an `autocrank` math research repository with full CLI ergonomics
-/// (optional `flake.nix` + `.envrc`, theme, smart Lean runner, and `git init`).
-pub fn init_workspace_with_options(root: &Path, opts: &InitOptions) -> Result<InitReport> {
-    if !is_valid_slug(&opts.thread_slug) {
-        bail!(
-            "invalid thread slug `{}` (use lowercase letters, digits, `-`, `_`)",
-            opts.thread_slug
-        );
-    }
-    let clean_theme = match opts.theme.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
-        None => None,
-        Some(ref t) if t.is_empty() || t == "default" => None,
-        Some(ref t) if t == "balmer" => Some("balmer".to_string()),
-        Some(other) => bail!("unknown theme `{other}` (expected `default` or `balmer`)"),
-    };
-
-    let resolved_tools: Vec<String> = if opts.tools.is_empty() {
-        default_nix_tools(opts.mode)
-    } else {
-        let mut out = Vec::new();
-        for raw in &opts.tools {
-            let t = raw.trim().to_ascii_lowercase();
-            if t.is_empty() {
-                continue;
-            }
-            if !VALID_NIX_TOOLS.contains(&t.as_str()) {
-                bail!(
-                    "unknown tool `{t}` (valid keys: {})",
-                    VALID_NIX_TOOLS.join(", ")
-                );
-            }
-            if !out.contains(&t) {
-                out.push(t);
-            }
-        }
-        if out.is_empty() {
-            default_nix_tools(opts.mode)
-        } else {
-            out
-        }
-    };
-
-    fs::create_dir_all(root)?;
-    let proj_path = root.join("project.toml");
-    if proj_path.exists() {
-        bail!("workspace already initialized at {}", proj_path.display());
-    }
-
-    let (dev_drv, ref_drv) = detect_default_drivers();
-    let mut runners = default_runners();
-    if !(root.join("lakefile.lean").exists() || root.join("lakefile.toml").exists()) {
-        runners.insert("lean".into(), vec!["lean".into()]);
-    }
-    let proj = ProjectConfig {
-        name: opts.name.clone(),
-        description: format!("autocrank mathematics research workspace for {}", opts.name),
-        runners,
-        default_dev_driver: Some(dev_drv),
-        default_referee_driver: Some(ref_drv),
-        theme: clean_theme,
-        ..ProjectConfig::default()
-    };
-    fs::write(&proj_path, toml::to_string_pretty(&proj)?)?;
-    fs::create_dir_all(root.join(".evidence"))?;
-
-    let gitignore = root.join(".gitignore");
-    if !gitignore.exists() {
-        fs::write(
-            &gitignore,
-            ".direnv/\n.autocrank/\n.autocrank-worktrees/\n.ledger/\nlibrary/blobs/\nlibrary/cache/\n.env\n.env.*\ndrivers.toml\nresult\nresult-*\nsite/\n.DS_Store\nThumbs.db\n.venv/\n*.pyc\n__pycache__/\n.lake/\n*.aux\n*.log\n*.out\n*.fls\n*.fdb_latexmk\n*.synctex.gz\n*.toc\n*.bbl\n*.blg\n*.tmp\n",
-        )?;
-    }
-    fs::create_dir_all(root.join("library").join("excerpts"))?;
-
-    let mut report = InitReport {
-        tools: resolved_tools.clone(),
-        ..InitReport::default()
-    };
-
-    if opts.with_nix {
-        let flake_path = root.join("flake.nix");
-        if !flake_path.exists() {
-            fs::write(
-                &flake_path,
-                render_project_flake(&opts.name, &resolved_tools),
-            )?;
-            report.nix_scaffolded = true;
-        }
-        let envrc_path = root.join(".envrc");
-        if !envrc_path.exists() {
-            fs::write(&envrc_path, "use flake\n")?;
-        }
-    }
-
-    let readme_path = root.join("README.md");
-    if !readme_path.exists() {
-        fs::write(
-            &readme_path,
-            render_workspace_readme(&opts.name, opts.with_nix),
-        )?;
-    }
-
-    // Scaffold repo-native instructions, Claude Code + Codex + Antigravity skills, and fast hooks.
-    crate::harness::write_harness_files(root, &opts.name, false)?;
-
-    create_thread(
-        root,
-        &opts.thread_slug,
-        &format!("{} research thread", opts.thread_slug),
-        "State the main research question for this thread here.",
-        opts.mode,
-    )?;
-
-    if opts.init_git && !has_git_ancestor(root) && find_executable("git").is_some() {
-        let ok = std::process::Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(root)
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if ok {
-            report.git_initialized = true;
-            if root.join("flake.nix").is_file() {
-                let _ = std::process::Command::new("git")
-                    .args(["add", "flake.nix"])
-                    .current_dir(root)
-                    .output();
-            }
-        }
-    }
-
-    Ok(report)
-}
-
-pub fn create_thread(
-    root: &Path,
+fn render_card_template(
     slug: &str,
     title: &str,
-    question: &str,
-    mode: VerificationMode,
-) -> Result<()> {
-    if !is_valid_slug(slug) || slug == "_excerpts" || slug == "_manuscripts" {
-        bail!("invalid thread slug `{slug}`");
-    }
-    let tdir = root.join("threads").join(slug);
-    if tdir.exists() {
-        bail!("thread `{slug}` already exists");
-    }
-    fs::create_dir_all(tdir.join("cards"))?;
-    fs::create_dir_all(tdir.join("checks"))?;
-    fs::create_dir_all(tdir.join("notes"))?;
-    if matches!(mode, VerificationMode::Hybrid | VerificationMode::Formal) {
-        fs::create_dir_all(tdir.join("formal"))?;
-    }
-
-    let tools = match mode {
-        VerificationMode::Informal => vec!["python".into()],
-        VerificationMode::Hybrid => vec!["python".into(), "lean4".into()],
-        VerificationMode::Formal => vec!["lean4".into()],
-    };
-    let tc = ThreadConfig {
-        title: title.to_string(),
-        question: question.to_string(),
-        mode,
-        tools,
-        runners: BTreeMap::new(),
-        pdf_compiler: None,
-    };
-    fs::write(tdir.join("thread.toml"), toml::to_string_pretty(&tc)?)?;
-
-    fs::write(
-        tdir.join("conventions.toml"),
-        "# Thread-scoped notation and conventions. Duplicate symbol keys fail parsing.\n\
-         # Use single-quoted TOML literal strings ('...') for raw LaTeX backslashes.\n\
-         # Example:\n\
-         # [symbols.q_param]\n\
-         # symbol = '$q$'\n\
-         # definition = 'Fix your exact normalization here.'\n\
-         # katex_macro = ['\\cO', '\\mathcal{O}']\n\n\
-         [symbols]\n",
-    )?;
-
-    fs::write(
-        tdir.join("sources.toml"),
-        "# Load-bearing external papers/preprints with explicit provenance.\n\
-         # provenance: local_pdf | opened_tex | abstract_only | unrefereed_preprint | recalled_unverified\n\n\
-         [sources]\n",
-    )?;
-
-    fs::write(
-        tdir.join("notes").join("scratch.md"),
-        format!(
-            "# Scratch & ideas ({slug})\n\n\
-             Free-form mathematical notes, hunches, and literature summaries.\n\
-             This file sits outside the epistemic state machine; promote solid ideas to `cards/`.\n"
+    kind: CardKind,
+    seed_body: Option<&str>,
+    note_prov: Option<&str>,
+) -> String {
+    let title_toml = toml::Value::String(title.to_string()).to_string();
+    let prov_line = note_prov.map(|p| format!("{p}\n")).unwrap_or_default();
+    match kind {
+        CardKind::Claim => {
+            let stmt = seed_body.unwrap_or(
+                "State the precise claim, objects, maps, and reduction to the known classical case.",
+            );
+            format!(
+                "+++\n\
+                 title = {title_toml}\n\
+                 lifecycle = \"active\"\n\
+                 deps = []\n\
+                 conventions = []\n\
+                 sources = []\n\
+                 checks = []\n\
+                 +++\n\n\
+                 ## Statement\n\n\
+                 {stmt}\n\n\
+                 ## Proof\n\n\
+                 Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
+                 ## Notes\n\n\
+                 {prov_line}Working notes, cheapest falsification idea, and most likely failure mode.\n\
+                 Edits under `## Notes` do not invalidate the Merkle hash.\n"
+            )
+        }
+        CardKind::Definition => {
+            let def_body = seed_body.unwrap_or(
+                "Give the precise setup, objects, assumptions, and constructions here.\n\
+                 Downstream cards referencing this card in `deps` hash this section into their Merkle hash.",
+            );
+            format!(
+                "+++\n\
+                 title = {title_toml}\n\
+                 kind = \"definition\"\n\
+                 lifecycle = \"active\"\n\
+                 deps = []\n\
+                 conventions = []\n\
+                 sources = []\n\
+                 checks = []\n\
+                 +++\n\n\
+                 ## Definition\n\n\
+                 {def_body}\n\n\
+                 ## Notes\n\n\
+                 {prov_line}Motivation, source notation comparisons, and edge cases.\n\
+                 Edits under `## Notes` do not invalidate the Merkle hash.\n"
+            )
+        }
+        CardKind::Example => {
+            let ex_body = seed_body.unwrap_or(
+                "Describe the worked example, toy model, or computational experiment here.\n\
+                 Bind scripts under `[[checks]]` to reproduce explicit cases or numerical tables.",
+            );
+            format!(
+                "+++\n\
+                 title = {title_toml}\n\
+                 kind = \"example\"\n\
+                 lifecycle = \"active\"\n\
+                 deps = []\n\
+                 conventions = []\n\
+                 sources = []\n\
+                 checks = []\n\
+                 +++\n\n\
+                 ## Example\n\n\
+                 {ex_body}\n\n\
+                 ## Notes\n\n\
+                 {prov_line}Observations, parameter regimes, and follow-up experiments.\n\
+                 Edits under `## Notes` do not invalidate the Merkle hash.\n"
+            )
+        }
+        CardKind::DeadEnd => format!(
+            "+++\n\
+             title = {title_toml}\n\
+             kind = \"dead_end\"\n\
+             lifecycle = \"active\"\n\
+             deps = []\n\
+             targets = []\n\
+             conventions = []\n\
+             sources = []\n\
+             checks = []\n\
+             +++\n\n\
+             ## Approach\n\n\
+             Describe the strategy, reduction, or conjecture branch attempted here.\n\n\
+             ## Obstruction\n\n\
+             Record the concrete obstruction, gap, or counterexample explaining why this path failed.\n\n\
+             ## Notes\n\n\
+             {prov_line}Working notes, failed parameter checks, or references. Hidden from blind referees.\n"
         ),
-    )?;
-    Ok(())
+    }
 }
 
 pub fn create_card(
@@ -1495,102 +805,33 @@ pub fn create_card(
     if path.exists() {
         bail!("card `{thread}/{slug}` already exists");
     }
-    let title_toml = toml::Value::String(title.to_string()).to_string();
-    let content = match kind {
-        CardKind::Claim => format!(
-            "+++\n\
-             title = {title_toml}\n\
-             lifecycle = \"active\"\n\
-             deps = []\n\
-             conventions = []\n\
-             sources = []\n\
-             checks = []\n\
-             +++\n\n\
-             ## Statement\n\n\
-             State the precise claim, objects, maps, and reduction to the known classical case.\n\n\
-             ## Proof\n\n\
-             Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
-             ## Notes\n\n\
-             Working notes, cheapest falsification idea, and most likely failure mode.\n\
-             Edits under `## Notes` do not invalidate the Merkle hash.\n"
-        ),
-        CardKind::Definition => format!(
-            "+++\n\
-             title = {title_toml}\n\
-             kind = \"definition\"\n\
-             lifecycle = \"active\"\n\
-             deps = []\n\
-             conventions = []\n\
-             sources = []\n\
-             checks = []\n\
-             +++\n\n\
-             ## Definition\n\n\
-             Give the precise setup, objects, assumptions, and constructions here.\n\
-             Downstream cards referencing this card in `deps` hash this section into their Merkle hash.\n\n\
-             ## Notes\n\n\
-             Motivation, source notation comparisons, and edge cases.\n\
-             Edits under `## Notes` do not invalidate the Merkle hash.\n"
-        ),
-        CardKind::Example => format!(
-            "+++\n\
-             title = {title_toml}\n\
-             kind = \"example\"\n\
-             lifecycle = \"active\"\n\
-             deps = []\n\
-             conventions = []\n\
-             sources = []\n\
-             checks = []\n\
-             +++\n\n\
-             ## Example\n\n\
-             Describe the worked example, toy model, or computational experiment here.\n\
-             Bind scripts under `[[checks]]` to reproduce explicit cases or numerical tables.\n\n\
-             ## Notes\n\n\
-             Observations, parameter regimes, and follow-up experiments.\n\
-             Edits under `## Notes` do not invalidate the Merkle hash.\n"
-        ),
-        CardKind::DeadEnd => format!(
-            "+++\n\
-             title = {title_toml}\n\
-             kind = \"dead_end\"\n\
-             lifecycle = \"active\"\n\
-             deps = []\n\
-             targets = []\n\
-             conventions = []\n\
-             sources = []\n\
-             checks = []\n\
-             +++\n\n\
-             ## Approach\n\n\
-             Describe the strategy, reduction, or conjecture branch attempted here.\n\n\
-             ## Obstruction\n\n\
-             Record the concrete obstruction, gap, or counterexample explaining why this path failed.\n\n\
-             ## Notes\n\n\
-             Working notes, failed parameter checks, or references. Hidden from blind referees.\n"
-        ),
-    };
-    fs::write(&path, content)?;
+    let content = render_card_template(slug, title, kind, None, None);
+    write_new_file_exclusive(&path, content.as_bytes())?;
     Ok(path)
 }
 
+/// Options for creating a `kind = "dead_end"` card.
+#[derive(Debug, Clone, Default)]
+pub struct DeadEndCardSpec<'a> {
+    pub title: &'a str,
+    pub approach: &'a str,
+    pub obstruction: &'a str,
+    pub revisit_when: Option<&'a str>,
+    pub deps: Vec<String>,
+    pub targets: Vec<String>,
+    pub explicit_slug: Option<&'a str>,
+    pub notes: Option<&'a str>,
+}
+
 /// Create a populated `kind = "dead_end"` card with approach, obstruction, optional `revisit_when`,
-/// premise `deps` (branched from), and `targets` (claims attacked). Returns `(slug, path)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "public card creation helper; refactor into options struct later"
-)]
+/// premise `deps` (branched from), `targets` (claims attacked), and optional unhashed `notes`.
+/// Returns `(slug, path)`.
 pub fn create_dead_end_card(
     root: &Path,
     thread: &str,
-    title: &str,
-    approach: &str,
-    obstruction: &str,
-    revisit_when: Option<&str>,
-    deps: Vec<String>,
-    targets: Vec<String>,
-    explicit_slug: Option<&str>,
+    spec: DeadEndCardSpec<'_>,
 ) -> Result<(String, PathBuf)> {
-    create_dead_end_card_with_notes(
-        root,
-        thread,
+    let DeadEndCardSpec {
         title,
         approach,
         obstruction,
@@ -1598,26 +839,8 @@ pub fn create_dead_end_card(
         deps,
         targets,
         explicit_slug,
-        None,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "public card creation helper; refactor into options struct later"
-)]
-pub fn create_dead_end_card_with_notes(
-    root: &Path,
-    thread: &str,
-    title: &str,
-    approach: &str,
-    obstruction: &str,
-    revisit_when: Option<&str>,
-    deps: Vec<String>,
-    targets: Vec<String>,
-    explicit_slug: Option<&str>,
-    notes: Option<&str>,
-) -> Result<(String, PathBuf)> {
+        notes,
+    } = spec;
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
     }
@@ -1706,12 +929,14 @@ pub fn create_dead_end_card_with_notes(
         .filter(|s| !s.trim().is_empty())
         .map(|s| format!("{s}\n"))
         .unwrap_or_default();
-    let content = format!(
-        "+++\n{}+++\n\n## Approach\n\n{app_txt}\n\n## Obstruction\n\n{obs_txt}\n\n## Notes\n\n{notes_txt}",
-        toml::to_string_pretty(&fm)?
-    );
+    let content = serialize_toml_frontmatter(
+        &fm,
+        &format!(
+            "\n## Approach\n\n{app_txt}\n\n## Obstruction\n\n{obs_txt}\n\n## Notes\n\n{notes_txt}"
+        ),
+    )?;
     let path = cards_dir.join(format!("{slug}.md"));
-    fs::write(&path, content)?;
+    write_new_file_exclusive(&path, content.as_bytes())?;
     Ok((slug, path))
 }
 
@@ -1790,17 +1015,19 @@ pub fn create_card_with_seed(
     };
 
     if kind == CardKind::DeadEnd {
-        return create_dead_end_card_with_notes(
+        return create_dead_end_card(
             root,
             thread,
-            clean_title,
-            clean_seed.as_deref().unwrap_or(""),
-            "",
-            None,
-            Vec::new(),
-            Vec::new(),
-            explicit_slug,
-            note_prov.as_deref(),
+            DeadEndCardSpec {
+                title: clean_title,
+                approach: clean_seed.as_deref().unwrap_or(""),
+                obstruction: "",
+                revisit_when: None,
+                deps: Vec::new(),
+                targets: Vec::new(),
+                explicit_slug,
+                notes: note_prov.as_deref(),
+            },
         );
     }
 
@@ -1821,78 +1048,14 @@ pub fn create_card_with_seed(
     if path.exists() {
         bail!("card `{thread}/{slug}` already exists");
     }
-    let prov_line = note_prov.map(|p| format!("{p}\n")).unwrap_or_default();
-    let title_toml = toml::Value::String(clean_title.to_string()).to_string();
-    let content = match kind {
-        CardKind::Claim => {
-            let stmt = clean_seed.as_deref().unwrap_or(
-                "State the precise claim, objects, maps, and reduction to the known classical case.",
-            );
-            format!(
-                "+++\n\
-                 title = {title_toml}\n\
-                 lifecycle = \"active\"\n\
-                 deps = []\n\
-                 conventions = []\n\
-                 sources = []\n\
-                 checks = []\n\
-                 +++\n\n\
-                 ## Statement\n\n\
-                 {stmt}\n\n\
-                 ## Proof\n\n\
-                 Write the proof here (or set `proof_file = \"notes/{slug}.tex\"` in frontmatter for a full LaTeX proof).\n\n\
-                 ## Notes\n\n\
-                 {prov_line}Working notes, cheapest falsification idea, and most likely failure mode.\n\
-                 Edits under `## Notes` do not invalidate the Merkle hash.\n"
-            )
-        }
-        CardKind::Definition => {
-            let def_body = clean_seed.as_deref().unwrap_or(
-                "Give the precise setup, objects, assumptions, and constructions here.\n\
-                 Downstream cards referencing this card in `deps` hash this section into their Merkle hash.",
-            );
-            format!(
-                "+++\n\
-                 title = {title_toml}\n\
-                 kind = \"definition\"\n\
-                 lifecycle = \"active\"\n\
-                 deps = []\n\
-                 conventions = []\n\
-                 sources = []\n\
-                 checks = []\n\
-                 +++\n\n\
-                 ## Definition\n\n\
-                 {def_body}\n\n\
-                 ## Notes\n\n\
-                 {prov_line}Motivation, source notation comparisons, and edge cases.\n\
-                 Edits under `## Notes` do not invalidate the Merkle hash.\n"
-            )
-        }
-        CardKind::Example => {
-            let ex_body = clean_seed.as_deref().unwrap_or(
-                "Describe the worked example, toy model, or computational experiment here.\n\
-                 Bind scripts under `[[checks]]` to reproduce explicit cases or numerical tables.",
-            );
-            format!(
-                "+++\n\
-                 title = {title_toml}\n\
-                 kind = \"example\"\n\
-                 lifecycle = \"active\"\n\
-                 deps = []\n\
-                 conventions = []\n\
-                 sources = []\n\
-                 checks = []\n\
-                 +++\n\n\
-                 ## Example\n\n\
-                 {ex_body}\n\n\
-                 ## Notes\n\n\
-                 {prov_line}Observations, parameter regimes, and follow-up experiments.\n\
-                 Edits under `## Notes` do not invalidate the Merkle hash.\n"
-            )
-        }
-        CardKind::DeadEnd => unreachable!(),
-    };
-    fs::write(&path, content)?;
+    let content = render_card_template(
+        &slug,
+        clean_title,
+        kind,
+        clean_seed.as_deref(),
+        note_prov.as_deref(),
+    );
+    write_new_file_exclusive(&path, content.as_bytes())?;
     Ok((slug, path))
 }
 
@@ -1938,7 +1101,7 @@ pub fn create_note(root: &Path, thread: &str, name: &str) -> Result<(String, Pat
         ".typ" => format!("= {trimmed}\n\n"),
         _ => format!("# {trimmed}\n\n"),
     };
-    fs::write(&path, content)?;
+    write_new_file_exclusive(&path, content.as_bytes())?;
     Ok((fname, path))
 }
 
@@ -1974,8 +1137,8 @@ pub fn update_claim_link(
         } else if fm.lean_file.as_deref() == Some(val) || val == "*" {
             fm.lean_file = None;
         }
-        let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
-        fs::write(&path, updated)?;
+        let updated = serialize_toml_frontmatter(&fm, &body)?;
+        atomic_write_bytes(&path, updated.as_bytes())?;
         return Ok(());
     }
     let (list, norm_val) = match field {
@@ -2051,8 +1214,8 @@ pub fn update_claim_link(
     } else {
         list.retain(|x| x != val);
     }
-    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
-    fs::write(&path, updated)?;
+    let updated = serialize_toml_frontmatter(&fm, &body)?;
+    atomic_write_bytes(&path, updated.as_bytes())?;
     Ok(())
 }
 
@@ -2368,236 +1531,6 @@ pub fn promote_convention(root: &Path, thread: &str, key: &str) -> Result<()> {
     atomic_write_bytes(&tpath, toml::to_string_pretty(&tcf)?.as_bytes())?;
     Ok(())
 }
-
-/// Normalize a path relative to `base_dir` into a `/`-separated path relative to `ws_root`,
-/// stripping `.` segments and rejecting escapes outside `ws_root`.
-pub(crate) fn repo_rel_for_abs_path(ws_root: &Path, abs: &Path) -> Option<String> {
-    let canon_root = ws_root
-        .canonicalize()
-        .unwrap_or_else(|_| ws_root.to_path_buf());
-    let stripped = abs
-        .strip_prefix(&canon_root)
-        .or_else(|_| abs.strip_prefix(ws_root))
-        .ok()?;
-    let mut parts = Vec::new();
-    for comp in stripped.components() {
-        match comp {
-            Component::Normal(s) => parts.push(s.to_string_lossy().to_string()),
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
-}
-
-pub fn normalize_repo_rel_path(ws_root: &Path, base_dir: &Path, rel: &str) -> Option<String> {
-    let joined = safe_join(base_dir, rel).ok()?;
-    repo_rel_for_abs_path(ws_root, &joined)
-}
-
-fn git_rev_parse_head(root: &Path) -> Option<String> {
-    crate::git::resolve_git_dirs(root)?;
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sha.is_empty() { None } else { Some(sha) }
-}
-
-fn git_path_in_head(root: &Path, rel_path: &str) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "-e", &format!("HEAD:{rel_path}")])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-/// Returns `Some(HEAD_sha)` when `rel_path` is tracked in `HEAD` and has zero staged, unstaged,
-/// or untracked changes relative to `HEAD`.
-pub fn git_head_if_file_clean(root: &Path, rel_path: &str) -> Option<String> {
-    let head = git_rev_parse_head(root)?;
-    if !git_path_in_head(root, rel_path) {
-        return None;
-    }
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--",
-            rel_path,
-        ])
-        .output()
-        .ok()?;
-    if status.status.success() && status.stdout.is_empty() {
-        Some(head)
-    } else {
-        None
-    }
-}
-
-/// Resolve the local or global Git `user.name` for optional contributor attribution on human
-/// sign-offs and excerpt verification receipts. Returns `None` cleanly if Git is unavailable or
-/// `user.name` is unset/empty (never blocks sign-off).
-pub fn resolve_git_user_name(root: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["config", "--get", "user.name"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Returns `Some(HEAD_sha)` when `threads/<thread>/cards/<card_id>.md` is tracked in `HEAD`
-/// and every math-relevant path in its transitive dependency/excerpt/check cone (excluding
-/// `.evidence/` and `routes.toml`) has zero uncommitted or untracked changes.
-pub fn git_head_if_card_cone_clean(ws: &Workspace, thread: &str, card_id: &str) -> Option<String> {
-    let head = git_rev_parse_head(&ws.root)?;
-    let card_rel = format!("threads/{thread}/cards/{card_id}.md");
-    if !git_path_in_head(&ws.root, &card_rel) {
-        return None;
-    }
-
-    let mut paths: BTreeSet<String> = BTreeSet::new();
-    for global in [
-        "project.toml",
-        "conventions.toml",
-        "library/index.toml",
-        "lakefile.toml",
-        "lakefile.lean",
-        "lean-toolchain",
-    ] {
-        paths.insert(global.to_string());
-    }
-
-    let mut visited_cards: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut visited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut queue: Vec<(String, String)> = vec![(thread.to_string(), card_id.to_string())];
-
-    while let Some((t, c)) = queue.pop() {
-        if !visited_cards.insert((t.clone(), c.clone())) {
-            continue;
-        }
-        paths.insert(format!("threads/{t}/thread.toml"));
-        paths.insert(format!("threads/{t}/conventions.toml"));
-        paths.insert(format!("threads/{t}/sources.toml"));
-        paths.insert(format!("threads/{t}/lakefile.toml"));
-        paths.insert(format!("threads/{t}/lakefile.lean"));
-        paths.insert(format!("threads/{t}/lean-toolchain"));
-        paths.insert(format!("threads/{t}/cards/{c}.md"));
-        paths.insert(format!("threads/{t}/checks"));
-        paths.insert(format!("threads/{t}/formal"));
-
-        let Some(td) = ws.threads.get(&t) else {
-            continue;
-        };
-        let Some(doc) = td.claims.get(&c) else {
-            continue;
-        };
-        if let Some(ref pf) = doc.frontmatter.proof_file {
-            let pf_phys = crate::proof_file::proof_file_path_str(Some(&td.dir), pf);
-            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, pf_phys) {
-                paths.insert(rel);
-            }
-            if let Ok(resolved) = crate::proof_file::resolve_proof_file(&td.dir, pf) {
-                for inc in &resolved.included_paths {
-                    if let Some(rel) = repo_rel_for_abs_path(&ws.root, inc) {
-                        paths.insert(rel);
-                    }
-                }
-            }
-        }
-        if let Some(ref lf) = doc.frontmatter.lean_file {
-            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, lf) {
-                paths.insert(rel);
-            }
-            if let Ok(abs) = safe_join(&td.dir, lf) {
-                let cl = crate::lean::resolve_local_lean_imports(&ws.root, &td.dir, &abs, None);
-                for imp_rel in cl.imports.keys() {
-                    paths.insert(imp_rel.clone());
-                }
-            }
-        }
-        for spec in &doc.frontmatter.checks {
-            if let Some(rel) = normalize_repo_rel_path(&ws.root, &td.dir, &spec.path) {
-                paths.insert(rel);
-            }
-            if spec.kind == CheckKind::FormalProof
-                && let Ok(abs) = safe_join(&td.dir, &spec.path)
-            {
-                let cl = crate::lean::resolve_local_lean_imports(
-                    &ws.root,
-                    &td.dir,
-                    &abs,
-                    spec.module.as_deref(),
-                );
-                for imp_rel in cl.imports.keys() {
-                    paths.insert(imp_rel.clone());
-                }
-            }
-        }
-        let ex_seeds: Vec<(String, String)> = doc
-            .frontmatter
-            .sources
-            .iter()
-            .filter_map(|raw_src| {
-                let (src_id, ex_opt) = crate::library::parse_source_ref(raw_src);
-                ex_opt.map(|ex_slug| (src_id.to_string(), ex_slug.to_string()))
-            })
-            .collect();
-        for v in ws.library.walk_excerpt_bfs(ex_seeds, None) {
-            if visited_excerpts.insert((v.source_id.clone(), v.excerpt_slug.clone())) {
-                paths.insert(format!(
-                    "library/excerpts/{}/{}.md",
-                    v.source_id, v.excerpt_slug
-                ));
-            }
-        }
-        for raw_dep in &doc.frontmatter.deps {
-            let (dt, dc) = crate::merkle::parse_card_ref(&t, raw_dep);
-            queue.push((dt.to_string(), dc.to_string()));
-        }
-    }
-
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(&ws.root)
-        .args(["status", "--porcelain=v1", "--untracked-files=all", "--"]);
-    for p in &paths {
-        cmd.arg(p);
-    }
-    let status = cmd.output().ok()?;
-    if status.status.success() && status.stdout.is_empty() {
-        Some(head)
-    } else {
-        None
-    }
-}
-
 /// Outcome returned by `record_human_signoff`.
 #[derive(Debug, Clone)]
 pub struct HumanSignoffOutcome {
@@ -2840,331 +1773,6 @@ pub fn read_evidence_strict(
     })?;
     Ok(Some(ev))
 }
-
-/// True when `proof_section` is empty or contains only the untouched starter template placeholder
-/// written by `create_card(..., CardKind::Claim)`.
-pub fn is_starter_proof_placeholder(proof_section: &str) -> bool {
-    let non_empty: Vec<&str> = proof_section
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if non_empty.is_empty() {
-        return true;
-    }
-    non_empty.len() == 1
-        && non_empty[0]
-            .to_ascii_lowercase()
-            .starts_with("write the proof here")
-}
-
-/// True when a card carries either a non-placeholder inline `## Proof` or a declared `proof_file`.
-pub fn has_substantive_proof(doc: &ClaimDoc) -> bool {
-    doc.frontmatter
-        .proof_file
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || !is_starter_proof_placeholder(&doc.proof_section)
-}
-
-fn canonical_primary_heading(kind: CardKind) -> &'static str {
-    match kind {
-        CardKind::Claim => "Statement",
-        CardKind::Definition => "Definition",
-        CardKind::Example => "Example",
-        CardKind::DeadEnd => "Approach",
-    }
-}
-
-fn is_starter_obstruction_placeholder(obs: &str) -> bool {
-    let t = obs.trim().to_ascii_lowercase();
-    t.is_empty() || t.starts_with("record the concrete obstruction")
-}
-
-fn rewrite_body_for_kind_change(
-    body: &str,
-    old_kind: CardKind,
-    new_kind: CardKind,
-    strip_starter_proof: bool,
-) -> String {
-    let target_kw = canonical_primary_heading(new_kind);
-    let mut fence = FenceState::default();
-    let mut replaced_primary = false;
-    let mut has_proof_heading = false;
-    let mut has_obstruction_heading = false;
-    let mut skipping_starter_proof = false;
-    let mut capturing_obstruction = false;
-    let mut captured_obstruction: Vec<String> = Vec::new();
-    let mut capturing_proof = false;
-    let mut captured_proof: Vec<String> = Vec::new();
-    let mut lines_out: Vec<String> = Vec::new();
-    let mut first_notes_idx: Option<usize> = None;
-
-    let archive_obstruction = old_kind == CardKind::DeadEnd && new_kind != CardKind::DeadEnd;
-    let archive_proof =
-        old_kind == CardKind::Claim && new_kind == CardKind::DeadEnd && !strip_starter_proof;
-
-    for raw_line in body.split_inclusive('\n') {
-        let (line_no_nl, nl) = match raw_line.strip_suffix('\n') {
-            Some(l) => (l, "\n"),
-            None => (raw_line, ""),
-        };
-        let in_fence = fence.step(line_no_nl);
-
-        if skipping_starter_proof {
-            if !in_fence && is_h2_heading(line_no_nl) {
-                skipping_starter_proof = false;
-            } else {
-                continue;
-            }
-        }
-        if capturing_obstruction {
-            if !in_fence && is_h2_heading(line_no_nl) {
-                capturing_obstruction = false;
-            } else {
-                captured_obstruction.push(raw_line.to_string());
-                continue;
-            }
-        }
-        if capturing_proof {
-            if !in_fence && is_h2_heading(line_no_nl) {
-                capturing_proof = false;
-            } else {
-                captured_proof.push(raw_line.to_string());
-                continue;
-            }
-        }
-
-        if !in_fence {
-            if !replaced_primary
-                && let Some((prefix, _kw, suffix)) = match_h2_keyword(
-                    line_no_nl,
-                    &["statement", "definition", "example", "approach"],
-                )
-            {
-                replaced_primary = true;
-                lines_out.push(format!("{prefix}{target_kw}{suffix}{nl}"));
-                continue;
-            }
-            if match_h2_keyword(line_no_nl, &["proof"]).is_some() {
-                if strip_starter_proof {
-                    skipping_starter_proof = true;
-                    continue;
-                }
-                if archive_proof {
-                    capturing_proof = true;
-                    continue;
-                }
-                has_proof_heading = true;
-            } else if match_h2_keyword(line_no_nl, &["obstruction"]).is_some() {
-                if archive_obstruction {
-                    capturing_obstruction = true;
-                    continue;
-                }
-                has_obstruction_heading = true;
-            } else if first_notes_idx.is_none()
-                && match_h2_keyword(line_no_nl, &["notes"]).is_some()
-            {
-                first_notes_idx = Some(lines_out.len());
-            }
-        }
-
-        lines_out.push(raw_line.to_string());
-    }
-
-    // Ensure `## Proof` when converting to Claim, or `## Obstruction` when converting to DeadEnd
-    let needed_section = if new_kind == CardKind::Claim && !has_proof_heading {
-        Some("## Proof\n\nWrite the proof here.\n\n")
-    } else if new_kind == CardKind::DeadEnd && !has_obstruction_heading {
-        Some("## Obstruction\n\nRecord the concrete obstruction or counterexample here.\n\n")
-    } else {
-        None
-    };
-
-    if let Some(sec_block) = needed_section {
-        if let Some(idx) = first_notes_idx {
-            let needs_leading_blank = idx > 0
-                && !lines_out[idx - 1].trim().is_empty()
-                && !lines_out[idx - 1].ends_with("\n\n");
-            if needs_leading_blank {
-                lines_out.insert(idx, format!("\n{sec_block}"));
-            } else {
-                lines_out.insert(idx, sec_block.to_string());
-            }
-        } else {
-            let mut joined = lines_out.concat();
-            if !joined.is_empty() && !joined.ends_with('\n') {
-                joined.push('\n');
-            }
-            if !joined.is_empty() && !joined.ends_with("\n\n") {
-                joined.push('\n');
-            }
-            joined.push_str(sec_block.trim_end_matches('\n'));
-            joined.push('\n');
-            lines_out = vec![joined];
-        }
-    }
-
-    let mut archived_blocks: Vec<(&'static str, String)> = Vec::new();
-    let obs_text = captured_obstruction.concat();
-    if archive_obstruction && !is_starter_obstruction_placeholder(&obs_text) {
-        archived_blocks.push((
-            "Prior obstruction",
-            demote_h2_outside_fences(obs_text.trim()),
-        ));
-    }
-    let proof_text = captured_proof.concat();
-    if archive_proof && !is_starter_proof_placeholder(&proof_text) {
-        archived_blocks.push((
-            "Prior proof draft",
-            demote_h2_outside_fences(proof_text.trim()),
-        ));
-    }
-
-    let mut out = lines_out.concat();
-    if !archived_blocks.is_empty() {
-        let mut snippet = String::new();
-        for (heading, content) in archived_blocks {
-            snippet.push_str(&format!("### {heading}\n\n{content}\n\n"));
-        }
-        // Place archived notes inside `## Notes` (before any subsequent non-Notes `## ` section).
-        let mut f = FenceState::default();
-        let mut in_notes = false;
-        let mut insert_byte: Option<usize> = None;
-        let mut saw_notes = false;
-        let mut offset = 0usize;
-        for raw_line in out.split_inclusive('\n') {
-            let line_no_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-            let fenced = f.step(line_no_nl);
-            if !fenced {
-                if !saw_notes && match_h2_keyword(line_no_nl, &["notes"]).is_some() {
-                    saw_notes = true;
-                    in_notes = true;
-                } else if in_notes && is_h2_heading(line_no_nl) {
-                    insert_byte = Some(offset);
-                    break;
-                }
-            }
-            offset += raw_line.len();
-        }
-        if let Some(pos) = insert_byte {
-            let prefix_needs_blank = !out[..pos].ends_with("\n\n");
-            let ins = if prefix_needs_blank {
-                format!("\n{snippet}")
-            } else {
-                snippet
-            };
-            out.insert_str(pos, &ins);
-        } else {
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-            if !saw_notes {
-                out.push_str("\n## Notes\n\n");
-            } else if !out.ends_with("\n\n") {
-                out.push('\n');
-            }
-            out.push_str(snippet.trim_end_matches('\n'));
-            out.push('\n');
-        }
-    }
-
-    out
-}
-
-#[derive(Debug, Clone)]
-pub struct SetCardKindOutcome {
-    pub old_kind: CardKind,
-    pub new_kind: CardKind,
-    pub changed: bool,
-}
-
-/// Safely convert a card between `claim`, `definition`, and `example`.
-/// Fails closed if the card's statement is locked (or `.evidence/` is corrupt), guards against
-/// unintentional proof loss when converting off `claim` unless `force = true`, and rewrites ONLY
-/// the first non-fenced primary section heading (preserving trailing suffixes, proof, and notes).
-pub fn set_card_kind(
-    root: &Path,
-    thread: &str,
-    card_id: &str,
-    new_kind: CardKind,
-    force: bool,
-) -> Result<SetCardKindOutcome> {
-    if !is_valid_slug(thread) || !is_valid_slug(card_id) {
-        bail!("invalid thread or card slug");
-    }
-    let path = root
-        .join("threads")
-        .join(thread)
-        .join("cards")
-        .join(format!("{card_id}.md"));
-    if !path.is_file() {
-        bail!("unknown card `{thread}/{card_id}`");
-    }
-
-    if let Some(ev) = read_evidence_strict(root, thread, card_id)?
-        && ev.locked_statement_hash.is_some()
-    {
-        bail!(
-            "card `{thread}/{card_id}` has a locked statement; unlock it with `autocrank lock-statement --unlock {thread} {card_id}` before changing its kind"
-        );
-    }
-
-    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let doc = parse_claim_file(&raw)?;
-    let old_kind = doc.frontmatter.kind;
-    if old_kind == new_kind {
-        return Ok(SetCardKindOutcome {
-            old_kind,
-            new_kind,
-            changed: false,
-        });
-    }
-
-    let strip_starter_proof = if old_kind == CardKind::Claim && new_kind != CardKind::Claim {
-        if has_substantive_proof(&doc) {
-            if !force {
-                let mut reasons = Vec::new();
-                if !is_starter_proof_placeholder(&doc.proof_section) {
-                    reasons.push("inline `## Proof`");
-                }
-                if doc
-                    .frontmatter
-                    .proof_file
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
-                    reasons.push("frontmatter `proof_file`");
-                }
-                bail!(
-                    "refusing to convert claim `{thread}/{card_id}` to `{}` because it has existing proof content ({}); pass `--force` to convert while keeping the proof text intact",
-                    new_kind.label(),
-                    reasons.join(" and ")
-                );
-            }
-            false
-        } else {
-            true
-        }
-    } else {
-        false
-    };
-
-    let (mut fm, body) = split_frontmatter(&raw)?;
-    fm.kind = new_kind;
-    if new_kind != CardKind::Claim {
-        fm.priority = crate::model::CardPriority::Normal;
-    }
-    let new_body = rewrite_body_for_kind_change(&body, old_kind, new_kind, strip_starter_proof);
-    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, new_body);
-    fs::write(&path, updated)?;
-    Ok(SetCardKindOutcome {
-        old_kind,
-        new_kind,
-        changed: true,
-    })
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct MigrateRoutesOutcome {
     pub dead_end_cards_created: Vec<String>,
@@ -3198,17 +1806,20 @@ pub fn migrate_routes(root: &Path) -> Result<MigrateRoutesOutcome> {
                     let (created_slug, _) = create_dead_end_card(
                         root,
                         slug,
-                        &r.title,
-                        &r.summary,
-                        &r.obstacle,
-                        if r.revisit_when.trim().is_empty() {
-                            None
-                        } else {
-                            Some(r.revisit_when.as_str())
+                        DeadEndCardSpec {
+                            title: &r.title,
+                            approach: &r.summary,
+                            obstruction: &r.obstacle,
+                            revisit_when: if r.revisit_when.trim().is_empty() {
+                                None
+                            } else {
+                                Some(r.revisit_when.as_str())
+                            },
+                            deps: Vec::new(),
+                            targets: r.claims.clone(),
+                            explicit_slug: Some(&card_slug),
+                            notes: None,
                         },
-                        Vec::new(),
-                        r.claims.clone(),
-                        Some(&card_slug),
                     )?;
                     out.dead_end_cards_created
                         .push(format!("{slug}/{created_slug}"));
@@ -3241,7 +1852,7 @@ pub fn migrate_routes(root: &Path) -> Result<MigrateRoutesOutcome> {
                 cur.push_str(line);
                 cur.push('\n');
             }
-            fs::write(&scratch_path, cur)?;
+            atomic_write_bytes(&scratch_path, cur.as_bytes())?;
             out.scratch_notes_migrated += scratch_entries.len();
         }
         fs::remove_file(&rpath)?;
@@ -3250,39 +1861,6 @@ pub fn migrate_routes(root: &Path) -> Result<MigrateRoutesOutcome> {
 
     Ok(out)
 }
-
-pub(crate) fn demote_h2_outside_fences(raw: &str) -> String {
-    let mut fence = FenceState::default();
-    let mut out = String::with_capacity(raw.len());
-    for raw_line in raw.split_inclusive('\n') {
-        let (line_no_nl, nl) = match raw_line.strip_suffix('\n') {
-            Some(l) => (l, "\n"),
-            None => (raw_line, ""),
-        };
-        if !fence.step(line_no_nl) {
-            let lead_ws = line_no_nl.len() - line_no_nl.trim_start().len();
-            if lead_ws <= 3 && line_no_nl[lead_ws..].starts_with("## ") {
-                out.push_str(&line_no_nl[..lead_ws]);
-                out.push_str("### ");
-                out.push_str(&line_no_nl[lead_ws + 3..]);
-                out.push_str(nl);
-                continue;
-            }
-        }
-        out.push_str(raw_line);
-    }
-    // Close any unclosed fenced code block so appended `## Proof` / `## Notes` headings stay parsed.
-    if let Some((fch, flen)) = fence.active {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        for _ in 0..flen {
-            out.push(fch as char);
-        }
-    }
-    out
-}
-
 #[derive(Debug, Clone)]
 pub struct FromExcerptOutcome {
     pub slug: String,
@@ -3297,31 +1875,14 @@ pub struct FromExcerptOutcome {
     pub locked: bool,
 }
 
-/// Create a new `claim` card auditing an ingested `library/excerpts/<source>/<slug>.md` theorem.
-/// Records `audited_excerpt` (separate from `sources` to avoid circular citations and `suspect`
-/// deadlocks), seeds `## Statement` from `ex.verbatim_body`, copies root + transitive context
-/// `conventions` (warning on thread-local shadows), and links canonicalized prerequisite `context`
-/// excerpts (excluding the audited excerpt itself) in `sources`.
-#[cfg(test)]
-pub fn create_card_from_excerpt(
-    root: &Path,
-    thread: &str,
-    excerpt_ref: &str,
-    explicit_slug: Option<&str>,
-    explicit_title: Option<&str>,
-    lock: bool,
-    force: bool,
-) -> Result<FromExcerptOutcome> {
-    create_card_from_excerpt_with_rewire(
-        root,
-        thread,
-        excerpt_ref,
-        explicit_slug,
-        explicit_title,
-        lock,
-        force,
-        false,
-    )
+/// Options for promoting a library excerpt into an audit `claim` card.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FromExcerptOptions<'a> {
+    pub explicit_slug: Option<&'a str>,
+    pub explicit_title: Option<&'a str>,
+    pub lock: bool,
+    pub force: bool,
+    pub rewire: bool,
 }
 
 /// Return all active, non-`DeadEnd` cards across the workspace whose `audited_excerpt` points
@@ -3353,25 +1914,199 @@ pub fn find_active_audit_cards(
     out
 }
 
-/// Same as `create_card_from_excerpt`, with an opt-in `rewire` flag that rewrites every direct
-/// active non-`DeadEnd` citer from `sources = ["<source>#<excerpt>"]` to `deps = ["<card>"]`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "public excerpt-promotion helper; refactor into options struct later"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy monolith; split incrementally"
-)]
-pub fn create_card_from_excerpt_with_rewire(
+fn collect_excerpt_prereqs_and_conventions(
+    ws: &Workspace,
+    td: &ThreadData,
+    source_id: &str,
+    ex_slug: &str,
+    ex_doc: &ExcerptDoc,
+    canonical_ae: &str,
+    warnings: &mut Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let thread = td.slug.as_str();
+    let mut sources_set: BTreeSet<String> = BTreeSet::new();
+    for raw_ctx in &ex_doc.frontmatter.context {
+        let (csid, cex) = crate::library::resolve_excerpt_context_ref(source_id, raw_ctx);
+        if csid == source_id && cex == ex_slug {
+            continue;
+        }
+        if ws
+            .library
+            .excerpts
+            .get(csid)
+            .and_then(|m| m.get(cex))
+            .is_none()
+        {
+            warnings.push(format!(
+                "prerequisite context excerpt `{csid}#{cex}` referenced by `{canonical_ae}` does not exist in `library/excerpts/`"
+            ));
+        }
+        sources_set.insert(format!("{csid}#{cex}"));
+    }
+
+    let mut conv_set: BTreeSet<String> = BTreeSet::new();
+    for v in ws
+        .library
+        .walk_excerpt_bfs([(source_id.to_string(), ex_slug.to_string())], None)
+    {
+        if let Some(cur_ex) = ws
+            .library
+            .excerpts
+            .get(&v.source_id)
+            .and_then(|m| m.get(&v.excerpt_slug))
+        {
+            for ck in &cur_ex.frontmatter.conventions {
+                conv_set.insert(ck.clone());
+            }
+        }
+    }
+
+    for ck in &conv_set {
+        let in_root = ws.conventions.symbols.contains_key(ck);
+        let in_thread = td.conventions.symbols.contains_key(ck);
+        if in_root && in_thread {
+            warnings.push(format!(
+                "convention `{ck}` is shadowed in `threads/{thread}/conventions.toml`; verify notation matches `{canonical_ae}`"
+            ));
+        } else if !in_root && in_thread {
+            warnings.push(format!(
+                "convention `{ck}` referenced by `{canonical_ae}` (or its context) is only defined in `threads/{thread}/conventions.toml`; library excerpts require workspace-root `conventions.toml`"
+            ));
+        } else if !in_root && !in_thread {
+            warnings.push(format!(
+                "convention `{ck}` referenced by `{canonical_ae}` (or its context) is not defined in `conventions.toml`"
+            ));
+        }
+    }
+
+    (
+        sources_set.into_iter().collect(),
+        conv_set.into_iter().collect(),
+    )
+}
+
+fn collect_excerpt_citers(
+    ws: &Workspace,
+    source_id: &str,
+    ex_slug: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut direct_set: BTreeSet<crate::merkle::CardKey> = BTreeSet::new();
+    let mut trans_set: BTreeSet<crate::merkle::CardKey> = BTreeSet::new();
+    for (ot_slug, otd) in &ws.threads {
+        for (oc_id, ocdoc) in &otd.claims {
+            if ocdoc.frontmatter.lifecycle != Lifecycle::Active
+                || ocdoc.frontmatter.kind == CardKind::DeadEnd
+            {
+                continue;
+            }
+            let seeds: Vec<(String, String)> = ocdoc
+                .frontmatter
+                .sources
+                .iter()
+                .filter_map(|raw| {
+                    let (s, e) = crate::library::parse_source_ref(raw);
+                    e.map(|ex| (s.to_string(), ex.to_string()))
+                })
+                .collect();
+            let direct = seeds.iter().any(|(s, e)| s == source_id && e == ex_slug);
+            if direct {
+                direct_set.insert(crate::merkle::CardKey::new(ot_slug, oc_id));
+                continue;
+            }
+            if ws
+                .library
+                .walk_excerpt_bfs(seeds, None)
+                .iter()
+                .any(|v| v.source_id == source_id && v.excerpt_slug == ex_slug)
+            {
+                trans_set.insert(crate::merkle::CardKey::new(ot_slug, oc_id));
+            }
+        }
+    }
+    let rev_adj = crate::merkle::build_reverse_adjacency(ws);
+    let seed_citers: Vec<crate::merkle::CardKey> =
+        direct_set.iter().chain(trans_set.iter()).cloned().collect();
+    for dk in crate::merkle::collect_downstream_cards(&rev_adj, seed_citers) {
+        if ws.card(&dk.thread, &dk.card).is_some_and(|d| {
+            d.frontmatter.lifecycle == Lifecycle::Active && d.frontmatter.kind != CardKind::DeadEnd
+        }) && !direct_set.contains(&dk)
+        {
+            trans_set.insert(dk);
+        }
+    }
+    (
+        direct_set.into_iter().map(|k| k.to_string()).collect(),
+        trans_set.into_iter().map(|k| k.to_string()).collect(),
+    )
+}
+
+struct PreparedCiterRewire {
+    path: PathBuf,
+    citer: String,
+    dep_ref: String,
+    serialized: String,
+}
+
+fn prepare_citer_rewires(
+    ws: &Workspace,
+    thread: &str,
+    slug: &str,
+    source_id: &str,
+    ex_slug: &str,
+    direct_citers: &[String],
+) -> Result<Vec<PreparedCiterRewire>> {
+    let mut prepared = Vec::new();
+    for citer in direct_citers {
+        let Some((ct, cc)) = citer.split_once('/') else {
+            continue;
+        };
+        if ct == thread && cc == slug {
+            continue;
+        }
+        let Some(ctd) = ws.threads.get(ct) else {
+            bail!("rewire target thread `{ct}` not found");
+        };
+        let citer_path = ctd.dir.join("cards").join(format!("{cc}.md"));
+        let raw = fs::read_to_string(&citer_path)
+            .with_context(|| format!("read rewire citer {}", citer_path.display()))?;
+        let (mut cfm, cbody) = split_frontmatter(&raw)
+            .with_context(|| format!("parse frontmatter of rewire citer `{citer}`"))?;
+        cfm.sources
+            .retain(|x| crate::library::parse_source_ref(x) != (source_id, Some(ex_slug)));
+        let dep_ref = if ct == thread {
+            slug.to_string()
+        } else {
+            format!("{thread}/{slug}")
+        };
+        if !cfm
+            .deps
+            .iter()
+            .any(|x| crate::merkle::parse_card_ref(ct, x) == (thread, slug))
+        {
+            cfm.deps.push(dep_ref.clone());
+        }
+        let serialized = serialize_toml_frontmatter(&cfm, &cbody)?;
+        prepared.push(PreparedCiterRewire {
+            path: citer_path,
+            citer: citer.clone(),
+            dep_ref,
+            serialized,
+        });
+    }
+    Ok(prepared)
+}
+
+/// Create a new `claim` card auditing an ingested `library/excerpts/<source>/<slug>.md` theorem.
+/// Records `audited_excerpt` (separate from `sources` to avoid circular citations and `suspect`
+/// deadlocks), seeds `## Statement` from `ex.verbatim_body`, copies root + transitive context
+/// `conventions` (warning on thread-local shadows), links canonicalized prerequisite `context`
+/// excerpts (excluding the audited excerpt itself) in `sources`, and when `opts.rewire` is set,
+/// rewrites every direct active non-`DeadEnd` citer from `sources` to `deps`.
+pub fn create_card_from_excerpt(
     root: &Path,
     thread: &str,
     excerpt_ref: &str,
-    explicit_slug: Option<&str>,
-    explicit_title: Option<&str>,
-    lock: bool,
-    force: bool,
-    rewire: bool,
+    opts: FromExcerptOptions<'_>,
 ) -> Result<FromExcerptOutcome> {
     if !is_valid_slug(thread) {
         bail!("invalid thread slug `{thread}`");
@@ -3407,7 +2142,7 @@ pub fn create_card_from_excerpt_with_rewire(
 
     let canonical_ae = format!("{source_id}#{ex_slug}");
 
-    if !force {
+    if !opts.force {
         let existing_audits: Vec<String> = find_active_audit_cards(&ws, source_id, ex_slug)
             .into_iter()
             .map(|(t, c)| format!("{t}/{c}"))
@@ -3423,7 +2158,7 @@ pub fn create_card_from_excerpt_with_rewire(
     let mut warnings = Vec::new();
     let eff_status = ws.library.effective_excerpt_status(source_id, ex_slug);
     if !eff_status.is_verified() {
-        if lock {
+        if opts.lock {
             warnings.push(format!(
                 "locking statement seeded from unverified (`{}`) excerpt `{canonical_ae}`; confirm the transcription against the source before relying on the lock",
                 eff_status.prompt_tag()
@@ -3441,164 +2176,19 @@ pub fn create_card_from_excerpt_with_rewire(
         ));
     }
 
-    // Collect canonicalized direct prerequisite `context` excerpts (excluding the audited excerpt itself)
-    let mut sources_set: BTreeSet<String> = BTreeSet::new();
-    for raw_ctx in &ex_doc.frontmatter.context {
-        let (csid, cex) = crate::library::resolve_excerpt_context_ref(source_id, raw_ctx);
-        if csid == source_id && cex == ex_slug {
-            continue;
-        }
-        if ws
-            .library
-            .excerpts
-            .get(csid)
-            .and_then(|m| m.get(cex))
-            .is_none()
-        {
-            warnings.push(format!(
-                "prerequisite context excerpt `{csid}#{cex}` referenced by `{canonical_ae}` does not exist in `library/excerpts/`"
-            ));
-        }
-        sources_set.insert(format!("{csid}#{cex}"));
-    }
+    let (sources, conventions) = collect_excerpt_prereqs_and_conventions(
+        &ws,
+        td,
+        source_id,
+        ex_slug,
+        ex_doc,
+        &canonical_ae,
+        &mut warnings,
+    );
+    let (direct_citers, transitive_citers) = collect_excerpt_citers(&ws, source_id, ex_slug);
 
-    // Collect root + transitive context `conventions` with explicit cycle protection
-    let mut conv_set: BTreeSet<String> = BTreeSet::new();
-    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut queue: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::new();
-    visited.insert((source_id.to_string(), ex_slug.to_string()));
-    queue.push_back((source_id.to_string(), ex_slug.to_string()));
-    while let Some((cur_sid, cur_slug)) = queue.pop_front() {
-        let Some(cur_ex) = ws
-            .library
-            .excerpts
-            .get(&cur_sid)
-            .and_then(|m| m.get(&cur_slug))
-        else {
-            continue;
-        };
-        for ck in &cur_ex.frontmatter.conventions {
-            conv_set.insert(ck.clone());
-        }
-        for raw_ctx in &cur_ex.frontmatter.context {
-            let (csid, cex) = crate::library::resolve_excerpt_context_ref(&cur_sid, raw_ctx);
-            if visited.insert((csid.to_string(), cex.to_string())) {
-                queue.push_back((csid.to_string(), cex.to_string()));
-            }
-        }
-    }
-
-    for ck in &conv_set {
-        let in_root = ws.conventions.symbols.contains_key(ck);
-        let in_thread = td.conventions.symbols.contains_key(ck);
-        if in_root && in_thread {
-            warnings.push(format!(
-                "convention `{ck}` is shadowed in `threads/{thread}/conventions.toml`; verify notation matches `{canonical_ae}`"
-            ));
-        } else if !in_root && in_thread {
-            warnings.push(format!(
-                "convention `{ck}` referenced by `{canonical_ae}` (or its context) is only defined in `threads/{thread}/conventions.toml`; library excerpts require workspace-root `conventions.toml`"
-            ));
-        } else if !in_root && !in_thread {
-            warnings.push(format!(
-                "convention `{ck}` referenced by `{canonical_ae}` (or its context) is not defined in `conventions.toml`"
-            ));
-        }
-    }
-
-    // Discover active non-DeadEnd cards citing this excerpt directly or transitively via excerpt `context`
-    let mut direct_citers = Vec::new();
-    let mut transitive_citers = Vec::new();
-    for (ot_slug, otd) in &ws.threads {
-        for (oc_id, ocdoc) in &otd.claims {
-            if ocdoc.frontmatter.lifecycle != Lifecycle::Active
-                || ocdoc.frontmatter.kind == CardKind::DeadEnd
-            {
-                continue;
-            }
-            let direct = ocdoc.frontmatter.sources.iter().any(|raw| {
-                let (s, e) = crate::library::parse_source_ref(raw);
-                s == source_id && e == Some(ex_slug)
-            });
-            if direct {
-                direct_citers.push(format!("{ot_slug}/{oc_id}"));
-                continue;
-            }
-            let mut seen_c: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut q_c: std::collections::VecDeque<(String, String)> =
-                std::collections::VecDeque::new();
-            for raw in &ocdoc.frontmatter.sources {
-                let (s, e_opt) = crate::library::parse_source_ref(raw);
-                if let Some(e) = e_opt
-                    && seen_c.insert((s.to_string(), e.to_string()))
-                {
-                    q_c.push_back((s.to_string(), e.to_string()));
-                }
-            }
-            let mut found_trans = false;
-            while let Some((cs, ce)) = q_c.pop_front() {
-                let Some(cex_doc) = ws.library.excerpts.get(&cs).and_then(|m| m.get(&ce)) else {
-                    continue;
-                };
-                for raw_ctx in &cex_doc.frontmatter.context {
-                    let (ns, ne) = crate::library::resolve_excerpt_context_ref(&cs, raw_ctx);
-                    if ns == source_id && ne == ex_slug {
-                        found_trans = true;
-                        break;
-                    }
-                    if seen_c.insert((ns.to_string(), ne.to_string())) {
-                        q_c.push_back((ns.to_string(), ne.to_string()));
-                    }
-                }
-                if found_trans {
-                    break;
-                }
-            }
-            if found_trans {
-                transitive_citers.push(format!("{ot_slug}/{oc_id}"));
-            }
-        }
-    }
-    // Also include active downstream cards depending via `deps` on any direct or context-chain citer.
-    let direct_set: BTreeSet<String> = direct_citers.into_iter().collect();
-    let mut trans_set: BTreeSet<String> = transitive_citers.into_iter().collect();
-    let mut rev_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (ot_slug, otd) in &ws.threads {
-        for (oc_id, ocdoc) in &otd.claims {
-            if ocdoc.frontmatter.lifecycle != Lifecycle::Active
-                || ocdoc.frontmatter.kind == CardKind::DeadEnd
-            {
-                continue;
-            }
-            let child_key = format!("{ot_slug}/{oc_id}");
-            for raw_dep in &ocdoc.frontmatter.deps {
-                let (dt, dc) = crate::merkle::parse_card_ref(ot_slug, raw_dep);
-                rev_deps
-                    .entry(format!("{dt}/{dc}"))
-                    .or_default()
-                    .push(child_key.clone());
-            }
-        }
-    }
-    let mut q_dep: std::collections::VecDeque<String> =
-        direct_set.iter().chain(trans_set.iter()).cloned().collect();
-    let mut seen_dep: BTreeSet<String> = q_dep.iter().cloned().collect();
-    while let Some(cur) = q_dep.pop_front() {
-        if let Some(children) = rev_deps.get(&cur) {
-            for ch in children {
-                if seen_dep.insert(ch.clone()) {
-                    if !direct_set.contains(ch) {
-                        trans_set.insert(ch.clone());
-                    }
-                    q_dep.push_back(ch.clone());
-                }
-            }
-        }
-    }
-    let direct_citers: Vec<String> = direct_set.into_iter().collect();
-    let transitive_citers: Vec<String> = trans_set.into_iter().collect();
-
-    let title = explicit_title
+    let title = opts
+        .explicit_title
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(ex_doc.frontmatter.title.as_str())
@@ -3606,7 +2196,7 @@ pub fn create_card_from_excerpt_with_rewire(
 
     let cards_dir = td.dir.join("cards");
     fs::create_dir_all(&cards_dir)?;
-    let slug = match explicit_slug.map(str::trim).filter(|s| !s.is_empty()) {
+    let slug = match opts.explicit_slug.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
             if !is_valid_slug(s) {
                 bail!("invalid card slug `{s}`");
@@ -3620,8 +2210,6 @@ pub fn create_card_from_excerpt_with_rewire(
         bail!("card `{thread}/{slug}` already exists");
     }
 
-    let conventions: Vec<String> = conv_set.into_iter().collect();
-    let sources: Vec<String> = sources_set.into_iter().collect();
     let fm = ClaimFrontmatter {
         title,
         kind: CardKind::Claim,
@@ -3655,52 +2243,20 @@ pub fn create_card_from_excerpt_with_rewire(
         let safe_ex_notes = demote_h2_outside_fences(raw_ex_notes);
         notes_body.push_str(&format!("\n\n### Notes from excerpt\n\n{safe_ex_notes}"));
     }
-    // Pre-read, transform, and serialize all rewire targets in memory before touching disk.
-    let mut prepared_rewires: Vec<(PathBuf, String, String, String)> = Vec::new();
-    if rewire {
-        for citer in &direct_citers {
-            let Some((ct, cc)) = citer.split_once('/') else {
-                continue;
-            };
-            if ct == thread && cc == slug {
-                continue;
-            }
-            let Some(ctd) = ws.threads.get(ct) else {
-                bail!("rewire target thread `{ct}` not found");
-            };
-            let citer_path = ctd.dir.join("cards").join(format!("{cc}.md"));
-            let raw = fs::read_to_string(&citer_path)
-                .with_context(|| format!("read rewire citer {}", citer_path.display()))?;
-            let (mut cfm, cbody) = split_frontmatter(&raw)
-                .with_context(|| format!("parse frontmatter of rewire citer `{citer}`"))?;
-            cfm.sources
-                .retain(|x| crate::library::parse_source_ref(x) != (source_id, Some(ex_slug)));
-            let dep_ref = if ct == thread {
-                slug.clone()
-            } else {
-                format!("{thread}/{slug}")
-            };
-            if !cfm
-                .deps
-                .iter()
-                .any(|x| crate::merkle::parse_card_ref(ct, x) == (thread, slug.as_str()))
-            {
-                cfm.deps.push(dep_ref.clone());
-            }
-            let serialized = format!("+++\n{}+++\n{}", toml::to_string_pretty(&cfm)?, cbody);
-            prepared_rewires.push((citer_path, citer.clone(), dep_ref, serialized));
-        }
-    }
-    let rewired_citers: Vec<String> = prepared_rewires
-        .iter()
-        .map(|(_, citer, _, _)| citer.clone())
-        .collect();
 
-    if rewire && !prepared_rewires.is_empty() {
+    let prepared_rewires = if opts.rewire {
+        prepare_citer_rewires(&ws, thread, &slug, source_id, ex_slug, &direct_citers)?
+    } else {
+        Vec::new()
+    };
+    let rewired_citers: Vec<String> = prepared_rewires.iter().map(|r| r.citer.clone()).collect();
+
+    if opts.rewire && !prepared_rewires.is_empty() {
         notes_body.push_str("\n\n### Rewired direct citers\n");
-        for (_, citer, dep_ref, _) in &prepared_rewires {
+        for r in &prepared_rewires {
             notes_body.push_str(&format!(
-                "\n- `{citer}` (swapped `{canonical_ae}` -> `{dep_ref}`)"
+                "\n- `{}` (swapped `{canonical_ae}` -> `{}`)",
+                r.citer, r.dep_ref
             ));
         }
     } else if !direct_citers.is_empty() {
@@ -3728,15 +2284,15 @@ pub fn create_card_from_excerpt_with_rewire(
          ## Notes\n\n\
          {notes_body}"
     );
-    let content = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
-    fs::write(&card_path, content)?;
-    for (citer_path, _, _, serialized) in &prepared_rewires {
-        fs::write(citer_path, serialized)
-            .with_context(|| format!("write rewired citer {}", citer_path.display()))?;
+    let content = serialize_toml_frontmatter(&fm, &body)?;
+    write_new_file_exclusive(&card_path, content.as_bytes())?;
+    for r in &prepared_rewires {
+        atomic_write_bytes(&r.path, r.serialized.as_bytes())
+            .with_context(|| format!("write rewired citer {}", r.path.display()))?;
     }
 
     let mut locked = false;
-    if lock {
+    if opts.lock {
         let ws2 = Workspace::load(root)?;
         lock_card_statement(&ws2, thread, &slug, false)?;
         locked = true;
@@ -3755,1175 +2311,10 @@ pub fn create_card_from_excerpt_with_rewire(
         locked,
     })
 }
-
-/// Update `lifecycle` on a card without disturbing its Markdown body or notes.
-pub fn set_claim_lifecycle(
-    root: &Path,
-    thread: &str,
-    claim_id: &str,
-    lifecycle: Lifecycle,
-) -> Result<()> {
-    if !is_valid_slug(thread) || !is_valid_slug(claim_id) {
-        bail!("invalid thread or card slug");
-    }
-    let path = root
-        .join("threads")
-        .join(thread)
-        .join("cards")
-        .join(format!("{claim_id}.md"));
-    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let (mut fm, body) = split_frontmatter(&raw)?;
-    fm.lifecycle = lifecycle;
-    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
-    fs::write(&path, updated)?;
-    Ok(())
-}
-
-/// Update unhashed `priority` (`high` | `normal` | `low`) on a card without altering its Merkle hash.
-pub fn set_claim_priority(
-    root: &Path,
-    thread: &str,
-    claim_id: &str,
-    priority: crate::model::CardPriority,
-) -> Result<()> {
-    if !is_valid_slug(thread) || !is_valid_slug(claim_id) {
-        bail!("invalid thread or card slug");
-    }
-    let path = root
-        .join("threads")
-        .join(thread)
-        .join("cards")
-        .join(format!("{claim_id}.md"));
-    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let (mut fm, body) = split_frontmatter(&raw)?;
-    if fm.kind != CardKind::Claim && priority != crate::model::CardPriority::Normal {
-        bail!(
-            "frontier priority only applies to `claim` cards (`{thread}/{claim_id}` is `{}`)",
-            fm.kind.label()
-        );
-    }
-    fm.priority = priority;
-    let updated = format!("+++\n{}+++\n{}", toml::to_string_pretty(&fm)?, body);
-    fs::write(&path, updated)?;
-    Ok(())
-}
-
-/// Resolve a claim reference by exact slug first, or unique case-insensitive substring on slug/title.
-pub fn resolve_claim_ref<'a>(td: &'a ThreadData, query: &str) -> Result<&'a str> {
-    let q = query.trim();
-    if let Some((k, _)) = td.claims.get_key_value(q) {
-        return Ok(k.as_str());
-    }
-    let ql = q.to_ascii_lowercase();
-    let matches: Vec<(&str, &str)> = td
-        .claims
-        .iter()
-        .filter(|(id, doc)| {
-            id.to_ascii_lowercase().contains(&ql)
-                || doc.frontmatter.title.to_ascii_lowercase().contains(&ql)
-        })
-        .map(|(id, doc)| (id.as_str(), doc.frontmatter.title.as_str()))
-        .collect();
-    match matches.len() {
-        0 => bail!("no claim matching `{q}` in thread `{}`", td.slug),
-        1 => Ok(matches[0].0),
-        _ => {
-            let list = matches
-                .iter()
-                .map(|(id, t)| format!("`{id}` ({t})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            bail!(
-                "ambiguous claim `{q}` in thread `{}`; matches: {list}",
-                td.slug
-            )
-        }
-    }
-}
-
-/// Render a compact, token-budgeted orientation dump for an agent chat (thread overview or expanded single card).
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy monolith; split incrementally"
-)]
-pub fn render_thread_context(
-    ws: &Workspace,
-    thread_slug: &str,
-    claim_query: Option<&str>,
-) -> Result<String> {
-    let td = ws
-        .threads
-        .get(thread_slug)
-        .ok_or_else(|| anyhow!("unknown thread `{thread_slug}`"))?;
-    let ws_eval = crate::merkle::evaluate_workspace(ws);
-    let eval = &ws_eval.threads[thread_slug];
-
-    let mut out = String::new();
-    out.push_str(&format!(
-        "# Context: `{}` ({}) — {}\nQuestion: {}\n",
-        td.slug, td.config.mode, td.config.title, td.config.question
-    ));
-
-    if let Some(q) = claim_query {
-        let cid = resolve_claim_ref(td, q)?;
-        let doc = &td.claims[cid];
-        let st = &eval.states[cid];
-        let lock_tag = if st.statement_lock_broken {
-            " | LOCK BROKEN"
-        } else if st.statement_locked {
-            " | LOCKED"
-        } else {
-            ""
-        };
-        out.push_str(&format!(
-            "\n## Target Card: `{}/{}` ({}) — {}\nState: {} | Hash: {} | Lifecycle: {}{lock_tag}\n",
-            td.slug,
-            cid,
-            doc.frontmatter.kind.label(),
-            doc.frontmatter.title,
-            st.label,
-            st.short_hash,
-            doc.frontmatter.lifecycle
-        ));
-        if !st.taints.is_empty() {
-            out.push_str(&format!("Blockers/Flags: {}\n", st.taints.join("; ")));
-        }
-        if st.check_modified_since_referee {
-            out.push_str("Warning: bound check script modified since last blind referee pass.\n");
-        }
-        if let Some(ref pf) = doc.frontmatter.proof_file {
-            out.push_str(&format!("Proof file: `{pf}`\n"));
-        }
-        if let Some(ref ae) = doc.frontmatter.audited_excerpt {
-            out.push_str(&format!("Audited excerpt: `{ae}`\n"));
-        }
-        let stmt_heading = match doc.frontmatter.kind {
-            CardKind::Definition => "Definition",
-            CardKind::Example => "Example",
-            CardKind::DeadEnd => "Approach",
-            CardKind::Claim => "Statement",
-        };
-        let sec_heading = if doc.frontmatter.kind == CardKind::DeadEnd {
-            "Obstruction"
-        } else {
-            "Proof"
-        };
-        out.push_str(&format!(
-            "\n### {stmt_heading}\n{}\n",
-            doc.statement_section
-        ));
-        if !doc.proof_section.trim().is_empty() {
-            out.push_str(&format!("\n### {sec_heading}\n{}\n", doc.proof_section));
-        }
-        let (_, _, notes_sec) = split_body_sections(&doc.body);
-        if !notes_sec.is_empty() {
-            out.push_str(&format!("\n### Notes (unhashed)\n{notes_sec}\n"));
-        }
-
-        if doc.frontmatter.kind == CardKind::Claim
-            && let Some(ev) = td.evidence.get(cid)
-            && let Some(ref rr) = ev.referee
-        {
-            let stale_tag = if st.referee_stale { " [STALE]" } else { "" };
-            out.push_str(&format!(
-                "\n### Latest Referee ({}{} by {})\n{}\n",
-                rr.verdict, stale_tag, rr.reviewer, rr.notes
-            ));
-        }
-
-        let ev_opt = td.evidence.get(cid);
-        let mut shown_failing_receipts: Vec<&CheckReceipt> = Vec::new();
-        let slice_tail = |raw: &str, max_lines: usize, max_bytes: usize| -> String {
-            let trimmed = raw.trim();
-            let lines: Vec<&str> = trimmed.lines().collect();
-            let tail_lines = if lines.len() > max_lines {
-                lines[lines.len() - max_lines..].join("\n")
-            } else {
-                trimmed.to_string()
-            };
-            if tail_lines.len() <= max_bytes {
-                tail_lines
-            } else {
-                let mut start = tail_lines.len() - max_bytes;
-                while start < tail_lines.len() && !tail_lines.is_char_boundary(start) {
-                    start += 1;
-                }
-                format!("...{}", &tail_lines[start..])
-            }
-        };
-
-        if !doc.frontmatter.checks.is_empty() {
-            out.push_str("\n### Bound Checks\n");
-            for spec in &doc.frontmatter.checks {
-                let rec_opt = ev_opt.and_then(|e| e.checks.get(&spec.id));
-                match rec_opt {
-                    None => {
-                        out.push_str(&format!(
-                            "- `{}` ({}, `{}`) — UNRUN\n",
-                            spec.id,
-                            spec.kind.label(),
-                            spec.path
-                        ));
-                    }
-                    Some(rec) => {
-                        let current =
-                            crate::merkle::is_check_receipt_current_for_state(td, spec, rec, st);
-                        let status = if !current {
-                            if rec.passed {
-                                "STALE (last run passed)"
-                            } else {
-                                "STALE (last run FAILED)"
-                            }
-                        } else if rec.passed {
-                            "PASS"
-                        } else {
-                            "FAIL"
-                        };
-                        out.push_str(&format!(
-                            "- `{}` ({}, `{}`) — {status} (exit {})\n",
-                            spec.id,
-                            spec.kind.label(),
-                            spec.path,
-                            rec.exit_code
-                        ));
-                        if let Some(ref sig) = rec.lean_signature {
-                            out.push_str(&format!("  signature: `{sig}`\n"));
-                        }
-                        if let Some(ref axioms) = rec.lean_axioms {
-                            let ax_disp = if axioms.is_empty() {
-                                "none".to_string()
-                            } else {
-                                axioms.join(", ")
-                            };
-                            out.push_str(&format!("  axioms: {ax_disp}\n"));
-                        }
-                        if !rec.passed {
-                            shown_failing_receipts.push(rec);
-                            if !rec.stderr_tail.trim().is_empty() {
-                                let t =
-                                    slice_tail(&rec.stderr_tail, 15, 800).replace('\n', "\n    ");
-                                out.push_str(&format!("  stderr_tail:\n    {t}\n"));
-                            }
-                            if !rec.stdout_tail.trim().is_empty() {
-                                let t =
-                                    slice_tail(&rec.stdout_tail, 15, 800).replace('\n', "\n    ");
-                                out.push_str(&format!("  stdout_tail:\n    {t}\n"));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(ev) = ev_opt {
-            let prior_failures: Vec<&CheckFailureEntry> = ev
-                .check_failure_history
-                .iter()
-                .rev()
-                .filter(|entry| {
-                    !shown_failing_receipts
-                        .iter()
-                        .any(|r| entry.matches_receipt(r))
-                })
-                .collect();
-            if !prior_failures.is_empty() {
-                out.push_str(&format!(
-                    "\n#### Prior Check Failures ({})\n",
-                    prior_failures.len()
-                ));
-                for entry in prior_failures.iter().take(5) {
-                    let stmt_lbl = match entry.statement_hash.as_deref() {
-                        Some(s) if s == st.statement_hash => "current stmt".to_string(),
-                        Some(s) => {
-                            let short: String = s.chars().take(7).collect();
-                            format!("prior stmt {short}")
-                        }
-                        None => "stmt unknown".to_string(),
-                    };
-                    let git_lbl = entry
-                        .git_sha
-                        .as_deref()
-                        .map(|g| {
-                            let short: String = g.chars().take(7).collect();
-                            format!(", git {short}")
-                        })
-                        .unwrap_or_default();
-                    out.push_str(&format!(
-                        "- `{}` ({}, exit {}, {}, {}{})\n",
-                        entry.check_id,
-                        entry.kind.label(),
-                        entry.exit_code,
-                        entry.ran_at.format("%Y-%m-%d %H:%M UTC"),
-                        stmt_lbl,
-                        git_lbl
-                    ));
-                    if let Some(ref axioms) = entry.lean_axioms {
-                        let ax_disp = if axioms.is_empty() {
-                            "none".to_string()
-                        } else {
-                            axioms.join(", ")
-                        };
-                        out.push_str(&format!("  axioms: {ax_disp}\n"));
-                    }
-                    if let Some(combined) =
-                        format_check_output_tails(&entry.stdout_tail, &entry.stderr_tail)
-                    {
-                        let t = slice_tail(&combined, 10, 500).replace('\n', "\n    ");
-                        out.push_str(&format!("  output:\n    {t}\n"));
-                    }
-                }
-                if prior_failures.len() > 5 {
-                    out.push_str(&format!(
-                        "- ... and {} earlier failure(s) preserved in `.evidence/`\n",
-                        prior_failures.len() - 5
-                    ));
-                }
-            }
-        }
-
-        if !doc.frontmatter.deps.is_empty() {
-            const MAX_TRANSITIVE_CONTEXT_CARDS: usize = 32;
-            let mut visited: std::collections::BTreeSet<(String, String)> =
-                std::collections::BTreeSet::new();
-            visited.insert((thread_slug.to_string(), cid.to_string()));
-            let mut queue: std::collections::VecDeque<(String, String, usize)> =
-                std::collections::VecDeque::new();
-            let mut cone_entries: Vec<(String, String, usize)> = Vec::new();
-
-            for d in &doc.frontmatter.deps {
-                let (dt, dc_id) = crate::merkle::parse_card_ref(thread_slug, d);
-                let key = (dt.to_string(), dc_id.to_string());
-                if visited.insert(key.clone()) {
-                    queue.push_back((key.0, key.1, 1));
-                }
-            }
-            while let Some((ct, cc, depth)) = queue.pop_front() {
-                cone_entries.push((ct.clone(), cc.clone(), depth));
-                if let Some(dc) = ws.card(&ct, &cc) {
-                    for raw_dep in &dc.frontmatter.deps {
-                        let (dt, dc_id) = crate::merkle::parse_card_ref(&ct, raw_dep);
-                        let key = (dt.to_string(), dc_id.to_string());
-                        if visited.insert(key.clone()) {
-                            queue.push_back((key.0, key.1, depth + 1));
-                        }
-                    }
-                }
-            }
-
-            out.push_str("\n### Upstream Cone (transitive)\n");
-            let total_cone = cone_entries.len();
-            for (dt, dc_id, depth) in cone_entries.into_iter().take(MAX_TRANSITIVE_CONTEXT_CARDS) {
-                let label_id = if dt == thread_slug {
-                    dc_id.clone()
-                } else {
-                    format!("{dt}/{dc_id}")
-                };
-                let depth_tag = if depth == 1 {
-                    "direct".to_string()
-                } else {
-                    format!("depth {depth}")
-                };
-                let cap = if depth == 1 { 200 } else { 120 };
-                if let (Some(dc), Some(dst)) = (ws.card(&dt, &dc_id), ws_eval.card(&dt, &dc_id)) {
-                    let st_one = dc.statement_section.replace('\n', " ");
-                    out.push_str(&format!(
-                        "- `{label_id}` [{}, {depth_tag}, {}]: {} — {}\n",
-                        dst.label,
-                        dst.short_hash,
-                        dc.frontmatter.title,
-                        st_one.chars().take(cap).collect::<String>()
-                    ));
-                } else {
-                    out.push_str(&format!("- `{label_id}` [MISSING, {depth_tag}]\n"));
-                }
-            }
-            if total_cone > MAX_TRANSITIVE_CONTEXT_CARDS {
-                out.push_str(&format!(
-                    "- … +{} more transitive upstream card(s)\n",
-                    total_cone - MAX_TRANSITIVE_CONTEXT_CARDS
-                ));
-            }
-        }
-
-        if !doc.frontmatter.sources.is_empty() {
-            out.push_str("\n### Cited Sources & Excerpts\n");
-            for raw_ref in &doc.frontmatter.sources {
-                let (sid, ex_opt) = crate::library::parse_source_ref(raw_ref);
-                if let Some(ex) = ex_opt {
-                    if let Some(ed) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-                        let status_tag = ws.library.effective_excerpt_status(sid, ex).prompt_tag();
-                        let suspect_tag = if ed.frontmatter.suspect {
-                            " | SUSPECT"
-                        } else {
-                            ""
-                        };
-                        out.push_str(&format!(
-                            "- `{raw_ref}` [{status_tag}{suspect_tag}] — {}:\n  {}\n",
-                            ed.frontmatter.title,
-                            ed.verbatim_body.trim().replace('\n', "\n  ")
-                        ));
-                        if !ed.notes_section.trim().is_empty() {
-                            out.push_str(&format!(
-                                "  Notes (unhashed): {}\n",
-                                ed.notes_section.trim().replace('\n', "\n  ")
-                            ));
-                        }
-                    } else {
-                        out.push_str(&format!("- `{raw_ref}` [MISSING EXCERPT]\n"));
-                    }
-                } else if let Some(resolved) = ws.resolve_source(thread_slug, sid) {
-                    out.push_str(&format!(
-                        "- `{sid}` [{}]: {}\n",
-                        resolved.provenance().label(),
-                        resolved.citation()
-                    ));
-                } else {
-                    out.push_str(&format!("- `{raw_ref}` [UNDEFINED]\n"));
-                }
-            }
-        }
-
-        if !doc.frontmatter.conventions.is_empty() {
-            out.push_str("\n### Conventions Used\n");
-            for k in &doc.frontmatter.conventions {
-                if let Some((cv, is_shared)) = ws.resolve_convention(thread_slug, k) {
-                    let scope = if is_shared { " [shared]" } else { "" };
-                    let src = cv
-                        .source_notation
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| format!(" [source: {}]", s.trim()))
-                        .unwrap_or_default();
-                    out.push_str(&format!(
-                        "- `{k}` ({}): {}{scope}{src}\n",
-                        cv.symbol, cv.definition
-                    ));
-                } else {
-                    out.push_str(&format!("- `{k}` [UNDEFINED]\n"));
-                }
-            }
-        }
-
-        let mut downstream: Vec<String> = Vec::new();
-        for (ot_slug, otd) in &ws.threads {
-            for (oid, other) in &otd.claims {
-                if other
-                    .frontmatter
-                    .deps
-                    .iter()
-                    .any(|x| crate::merkle::parse_card_ref(ot_slug, x) == (thread_slug, cid))
-                {
-                    if ot_slug == thread_slug {
-                        downstream.push(oid.clone());
-                    } else {
-                        downstream.push(format!("{ot_slug}/{oid}"));
-                    }
-                }
-            }
-        }
-        if !downstream.is_empty() {
-            out.push_str(&format!(
-                "\n### Used By (staled on edit)\n- {}\n",
-                downstream.join(", ")
-            ));
-        }
-
-        let rel_routes: Vec<_> = td
-            .routes
-            .routes
-            .iter()
-            .filter(|(_, r)| r.claims.iter().any(|c| c == cid))
-            .collect();
-        if !rel_routes.is_empty() {
-            out.push_str("\n### Linked Routes & Dead Ends\n");
-            for (rid, r) in rel_routes {
-                out.push_str(&format!("- `{rid}` [{}] {}", r.status.label(), r.title));
-                if !r.obstacle.trim().is_empty() {
-                    out.push_str(&format!(" | obstacle: {}", r.obstacle.trim()));
-                }
-                out.push('\n');
-            }
-        }
-
-        let mut card_cited_sources: BTreeSet<String> = BTreeSet::new();
-        for raw_ref in &doc.frontmatter.sources {
-            let (sid, _) = crate::library::parse_source_ref(raw_ref);
-            card_cited_sources.insert(sid.to_string());
-        }
-        if let Some(ae) = doc.frontmatter.audited_excerpt.as_deref() {
-            let (sid, _) = crate::library::parse_source_ref(ae);
-            card_cited_sources.insert(sid.to_string());
-        }
-        let mut tr_doubts: Vec<String> = Vec::new();
-        let mut seen_tr_doubts: BTreeSet<String> = BTreeSet::new();
-        for sid in &card_cited_sources {
-            if let Some(src) = ws.library.index.sources.get(sid)
-                && let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src)
-            {
-                for q in extract_open_questions_from_markdown(&tr_txt) {
-                    let line = format!("- `transcript:{sid}`: {q}");
-                    if seen_tr_doubts.insert(line.clone()) {
-                        tr_doubts.push(line);
-                    }
-                }
-            }
-        }
-        if !tr_doubts.is_empty() {
-            out.push_str("\n### Open Transcript Doubts\n");
-            for line in tr_doubts.iter().take(20) {
-                out.push_str(&format!("{line}\n"));
-            }
-            if tr_doubts.len() > 20 {
-                out.push_str(&format!("- ... (+{} more)\n", tr_doubts.len() - 20));
-            }
-        }
-
-        return Ok(out);
-    }
-
-    // Thread-level compact overview
-    let frontier = crate::merkle::compute_next_frontier(ws, &ws_eval, Some(thread_slug));
-    if !frontier.is_empty() {
-        out.push_str("\n## Next Unblocked Frontier\n");
-        for item in frontier.iter().take(5) {
-            let unblocks = if item.unblocks_count > 0 {
-                format!(" | unblocks {}", item.unblocks_count)
-            } else {
-                String::new()
-            };
-            out.push_str(&format!(
-                "- `{}` [{}]{unblocks} — {} ({})\n",
-                item.card, item.label, item.title, item.suggested_action
-            ));
-        }
-    }
-
-    out.push_str("\n## Active Cards\n");
-    let mut open_questions: Vec<String> = Vec::new();
-    let mut seen_questions: BTreeSet<String> = BTreeSet::new();
-    let mut active_count = 0usize;
-    let mut dead_end_cards: Vec<(&String, &ClaimDoc)> = Vec::new();
-    let mut cited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut thread_cited_sources: BTreeSet<String> = BTreeSet::new();
-    for (id, doc) in &td.claims {
-        if doc.frontmatter.lifecycle != Lifecycle::Active {
-            continue;
-        }
-        let (_, _, notes_sec) = split_body_sections(&doc.body);
-        for q in extract_open_questions_from_markdown(&notes_sec) {
-            let line = format!("- `{id}`: {q}");
-            if seen_questions.insert(line.clone()) {
-                open_questions.push(line);
-            }
-        }
-        if doc.frontmatter.kind == CardKind::DeadEnd {
-            dead_end_cards.push((id, doc));
-            continue;
-        }
-        active_count += 1;
-        for raw_src in &doc.frontmatter.sources {
-            let (sid, ex_opt) = crate::library::parse_source_ref(raw_src);
-            thread_cited_sources.insert(sid.to_string());
-            if let Some(ex) = ex_opt {
-                cited_excerpts.insert((sid.to_string(), ex.to_string()));
-            }
-        }
-        if let Some(ae) = doc.frontmatter.audited_excerpt.as_deref() {
-            let (sid, ex_opt) = crate::library::parse_source_ref(ae);
-            thread_cited_sources.insert(sid.to_string());
-            if let Some(ex) = ex_opt {
-                cited_excerpts.insert((sid.to_string(), ex.to_string()));
-            }
-        }
-        let st = &eval.states[id];
-        let kind_tag = doc
-            .frontmatter
-            .kind
-            .short_badge()
-            .map(|b| format!("[{b}] "))
-            .unwrap_or_default();
-        let lock_tag = if st.statement_lock_broken {
-            " | LOCK BROKEN"
-        } else if st.statement_locked {
-            " | LOCKED"
-        } else {
-            ""
-        };
-        let flags = if st.taints.is_empty() {
-            String::new()
-        } else {
-            format!(" | FLAGS: {}", st.taints.join("; "))
-        };
-        out.push_str(&format!(
-            "- {kind_tag}`{id}` [{} | {}] {}{lock_tag}{flags}\n",
-            st.label, st.short_hash, doc.frontmatter.title
-        ));
-    }
-    if active_count == 0 {
-        out.push_str("- (none)\n");
-    }
-
-    // Expand cited excerpts via cycle-safe BFS over transitive excerpt `context` links.
-    let expand_excerpt_contexts = |seeds: &mut BTreeSet<(String, String)>| {
-        let mut q: std::collections::VecDeque<(String, String)> = seeds.iter().cloned().collect();
-        while let Some((sid, ex)) = q.pop_front() {
-            if let Some(ex_doc) = ws.library.excerpts.get(&sid).and_then(|m| m.get(&ex)) {
-                for raw_ctx in &ex_doc.frontmatter.context {
-                    let (ns, ne) = crate::library::resolve_excerpt_context_ref(&sid, raw_ctx);
-                    let pair = (ns.to_string(), ne.to_string());
-                    if seeds.insert(pair.clone()) {
-                        q.push_back(pair);
-                    }
-                }
-            }
-        }
-    };
-    expand_excerpt_contexts(&mut cited_excerpts);
-
-    for n in &td.notes {
-        if n.is_manuscript() {
-            continue;
-        }
-        for q in extract_open_questions_from_markdown(&n.raw_text) {
-            let line = format!("- `notes/{}`: {q}", n.slug);
-            if seen_questions.insert(line.clone()) {
-                open_questions.push(line);
-            }
-        }
-    }
-    // 3. Thread-cited excerpts (+ transitive context)
-    for (sid, ex) in &cited_excerpts {
-        if let Some(ex_doc) = ws.library.excerpts.get(sid).and_then(|m| m.get(ex)) {
-            for q in extract_open_questions_from_markdown(&ex_doc.notes_section) {
-                let line = format!("- `{sid}#{ex}`: {q}");
-                if seen_questions.insert(line.clone()) {
-                    open_questions.push(line);
-                }
-            }
-        }
-    }
-    // 4. Thread-cited tracked transcripts
-    for (sid, src) in &ws.library.index.sources {
-        if !thread_cited_sources.contains(sid) {
-            continue;
-        }
-        if let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src) {
-            for q in extract_open_questions_from_markdown(&tr_txt) {
-                let line = format!("- `transcript:{sid}`: {q}");
-                if seen_questions.insert(line.clone()) {
-                    open_questions.push(line);
-                }
-            }
-        }
-    }
-    // Surface open `[? ...]` doubts from freshly ingested excerpts and transcripts not yet cited
-    // (or audited) by any active non-DeadEnd card anywhere in the workspace (ordered AFTER thread-local
-    // questions so uncited sources cannot starve thread-local doubts past MAX_QUESTIONS).
-    let mut workspace_cited_sources: BTreeSet<String> = BTreeSet::new();
-    let mut workspace_cited_excerpts: BTreeSet<(String, String)> = BTreeSet::new();
-    for otd in ws.threads.values() {
-        for ocdoc in otd.claims.values() {
-            if ocdoc.frontmatter.lifecycle != Lifecycle::Active
-                || ocdoc.frontmatter.kind == CardKind::DeadEnd
-            {
-                continue;
-            }
-            for raw_src in &ocdoc.frontmatter.sources {
-                let (sid, ex_opt) = crate::library::parse_source_ref(raw_src);
-                workspace_cited_sources.insert(sid.to_string());
-                if let Some(ex) = ex_opt {
-                    workspace_cited_excerpts.insert((sid.to_string(), ex.to_string()));
-                }
-            }
-            if let Some(ae) = ocdoc.frontmatter.audited_excerpt.as_deref() {
-                let (sid, ex_opt) = crate::library::parse_source_ref(ae);
-                workspace_cited_sources.insert(sid.to_string());
-                if let Some(ex) = ex_opt {
-                    workspace_cited_excerpts.insert((sid.to_string(), ex.to_string()));
-                }
-            }
-        }
-    }
-    expand_excerpt_contexts(&mut workspace_cited_excerpts);
-
-    // 5. Uncited workspace excerpts (Stage 1 / Lane 1 0-CLAIM adopted excerpts)
-    for (sid, ex_map) in &ws.library.excerpts {
-        for (ex, ex_doc) in ex_map {
-            let pair = (sid.clone(), ex.clone());
-            if cited_excerpts.contains(&pair) || workspace_cited_excerpts.contains(&pair) {
-                continue;
-            }
-            for q in extract_open_questions_from_markdown(&ex_doc.notes_section) {
-                let line = format!("- `{sid}#{ex}`: {q}");
-                if seen_questions.insert(line.clone()) {
-                    open_questions.push(line);
-                }
-            }
-        }
-    }
-    // 6. Uncited workspace transcripts
-    for (sid, src) in &ws.library.index.sources {
-        if thread_cited_sources.contains(sid) || workspace_cited_sources.contains(sid) {
-            continue;
-        }
-        if let Some(tr_txt) = read_tracked_transcript_for_questions(&ws.root, sid, src) {
-            for q in extract_open_questions_from_markdown(&tr_txt) {
-                let line = format!("- `transcript:{sid}`: {q}");
-                if seen_questions.insert(line.clone()) {
-                    open_questions.push(line);
-                }
-            }
-        }
-    }
-
-    if !open_questions.is_empty() {
-        out.push_str("\n## Open Questions (from notes & scratch)\n");
-        const MAX_QUESTIONS: usize = 40;
-        for q in open_questions.iter().take(MAX_QUESTIONS) {
-            out.push_str(&format!("{q}\n"));
-        }
-        if open_questions.len() > MAX_QUESTIONS {
-            out.push_str(&format!(
-                "- ... (+{} more)\n",
-                open_questions.len() - MAX_QUESTIONS
-            ));
-        }
-    }
-
-    if !dead_end_cards.is_empty() || !td.routes.routes.is_empty() {
-        out.push_str("\n## Routes & Dead Ends\n");
-        for (id, doc) in &dead_end_cards {
-            let (approach, obstruction, _) = split_body_sections(&doc.body);
-            let summary = first_nonempty_compact_line(&obstruction, 160)
-                .or_else(|| first_nonempty_compact_line(&approach, 160));
-            out.push_str(&format!("- [DEAD] `{id}` {}", doc.frontmatter.title));
-            if !doc.frontmatter.targets.is_empty() {
-                out.push_str(&format!(
-                    " | targets: {}",
-                    doc.frontmatter.targets.join(", ")
-                ));
-            }
-            if let Some(obs) = summary {
-                out.push_str(&format!(" | obstruction: {obs}"));
-            }
-            if let Some(ref rv) = doc.frontmatter.revisit_when
-                && !rv.trim().is_empty()
-            {
-                out.push_str(&format!(" | revisit: {}", rv.trim()));
-            }
-            out.push('\n');
-        }
-        for (rid, r) in &td.routes.routes {
-            out.push_str(&format!("- `{rid}` [{}] {}", r.status.label(), r.title));
-            if !r.obstacle.trim().is_empty() {
-                out.push_str(&format!(" | obstacle: {}", r.obstacle.trim()));
-            }
-            if !r.revisit_when.trim().is_empty() {
-                out.push_str(&format!(" | revisit: {}", r.revisit_when.trim()));
-            }
-            out.push('\n');
-        }
-    }
-
-    let eff_convs = ws.effective_conventions(thread_slug);
-    if !eff_convs.is_empty() {
-        out.push_str("\n## Conventions\n");
-        for (k, (cv, is_shared, shadows)) in eff_convs {
-            let scope = if is_shared {
-                " [shared]"
-            } else if shadows {
-                " [overrides shared]"
-            } else {
-                ""
-            };
-            let src = cv
-                .source_notation
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| format!(" [source: {}]", s.trim()))
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "- `{k}` ({}): {}{scope}{src}\n",
-                cv.symbol, cv.definition
-            ));
-        }
-    }
-
-    if !td.notes.is_empty() {
-        out.push_str("\n## Notes & Scratch\n");
-        for n in &td.notes {
-            if n.is_manuscript() {
-                out.push_str(&format!("- `notes/{}`\n", n.slug));
-                continue;
-            }
-            let all_headings: Vec<&str> = n
-                .raw_text
-                .lines()
-                .map(str::trim)
-                .filter(|l| l.starts_with("## ") || l.starts_with("# "))
-                .collect();
-            if all_headings.is_empty() {
-                out.push_str(&format!("- `notes/{}`\n", n.slug));
-            } else {
-                const MAX_HEADINGS: usize = 20;
-                let shown: Vec<&str> = all_headings.iter().copied().take(MAX_HEADINGS).collect();
-                let more = if all_headings.len() > MAX_HEADINGS {
-                    format!(" / ... (+{} more)", all_headings.len() - MAX_HEADINGS)
-                } else {
-                    String::new()
-                };
-                out.push_str(&format!(
-                    "- `notes/{}` ({}{more})\n",
-                    n.slug,
-                    shown.join(" / ")
-                ));
-            }
-        }
-    }
-
-    Ok(out)
-}
-
-fn first_nonempty_compact_line(text: &str, max_chars: usize) -> Option<String> {
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let mut out = String::new();
-    for (idx, ch) in line.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    Some(out)
-}
-
-/// Safely read a tracked Markdown transcript under `library/transcripts/` (symlink-contained, <= 5 MB)
-/// so open `[? ...]` doubts from handwritten or lecture transcripts surface in `autocrank context`.
-fn read_tracked_transcript_for_questions(
-    root: &Path,
-    sid: &str,
-    src: &crate::model::LibrarySource,
-) -> Option<String> {
-    const MAX_TRANSCRIPT_BYTES: u64 = 5 * 1024 * 1024;
-    let lib_dir = root.join("library");
-    let tr_dir = lib_dir.join("transcripts");
-    if !tr_dir.is_dir() {
-        return None;
-    }
-    let tr_dir_can = tr_dir.canonicalize().ok()?;
-    let default_rel = format!("transcripts/{sid}.md");
-    let rel = src.transcript.as_deref().unwrap_or(&default_rel);
-    let p = safe_join(&lib_dir, rel).ok()?;
-    if !p.is_file() {
-        return None;
-    }
-    let p_can = p.canonicalize().ok()?;
-    if !p_can.starts_with(&tr_dir_can) {
-        return None;
-    }
-    let meta = fs::metadata(&p_can).ok()?;
-    if meta.len() > MAX_TRANSCRIPT_BYTES {
-        return None;
-    }
-    fs::read_to_string(&p_can).ok()
-}
-
-/// Build a self-contained plain-Markdown excerpt packet for web-chatbot copy/paste:
-/// source metadata, exact verbatim statement, transitive prerequisite `context` excerpts,
-/// referenced root `conventions` (with `source_notation`), and unhashed `## Notes`.
-pub fn build_excerpt_context_prompt(
-    ws: &Workspace,
-    source_id: &str,
-    ex_slug: &str,
-) -> Option<String> {
-    let ex_doc = ws.library.excerpts.get(source_id)?.get(ex_slug)?;
-    let src = ws.library.index.sources.get(source_id);
-    let mut out = String::new();
-    out.push_str(&format!(
-        "# Excerpt: {} (`{source_id}#{ex_slug}`)\n",
-        ex_doc.frontmatter.title
-    ));
-    if let Some(s) = src {
-        out.push_str(&format!(
-            "Source: {} [{} · {}]\n",
-            s.citation,
-            s.effective_kind().label(),
-            s.provenance.label()
-        ));
-        if let Some(loc) = ex_doc.frontmatter.display_locator() {
-            out.push_str(&format!("Locator: {loc}\n"));
-        }
-        if let Some(u) = crate::library::excerpt_canonical_url(s, &ex_doc.frontmatter) {
-            out.push_str(&format!("Link: {u}\n"));
-        }
-        if let Some(ref ident) = s.identifier
-            && !ident.trim().is_empty()
-        {
-            out.push_str(&format!("Identifier: {}\n", ident.trim()));
-        }
-    } else if let Some(loc) = ex_doc.frontmatter.display_locator() {
-        out.push_str(&format!("Locator: {loc}\n"));
-    }
-    let ver_lbl = match ws.library.effective_excerpt_status(source_id, ex_slug) {
-        crate::library::EffectiveExcerptStatus::Verified => "verified",
-        crate::library::EffectiveExcerptStatus::UnreadableReceipt => "invalid verification receipt",
-        crate::library::EffectiveExcerptStatus::ModifiedAfterVerify => {
-            "modified after verification"
-        }
-        crate::library::EffectiveExcerptStatus::MissingReceipt => "missing verification receipt",
-        crate::library::EffectiveExcerptStatus::OcrUnverified => "ocr_unverified",
-        crate::library::EffectiveExcerptStatus::Draft => "draft",
-        crate::library::EffectiveExcerptStatus::Missing => "missing",
-    };
-    let susp = if ex_doc.frontmatter.suspect {
-        " · SUSPECT"
-    } else {
-        ""
-    };
-    out.push_str(&format!("Status: {ver_lbl}{susp}\n"));
-
-    out.push_str("\n## Statement\n\n");
-    out.push_str(ex_doc.verbatim_body.trim());
-    out.push('\n');
-
-    // Collect transitive prerequisite context excerpts + shared conventions (cycle-safe)
-    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut queue: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::new();
-    let mut prereqs: Vec<(String, String)> = Vec::new();
-    let mut conv_keys: BTreeSet<String> = ex_doc.frontmatter.conventions.iter().cloned().collect();
-    visited.insert((source_id.to_string(), ex_slug.to_string()));
-    for raw_ctx in &ex_doc.frontmatter.context {
-        let (csid, cex) = crate::library::resolve_excerpt_context_ref(source_id, raw_ctx);
-        let key = (csid.to_string(), cex.to_string());
-        if visited.insert(key.clone()) {
-            queue.push_back(key);
-        }
-    }
-    while let Some((csid, cex)) = queue.pop_front() {
-        prereqs.push((csid.clone(), cex.clone()));
-        if let Some(cdoc) = ws.library.excerpts.get(&csid).and_then(|m| m.get(&cex)) {
-            for ck in &cdoc.frontmatter.conventions {
-                conv_keys.insert(ck.clone());
-            }
-            for raw_next in &cdoc.frontmatter.context {
-                let (nsid, nex) = crate::library::resolve_excerpt_context_ref(&csid, raw_next);
-                let nkey = (nsid.to_string(), nex.to_string());
-                if visited.insert(nkey.clone()) {
-                    queue.push_back(nkey);
-                }
-            }
-        }
-    }
-
-    if !prereqs.is_empty() {
-        out.push_str("\n## Prerequisite Context Excerpts\n");
-        for (csid, cex) in &prereqs {
-            if let Some(cdoc) = ws.library.excerpts.get(csid).and_then(|m| m.get(cex)) {
-                let loc = cdoc
-                    .frontmatter
-                    .display_locator()
-                    .map(|l| format!(" ({l})"))
-                    .unwrap_or_default();
-                out.push_str(&format!(
-                    "\n### `{csid}#{cex}` — {}{loc}\n\n{}\n",
-                    cdoc.frontmatter.title,
-                    cdoc.verbatim_body.trim()
-                ));
-            } else {
-                out.push_str(&format!("\n### `{csid}#{cex}` [MISSING]\n"));
-            }
-        }
-    }
-
-    if !conv_keys.is_empty() {
-        out.push_str("\n## Shared Conventions\n");
-        for ck in &conv_keys {
-            if let Some(cv) = ws.conventions.symbols.get(ck) {
-                let src_not = cv
-                    .source_notation
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| format!(" [source: {}]", s.trim()))
-                    .unwrap_or_default();
-                out.push_str(&format!(
-                    "- `{ck}` ({}): {}{src_not}\n",
-                    cv.symbol, cv.definition
-                ));
-            } else {
-                out.push_str(&format!("- `{ck}` [UNDEFINED IN ROOT conventions.toml]\n"));
-            }
-        }
-    }
-
-    if !ex_doc.notes_section.trim().is_empty() {
-        out.push_str("\n## Notes (unhashed)\n\n");
-        out.push_str(ex_doc.notes_section.trim());
-        out.push('\n');
-    }
-    Some(out)
-}
-
-/// Extract open questions from Markdown prose: line-start `? ...` / `[?] ...` / `[? ...]`
-/// and inline `[? ...]` spans outside fenced code blocks, inline code, and `$...$`/`$$...$$` math.
-pub fn extract_open_questions_from_markdown(md: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut fence = FenceState::default();
-    for raw_line in md.lines() {
-        if fence.step(raw_line) {
-            continue;
-        }
-
-        let stripped = raw_line.trim().trim_start_matches(['-', '*', ' ']);
-        if stripped.starts_with("? ")
-            || stripped == "?"
-            || stripped.starts_with("[?]")
-            || stripped.starts_with("[? ")
-        {
-            out.push(stripped.to_string());
-            continue;
-        }
-
-        // Scan for inline `[? ...]` outside backticks and `$...$` / `$$...$$` math spans.
-        let bytes = raw_line.as_bytes();
-        let len = bytes.len();
-        let mut i = 0usize;
-        let mut math_delim: usize = 0; // 0 = outside math, 1 = `$`, 2 = `$$`
-        while i < len {
-            let b = bytes[i];
-            if b == b'\\' {
-                let next_len = raw_line[i + 1..].chars().next().map_or(0, char::len_utf8);
-                i += 1 + next_len;
-                continue;
-            }
-            if b == b'`' && math_delim == 0 {
-                let run = bytes[i..].iter().take_while(|&&c| c == b'`').count();
-                let mut k = i + run;
-                let mut closed = None;
-                while k < len {
-                    if bytes[k] == b'`' {
-                        let crun = bytes[k..].iter().take_while(|&&c| c == b'`').count();
-                        if crun == run {
-                            closed = Some(k + crun);
-                            break;
-                        }
-                        k += crun;
-                    } else {
-                        k += 1;
-                    }
-                }
-                i = closed.unwrap_or(i + run);
-                continue;
-            }
-            if b == b'$' {
-                let is_double = i + 1 < len && bytes[i + 1] == b'$';
-                if math_delim == 0 {
-                    math_delim = if is_double { 2 } else { 1 };
-                    i += math_delim;
-                    continue;
-                } else if math_delim == 2 && is_double {
-                    math_delim = 0;
-                    i += 2;
-                    continue;
-                } else if math_delim == 1 && !is_double {
-                    math_delim = 0;
-                    i += 1;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if math_delim == 0
-                && b == b'['
-                && i + 2 < len
-                && bytes[i + 1] == b'?'
-                && matches!(bytes[i + 2], b' ' | b']')
-            {
-                if bytes[i + 2] == b']' {
-                    out.push("[?]".to_string());
-                    i += 3;
-                    continue;
-                }
-                let mut k = i + 2;
-                let mut bracket_depth = 1usize;
-                let mut inner_math = 0usize;
-                let mut close_idx = None;
-                while k < len {
-                    let kb = bytes[k];
-                    if kb == b'\\' {
-                        let next_len = raw_line[k + 1..].chars().next().map_or(0, char::len_utf8);
-                        k += 1 + next_len;
-                        continue;
-                    }
-                    if kb == b'`' && inner_math == 0 {
-                        let run = bytes[k..].iter().take_while(|&&c| c == b'`').count();
-                        let mut ck = k + run;
-                        let mut cclosed = None;
-                        while ck < len {
-                            if bytes[ck] == b'`' {
-                                let crun = bytes[ck..].iter().take_while(|&&c| c == b'`').count();
-                                if crun == run {
-                                    cclosed = Some(ck + crun);
-                                    break;
-                                }
-                                ck += crun;
-                            } else {
-                                ck += 1;
-                            }
-                        }
-                        k = cclosed.unwrap_or(k + run);
-                        continue;
-                    }
-                    if kb == b'$' {
-                        let dbl = k + 1 < len && bytes[k + 1] == b'$';
-                        if inner_math == 0 {
-                            inner_math = if dbl { 2 } else { 1 };
-                            k += inner_math;
-                            continue;
-                        } else if inner_math == 2 && dbl {
-                            inner_math = 0;
-                            k += 2;
-                            continue;
-                        } else if inner_math == 1 && !dbl {
-                            inner_math = 0;
-                            k += 1;
-                            continue;
-                        }
-                        k += 1;
-                        continue;
-                    }
-                    if inner_math == 0 {
-                        if kb == b'[' {
-                            bracket_depth += 1;
-                        } else if kb == b']' {
-                            bracket_depth -= 1;
-                            if bracket_depth == 0 {
-                                close_idx = Some(k);
-                                break;
-                            }
-                        }
-                    }
-                    let ch_len = raw_line[k..].chars().next().map_or(1, char::len_utf8);
-                    k += ch_len;
-                }
-                if let Some(end_bracket) = close_idx {
-                    let end = end_bracket + 1;
-                    let snippet = raw_line[i..end].trim();
-                    if snippet.len() >= 3 {
-                        out.push(snippet.to_string());
-                    }
-                    i = end;
-                    continue;
-                }
-            }
-            let ch_len = raw_line[i..].chars().next().map_or(1, char::len_utf8);
-            i += ch_len;
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
+    use super::card_doc::rewrite_body_for_kind_change;
+    use super::init::render_project_flake;
     use super::*;
 
     #[test]
@@ -5463,18 +2854,27 @@ Actual notes section.
 
         // Unknown thread fails fast.
         assert!(
-            create_card_from_excerpt(root, "missing", "paper#ex-a", None, None, false, false)
+            create_card_from_excerpt(root, "missing", "paper#ex-a", FromExcerptOptions::default())
                 .is_err()
         );
         // Stub excerpt fails cleanly.
         assert!(
-            create_card_from_excerpt(root, "t1", "paper#stub", None, None, false, false).is_err()
+            create_card_from_excerpt(root, "t1", "paper#stub", FromExcerptOptions::default())
+                .is_err()
         );
 
         // Create card from ex-a with --lock.
-        let created =
-            create_card_from_excerpt(root, "t1", "paper#ex-a", Some("audit-a"), None, true, false)
-                .unwrap();
+        let created = create_card_from_excerpt(
+            root,
+            "t1",
+            "paper#ex-a",
+            FromExcerptOptions {
+                explicit_slug: Some("audit-a"),
+                lock: true,
+                ..FromExcerptOptions::default()
+            },
+        )
+        .unwrap();
         assert_eq!(created.slug, "audit-a");
         assert_eq!(created.audited_excerpt, "paper#ex-a");
         assert!(created.locked);
@@ -5743,10 +3143,11 @@ Actual notes section.
             root,
             "t1",
             "paper#target",
-            Some("audit-target"),
-            None,
-            true,
-            false,
+            FromExcerptOptions {
+                explicit_slug: Some("audit-target"),
+                lock: true,
+                ..FromExcerptOptions::default()
+            },
         )
         .unwrap();
         assert_eq!(out.direct_citers, vec!["t1/c-direct".to_string()]);
@@ -5781,10 +3182,10 @@ Actual notes section.
             root,
             "t1",
             "paper#target",
-            Some("audit-target-2"),
-            None,
-            false,
-            false,
+            FromExcerptOptions {
+                explicit_slug: Some("audit-target-2"),
+                ..FromExcerptOptions::default()
+            },
         )
         .unwrap_err()
         .to_string();
@@ -5795,10 +3196,11 @@ Actual notes section.
             root,
             "t1",
             "paper#target",
-            Some("audit-target-2"),
-            None,
-            false,
-            true,
+            FromExcerptOptions {
+                explicit_slug: Some("audit-target-2"),
+                force: true,
+                ..FromExcerptOptions::default()
+            },
         )
         .unwrap();
         assert_eq!(forced.slug, "audit-target-2");
@@ -5895,10 +3297,10 @@ Actual notes section.
             root,
             "t1",
             "lec01#vanish",
-            Some("audit-vanish"),
-            None,
-            false,
-            false,
+            FromExcerptOptions {
+                explicit_slug: Some("audit-vanish"),
+                ..FromExcerptOptions::default()
+            },
         )
         .unwrap();
         let card_raw = fs::read_to_string(&out.path).unwrap();
@@ -6120,39 +3522,40 @@ Actual notes section.
             root,
             "serre",
             "Setup Def",
-            None,
-            None,
-            Some("p. 10"),
-            ExcerptStatus::Verified,
-            Some("Let $K$ be a complete field.\n\n## Notes\n\n[? context doubt: check imperfect residue field]"),
-            &[],
-            &[],
+            crate::library::CreateExcerptOpts {
+                locator: Some("p. 10"),
+                initial_status: ExcerptStatus::Verified,
+                body: Some("Let $K$ be a complete field.\n\n## Notes\n\n[? context doubt: check imperfect residue field]"),
+                ..Default::default()
+            },
         )
         .unwrap();
         crate::library::create_excerpt_with_meta(
             root,
             "serre",
             "Main Lemma",
-            None,
-            None,
-            Some("p. 20"),
-            ExcerptStatus::Verified,
-            Some("Then $G_i$ is normal.\n\n## Notes\n\n[? audited doubt: verify indexing shift]"),
-            &["setup-def".to_string()],
-            &[],
+            crate::library::CreateExcerptOpts {
+                locator: Some("p. 20"),
+                initial_status: ExcerptStatus::Verified,
+                body: Some(
+                    "Then $G_i$ is normal.\n\n## Notes\n\n[? audited doubt: verify indexing shift]",
+                ),
+                context: &["setup-def".to_string()],
+                ..Default::default()
+            },
         )
         .unwrap();
         crate::library::create_excerpt_with_meta(
             root,
             "serre",
             "Uncited Prop",
-            None,
-            None,
-            Some("p. 30"),
-            ExcerptStatus::Draft,
-            Some("Freshly ingested prop.\n\n## Notes\n\n[? uncited excerpt doubt: check p=2]"),
-            &[],
-            &[],
+            crate::library::CreateExcerptOpts {
+                locator: Some("p. 30"),
+                body: Some(
+                    "Freshly ingested prop.\n\n## Notes\n\n[? uncited excerpt doubt: check p=2]",
+                ),
+                ..Default::default()
+            },
         )
         .unwrap();
 
@@ -6178,15 +3581,15 @@ Actual notes section.
         lock_card_statement(&ws_pre, "t1", "c1", false).unwrap();
 
         // Rewire serre#main-lemma into an audit claim in t1
-        let out = create_card_from_excerpt_with_rewire(
+        let out = create_card_from_excerpt(
             root,
             "t1",
             "serre#main-lemma",
-            Some("audit-main"),
-            None,
-            false,
-            false,
-            true,
+            FromExcerptOptions {
+                explicit_slug: Some("audit-main"),
+                rewire: true,
+                ..FromExcerptOptions::default()
+            },
         )
         .unwrap();
         assert_eq!(out.rewired_citers, vec!["t1/c1", "t2/c2"]);
@@ -6549,5 +3952,78 @@ Keep [? nested [a, b] interval] too.
         )
         .unwrap();
         assert!(git_head_if_card_cone_clean(&ws_git, "t1", "c1").is_none());
+    }
+
+    #[test]
+    fn atomic_write_permissions_exclusive_create_and_cone_dead_end_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. atomic_write_bytes sets 0o644 on new files and preserves custom permissions on overwrite.
+        let new_file = root.join("sub/data.txt");
+        atomic_write_bytes(&new_file, b"first").unwrap();
+        assert_eq!(fs::read_to_string(&new_file).unwrap(), "first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "new atomic file must be world-readable 0644");
+            fs::set_permissions(&new_file, fs::Permissions::from_mode(0o640)).unwrap();
+            atomic_write_bytes(&new_file, b"second").unwrap();
+            let preserved = fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(preserved, 0o640, "existing permissions must be preserved");
+        }
+
+        // 2. write_new_file_exclusive creates once and fails on collision without overwriting.
+        let excl = root.join("cards/new.md");
+        write_new_file_exclusive(&excl, b"original").unwrap();
+        assert!(write_new_file_exclusive(&excl, b"overwrite").is_err());
+        assert_eq!(fs::read_to_string(&excl).unwrap(), "original");
+
+        // 3. collect_card_cone_paths with skip_dead_end_expansion excludes DeadEnd cited sources
+        //    and upstream deps while retaining the DeadEnd card and its own checks.
+        let ws_root = root.join("ws");
+        init_workspace(&ws_root, "cone-ws", "t1", VerificationMode::Hybrid).unwrap();
+        create_card(&ws_root, "t1", "live", "Live card", CardKind::Claim).unwrap();
+        let (dead_slug, dead_path) = create_dead_end_card(
+            &ws_root,
+            "t1",
+            DeadEndCardSpec {
+                title: "Dead branch",
+                approach: "Tried shortcut.",
+                obstruction: "Fails on n=3.",
+                deps: vec!["live".into()],
+                targets: vec!["live".into()],
+                explicit_slug: Some("dead-branch"),
+                ..DeadEndCardSpec::default()
+            },
+        )
+        .unwrap();
+        let raw_dead = fs::read_to_string(&dead_path).unwrap();
+        let (mut dead_fm, dead_body) = split_frontmatter(&raw_dead).unwrap();
+        dead_fm.sources.push("paper#ex1".into());
+        atomic_write_bytes(
+            &dead_path,
+            serialize_toml_frontmatter(&dead_fm, &dead_body)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let ws = Workspace::load(&ws_root).unwrap();
+        let cone = collect_card_cone_paths(
+            &ws,
+            [crate::merkle::CardKey::new("t1", &dead_slug)],
+            ConePathOptions {
+                include_evidence: true,
+                include_transcripts: true,
+                skip_dead_end_expansion: true,
+                only_existing_deps: true,
+                ..ConePathOptions::default()
+            },
+        );
+        assert!(cone.paths.contains("threads/t1/cards/dead-branch.md"));
+        assert!(!cone.paths.contains("threads/t1/cards/live.md"));
+        assert!(!cone.paths.contains("library/excerpts/paper/ex1.md"));
     }
 }

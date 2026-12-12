@@ -4,9 +4,11 @@ mod cook;
 mod digest;
 mod drivers;
 mod export;
+mod frontier;
 mod git;
 mod graph;
 mod harness;
+mod katex_lint;
 mod lean;
 mod ledger;
 mod library;
@@ -41,12 +43,12 @@ use crate::drivers::{
 };
 use crate::harness::{EditHookEvent, evaluate_hook, write_harness_files};
 use crate::library::{
-    EditSourceOpts, ManualSourceOpts, PdfAddOptions, add_arxiv_source, add_doi_source,
-    add_grouped_reference_excerpt, add_local_pdf_with_options, add_reference_source,
-    add_url_pdf_with_options, attach_local_pdf, attach_transcript, backfill_excerpt_receipts,
-    check_human_excerpt_verify_gate, check_human_only_gate, collect_pdf_files,
-    create_excerpt_with_meta, edit_library_source, hydrate_arxiv_source,
-    hydrate_local_pdfs_from_paths, hydrate_url_pdf, import_bibtex_str, load_library,
+    CreateExcerptOpts, EditSourceOpts, ManualSourceOpts, PdfAddOptions, add_arxiv_source,
+    add_doi_source, add_grouped_reference_excerpt, add_local_pdf_with_options,
+    add_reference_source, add_url_pdf_with_options, attach_local_pdf, attach_transcript,
+    backfill_excerpt_receipts, check_human_excerpt_verify_gate, check_human_only_gate,
+    collect_pdf_files, create_excerpt_with_meta, edit_library_source,
+    hydrate_local_pdfs_from_paths, hydrate_remote_sources, import_bibtex_str, load_library,
     normalize_arxiv_id, normalize_doi, parse_grouped_ref_target, render_pdf_pages,
     search_library_detailed, set_excerpt_status, set_excerpt_suspect_with_reason,
     verify_all_source_excerpts,
@@ -62,16 +64,16 @@ use crate::merkle::{
 use crate::model::*;
 use crate::prechecks::run_referee_prechecks;
 use crate::referee::{
-    FidelityExecOptions, FidelityExecResult, FidelityTarget, PromptRole, RefereeExecOptions,
-    RefereeExecResult, RefereePrep, compose_fidelity_prompt, compose_prompt, execute_fidelity_pass,
-    execute_prepared_referee_pass, parse_referee_output_detailed, prepare_fidelity_pass,
-    prepare_referee_pass, record_manual_referee_pass_with_subchecks,
+    FidelityExecOptions, FidelityExecResult, FidelityTarget, ManualRefereeSubchecks, PromptRole,
+    RefereeExecOptions, RefereeExecResult, RefereePrep, compose_fidelity_prompt, compose_prompt,
+    execute_fidelity_pass, execute_prepared_referee_pass, parse_referee_output_detailed,
+    prepare_fidelity_pass, prepare_referee_pass, record_manual_referee_pass_with_subchecks,
 };
 use crate::runners::{compile_pdf, execute_bound_check, run_bound_check};
 use crate::web::views::AccessMode;
 use crate::workspace::{
-    InitOptions, Workspace, add_convention, add_route, add_shared_convention,
-    create_card_from_excerpt_with_rewire, create_card_from_title, create_dead_end_card,
+    DeadEndCardSpec, FromExcerptOptions, InitOptions, Workspace, add_convention, add_route,
+    add_shared_convention, create_card_from_excerpt, create_card_from_title, create_dead_end_card,
     create_thread, detect_default_drivers, find_executable, init_workspace_with_options,
     is_valid_slug, lock_card_statement, migrate_routes, parse_claim_file, render_thread_context,
     set_card_kind, set_claim_lifecycle, set_claim_priority, slugify, unique_slug_in,
@@ -1231,13 +1233,16 @@ async fn main() -> Result<()> {
                 create_dead_end_card(
                     &root,
                     &thread,
-                    &title,
-                    approach.as_deref().unwrap_or(""),
-                    obstruction.as_deref().unwrap_or(""),
-                    revisit_when.as_deref(),
-                    deps,
-                    targets,
-                    slug.as_deref(),
+                    DeadEndCardSpec {
+                        title: &title,
+                        approach: approach.as_deref().unwrap_or(""),
+                        obstruction: obstruction.as_deref().unwrap_or(""),
+                        revisit_when: revisit_when.as_deref(),
+                        deps,
+                        targets,
+                        explicit_slug: slug.as_deref(),
+                        notes: None,
+                    },
                 )?
             } else {
                 if !targets.is_empty()
@@ -1889,9 +1894,11 @@ async fn main() -> Result<()> {
                     v,
                     reviewer,
                     parsed_notes,
-                    proof_audit,
-                    check_audit,
-                    excerpt_coverage,
+                    ManualRefereeSubchecks {
+                        proof_audit,
+                        check_audit,
+                        excerpt_coverage,
+                    },
                 )?;
                 let pass_note = if rec.pass_count > 1 {
                     format!(
@@ -2421,15 +2428,17 @@ async fn main() -> Result<()> {
                 rewire,
             } => {
                 let root = resolve_root(cli.root)?;
-                let out = create_card_from_excerpt_with_rewire(
+                let out = create_card_from_excerpt(
                     &root,
                     &thread,
                     &excerpt,
-                    slug.as_deref(),
-                    title.as_deref(),
-                    lock,
-                    force,
-                    rewire,
+                    FromExcerptOptions {
+                        explicit_slug: slug.as_deref(),
+                        explicit_title: title.as_deref(),
+                        lock,
+                        force,
+                        rewire,
+                    },
                 )?;
                 for w in &out.warnings {
                     eprintln!("[warn] {w}");
@@ -3346,13 +3355,15 @@ async fn main() -> Result<()> {
                     &root,
                     &source,
                     &title,
-                    pages.as_deref(),
-                    page,
-                    locator.as_deref(),
-                    st,
-                    content_body.as_deref(),
-                    &context,
-                    &conventions,
+                    CreateExcerptOpts {
+                        pages: pages.as_deref(),
+                        page_start: page,
+                        locator: locator.as_deref(),
+                        initial_status: st,
+                        body: content_body.as_deref(),
+                        context: &context,
+                        conventions: &conventions,
+                    },
                 )?;
                 println!("Created excerpt `{source}#{slug}` at {}", path.display());
             }
@@ -3525,59 +3536,16 @@ async fn main() -> Result<()> {
                         fetched += 1;
                     }
                 }
-                let lib = load_library(&root);
-                let mut failed = 0usize;
-                for (slug, src) in &lib.index.sources {
-                    let missing_pdf = src.expects_pdf_blob()
-                        && crate::library::resolve_local_pdf_blob(&root, slug, src).is_err();
-                    let missing_tex = src
-                        .tex_dir
-                        .as_ref()
-                        .is_some_and(|d| !root.join("library").join(d).is_dir());
-                    if !missing_pdf && !missing_tex {
-                        continue;
-                    }
-                    if let Some(ref aid) = src.arxiv_id {
-                        match hydrate_arxiv_source(&root, slug, src).await {
-                            Ok(()) => {
-                                println!("Fetched `{slug}` (arXiv:{aid})");
-                                fetched += 1;
-                            }
-                            Err(e) => {
-                                eprintln!("[warn] could not fetch `{slug}` (arXiv:{aid}): {e}");
-                                failed += 1;
-                            }
-                        }
-                    } else if let Some(url) = src.downloadable_pdf_url() {
-                        match hydrate_url_pdf(&root, slug, src).await {
-                            Ok(warn) => {
-                                println!("Fetched `{slug}` ({url})");
-                                if let Some(w) = warn {
-                                    eprintln!("[warn] {w}");
-                                }
-                                fetched += 1;
-                            }
-                            Err(e) => {
-                                eprintln!("[warn] could not fetch `{slug}` ({url}): {e}");
-                                failed += 1;
-                            }
-                        }
-                    }
+                let rep = hydrate_remote_sources(&root).await;
+                for (slug, origin) in &rep.hydrated {
+                    println!("Fetched `{slug}` ({origin})");
+                    fetched += 1;
                 }
-                let lib_after = load_library(&root);
-                let mut still_missing: Vec<(String, String, Option<String>)> = Vec::new();
-                for (slug, src) in &lib_after.index.sources {
-                    let missing_pdf = src.expects_pdf_blob()
-                        && crate::library::resolve_local_pdf_blob(&root, slug, src).is_err();
-                    if missing_pdf && src.arxiv_id.is_none() && src.downloadable_pdf_url().is_none()
-                    {
-                        still_missing.push((
-                            slug.clone(),
-                            src.citation.clone(),
-                            src.sha256.clone(),
-                        ));
-                    }
+                for w in &rep.warnings {
+                    eprintln!("[warn] {w}");
                 }
+                let failed = rep.failed_count;
+                let still_missing = rep.missing_local_pdfs;
                 if !still_missing.is_empty() {
                     println!("\nMissing local-only PDF(s) (not downloadable automatically):");
                     for (slug, cit, sha) in &still_missing {

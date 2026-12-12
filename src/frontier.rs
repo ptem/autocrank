@@ -1,0 +1,932 @@
+use crate::library::parse_source_ref;
+use crate::merkle::{CardKey, WorkspaceEvaluation, parse_card_ref};
+use crate::model::*;
+use crate::workspace::Workspace;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+// ---------- Deterministic Bottom-Up Frontier Queue (`autocrank next`) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontierReason {
+    /// Failed check, falsified verdict, cycle, missing upstream dep, or broken statement lock.
+    Broken,
+    /// Unblocked active claim with an open blind-referee GAP.
+    RefereeGap,
+    /// Unblocked active claim staled by an edit or upstream change.
+    Stale,
+    /// Unblocked active claim with passing checks awaiting a blind referee pass.
+    NeedsReferee,
+    /// Unblocked active claim with no checks or referee pass yet.
+    Untested,
+}
+
+impl FrontierReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            FrontierReason::Broken => "broken",
+            FrontierReason::RefereeGap => "referee_gap",
+            FrontierReason::Stale => "stale",
+            FrontierReason::NeedsReferee => "needs_referee",
+            FrontierReason::Untested => "untested",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrontierItem {
+    pub thread: String,
+    pub card: String,
+    pub title: String,
+    pub kind: CardKind,
+    /// Effective steering priority (`high` inherits upward from active downstream dependents;
+    /// `low` stays direct so a `normal` dependent does not erase explicit `low`).
+    #[serde(default)]
+    pub priority: crate::model::CardPriority,
+    pub reason: FrontierReason,
+    pub state: EpistemicState,
+    pub label: String,
+    pub short_hash: String,
+    /// Number of unique active downstream cards that transitively depend on this card
+    /// (in-cone count when scoped by `--for <card>`, workspace-wide otherwise).
+    pub unblocks_count: usize,
+    pub detail: String,
+    pub suggested_action: String,
+}
+
+/// Collect the upstream dependency cone of `target` (inclusive of `target`), cycle-safe and
+/// cross-thread aware. Returns an empty cone when `target` itself is inactive or a `dead_end`,
+/// and stops traversal at inactive (`parked`/`superseded`/`abandoned`) or `dead_end` cards so
+/// broken active dependents are surfaced without surfacing parked or pruned subtrees.
+pub fn collect_upstream_cone(ws: &Workspace, target: &CardKey) -> BTreeSet<CardKey> {
+    let mut cone = BTreeSet::new();
+    let Some(target_doc) = ws.card(&target.thread, &target.card) else {
+        return cone;
+    };
+    if target_doc.frontmatter.lifecycle != Lifecycle::Active
+        || target_doc.frontmatter.kind == CardKind::DeadEnd
+    {
+        return cone;
+    }
+    let mut q = VecDeque::new();
+    if cone.insert(target.clone()) {
+        q.push_back(target.clone());
+    }
+    while let Some(cur) = q.pop_front() {
+        let Some(doc) = ws.card(&cur.thread, &cur.card) else {
+            continue;
+        };
+        if cur != *target
+            && (doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind == CardKind::DeadEnd)
+        {
+            continue;
+        }
+        for raw_dep in &doc.frontmatter.deps {
+            let (dt, dc) = parse_card_ref(&cur.thread, raw_dep);
+            let dk = CardKey::new(dt, dc);
+            if cone.insert(dk.clone()) {
+                q.push_back(dk);
+            }
+        }
+    }
+    cone
+}
+
+/// Count `(direct_citers, total_affected_cards)` across direct citers and their transitive
+/// downstream `deps` cone for a Library source `source_id`, plus whether any affected card
+/// currently holds check, referee, or human sign-off receipts that would stale on a `citation`
+/// change. Includes inactive (`parked`/`superseded`/`abandoned`) citers because `compute_hash`
+/// still hashes upstream `deps` regardless of lifecycle.
+pub fn source_citation_blast_radius(ws: &Workspace, source_id: &str) -> (usize, usize, bool) {
+    let mut rev_all: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
+    let mut direct: BTreeSet<CardKey> = BTreeSet::new();
+    for (t_slug, td) in &ws.threads {
+        for (c_id, doc) in &td.claims {
+            if doc.frontmatter.kind == CardKind::DeadEnd {
+                continue;
+            }
+            let me = CardKey::new(t_slug, c_id);
+            for raw_dep in &doc.frontmatter.deps {
+                let (dt, dc) = parse_card_ref(t_slug, raw_dep);
+                rev_all
+                    .entry(CardKey::new(dt, dc))
+                    .or_default()
+                    .push(me.clone());
+            }
+            let cites = doc.frontmatter.sources.iter().any(|raw| {
+                let (sid, _) = parse_source_ref(raw);
+                sid == source_id
+            });
+            if cites {
+                direct.insert(me);
+            }
+        }
+    }
+    let mut all = direct.clone();
+    all.extend(collect_downstream_cards(&rev_all, direct.iter().cloned()));
+    let has_receipts = all.iter().any(|k| {
+        ws.threads
+            .get(&k.thread)
+            .and_then(|td| td.evidence.get(&k.card))
+            .is_some_and(|ev| {
+                !ev.checks.is_empty() || ev.referee.is_some() || ev.human_signoff.is_some()
+            })
+    });
+    (direct.len(), all.len(), has_receipts)
+}
+
+/// Build workspace-wide reverse dependency adjacency map (`upstream -> [active non-dead-end downstream cards]`).
+pub fn build_reverse_adjacency(ws: &Workspace) -> BTreeMap<CardKey, Vec<CardKey>> {
+    let mut rev_adj: BTreeMap<CardKey, Vec<CardKey>> = BTreeMap::new();
+    for (t_slug, td) in &ws.threads {
+        for (c_id, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind == CardKind::DeadEnd
+            {
+                continue;
+            }
+            let me = CardKey::new(t_slug, c_id);
+            for raw_dep in &doc.frontmatter.deps {
+                let (dt, dc) = parse_card_ref(t_slug, raw_dep);
+                rev_adj
+                    .entry(CardKey::new(dt, dc))
+                    .or_default()
+                    .push(me.clone());
+            }
+        }
+    }
+    rev_adj
+}
+
+/// Collect every unique active downstream card transitively reachable from `seeds` via `rev_adj`
+/// (excluding the seeds themselves unless reachable via a cycle).
+pub fn collect_downstream_cards(
+    rev_adj: &BTreeMap<CardKey, Vec<CardKey>>,
+    seeds: impl IntoIterator<Item = CardKey>,
+) -> BTreeSet<CardKey> {
+    let mut seen = BTreeSet::new();
+    let mut q = VecDeque::new();
+    for start in seeds {
+        if let Some(nbrs) = rev_adj.get(&start) {
+            for n in nbrs {
+                if seen.insert(n.clone()) {
+                    q.push_back(n.clone());
+                }
+            }
+        }
+    }
+    while let Some(cur) = q.pop_front() {
+        if let Some(nbrs) = rev_adj.get(&cur) {
+            for n in nbrs {
+                if seen.insert(n.clone()) {
+                    q.push_back(n.clone());
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Compute the deterministic bottom-up actionable frontier across the workspace (or a single thread).
+/// Priority: Broken > Unblocked RefereeGap > Unblocked Stale > Unblocked NeedsReferee > Unblocked Untested.
+/// Ties break by effective priority (`High` inherits upward from active dependents; `Low` stays direct),
+/// then transitive downstream `unblocks_count` descending, then `(thread, card)` ascending.
+pub fn compute_next_frontier(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread_filter: Option<&str>,
+) -> Vec<FrontierItem> {
+    compute_next_frontier_for(ws, eval, thread_filter, None)
+}
+
+/// Compute effective priority (`High` inherits upward from active `Claim` dependents; `Low` stays
+/// direct) for a single card given a prebuilt reverse adjacency map and optional cone filter.
+fn effective_priority_with_rev(
+    ws: &Workspace,
+    rev_adj: &BTreeMap<CardKey, Vec<CardKey>>,
+    cone: Option<&BTreeSet<CardKey>>,
+    key: &CardKey,
+    own: crate::model::CardPriority,
+) -> crate::model::CardPriority {
+    if own == crate::model::CardPriority::High {
+        return crate::model::CardPriority::High;
+    }
+    let ds = collect_downstream_cards(rev_adj, [key.clone()]);
+    let inherited_high = ds.iter().any(|dk| {
+        if let Some(c) = cone
+            && !c.contains(dk)
+        {
+            return false;
+        }
+        ws.card(&dk.thread, &dk.card).is_some_and(|d| {
+            d.frontmatter.lifecycle == Lifecycle::Active
+                && d.frontmatter.kind == CardKind::Claim
+                && d.frontmatter.priority == crate::model::CardPriority::High
+        })
+    });
+    if inherited_high {
+        crate::model::CardPriority::High
+    } else {
+        own
+    }
+}
+
+/// Workspace-wide effective priority map for every active non-`DeadEnd` card (`High` inherits
+/// upward across threads from active downstream `Claim` dependents; `Low` stays direct).
+pub fn compute_effective_priorities(
+    ws: &Workspace,
+    cone: Option<&BTreeSet<CardKey>>,
+) -> BTreeMap<CardKey, crate::model::CardPriority> {
+    let rev_adj = build_reverse_adjacency(ws);
+    let mut out = BTreeMap::new();
+    for (t_slug, td) in &ws.threads {
+        for (c_id, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind == CardKind::DeadEnd
+            {
+                continue;
+            }
+            let key = CardKey::new(t_slug, c_id);
+            let eff =
+                effective_priority_with_rev(ws, &rev_adj, cone, &key, doc.frontmatter.priority);
+            out.insert(key, eff);
+        }
+    }
+    out
+}
+
+/// Helper: is an upstream card (and its own ancestors) ready so downstream claims are unblocked?
+fn is_upstream_tree_ready(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    key: &CardKey,
+    memo: &mut BTreeMap<CardKey, bool>,
+    visiting: &mut BTreeSet<CardKey>,
+) -> bool {
+    if let Some(&res) = memo.get(key) {
+        return res;
+    }
+    if !visiting.insert(key.clone()) {
+        return false;
+    }
+    let Some(td) = ws.threads.get(&key.thread) else {
+        visiting.remove(key);
+        return false;
+    };
+    let Some(doc) = td.claims.get(&key.card) else {
+        visiting.remove(key);
+        return false;
+    };
+    if doc.frontmatter.lifecycle != Lifecycle::Active {
+        visiting.remove(key);
+        memo.insert(key.clone(), false);
+        return false;
+    }
+    let Some(st) = eval.card(&key.thread, &key.card) else {
+        visiting.remove(key);
+        return false;
+    };
+
+    let self_ok = matches!(
+        st.state,
+        EpistemicState::RefereedPass
+            | EpistemicState::FormalProved
+            | EpistemicState::HumanVerified
+            | EpistemicState::Definition
+            | EpistemicState::Example
+    ) && !st.statement_lock_broken
+        && !st.has_failed_check
+        && !st.has_blocking_taint();
+
+    let deps_ok = self_ok
+        && doc.frontmatter.deps.iter().all(|raw| {
+            let (dt, dc) = parse_card_ref(&key.thread, raw);
+            is_upstream_tree_ready(ws, eval, &CardKey::new(dt, dc), memo, visiting)
+        });
+
+    visiting.remove(key);
+    memo.insert(key.clone(), deps_ok);
+    deps_ok
+}
+
+/// Cone-aware variant of `compute_next_frontier`. When `target` is `Some`, restricts the frontier
+/// to `collect_upstream_cone(ws, target)` across threads (ignoring `thread_filter` so cross-thread
+/// upstream blockers are never hidden) and ranks ties by in-cone downstream count.
+pub fn compute_next_frontier_for(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread_filter: Option<&str>,
+    target: Option<&CardKey>,
+) -> Vec<FrontierItem> {
+    // 1. Build reverse adjacency across the whole workspace for downstream counts and High inheritance.
+    let rev_adj = build_reverse_adjacency(ws);
+    let cone: Option<BTreeSet<CardKey>> = target.map(|t| collect_upstream_cone(ws, t));
+    let count_downstream = |start: &CardKey| -> usize {
+        let ds = collect_downstream_cards(&rev_adj, [start.clone()]);
+        match cone {
+            Some(ref c) => ds.iter().filter(|k| c.contains(*k)).count(),
+            None => ds.len(),
+        }
+    };
+    let effective_priority =
+        |key: &CardKey, own: crate::model::CardPriority| -> crate::model::CardPriority {
+            effective_priority_with_rev(ws, &rev_adj, cone.as_ref(), key, own)
+        };
+
+    let mut ready_memo = BTreeMap::new();
+    let mut items = Vec::new();
+
+    for (t_slug, td) in &ws.threads {
+        if cone.is_none()
+            && let Some(tf) = thread_filter
+            && t_slug != tf
+        {
+            continue;
+        }
+        for (c_id, doc) in &td.claims {
+            if doc.frontmatter.lifecycle != Lifecycle::Active
+                || doc.frontmatter.kind == CardKind::DeadEnd
+            {
+                continue;
+            }
+            let key = CardKey::new(t_slug, c_id);
+            if let Some(ref c) = cone
+                && !c.contains(&key)
+            {
+                continue;
+            }
+            let Some(st) = eval.card(t_slug, c_id) else {
+                continue;
+            };
+            let eff_prio = effective_priority(&key, doc.frontmatter.priority);
+            let make_item =
+                |reason: FrontierReason, detail: String, suggested_action: String| FrontierItem {
+                    thread: t_slug.clone(),
+                    card: c_id.clone(),
+                    title: doc.frontmatter.title.clone(),
+                    kind: doc.frontmatter.kind,
+                    priority: eff_prio,
+                    reason,
+                    state: st.state,
+                    label: st.label.clone(),
+                    short_hash: st.short_hash.clone(),
+                    unblocks_count: count_downstream(&key),
+                    detail,
+                    suggested_action,
+                };
+
+            // Check broken conditions first (apply to ALL CardKinds including Definition & Example)
+            let missing_dep = doc.frontmatter.deps.iter().find_map(|raw| {
+                let (dt, dc) = parse_card_ref(t_slug, raw);
+                let exists = ws
+                    .threads
+                    .get(dt)
+                    .is_some_and(|t| t.claims.contains_key(dc));
+                if exists {
+                    None
+                } else {
+                    Some(CardKey::new(dt, dc).display_for(t_slug))
+                }
+            });
+            let dead_dep = doc.frontmatter.deps.iter().find_map(|raw| {
+                let (dt, dc) = parse_card_ref(t_slug, raw);
+                let is_dead = ws
+                    .card(dt, dc)
+                    .is_some_and(|d| d.frontmatter.kind == CardKind::DeadEnd);
+                if is_dead {
+                    Some(CardKey::new(dt, dc).display_for(t_slug))
+                } else {
+                    None
+                }
+            });
+            let inactive_dep = doc.frontmatter.deps.iter().find_map(|raw| {
+                let (dt, dc) = parse_card_ref(t_slug, raw);
+                ws.card(dt, dc).and_then(|d| {
+                    (d.frontmatter.kind != CardKind::DeadEnd
+                        && d.frontmatter.lifecycle != Lifecycle::Active)
+                        .then(|| {
+                            (
+                                CardKey::new(dt, dc).display_for(t_slug),
+                                d.frontmatter.lifecycle,
+                            )
+                        })
+                })
+            });
+
+            if st.statement_lock_broken {
+                items.push(make_item(
+                    FrontierReason::Broken,
+                    "statement edited while locked".into(),
+                    format!(
+                        "revert statement edit or run `autocrank lock-statement {t_slug} {c_id} --unlock`"
+                    ),
+                ));
+                continue;
+            }
+            if st.state == EpistemicState::Cycle {
+                items.push(make_item(
+                    FrontierReason::Broken,
+                    "circular dependency in `deps`".into(),
+                    "break the cycle in card frontmatter `deps`".into(),
+                ));
+                continue;
+            }
+            if st.state == EpistemicState::Falsified || st.has_failed_check {
+                items.push(make_item(
+                    FrontierReason::Broken,
+                    "failed check or falsified referee verdict".into(),
+                    format!(
+                        "inspect failure (`autocrank context {t_slug} {c_id}`) and fix or park"
+                    ),
+                ));
+                continue;
+            }
+            if let Some(mdep) = missing_dep {
+                items.push(make_item(
+                    FrontierReason::Broken,
+                    format!("missing upstream dependency `{mdep}`"),
+                    format!("create `{mdep}` or fix `deps` on `{t_slug}/{c_id}`"),
+                ));
+                continue;
+            }
+            if let Some(ddep) = dead_dep {
+                items.push(make_item(
+                    FrontierReason::Broken,
+                    format!("depends on DEAD card `{ddep}`"),
+                    format!("replace or remove `{ddep}` from `deps` on `{t_slug}/{c_id}`"),
+                ));
+                continue;
+            }
+            if let Some((idep, ilc)) = inactive_dep {
+                items.push(make_item(
+                    FrontierReason::Broken,
+                    format!("depends on {ilc} card `{idep}`"),
+                    format!("re-activate `{idep}` or unlink it from `deps` on `{t_slug}/{c_id}`"),
+                ));
+                continue;
+            }
+            // Check direct broken references or corrupt evidence on ALL CardKinds (including DEF/EX)
+            // so a broken Definition or Example never deadlocks downstream claims out of `next`.
+            if let Some(direct_broken) = st.taint_entries.iter().find(|t| {
+                t.is_direct_broken_ref()
+                    || (t.direct
+                        && t.category == TaintCategory::Structural
+                        && t.kind == TaintKind::CorruptEvidence)
+            }) {
+                items.push(make_item(
+                    FrontierReason::Broken,
+                    direct_broken.message.clone(),
+                    format!("resolve `{}` on `{t_slug}/{c_id}`", direct_broken.message),
+                ));
+                continue;
+            }
+
+            // Definitions and Examples do not require proof or referee work once structurally healthy.
+            if doc.frontmatter.kind != CardKind::Claim {
+                continue;
+            }
+
+            // Active suspect SRC excerpt pauses this claim and its downstream cone from Frontier/Swarm
+            // until a human resolves or clears `suspect` in Sign-off.
+            if st.has_suspect_taint() {
+                continue;
+            }
+
+            // Already passed/verified claims need agent work ONLY if they carry a direct agent-actionable
+            // structural taint (never `AbstainSignoffNoteRequired`, which belongs in human Sign-off).
+            if matches!(
+                st.state,
+                EpistemicState::RefereedPass
+                    | EpistemicState::FormalProved
+                    | EpistemicState::HumanVerified
+            ) {
+                if let Some(direct_struct) = st.taint_entries.iter().find(|t| {
+                    t.category == TaintCategory::Structural
+                        && t.direct
+                        && t.kind != TaintKind::AbstainSignoffNoteRequired
+                }) {
+                    let reason = match direct_struct.kind {
+                        TaintKind::BrokenProofFile
+                        | TaintKind::BrokenReference
+                        | TaintKind::DeadDep
+                        | TaintKind::CorruptEvidence
+                        | TaintKind::DuplicateCheckId => FrontierReason::Broken,
+                        TaintKind::OpenRefereeGap => FrontierReason::RefereeGap,
+                        _ => FrontierReason::Stale,
+                    };
+                    items.push(make_item(
+                        reason,
+                        direct_struct.message.clone(),
+                        format!(
+                            "resolve `{}` on `{t_slug}/{c_id}` and re-verify",
+                            direct_struct.message
+                        ),
+                    ));
+                } else if st.check_modified_since_referee && !st.has_direct_abstain_note_taint() {
+                    items.push(make_item(
+                        FrontierReason::Stale,
+                        "bound check script modified since last referee pass".into(),
+                        format!("re-run checks and blind referee on `{t_slug}/{c_id}`"),
+                    ));
+                }
+                continue;
+            }
+
+            // Bottom-up rule: only include open claims whose upstream dependencies are ALL ready.
+            let unblocked = doc.frontmatter.deps.iter().all(|raw| {
+                let (dt, dc) = parse_card_ref(t_slug, raw);
+                let mut visiting = BTreeSet::new();
+                is_upstream_tree_ready(
+                    ws,
+                    eval,
+                    &CardKey::new(dt, dc),
+                    &mut ready_memo,
+                    &mut visiting,
+                )
+            });
+            if !unblocked {
+                continue;
+            }
+
+            let (reason, detail, suggested_action) = match st.state {
+                EpistemicState::RefereeGap => {
+                    let ref_rec = td.evidence.get(c_id).and_then(|e| e.referee.as_ref());
+                    let detail = match ref_rec {
+                        Some(r) if r.is_precheck() => r
+                            .lead_finding(110)
+                            .map(|l| format!("pre-check blocked: {l}"))
+                            .unwrap_or_else(|| "pre-check blocked".into()),
+                        Some(r) => r
+                            .lead_finding(110)
+                            .map(|l| format!("referee gap: {l}"))
+                            .unwrap_or_else(|| "open blind-referee gap".into()),
+                        None => "open blind-referee gap".into(),
+                    };
+                    (
+                        FrontierReason::RefereeGap,
+                        detail,
+                        format!(
+                            "expand proof, split helper lemma, or pin verified #excerpt in `{t_slug}/{c_id}`, then re-run checks & blind referee"
+                        ),
+                    )
+                }
+                EpistemicState::Stale => (
+                    FrontierReason::Stale,
+                    "evidence staled by edit or upstream change".into(),
+                    format!("re-run `autocrank run-check {t_slug} {c_id}` and blind referee"),
+                ),
+                EpistemicState::NeedsReferee => (
+                    FrontierReason::NeedsReferee,
+                    "checks passed; awaiting blind referee".into(),
+                    format!("run `autocrank prompt referee {t_slug} {c_id}` with a blind reviewer"),
+                ),
+                EpistemicState::Untested => (
+                    FrontierReason::Untested,
+                    "unblocked leaf with no checks or referee pass yet".into(),
+                    format!("add/run check (`autocrank run-check {t_slug} {c_id}`) and proof"),
+                ),
+                _ => continue,
+            };
+
+            items.push(make_item(reason, detail, suggested_action));
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.reason
+            .cmp(&b.reason)
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| b.unblocks_count.cmp(&a.unblocks_count))
+            .then_with(|| a.thread.cmp(&b.thread))
+            .then_with(|| a.card.cmp(&b.card))
+    });
+    items
+}
+
+/// Single eligibility predicate used identically by `SwarmManager::start_wave`,
+/// `/api/swarm/preflight`, Board modal checklists, and `BoardNodeMeta`.
+/// Returns `Ok(())` when `thread/card` is an active Claim card with direct work an automated
+/// cook + blind-referee pass can resolve (including non-frontier claims with open upstream deps).
+pub fn check_card_cookable(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread: &str,
+    card: &str,
+) -> Result<(), String> {
+    let doc = ws
+        .card(thread, card)
+        .ok_or_else(|| format!("Card `{thread}/{card}` not found"))?;
+    let st = eval
+        .card(thread, card)
+        .ok_or_else(|| format!("Card `{thread}/{card}` not found in evaluation"))?;
+    if doc.frontmatter.lifecycle != Lifecycle::Active {
+        return Err(format!(
+            "Card `{thread}/{card}` is inactive ({:?}); only active Claim cards can be cooked",
+            doc.frontmatter.lifecycle
+        ));
+    }
+    if doc.frontmatter.kind != CardKind::Claim {
+        return Err(format!(
+            "Card `{thread}/{card}` is a {} card; only Claim cards can be cooked",
+            doc.frontmatter.kind
+        ));
+    }
+    if ws
+        .threads
+        .get(thread)
+        .is_some_and(|td| td.invalid_evidence.contains_key(card))
+    {
+        return Err(format!(
+            "Card `{thread}/{card}` has a corrupt `.evidence/` receipt; repair or inspect it before cooking"
+        ));
+    }
+    if st.statement_lock_broken {
+        return Err(format!(
+            "Card `{thread}/{card}` has a broken statement lock; revert or unlock before cooking"
+        ));
+    }
+    if st.state == EpistemicState::Cycle {
+        return Err(format!(
+            "Card `{thread}/{card}` is in a dependency cycle; break the cycle in `deps` first"
+        ));
+    }
+    if let Some(mdep) = doc.frontmatter.deps.iter().find_map(|raw| {
+        let (dt, dc) = parse_card_ref(thread, raw);
+        ws.card(dt, dc)
+            .is_none()
+            .then(|| CardKey::new(dt, dc).display_for(thread))
+    }) {
+        return Err(format!(
+            "Card `{thread}/{card}` has missing upstream dependency `{mdep}`"
+        ));
+    }
+    if let Some(ddep) = doc.frontmatter.deps.iter().find_map(|raw| {
+        let (dt, dc) = parse_card_ref(thread, raw);
+        ws.card(dt, dc)
+            .is_some_and(|d| d.frontmatter.kind == CardKind::DeadEnd)
+            .then(|| CardKey::new(dt, dc).display_for(thread))
+    }) {
+        return Err(format!(
+            "Card `{thread}/{card}` depends on DEAD card `{ddep}`; unlink or revive it before cooking"
+        ));
+    }
+    if st.has_direct_broken_ref() {
+        return Err(format!(
+            "Card `{thread}/{card}` has a broken proof_file, convention, source, or check reference; resolve it before cooking"
+        ));
+    }
+    if st.has_suspect_taint() {
+        return Err(format!(
+            "Card `{thread}/{card}` is paused on a suspect source excerpt; resolve in Sign-off first"
+        ));
+    }
+    if st.state == EpistemicState::RefereeAbstain || st.has_direct_abstain_note_taint() {
+        return Err(format!(
+            "Card `{thread}/{card}` is paused on RefereeAbstain; resolve in human review first"
+        ));
+    }
+    if !st.needs_direct_cook_work() {
+        return Err(format!(
+            "Card `{thread}/{card}` is already refereed ({})",
+            st.label
+        ));
+    }
+    Ok(())
+}
+
+/// Workspace-wide, card-only transitive ancestor map derived directly from raw `doc.frontmatter.deps`
+/// across ALL cards regardless of `lifecycle` (matching `compute_hash` so an inactive intermediate
+/// card cannot bypass same-wave ancestor/descendant rejection).
+/// Keys and values are canonical `"thread/card"` strings.
+pub fn compute_card_ancestors(ws: &Workspace) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (t_slug, td) in &ws.threads {
+        for c_id in td.claims.keys() {
+            let start = CardKey::new(t_slug, c_id);
+            let mut visited: BTreeSet<CardKey> = BTreeSet::new();
+            let mut stack: Vec<CardKey> = vec![start.clone()];
+            visited.insert(start.clone());
+            let mut ancs: BTreeSet<String> = BTreeSet::new();
+            while let Some(cur) = stack.pop() {
+                let Some(doc) = ws.card(&cur.thread, &cur.card) else {
+                    continue;
+                };
+                for raw in &doc.frontmatter.deps {
+                    let (dt, dc) = parse_card_ref(&cur.thread, raw);
+                    let dk = CardKey::new(dt, dc);
+                    if ws.card(dt, dc).is_some() && visited.insert(dk.clone()) {
+                        ancs.insert(dk.to_string());
+                        stack.push(dk);
+                    }
+                }
+            }
+            out.insert(start.to_string(), ancs.into_iter().collect());
+        }
+    }
+    out
+}
+
+fn is_card_directly_unsettled(st: &DerivedClaimState) -> bool {
+    !matches!(
+        st.state,
+        EpistemicState::RefereedPass
+            | EpistemicState::FormalProved
+            | EpistemicState::HumanVerified
+            | EpistemicState::Definition
+            | EpistemicState::Example
+    ) || st.statement_lock_broken
+        || st.has_failed_check
+        || st.taint_entries.iter().any(|t| {
+            t.direct
+                && matches!(
+                    t.category,
+                    TaintCategory::Structural | TaintCategory::SuspectSource
+                )
+        })
+}
+
+/// Compute the sorted display names of unsettled upstream ancestor cards (relative to `thread`)
+/// that keep `thread/card` from turning clean green even if its own checks and blind referee pass.
+pub fn compute_open_upstream_deps(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread: &str,
+    card: &str,
+) -> Vec<String> {
+    let start = CardKey::new(thread, card);
+    let mut visited: BTreeSet<CardKey> = BTreeSet::new();
+    visited.insert(start.clone());
+    let mut stack: Vec<CardKey> = vec![start];
+    let mut blockers: BTreeSet<String> = BTreeSet::new();
+
+    while let Some(cur) = stack.pop() {
+        let Some(doc) = ws.card(&cur.thread, &cur.card) else {
+            continue;
+        };
+        for raw in &doc.frontmatter.deps {
+            let (dt, dc) = parse_card_ref(&cur.thread, raw);
+            let dk = CardKey::new(dt, dc);
+            if !visited.insert(dk.clone()) {
+                continue;
+            }
+            match eval.card(dt, dc) {
+                Some(up_st) => {
+                    let is_inactive = ws
+                        .card(dt, dc)
+                        .is_some_and(|d| d.frontmatter.lifecycle != Lifecycle::Active);
+                    if is_inactive || is_card_directly_unsettled(up_st) {
+                        blockers.insert(dk.display_for(thread));
+                    }
+                    stack.push(dk);
+                }
+                None => {
+                    blockers.insert(dk.display_for(thread));
+                }
+            }
+        }
+    }
+
+    if blockers.is_empty()
+        && let Some(st) = eval.card(thread, card)
+        && st.has_upstream_structural_taint()
+        && let Some(doc) = ws.card(thread, card)
+    {
+        for raw in &doc.frontmatter.deps {
+            let (dt, dc) = parse_card_ref(thread, raw);
+            blockers.insert(CardKey::new(dt, dc).display_for(thread));
+        }
+    }
+
+    blockers.into_iter().collect()
+}
+
+/// Root card awaiting human sign-off (direct draft/OCR/tampered excerpts, scanned PDF source,
+/// or a cited `SRC` excerpt flagged `suspect`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignoffItem {
+    pub thread: String,
+    pub card: String,
+    pub title: String,
+    pub kind: CardKind,
+    pub is_suspect: bool,
+    #[serde(default)]
+    pub is_abstained: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstain_reason: Option<String>,
+    pub suspect_excerpts: Vec<(String, String)>,
+    pub direct_excerpts: Vec<(String, String)>,
+    pub direct_count: usize,
+    /// Number of unique active downstream cards transitively tainted by this root card.
+    pub blast_radius: usize,
+}
+
+/// Compute the deterministic human sign-off queue: root active cards introducing direct
+/// `HumanSignoff` or `SuspectSource` taints, sorted by `is_suspect` first then transitive
+/// `blast_radius` descending.
+pub fn compute_signoff_queue(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread_filter: Option<&str>,
+) -> Vec<SignoffItem> {
+    compute_signoff_queue_for(ws, eval, thread_filter, None)
+}
+
+/// Cone-aware variant of `compute_signoff_queue` (used by `autocrank next --for <card>`).
+pub fn compute_signoff_queue_for(
+    ws: &Workspace,
+    eval: &WorkspaceEvaluation,
+    thread_filter: Option<&str>,
+    target: Option<&CardKey>,
+) -> Vec<SignoffItem> {
+    let rev_adj = build_reverse_adjacency(ws);
+    let cone: Option<BTreeSet<CardKey>> = target.map(|t| collect_upstream_cone(ws, t));
+    let count_downstream = |start: &CardKey| -> usize {
+        let ds = collect_downstream_cards(&rev_adj, [start.clone()]);
+        match cone {
+            Some(ref c) => ds.iter().filter(|k| c.contains(*k)).count(),
+            None => ds.len(),
+        }
+    };
+
+    let mut items = Vec::new();
+    for (t_slug, td) in &ws.threads {
+        if cone.is_none()
+            && let Some(tf) = thread_filter
+            && t_slug != tf
+        {
+            continue;
+        }
+        for (c_id, doc) in &td.claims {
+            if !doc.is_active_work_card() {
+                continue;
+            }
+            let key = CardKey::new(t_slug, c_id);
+            if let Some(ref c) = cone
+                && !c.contains(&key)
+            {
+                continue;
+            }
+            let Some(st) = eval.card(t_slug, c_id) else {
+                continue;
+            };
+            let mut suspect_excerpts: Vec<(String, String)> = st
+                .taint_entries
+                .iter()
+                .filter(|t| t.category == TaintCategory::SuspectSource && t.direct)
+                .filter_map(|t| t.excerpt_ref.clone())
+                .collect();
+            suspect_excerpts.sort();
+            suspect_excerpts.dedup();
+            let mut direct_excerpts: Vec<(String, String)> = st
+                .taint_entries
+                .iter()
+                .filter(|t| t.category == TaintCategory::HumanSignoff && t.direct)
+                .filter_map(|t| t.excerpt_ref.clone())
+                .collect();
+            direct_excerpts.sort();
+            direct_excerpts.dedup();
+            let direct_count = st.direct_human_signoff_count();
+            let is_suspect = !suspect_excerpts.is_empty();
+            let is_abstained =
+                st.state == EpistemicState::RefereeAbstain || st.has_direct_abstain_note_taint();
+            let abstain_reason = if is_abstained {
+                td.evidence
+                    .get(c_id)
+                    .and_then(|e| e.referee.as_ref())
+                    .and_then(|r| r.lead_finding(160))
+            } else {
+                None
+            };
+            if !is_suspect && !is_abstained && direct_count == 0 {
+                continue;
+            }
+            let key = CardKey::new(t_slug, c_id);
+            items.push(SignoffItem {
+                thread: t_slug.clone(),
+                card: c_id.clone(),
+                title: doc.frontmatter.title.clone(),
+                kind: doc.frontmatter.kind,
+                is_suspect,
+                is_abstained,
+                abstain_reason,
+                suspect_excerpts,
+                direct_excerpts,
+                direct_count,
+                blast_radius: count_downstream(&key),
+            });
+        }
+    }
+
+    items.sort_by(|a, b| {
+        (b.is_suspect || b.is_abstained)
+            .cmp(&(a.is_suspect || a.is_abstained))
+            .then_with(|| b.is_suspect.cmp(&a.is_suspect))
+            .then_with(|| b.blast_radius.cmp(&a.blast_radius))
+            .then_with(|| b.direct_count.cmp(&a.direct_count))
+            .then_with(|| a.thread.cmp(&b.thread))
+            .then_with(|| a.card.cmp(&b.card))
+    });
+    items
+}

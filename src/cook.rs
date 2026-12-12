@@ -4646,9 +4646,11 @@ mod tests {
             RefereeVerdict::Gap,
             "seed-ref".into(),
             "Gaps: Strengthen chk1.".into(),
-            Some(SubcheckStatus::Pass),
-            Some(SubcheckStatus::Fail),
-            Some(SubcheckStatus::Na),
+            crate::referee::ManualRefereeSubchecks {
+                proof_audit: Some(SubcheckStatus::Pass),
+                check_audit: Some(SubcheckStatus::Fail),
+                excerpt_coverage: Some(SubcheckStatus::Na),
+            },
         )
         .unwrap();
 

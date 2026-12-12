@@ -469,27 +469,7 @@ pub fn compose_manuscript_prompt(rel_path: &str, body: &str) -> String {
 }
 
 fn is_none_like(s: &str) -> bool {
-    let mut cur = s.trim();
-    if let Some(rest) = cur
-        .strip_prefix("- ")
-        .or_else(|| cur.strip_prefix("* "))
-        .or_else(|| cur.strip_prefix("• "))
-    {
-        cur = rest.trim();
-    } else {
-        cur = cur.trim_start_matches(['-', '•']).trim();
-    }
-    let t = cur
-        .trim_matches(|c: char| {
-            matches!(c, '*' | '_' | '`' | '(' | ')' | '[' | ']' | '.' | ',' | ';')
-        })
-        .trim()
-        .to_ascii_lowercase();
-    t.is_empty()
-        || matches!(
-            t.as_str(),
-            "none" | "n/a" | "na" | "nil" | "no" | "none found" | "none detected" | "0"
-        )
+    crate::model::is_none_like(s)
 }
 
 fn extract_verdict_block(raw: &str) -> &str {
@@ -1116,30 +1096,28 @@ For every finite group $G$ we obtain a 100% rigorous bound on the spectral gap a
             crate::model::VerificationMode::Informal,
         )
         .unwrap();
-        crate::workspace::create_dead_end_card_with_notes(
+        crate::workspace::create_dead_end_card(
             root,
             "t1",
-            "Gap Attempt",
-            "Tried gap.",
-            "Failed.",
-            None,
-            Vec::new(),
-            Vec::new(),
-            Some("gap"),
-            None,
+            crate::workspace::DeadEndCardSpec {
+                title: "Gap Attempt",
+                approach: "Tried gap.",
+                obstruction: "Failed.",
+                explicit_slug: Some("gap"),
+                ..Default::default()
+            },
         )
         .unwrap();
-        crate::workspace::create_dead_end_card_with_notes(
+        crate::workspace::create_dead_end_card(
             root,
             "t1",
-            "Bound Attempt",
-            "Tried bound.",
-            "Failed.",
-            None,
-            Vec::new(),
-            Vec::new(),
-            Some("bound"),
-            None,
+            crate::workspace::DeadEndCardSpec {
+                title: "Bound Attempt",
+                approach: "Tried bound.",
+                obstruction: "Failed.",
+                explicit_slug: Some("bound"),
+                ..Default::default()
+            },
         )
         .unwrap();
         let ws = Workspace::load(root).unwrap();

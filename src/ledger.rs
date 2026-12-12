@@ -127,10 +127,8 @@ pub fn write_run_ledger_entry(ws_root: &Path, entry: &RunLedgerEntry) -> Result<
     let ts = entry.recorded_at.format("%Y%m%dT%H%M%SZ");
     let fname = format!("{ts}-{}.json", entry.run_id);
     let dest = dir.join(&fname);
-    let tmp = dir.join(format!(".{fname}.tmp"));
     let body = serde_json::to_string_pretty(entry)?;
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, &dest)?;
+    crate::workspace::atomic_write_bytes(&dest, body.as_bytes())?;
     Ok(dest)
 }
 

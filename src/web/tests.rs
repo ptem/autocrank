@@ -805,13 +805,15 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
     crate::workspace::create_dead_end_card(
         dir.path(),
         "t1",
-        "Dead Approach",
-        "Attempted direct bound.",
-        "Fails on boundary case.",
-        Some("If stronger bound holds"),
-        vec![],
-        vec!["c1".into()],
-        Some("dead-approach"),
+        crate::workspace::DeadEndCardSpec {
+            title: "Dead Approach",
+            approach: "Attempted direct bound.",
+            obstruction: "Fails on boundary case.",
+            revisit_when: Some("If stronger bound holds"),
+            targets: vec!["c1".into()],
+            explicit_slug: Some("dead-approach"),
+            ..Default::default()
+        },
     )
     .unwrap();
 
@@ -999,13 +1001,14 @@ async fn readonly_mode_strips_post_forms_and_rejects_every_mutating_route() {
     crate::workspace::create_dead_end_card(
         dir.path(),
         "t1",
-        "Dead Approach",
-        "Attempted direct bound.",
-        "Fails on boundary case.",
-        None,
-        vec![],
-        vec!["c1".into()],
-        Some("dead-approach"),
+        crate::workspace::DeadEndCardSpec {
+            title: "Dead Approach",
+            approach: "Attempted direct bound.",
+            obstruction: "Fails on boundary case.",
+            targets: vec!["c1".into()],
+            explicit_slug: Some("dead-approach"),
+            ..Default::default()
+        },
     )
     .unwrap();
     let pdf_src = dir.path().join("book.pdf");
@@ -2649,13 +2652,14 @@ async fn wikilinks_render_across_workbench_notes_routes_and_live_preview() {
     crate::workspace::create_dead_end_card(
         root,
         "t1",
-        "Direct route dead end",
-        "Reduce via [[base-lem]].",
-        "Obstruction references [[base-lem]].",
-        None,
-        vec![],
-        vec!["main-thm".into()],
-        Some("dead-direct-route"),
+        crate::workspace::DeadEndCardSpec {
+            title: "Direct route dead end",
+            approach: "Reduce via [[base-lem]].",
+            obstruction: "Obstruction references [[base-lem]].",
+            targets: vec!["main-thm".into()],
+            explicit_slug: Some("dead-direct-route"),
+            ..Default::default()
+        },
     )
     .unwrap();
 
@@ -5423,10 +5427,10 @@ async fn card_set_kind_and_audited_excerpt_web_and_export() {
         root,
         "t1",
         &ex_ref,
-        Some("audit-thm-1"),
-        None,
-        false,
-        false,
+        crate::workspace::FromExcerptOptions {
+            explicit_slug: Some("audit-thm-1"),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(created.slug, "audit-thm-1");
@@ -5522,8 +5526,16 @@ async fn fidelity_prompt_readonly_guards_workbench_ui_and_static_export() {
     )
     .unwrap();
     let ex_ref = format!("{sid}#{ex_slug}");
-    crate::workspace::create_card_from_excerpt(root, "t1", &ex_ref, Some("c1"), None, false, false)
-        .unwrap();
+    crate::workspace::create_card_from_excerpt(
+        root,
+        "t1",
+        &ex_ref,
+        crate::workspace::FromExcerptOptions {
+            explicit_slug: Some("c1"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
 
     // Persist a FidelityCheck entry so Workbench renders its persisted summary across reloads
     let ws0 = Workspace::load(root).unwrap();
@@ -6365,13 +6377,16 @@ async fn dead_end_cards_morphing_migration_merkle_referee_board_and_stats() {
     crate::workspace::create_dead_end_card(
         root,
         "t1",
-        "Branching Naive Bound",
-        "Branch off base-lem directly.",
-        "Counterexample at n=2.",
-        Some("Only for abelian case"),
-        vec!["base-lem".into()],
-        vec!["main-thm".into()],
-        Some("dead-branch"),
+        crate::workspace::DeadEndCardSpec {
+            title: "Branching Naive Bound",
+            approach: "Branch off base-lem directly.",
+            obstruction: "Counterexample at n=2.",
+            revisit_when: Some("Only for abelian case"),
+            deps: vec!["base-lem".into()],
+            targets: vec!["main-thm".into()],
+            explicit_slug: Some("dead-branch"),
+            ..Default::default()
+        },
     )
     .unwrap();
     // Bind falsification check on dead-branch and run it (non-zero exit = cx witness!)
@@ -6392,13 +6407,13 @@ async fn dead_end_cards_morphing_migration_merkle_referee_board_and_stats() {
     crate::workspace::create_dead_end_card(
         root,
         "t1",
-        "Thread-Wide Dead Idea",
-        "Try global Fourier inversion.",
-        "Non-abelian characters do not commute.",
-        None,
-        vec![],
-        vec![],
-        Some("dead-global"),
+        crate::workspace::DeadEndCardSpec {
+            title: "Thread-Wide Dead Idea",
+            approach: "Try global Fourier inversion.",
+            obstruction: "Non-abelian characters do not commute.",
+            explicit_slug: Some("dead-global"),
+            ..Default::default()
+        },
     )
     .unwrap();
 
@@ -8536,13 +8551,12 @@ async fn workflow_polish_rewire_suspect_reason_live_tree_notes_bibtex_and_board_
         root,
         "serre1979",
         "Ramification Bound",
-        None,
-        None,
-        Some("Ch. IV"),
-        ExcerptStatus::Verified,
-        Some("For all $i \\ge 0$, $G_i$ is normal in $G_0$."),
-        &[],
-        &[],
+        crate::library::CreateExcerptOpts {
+            locator: Some("Ch. IV"),
+            initial_status: ExcerptStatus::Verified,
+            body: Some("For all $i \\ge 0$, $G_i$ is normal in $G_0$."),
+            ..Default::default()
+        },
     )
     .unwrap();
 
@@ -10945,13 +10959,13 @@ async fn hostile_fixture_html_escaping_json_ids_and_iframes_hold() {
             root,
             sid,
             "Lemma 1",
-            Some("1"),
-            Some(1),
-            None,
-            ExcerptStatus::Draft,
-            Some("Statement."),
-            &[],
-            &["lap".to_string()],
+            crate::library::CreateExcerptOpts {
+                pages: Some("1"),
+                page_start: Some(1),
+                body: Some("Statement."),
+                conventions: &["lap".to_string()],
+                ..Default::default()
+            },
         )
         .unwrap();
     }
