@@ -1713,13 +1713,19 @@ pub fn render_claim_panes(
             for entry in prior_failures.iter().take(MAX_WB_CHECK_FAILURES) {
                 let stmt_lbl = match entry.statement_hash.as_deref() {
                     Some(s) if s == st.statement_hash => "current stmt".to_string(),
-                    Some(s) => format!("prior stmt {}", &s[..7.min(s.len())]),
+                    Some(s) => {
+                        let short: String = s.chars().take(7).collect();
+                        format!("prior stmt {short}")
+                    }
                     None => "stmt unknown".to_string(),
                 };
                 let git_lbl = entry
                     .git_sha
                     .as_deref()
-                    .map(|g| format!(" &middot; git {}", escape_html(&g[..7.min(g.len())])))
+                    .map(|g| {
+                        let short: String = g.chars().take(7).collect();
+                        format!(" &middot; git {}", escape_html(&short))
+                    })
                     .unwrap_or_default();
                 let ax_html = entry
                     .lean_axioms
@@ -1833,9 +1839,10 @@ pub fn render_claim_panes(
         }
     } else if let Some(r) = ev.and_then(|e| e.referee.as_ref()) {
         if st.referee_stale {
+            let short_ref_hash: String = r.claim_hash.chars().take(7).collect();
             ref_html.push_str(&format!(
                 r#"<div class="rr-blocker-line">Outdated: bound to <code>{}</code>, current hash is <code>{}</code>.</div>"#,
-                escape_html(&r.claim_hash[..7.min(r.claim_hash.len())]),
+                escape_html(&short_ref_hash),
                 escape_html(&st.short_hash)
             ));
         }

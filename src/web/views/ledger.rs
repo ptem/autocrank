@@ -800,8 +800,12 @@ pub fn render_ledger_page(
   function parseHashKey() {{
     var h = (location.hash || "").replace(/^#/, "");
     if (!h) return null;
-    if (h.indexOf("shared-conv-") === 0) return decodeURIComponent(h.slice(12));
-    if (h.indexOf("conv-") === 0) return decodeURIComponent(h.slice(5));
+    try {{
+      if (h.indexOf("shared-conv-") === 0) return decodeURIComponent(h.slice(12));
+      if (h.indexOf("conv-") === 0) return decodeURIComponent(h.slice(5));
+    }} catch (_) {{
+      return null;
+    }}
     return null;
   }}
 

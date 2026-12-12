@@ -261,7 +261,7 @@ fn render_diff_pane_lines(
 pub fn render_sync_page(
     ws_ctx: Option<(&Workspace, &ThreadData)>,
     project_name: &str,
-    default_theme: &str,
+    fallback_eff: &crate::settings::EffectiveSettings,
     status: &crate::sync::SyncStatus,
     conflict_views: &[SyncConflictView],
     broken_locks: &[String],
@@ -280,11 +280,6 @@ pub fn render_sync_page(
             r#"<input type="hidden" name="t" value="{}" />"#,
             escape_html(active_slug)
         )
-    };
-    let theme_attr = if default_theme.eq_ignore_ascii_case("balmer") {
-        "balmer"
-    } else {
-        "default"
     };
     let br_raw = status.branch.as_deref().unwrap_or("(detached)");
     let br = escape_html(br_raw);
@@ -1117,10 +1112,13 @@ git push -u origin main</pre>
     } else {
         ""
     };
-    let global_s = crate::settings::load_global_settings();
-    let eff_theme = crate::settings::normalize_theme(global_s.theme.as_deref())
-        .unwrap_or_else(|| theme_attr.to_string());
-    let eff_scheme = global_s.color_scheme.unwrap_or_default().as_str();
+    let eff_theme = escape_html(&fallback_eff.theme);
+    let eff_scheme = fallback_eff.color_scheme.as_str();
+    let custom_theme_style = if fallback_eff.theme == "custom" {
+        fallback_eff.custom_theme.to_inline_css()
+    } else {
+        String::new()
+    };
     let wordmark_svg = inline_wordmark_svg();
 
     format!(
@@ -1132,6 +1130,7 @@ git push -u origin main</pre>
   <title>Sync — {proj} — autocrank</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/assets/app.css" />
+  {custom_theme_style}
 </head>
 <body>
   <div class="app-frame">

@@ -1419,6 +1419,101 @@ def main() -> int:
                 elif not suite8_errs:
                     print(f"[PASS] static-export-ledger               -> {export_res['entries']} entries, 0 root-absolute links, 0 duplicate IDs in By paper mode")
 
+            # 9. Narrow 760x900 responsive stacking, right-rail clamp, and keyboard :focus-visible outline
+            navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/mixing-time-corollary")
+            rr_res = eval_js(
+                cdp,
+                """(() => {
+                      const stack = document.querySelector('.rr-pinned-stack');
+                      if (stack) {
+                        for (let i = 0; i < 6; i++) {
+                          const d = document.createElement('div');
+                          d.className = 'rr-block';
+                          d.style.minHeight = '90px';
+                          d.textContent = 'Synthetic pinned alert #' + i;
+                          stack.appendChild(d);
+                        }
+                      }
+                      const body = document.querySelector('.rr-body');
+                      return { rrBodyH: body ? Math.round(body.getBoundingClientRect().height) : 0 };
+                    })()""",
+            ) or {}
+            navigate_and_wait(cdp, f"{base_url}/settings?t=spectral-gap&section=local")
+            eval_js(
+                cdp,
+                """(() => {
+                      const firstRadio = document.querySelector('.settings-radio-opt input[type="radio"]');
+                      if (firstRadio) firstRadio.focus();
+                    })()""",
+                return_by_value=False,
+            )
+            # Dispatch a real Tab key event so Chromium enters keyboard focus-visible modality.
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9})
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9})
+            focus_res = eval_js(
+                cdp,
+                """(() => {
+                      const ae = document.activeElement;
+                      const target = (ae && ae.matches('.settings-radio-opt input[type="radio"]')) ? ae.nextElementSibling : ae;
+                      const cs = target ? getComputedStyle(target) : null;
+                      return {
+                        tag: ae ? ae.tagName : '',
+                        outlineStyle: cs ? cs.outlineStyle : 'none',
+                        outlineWidth: cs ? parseFloat(cs.outlineWidth || '0') : 0,
+                      };
+                    })()""",
+            ) or {}
+            cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 760, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+            )
+            navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/c/quasirandom-multiplicity")
+            narrow_lean = eval_js(
+                cdp,
+                """(() => {
+                      document.querySelector('.lean-inspect-btn')?.click();
+                      const prev = document.querySelector('.ws-preview-col')?.getBoundingClientRect();
+                      const lean = document.querySelector('.ws-lean-col')?.getBoundingClientRect();
+                      return {
+                        prevBottom: prev ? Math.round(prev.bottom) : 0,
+                        prevW: prev ? Math.round(prev.width) : 0,
+                        leanTop: lean ? Math.round(lean.top) : 0,
+                        leanW: lean ? Math.round(lean.width) : 0,
+                      };
+                    })()""",
+            ) or {}
+            navigate_and_wait(cdp, f"{base_url}/t/spectral-gap/graph")
+            narrow_board = eval_js(
+                cdp,
+                """(() => {
+                      const vp = document.querySelector('.cb-viewport')?.getBoundingClientRect();
+                      return { vpH: vp ? Math.round(vp.height) : 0 };
+                    })()""",
+            ) or {}
+            cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 1728, "height": 1080, "deviceScaleFactor": 1, "mobile": False},
+            )
+            suite9_errs = check_interactive_errors("narrow-responsive-and-a11y")
+            if (
+                rr_res.get("rrBodyH", 0) < 160
+                or focus_res.get("outlineStyle") == "none"
+                or focus_res.get("outlineWidth", 0) < 1.0
+                or narrow_lean.get("leanW", 0) < 500
+                or narrow_lean.get("leanTop", 0) < narrow_lean.get("prevBottom", 1) - 2
+                or narrow_board.get("vpH", 0) < 360
+            ):
+                failures.append(
+                    f"narrow-responsive-and-a11y: rr={rr_res!r} focus={focus_res!r} lean={narrow_lean!r} board={narrow_board!r}"
+                )
+                print(
+                    f"[FAIL] narrow-responsive-and-a11y         -> rr={rr_res!r} focus={focus_res!r} lean={narrow_lean!r} board={narrow_board!r}"
+                )
+            elif not suite9_errs:
+                print(
+                    f"[PASS] narrow-responsive-and-a11y         -> rr-body={rr_res['rrBodyH']}px, focus outline={focus_res['outlineWidth']}px, 760px lean stacked ({narrow_lean['prevBottom']}->{narrow_lean['leanTop']}), board vp={narrow_board['vpH']}px"
+                )
+
         cdp.close()
         elapsed = time.monotonic() - t_start
         print(f"\nCaptured {len(captured)} screenshot(s) in {out_dir} ({elapsed:.1f}s)")

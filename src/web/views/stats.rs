@@ -7,6 +7,7 @@ use crate::ledger::{
 };
 use crate::markdown::escape_html;
 use crate::merkle::WorkspaceEvaluation;
+use crate::web::state::{escape_json_for_script, json_for_script};
 use crate::workspace::{ThreadData, Workspace};
 use chrono::Utc;
 use std::collections::BTreeMap;
@@ -55,10 +56,6 @@ fn render_outcome_dots(outcomes: &BTreeMap<String, usize>) -> String {
         ));
     }
     parts.join(" ")
-}
-
-fn safe_script_json(raw: &str) -> String {
-    raw.replace("</", "<\\/")
 }
 
 #[expect(
@@ -520,8 +517,8 @@ pub fn render_stats_page(
     };
     let share_json =
         serde_json::to_string_pretty(&share_snapshot).unwrap_or_else(|_| "{}".to_string());
-    let md_script_payload = safe_script_json(&serde_json::to_string(&share_md).unwrap_or_default());
-    let json_script_payload = safe_script_json(&share_json);
+    let md_script_payload = json_for_script(&share_md);
+    let json_script_payload = escape_json_for_script(&share_json);
 
     let scope_param = if scope_thread_only { "thread" } else { "all" };
     let detail_param = if detailed_view { "full" } else { "summary" };
@@ -842,10 +839,10 @@ pub fn render_stats_page(
 
     let (audit_bar_html, audit_scripts_html) = if let Some(rep) = audit_report {
         let audit_md = render_audit_markdown(rep);
-        let audit_md_payload =
-            safe_script_json(&serde_json::to_string(&audit_md).unwrap_or_else(|_| "\"\"".into()));
-        let audit_json_payload =
-            safe_script_json(&serde_json::to_string_pretty(rep).unwrap_or_else(|_| "{}".into()));
+        let audit_md_payload = json_for_script(&audit_md);
+        let audit_json_payload = escape_json_for_script(
+            &serde_json::to_string_pretty(rep).unwrap_or_else(|_| "{}".into()),
+        );
         let blocker_ct = rep.integrity_errors.len() + rep.open_blockers.len();
         let status_tone = if blocker_ct > 0 { "warning" } else { "success" };
         let blocker_lbl = if blocker_ct == 1 {

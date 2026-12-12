@@ -112,6 +112,26 @@ pub struct SaveLocalSettingsForm {
     #[serde(default)]
     pub custom_brand: String,
     #[serde(default)]
+    pub custom_dark_live: String,
+    #[serde(default)]
+    pub custom_dark_success: String,
+    #[serde(default)]
+    pub custom_dark_warning: String,
+    #[serde(default)]
+    pub custom_dark_error: String,
+    #[serde(default)]
+    pub custom_dark_brand: String,
+    #[serde(default)]
+    pub custom_light_live: String,
+    #[serde(default)]
+    pub custom_light_success: String,
+    #[serde(default)]
+    pub custom_light_warning: String,
+    #[serde(default)]
+    pub custom_light_error: String,
+    #[serde(default)]
+    pub custom_light_brand: String,
+    #[serde(default)]
     pub color_scheme: String,
     #[serde(default)]
     pub editor_default: String,
@@ -192,38 +212,77 @@ pub async fn save_local_settings_handler(
                 .map(Some)
                 .ok_or_else(|| format!("Invalid {label} hex color `{t}` (use #rrggbb)."))
         };
-        let custom_theme = if theme.as_deref() == Some("custom")
-            || !form.custom_live.trim().is_empty()
-            || !form.custom_success.trim().is_empty()
-            || !form.custom_warning.trim().is_empty()
-            || !form.custom_error.trim().is_empty()
-            || !form.custom_brand.trim().is_empty()
-        {
-            let parsed = (|| -> Result<CustomThemeColors, String> {
-                Ok(CustomThemeColors {
-                    live: parse_opt_hex("live/accent", &form.custom_live)?,
-                    success: parse_opt_hex("clean/verified", &form.custom_success)?,
-                    warning: parse_opt_hex("attention/warning", &form.custom_warning)?,
-                    error: parse_opt_hex("error/suspect", &form.custom_error)?,
-                    brand: parse_opt_hex("brand mark", &form.custom_brand)?,
-                })
-            })();
-            match parsed {
-                Ok(c) if c.is_empty() => None,
-                Ok(c) => Some(c),
-                Err(msg) => {
-                    return Redirect::to(&settings_redirect(
-                        Some(&form.thread),
-                        "local",
-                        Some(scope.as_str()),
-                        None,
-                        Some(&msg),
-                    ))
-                    .into_response();
-                }
+        fn pick_dark<'a>(primary: &'a str, legacy: &'a str) -> &'a str {
+            if !primary.trim().is_empty() {
+                primary
+            } else {
+                legacy
             }
-        } else {
-            None
+        }
+        let parse_palette = |prefix: &str,
+                             live: &str,
+                             success: &str,
+                             warning: &str,
+                             error: &str,
+                             brand: &str|
+         -> Result<Option<CustomThemeColors>, String> {
+            let has_any = theme.as_deref() == Some("custom")
+                || !live.trim().is_empty()
+                || !success.trim().is_empty()
+                || !warning.trim().is_empty()
+                || !error.trim().is_empty()
+                || !brand.trim().is_empty();
+            if !has_any {
+                return Ok(None);
+            }
+            let c = CustomThemeColors {
+                live: parse_opt_hex(&format!("{prefix} live/accent"), live)?,
+                success: parse_opt_hex(&format!("{prefix} clean/verified"), success)?,
+                warning: parse_opt_hex(&format!("{prefix} attention/warning"), warning)?,
+                error: parse_opt_hex(&format!("{prefix} error/suspect"), error)?,
+                brand: parse_opt_hex(&format!("{prefix} brand mark"), brand)?,
+            };
+            Ok((!c.is_empty()).then_some(c))
+        };
+        let custom_theme_dark = match parse_palette(
+            "dark",
+            pick_dark(&form.custom_dark_live, &form.custom_live),
+            pick_dark(&form.custom_dark_success, &form.custom_success),
+            pick_dark(&form.custom_dark_warning, &form.custom_warning),
+            pick_dark(&form.custom_dark_error, &form.custom_error),
+            pick_dark(&form.custom_dark_brand, &form.custom_brand),
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                return Redirect::to(&settings_redirect(
+                    Some(&form.thread),
+                    "local",
+                    Some(scope.as_str()),
+                    None,
+                    Some(&msg),
+                ))
+                .into_response();
+            }
+        };
+        let custom_theme_light = match parse_palette(
+            "light",
+            &form.custom_light_live,
+            &form.custom_light_success,
+            &form.custom_light_warning,
+            &form.custom_light_error,
+            &form.custom_light_brand,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                return Redirect::to(&settings_redirect(
+                    Some(&form.thread),
+                    "local",
+                    Some(scope.as_str()),
+                    None,
+                    Some(&msg),
+                ))
+                .into_response();
+            }
         };
         let color_scheme = match form.color_scheme.trim() {
             "" | "inherit" => None,
@@ -268,7 +327,9 @@ pub async fn save_local_settings_handler(
             default_dev_effort,
             default_referee_effort,
             theme,
-            custom_theme,
+            custom_theme: None,
+            custom_theme_light,
+            custom_theme_dark,
             color_scheme,
             editor_default,
             preview_width,

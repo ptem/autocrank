@@ -2001,6 +2001,7 @@ pub fn render_graph_page(
     let swarm_drawer_html = if live_ctx.is_some() {
         r#"<div id="cb-swarm-drawer" class="cb-swarm-drawer" role="tabpanel" aria-label="Cook logs" hidden>
   <div id="cb-swarm-log-pane" class="cb-swarm-log-pane">
+    <div id="cb-swarm-drawer-err" class="cb-swarm-drawer-err small t-err" role="alert" hidden></div>
     <div id="cb-swarm-review" class="cb-swarm-review" hidden>
       <div class="cb-swarm-review-row">
         <div class="cb-swarm-review-summary">
@@ -3934,26 +3935,39 @@ pub fn render_graph_page(
     syncDeadSkirtDimming();
   }}
 
+  var signoffSeq = 0;
+  var signoffAbort = null;
   function openSignoffModal(url, heading) {{
     if (!signoffModal || !modalBody) return;
+    var seq = ++signoffSeq;
+    if (signoffAbort) {{ try {{ signoffAbort.abort(); }} catch (_) {{}} signoffAbort = null; }}
+    var opts = {{ cache: "no-store" }};
+    if (typeof AbortController === "function") {{
+      signoffAbort = new AbortController();
+      opts.signal = signoffAbort.signal;
+    }}
     if (modalTitle) modalTitle.textContent = heading || "Human sign-off";
     modalBody.innerHTML = '<div class="cb-modal-empty small muted">Loading sign-off items…</div>';
     if (typeof signoffModal.showModal === "function") signoffModal.showModal();
-    fetch(url, {{ cache: "no-store" }})
+    fetch(url, opts)
       .then(function (r) {{
         if (!r.ok) throw new Error("HTTP " + r.status);
         return r.text();
       }})
       .then(function (html) {{
+        if (seq !== signoffSeq || !signoffModal.open) return;
         modalBody.innerHTML = html;
         if (typeof renderAutocrankMath === "function") renderAutocrankMath(modalBody);
       }})
       .catch(function () {{
+        if (seq !== signoffSeq || !signoffModal.open) return;
         modalBody.innerHTML = '<div class="cb-modal-empty small muted">Failed to load sign-off items.</div>';
       }});
   }}
 
   function closeSignoffModal() {{
+    signoffSeq++;
+    if (signoffAbort) {{ try {{ signoffAbort.abort(); }} catch (_) {{}} signoffAbort = null; }}
     if (signoffModal && signoffModal.open) signoffModal.close();
   }}
 
@@ -3963,6 +3977,8 @@ pub fn render_graph_page(
       if (ev.target === signoffModal) closeSignoffModal();
     }});
     signoffModal.addEventListener("close", function () {{
+      signoffSeq++;
+      if (signoffAbort) {{ try {{ signoffAbort.abort(); }} catch (_) {{}} signoffAbort = null; }}
       flushPendingBoardReload();
     }});
     if (modalBody) {{
@@ -4369,6 +4385,9 @@ pub fn render_graph_page(
     }} else if (ev.key === "Escape") {{
       if (closeDeadPopovers()) {{
         return;
+      }} else if (typeof swarmLogsOpen !== "undefined" && swarmLogsOpen) {{
+        setSwarmLogsOpen(false);
+        renderSwarmState(swarmRun);
       }} else if (pinnedId) {{
         pinnedId = null;
         hoveredId = null;
@@ -4376,9 +4395,6 @@ pub fn render_graph_page(
         renderHighlight();
       }} else if (previewOpen) {{
         setPreviewOpen(false);
-      }} else if (typeof swarmLogsOpen !== "undefined" && swarmLogsOpen) {{
-        setSwarmLogsOpen(false);
-        renderSwarmState(swarmRun);
       }}
     }} else if (ev.key === "0") {{ fitBoard(); }}
     else if (ev.key === "/") {{ if (findInput) {{ ev.preventDefault(); findInput.focus(); findInput.select(); }} }}
@@ -4473,6 +4489,7 @@ pub fn render_graph_page(
   var swarmPreflightData = null;
   var swarmPreflightLoading = false;
   var swarmDrawer = document.getElementById("cb-swarm-drawer");
+  var swarmDrawerErr = document.getElementById("cb-swarm-drawer-err");
   var swarmChips = document.getElementById("cb-swarm-chips");
   var swarmLogPane = document.getElementById("cb-swarm-log-pane");
   var swarmLogCard = document.getElementById("cb-swarm-log-card");
@@ -4536,22 +4553,6 @@ pub fn render_graph_page(
     renderSwarmState(swarmRun);
   }};
 
-  var SWARM_PHASE_LBL = {{
-    queued: "Queued",
-    falsifying: "Falsifying",
-    developing: "Developing",
-    checking: "Checking",
-    refereeing: "Refereeing",
-    passed: "Passed",
-    review_required: "Review",
-    landed: "Landed",
-    gap: "Gap",
-    abstained: "Abstained",
-    falsified: "Falsified",
-    conflict: "Conflict",
-    failed: "Failed",
-    cancelled: "Cancelled"
-  }};
   var SWARM_PHASE_CODE = {{
     queued: "QUEUE",
     falsifying: "FALS",
@@ -4644,7 +4645,10 @@ pub fn render_graph_page(
   function openSwarmLog(cardObj) {{
     if (!swarmRun || !cardObj || !swarmLogPane || !swarmLogPre) return;
     var same = swarmSelectedKey === cardObj.key && swarmLogsOpen && swarmEs;
-    if (swarmSelectedKey !== cardObj.key) swarmDiffOpen = false;
+    if (swarmSelectedKey !== cardObj.key) {{
+      swarmDiffOpen = false;
+      clearSwarmDrawerError();
+    }}
     swarmSelectedKey = cardObj.key;
     if (swarmLogCard) swarmLogCard.textContent = cardObj.title || cardObj.card || cardObj.key;
     if (swarmLogSummary) swarmLogSummary.textContent = formatSwarmBarSub(cardObj);
@@ -4666,10 +4670,7 @@ pub fn render_graph_page(
   function renderSwarmState(run) {{
     swarmRun = run;
     Object.keys(cardElByKey).forEach(function (ck) {{
-      var el = cardElByKey[ck];
-      el.classList.remove("is-swarm-active");
-      var pill = el.querySelector(".cb-swarm-pill");
-      if (pill) {{ pill.hidden = true; pill.textContent = ""; pill.className = "cb-swarm-pill"; }}
+      cardElByKey[ck].classList.remove("is-swarm-active");
     }});
 
     if (!swarmDrawer) return;
@@ -4699,16 +4700,9 @@ pub fn render_graph_page(
       if (c.key === swarmSelectedKey) selectedCardObj = c;
 
       var tone = swarmPhaseTone(c.phase);
-      var lbl = SWARM_PHASE_LBL[c.phase] || c.phase;
       var el = cardElByKey[c.key];
       if (el) {{
         el.classList.toggle("is-swarm-active", active);
-        var pill = el.querySelector(".cb-swarm-pill");
-        if (pill) {{
-          pill.hidden = false;
-          pill.className = "cb-swarm-pill tone-" + tone;
-          pill.textContent = active && c.step > 0 ? (lbl + " " + c.step + "/" + c.max_steps) : lbl;
-        }}
       }}
       if (swarmChips) {{
         var btn = document.createElement("button");
@@ -5198,17 +5192,21 @@ pub fn render_graph_page(
     }}
   }}
 
+  var preflightSeq = 0;
   function loadSwarmPreflight(forceRefresh) {{
+    var seq = ++preflightSeq;
     swarmPreflightLoading = true;
     evaluateSwarmPreflightUI();
     var url = "/api/swarm/preflight" + (forceRefresh ? "?refresh=1" : "");
     fetch(url, {{ headers: {{ "Accept": "application/json" }}, cache: "no-store" }})
       .then(function (r) {{ return r.ok ? r.json() : null; }})
       .then(function (data) {{
+        if (seq !== preflightSeq) return;
         swarmPreflightLoading = false;
         if (!data) {{
-          if (swarmPreflightStatus) swarmPreflightStatus.textContent = "Preflight check failed to load.";
-          if (swarmLaunchBtn) swarmLaunchBtn.disabled = false;
+          swarmPreflightData = null;
+          if (swarmPreflightStatus) swarmPreflightStatus.textContent = "Preflight check failed to load. Click Re-check to retry.";
+          if (swarmLaunchBtn) swarmLaunchBtn.disabled = true;
           return;
         }}
         swarmPreflightData = data;
@@ -5218,9 +5216,11 @@ pub fn render_graph_page(
         evaluateSwarmPreflightUI();
       }})
       .catch(function () {{
+        if (seq !== preflightSeq) return;
         swarmPreflightLoading = false;
-        if (swarmPreflightStatus) swarmPreflightStatus.textContent = "Preflight check failed to load.";
-        if (swarmLaunchBtn) swarmLaunchBtn.disabled = false;
+        swarmPreflightData = null;
+        if (swarmPreflightStatus) swarmPreflightStatus.textContent = "Preflight check failed to load. Click Re-check to retry.";
+        if (swarmLaunchBtn) swarmLaunchBtn.disabled = true;
       }});
   }}
 
@@ -5547,19 +5547,27 @@ pub fn render_graph_page(
       }}
     }});
   }}
+  function clearSwarmDrawerError() {{
+    if (swarmDrawerErr) {{
+      swarmDrawerErr.hidden = true;
+      swarmDrawerErr.textContent = "";
+    }}
+  }}
   function reportSwarmDrawerError(msg) {{
-    if (swarmFidelityOut) {{
-      swarmFidelityOut.hidden = false;
-      swarmFidelityOut.textContent = "Error: " + (msg || "Request failed.");
+    var text = "Error: " + (msg || "Request failed.");
+    if (swarmDrawerErr) {{
+      swarmDrawerErr.hidden = false;
+      swarmDrawerErr.textContent = text;
       return;
     }}
     var metaEl = document.getElementById("swarm-strip-meta");
-    if (metaEl) metaEl.textContent = "Error: " + (msg || "Request failed.");
+    if (metaEl) metaEl.textContent = text;
   }}
   function runSwarmLand() {{
     if (!swarmRun || !swarmSelectedKey) return;
     var cardObj = swarmRun.cards.find(function (c) {{ return c.key === swarmSelectedKey; }});
     if (!cardObj) return;
+    clearSwarmDrawerError();
     setSwarmLandBusy(true);
     var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/land/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
     fetch(url, {{ method: "POST", headers: {{ "X-Autocrank-Csrf": DATA.csrf }} }})
@@ -5567,6 +5575,7 @@ pub fn render_graph_page(
       .then(function (res) {{
         setSwarmLandBusy(false);
         if (res.ok) {{
+          clearSwarmDrawerError();
           renderSwarmState(res.body);
           saveRestoreState();
           if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
@@ -5589,6 +5598,7 @@ pub fn render_graph_page(
       var cardObj = swarmRun.cards.find(function (c) {{ return c.key === swarmSelectedKey; }});
       if (!cardObj) return;
       var clickedKey = cardObj.key;
+      clearSwarmDrawerError();
       swarmFidelityBtn.disabled = true;
       swarmFidelityBtn.textContent = "Checking…";
       var fidStreamTimer = null;
@@ -5613,6 +5623,7 @@ pub fn render_graph_page(
         .then(function (res) {{
           if (fidStreamTimer) {{ clearTimeout(fidStreamTimer); fidStreamTimer = null; }}
           if (res.ok && res.body) {{
+            clearSwarmDrawerError();
             renderSwarmState(res.body);
             if (swarmLogsOpen && !swarmEs && swarmSelectedKey === clickedKey) {{
               var updated = (res.body.cards || []).find(function (c) {{ return c.key === clickedKey; }});
@@ -5644,6 +5655,10 @@ pub fn render_graph_page(
     if (!swarmRun || !swarmSelectedKey) return;
     var cardObj = swarmRun.cards.find(function (c) {{ return c.key === swarmSelectedKey; }});
     if (!cardObj) return;
+    if (!window.confirm("Discard cooked branch for " + cardObj.key + "? Unlanded proof work on this branch will be deleted.")) {{
+      return;
+    }}
+    clearSwarmDrawerError();
     setSwarmDiscardBusy(true);
     var url = "/api/swarm/" + encodeURIComponent(swarmRun.id) + "/discard/" + encodeURIComponent(cardObj.thread) + "/" + encodeURIComponent(cardObj.card);
     fetch(url, {{ method: "POST", headers: {{ "X-Autocrank-Csrf": DATA.csrf }} }})
@@ -5651,6 +5666,7 @@ pub fn render_graph_page(
       .then(function (res) {{
         setSwarmDiscardBusy(false);
         if (res.ok && res.body) {{
+          clearSwarmDrawerError();
           renderSwarmState(res.body);
         }} else {{
           reportSwarmDrawerError((res.body && res.body.error) || ("Discard failed (HTTP " + res.status + ")."));

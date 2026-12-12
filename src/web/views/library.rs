@@ -1598,8 +1598,11 @@ pub fn render_library_page(
   }
   function setGroupOpen(sid, open, persist) {
     if (!tree) return;
-    var ch = tree.querySelector('[data-lib-children="' + sid + '"]');
-    var btn = tree.querySelector('[data-lib-toggle="' + sid + '"]');
+    var escSid = (window.CSS && typeof CSS.escape === "function")
+      ? CSS.escape(sid)
+      : String(sid).replace(/["\\]/g, "\\$&");
+    var ch = tree.querySelector('[data-lib-children="' + escSid + '"]');
+    var btn = tree.querySelector('[data-lib-toggle="' + escSid + '"]');
     if (ch) ch.classList.toggle("is-closed", !open);
     if (btn) {
       btn.classList.toggle("is-open", open);

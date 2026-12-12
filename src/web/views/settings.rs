@@ -313,83 +313,187 @@ pub fn render_settings_page(
                     cur_theme.as_deref() == Some("custom")
                 ),
             );
-            let active_custom = active_cfg.custom_theme.clone().unwrap_or_default();
-            let resolved_custom = active_custom
-                .merged_over(&inherited_for_repo.custom_theme.clone().into_colors())
-                .resolved();
+            let active_custom_dark = active_cfg.effective_custom_dark();
+            let active_custom_light = active_cfg.effective_custom_light();
+            let resolved_dark = active_custom_dark
+                .merged_over(&inherited_for_repo.custom_theme.dark.clone().into_colors())
+                .resolved_with_defaults(crate::settings::ResolvedCustomTheme::default_dark());
+            let resolved_light = active_custom_light
+                .merged_over(&inherited_for_repo.custom_theme.light.clone().into_colors())
+                .resolved_with_defaults(crate::settings::ResolvedCustomTheme::default_light());
             let custom_panel_style =
-                if cur_theme.as_deref() == Some("custom") || !active_custom.is_empty() {
+                if cur_theme.as_deref() == Some("custom") || active_cfg.has_any_custom_theme() {
                     ""
                 } else {
                     r#" style="display:none""#
                 };
-            let hex_row = |field: &str,
-                           label: &str,
-                           saved: Option<&str>,
-                           fallback: &str|
+            let mut initial_low_contrast = 0usize;
+            let mut hex_row = |palette_lbl: &str,
+                               bg_hex: &str,
+                               field: &str,
+                               label: &str,
+                               saved: Option<&str>,
+                               fallback: &str|
              -> String {
                 let val_txt = saved.unwrap_or("");
                 let picker_val = saved.unwrap_or(fallback);
+                let ratio = crate::settings::wcag_contrast_ratio(picker_val, bg_hex);
+                let (warn_hidden, warn_text, warn_title) = match ratio {
+                    Some(r) if r < crate::settings::WCAG_AA_TEXT_MIN_RATIO => {
+                        initial_low_contrast += 1;
+                        (
+                            "",
+                            format!("{r:.1}:1 low"),
+                            format!(
+                                "Contrast {r:.2}:1 against {palette_lbl} surface ({bg_hex}) is below WCAG AA 4.5:1"
+                            ),
+                        )
+                    }
+                    _ => (" hidden", String::new(), String::new()),
+                };
                 format!(
                     r#"<div class="settings-hex-item">
-  <span class="settings-hex-lbl">{label}</span>
+  <div class="settings-hex-lbl-row">
+    <span class="settings-hex-lbl">{label}</span>
+    <span class="settings-hex-warn" data-hex-warn="{field}" title="{wt}"{wh}>{wtxt}</span>
+  </div>
   <div class="settings-hex-pair">
-    <input type="color" class="settings-hex-swatch" value="{pv}" data-hex-swatch="{field}" aria-label="{label} color picker" />
-    <input type="text" name="{field}" value="{vt}" placeholder="{fb}" maxlength="7" class="settings-hex-input" data-hex-input="{field}" spellcheck="false" />
+    <input type="color" class="settings-hex-swatch" value="{pv}" data-hex-swatch="{field}" data-hex-bg="{bg_hex}" data-hex-palette="{palette_lbl}" aria-label="{palette_lbl} {label} color picker" />
+    <input type="text" name="{field}" value="{vt}" placeholder="{fb}" maxlength="7" class="settings-hex-input" data-hex-input="{field}" data-hex-bg="{bg_hex}" data-hex-palette="{palette_lbl}" aria-label="{palette_lbl} {label} hex value" spellcheck="false" />
   </div>
 </div>"#,
                     pv = escape_html(picker_val),
                     vt = escape_html(val_txt),
                     fb = escape_html(fallback),
+                    wh = warn_hidden,
+                    wtxt = escape_html(&warn_text),
+                    wt = escape_html(&warn_title),
                 )
+            };
+            let dark_rows = format!(
+                "{}{}{}{}{}",
+                hex_row(
+                    "dark",
+                    crate::settings::CUSTOM_THEME_DARK_REF_BG,
+                    "custom_dark_live",
+                    "Live / Accent",
+                    active_custom_dark.live.as_deref(),
+                    &resolved_dark.live
+                ),
+                hex_row(
+                    "dark",
+                    crate::settings::CUSTOM_THEME_DARK_REF_BG,
+                    "custom_dark_success",
+                    "Clean / Verified",
+                    active_custom_dark.success.as_deref(),
+                    &resolved_dark.success
+                ),
+                hex_row(
+                    "dark",
+                    crate::settings::CUSTOM_THEME_DARK_REF_BG,
+                    "custom_dark_warning",
+                    "Attention / Stale",
+                    active_custom_dark.warning.as_deref(),
+                    &resolved_dark.warning
+                ),
+                hex_row(
+                    "dark",
+                    crate::settings::CUSTOM_THEME_DARK_REF_BG,
+                    "custom_dark_error",
+                    "Error / Suspect",
+                    active_custom_dark.error.as_deref(),
+                    &resolved_dark.error
+                ),
+                hex_row(
+                    "dark",
+                    crate::settings::CUSTOM_THEME_DARK_REF_BG,
+                    "custom_dark_brand",
+                    "Brand mark",
+                    active_custom_dark.brand.as_deref(),
+                    &resolved_dark.brand
+                ),
+            );
+            let light_rows = format!(
+                "{}{}{}{}{}",
+                hex_row(
+                    "light",
+                    crate::settings::CUSTOM_THEME_LIGHT_REF_BG,
+                    "custom_light_live",
+                    "Live / Accent",
+                    active_custom_light.live.as_deref(),
+                    &resolved_light.live
+                ),
+                hex_row(
+                    "light",
+                    crate::settings::CUSTOM_THEME_LIGHT_REF_BG,
+                    "custom_light_success",
+                    "Clean / Verified",
+                    active_custom_light.success.as_deref(),
+                    &resolved_light.success
+                ),
+                hex_row(
+                    "light",
+                    crate::settings::CUSTOM_THEME_LIGHT_REF_BG,
+                    "custom_light_warning",
+                    "Attention / Stale",
+                    active_custom_light.warning.as_deref(),
+                    &resolved_light.warning
+                ),
+                hex_row(
+                    "light",
+                    crate::settings::CUSTOM_THEME_LIGHT_REF_BG,
+                    "custom_light_error",
+                    "Error / Suspect",
+                    active_custom_light.error.as_deref(),
+                    &resolved_light.error
+                ),
+                hex_row(
+                    "light",
+                    crate::settings::CUSTOM_THEME_LIGHT_REF_BG,
+                    "custom_light_brand",
+                    "Brand mark",
+                    active_custom_light.brand.as_deref(),
+                    &resolved_light.brand
+                ),
+            );
+            let (summary_hidden, summary_txt) = if initial_low_contrast > 0 {
+                (
+                    "",
+                    format!(
+                        "{initial_low_contrast} color(s) below 4.5:1 WCAG AA contrast (still savable, may be harder to read)."
+                    ),
+                )
+            } else {
+                (" hidden", String::new())
             };
             let custom_theme_panel = format!(
                 r#"<div id="settings-custom-theme" class="settings-custom-theme"{custom_panel_style}>
   <div class="settings-custom-head">
-    <span class="small muted">Stored as <code>#rrggbb</code> hex in <code>[custom_theme]</code>. Leave blank to keep default for a hue.</span>
-    <div class="settings-custom-presets">
-      <button type="button" class="ctrl-sm" onclick="applyCustomThemePreset('default')">Default hues</button>
-      <button type="button" class="ctrl-sm" onclick="applyCustomThemePreset('balmer')">Balmer hues</button>
+    <span class="small muted">Stored as <code>#rrggbb</code> hex in <code>[custom_theme_dark]</code> and <code>[custom_theme_light]</code>. Leave blank to inherit the scheme default.</span>
+  </div>
+  <div class="settings-custom-section">
+    <div class="settings-custom-subhead">
+      <span class="small"><strong>Dark palette</strong> <span class="muted">(checked on <code>#181b21</code>)</span></span>
+      <div class="settings-custom-presets">
+        <button type="button" class="ctrl-sm" onclick="applyCustomThemePreset('dark','default')">Default dark</button>
+        <button type="button" class="ctrl-sm" onclick="applyCustomThemePreset('dark','balmer')">Balmer dark</button>
+      </div>
     </div>
+    <div class="settings-hex-grid">{dark_rows}</div>
   </div>
-  <div class="settings-hex-grid">
-    {r_live}
-    {r_ok}
-    {r_warn}
-    {r_err}
-    {r_brand}
+  <div class="settings-custom-section">
+    <div class="settings-custom-subhead">
+      <span class="small"><strong>Light palette</strong> <span class="muted">(checked on <code>#f7f8fa</code>)</span></span>
+      <div class="settings-custom-presets">
+        <button type="button" class="ctrl-sm" onclick="applyCustomThemePreset('light','default')">Default light</button>
+        <button type="button" class="ctrl-sm" onclick="applyCustomThemePreset('light','balmer')">Balmer light</button>
+      </div>
+    </div>
+    <div class="settings-hex-grid">{light_rows}</div>
   </div>
+  <div id="settings-contrast-summary" class="settings-contrast-summary small t-warn" role="status"{summary_hidden}>{summary_txt}</div>
 </div>"#,
-                r_live = hex_row(
-                    "custom_live",
-                    "Live / Accent",
-                    active_custom.live.as_deref(),
-                    &resolved_custom.live
-                ),
-                r_ok = hex_row(
-                    "custom_success",
-                    "Clean / Verified",
-                    active_custom.success.as_deref(),
-                    &resolved_custom.success
-                ),
-                r_warn = hex_row(
-                    "custom_warning",
-                    "Attention / Stale",
-                    active_custom.warning.as_deref(),
-                    &resolved_custom.warning
-                ),
-                r_err = hex_row(
-                    "custom_error",
-                    "Error / Suspect",
-                    active_custom.error.as_deref(),
-                    &resolved_custom.error
-                ),
-                r_brand = hex_row(
-                    "custom_brand",
-                    "Brand mark",
-                    active_custom.brand.as_deref(),
-                    &resolved_custom.brand
-                ),
+                summary_txt = escape_html(&summary_txt),
             );
 
             // Color scheme radio group (System / Dark / Light)
@@ -870,12 +974,76 @@ pub fn render_settings_page(
       el.style.display = show ? "" : "none";
     }});
   }}
-  function applyCustomThemePreset(kind) {{
+  function parseHexNorm(raw) {{
+    var s = String(raw || "").trim();
+    if (!s) return null;
+    if (s.charAt(0) === "#") s = s.slice(1);
+    if (/^[0-9a-fA-F]{{3}}$/.test(s)) {{
+      s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+    }}
+    if (!/^[0-9a-fA-F]{{6}}$/.test(s)) return null;
+    return "#" + s.toLowerCase();
+  }}
+  function hexRelLum(hex) {{
+    var n = parseHexNorm(hex);
+    if (!n) return null;
+    var ch = [parseInt(n.slice(1, 3), 16) / 255, parseInt(n.slice(3, 5), 16) / 255, parseInt(n.slice(5, 7), 16) / 255];
+    for (var i = 0; i < 3; i++) {{
+      ch[i] = ch[i] <= 0.04045 ? (ch[i] / 12.92) : Math.pow((ch[i] + 0.055) / 1.055, 2.4);
+    }}
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  }}
+  function contrastRatio(fgHex, bgHex) {{
+    var l1 = hexRelLum(fgHex), l2 = hexRelLum(bgHex);
+    if (l1 === null || l2 === null) return null;
+    var hi = Math.max(l1, l2), lo = Math.min(l1, l2);
+    return (hi + 0.05) / (lo + 0.05);
+  }}
+  function refreshCustomContrastWarnings() {{
+    var lowCount = 0;
+    document.querySelectorAll("[data-hex-input]").forEach(function (inp) {{
+      var key = inp.getAttribute("data-hex-input");
+      var bg = inp.getAttribute("data-hex-bg") || "#181b21";
+      var pal = inp.getAttribute("data-hex-palette") || "";
+      var warn = document.querySelector('[data-hex-warn="' + key + '"]');
+      var val = parseHexNorm(inp.value) || parseHexNorm(inp.placeholder);
+      var ratio = val ? contrastRatio(val, bg) : null;
+      if (warn) {{
+        if (ratio !== null && ratio < 4.5) {{
+          lowCount++;
+          warn.hidden = false;
+          warn.textContent = ratio.toFixed(1) + ":1 low";
+          warn.setAttribute("title", "Contrast " + ratio.toFixed(2) + ":1 against " + pal + " surface (" + bg + ") is below WCAG AA 4.5:1");
+        }} else {{
+          warn.hidden = true;
+          warn.textContent = "";
+          warn.removeAttribute("title");
+        }}
+      }}
+    }});
+    var sum = document.getElementById("settings-contrast-summary");
+    if (sum) {{
+      if (lowCount > 0) {{
+        sum.hidden = false;
+        sum.textContent = lowCount + " color(s) below 4.5:1 WCAG AA contrast (still savable, may be harder to read).";
+      }} else {{
+        sum.hidden = true;
+        sum.textContent = "";
+      }}
+    }}
+  }}
+  function applyCustomThemePreset(palette, kind) {{
     var presets = {{
-      default: {{ custom_live: "#60a5fa", custom_success: "#4ade80", custom_warning: "#fbbf24", custom_error: "#f87171", custom_brand: "#e85d26" }},
-      balmer:  {{ custom_live: "#00efff", custom_success: "#00efff", custom_warning: "#c88cff", custom_error: "#ff5c5c", custom_brand: "#00efff" }}
+      dark: {{
+        default: {{ custom_dark_live: "#60a5fa", custom_dark_success: "#4ade80", custom_dark_warning: "#fbbf24", custom_dark_error: "#f87171", custom_dark_brand: "#e85d26" }},
+        balmer:  {{ custom_dark_live: "#00efff", custom_dark_success: "#00efff", custom_dark_warning: "#c88cff", custom_dark_error: "#ff5c5c", custom_dark_brand: "#00efff" }}
+      }},
+      light: {{
+        default: {{ custom_light_live: "#2563eb", custom_light_success: "#15803d", custom_light_warning: "#a16207", custom_light_error: "#b91c1c", custom_light_brand: "#c2410c" }},
+        balmer:  {{ custom_light_live: "#2800ff", custom_light_success: "#007585", custom_light_warning: "#6b00bd", custom_light_error: "#cc0000", custom_light_brand: "#007585" }}
+      }}
     }};
-    var p = presets[kind];
+    var p = presets[palette] && presets[palette][kind];
     if (!p) return;
     Object.keys(p).forEach(function (k) {{
       var inp = document.querySelector('[data-hex-input="' + k + '"]');
@@ -883,6 +1051,7 @@ pub fn render_settings_page(
       if (inp) inp.value = p[k];
       if (sw) sw.value = p[k];
     }});
+    refreshCustomContrastWarnings();
   }}
   (function () {{
     var panel = document.getElementById("settings-custom-theme");
@@ -895,14 +1064,19 @@ pub fn render_settings_page(
       document.querySelectorAll("[data-hex-swatch]").forEach(function (sw) {{
         var key = sw.getAttribute("data-hex-swatch");
         var inp = document.querySelector('[data-hex-input="' + key + '"]');
-        sw.addEventListener("input", function () {{ if (inp) inp.value = sw.value; }});
+        sw.addEventListener("input", function () {{
+          if (inp) inp.value = sw.value;
+          refreshCustomContrastWarnings();
+        }});
         if (inp) {{
           inp.addEventListener("input", function () {{
-            var v = inp.value.trim();
-            if (/^#[0-9a-fA-F]{{6}}$/.test(v)) sw.value = v;
+            var norm = parseHexNorm(inp.value);
+            if (norm) sw.value = norm;
+            refreshCustomContrastWarnings();
           }});
         }}
       }});
+      refreshCustomContrastWarnings();
     }}
   }})();
 </script>"##

@@ -1905,8 +1905,12 @@ async fn settings_routes_and_right_rail_tabs_work() {
     assert_eq!(local_saved.show_full_model_slugs, Some(true));
     assert_eq!(local_saved.board_group_sources, Some(false));
     assert_eq!(
+        local_saved.effective_custom_dark().live.as_deref(),
+        Some("#22d3ee")
+    );
+    assert_eq!(
         local_saved
-            .custom_theme
+            .custom_theme_dark
             .as_ref()
             .and_then(|c| c.live.as_deref()),
         Some("#22d3ee")
@@ -1937,6 +1941,7 @@ async fn settings_routes_and_right_rail_tabs_work() {
     assert!(wb_custom_html.contains(r#"data-theme="custom""#));
     assert!(wb_custom_html.contains(r#"<style id="autocrank-custom-theme">"#));
     assert!(wb_custom_html.contains("--live: #22d3ee;"));
+    assert!(wb_custom_html.contains(":root[data-theme=\"custom\"][data-color-scheme=\"dark\"]"));
 
     // Reject invalid CSS injection attempts in hex fields
     let r_bad_hex = app
@@ -8912,10 +8917,11 @@ async fn local_edit_refuses_non_loopback_and_views_block_xss_injections() {
         dirty_paths: Vec::new(),
         skipped_paths: Vec::new(),
     };
+    let eff = crate::settings::load_effective_settings(&ws);
     let sync_html = views::render_sync_page(
         Some((&ws, td)),
         "xss-demo",
-        "dark",
+        &eff,
         &hostile_status,
         &[],
         &[],
@@ -11259,4 +11265,270 @@ async fn invalid_path_slugs_return_400_and_host_origin_referer_fail_closed() {
         .await
         .unwrap();
     assert_eq!(ok_443.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn stats_script_json_escapes_html5_comment_and_workbench_handles_non_ascii_hashes() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(
+        root,
+        "Demo <!-- <script>alert(1)</script> -->",
+        "t1",
+        VerificationMode::Informal,
+    )
+    .unwrap();
+    let cid = "c1";
+    create_card(root, "t1", cid, "Card One", CardKind::Claim).unwrap();
+
+    // Corrupt evidence hashes with multi-byte UTF-8 chars to verify char-boundary-safe slicing.
+    let ev = crate::model::EvidenceFile {
+        referee: Some(crate::model::RefereeRecord {
+            verdict: crate::model::RefereeVerdict::Gap,
+            claim_hash: "αβγδεζηθ".into(),
+            reviewer: "blind".into(),
+            driver: Some("claude".into()),
+            model: None,
+            model_family: None,
+            effort: None,
+            recorded_at: chrono::Utc::now(),
+            notes: "gap".into(),
+            unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
+            check_file_hashes: Default::default(),
+        }),
+        check_failure_history: vec![crate::model::CheckFailureEntry {
+            check_id: "c1".into(),
+            kind: crate::model::CheckKind::Falsification,
+            claim_hash: "αβγδεζηθ".into(),
+            statement_hash: Some("λμνξοπρσ".into()),
+            git_sha: Some("φχψωαβγδ".into()),
+            file_hash: "fh".into(),
+            exit_code: 1,
+            ran_at: chrono::Utc::now(),
+            stdout_tail: String::new(),
+            stderr_tail: "boom".into(),
+            lean_axioms: None,
+        }],
+        ..Default::default()
+    };
+    fs::create_dir_all(root.join(".evidence/t1")).unwrap();
+    fs::write(
+        root.join(format!(".evidence/t1/{cid}.json")),
+        serde_json::to_string_pretty(&ev).unwrap() + "\n",
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+    let stats_html = app.get_ok("/stats?t=t1").await;
+    // Extract every `<script type="application/json"...>...</script>` block and verify zero raw `<`.
+    let mut rest = stats_html.as_str();
+    let mut found_json_scripts = 0usize;
+    while let Some(idx) = rest.find(r#"<script type="application/json""#) {
+        let after_open = &rest[idx..];
+        let gt = after_open.find('>').unwrap();
+        let body_start = &after_open[gt + 1..];
+        let end = body_start.find("</script>").unwrap();
+        let body = &body_start[..end];
+        assert!(
+            !body.contains('<'),
+            "raw `<` inside <script type=\"application/json\"> risks HTML5 double-escape break: {body}"
+        );
+        found_json_scripts += 1;
+        rest = &body_start[end + 9..];
+    }
+    assert!(
+        found_json_scripts >= 2,
+        "expected share/audit JSON script islands on /stats, found {found_json_scripts}"
+    );
+
+    // Workbench must render multi-byte UTF-8 hashes cleanly without panicking on byte slice.
+    let wb_html = app.get_ok(&format!("/t/t1/c/{cid}")).await;
+    assert!(wb_html.contains("αβγδεζη"));
+    assert!(wb_html.contains("λμνξοπρ"));
+    assert!(wb_html.contains("φχψωαβγ"));
+
+    // Crank Board renders dedicated `#cb-swarm-drawer-err` alert strip inside `#cb-swarm-log-pane`.
+    let board_html = app.get_ok("/t/t1/graph").await;
+    assert!(board_html.contains(r#"id="cb-swarm-drawer-err""#));
+    assert!(board_html.contains("var signoffSeq = 0;"));
+    assert!(board_html.contains("var preflightSeq = 0;"));
+}
+
+#[tokio::test]
+async fn sync_fallback_honors_repo_custom_theme_and_builtin_themes_clear_wcag_floors() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "sync-theme", "t1", VerificationMode::Informal).unwrap();
+    // Save a repo-local custom theme, then simulate a conflict-corrupted `project.toml`.
+    crate::settings::save_local_settings(
+        root,
+        crate::settings::SettingsScope::Repo,
+        &crate::settings::LocalSettingsFile {
+            theme: Some("custom".into()),
+            color_scheme: Some(crate::settings::ColorScheme::Dark),
+            custom_theme: Some(crate::settings::CustomThemeColors {
+                live: Some("#77bbff".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs::write(
+        root.join("project.toml"),
+        "<<<<<<< HEAD\nname = \"a\"\n=======\nname = \"b\"\n>>>>>>> origin/main\n",
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+    let sync_html = app.get_ok("/sync").await;
+    assert!(sync_html.contains(r#"data-theme="custom""#));
+    assert!(sync_html.contains(r#"data-color-scheme="dark""#));
+    assert!(
+        sync_html.contains(r#"<style id="autocrank-custom-theme">"#),
+        "conflict fallback shell must inject custom theme CSS"
+    );
+    assert!(sync_html.contains("#77bbff"));
+
+    // Built-in Light/Dark Default and Balmer token contrast ratios clear WCAG AA floors.
+    let css = include_str!("../../assets/app.css");
+    let extract_block = |marker: &str| -> String {
+        let start = css
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing CSS block marker: {marker}"));
+        let after = &css[start..];
+        let open = after.find('{').unwrap() + 1;
+        let mut depth = 1usize;
+        let mut end = open;
+        for (idx, b) in after[open..].bytes().enumerate() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + idx;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        after[open..end].to_string()
+    };
+    let token_val = |block: &str, name: &str| -> String {
+        let needle = format!("{name}:");
+        for line in block.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix(&needle) {
+                return rest.trim().trim_end_matches(';').to_string();
+            }
+        }
+        panic!("missing token `{name}` in block");
+    };
+
+    let def_light = extract_block(":root {");
+    let def_dark = extract_block(":root[data-color-scheme=\"dark\"] {");
+    let bal_light = extract_block(":root[data-theme=\"balmer\"] {");
+    let bal_dark = extract_block(":root[data-theme=\"balmer\"][data-color-scheme=\"dark\"] {");
+
+    for (label, blk) in [
+        ("default-light", &def_light),
+        ("default-dark", &def_dark),
+        ("balmer-light", &bal_light),
+        ("balmer-dark", &bal_dark),
+    ] {
+        let bg = token_val(blk, "--bg");
+        let surface = token_val(blk, "--surface");
+        let card = token_val(blk, "--card");
+        for (tok, min_ratio) in [
+            ("--fg", 7.0),
+            ("--muted", 4.5),
+            ("--subtle", 4.5),
+            ("--primary", 4.5),
+        ] {
+            let fg = token_val(blk, tok);
+            for (s_name, s_hex) in [("--bg", &bg), ("--surface", &surface), ("--card", &card)] {
+                let ratio = crate::settings::wcag_contrast_ratio(&fg, s_hex)
+                    .unwrap_or_else(|| panic!("non-hex {tok}={fg} / {s_name}={s_hex}"));
+                assert!(
+                    ratio >= min_ratio,
+                    "{label}: {tok} ({fg}) on {s_name} ({s_hex}) contrast {ratio:.2}:1 < {min_ratio:.1}:1"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn dual_custom_theme_palettes_and_wcag_warnings_work() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "dual-custom", "t1", VerificationMode::Informal).unwrap();
+    create_card(root, "t1", "c1", "Card One", CardKind::Claim).unwrap();
+    let app = TestApp::local_edit(root);
+
+    // Save dual dark + light palettes where light live hue (`#00efff`) fails 4.5:1 contrast on `#f7f8fa`.
+    let resp = app
+        .post_form(
+            "/settings/local",
+            "csrf=test-csrf&thread=t1&scope=repo&theme=custom&custom_dark_live=%2360a5fa&custom_light_live=%2300efff&color_scheme=system",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    let saved = crate::settings::load_repo_settings(root);
+    assert_eq!(
+        saved.effective_custom_dark().live.as_deref(),
+        Some("#60a5fa")
+    );
+    assert_eq!(
+        saved.effective_custom_light().live.as_deref(),
+        Some("#00efff")
+    );
+
+    // Workbench emits both light and dark custom theme blocks for `System` mode.
+    let wb = app.get_ok("/t/t1/c/c1").await;
+    assert!(wb.contains(r#"data-theme="custom""#));
+    assert!(wb.contains(r#"data-color-scheme="system""#));
+    assert!(wb.contains("--live: #00efff;"));
+    assert!(wb.contains("--live: #60a5fa;"));
+    assert!(wb.contains(":root[data-theme=\"custom\"]:not([data-color-scheme=\"light\"])"));
+
+    // Settings renders SSR non-blocking warning for the low-contrast light hue without blocking save.
+    let settings_html = app.get_ok("/settings?t=t1&section=local&scope=repo").await;
+    assert!(
+        settings_html.contains("1.3:1 low") || settings_html.contains("1.4:1 low"),
+        "low-contrast light hue must show exact ratio warning in SSR"
+    );
+    assert!(settings_html.contains("1 color(s) below 4.5:1 WCAG AA contrast"));
+
+    // Saving WCAG-passing hues keeps contrast warnings quiet/hidden.
+    let resp_ok = app
+        .post_form(
+            "/settings/local",
+            "csrf=test-csrf&thread=t1&scope=repo&theme=custom&custom_dark_live=%2360a5fa&custom_light_live=%232563eb&color_scheme=system",
+        )
+        .await;
+    assert_eq!(resp_ok.status(), StatusCode::SEE_OTHER);
+    let clean_html = app.get_ok("/settings?t=t1&section=local&scope=repo").await;
+    let panel_start = clean_html
+        .find(r#"id="settings-custom-theme""#)
+        .expect("settings-custom-theme panel present");
+    let panel_end = clean_html[panel_start..]
+        .find("<script>")
+        .expect("settings script tag present after custom theme panel");
+    let clean_panel = &clean_html[panel_start..panel_start + panel_end];
+    assert!(
+        !clean_panel.contains(":1 low"),
+        "passing custom hues must stay quiet in rendered SSR markup"
+    );
+    assert!(
+        clean_panel.contains(
+            r#"id="settings-contrast-summary" class="settings-contrast-summary small t-warn" role="status" hidden></div>"#
+        ),
+        "contrast summary must be hidden when all hues pass"
+    );
 }

@@ -102,17 +102,20 @@ pub async fn sync_page_handler(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let auto_check_secs = loaded_ws
-        .as_ref()
-        .map(crate::settings::load_effective_settings)
-        .map(|s| s.sync_auto_check_secs)
-        .unwrap_or_else(|| {
-            let global = crate::settings::load_global_settings();
-            let repo = crate::settings::load_repo_settings(&state.root);
-            repo.sync_auto_check_secs
-                .or(global.sync_auto_check_secs)
-                .unwrap_or(crate::settings::DEFAULT_SYNC_AUTO_CHECK_SECS)
-        });
+    let fallback_eff = {
+        let project = loaded_ws
+            .as_ref()
+            .map(|ws| ws.config.clone())
+            .unwrap_or_else(|| crate::model::ProjectConfig {
+                name: project_name.clone(),
+                theme: Some(default_theme.clone()),
+                ..Default::default()
+            });
+        let global = crate::settings::load_global_settings();
+        let repo = crate::settings::load_repo_settings(&state.root);
+        crate::settings::resolve_effective_settings(&project, &global, &repo)
+    };
+    let auto_check_secs = fallback_eff.sync_auto_check_secs;
     let now = Utc::now().timestamp();
     let auto_check_needed = if auto_check_secs == 0 {
         false
@@ -136,7 +139,7 @@ pub async fn sync_page_handler(
     Html(views::render_sync_page(
         loaded_ws.as_ref().zip(active_thread),
         &project_name,
-        &default_theme,
+        &fallback_eff,
         &status,
         &conflict_views,
         &broken_locks,

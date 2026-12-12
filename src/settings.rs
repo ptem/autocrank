@@ -115,7 +115,13 @@ impl SettingsScope {
     }
 }
 
-/// User-defined multi-hue hex palette stored under `[custom_theme]` in settings.toml / local.toml.
+/// Strictest surface/card reference backgrounds for WCAG 2.1 custom-theme contrast checks.
+pub const CUSTOM_THEME_LIGHT_REF_BG: &str = "#f7f8fa";
+pub const CUSTOM_THEME_DARK_REF_BG: &str = "#181b21";
+pub const WCAG_AA_TEXT_MIN_RATIO: f64 = 4.5;
+
+/// User-defined multi-hue hex palette stored under `[custom_theme_dark]` / `[custom_theme_light]`
+/// (or legacy `[custom_theme]`) in `settings.toml` / `local.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomThemeColors {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +136,7 @@ pub struct CustomThemeColors {
     pub brand: Option<String>,
 }
 
+/// Fully resolved 5-hue hex palette for a single color scheme (dark or light).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCustomTheme {
     pub live: String,
@@ -141,6 +148,13 @@ pub struct ResolvedCustomTheme {
 
 impl Default for ResolvedCustomTheme {
     fn default() -> Self {
+        Self::default_dark()
+    }
+}
+
+impl ResolvedCustomTheme {
+    /// Built-in WCAG-passing default hues for dark surfaces (`#181b21`).
+    pub fn default_dark() -> Self {
         Self {
             live: "#60a5fa".to_string(),
             success: "#4ade80".to_string(),
@@ -149,9 +163,18 @@ impl Default for ResolvedCustomTheme {
             brand: "#e85d26".to_string(),
         }
     }
-}
 
-impl ResolvedCustomTheme {
+    /// Built-in WCAG-passing default hues for light surfaces (`#f7f8fa`).
+    pub fn default_light() -> Self {
+        Self {
+            live: "#2563eb".to_string(),
+            success: "#15803d".to_string(),
+            warning: "#a16207".to_string(),
+            error: "#b91c1c".to_string(),
+            brand: "#c2410c".to_string(),
+        }
+    }
+
     pub fn into_colors(self) -> CustomThemeColors {
         CustomThemeColors {
             live: Some(self.live),
@@ -162,28 +185,22 @@ impl ResolvedCustomTheme {
         }
     }
 
-    /// Emits a strictly validated CSS override block for `:root[data-theme="custom"]`.
-    /// All fields are normalized `#rrggbb` ASCII hex strings.
-    pub fn to_inline_css(&self) -> String {
+    fn css_declarations(&self, indent: &str) -> String {
         format!(
-            r#"<style id="autocrank-custom-theme">
-:root[data-theme="custom"] {{
-  --live: {live};
-  --live-bg: color-mix(in srgb, {live} 13%, transparent);
-  --primary: {live};
-  --link: {live};
-  --primary-tint: color-mix(in srgb, {live} 16%, transparent);
-  --active-row: color-mix(in srgb, {live} 12%, transparent);
-  --success: {ok};
-  --success-bg: color-mix(in srgb, {ok} 14%, transparent);
-  --warning: {warn};
-  --warning-bg: color-mix(in srgb, {warn} 15%, transparent);
-  --error: {err};
-  --error-bg: color-mix(in srgb, {err} 14%, transparent);
-  --error-border: color-mix(in srgb, {err} 72%, transparent);
-  --brand-accent: {brand};
-}}
-</style>"#,
+            "{indent}--live: {live};\n\
+{indent}--live-bg: color-mix(in srgb, {live} 13%, transparent);\n\
+{indent}--primary: {live};\n\
+{indent}--link: {live};\n\
+{indent}--primary-tint: color-mix(in srgb, {live} 16%, transparent);\n\
+{indent}--active-row: color-mix(in srgb, {live} 12%, transparent);\n\
+{indent}--success: {ok};\n\
+{indent}--success-bg: color-mix(in srgb, {ok} 14%, transparent);\n\
+{indent}--warning: {warn};\n\
+{indent}--warning-bg: color-mix(in srgb, {warn} 15%, transparent);\n\
+{indent}--error: {err};\n\
+{indent}--error-bg: color-mix(in srgb, {err} 14%, transparent);\n\
+{indent}--error-border: color-mix(in srgb, {err} 72%, transparent);\n\
+{indent}--brand-accent: {brand};",
             live = self.live,
             ok = self.success,
             warn = self.warning,
@@ -191,6 +208,72 @@ impl ResolvedCustomTheme {
             brand = self.brand,
         )
     }
+}
+
+/// Fully resolved dual Light/Dark custom theme palettes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDualCustomTheme {
+    pub light: ResolvedCustomTheme,
+    pub dark: ResolvedCustomTheme,
+}
+
+impl Default for ResolvedDualCustomTheme {
+    fn default() -> Self {
+        Self {
+            light: ResolvedCustomTheme::default_light(),
+            dark: ResolvedCustomTheme::default_dark(),
+        }
+    }
+}
+
+impl ResolvedDualCustomTheme {
+    /// Emits strictly validated Light and Dark CSS override blocks for `:root[data-theme="custom"]`
+    /// so `Light`, `Dark`, and `System` color schemes each use their dedicated palette.
+    /// All fields are normalized `#rrggbb` ASCII hex strings.
+    pub fn to_inline_css(&self) -> String {
+        let light_decls = self.light.css_declarations("  ");
+        let dark_media_decls = self.dark.css_declarations("    ");
+        let dark_decls = self.dark.css_declarations("  ");
+        format!(
+            "<style id=\"autocrank-custom-theme\">\n\
+:root[data-theme=\"custom\"] {{\n\
+{light_decls}\n\
+}}\n\
+@media (prefers-color-scheme: dark) {{\n\
+  :root[data-theme=\"custom\"]:not([data-color-scheme=\"light\"]) {{\n\
+{dark_media_decls}\n\
+  }}\n\
+}}\n\
+:root[data-theme=\"custom\"][data-color-scheme=\"dark\"] {{\n\
+{dark_decls}\n\
+}}\n\
+</style>"
+        )
+    }
+}
+
+/// Compute exact WCAG 2.1 contrast ratio (`1.0` to `21.0`) between two CSS hex colors.
+pub fn wcag_contrast_ratio(fg_hex: &str, bg_hex: &str) -> Option<f64> {
+    fn rel_luminance(raw: &str) -> Option<f64> {
+        let norm = normalize_hex_color(raw)?;
+        let hex = &norm[1..];
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        let lin = |c: u8| {
+            let s = f64::from(c) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        Some(0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b))
+    }
+    let l1 = rel_luminance(fg_hex)?;
+    let l2 = rel_luminance(bg_hex)?;
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    Some((hi + 0.05) / (lo + 0.05))
 }
 
 /// Strictly validates and normalizes a CSS hex color (`#rgb`, `#rrggbb`, or bare `rrggbb`) to `#rrggbb`.
@@ -250,15 +333,14 @@ impl CustomThemeColors {
         }
     }
 
-    pub fn resolved(&self) -> ResolvedCustomTheme {
+    pub fn resolved_with_defaults(&self, defaults: ResolvedCustomTheme) -> ResolvedCustomTheme {
         let n = self.normalized();
-        let d = ResolvedCustomTheme::default();
         ResolvedCustomTheme {
-            live: n.live.unwrap_or(d.live),
-            success: n.success.unwrap_or(d.success),
-            warning: n.warning.unwrap_or(d.warning),
-            error: n.error.unwrap_or(d.error),
-            brand: n.brand.unwrap_or(d.brand),
+            live: n.live.unwrap_or(defaults.live),
+            success: n.success.unwrap_or(defaults.success),
+            warning: n.warning.unwrap_or(defaults.warning),
+            error: n.error.unwrap_or(defaults.error),
+            brand: n.brand.unwrap_or(defaults.brand),
         }
     }
 }
@@ -281,8 +363,14 @@ pub struct LocalSettingsFile {
     /// UI theme override: `"default"` | `"balmer"` | `"custom"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Legacy single-palette custom theme (`[custom_theme]`); falls back into dark hues when
+    /// `[custom_theme_dark]` omits a field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_theme: Option<CustomThemeColors>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_theme_light: Option<CustomThemeColors>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_theme_dark: Option<CustomThemeColors>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_scheme: Option<ColorScheme>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,6 +395,28 @@ pub struct LocalSettingsFile {
 }
 
 impl LocalSettingsFile {
+    /// Returns this file's dark custom palette (`[custom_theme_dark]` merged over legacy `[custom_theme]`).
+    pub fn effective_custom_dark(&self) -> CustomThemeColors {
+        self.custom_theme_dark
+            .as_ref()
+            .cloned()
+            .unwrap_or_default()
+            .merged_over(&self.custom_theme.as_ref().cloned().unwrap_or_default())
+    }
+
+    /// Returns this file's light custom palette (`[custom_theme_light]`).
+    pub fn effective_custom_light(&self) -> CustomThemeColors {
+        self.custom_theme_light
+            .as_ref()
+            .cloned()
+            .unwrap_or_default()
+            .normalized()
+    }
+
+    pub fn has_any_custom_theme(&self) -> bool {
+        !self.effective_custom_dark().is_empty() || !self.effective_custom_light().is_empty()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sync_auto_check_secs.is_none()
             && self.default_dev_driver.is_none()
@@ -314,10 +424,7 @@ impl LocalSettingsFile {
             && self.default_dev_effort.is_none()
             && self.default_referee_effort.is_none()
             && self.theme.is_none()
-            && self
-                .custom_theme
-                .as_ref()
-                .is_none_or(CustomThemeColors::is_empty)
+            && !self.has_any_custom_theme()
             && self.color_scheme.is_none()
             && self.editor_default.is_none()
             && self.preview_width.is_none()
@@ -337,7 +444,7 @@ pub struct EffectiveSettings {
     pub default_dev_effort: EffortLevel,
     pub default_referee_effort: EffortLevel,
     pub theme: String,
-    pub custom_theme: ResolvedCustomTheme,
+    pub custom_theme: ResolvedDualCustomTheme,
     pub color_scheme: ColorScheme,
     pub editor_default: EditorDefault,
     pub preview_width: PreviewWidth,
@@ -553,13 +660,16 @@ pub fn resolve_effective_settings(
         .or(global.preview_width)
         .unwrap_or(PreviewWidth::Wide);
 
-    let custom_theme = repo
-        .custom_theme
-        .as_ref()
-        .cloned()
-        .unwrap_or_default()
-        .merged_over(&global.custom_theme.as_ref().cloned().unwrap_or_default())
-        .resolved();
+    let custom_theme = ResolvedDualCustomTheme {
+        dark: repo
+            .effective_custom_dark()
+            .merged_over(&global.effective_custom_dark())
+            .resolved_with_defaults(ResolvedCustomTheme::default_dark()),
+        light: repo
+            .effective_custom_light()
+            .merged_over(&global.effective_custom_light())
+            .resolved_with_defaults(ResolvedCustomTheme::default_light()),
+    };
 
     let show_full_model_slugs = repo
         .show_full_model_slugs
@@ -1227,12 +1337,99 @@ mod tests {
         };
         let eff = resolve_effective_settings(&ProjectConfig::default(), &global, &repo);
         assert_eq!(eff.theme, "custom");
-        assert_eq!(eff.custom_theme.live, "#2563eb");
-        assert_eq!(eff.custom_theme.error, "#ff4444");
-        assert_eq!(eff.custom_theme.success, "#4ade80");
+        // Legacy `[custom_theme]` falls back into dark hues while light stays on WCAG-passing light defaults.
+        assert_eq!(eff.custom_theme.dark.live, "#2563eb");
+        assert_eq!(eff.custom_theme.dark.error, "#ff4444");
+        assert_eq!(eff.custom_theme.dark.success, "#4ade80");
+        assert_eq!(eff.custom_theme.light, ResolvedCustomTheme::default_light());
         assert!(eff.show_full_model_slugs);
         assert!(!eff.board_group_sources);
         assert!(!eff.board_preview_default_open);
+
+        // Explicit `[custom_theme_light]` and `[custom_theme_dark]` override legacy `[custom_theme]` cleanly.
+        let dual_global = LocalSettingsFile {
+            theme: Some("custom".into()),
+            custom_theme: Some(CustomThemeColors {
+                live: Some("#112233".into()),
+                error: Some("#ff4444".into()),
+                ..Default::default()
+            }),
+            custom_theme_dark: Some(CustomThemeColors {
+                live: Some("#77bbff".into()),
+                ..Default::default()
+            }),
+            custom_theme_light: Some(CustomThemeColors {
+                live: Some("#1d4ed8".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let dual_repo = LocalSettingsFile {
+            custom_theme_light: Some(CustomThemeColors {
+                brand: Some("#9a3412".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let dual_eff =
+            resolve_effective_settings(&ProjectConfig::default(), &dual_global, &dual_repo);
+        assert_eq!(dual_eff.custom_theme.dark.live, "#77bbff");
+        assert_eq!(dual_eff.custom_theme.dark.error, "#ff4444");
+        assert_eq!(dual_eff.custom_theme.light.live, "#1d4ed8");
+        assert_eq!(dual_eff.custom_theme.light.brand, "#9a3412");
+        let css = dual_eff.custom_theme.to_inline_css();
+        assert!(css.contains(":root[data-theme=\"custom\"]"));
+        assert!(css.contains(":root[data-theme=\"custom\"]:not([data-color-scheme=\"light\"])"));
+        assert!(css.contains(":root[data-theme=\"custom\"][data-color-scheme=\"dark\"]"));
+        assert!(css.contains("--live: #1d4ed8;"));
+        assert!(css.contains("--live: #77bbff;"));
+
+        // Default and Balmer light/dark custom presets all clear WCAG AA 4.5:1 on their reference surfaces.
+        let def_dark = ResolvedCustomTheme::default_dark();
+        let def_light = ResolvedCustomTheme::default_light();
+        let presets: &[(&str, &str, [&str; 5])] = &[
+            (
+                "default-dark",
+                CUSTOM_THEME_DARK_REF_BG,
+                [
+                    &def_dark.live,
+                    &def_dark.success,
+                    &def_dark.warning,
+                    &def_dark.error,
+                    &def_dark.brand,
+                ],
+            ),
+            (
+                "balmer-dark",
+                CUSTOM_THEME_DARK_REF_BG,
+                ["#00efff", "#00efff", "#c88cff", "#ff5c5c", "#00efff"],
+            ),
+            (
+                "default-light",
+                CUSTOM_THEME_LIGHT_REF_BG,
+                [
+                    &def_light.live,
+                    &def_light.success,
+                    &def_light.warning,
+                    &def_light.error,
+                    &def_light.brand,
+                ],
+            ),
+            (
+                "balmer-light",
+                CUSTOM_THEME_LIGHT_REF_BG,
+                ["#2800ff", "#007585", "#6b00bd", "#cc0000", "#007585"],
+            ),
+        ];
+        for (name, bg, cols) in presets {
+            for hex in cols {
+                let ratio = wcag_contrast_ratio(hex, bg).unwrap();
+                assert!(
+                    ratio >= WCAG_AA_TEXT_MIN_RATIO,
+                    "{name}: {hex} on {bg} contrast {ratio:.2}:1 < {WCAG_AA_TEXT_MIN_RATIO}:1"
+                );
+            }
+        }
 
         let def_eff = resolve_effective_settings(
             &ProjectConfig::default(),
