@@ -842,7 +842,7 @@ pub fn render_library_partial(
                     String::new()
                 };
                 let audit_btn = if audited_by_links.is_empty() && !is_stub {
-                    r#"<button type="submit" form="ex-audit-form" onclick="return !window.AUTOCRANK_DIRTY || confirm('Unsaved edits in the excerpt will not be included in the new audit card. Continue?')">Audit as claim</button>"#
+                    r#"<button type="submit" form="ex-audit-form">Audit as claim</button>"#
                 } else {
                     ""
                 };
@@ -864,7 +864,7 @@ pub fn render_library_partial(
                 };
                 let raw_sha = crate::merkle::sha256_bytes(ex_doc.raw_text.as_bytes());
                 format!(
-                    r##"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/save" class="ws-editor-col" style="min-height:0">
+                    r##"<form method="post" action="/library/{sid_esc}/e/{ex_esc}/save" class="ws-editor-col" data-save-form="1" data-inline-save="1" style="min-height:0">
   <input type="hidden" name="csrf" value="{csrf_esc}" />
   <input type="hidden" name="expected_sha256" value="{raw_sha}" />
   <input type="hidden" name="t" class="js-active-thread" value="{hidden_t_val}" />
@@ -1542,15 +1542,9 @@ pub fn render_library_page(
   }});
 
   document.addEventListener("submit", function (ev) {{
+    if (ev.defaultPrevented) return;
     var form = ev.target;
     if (!form || !form.getAttribute || form.getAttribute("data-lib-dirty-guard") !== "1") return;
-    if (window.AUTOCRANK_DIRTY) {{
-      if (!confirm("You have unsaved edits on this page. Submitting will discard them. Continue?")) {{
-        ev.preventDefault();
-        ev.stopImmediatePropagation();
-        return;
-      }}
-    }}
     if (form === editForm && editCit && editTotal > 0 && editCit.value.trim() !== editOrigCit.trim()) {{
       if (!confirm("Changing citation recomputes Merkle hashes and can stale receipts on "
         + editTotal + " active card(s) (" + editDirect + " direct). Continue?")) {{
@@ -1558,7 +1552,7 @@ pub fn render_library_page(
         ev.stopImmediatePropagation();
       }}
     }}
-  }}, true);
+  }});
 }})();
 </script>"#
         )

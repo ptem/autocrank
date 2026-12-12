@@ -80,7 +80,7 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             render_graph_page(&ws, td, &ws_eval, GraphScope::Thread(slug), None, chrome);
         write_page(out_dir, &format!("t/{slug}/graph"), &graph_html, &mut stats)?;
 
-        let ledger_html = render_ledger_page(&ws, td, None, chrome);
+        let ledger_html = render_ledger_page(&ws, td, None, None, chrome);
         write_page(
             out_dir,
             &format!("t/{slug}/ledger"),
@@ -113,8 +113,8 @@ pub fn export_static_site(root: &Path, out_dir: &Path, include_pdfs: bool) -> Re
             write_page(out_dir, &format!("t/{slug}/notes/{ns}"), &nh, &mut stats)?;
         }
 
-        // Copy thread-authored PDFs (compiled notes/*.pdf; legacy external PDFs only when include_pdfs)
-        copy_thread_pdfs(td, out_dir, slug, include_pdfs, &mut stats)?;
+        // Copy thread-authored PDFs (compiled notes/*.pdf, card pdf_file/proof_file PDFs; legacy external PDFs only when include_pdfs)
+        copy_thread_pdfs(&ws.root, td, out_dir, slug, include_pdfs, &mut stats)?;
     }
 
     // 3. Render workspace-wide Crank Board + library index, sources, and excerpts
@@ -250,6 +250,7 @@ fn write_assets(out_dir: &Path, stats: &mut ExportStats) -> Result<()> {
 }
 
 fn copy_thread_pdfs(
+    ws_root: &Path,
     td: &crate::workspace::ThreadData,
     out_dir: &Path,
     slug: &str,
@@ -257,6 +258,35 @@ fn copy_thread_pdfs(
     stats: &mut ExportStats,
 ) -> Result<()> {
     let mut copied = std::collections::BTreeSet::new();
+    let pdf_out_root = out_dir.join("t").join(slug).join("pdf");
+    let mut copy_one = |rel_raw: &str| -> Result<()> {
+        let clean = rel_raw.trim_start_matches('/').replace('\\', "/");
+        if clean.is_empty()
+            || !Path::new(&clean)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            return Ok(());
+        }
+        let resolved = safe_join(&td.dir, &clean)
+            .ok()
+            .filter(|p| p.is_file())
+            .or_else(|| safe_join(ws_root, &clean).ok().filter(|p| p.is_file()));
+        let Some(src_path) = resolved else {
+            return Ok(());
+        };
+        if !copied.insert(clean.clone()) {
+            return Ok(());
+        }
+        fs::create_dir_all(&pdf_out_root)?;
+        let dest = safe_join(&pdf_out_root, &clean)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src_path, &dest)?;
+        stats.pdfs += 1;
+        Ok(())
+    };
 
     let notes_dir = td.dir.join("notes");
     if notes_dir.is_dir() {
@@ -266,35 +296,34 @@ fn copy_thread_pdfs(
                 let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                     continue;
                 };
-                let rel = format!("notes/{name}");
-                if copied.insert(rel.clone()) {
-                    let dest = out_dir.join("t").join(slug).join("pdf").join(&rel);
-                    if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::copy(&p, &dest)?;
-                    stats.pdfs += 1;
-                }
+                copy_one(&format!("notes/{name}"))?;
+            }
+        }
+    }
+
+    for doc in td.claims.values() {
+        if let Some(ref pf_pdf) = doc.frontmatter.pdf_file {
+            copy_one(pf_pdf)?;
+        } else if let Some(ref pf) = doc.frontmatter.proof_file {
+            let phys = crate::proof_file::proof_file_path_str(Some(&td.dir), pf);
+            if Path::new(phys)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("typ"))
+            {
+                let rel_pdf = Path::new(phys)
+                    .with_extension("pdf")
+                    .to_string_lossy()
+                    .to_string();
+                copy_one(&rel_pdf)?;
             }
         }
     }
 
     if include_pdfs {
         for src in td.sources.sources.values() {
-            if let Some(ref rel) = src.path
-                && Path::new(rel)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-                && copied.insert(rel.clone())
-                && let Ok(src_path) = safe_join(&td.dir, rel)
-                && src_path.is_file()
-            {
-                let dest = out_dir.join("t").join(slug).join("pdf").join(rel);
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(&src_path, &dest)?;
-                stats.pdfs += 1;
+            if let Some(ref rel) = src.path {
+                copy_one(rel)?;
             }
         }
     }
@@ -386,6 +415,8 @@ pub fn rewrite_html_links(html: &str, depth: usize) -> String {
             Some("href=\"")
         } else if step1[i..].starts_with("src=\"/") {
             Some("src=\"")
+        } else if step1[i..].starts_with("data-pdf-src=\"/") {
+            Some("data-pdf-src=\"")
         } else {
             None
         };
@@ -453,7 +484,7 @@ pub(crate) fn assert_static_export_valid(out_dir: &Path) {
         );
 
         let base = f.parent().unwrap();
-        for pat in ["href=\"", "src=\""] {
+        for pat in ["href=\"", "src=\"", "data-pdf-src=\""] {
             let mut rest = html.as_str();
             while let Some(idx) = rest.find(pat) {
                 let after = &rest[idx + pat.len()..];
@@ -560,13 +591,116 @@ mod tests {
         )
         .unwrap();
 
-        // Include a Definition card to ensure static export omits live copy buttons on all kinds.
+        // Include a Definition card to ensure static export omits live copy buttons on all kinds,
+        // plus a card with a nested compiled TeX proof PDF outside `notes/` and one with an uncompiled TeX proof.
         crate::workspace::create_card(dir.path(), "t1", "d1", "Base Def", CardKind::Definition)
             .unwrap();
+        fs::create_dir_all(dir.path().join("threads/t1/proofs")).unwrap();
+        fs::write(
+            dir.path().join("threads/t1/proofs/thm.tex"),
+            "\\begin{document}Proof\\end{document}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/proofs/thm.pdf"),
+            b"%PDF-1.4\nfake-nested",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/proofs/uncompiled.tex"),
+            "\\begin{document}Draft\\end{document}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/c-pdf.md"),
+            "+++\ntitle = \"Nested Proof PDF\"\nproof_file = \"proofs/thm.tex#thm:main\"\n+++\n\n## Statement\n\nStatement.\n\n## Proof\n\nSee PDF.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("threads/t1/cards/c-nopdf.md"),
+            "+++\ntitle = \"Uncompiled Proof\"\nproof_file = \"proofs/uncompiled.tex\"\n+++\n\n## Statement\n\nStatement.\n\n## Proof\n\nSee TeX.\n",
+        )
+        .unwrap();
+        // Shared + thread-overridden convention containing wiki-links to verify exported Ledger JSON.
+        crate::workspace::add_shared_convention(
+            dir.path(),
+            "lap",
+            "$\\mathcal{L}$",
+            "Shared Laplacian referencing [[c1]] and [[taylor#lemma-8-2]].",
+            None,
+            Some("Called $L$ in [[taylor]] §2".to_string()),
+        )
+        .unwrap();
+        crate::workspace::add_convention(
+            dir.path(),
+            "t1",
+            "lap",
+            "$\\mathcal{L}_G$",
+            "Normalized Laplacian used in [[c2]].",
+            None,
+            Some("See [[taylor#lemma-8-2]]".to_string()),
+        )
+        .unwrap();
+
         let stats = export_static_site(dir.path(), out.path(), true).unwrap();
         assert!(stats.pages >= 10);
         assert!(stats.assets >= 25);
-        assert_eq!(stats.pdfs, 2);
+        assert_eq!(stats.pdfs, 3);
+        assert!(out.path().join("t/t1/pdf/proofs/thm.pdf").is_file());
+
+        let c_pdf_exported =
+            fs::read_to_string(out.path().join("t/t1/c/c-pdf/index.html")).unwrap();
+        assert!(c_pdf_exported.contains("data-pdf-src=\"../../../../t/t1/pdf/proofs/thm.pdf#"));
+        let c_nopdf_exported =
+            fs::read_to_string(out.path().join("t/t1/c/c-nopdf/index.html")).unwrap();
+        assert!(!c_nopdf_exported.contains("class=\"pdf-drawer\""));
+
+        let ledger_exported =
+            fs::read_to_string(out.path().join("t/t1/ledger/index.html")).unwrap();
+        let json_marker = r#"<script type="application/json" id="conv-ledger-data">"#;
+        let jstart = ledger_exported
+            .find(json_marker)
+            .expect("conv-ledger-data script missing")
+            + json_marker.len();
+        let jend = ledger_exported[jstart..]
+            .find("</script>")
+            .expect("closing script tag missing")
+            + jstart;
+        let payload: serde_json::Value =
+            serde_json::from_str(&ledger_exported[jstart..jend]).unwrap();
+        let lap_item = payload["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["key"].as_str() == Some("lap"))
+            .expect("lap convention missing from exported ledger JSON");
+        let ledger_dir = out.path().join("t/t1/ledger");
+        for html_field in [
+            lap_item["definition_html"].as_str().unwrap(),
+            lap_item["source_notation_html"].as_str().unwrap(),
+            lap_item["shadowed_shared"]["definition_html"]
+                .as_str()
+                .unwrap(),
+            lap_item["shadowed_shared"]["source_notation_html"]
+                .as_str()
+                .unwrap(),
+        ] {
+            assert!(
+                !html_field.contains("href=\"/"),
+                "exported Ledger JSON leaked root-absolute link: {html_field}"
+            );
+            let mut rest = html_field;
+            while let Some(idx) = rest.find("href=\"") {
+                let after = &rest[idx + 6..];
+                let end = after.find('"').unwrap();
+                let rel = after[..end].split(['#', '?']).next().unwrap();
+                assert!(
+                    ledger_dir.join(rel).exists(),
+                    "exported Ledger JSON relative link `{rel}` does not exist on disk"
+                );
+                rest = &after[end + 1..];
+            }
+        }
 
         let c2_exported = fs::read_to_string(out.path().join("t/t1/c/c2/index.html")).unwrap();
         assert!(c2_exported.contains("wikilink-card"));

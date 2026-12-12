@@ -8,9 +8,9 @@ use crate::library::{
 use crate::model::{ExcerptStatus, SourceKind};
 use crate::web::views;
 use crate::web::{
-    AppState, html_partial_vary, is_partial_request, json_error, json_partial_vary, load_ws,
-    load_ws_api, percent_encode_query, require_default_thread, serve_pdf_file, verify_mutation,
-    wants_json,
+    AppState, form_error_response, html_partial_vary, is_partial_request, json_error,
+    json_partial_vary, load_ws, load_ws_api, percent_encode_query, require_default_thread,
+    save_err_response, save_ok_response, serve_pdf_file, verify_mutation, wants_json,
 };
 use crate::workspace::{find_active_audit_cards, is_valid_slug, safe_join};
 use axum::{
@@ -687,7 +687,14 @@ pub async fn library_new_excerpt_handler(
             );
             Redirect::to(&dest).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => {
+            let base = append_thread_param(
+                &format!("/library/{source}"),
+                form.t.as_deref(),
+                &state.root,
+            );
+            form_error_response(&headers, &base, StatusCode::BAD_REQUEST, e.to_string())
+        }
     }
 }
 
@@ -708,11 +715,15 @@ pub async fn library_save_excerpt_handler(
     AxPath((source, excerpt)): AxPath<(String, String)>,
     Form(form): Form<SaveExcerptForm>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
+    if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return save_err_response(&headers, code, msg);
     }
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
-        return (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response();
+        return save_err_response(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Invalid source or excerpt slug",
+        );
     }
     let _ev_guard = state.evidence_lock.lock().await;
     let want_verify = form.verify.as_deref() == Some("1");
@@ -728,23 +739,23 @@ pub async fn library_save_excerpt_handler(
     let outcome = match res {
         Ok(Ok(out)) => out,
         Ok(Err(SaveExcerptError::BadInput(m))) => {
-            return (StatusCode::BAD_REQUEST, m).into_response();
+            return save_err_response(&headers, StatusCode::BAD_REQUEST, m);
         }
         Ok(Err(SaveExcerptError::NotFound(m))) => {
-            return (StatusCode::NOT_FOUND, m).into_response();
+            return save_err_response(&headers, StatusCode::NOT_FOUND, m);
         }
         Ok(Err(SaveExcerptError::Conflict(m))) => {
-            return (StatusCode::CONFLICT, m).into_response();
+            return save_err_response(&headers, StatusCode::CONFLICT, m);
         }
         Ok(Err(SaveExcerptError::Internal(e))) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            return save_err_response(&headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
         Err(e) => {
-            return (
+            return save_err_response(
+                &headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("task failed: {e}"),
-            )
-                .into_response();
+            );
         }
     };
     let msg = if outcome.verified {
@@ -757,7 +768,7 @@ pub async fn library_save_excerpt_handler(
         form.t.as_deref(),
         &state.root,
     );
-    Redirect::to(&dest).into_response()
+    save_ok_response(&headers, &dest)
 }
 
 #[derive(Deserialize)]
@@ -800,12 +811,14 @@ pub async fn library_audit_excerpt_handler(
         .filter(|t| is_valid_slug(t) && ws.threads.contains_key(*t))
         .map(str::to_string)
         .or_else(|| require_default_thread(&ws).ok().map(|td| td.slug.clone()));
+    let ex_base = format!("/library/{source}/e/{excerpt}");
     let Some(target_thread) = target_thread else {
-        return (
+        return form_error_response(
+            &headers,
+            &ex_base,
             StatusCode::BAD_REQUEST,
             "No threads exist yet; create a thread first",
-        )
-            .into_response();
+        );
     };
     let active_audits = find_active_audit_cards(&ws, &source, &excerpt);
     let existing_active = active_audits
@@ -851,7 +864,7 @@ pub async fn library_audit_excerpt_handler(
             };
             Redirect::to(&format!("/t/{target_thread}/c/{}?msg={msg}", out.slug)).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => form_error_response(&headers, &ex_base, StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -872,21 +885,29 @@ pub async fn library_suspect_excerpt_handler(
     Form(form): Form<SetExcerptSuspectForm>,
 ) -> Response {
     let json_mode = wants_json(&headers);
+    let ex_base = append_thread_param(
+        &format!("/library/{source}/e/{excerpt}"),
+        form.t.as_deref(),
+        &state.root,
+    );
     let err_resp = |code: StatusCode, msg: String| {
         if json_mode {
             json_error(code, msg)
-        } else {
+        } else if code == StatusCode::FORBIDDEN {
             (code, msg).into_response()
+        } else {
+            form_error_response(&headers, &ex_base, code, msg)
         }
     };
     if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return err_resp(code, msg);
     }
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "Invalid source or excerpt slug".into(),
-        );
+        return if json_mode {
+            json_error(StatusCode::BAD_REQUEST, "Invalid source or excerpt slug")
+        } else {
+            (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response()
+        };
     }
     let flag = match form.suspect.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => true,
@@ -947,21 +968,29 @@ pub async fn library_verify_excerpt_handler(
     Form(form): Form<VerifyExcerptForm>,
 ) -> Response {
     let json_mode = wants_json(&headers);
+    let ex_base = append_thread_param(
+        &format!("/library/{source}/e/{excerpt}"),
+        form.t.as_deref(),
+        &state.root,
+    );
     let err_resp = |code: StatusCode, msg: String| {
         if json_mode {
             json_error(code, msg)
-        } else {
+        } else if code == StatusCode::FORBIDDEN {
             (code, msg).into_response()
+        } else {
+            form_error_response(&headers, &ex_base, code, msg)
         }
     };
     if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return err_resp(code, msg);
     }
     if !is_valid_slug(&source) || !is_valid_slug(&excerpt) {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "Invalid source or excerpt slug".into(),
-        );
+        return if json_mode {
+            json_error(StatusCode::BAD_REQUEST, "Invalid source or excerpt slug")
+        } else {
+            (StatusCode::BAD_REQUEST, "Invalid source or excerpt slug").into_response()
+        };
     }
     let target_status = match form.status.as_deref().map(str::trim) {
         None | Some("") | Some("verified") => ExcerptStatus::Verified,
@@ -1079,7 +1108,14 @@ pub async fn library_verify_all_excerpts_handler(
             );
             Redirect::to(&dest).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => {
+            let base = append_thread_param(
+                &format!("/library/{source}"),
+                form.t.as_deref(),
+                &state.root,
+            );
+            form_error_response(&headers, &base, StatusCode::BAD_REQUEST, e.to_string())
+        }
     }
 }
 

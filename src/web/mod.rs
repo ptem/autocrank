@@ -228,6 +228,55 @@ fn wants_json(headers: &HeaderMap) -> bool {
         .is_some_and(|s| s.contains("application/json"))
 }
 
+fn wants_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("text/html"))
+}
+
+fn form_error_response(
+    headers: &HeaderMap,
+    redirect_base: &str,
+    status: StatusCode,
+    msg: impl AsRef<str>,
+) -> Response {
+    let msg = msg.as_ref();
+    if wants_html(headers) {
+        let clipped: String = msg.chars().take(280).collect();
+        let sep = if redirect_base.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        let url = format!("{redirect_base}{sep}err={}", percent_encode_query(&clipped));
+        Redirect::to(&url).into_response()
+    } else {
+        (status, msg.to_string()).into_response()
+    }
+}
+
+fn save_ok_response(headers: &HeaderMap, redirect_url: &str) -> Response {
+    if wants_json(headers) {
+        axum::Json(serde_json::json!({ "ok": true, "redirect": redirect_url })).into_response()
+    } else {
+        Redirect::to(redirect_url).into_response()
+    }
+}
+
+fn save_err_response(headers: &HeaderMap, status: StatusCode, msg: impl Into<String>) -> Response {
+    let msg = msg.into();
+    if wants_json(headers) {
+        (
+            status,
+            axum::Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response()
+    } else {
+        (status, msg).into_response()
+    }
+}
+
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (
         status,

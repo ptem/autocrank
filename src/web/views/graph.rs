@@ -1,6 +1,6 @@
 use super::shell::{
-    AccessMode, PageChrome, badge_class, card_kind_code, page_shell, render_live_chip,
-    render_status_chip,
+    AccessMode, PageChrome, badge_class, card_kind_code, page_shell, render_driver_options,
+    render_live_chip, render_priority_badge, render_status_chip,
 };
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
 use crate::graph::{GraphScope, build_dag_layout};
@@ -238,6 +238,74 @@ fn render_suspect_source_row(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal taint sign-off row collector shared by card and queue modals"
+)]
+fn collect_taint_signoff_rows(
+    ws: &Workspace,
+    thread: &str,
+    st: &crate::model::DerivedClaimState,
+    direct_only: bool,
+    seen: &mut BTreeSet<String>,
+    mode: AccessMode,
+    include_suspect: bool,
+    include_fallback_msg: bool,
+) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut excerpt_sources: BTreeSet<String> = BTreeSet::new();
+    for entry in &st.taint_entries {
+        if entry.direct == direct_only
+            && entry.category == TaintCategory::HumanSignoff
+            && let Some((ref sid, _)) = entry.excerpt_ref
+        {
+            excerpt_sources.insert(sid.clone());
+        }
+    }
+    if include_suspect {
+        for entry in &st.taint_entries {
+            if entry.direct == direct_only
+                && entry.category == TaintCategory::SuspectSource
+                && let Some((ref sid, ref ex)) = entry.excerpt_ref
+                && seen.insert(format!("sus:{sid}#{ex}"))
+            {
+                let via = if direct_only {
+                    None
+                } else {
+                    entry.origin.as_deref()
+                };
+                rows.push(render_suspect_source_row(ws, thread, sid, ex, via, mode));
+            }
+        }
+    }
+    for entry in &st.taint_entries {
+        if entry.direct != direct_only || entry.category != TaintCategory::HumanSignoff {
+            continue;
+        }
+        let via = if direct_only {
+            None
+        } else {
+            entry.origin.as_deref()
+        };
+        if let Some((ref sid, ref ex)) = entry.excerpt_ref {
+            let ex_ref = format!("{sid}#{ex}");
+            if seen.insert(format!("ex:{ex_ref}")) {
+                rows.push(render_excerpt_signoff_row(ws, thread, &ex_ref, via, mode));
+            }
+        } else if let Some((_, sid)) = entry.message.split_once(" source: ") {
+            if !excerpt_sources.contains(sid) && seen.insert(format!("src:{sid}")) {
+                rows.push(render_excerpt_signoff_row(ws, thread, sid, via, mode));
+            }
+        } else if include_fallback_msg && seen.insert(entry.message.clone()) {
+            rows.push(format!(
+                r#"<div class="cb-modal-row"><div class="small">{}</div></div>"#,
+                escape_html(&entry.message)
+            ));
+        }
+    }
+    rows
+}
+
 /// Renders the HTML fragment injected into `#cb-signoff-modal`.
 pub fn render_signoff_modal_fragment(
     ws: &Workspace,
@@ -257,108 +325,29 @@ pub fn render_signoff_modal_fragment(
                     .to_string();
             };
 
-            let mut direct_rows = Vec::new();
             let mut seen_direct: BTreeSet<String> = BTreeSet::new();
-            let mut direct_excerpt_sources: BTreeSet<String> = BTreeSet::new();
-            for entry in &st.taint_entries {
-                if entry.direct
-                    && entry.category == TaintCategory::SuspectSource
-                    && let Some((ref sid, ref ex)) = entry.excerpt_ref
-                    && seen_direct.insert(format!("sus:{sid}#{ex}"))
-                {
-                    direct_rows.push(render_suspect_source_row(ws, thread, sid, ex, None, mode));
-                }
-            }
-            for entry in &st.taint_entries {
-                if entry.direct
-                    && entry.category == TaintCategory::HumanSignoff
-                    && let Some((ref sid, _)) = entry.excerpt_ref
-                {
-                    direct_excerpt_sources.insert(sid.clone());
-                }
-            }
-            for entry in &st.taint_entries {
-                if !entry.direct || entry.category != TaintCategory::HumanSignoff {
-                    continue;
-                }
-                if let Some((ref sid, ref ex)) = entry.excerpt_ref {
-                    let ex_ref = format!("{sid}#{ex}");
-                    if seen_direct.insert(ex_ref.clone()) {
-                        direct_rows
-                            .push(render_excerpt_signoff_row(ws, thread, &ex_ref, None, mode));
-                    }
-                } else if let Some((_, sid)) = entry.message.split_once(" source: ") {
-                    if !direct_excerpt_sources.contains(sid)
-                        && seen_direct.insert(format!("src:{sid}"))
-                    {
-                        direct_rows.push(render_excerpt_signoff_row(ws, thread, sid, None, mode));
-                    }
-                } else if seen_direct.insert(entry.message.clone()) {
-                    direct_rows.push(format!(
-                        r#"<div class="cb-modal-row"><div class="small">{}</div></div>"#,
-                        escape_html(&entry.message)
-                    ));
-                }
-            }
+            let direct_rows = collect_taint_signoff_rows(
+                ws,
+                thread,
+                st,
+                true,
+                &mut seen_direct,
+                mode,
+                true,
+                true,
+            );
 
-            let mut inherited_rows = Vec::new();
             let mut seen_inherited: BTreeSet<String> = BTreeSet::new();
-            let mut inherited_excerpt_sources: BTreeSet<String> = BTreeSet::new();
-            for entry in &st.taint_entries {
-                if !entry.direct
-                    && entry.category == TaintCategory::HumanSignoff
-                    && let Some((ref sid, _)) = entry.excerpt_ref
-                {
-                    inherited_excerpt_sources.insert(sid.clone());
-                }
-            }
-            for entry in &st.taint_entries {
-                if entry.direct {
-                    continue;
-                }
-                match entry.category {
-                    TaintCategory::SuspectSource => {
-                        if let Some((ref sid, ref ex)) = entry.excerpt_ref
-                            && seen_inherited.insert(format!("sus:{sid}#{ex}"))
-                        {
-                            inherited_rows.push(render_suspect_source_row(
-                                ws,
-                                thread,
-                                sid,
-                                ex,
-                                entry.origin.as_deref(),
-                                mode,
-                            ));
-                        }
-                    }
-                    TaintCategory::HumanSignoff => {
-                        if let Some((ref sid, ref ex)) = entry.excerpt_ref {
-                            let ex_ref = format!("{sid}#{ex}");
-                            if seen_inherited.insert(format!("ex:{ex_ref}")) {
-                                inherited_rows.push(render_excerpt_signoff_row(
-                                    ws,
-                                    thread,
-                                    &ex_ref,
-                                    entry.origin.as_deref(),
-                                    mode,
-                                ));
-                            }
-                        } else if let Some((_, sid)) = entry.message.split_once(" source: ")
-                            && !inherited_excerpt_sources.contains(sid)
-                            && seen_inherited.insert(format!("src:{sid}"))
-                        {
-                            inherited_rows.push(render_excerpt_signoff_row(
-                                ws,
-                                thread,
-                                sid,
-                                entry.origin.as_deref(),
-                                mode,
-                            ));
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let inherited_rows = collect_taint_signoff_rows(
+                ws,
+                thread,
+                st,
+                false,
+                &mut seen_inherited,
+                mode,
+                true,
+                false,
+            );
 
             let mut out = format!(
                 r#"<div class="cb-modal-summary">
@@ -441,7 +430,6 @@ fn render_signoff_queue_modal(
             continue;
         };
         let mut rows = Vec::new();
-        let mut item_excerpt_sources: BTreeSet<String> = BTreeSet::new();
         for (sid, ex) in &item.suspect_excerpts {
             if seen_global.insert(format!("sus:{sid}#{ex}")) {
                 rows.push(render_suspect_source_row(
@@ -454,42 +442,16 @@ fn render_signoff_queue_modal(
                 ));
             }
         }
-        for entry in &st.taint_entries {
-            if entry.direct
-                && entry.category == TaintCategory::HumanSignoff
-                && let Some((ref sid, _)) = entry.excerpt_ref
-            {
-                item_excerpt_sources.insert(sid.clone());
-            }
-        }
-        for entry in &st.taint_entries {
-            if !entry.direct || entry.category != TaintCategory::HumanSignoff {
-                continue;
-            }
-            if let Some((ref sid, ref ex)) = entry.excerpt_ref {
-                let ex_ref = format!("{sid}#{ex}");
-                if seen_global.insert(format!("ex:{ex_ref}")) {
-                    rows.push(render_excerpt_signoff_row(
-                        ws,
-                        &item.thread,
-                        &ex_ref,
-                        None,
-                        mode,
-                    ));
-                }
-            } else if let Some((_, sid)) = entry.message.split_once(" source: ")
-                && !item_excerpt_sources.contains(sid)
-                && seen_global.insert(format!("src:{sid}"))
-            {
-                rows.push(render_excerpt_signoff_row(
-                    ws,
-                    &item.thread,
-                    sid,
-                    None,
-                    mode,
-                ));
-            }
-        }
+        rows.extend(collect_taint_signoff_rows(
+            ws,
+            &item.thread,
+            st,
+            true,
+            &mut seen_global,
+            mode,
+            false,
+            false,
+        ));
         if item.is_abstained {
             let reason_txt = item
                 .abstain_reason
@@ -1376,12 +1338,12 @@ pub fn render_graph_page(
             let fl_cls = if n.foot_left_err { "t-err" } else { "t-sub" };
             let sid_attr = n.source_id.as_deref().map(escape_html).unwrap_or_default();
             nodes_html.push_str(&format!(
-                r#"<div class="cb-node cb-source st-{st_tone}{sus_cls}" data-id="{id_esc}" data-role="source" data-source-id="{sid_attr}" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
+                r#"<div class="cb-node cb-source st-{st_tone}{sus_cls}" role="group" data-id="{id_esc}" data-role="source" data-source-id="{sid_attr}" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
   <div class="slot-top">
     <span class="slot-top-left"><span class="c-kind is-src">SRC</span>{pages_html}</span>
     <span class="slot-top-right"><span class="slot-status-wrap">{chip_html}</span><a class="cb-open-link" href="{href_esc}" draggable="false" title="Open in Library" aria-label="Open source">&#8599;</a></span>
   </div>
-  <div class="cb-card-title slot-title-1">{title_esc}</div>
+  <button type="button" class="cb-card-title slot-title-1" aria-pressed="false">{title_esc}</button>
   <div class="slot-foot">
     <span class="slot-foot-left mono {fl_cls}">{fl}</span>
     <span class="slot-foot-right mono {fr_tone}">{fr}</span>
@@ -1429,17 +1391,18 @@ pub fn render_graph_page(
                 .map(|r| format!(r#"<span class="c-rank">#{r}</span>"#))
                 .unwrap_or_default();
             let prio_pill = if n.card_kind == Some(CardKind::Claim) {
-                if n.raw_priority == CardPriority::High {
-                    r#"<span class="rail-prio is-high" title="High frontier priority">HIGH</span>"#
-                } else if n.effective_priority == CardPriority::High && n.needs_proof_work {
-                    r#"<span class="rail-prio is-high" title="Inherited high frontier priority (blocks a high-priority card)">HIGH</span>"#
+                let eff_display = if n.raw_priority == CardPriority::High
+                    || (n.effective_priority == CardPriority::High && n.needs_proof_work)
+                {
+                    CardPriority::High
                 } else if n.effective_priority == CardPriority::Low {
-                    r#"<span class="rail-prio is-low" title="Low frontier priority">LOW</span>"#
+                    CardPriority::Low
                 } else {
-                    ""
-                }
+                    CardPriority::Normal
+                };
+                render_priority_badge(n.raw_priority, eff_display, "Low frontier priority")
             } else {
-                ""
+                String::new()
             };
             let lock_icon = if n.statement_lock_broken {
                 r#"<span class="c-lock is-err" title="Statement lock broken">&#x1F513;</span>"#
@@ -1448,11 +1411,15 @@ pub fn render_graph_page(
             } else {
                 ""
             };
-            let chip_html = if is_ref_running {
+            let static_chip_html = render_status_chip(st_tone, &n.quiet_code, n.human_verified);
+            let (chip_html, static_chip_attr) = if is_ref_running {
                 let stage = live_det.map_or("REF", |d| d.stage_code.as_str());
-                render_live_chip(stage)
+                (
+                    render_live_chip(stage),
+                    format!(r#" data-static-chip="{}""#, escape_html(&static_chip_html)),
+                )
             } else {
-                render_status_chip(st_tone, &n.quiet_code, n.human_verified)
+                (static_chip_html, String::new())
             };
             let (fl_text, fl_title, fl_cls, fr_text, fr_tone) = if is_ref_running {
                 let raw_m = live_det.map_or("referee", |d| d.model_raw.as_str());
@@ -1469,13 +1436,13 @@ pub fn render_graph_page(
             };
 
             nodes_html.push_str(&format!(
-                r#"<div class="{ncls}" data-id="{id_esc}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{s_fl}" data-foot-left-err="{s_fl_err}" data-foot-right="{s_fr}" data-foot-right-tone="{s_fr_tone}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
+                r#"<div class="{ncls}" role="group" data-id="{id_esc}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}"{static_chip_attr} data-foot-left="{s_fl}" data-foot-left-err="{s_fl_err}" data-foot-right="{s_fr}" data-foot-right-tone="{s_fr_tone}" data-role="card" style="left:{nx:.1}px;top:{ny:.1}px;width:{w:.1}px;height:{h:.1}px">
   <div class="top-sweep" aria-hidden="true"></div>
   <div class="slot-top">
     <span class="slot-top-left">{thread_prefix}<span class="c-kind">{kind_lbl}</span>{frontier_pill}{prio_pill}{lock_icon}</span>
     <span class="slot-top-right"><span class="slot-status-wrap">{chip_html}</span><a class="cb-open-link" href="{href_esc}" draggable="false" title="Open in Workbench" aria-label="Open card">&#8599;</a></span>
   </div>
-  <div class="cb-card-title slot-title-2">{title_esc}</div>
+  <button type="button" class="cb-card-title slot-title-2" aria-pressed="false">{title_esc}</button>
   <div class="slot-foot">
     <span class="slot-foot-left mono {fl_cls}" title="{fl_title_esc}">{fl_esc}</span>
     <span class="slot-foot-right mono {fr_tone}">{fr_esc}</span>
@@ -1679,26 +1646,12 @@ pub fn render_graph_page(
             "maxY": stage_h - 92.0,
         }
     });
-    let payload_json = serde_json::to_string(&payload)
-        .unwrap_or_else(|_| "{}".into())
-        .replace("</", "<\\/");
+    let payload_json = crate::web::state::json_for_script(&payload);
 
     let ref_action_html = if live_ctx.is_some() {
         if !runnable.is_empty() {
-            let mut ref_opts = String::new();
-            let def_name = default_ref_driver.as_deref().unwrap_or("");
-            for (name, cfg) in &runnable {
-                let sel = if *name == def_name { " selected" } else { "" };
-                let kind_lbl = match cfg {
-                    DriverConfig::Cli { .. } => "CLI",
-                    DriverConfig::OpenAiCompat { .. } => "API/local",
-                    DriverConfig::Anthropic { .. } => "API",
-                };
-                ref_opts.push_str(&format!(
-                    r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
-                    n = escape_html(name)
-                ));
-            }
+            let ref_opts =
+                render_driver_options(&runnable, default_ref_driver.as_deref().unwrap_or(""));
             format!(
                 r##"<div id="cb-insp-ref-wrap" class="cb-insp-ref-wrap" hidden>
           <select id="cb-insp-driver" class="cb-insp-driver" aria-label="Referee driver">{ref_opts}</select>
@@ -1800,20 +1753,15 @@ pub fn render_graph_page(
             } else {
                 " checked"
             };
-            let prio_badge = match fc.effective_priority {
-                CardPriority::High => {
-                    let tip = if fc.raw_priority == CardPriority::High {
-                        "High frontier priority"
-                    } else {
-                        "Inherited high frontier priority (blocks a high-priority card)"
-                    };
-                    format!(r#" <span class="rail-prio is-high" title="{tip}">HIGH</span>"#)
-                }
-                CardPriority::Low => {
-                    r#" <span class="rail-prio is-low" title="Low frontier priority (unchecked by default)">LOW</span>"#
-                        .to_string()
-                }
-                CardPriority::Normal => String::new(),
+            let prio_badge_raw = render_priority_badge(
+                fc.raw_priority,
+                fc.effective_priority,
+                "Low frontier priority (unchecked by default)",
+            );
+            let prio_badge = if prio_badge_raw.is_empty() {
+                String::new()
+            } else {
+                format!(" {prio_badge_raw}")
             };
             frontier_checklist_html.push_str(&format!(
                 r#"<label class="cb-swarm-check">
@@ -1845,20 +1793,15 @@ pub fn render_graph_page(
             let ck = format!("{}/{}", nfc.thread, nfc.slug);
             let fp_flag = if *has_fp { "1" } else { "0" };
             let prio_str = nfc.effective_priority.label();
-            let prio_badge = match nfc.effective_priority {
-                CardPriority::High => {
-                    let tip = if nfc.raw_priority == CardPriority::High {
-                        "High frontier priority"
-                    } else {
-                        "Inherited high frontier priority (blocks a high-priority card)"
-                    };
-                    format!(r#" <span class="rail-prio is-high" title="{tip}">HIGH</span>"#)
-                }
-                CardPriority::Low => {
-                    r#" <span class="rail-prio is-low" title="Low frontier priority">LOW</span>"#
-                        .to_string()
-                }
-                CardPriority::Normal => String::new(),
+            let prio_badge_raw = render_priority_badge(
+                nfc.raw_priority,
+                nfc.effective_priority,
+                "Low frontier priority",
+            );
+            let prio_badge = if prio_badge_raw.is_empty() {
+                String::new()
+            } else {
+                format!(" {prio_badge_raw}")
             };
             let up_note = if open_up.is_empty() {
                 String::new()
@@ -1908,25 +1851,11 @@ pub fn render_graph_page(
             ));
         }
         let def_ref = default_ref_driver.as_deref().unwrap_or("");
-        let mut ref_opts_sw = String::new();
-        let mut so_opts_sw =
-            String::from(r#"<option value="" selected>Disabled (primary referee only)</option>"#);
-        for (name, cfg) in &runnable {
-            let sel = if *name == def_ref { " selected" } else { "" };
-            let kind_lbl = match cfg {
-                DriverConfig::Cli { .. } => "CLI",
-                DriverConfig::OpenAiCompat { .. } => "API/local",
-                DriverConfig::Anthropic { .. } => "API",
-            };
-            ref_opts_sw.push_str(&format!(
-                r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
-                n = escape_html(name)
-            ));
-            so_opts_sw.push_str(&format!(
-                r#"<option value="{n}">{n} ({kind_lbl})</option>"#,
-                n = escape_html(name)
-            ));
-        }
+        let ref_opts_sw = render_driver_options(&runnable, def_ref);
+        let so_opts_sw = format!(
+            r#"<option value="" selected>Disabled (primary referee only)</option>{}"#,
+            render_driver_options(&runnable, "")
+        );
         let effort_opts = |sel_eff: crate::model::EffortLevel| -> String {
             let cur = sel_eff.as_str();
             ["low", "medium", "high", "max"]
@@ -2482,10 +2411,32 @@ pub fn render_graph_page(
     }});
   }}
 
+  function ensureNodeInView(el) {{
+    if (!el || !vp) return;
+    var vr = vp.getBoundingClientRect();
+    var nr = el.getBoundingClientRect();
+    if (!vr.width || !vr.height || !nr.width || !nr.height) return;
+    var pad = 28;
+    if (nr.left >= vr.left + pad && nr.right <= vr.right - pad && nr.top >= vr.top + pad && nr.bottom <= vr.bottom - pad) {{
+      return;
+    }}
+    var dx = 0, dy = 0;
+    if (nr.left < vr.left + pad) dx = (vr.left + pad) - nr.left;
+    else if (nr.right > vr.right - pad) dx = (vr.right - pad) - nr.right;
+    if (nr.top < vr.top + pad) dy = (vr.top + pad) - nr.top;
+    else if (nr.bottom > vr.bottom - pad) dy = (vr.bottom - pad) - nr.bottom;
+    tx += dx;
+    ty += dy;
+    applyTransform();
+  }}
+
   function bindNodeInteractions(el) {{
     if (el.getAttribute("data-cb-bound") === "1") return;
     el.setAttribute("data-cb-bound", "1");
     var id = el.getAttribute("data-id");
+    el.addEventListener("focusin", function () {{
+      ensureNodeInView(el);
+    }});
     el.addEventListener("mouseenter", function () {{
       if (!pinnedId) {{ hoveredId = id; renderHighlight(); }}
     }});
@@ -2554,8 +2505,13 @@ pub fn render_graph_page(
     if (ck) {{
       cardElByKey[ck] = el;
       var sw = el.querySelector(".slot-status-wrap");
-      if (sw && !el.classList.contains("is-ref-running")) {{
-        origCardChips[ck] = sw.innerHTML;
+      if (sw) {{
+        var staticChip = el.getAttribute("data-static-chip");
+        if (staticChip != null) {{
+          origCardChips[ck] = staticChip;
+        }} else if (!el.classList.contains("is-ref-running")) {{
+          origCardChips[ck] = sw.innerHTML;
+        }}
       }}
     }}
   }});
@@ -2753,6 +2709,7 @@ pub fn render_graph_page(
 
         var stackEl = document.createElement("div");
         stackEl.className = "cb-node cb-source cb-src-stack-collapsed st-" + sum.tone + (sum.susp > 0 ? " is-suspect" : "");
+        stackEl.setAttribute("role", "group");
         stackEl.setAttribute("data-id", stackId);
         stackEl.setAttribute("data-role", "source");
         stackEl.setAttribute("data-source-id", g.sid);
@@ -2763,7 +2720,7 @@ pub fn render_graph_page(
         stackEl.innerHTML =
           '<div class="slot-top">' +
             '<span class="slot-top-left">' +
-              '<button type="button" class="cb-stack-chev" data-toggle-stack="' + escHtml(g.sid) + '" title="Expand ' + sum.total + ' excerpts" aria-label="Expand excerpts">' + chevSvg() + '</button>' +
+              '<button type="button" class="cb-stack-chev" aria-expanded="false" data-toggle-stack="' + escHtml(g.sid) + '" title="Expand ' + sum.total + ' excerpts" aria-label="Expand excerpts">' + chevSvg() + '</button>' +
               '<span class="c-kind is-src">SRC &middot; ' + escHtml(g.blob) + '</span>' +
             '</span>' +
             '<span class="slot-top-right">' +
@@ -2771,7 +2728,7 @@ pub fn render_graph_page(
               '<a class="cb-open-link" draggable="false" title="Open in Library" aria-label="Open source">&#8599;</a>' +
             '</span>' +
           '</div>' +
-          '<div class="cb-card-title slot-title-1" style="padding-left:19px">' + escHtml(g.citation) + '</div>' +
+          '<button type="button" class="cb-card-title slot-title-1" aria-pressed="false" style="padding-left:19px">' + escHtml(g.citation) + '</button>' +
           '<div class="slot-foot" style="padding-left:19px">' +
             '<span class="slot-foot-left mono t-sub">' + sum.total + ' excerpts &middot; click &rsaquo;</span>' +
             '<span class="slot-foot-right mono t-sub">' + sum.citeCount + (sum.citeCount === 1 ? ' use' : ' uses') + '</span>' +
@@ -2809,13 +2766,13 @@ pub fn render_graph_page(
         frameEl.style.width = SRC_FRAME_W.toFixed(1) + "px";
         frameEl.style.height = frameH.toFixed(1) + "px";
         frameEl.innerHTML =
-          '<div class="cb-src-group-bar" data-toggle-stack="' + escHtml(g.sid) + '" title="Collapse ' + escHtml(g.citation) + '">' +
+          '<button type="button" class="cb-src-group-bar" aria-expanded="true" data-toggle-stack="' + escHtml(g.sid) + '" title="Collapse ' + escHtml(g.citation) + '">' +
             '<span class="cb-src-group-bar-left">' +
               '<span class="cb-stack-chev is-open">' + chevSvg() + '</span>' +
               '<span class="cb-src-group-name">' + escHtml(g.citation) + '</span>' +
             '</span>' +
             statusChipHtml(sum.tone, sum.code) +
-          '</div>' +
+          '</button>' +
           '<div class="cb-src-group-scroll" style="height:' + bodyH.toFixed(1) + 'px"></div>';
         var scrollEl = frameEl.querySelector(".cb-src-group-scroll");
         var childEls = Object.create(null);
@@ -3305,17 +3262,36 @@ pub fn render_graph_page(
     var s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
     return s < 60 ? (s + "s") : (Math.floor(s / 60) + "m " + (s % 60) + "s");
   }}
-  function makeLiveChipHtml(stageCode) {{
-    return '<span class="st-chip t-live cb-ref-light is-on"><svg class="spin-arc" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="var(--live)" stroke-width="2" stroke-linecap="round"/></svg><span class="live-stage">' + stageCode + '</span></span>';
+  function ensureLiveChip(sw, stageCode) {{
+    if (!sw) return;
+    var stage = String(stageCode || "REF");
+    if (sw.getAttribute("data-live-stage") === stage && sw.querySelector(".cb-ref-light")) {{
+      return;
+    }}
+    var existingStage = sw.querySelector(".cb-ref-light .live-stage");
+    if (existingStage) {{
+      existingStage.textContent = stage;
+      sw.setAttribute("data-live-stage", stage);
+      return;
+    }}
+    sw.innerHTML = '<span class="st-chip t-live cb-ref-light is-on"><svg class="spin-arc" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="var(--live)" stroke-width="2" stroke-linecap="round"/></svg><span class="live-stage"></span></span>';
+    var lbl = sw.querySelector(".live-stage");
+    if (lbl) lbl.textContent = stage;
+    sw.setAttribute("data-live-stage", stage);
   }}
 
-  function syncRefLights() {{
+  function activeSwarmCardMap() {{
     var swarmByKey = Object.create(null);
     if (swarmRun && swarmRun.cards) {{
       swarmRun.cards.forEach(function (c) {{
         if (isSwarmPhaseActive(c.phase)) swarmByKey[c.key] = c;
       }});
     }}
+    return swarmByKey;
+  }}
+
+  function syncRefLights() {{
+    var swarmByKey = activeSwarmCardMap();
     Object.keys(cardElByKey).forEach(function (ck) {{
       var el = cardElByKey[ck];
       var swCard = swarmByKey[ck];
@@ -3334,7 +3310,7 @@ pub fn render_graph_page(
               : (swCard.phase === "checking" ? "CHK" : (swCard.phase === "refereeing" ? "REF" : (swCard.phase === "landing" ? "LAND" : "QUEUE"))));
         el.classList.remove("st-ok", "st-warn", "st-err", "st-mute");
         el.classList.add("st-live", "is-ref-running", "is-swarm-active");
-        if (sw) sw.innerHTML = makeLiveChipHtml(stage);
+        ensureLiveChip(sw, stage);
         if (fl) {{
           fl.textContent = (swarmRun && swarmRun.dev_driver) ? swarmRun.dev_driver : "cook";
           fl.className = "slot-foot-left mono t-sub";
@@ -3346,7 +3322,7 @@ pub fn render_graph_page(
       }} else if (refJid) {{
         el.classList.remove("st-ok", "st-warn", "st-err", "st-mute", "is-swarm-active");
         el.classList.add("st-live", "is-ref-running");
-        if (sw) sw.innerHTML = makeLiveChipHtml((det && det.stage_code) || "REF");
+        ensureLiveChip(sw, (det && det.stage_code) || "REF");
         if (fl) {{
           fl.textContent = (det && det.label) || "referee";
           fl.title = (det && (det.full_label || det.label)) || "";
@@ -3356,12 +3332,21 @@ pub fn render_graph_page(
           fr.textContent = (det && det.started_ms) ? fmtLiveElapsed(det.started_ms) : "live";
           fr.className = "slot-foot-right mono t-live";
         }}
-      }} else {{
+      }} else if (
+        el.classList.contains("st-live")
+        || el.classList.contains("is-ref-running")
+        || el.classList.contains("is-swarm-active")
+        || (sw && sw.hasAttribute("data-live-stage"))
+      ) {{
         el.classList.remove("st-live", "is-ref-running", "is-swarm-active");
         el.classList.add(staticTone);
-        if (sw && origCardChips[ck]) sw.innerHTML = origCardChips[ck];
+        if (sw) {{
+          sw.removeAttribute("data-live-stage");
+          if (origCardChips[ck] != null) sw.innerHTML = origCardChips[ck];
+        }}
         if (fl) {{
           fl.textContent = el.getAttribute("data-foot-left") || "";
+          fl.title = el.getAttribute("data-foot-left") || "";
           fl.className = "slot-foot-left mono " + (el.getAttribute("data-foot-left-err") === "1" ? "t-err" : "t-sub");
         }}
         if (fr) {{
@@ -3374,9 +3359,23 @@ pub fn render_graph_page(
     syncInspActions(activeId ? DATA.nodes[activeId] : null);
   }}
 
-  setInterval(function () {{
-    if (Object.keys(runningRefs).length > 0) syncRefLights();
-  }}, 1000);
+  function tickLiveElapsed() {{
+    var keys = Object.keys(runningRefs);
+    if (!keys.length) return;
+    var swarmByKey = activeSwarmCardMap();
+    keys.forEach(function (ck) {{
+      if (swarmByKey[ck]) return;
+      var el = cardElByKey[ck];
+      if (!el) return;
+      var det = runningDetails[ck];
+      var fr = el.querySelector(".slot-foot-right");
+      if (fr && det && det.started_ms) {{
+        fr.textContent = fmtLiveElapsed(det.started_ms);
+      }}
+    }});
+  }}
+
+  setInterval(tickLiveElapsed, 1000);
 
   function scheduleRefPoll() {{
     if (!DATA.liveRef) return;
@@ -3757,7 +3756,15 @@ pub fn render_graph_page(
     applyTransform();
   }}
 
+  function syncNodeAriaPressed() {{
+    nodeEls.forEach(function (el) {{
+      var btn = el.querySelector(".cb-card-title");
+      if (btn) btn.setAttribute("aria-pressed", el.getAttribute("data-id") === pinnedId ? "true" : "false");
+    }});
+  }}
+
   function renderHighlight() {{
+    syncNodeAriaPressed();
     if (frontierPeek) {{
       nodeEls.forEach(function (el) {{
         var isF = el.classList.contains("is-frontier");
@@ -4243,9 +4250,9 @@ pub fn render_graph_page(
         copyRefereePrompt(inspCopyPrompt, url);
       }} else {{
         fetch(url).then(function (r) {{ return r.text(); }}).then(function (txt) {{
-          if (navigator.clipboard) navigator.clipboard.writeText(txt);
-          inspCopyPrompt.textContent = "Copied!";
-          setTimeout(function () {{ inspCopyPrompt.textContent = "Copy referee prompt"; }}, 1800);
+          if (typeof window.autocrankCopyText === "function") {{
+            window.autocrankCopyText(inspCopyPrompt, txt, "Copied!", 1800);
+          }}
         }}).catch(function () {{}});
       }}
     }});

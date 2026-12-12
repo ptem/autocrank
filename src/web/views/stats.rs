@@ -963,27 +963,8 @@ pub fn render_stats_page(
       if (unwrapJsonString) {{
         try {{ text = JSON.parse(text); }} catch (_) {{}}
       }}
-      var orig = btn.textContent;
-      function done() {{
-        btn.textContent = "Copied";
-        setTimeout(function () {{ btn.textContent = orig; }}, 1600);
-      }}
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {{
-        navigator.clipboard.writeText(text).then(done, function () {{
-          fallbackCopy(text); done();
-        }});
-      }} else {{
-        fallbackCopy(text); done();
-      }}
-      function fallbackCopy(val) {{
-        var ta = document.createElement("textarea");
-        ta.value = val;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        try {{ document.execCommand("copy"); }} catch (_) {{}}
-        document.body.removeChild(ta);
+      if (typeof window.autocrankCopyText === "function") {{
+        window.autocrankCopyText(btn, text, "Copied", 1600);
       }}
     }}
   </script>

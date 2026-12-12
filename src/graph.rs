@@ -659,6 +659,80 @@ fn bezier_path(from: &GraphNode, to: &GraphNode, is_cycle: bool) -> String {
 
 /// Build a deterministic, crossing-minimized layered topological DAG layout for the Crank Board.
 /// Pure Rust, zero external JS layout dependencies; identical layout in live server & static exports.
+/// Canonical list of active blocker messages for a card, shared by Crank Board,
+/// Workbench left rail, and Workbench header so blocker counts never diverge.
+pub fn card_blockers(st: &DerivedClaimState, ev: Option<&EvidenceFile>) -> Vec<String> {
+    let ref_rec = ev.and_then(|e| e.referee.as_ref());
+    let mut blockers = Vec::new();
+    if st.statement_lock_broken {
+        blockers.push("Statement lock broken".into());
+    }
+    if st.state == EpistemicState::Falsified {
+        if st.referee_current
+            && let Some(r) = ref_rec
+            && r.verdict == RefereeVerdict::Fail
+            && let Some(lead) = r.lead_finding(140)
+        {
+            blockers.push(format!("Referee FAIL: {lead}"));
+        } else {
+            blockers.push("Falsified (failed check or FAIL verdict)".into());
+        }
+    } else if st.has_failed_check {
+        blockers.push("Bound check failed".into());
+    }
+    if st.state == EpistemicState::Cycle {
+        blockers.push("Circular dependency".into());
+    }
+    if st.state == EpistemicState::RefereeGap {
+        match ref_rec {
+            Some(r) if r.is_precheck() => {
+                let msg = r
+                    .lead_finding(140)
+                    .map(|l| format!("Pre-check blocked: {l}"))
+                    .unwrap_or_else(|| "Pre-check blocked".into());
+                blockers.push(msg);
+            }
+            Some(r) => {
+                let msg = r
+                    .lead_finding(140)
+                    .map(|l| format!("Referee gap: {l}"))
+                    .unwrap_or_else(|| "Open blind-referee gap".into());
+                blockers.push(msg);
+            }
+            None => blockers.push("Open blind-referee gap".into()),
+        }
+    }
+    if st.state == EpistemicState::RefereeAbstain {
+        let msg = ref_rec
+            .and_then(|r| r.lead_finding(140))
+            .map(|l| format!("Referee ABSTAIN: {l}"))
+            .unwrap_or_else(|| "Referee abstained (human review needed)".into());
+        blockers.push(msg);
+    }
+    if st.check_modified_since_referee {
+        blockers.push("Check script modified since last referee pass".into());
+    }
+    // Only Structural and SuspectSource taints count as red blockers; passive HumanSignoff
+    // (draft/ocr excerpts, scanned PDF) and Caveats are surfaced cleanly via Sign-off.
+    for te in &st.taint_entries {
+        let already_summarized = matches!(te.kind, TaintKind::StatementLockBroken)
+            || (te.kind == TaintKind::DependencyCycle && st.state == EpistemicState::Cycle)
+            || (te.kind == TaintKind::FormalCheckModified && st.check_modified_since_referee)
+            || (te.kind == TaintKind::OpenRefereeGap && st.state == EpistemicState::RefereeGap)
+            || (te.kind == TaintKind::AbstainSignoffNoteRequired
+                && st.state == EpistemicState::RefereeAbstain);
+        if matches!(
+            te.category,
+            TaintCategory::Structural | TaintCategory::SuspectSource
+        ) && !already_summarized
+            && !blockers.contains(&te.message)
+        {
+            blockers.push(te.message.clone());
+        }
+    }
+    blockers
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "legacy monolith; split incrementally"
@@ -1002,7 +1076,6 @@ pub fn build_dag_layout(
         };
         let (x, y) = pos_of.get(k).copied().unwrap_or((0.0, 0.0));
         let (w, h) = (CARD_W, CARD_H);
-        let ref_rec = td.evidence.get(&k.card).and_then(|e| e.referee.as_ref());
         let has_unchanged_ref_block = st.referee_current
             && !st.check_modified_since_referee
             && matches!(
@@ -1011,73 +1084,7 @@ pub fn build_dag_layout(
                     | EpistemicState::RefereeAbstain
                     | EpistemicState::Falsified
             );
-        let mut blockers = Vec::new();
-        if st.statement_lock_broken {
-            blockers.push("Statement lock broken".into());
-        }
-        if st.state == EpistemicState::Falsified {
-            if st.referee_current
-                && let Some(r) = ref_rec
-                && r.verdict == RefereeVerdict::Fail
-                && let Some(lead) = r.lead_finding(140)
-            {
-                blockers.push(format!("Referee FAIL: {lead}"));
-            } else {
-                blockers.push("Falsified (failed check or FAIL verdict)".into());
-            }
-        } else if st.has_failed_check {
-            blockers.push("Bound check failed".into());
-        }
-        if st.state == EpistemicState::Cycle {
-            blockers.push("Circular dependency".into());
-        }
-        if st.state == EpistemicState::RefereeGap {
-            match ref_rec {
-                Some(r) if r.is_precheck() => {
-                    let msg = r
-                        .lead_finding(140)
-                        .map(|l| format!("Pre-check blocked: {l}"))
-                        .unwrap_or_else(|| "Pre-check blocked".into());
-                    blockers.push(msg);
-                }
-                Some(r) => {
-                    let msg = r
-                        .lead_finding(140)
-                        .map(|l| format!("Referee gap: {l}"))
-                        .unwrap_or_else(|| "Open blind-referee gap".into());
-                    blockers.push(msg);
-                }
-                None => blockers.push("Open blind-referee gap".into()),
-            }
-        }
-        if st.state == EpistemicState::RefereeAbstain {
-            let msg = ref_rec
-                .and_then(|r| r.lead_finding(140))
-                .map(|l| format!("Referee ABSTAIN: {l}"))
-                .unwrap_or_else(|| "Referee abstained (human review needed)".into());
-            blockers.push(msg);
-        }
-        if st.check_modified_since_referee {
-            blockers.push("Check script modified since last referee pass".into());
-        }
-        // Only Structural and SuspectSource taints count as red blockers; passive HumanSignoff
-        // (draft/ocr excerpts, scanned PDF) and Caveats are surfaced cleanly via Sign-off.
-        for te in &st.taint_entries {
-            let already_summarized = matches!(te.kind, TaintKind::StatementLockBroken)
-                || (te.kind == TaintKind::DependencyCycle && st.state == EpistemicState::Cycle)
-                || (te.kind == TaintKind::FormalCheckModified && st.check_modified_since_referee)
-                || (te.kind == TaintKind::OpenRefereeGap && st.state == EpistemicState::RefereeGap)
-                || (te.kind == TaintKind::AbstainSignoffNoteRequired
-                    && st.state == EpistemicState::RefereeAbstain);
-            if matches!(
-                te.category,
-                TaintCategory::Structural | TaintCategory::SuspectSource
-            ) && !already_summarized
-                && !blockers.contains(&te.message)
-            {
-                blockers.push(te.message.clone());
-            }
-        }
+        let blockers = card_blockers(st, td.evidence.get(&k.card));
         if !blockers.is_empty() && !external_cards.contains(k) {
             blocker_count += 1;
         }
@@ -2498,5 +2505,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn card_blockers_deduplicates_and_matches_across_edge_cases() {
+        let base = || DerivedClaimState {
+            merkle_hash: "h".into(),
+            legacy_merkle_hash: None,
+            short_hash: "h".into(),
+            statement_hash: "s".into(),
+            kind: CardKind::Claim,
+            state: EpistemicState::Untested,
+            label: "Untested".into(),
+            tone: BadgeTone::Muted,
+            is_clean_green: false,
+            taints: vec![],
+            taint_entries: vec![],
+            diagnostics: vec![],
+            referee_current: false,
+            referee_stale: false,
+            human_current: false,
+            human_stale: false,
+            referee_gap_waived: false,
+            has_passed_falsification: false,
+            has_passed_formal: false,
+            has_any_passed_check: false,
+            has_cx_witness: false,
+            has_failed_check: false,
+            statement_locked: false,
+            statement_lock_broken: false,
+            check_modified_since_referee: false,
+        };
+
+        // 1. Formal claim with modified check since referee: deduplicates FormalCheckModified taint.
+        let mut st1 = base();
+        st1.check_modified_since_referee = true;
+        st1.taint_entries.push(TaintEntry {
+            kind: TaintKind::FormalCheckModified,
+            category: TaintCategory::Structural,
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+            message: "formal check added or modified since last referee pass".into(),
+        });
+        assert_eq!(card_blockers(&st1, None).len(), 1);
+
+        // 2. Non-formal claim with modified check since referee (no taint entry): 1 blocker.
+        let mut st2 = base();
+        st2.check_modified_since_referee = true;
+        assert_eq!(card_blockers(&st2, None).len(), 1);
+
+        // 3. Cycle with DependencyCycle taint: deduplicates to 1 blocker.
+        let mut st3 = base();
+        st3.state = EpistemicState::Cycle;
+        st3.taint_entries.push(TaintEntry {
+            kind: TaintKind::DependencyCycle,
+            category: TaintCategory::Structural,
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+            message: "dependency cycle".into(),
+        });
+        assert_eq!(card_blockers(&st3, None).len(), 1);
+
+        // 4. Direct/inherited Structural + SuspectSource taints without direct state flags.
+        let mut st4 = base();
+        st4.taint_entries.push(TaintEntry {
+            kind: TaintKind::SuspectSource,
+            category: TaintCategory::SuspectSource,
+            direct: true,
+            origin: None,
+            excerpt_ref: Some(("p1".into(), "e1".into())),
+            message: "suspect source p1#e1".into(),
+        });
+        st4.taint_entries.push(TaintEntry {
+            kind: TaintKind::BrokenReference,
+            category: TaintCategory::Structural,
+            direct: false,
+            origin: Some("t1/up".into()),
+            excerpt_ref: None,
+            message: "missing dep `ghost`".into(),
+        });
+        assert_eq!(card_blockers(&st4, None).len(), 2);
+
+        // 5. Failed Sanity check + RefereeGap (with OpenRefereeGap taint): 2 distinct blockers.
+        let mut st5 = base();
+        st5.has_failed_check = true;
+        st5.state = EpistemicState::RefereeGap;
+        st5.taint_entries.push(TaintEntry {
+            kind: TaintKind::OpenRefereeGap,
+            category: TaintCategory::Structural,
+            direct: true,
+            origin: None,
+            excerpt_ref: None,
+            message: "open referee gap".into(),
+        });
+        assert_eq!(card_blockers(&st5, None).len(), 2);
     }
 }

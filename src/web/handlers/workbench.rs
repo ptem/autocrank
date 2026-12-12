@@ -12,11 +12,11 @@ use crate::referee::{
 use crate::runners::run_bound_check_with_lock;
 use crate::web::views;
 use crate::web::{
-    ActiveJobInfo, AppState, append_job_line, html_partial_vary, is_job_running,
-    is_partial_request, json_partial_vary, load_ws, load_ws_api, merge_conflict_api_response,
-    next_job_id, register_job, require_default_thread, require_thread,
-    snapshot_active_referee_details, snapshot_active_referees, try_claim_active_job,
-    verify_mutation,
+    ActiveJobInfo, AppState, append_job_line, form_error_response, html_partial_vary,
+    is_job_running, is_partial_request, json_partial_vary, load_ws, load_ws_api,
+    merge_conflict_api_response, next_job_id, register_job, require_default_thread, require_thread,
+    save_err_response, save_ok_response, snapshot_active_referee_details, snapshot_active_referees,
+    try_claim_active_job, verify_mutation, wants_html,
 };
 use crate::workspace::{
     Workspace, create_card_with_seed, create_dead_end_card, create_thread, is_valid_slug,
@@ -65,6 +65,8 @@ pub async fn index_redirect(State(state): State<Arc<AppState>>) -> Result<Respon
 pub struct QueueQuery {
     filter: Option<String>,
     inactive: Option<String>,
+    msg: Option<String>,
+    err: Option<String>,
 }
 
 pub async fn thread_workbench_handler(
@@ -115,8 +117,8 @@ pub async fn thread_workbench_handler(
         first_claim,
         filter,
         q.inactive.is_some(),
-        None,
-        None,
+        q.msg.as_deref(),
+        q.err.as_deref(),
         None,
         chrome,
     );
@@ -742,7 +744,12 @@ pub async fn lock_statement_handler(
             Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Statement%20unlocked"))
                 .into_response(),
         ),
-        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string()).into_response()),
+        Err(e) => Err(form_error_response(
+            &headers,
+            &format!("/t/{thread}/c/{claim}"),
+            StatusCode::BAD_REQUEST,
+            e.to_string(),
+        )),
     }
 }
 
@@ -761,12 +768,14 @@ pub async fn set_claim_lifecycle_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    let card_url = format!("/t/{thread}/c/{claim}");
     let Some(lc) = Lifecycle::parse(&form.lifecycle) else {
-        return (
+        return form_error_response(
+            &headers,
+            &card_url,
             StatusCode::BAD_REQUEST,
             format!("Invalid lifecycle `{}`", form.lifecycle.trim()),
-        )
-            .into_response();
+        );
     };
     match set_claim_lifecycle(&state.root, &thread, &claim, lc) {
         Ok(()) => {
@@ -780,7 +789,7 @@ pub async fn set_claim_lifecycle_handler(
             ))
             .into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => form_error_response(&headers, &card_url, StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -899,12 +908,20 @@ pub async fn new_claim_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
+    let thread_url = format!("/t/{thread}");
     let kind = if form.kind.trim().is_empty() {
         CardKind::Claim
     } else {
         match CardKind::parse(&form.kind) {
             Some(k) => k,
-            None => return (StatusCode::BAD_REQUEST, "Invalid card kind").into_response(),
+            None => {
+                return form_error_response(
+                    &headers,
+                    &thread_url,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid card kind",
+                );
+            }
         }
     };
     let seed = (!form.seed_body.trim().is_empty()).then_some(form.seed_body.as_str());
@@ -938,7 +955,12 @@ pub async fn new_claim_handler(
                 };
                 return Redirect::to(&url).into_response();
             }
-            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+            form_error_response(
+                &headers,
+                &thread_url,
+                StatusCode::BAD_REQUEST,
+                e.to_string(),
+            )
         }
     }
 }
@@ -971,16 +993,31 @@ pub async fn new_dead_end_handler(
     if !is_valid_slug(&thread) {
         return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
     }
+    let src = form.source_card.trim();
+    let back_url = if !src.is_empty() && is_valid_slug(src) {
+        format!("/t/{thread}/c/{src}")
+    } else {
+        format!("/t/{thread}")
+    };
     let title = form.title.trim();
     if title.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Dead-end title cannot be empty").into_response();
+        return form_error_response(
+            &headers,
+            &back_url,
+            StatusCode::BAD_REQUEST,
+            "Dead-end title cannot be empty",
+        );
     }
-    let src = form.source_card.trim();
     let mut deps = Vec::new();
     let mut targets = Vec::new();
     if !src.is_empty() {
         if !is_valid_slug(src) {
-            return (StatusCode::BAD_REQUEST, "Invalid source card slug").into_response();
+            return form_error_response(
+                &headers,
+                &back_url,
+                StatusCode::BAD_REQUEST,
+                "Invalid source card slug",
+            );
         }
         match form.relation.trim() {
             "dep" => deps.push(src.to_string()),
@@ -1004,7 +1041,7 @@ pub async fn new_dead_end_handler(
         Ok((slug, _)) => {
             Redirect::to(&format!("/t/{thread}/c/{slug}?msg=Dead%20end%20logged")).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => form_error_response(&headers, &back_url, StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1036,7 +1073,15 @@ pub async fn run_referee_handler(
         == Some("1");
     let driver_name = form.driver.trim().to_string();
     if driver_name.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Missing referee driver").into_response();
+        if wants_async {
+            return (StatusCode::BAD_REQUEST, "Missing referee driver").into_response();
+        }
+        return form_error_response(
+            &headers,
+            &format!("/t/{thread}/c/{claim}"),
+            StatusCode::BAD_REQUEST,
+            "Missing referee driver",
+        );
     }
     let card_key = format!("{thread}/{claim}");
     let new_job_id = next_job_id("ref");
@@ -1550,19 +1595,23 @@ pub async fn save_claim_handler(
     AxPath((thread, claim)): AxPath<(String, String)>,
     Form(form): Form<SaveClaimForm>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
+    if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return save_err_response(&headers, code, msg);
     }
     if !is_valid_slug(&thread) || !is_valid_slug(&claim) {
-        return (StatusCode::BAD_REQUEST, "Invalid thread or claim slug").into_response();
+        return save_err_response(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "Invalid thread or claim slug",
+        );
     }
     // Validate frontmatter BEFORE writing to disk!
     if let Err(e) = split_frontmatter(&form.raw_text) {
-        return (
+        return save_err_response(
+            &headers,
             StatusCode::BAD_REQUEST,
             format!("Refusing to save invalid claim frontmatter: {e}"),
-        )
-            .into_response();
+        );
     }
     let path = state
         .root
@@ -1571,29 +1620,31 @@ pub async fn save_claim_handler(
         .join("cards")
         .join(format!("{claim}.md"));
     if !path.is_file() {
-        return (
+        return save_err_response(
+            &headers,
             StatusCode::NOT_FOUND,
             "Claim file not found (it may have been deleted or renamed).",
-        )
-            .into_response();
+        );
     }
     let existing = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return save_err_response(&headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
     };
     let cur_sha = sha256_bytes(&existing);
     if cur_sha != form.expected_sha256 {
-        return (
+        return save_err_response(
+            &headers,
             StatusCode::CONFLICT,
             "File changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering.",
-        )
-            .into_response();
+        );
     }
     let normalized = form.raw_text.replace("\r\n", "\n");
     if let Err(e) = crate::workspace::atomic_write_bytes(&path, normalized.as_bytes()) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        return save_err_response(&headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    Redirect::to(&format!("/t/{thread}/c/{claim}?msg=Saved")).into_response()
+    save_ok_response(&headers, &format!("/t/{thread}/c/{claim}?msg=Saved"))
 }
 
 #[derive(Deserialize)]
@@ -1808,10 +1859,12 @@ pub async fn record_referee_handler(
     if !td.claims.contains_key(&claim) {
         return Err((StatusCode::NOT_FOUND, "Claim not found").into_response());
     }
+    let card_url = format!("/t/{thread}/c/{claim}");
     let (verdict, notes, proof_audit, check_audit, excerpt_coverage) =
         if form.verdict.eq_ignore_ascii_case("AUTO") {
-            let p = parse_referee_output_detailed(&form.notes)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
+            let p = parse_referee_output_detailed(&form.notes).map_err(|e| {
+                form_error_response(&headers, &card_url, StatusCode::BAD_REQUEST, e.to_string())
+            })?;
             (
                 p.verdict,
                 p.notes,
@@ -1821,15 +1874,21 @@ pub async fn record_referee_handler(
             )
         } else {
             let Some(v) = RefereeVerdict::parse(&form.verdict) else {
-                return Err((StatusCode::BAD_REQUEST, "Invalid verdict").into_response());
+                return Err(form_error_response(
+                    &headers,
+                    &card_url,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid verdict",
+                ));
             };
             let trimmed = form.notes.trim().to_string();
             if v == RefereeVerdict::Abstain && trimmed.is_empty() {
-                return Err((
+                return Err(form_error_response(
+                    &headers,
+                    &card_url,
                     StatusCode::BAD_REQUEST,
                     "An ABSTAIN verdict requires a concrete written reason.",
-                )
-                    .into_response());
+                ));
             }
             (v, trimmed, None, None, None)
         };
@@ -1845,7 +1904,14 @@ pub async fn record_referee_handler(
         check_audit,
         excerpt_coverage,
     )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    .map_err(|e| {
+        form_error_response(
+            &headers,
+            &card_url,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string(),
+        )
+    })?;
     Ok(Redirect::to(&format!(
         "/t/{thread}/c/{claim}?msg=Referee%20verdict%20recorded"
     ))
@@ -1880,30 +1946,35 @@ pub async fn verify_claim_handler(
     let thread_bg = thread.clone();
     let claim_bg = claim.clone();
     let note_bg = form.note;
+    let card_url = format!("/t/{thread}/c/{claim}");
     let out = tokio::task::spawn_blocking(move || {
         crate::workspace::record_human_signoff(&ws, &thread_bg, &claim_bg, &note_bg, waive_gap)
     })
     .await
     .map_err(|e| {
-        (
+        form_error_response(
+            &headers,
+            &card_url,
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("task failed: {e}"),
         )
-            .into_response()
     })?
     .map_err(|err| match err {
         crate::workspace::HumanSignoffError::NotFound(m) => {
             (StatusCode::NOT_FOUND, m).into_response()
         }
         crate::workspace::HumanSignoffError::Validation(m) => {
-            (StatusCode::BAD_REQUEST, m).into_response()
+            form_error_response(&headers, &card_url, StatusCode::BAD_REQUEST, m)
         }
         crate::workspace::HumanSignoffError::Conflict(m) => {
-            (StatusCode::CONFLICT, m).into_response()
+            form_error_response(&headers, &card_url, StatusCode::CONFLICT, m)
         }
-        crate::workspace::HumanSignoffError::Internal(e) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-        }
+        crate::workspace::HumanSignoffError::Internal(e) => form_error_response(
+            &headers,
+            &card_url,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string(),
+        ),
     })?;
     let msg = if out.waived_gap {
         "Human%20sign-off%20recorded%20(referee%20gap%20waived)"
@@ -1941,7 +2012,20 @@ pub async fn new_thread_handler(
     };
     match create_thread(&state.root, &slug, form.title.trim(), q, mode) {
         Ok(_) => Redirect::to(&format!("/t/{slug}")).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => {
+            if wants_html(&headers)
+                && let Ok(ws) = Workspace::load(&state.root)
+                && let Some(first) = ws.threads.keys().next()
+            {
+                return form_error_response(
+                    &headers,
+                    &format!("/t/{first}"),
+                    StatusCode::BAD_REQUEST,
+                    e.to_string(),
+                );
+            }
+            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
     }
 }
 
@@ -1974,6 +2058,11 @@ pub async fn update_claim_links_handler(
     let add = form.op != "remove";
     match update_claim_link(&state.root, &thread, &claim, field, value, add) {
         Ok(_) => Redirect::to(&format!("/t/{thread}/c/{claim}")).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => form_error_response(
+            &headers,
+            &format!("/t/{thread}/c/{claim}"),
+            StatusCode::BAD_REQUEST,
+            e.to_string(),
+        ),
     }
 }

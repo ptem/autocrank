@@ -1049,13 +1049,32 @@ git push -u origin main</pre>
     let copy_script = r#"<script>
   function copySyncCmd(btn, text) {
     if (!btn) return;
+    if (typeof window.autocrankCopyText === "function") {
+      window.autocrankCopyText(btn, text, "Copied", 1400);
+      return;
+    }
     var orig = btn.getAttribute("data-orig-label") || btn.textContent;
     btn.setAttribute("data-orig-label", orig);
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(function () {
-        btn.textContent = "Copied";
-        setTimeout(function () { btn.textContent = orig; }, 1400);
-      }).catch(function () {});
+    function done() {
+      if (btn._copyTimer) clearTimeout(btn._copyTimer);
+      btn.textContent = "Copied";
+      btn._copyTimer = setTimeout(function () { btn.textContent = orig; }, 1400);
+    }
+    function fallback() {
+      var ta = document.createElement("textarea");
+      ta.value = String(text == null ? "" : text);
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { if (document.execCommand("copy")) done(); } catch (_) {}
+      document.body.removeChild(ta);
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else {
+      fallback();
     }
   }
   document.addEventListener("click", function (ev) {

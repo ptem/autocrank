@@ -748,6 +748,8 @@ def main() -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix="autocrank-vqa-"))
     server_proc: subprocess.Popen[str] | None = None
     chrome_proc: subprocess.Popen[bytes] | None = None
+    ac_bin: str | None = None
+    ws_dir: Path | None = None
 
     try:
         if args.url:
@@ -1354,6 +1356,68 @@ def main() -> int:
                 print(f"[FAIL] board-select-and-open              -> loaded={open_loaded} sel={sel_res!r} nav={nav_path!r}")
             elif not suite7_errs:
                 print(f"[PASS] board-select-and-open              -> title clicks select cleanly, corner link opens {nav_path}")
+
+            # 8. Static export Ledger: verify zero root-absolute links after boot() and zero duplicate IDs in "By paper" mode
+            if ws_dir is not None and ac_bin is not None:
+                export_dir = tmp_dir / "static-export"
+                subprocess.run(
+                    [ac_bin, "--root", str(ws_dir), "export", "--out", str(export_dir)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
+                ledger_file = export_dir / "t" / "spectral-gap" / "ledger" / "index.html"
+                ledger_url = ledger_file.as_uri()
+                loaded = navigate_and_wait(cdp, ledger_url)
+                ready = wait_until(
+                    cdp,
+                    "document.querySelector('#conv-index-root .conv-entry') !== null",
+                )
+                export_res = eval_js(
+                    cdp,
+                    """(() => {
+                          const rootLinksScope = Array.from(document.querySelectorAll('a[href^="/"]')).map(a => a.getAttribute('href'));
+                          const paperBtn = document.querySelector('#conv-group-seg button[data-group="source"]');
+                          if (paperBtn) paperBtn.click();
+                          const rootLinksPaper = Array.from(document.querySelectorAll('a[href^="/"]')).map(a => a.getAttribute('href'));
+                          const idCounts = Object.create(null);
+                          const dupIds = [];
+                          document.querySelectorAll('[id]').forEach(el => {
+                            const id = el.id;
+                            if (!id) return;
+                            idCounts[id] = (idCounts[id] || 0) + 1;
+                            if (idCounts[id] === 2) dupIds.push(id);
+                          });
+                          return {
+                            entries: document.querySelectorAll('#conv-index-root .conv-entry').length,
+                            rootLinksScope,
+                            rootLinksPaper,
+                            dupIds,
+                            clickedPaper: !!paperBtn,
+                          };
+                        })()""",
+                ) or {}
+                suite8_net, suite8_js = drain_cdp_errors(cdp, export_dir.as_uri())
+                suite8_errs: list[str] = []
+                if not loaded or not ready:
+                    suite8_errs.append(f"load failed (loaded={loaded}, ready={ready})")
+                if suite8_net:
+                    suite8_errs.append(f"network errors: {suite8_net}")
+                if suite8_js:
+                    suite8_errs.append(f"js errors: {suite8_js}")
+                for msg in suite8_errs:
+                    failures.append(f"static-export-ledger: {msg}")
+                    print(f"[FAIL] static-export-ledger               -> {msg}")
+                if (
+                    not export_res.get("entries")
+                    or export_res.get("rootLinksScope")
+                    or export_res.get("rootLinksPaper")
+                    or export_res.get("dupIds")
+                    or not export_res.get("clickedPaper")
+                ):
+                    failures.append(f"static-export-ledger: {export_res!r}")
+                    print(f"[FAIL] static-export-ledger               -> {export_res!r}")
+                elif not suite8_errs:
+                    print(f"[PASS] static-export-ledger               -> {export_res['entries']} entries, 0 root-absolute links, 0 duplicate IDs in By paper mode")
 
         cdp.close()
         elapsed = time.monotonic() - t_start

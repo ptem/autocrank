@@ -1,6 +1,8 @@
 use super::FlashQuery;
 use crate::web::views;
-use crate::web::{AppState, load_ws, percent_encode_query, require_thread, verify_mutation};
+use crate::web::{
+    AppState, form_error_response, load_ws, percent_encode_query, require_thread, verify_mutation,
+};
 use crate::workspace::{
     add_convention, add_shared_convention, promote_convention, remove_convention,
     remove_shared_convention,
@@ -22,7 +24,14 @@ pub async fn ledger_handler(
     let ws = load_ws(&state)?;
     let td = require_thread(&ws, &thread)?;
     let chrome = state.page_chrome().await;
-    Ok(Html(views::render_ledger_page(&ws, td, q.msg.as_deref(), chrome)).into_response())
+    Ok(Html(views::render_ledger_page(
+        &ws,
+        td,
+        q.msg.as_deref(),
+        q.err.as_deref(),
+        chrome,
+    ))
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -48,15 +57,17 @@ pub async fn save_convention_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    let ledger_url = format!("/t/{thread}/ledger");
     let key = form.key.trim();
     let sym = form.symbol.trim();
     let def = form.definition.trim();
     if key.is_empty() || sym.is_empty() || def.is_empty() {
-        return (
+        return form_error_response(
+            &headers,
+            &ledger_url,
             StatusCode::BAD_REQUEST,
             "Convention key, symbol, and definition are required",
-        )
-            .into_response();
+        );
     }
     let katex_macro = if form.katex_macro.trim().is_empty() {
         None
@@ -64,19 +75,21 @@ pub async fn save_convention_handler(
         let kt = k.trim();
         let vt = v.trim();
         if kt.is_empty() || vt.is_empty() {
-            return (
+            return form_error_response(
+                &headers,
+                &ledger_url,
                 StatusCode::BAD_REQUEST,
                 "Invalid KaTeX macro (expected `\\macro=\\expansion`)",
-            )
-                .into_response();
+            );
         }
         Some((kt.to_string(), vt.to_string()))
     } else {
-        return (
+        return form_error_response(
+            &headers,
+            &ledger_url,
             StatusCode::BAD_REQUEST,
             "Invalid KaTeX macro (expected `\\macro=\\expansion`)",
-        )
-            .into_response();
+        );
     };
     let src_note = if form.source_notation.trim().is_empty() {
         None
@@ -99,7 +112,12 @@ pub async fn save_convention_handler(
             "/t/{thread}/ledger?msg=Saved%20convention#{anchor}",
         ))
         .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => form_error_response(
+            &headers,
+            &ledger_url,
+            StatusCode::BAD_REQUEST,
+            e.to_string(),
+        ),
     }
 }
 
@@ -120,9 +138,15 @@ pub async fn delete_convention_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    let ledger_url = format!("/t/{thread}/ledger");
     let key = form.key.trim();
     if key.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Convention key is required").into_response();
+        return form_error_response(
+            &headers,
+            &ledger_url,
+            StatusCode::BAD_REQUEST,
+            "Convention key is required",
+        );
     }
     let ws = match load_ws(&state) {
         Ok(ws) => ws,
@@ -147,7 +171,12 @@ pub async fn delete_convention_handler(
         Ok(_) => {
             Redirect::to(&format!("/t/{thread}/ledger?msg=Removed%20convention")).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => form_error_response(
+            &headers,
+            &ledger_url,
+            StatusCode::BAD_REQUEST,
+            e.to_string(),
+        ),
     }
 }
 
@@ -166,9 +195,15 @@ pub async fn promote_convention_handler(
     if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
         return e.into_response();
     }
+    let ledger_url = format!("/t/{thread}/ledger");
     let key = form.key.trim();
     if key.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Convention key is required").into_response();
+        return form_error_response(
+            &headers,
+            &ledger_url,
+            StatusCode::BAD_REQUEST,
+            "Convention key is required",
+        );
     }
     match promote_convention(&state.root, &thread, key) {
         Ok(()) => Redirect::to(&format!(
@@ -176,6 +211,11 @@ pub async fn promote_convention_handler(
             percent_encode_query(key)
         ))
         .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => form_error_response(
+            &headers,
+            &ledger_url,
+            StatusCode::BAD_REQUEST,
+            e.to_string(),
+        ),
     }
 }

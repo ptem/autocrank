@@ -1,6 +1,6 @@
 use super::shell::{
-    AccessMode, PageChrome, badge_class, card_kind_code, page_shell, render_left_rail,
-    render_status_chip,
+    AccessMode, PageChrome, badge_class, card_kind_code, page_shell, render_driver_options,
+    render_left_rail, render_status_chip,
 };
 use crate::audit::{FamilyCoverage, summarize_card_referee_audit};
 use crate::drivers::{DriverConfig, DriversFile, runnable_drivers};
@@ -22,6 +22,257 @@ pub struct ClaimPanes {
     pub card_id: String,
     pub center_html: String,
     pub right_html: String,
+}
+
+fn render_lock_statement_forms(
+    slug: &str,
+    cid: &str,
+    csrf_e: &str,
+    locked: bool,
+    broken: bool,
+    compact_btns: bool,
+) -> String {
+    let (btn_cls, relock_cls, unlock_lbl, wrap_tag, sep) = if compact_btns {
+        ("rr-btn-compact", "rr-btn-compact", "Unlock", "div", "")
+    } else {
+        (
+            "rr-link-btn",
+            "rr-link-btn warn",
+            "Locked &middot; Unlock",
+            "span",
+            r#"
+  <span class="muted">&middot;</span>"#,
+        )
+    };
+    if broken {
+        format!(
+            r#"<{wrap_tag} class="rr-actions-row">
+  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+    <input type="hidden" name="csrf" value="{csrf_e}" />
+    <input type="hidden" name="op" value="lock" />
+    <button type="submit" class="{relock_cls}">Re-lock</button>
+  </form>{sep}
+  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+    <input type="hidden" name="csrf" value="{csrf_e}" />
+    <input type="hidden" name="op" value="unlock" />
+    <button type="submit" class="{btn_cls}">Unlock</button>
+  </form>
+</{wrap_tag}>"#
+        )
+    } else if locked {
+        format!(
+            r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+  <input type="hidden" name="csrf" value="{csrf_e}" />
+  <input type="hidden" name="op" value="unlock" />
+  <button type="submit" class="{btn_cls}">{unlock_lbl}</button>
+</form>"#
+        )
+    } else {
+        format!(
+            r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
+  <input type="hidden" name="csrf" value="{csrf_e}" />
+  <input type="hidden" name="op" value="lock" />
+  <button type="submit" class="{btn_cls}">Lock statement</button>
+</form>"#
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal workbench section helper unifying LocalEdit, ReadOnly, and StaticExport fidelity UI"
+)]
+fn render_fidelity_section(
+    ws: &Workspace,
+    td: &ThreadData,
+    doc: &ClaimDoc,
+    cid_raw: &str,
+    slug: &str,
+    cid: &str,
+    st: &DerivedClaimState,
+    ev: Option<&EvidenceFile>,
+    runnable: &[(&str, &DriverConfig)],
+    effective_ref_driver: Option<&str>,
+    fid_prompt_url: &str,
+    mode: AccessMode,
+    csrf_token: &str,
+) -> String {
+    if doc.frontmatter.kind == CardKind::DeadEnd {
+        return String::new();
+    }
+    let latest_fid = ev.and_then(|e| {
+        e.statement_history
+            .iter()
+            .rev()
+            .find(|h| {
+                h.action == StatementAction::FidelityCheck
+                    && h.to_statement_hash == st.statement_hash
+            })
+            .or_else(|| {
+                e.statement_history
+                    .iter()
+                    .rev()
+                    .find(|h| h.action == StatementAction::FidelityCheck)
+            })
+    });
+    let is_cur = latest_fid.is_some_and(|h| h.to_statement_hash == st.statement_hash);
+    let fid_tone_cls = |verdict: &str| match verdict.trim().to_ascii_lowercase().as_str() {
+        "equivalent" => "muted",
+        "stronger" | "abstain" => "t-warn",
+        _ => "t-err",
+    };
+
+    if mode.is_static_export() {
+        let Some(h) = latest_fid else {
+            return String::new();
+        };
+        let v = h.fidelity.as_deref().unwrap_or("recorded");
+        let rsn = h.reason.as_deref().unwrap_or("");
+        let tone = fid_tone_cls(v);
+        let stale_note = if is_cur {
+            ""
+        } else {
+            " (from an earlier statement revision)"
+        };
+        return format!(
+            r#"<div class="small muted" style="margin-top:8px"><strong>Statement fidelity:</strong> <code class="{tone}">{v}</code>{stale_note} {rsn}</div>"#,
+            v = escape_html(v),
+            rsn = escape_html(rsn),
+        );
+    }
+
+    let fid_summary_tag = latest_fid
+        .and_then(|h| h.fidelity.as_deref())
+        .map(|f| {
+            let cls = fid_tone_cls(f);
+            let stale_s = if is_cur { "" } else { ", prior" };
+            format!(
+                r#" <span class="small {cls}">({f}{stale_s})</span>"#,
+                f = escape_html(f.trim())
+            )
+        })
+        .unwrap_or_default();
+    let fid_last_html = latest_fid
+        .map(|h| {
+            let v = h.fidelity.as_deref().unwrap_or("recorded");
+            let rsn = h.reason.as_deref().unwrap_or("");
+            let tone = fid_tone_cls(v);
+            let stale_note = if is_cur {
+                ""
+            } else {
+                " (from an earlier statement revision)"
+            };
+            format!(
+                r#"<div class="small muted" style="margin-bottom:6px"><strong>Last check:</strong> <code class="{tone}">{v}</code>{stale_note} {rsn}</div>"#,
+                v = escape_html(v),
+                rsn = escape_html(rsn),
+            )
+        })
+        .unwrap_or_default();
+
+    let auto_baseline = crate::referee::resolve_fidelity_baseline(
+        ws,
+        &td.slug,
+        cid_raw,
+        &crate::referee::FidelityTarget::Auto,
+        15,
+    )
+    .ok()
+    .map(|b| b.label);
+    let has_auto = auto_baseline.is_some();
+    let auto_opt_lbl = match auto_baseline.as_deref() {
+        Some(lbl) => format!("Auto ({})", escape_html(lbl)),
+        None => "Auto (no baseline yet)".to_string(),
+    };
+    let fid_summary_tag = if !fid_summary_tag.is_empty() {
+        fid_summary_tag
+    } else if !has_auto {
+        r#" <span class="small muted">(no baseline)</span>"#.to_string()
+    } else {
+        String::new()
+    };
+    let details_cls = if has_auto {
+        "rr-subform"
+    } else {
+        "rr-subform is-fid-unavailable"
+    };
+    let has_auto_attr = if has_auto { "1" } else { "0" };
+    let init_dis = if has_auto { "" } else { " disabled" };
+    let init_hint_hidden = if has_auto { " hidden" } else { "" };
+    let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
+        r#"<option value="excerpt">Audited excerpt</option>"#
+    } else {
+        ""
+    };
+
+    if mode.is_read_only() {
+        let init_hint_txt = if has_auto {
+            ""
+        } else {
+            "No prior statement edit or audited excerpt to compare yet."
+        };
+        format!(
+            r#"<details class="{details_cls}">
+  <summary class="muted">Statement fidelity check{fid_summary_tag}</summary>
+  {fid_last_html}<div class="form-stack">
+    <select id="wb-fid-mode" aria-label="Fidelity baseline" data-has-auto="{has_auto_attr}" data-can-git="0">
+      <option value="auto">{auto_opt_lbl}</option>
+      {excerpt_opt}
+    </select>
+  </div>
+  <div id="wb-fid-hint" class="small muted rr-fid-hint"{init_hint_hidden}>{init_hint_txt}</div>
+  <div class="rr-actions-meta" style="margin-top:6px">
+    <button id="wb-fid-copy" type="button" class="btn-link"{init_dis} data-copy-fidelity-url="{fid_prompt_url}" data-fid-mode-id="wb-fid-mode" data-fid-ref-id="" data-fid-err-id="wb-fid-copy-err">Copy blind fidelity prompt</button>
+  </div>
+  <div id="wb-fid-copy-err" class="small rr-fid-err" hidden></div>
+</details>"#
+        )
+    } else {
+        let init_hint_txt = if has_auto {
+            ""
+        } else {
+            "No prior statement edit or audited excerpt to compare yet. Edit the statement or select Specific git ref."
+        };
+        let fid_form_inner = if !runnable.is_empty() {
+            let f_opts = render_driver_options(runnable, effective_ref_driver.unwrap_or(""));
+            format!(
+                r#"<form method="post" action="/t/{slug}/c/{cid}/run-fidelity" class="form-stack">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <select id="wb-fid-mode" name="mode" aria-label="Fidelity baseline" data-has-auto="{has_auto_attr}" data-can-git="1">
+      <option value="auto">{auto_opt_lbl}</option>
+      {excerpt_opt}
+      <option value="git">Specific git ref</option>
+    </select>
+    <input id="wb-fid-ref" type="text" name="against" placeholder="Git ref (e.g. HEAD~1 or commit SHA)" hidden />
+    <select name="driver" aria-label="Fidelity driver">{f_opts}</select>
+    <button id="wb-fid-run" type="submit"{init_dis}>Run fidelity check</button>
+  </form>"#,
+                csrf = escape_html(csrf_token),
+            )
+        } else {
+            format!(
+                r#"<div class="form-stack">
+    <select id="wb-fid-mode" aria-label="Fidelity baseline" data-has-auto="{has_auto_attr}" data-can-git="1">
+      <option value="auto">{auto_opt_lbl}</option>
+      {excerpt_opt}
+      <option value="git">Specific git ref</option>
+    </select>
+    <input id="wb-fid-ref" type="text" placeholder="Git ref (e.g. HEAD~1 or commit SHA)" hidden />
+  </div>"#
+            )
+        };
+        format!(
+            r#"<details class="{details_cls}">
+  <summary class="muted">Statement fidelity check{fid_summary_tag}</summary>
+  {fid_last_html}{fid_form_inner}
+  <div id="wb-fid-hint" class="small muted rr-fid-hint"{init_hint_hidden}>{init_hint_txt}</div>
+  <div class="rr-actions-meta" style="margin-top:6px">
+    <button id="wb-fid-copy" type="button" class="btn-link"{init_dis} data-copy-fidelity-url="{fid_prompt_url}" data-fid-mode-id="wb-fid-mode" data-fid-ref-id="wb-fid-ref" data-fid-err-id="wb-fid-copy-err">Copy blind fidelity prompt</button>
+  </div>
+  <div id="wb-fid-copy-err" class="small rr-fid-err" hidden></div>
+</details>"#
+        )
+    }
 }
 
 /// Renders only the inner HTML for `#wb-center` and `#wb-right` so full SSR and
@@ -115,8 +366,19 @@ pub fn render_claim_panes(
         es.close();
         if (refBtn) refBtn.hidden = false;
         if (autoRefresh) {{
-          st.textContent = "Finished — refreshing...";
-          setTimeout(function () {{ window.location = {card_url_js}; }}, 800);
+          if (window.AUTOCRANK_DIRTY) {{
+            st.textContent = "Finished (unsaved edits — refresh when ready)";
+          }} else {{
+            st.textContent = "Finished — refreshing...";
+            window.__autocrankJobRedirectTimer = setTimeout(function () {{
+              window.__autocrankJobRedirectTimer = null;
+              if (window.AUTOCRANK_DIRTY) {{
+                if (st) st.textContent = "Finished (unsaved edits — refresh when ready)";
+                return;
+              }}
+              window.location = {card_url_js};
+            }}, 800);
+          }}
         }} else {{
           st.textContent = "Finished";
         }}
@@ -144,14 +406,6 @@ pub fn render_claim_panes(
         .proof_file
         .as_deref()
         .map(|pf| crate::proof_file::proof_file_path_str(Some(&td.dir), pf));
-    let pdf_rel: Option<String> = doc.frontmatter.pdf_file.clone().or_else(|| {
-        pf_phys.map(|pf| {
-            std::path::Path::new(pf)
-                .with_extension("pdf")
-                .to_string_lossy()
-                .to_string()
-        })
-    });
     let tex_source: Option<String> = pf_phys
         .filter(|pf| {
             std::path::Path::new(pf)
@@ -160,6 +414,26 @@ pub fn render_claim_panes(
                 .is_some_and(|e| e.eq_ignore_ascii_case("tex") || e.eq_ignore_ascii_case("typ"))
         })
         .map(|s| s.to_string());
+    let pdf_rel: Option<String> = doc.frontmatter.pdf_file.clone().or_else(|| {
+        tex_source.as_deref().map(|ts| {
+            std::path::Path::new(ts)
+                .with_extension("pdf")
+                .to_string_lossy()
+                .to_string()
+        })
+    });
+    let pdf_exists = pdf_rel.as_deref().is_some_and(|prel| {
+        let clean = prel.trim_start_matches('/');
+        crate::workspace::safe_join(&td.dir, clean)
+            .ok()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                crate::workspace::safe_join(&ws.root, clean)
+                    .ok()
+                    .filter(|p| p.is_file())
+            })
+            .is_some()
+    });
 
     let pdf_drawer = if let Some(ref prel) = pdf_rel {
         let prel_esc = escape_html(prel);
@@ -169,7 +443,7 @@ pub fn render_claim_panes(
                     serde_json::to_string(&serde_json::json!({ "source": ts })).unwrap_or_default();
                 let vals_esc = escape_html(&vals_json);
                 format!(
-                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#pdf-compile-msg">Compile TeX / Typst</button>"##
+                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#pdf-compile-msg" hx-disabled-elt="this" data-compile-pdf-btn="1">Compile TeX / Typst</button>"##
                 )
             } else {
                 String::new()
@@ -177,20 +451,42 @@ pub fn render_claim_panes(
         } else {
             String::new()
         };
-        format!(
-            r#"<details class="pdf-drawer">
+        if !pdf_exists && compile_btn.is_empty() {
+            String::new()
+        } else {
+            let raw_link = if pdf_exists {
+                format!(
+                    r#"<a class="btn" href="/t/{slug}/pdf/{prel_esc}" target="_blank" data-pdf-raw-link="1">Open raw PDF</a>"#
+                )
+            } else {
+                format!(
+                    r#"<a class="btn" href="/t/{slug}/pdf/{prel_esc}" target="_blank" data-pdf-raw-link="1" hidden>Open raw PDF</a>"#
+                )
+            };
+            let pdf_body = if pdf_exists {
+                format!(
+                    r#"<iframe class="pdf-frame" data-pdf-deferred="1" data-pdf-src="/t/{slug}/pdf/{prel_esc}#navpanes=0&amp;pagemode=none" title="PDF preview"></iframe>"#
+                )
+            } else {
+                format!(
+                    r#"<div class="pdf-drawer-empty small muted" style="padding:14px 16px">No compiled PDF yet. Click <strong>Compile TeX / Typst</strong> to build <code>{prel_esc}</code>.</div>"#
+                )
+            };
+            format!(
+                r#"<details class="pdf-drawer">
   <summary class="col-bar" style="cursor:pointer">
     <span>PDF preview: <code>{prel_esc}</code></span>
     <span>Expand in browser</span>
   </summary>
   <div style="padding:8px 16px;display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--border)">
     {compile_btn}
-    <a class="btn" href="/t/{slug}/pdf/{prel_esc}" target="_blank">Open raw PDF</a>
+    {raw_link}
     <span id="pdf-compile-msg" class="small muted"></span>
   </div>
-  <iframe class="pdf-frame" src="/t/{slug}/pdf/{prel_esc}#navpanes=0&amp;pagemode=none" title="PDF preview"></iframe>
+  {pdf_body}
 </details>"#
-        )
+            )
+        }
     } else {
         String::new()
     };
@@ -199,24 +495,9 @@ pub fn render_claim_panes(
     let head_kind_code = card_kind_code(doc.frontmatter.kind);
     let head_status_chip = render_status_chip(glyph.tone, glyph.header_code, glyph.human_verified);
     let direct_uses = crate::graph::count_direct_card_uses(ws, &td.slug, cid_raw);
-    let (tele_left, tele_right, _, tele_right_tone) = crate::graph::card_slot_telemetry(
-        td,
-        doc,
-        st,
-        ev,
-        direct_uses,
-        usize::from(st.statement_lock_broken)
-            + usize::from(
-                st.has_failed_check
-                    || matches!(
-                        st.state,
-                        EpistemicState::Falsified
-                            | EpistemicState::RefereeGap
-                            | EpistemicState::RefereeAbstain
-                            | EpistemicState::Cycle
-                    ),
-            ),
-    );
+    let blocker_ct = crate::graph::card_blockers(st, ev).len();
+    let (tele_left, tele_right, _, tele_right_tone) =
+        crate::graph::card_slot_telemetry(td, doc, st, ev, direct_uses, blocker_ct);
     let head_lock_meta = if st.statement_lock_broken {
         r#"<span class="meta-sep">|</span><span class="mono t-err" style="font-weight:600">LOCK! broken</span>"#
     } else if st.statement_locked {
@@ -635,7 +916,7 @@ pub fn render_claim_panes(
     } else {
         format!(
             r##"<div id="split-ws" class="split-workspace" data-view-mode="split">
-  <form method="post" action="/t/{slug}/c/{cid}/save" class="ws-editor-col">
+  <form method="post" action="/t/{slug}/c/{cid}/save" class="ws-editor-col" data-save-form="1" data-inline-save="1">
     <input type="hidden" name="csrf" value="{csrf}" />
     <input type="hidden" name="expected_sha256" value="{raw_sha}" />
     <div class="col-bar">
@@ -698,10 +979,6 @@ pub fn render_claim_panes(
       <span class="mono t-sub"><code class="copy-slug" title="Click to copy {slug}/{cid}" data-copy-ref="{slug}/{cid}">{slug}/{cid}</code> &middot; <code>{short_hash}</code> &middot; {lc}{pf_meta}</span>
       {head_flag_meta}{head_lock_meta}
     </div>
-  </div>
-  <div id="sync-banner" class="sync-banner">
-    <span>Workspace changed on disk while editing.</span>
-    <button type="button" onclick="reloadPreservingScroll()">Reload</button>
   </div>
   {revisit_strip}
   {diags_html}
@@ -835,7 +1112,12 @@ pub fn render_claim_panes(
     let mut signoff_items: Vec<String> = Vec::new();
     let mut caveat_items: Vec<String> = Vec::new();
     for entry in &st.taint_entries {
-        if entry.kind == TaintKind::StatementLockBroken {
+        if entry.kind == TaintKind::StatementLockBroken
+            || (entry.kind == TaintKind::FormalCheckModified && st.check_modified_since_referee)
+            || (entry.kind == TaintKind::OpenRefereeGap && st.state == EpistemicState::RefereeGap)
+            || (entry.kind == TaintKind::AbstainSignoffNoteRequired
+                && st.state == EpistemicState::RefereeAbstain)
+        {
             continue;
         }
         let html = if let Some((ref sid, ref ex)) = entry.excerpt_ref {
@@ -1016,12 +1298,26 @@ pub fn render_claim_panes(
             n = caveat_items.len(),
         ));
     }
+    let blockers_block = if blockers_block.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div class="rr-pinned-stack">{blockers_block}</div>"#)
+    };
 
     let mut actions_block = String::new();
-    let effective_ref_driver = if mode.is_read_only() {
-        ws.config.default_referee_driver.clone()
+    let effective_settings = if mode.is_read_only() {
+        None
     } else {
-        crate::settings::load_effective_settings(ws).default_referee_driver
+        Some(crate::settings::load_effective_settings(ws))
+    };
+    let effective_ref_driver = effective_settings.as_ref().map_or_else(
+        || ws.config.default_referee_driver.clone(),
+        |s| s.default_referee_driver.clone(),
+    );
+    let runnable = if mode.is_read_only() {
+        Vec::new()
+    } else {
+        runnable_drivers(drivers)
     };
     let slug_pct = crate::web::state::percent_encode_query(&td.slug);
     let cid_pct = crate::web::state::percent_encode_query(cid_raw);
@@ -1033,39 +1329,14 @@ pub fn render_claim_panes(
     );
     if !mode.is_read_only() {
         let csrf_e = escape_html(csrf_token);
-        let lock_inline_html = if st.statement_lock_broken {
-            format!(
-                r#"<span class="rr-actions-row">
-  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
-    <input type="hidden" name="csrf" value="{csrf_e}" />
-    <input type="hidden" name="op" value="lock" />
-    <button type="submit" class="rr-link-btn warn">Re-lock</button>
-  </form>
-  <span class="muted">&middot;</span>
-  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
-    <input type="hidden" name="csrf" value="{csrf_e}" />
-    <input type="hidden" name="op" value="unlock" />
-    <button type="submit" class="rr-link-btn">Unlock</button>
-  </form>
-</span>"#
-            )
-        } else if st.statement_locked {
-            format!(
-                r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
-  <input type="hidden" name="csrf" value="{csrf_e}" />
-  <input type="hidden" name="op" value="unlock" />
-  <button type="submit" class="rr-link-btn">Locked &middot; Unlock</button>
-</form>"#
-            )
-        } else {
-            format!(
-                r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
-  <input type="hidden" name="csrf" value="{csrf_e}" />
-  <input type="hidden" name="op" value="lock" />
-  <button type="submit" class="rr-link-btn">Lock statement</button>
-</form>"#
-            )
-        };
+        let lock_inline_html = render_lock_statement_forms(
+            &slug,
+            &cid,
+            &csrf_e,
+            st.statement_locked,
+            st.statement_lock_broken,
+            false,
+        );
 
         if doc.frontmatter.kind == CardKind::DeadEnd {
             actions_block.push_str(&format!(
@@ -1084,38 +1355,14 @@ pub fn render_claim_panes(
 </div>"#
             ));
         } else if doc.frontmatter.kind == CardKind::Definition {
-            let lock_btn_html = if st.statement_lock_broken {
-                format!(
-                    r#"<div class="rr-actions-row">
-  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
-    <input type="hidden" name="csrf" value="{csrf_e}" />
-    <input type="hidden" name="op" value="lock" />
-    <button type="submit" class="rr-btn-compact">Re-lock</button>
-  </form>
-  <form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
-    <input type="hidden" name="csrf" value="{csrf_e}" />
-    <input type="hidden" name="op" value="unlock" />
-    <button type="submit" class="rr-btn-compact">Unlock</button>
-  </form>
-</div>"#
-                )
-            } else if st.statement_locked {
-                format!(
-                    r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
-  <input type="hidden" name="csrf" value="{csrf_e}" />
-  <input type="hidden" name="op" value="unlock" />
-  <button type="submit" class="rr-btn-compact">Unlock</button>
-</form>"#
-                )
-            } else {
-                format!(
-                    r#"<form method="post" action="/t/{slug}/c/{cid}/lock-statement" class="rr-inline-form">
-  <input type="hidden" name="csrf" value="{csrf_e}" />
-  <input type="hidden" name="op" value="lock" />
-  <button type="submit" class="rr-btn-compact">Lock statement</button>
-</form>"#
-                )
-            };
+            let lock_btn_html = render_lock_statement_forms(
+                &slug,
+                &cid,
+                &csrf_e,
+                st.statement_locked,
+                st.statement_lock_broken,
+                true,
+            );
             actions_block.push_str(&format!(
                 r#"<div class="rr-actions">
   <div class="rr-actions-meta">
@@ -1128,26 +1375,9 @@ pub fn render_claim_panes(
 </div>"#
             ));
         } else {
-            let runnable = runnable_drivers(drivers);
             if !runnable.is_empty() {
-                let mut ref_opts = String::new();
-                let default_ref = effective_ref_driver.as_deref().unwrap_or("");
-                for (name, cfg) in &runnable {
-                    let sel = if *name == default_ref {
-                        " selected"
-                    } else {
-                        ""
-                    };
-                    let kind_lbl = match cfg {
-                        DriverConfig::Cli { .. } => "CLI",
-                        DriverConfig::OpenAiCompat { .. } => "API/local",
-                        DriverConfig::Anthropic { .. } => "API",
-                    };
-                    ref_opts.push_str(&format!(
-                        r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
-                        n = escape_html(name)
-                    ));
-                }
+                let ref_opts =
+                    render_driver_options(&runnable, effective_ref_driver.as_deref().unwrap_or(""));
                 let (ref_btn_cls, ref_btn_lbl, ref_btn_title) = if unchanged_ref_blocked {
                     (
                         "",
@@ -1825,8 +2055,7 @@ pub fn render_claim_panes(
             } else {
                 "Optional sign-off note"
             };
-            let runnable_for_so = runnable_drivers(drivers);
-            let second_opinion_html = if st.referee_current && !runnable_for_so.is_empty() {
+            let second_opinion_html = if st.referee_current && !runnable.is_empty() {
                 let last_drv = ref_rec
                     .and_then(|r| r.driver.as_deref())
                     .or(effective_ref_driver.as_deref())
@@ -1839,7 +2068,7 @@ pub fn render_claim_panes(
                         drivers,
                     )
                 });
-                let preferred_alt = runnable_for_so
+                let preferred_alt = runnable
                     .iter()
                     .find(|(n, cfg)| {
                         *n != last_drv
@@ -1848,27 +2077,13 @@ pub fn render_claim_panes(
                                     .is_some_and(|f| f != lf)
                             })
                     })
-                    .or_else(|| runnable_for_so.iter().find(|(n, _)| *n != last_drv))
+                    .or_else(|| runnable.iter().find(|(n, _)| *n != last_drv))
                     .map(|(n, _)| *n)
                     .unwrap_or(last_drv);
-                let mut so_opts = String::new();
-                for (name, cfg) in &runnable_for_so {
-                    let sel = if *name == preferred_alt {
-                        " selected"
-                    } else {
-                        ""
-                    };
-                    let kind_lbl = match cfg {
-                        DriverConfig::Cli { .. } => "CLI",
-                        DriverConfig::OpenAiCompat { .. } => "API/local",
-                        DriverConfig::Anthropic { .. } => "API",
-                    };
-                    so_opts.push_str(&format!(
-                        r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
-                        n = escape_html(name)
-                    ));
-                }
-                let def_eff = crate::settings::load_effective_settings(ws).default_referee_effort;
+                let so_opts = render_driver_options(&runnable, preferred_alt);
+                let def_eff = effective_settings
+                    .as_ref()
+                    .map_or(EffortLevel::High, |s| s.default_referee_effort);
                 format!(
                     r#"<details class="rr-subform">
   <summary>Get second opinion</summary>
@@ -1933,153 +2148,22 @@ pub fn render_claim_panes(
         }
 
         // Compact opt-in Statement Fidelity Check subform (collapsed by default; omitted on DEAD cards;
-        // driver selector + POST form strictly gated on runnable drivers).
-        if doc.frontmatter.kind != CardKind::DeadEnd {
-            let latest_fid_cur = ev.and_then(|e| {
-                e.statement_history
-                    .iter()
-                    .rev()
-                    .find(|h| {
-                        h.action == StatementAction::FidelityCheck
-                            && h.to_statement_hash == st.statement_hash
-                    })
-                    .or_else(|| {
-                        e.statement_history
-                            .iter()
-                            .rev()
-                            .find(|h| h.action == StatementAction::FidelityCheck)
-                    })
-            });
-            let fid_summary_tag = latest_fid_cur
-                .and_then(|h| h.fidelity.as_deref())
-                .map(|f| {
-                    let is_cur =
-                        latest_fid_cur.is_some_and(|h| h.to_statement_hash == st.statement_hash);
-                    let cls = match f.trim().to_ascii_lowercase().as_str() {
-                        "equivalent" => "muted",
-                        "stronger" | "abstain" => "warn",
-                        _ => "err",
-                    };
-                    let stale_s = if is_cur { "" } else { ", prior" };
-                    format!(
-                        r#" <span class="small {cls}">({f}{stale_s})</span>"#,
-                        f = escape_html(f.trim())
-                    )
-                })
-                .unwrap_or_default();
-            let fid_last_html = latest_fid_cur
-            .map(|h| {
-                let v = h.fidelity.as_deref().unwrap_or("recorded");
-                let rsn = h.reason.as_deref().unwrap_or("");
-                let stale_note = if h.to_statement_hash == st.statement_hash {
-                    ""
-                } else {
-                    " (from an earlier statement revision)"
-                };
-                format!(
-                    r#"<div class="small muted" style="margin-bottom:6px"><strong>Last check:</strong> <code>{v}</code>{stale_note} {rsn}</div>"#,
-                    v = escape_html(v),
-                    rsn = escape_html(rsn),
-                )
-            })
-            .unwrap_or_default();
-            let auto_baseline = crate::referee::resolve_fidelity_baseline(
-                ws,
-                &td.slug,
-                cid_raw,
-                &crate::referee::FidelityTarget::Auto,
-                15,
-            )
-            .ok()
-            .map(|b| b.label);
-            let has_auto_baseline = auto_baseline.is_some();
-            let auto_opt_lbl = match auto_baseline.as_deref() {
-                Some(lbl) => format!("Auto ({})", escape_html(lbl)),
-                None => "Auto (no baseline yet)".to_string(),
-            };
-            let fid_summary_tag = if !fid_summary_tag.is_empty() {
-                fid_summary_tag
-            } else if !has_auto_baseline {
-                r#" <span class="small muted">(no baseline)</span>"#.to_string()
-            } else {
-                String::new()
-            };
-            let fid_details_cls = if has_auto_baseline {
-                "rr-subform"
-            } else {
-                "rr-subform is-fid-unavailable"
-            };
-            let fid_has_auto_attr = if has_auto_baseline { "1" } else { "0" };
-            let fid_init_dis = if has_auto_baseline { "" } else { " disabled" };
-            let fid_init_hint_hidden = if has_auto_baseline { " hidden" } else { "" };
-            let fid_init_hint_txt = if has_auto_baseline {
-                ""
-            } else {
-                "No prior statement edit or audited excerpt to compare yet. Edit the statement or select Specific git ref."
-            };
-            let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
-                r#"<option value="excerpt">Audited excerpt</option>"#
-            } else {
-                ""
-            };
-            let runnable_fid = runnable_drivers(drivers);
-            let fid_form_inner = if !runnable_fid.is_empty() {
-                let mut f_opts = String::new();
-                let default_ref = effective_ref_driver.as_deref().unwrap_or("");
-                for (name, cfg) in &runnable_fid {
-                    let sel = if *name == default_ref {
-                        " selected"
-                    } else {
-                        ""
-                    };
-                    let kind_lbl = match cfg {
-                        DriverConfig::Cli { .. } => "CLI",
-                        DriverConfig::OpenAiCompat { .. } => "API/local",
-                        DriverConfig::Anthropic { .. } => "API",
-                    };
-                    f_opts.push_str(&format!(
-                        r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
-                        n = escape_html(name)
-                    ));
-                }
-                format!(
-                    r#"<form method="post" action="/t/{slug}/c/{cid}/run-fidelity" class="form-stack">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <select id="wb-fid-mode" name="mode" aria-label="Fidelity baseline" data-has-auto="{fid_has_auto_attr}" data-can-git="1">
-      <option value="auto">{auto_opt_lbl}</option>
-      {excerpt_opt}
-      <option value="git">Specific git ref</option>
-    </select>
-    <input id="wb-fid-ref" type="text" name="against" placeholder="Git ref (e.g. HEAD~1 or commit SHA)" hidden />
-    <select name="driver" aria-label="Fidelity driver">{f_opts}</select>
-    <button id="wb-fid-run" type="submit"{fid_init_dis}>Run fidelity check</button>
-  </form>"#,
-                    csrf = escape_html(csrf_token),
-                )
-            } else {
-                format!(
-                    r#"<div class="form-stack">
-    <select id="wb-fid-mode" aria-label="Fidelity baseline" data-has-auto="{fid_has_auto_attr}" data-can-git="1">
-      <option value="auto">{auto_opt_lbl}</option>
-      {excerpt_opt}
-      <option value="git">Specific git ref</option>
-    </select>
-    <input id="wb-fid-ref" type="text" placeholder="Git ref (e.g. HEAD~1 or commit SHA)" hidden />
-  </div>"#
-                )
-            };
-            ref_html.push_str(&format!(
-                r#"<details class="{fid_details_cls}">
-  <summary class="muted">Statement fidelity check{fid_summary_tag}</summary>
-  {fid_last_html}{fid_form_inner}
-  <div id="wb-fid-hint" class="small muted rr-fid-hint"{fid_init_hint_hidden}>{fid_init_hint_txt}</div>
-  <div class="rr-actions-meta" style="margin-top:6px">
-    <button id="wb-fid-copy" type="button" class="btn-link"{fid_init_dis} data-copy-fidelity-url="{fid_prompt_url}" data-fid-mode-id="wb-fid-mode" data-fid-ref-id="wb-fid-ref" data-fid-err-id="wb-fid-copy-err">Copy blind fidelity prompt</button>
-  </div>
-  <div id="wb-fid-copy-err" class="small rr-fid-err" hidden></div>
-</details>"#
-            ));
-        }
+        // shared with ReadOnly/StaticExport via `render_fidelity_section`).
+        ref_html.push_str(&render_fidelity_section(
+            ws,
+            td,
+            doc,
+            cid_raw,
+            &slug,
+            &cid,
+            st,
+            ev,
+            &runnable,
+            effective_ref_driver.as_deref(),
+            &fid_prompt_url,
+            mode,
+            csrf_token,
+        ));
 
         let kind_disabled = if st.statement_locked { " disabled" } else { "" };
         let kind_title = if st.statement_locked {
@@ -2201,110 +2285,21 @@ pub fn render_claim_panes(
             },
         ));
     } else {
-        let latest_fid_ro = ev.and_then(|e| {
-            e.statement_history
-                .iter()
-                .rev()
-                .find(|h| {
-                    h.action == StatementAction::FidelityCheck
-                        && h.to_statement_hash == st.statement_hash
-                })
-                .or_else(|| {
-                    e.statement_history
-                        .iter()
-                        .rev()
-                        .find(|h| h.action == StatementAction::FidelityCheck)
-                })
-        });
-        if doc.frontmatter.kind != CardKind::DeadEnd {
-            if mode.is_static_export() {
-                if let Some(h) = latest_fid_ro {
-                    let v = h.fidelity.as_deref().unwrap_or("recorded");
-                    let rsn = h.reason.as_deref().unwrap_or("");
-                    ref_html.push_str(&format!(
-                    r#"<div class="small muted" style="margin-top:8px"><strong>Statement fidelity:</strong> <code>{v}</code> {rsn}</div>"#,
-                    v = escape_html(v),
-                    rsn = escape_html(rsn),
-                ));
-                }
-            } else {
-                let fid_tag = latest_fid_ro
-                    .and_then(|h| h.fidelity.as_deref())
-                    .map(|f| {
-                        format!(
-                            r#" <span class="small muted">({})</span>"#,
-                            escape_html(f.trim())
-                        )
-                    })
-                    .unwrap_or_default();
-                let fid_last = latest_fid_ro
-                .map(|h| {
-                    let v = h.fidelity.as_deref().unwrap_or("recorded");
-                    let rsn = h.reason.as_deref().unwrap_or("");
-                    format!(
-                        r#"<div class="small muted" style="margin-bottom:6px"><strong>Last check:</strong> <code>{v}</code> {rsn}</div>"#,
-                        v = escape_html(v),
-                        rsn = escape_html(rsn),
-                    )
-                })
-                .unwrap_or_default();
-                let auto_baseline_ro = crate::referee::resolve_fidelity_baseline(
-                    ws,
-                    &td.slug,
-                    cid_raw,
-                    &crate::referee::FidelityTarget::Auto,
-                    10,
-                )
-                .ok()
-                .map(|b| b.label);
-                let has_auto_ro = auto_baseline_ro.is_some();
-                let auto_opt_ro = match auto_baseline_ro.as_deref() {
-                    Some(lbl) => format!("Auto ({})", escape_html(lbl)),
-                    None => "Auto (no baseline yet)".to_string(),
-                };
-                let fid_tag = if !fid_tag.is_empty() {
-                    fid_tag
-                } else if !has_auto_ro {
-                    r#" <span class="small muted">(no baseline)</span>"#.to_string()
-                } else {
-                    String::new()
-                };
-                let ro_details_cls = if has_auto_ro {
-                    "rr-subform"
-                } else {
-                    "rr-subform is-fid-unavailable"
-                };
-                let ro_has_auto_attr = if has_auto_ro { "1" } else { "0" };
-                let ro_init_dis = if has_auto_ro { "" } else { " disabled" };
-                let ro_hint_hidden = if has_auto_ro { " hidden" } else { "" };
-                let ro_hint_txt = if has_auto_ro {
-                    ""
-                } else {
-                    "No prior statement edit or audited excerpt to compare yet."
-                };
-                let excerpt_opt = if doc.frontmatter.audited_excerpt.is_some() {
-                    r#"<option value="excerpt">Audited excerpt</option>"#
-                } else {
-                    ""
-                };
-                ref_html.push_str(&format!(
-                    r#"<details class="{ro_details_cls}">
-  <summary class="muted">Statement fidelity check{fid_tag}</summary>
-  {fid_last}<div class="form-stack">
-    <select id="wb-fid-mode" aria-label="Fidelity baseline" data-has-auto="{ro_has_auto_attr}" data-can-git="0">
-      <option value="auto">{auto_opt_ro}</option>
-      {excerpt_opt}
-    </select>
-  </div>
-  <div id="wb-fid-hint" class="small muted rr-fid-hint"{ro_hint_hidden}>{ro_hint_txt}</div>
-  <div class="rr-actions-meta" style="margin-top:6px">
-    <button id="wb-fid-copy" type="button" class="btn-link"{ro_init_dis} data-copy-fidelity-url="{fid_prompt_url}" data-fid-mode-id="wb-fid-mode" data-fid-ref-id="" data-fid-err-id="wb-fid-copy-err">Copy blind fidelity prompt</button>
-  </div>
-  <div id="wb-fid-copy-err" class="small rr-fid-err" hidden></div>
-</details>"#
-                ));
-            }
-        }
+        ref_html.push_str(&render_fidelity_section(
+            ws,
+            td,
+            doc,
+            cid_raw,
+            &slug,
+            &cid,
+            st,
+            ev,
+            &[],
+            effective_ref_driver.as_deref(),
+            &fid_prompt_url,
+            mode,
+            csrf_token,
+        ));
     }
 
     // Shared Unlink helper (modal-confirmed via shell.rs)
@@ -3209,8 +3204,22 @@ pub fn render_claim_workbench(
 
     let Some(cid_raw) = claim_id.filter(|id| td.claims.contains_key(*id)) else {
         let slug = escape_html(&td.slug);
+        let mut empty_flash = String::new();
+        if let Some(m) = flash.map(str::trim).filter(|s| !s.is_empty()) {
+            empty_flash.push_str(&format!(
+                r#"<div class="alert success">{}</div>"#,
+                escape_html(m)
+            ));
+        }
+        if let Some(e) = err_flash.map(str::trim).filter(|s| !s.is_empty()) {
+            empty_flash.push_str(&format!(
+                r#"<div class="alert error">{}</div>"#,
+                escape_html(e)
+            ));
+        }
         let empty_center = format!(
             r#"<section class="center-pane" style="padding:36px 28px">
+  {empty_flash}
   <div class="prose" style="margin:0 auto">
     <h1 style="margin:0 0 8px">{title}</h1>
     <p class="muted">{q}</p>

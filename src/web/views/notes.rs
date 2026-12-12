@@ -90,6 +90,7 @@ pub fn render_notes_workbench(
       var refBtn = document.getElementById("note-job-refresh");
       var firstMsg = true;
       var es = new EventSource({stream_url_js});
+      window.__autocrankJobES = es;
       es.onmessage = function (e) {{
         if (firstMsg) {{ pre.textContent = ""; firstMsg = false; }}
         pre.textContent += e.data + "\n";
@@ -149,7 +150,7 @@ pub fn render_notes_workbench(
                     .unwrap_or_default();
                 let vals_esc = escape_html(&vals_json);
                 format!(
-                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#note-pdf-msg">{compile_label}</button>"##
+                    r##"<button type="button" hx-post="/t/{slug}/compile-pdf" hx-vals="{vals_esc}" hx-target="#note-pdf-msg" hx-disabled-elt="this" data-compile-pdf-btn="1" data-compile-warn-dirty="1">{compile_label}</button>"##
                 )
             };
             let editor_col = if mode.is_read_only() {
@@ -159,7 +160,7 @@ pub fn render_notes_workbench(
                 )
             } else {
                 format!(
-                    r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col">
+                    r#"<form method="post" action="/t/{slug}/notes/save" class="ws-editor-col" data-save-form="1" data-inline-save="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f_esc}" />
   <input type="hidden" name="expected_sha256" value="{raw_sha}" />
@@ -180,7 +181,7 @@ pub fn render_notes_workbench(
                 )
             } else {
                 format!(
-                    r#"<div style="flex:1;display:flex;align-items:center;justify-content:center;padding:32px;background:var(--bg)">
+                    r#"<div class="note-pdf-empty" style="flex:1;display:flex;align-items:center;justify-content:center;padding:32px;background:var(--bg)">
   <div style="max-width:420px;text-align:center">
     <div style="font-weight:600;margin-bottom:6px">No compiled PDF yet</div>
     <div class="small muted">Click <strong>{compile_label}</strong> to build <code>{pdf_esc}</code> (requires <code>pdflatex</code> or <code>typst</code> in PATH, e.g. inside <code>nix develop</code>).</div>
@@ -193,7 +194,7 @@ pub fn render_notes_workbench(
                 format!(
                     r#"<div class="split-workspace">
   {editor_col}
-  <div style="display:flex;flex-direction:column;min-width:0">
+  <div id="note-pdf-wrap" data-pdf-title="{iframe_title}" style="display:flex;flex-direction:column;min-width:0">
     <div class="col-bar"><span>PDF preview</span><span id="note-pdf-msg" class="small"></span></div>
     {pdf_view}
   </div>
@@ -210,7 +211,7 @@ pub fn render_notes_workbench(
                 )
             } else {
                 format!(
-                    r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="split" data-keep-editor="1">
+                    r##"<form method="post" action="/t/{slug}/notes/save" id="split-ws" class="split-workspace" data-view-mode="split" data-keep-editor="1" data-save-form="1" data-inline-save="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="file" value="{f_esc}" />
   <input type="hidden" name="expected_sha256" value="{raw_sha}" />
@@ -434,14 +435,6 @@ pub fn render_notes_workbench(
     if (clr) {{
       clr.addEventListener("click", function () {{ setCaptured(""); }});
     }}
-    form.addEventListener("submit", function (ev) {{
-      if (window.AUTOCRANK_DIRTY) {{
-        if (!confirm("You have unsaved edits in this note. Creating a card will navigate away and discard unsaved note edits. Continue?")) {{
-          ev.preventDefault();
-          ev.stopImmediatePropagation();
-        }}
-      }}
-    }}, true);
   }})();
   </script>
 </div>"#,
@@ -479,10 +472,6 @@ pub fn render_notes_workbench(
         <span class="meta-sep">|</span>
         <span class="small muted">Outside Merkle state machine</span>
       </div>
-    </div>
-    <div id="sync-banner" class="sync-banner">
-      <span>Workspace changed on disk while editing.</span>
-      <button type="button" onclick="reloadPreservingScroll()">Reload</button>
     </div>
     {flash_html}
     <div class="center-body">{center_main}</div>

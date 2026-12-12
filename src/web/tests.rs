@@ -750,6 +750,22 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
         "\\begin{document}\nUncompiled draft without a PDF file yet.\n\\end{document}\n",
     )
     .unwrap();
+    fs::create_dir_all(dir.path().join("threads/t1/formal")).unwrap();
+    fs::write(
+        dir.path().join("threads/t1/formal/Proof.lean"),
+        "theorem ok : True := trivial\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("threads/t1/cards/c-tex-uncompiled.md"),
+        "+++\ntitle = \"Uncompiled TeX proof\"\nproof_file = \"notes/draft.tex\"\n+++\n\n## Statement\n\nStatement.\n\n## Proof\n\nSee proof file.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("threads/t1/cards/c-lean-proof.md"),
+        "+++\ntitle = \"Lean proof file\"\nproof_file = \"formal/Proof.lean\"\n+++\n\n## Statement\n\nStatement.\n\n## Proof\n\nSee Lean.\n",
+    )
+    .unwrap();
     let pdf_src = dir.path().join("book.pdf");
     fs::write(&pdf_src, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
     crate::library::add_local_pdf(
@@ -804,6 +820,8 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
         "/t/t1/graph",
         "/graph",
         "/t/t1/c/c1",
+        "/t/t1/c/c-tex-uncompiled",
+        "/t/t1/c/c-lean-proof",
         "/t/t1/c/dead-approach",
         "/t/t1/notes",
         "/t/t1/notes?file=draft.tex",
@@ -854,39 +872,123 @@ async fn offline_contract_and_html_invariants_hold_across_pages() {
             );
         }
 
-        // 3. Every internal <iframe src="/..."> must resolve to HTTP 200 (never a 404 black void)
+        // 3. Every internal <iframe src="/..."> or data-pdf-src="/..." must resolve to HTTP 200
         let mut rest = html.as_str();
         while let Some(idx) = rest.find("<iframe ") {
             let tag_end = rest[idx..].find('>').map_or(rest.len(), |e| idx + e);
             let tag = &rest[idx..tag_end];
-            if let Some(sidx) = tag.find(r#"src=""#) {
-                let after = &tag[sidx + 5..];
-                if let Some(qend) = after.find('"') {
-                    let raw_src = &after[..qend];
-                    let clean_src = raw_src.split('#').next().unwrap_or(raw_src);
-                    if clean_src.starts_with('/') {
-                        let ir = app
-                            .clone()
-                            .oneshot(
-                                Request::builder()
-                                    .uri(clean_src)
-                                    .header("host", "127.0.0.1:8765")
-                                    .body(Body::empty())
-                                    .unwrap(),
-                            )
-                            .await
-                            .unwrap();
-                        assert_eq!(
-                            ir.status(),
-                            StatusCode::OK,
-                            "broken iframe `{raw_src}` on page `{uri}`"
-                        );
+            for attr in [r#"src=""#, r#"data-pdf-src=""#] {
+                if let Some(sidx) = tag.find(attr) {
+                    let after = &tag[sidx + attr.len()..];
+                    if let Some(qend) = after.find('"') {
+                        let raw_src = &after[..qend];
+                        let clean_src = raw_src.split('#').next().unwrap_or(raw_src);
+                        if clean_src.starts_with('/') {
+                            let ir = app
+                                .clone()
+                                .oneshot(
+                                    Request::builder()
+                                        .uri(clean_src)
+                                        .header("host", "127.0.0.1:8765")
+                                        .body(Body::empty())
+                                        .unwrap(),
+                                )
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                ir.status(),
+                                StatusCode::OK,
+                                "broken iframe `{raw_src}` on page `{uri}`"
+                            );
+                        }
                     }
                 }
             }
             rest = &rest[tag_end..];
         }
+        if uri == "/t/t1/c/c-tex-uncompiled" {
+            assert!(html.contains("class=\"pdf-drawer-empty"));
+            assert!(!html.contains("<iframe "));
+        }
+        if uri == "/t/t1/c/c-lean-proof" {
+            assert!(!html.contains("class=\"pdf-drawer\""));
+            assert!(!html.contains("<iframe "));
+        }
     }
+}
+
+#[test]
+fn css_custom_properties_all_resolve() {
+    let mut stripped = String::with_capacity(assets::APP_CSS.len());
+    let mut rest = assets::APP_CSS;
+    while let Some(start) = rest.find("/*") {
+        stripped.push_str(&rest[..start]);
+        rest = match rest[start + 2..].find("*/") {
+            Some(end) => &rest[start + 2 + end + 2..],
+            None => "",
+        };
+    }
+    stripped.push_str(rest);
+
+    let mut defined = std::collections::BTreeSet::new();
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            let prev_ok =
+                i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b'{' | b';');
+            if prev_ok {
+                let mut j = i + 2;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_')
+                {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if j > i + 2 && k < bytes.len() && bytes[k] == b':' {
+                    defined.insert(stripped[i..j].to_string());
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    assert!(
+        defined.contains("--mono"),
+        "expected --mono declared in :root"
+    );
+    assert!(
+        !stripped.contains("var(--text)"),
+        "var(--text) must be replaced with var(--fg)"
+    );
+
+    let js_runtime_vars: std::collections::BTreeSet<&str> =
+        ["--crank-dur", "--crank-delay", "--crank-iters"]
+            .into_iter()
+            .collect();
+    let mut undefined = std::collections::BTreeSet::new();
+    let mut scan = stripped.as_str();
+    while let Some(pos) = scan.find("var(--") {
+        let after = &scan[pos + 4..];
+        let name_len = after
+            .bytes()
+            .take_while(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .count();
+        let name = &after[..name_len];
+        if !defined.contains(name) && !js_runtime_vars.contains(name) {
+            undefined.insert(name.to_string());
+        }
+        scan = &after[name_len..];
+    }
+    assert!(
+        undefined.is_empty(),
+        "undefined CSS custom property reference(s) in assets/app.css: {undefined:?}"
+    );
 }
 
 #[tokio::test]
@@ -6955,12 +7057,13 @@ async fn workbench_lean_pane_readonly_export_and_changed_import_display() {
     let c1_html = fetch(app.clone(), "/t/t1/c/c1").await;
     assert!(c1_html.contains("data-mode-btn=\"lean\""));
     assert!(c1_html.contains("<div id=\"split-ws\" class=\"split-workspace\""));
-    assert!(
-        c1_html
-            .contains("<form method=\"post\" action=\"/t/t1/c/c1/save\" class=\"ws-editor-col\">")
-    );
+    assert!(c1_html.contains(
+        "<form method=\"post\" action=\"/t/t1/c/c1/save\" class=\"ws-editor-col\" data-save-form=\"1\" data-inline-save=\"1\">"
+    ));
     assert!(c1_html.contains("class=\"ws-lean-col\""));
-    assert!(c1_html.contains("ignoredClasses: [\"ws-lean-col\"]"));
+    assert!(c1_html.contains(
+        "ignoredClasses: [\"ws-lean-col\", \"ws-diff-col\", \"diff-view\", \"sync-diff-code\"]"
+    ));
     assert!(c1_html.contains("class=\"lean-line is-target\" data-lean-line=\"3\""));
     assert!(c1_html.contains("Jump to target"));
     assert!(c1_html.contains("Inspect Lean"));
@@ -10114,12 +10217,16 @@ async fn local_edit_editor_compile_preview_thread_and_settings_contracts() {
         .post_form("/t/t1/compile-pdf", "source=notes/paper.tex")
         .await;
     assert_eq!(compile.status(), StatusCode::OK);
+    assert!(compile.headers().get("HX-Refresh").is_none());
+    let trigger_raw = compile
+        .headers()
+        .get("HX-Trigger")
+        .and_then(|v| v.to_str().ok())
+        .expect("HX-Trigger header present after compile-pdf");
+    let trigger_json: serde_json::Value = serde_json::from_str(trigger_raw).unwrap();
     assert_eq!(
-        compile
-            .headers()
-            .get("HX-Refresh")
-            .and_then(|v| v.to_str().ok()),
-        Some("true")
+        trigger_json["autocrank:pdf-compiled"]["pdfUrl"].as_str(),
+        Some("/t/t1/pdf/notes/paper.pdf")
     );
     assert!(root.join("threads/t1/notes/paper.pdf").is_file());
 
@@ -10284,4 +10391,740 @@ async fn local_edit_sync_and_swarm_route_contracts() {
         app_a.get_status("/api/swarm/s1/stream/bad..slug/c1").await,
         StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn katex_diff_exclusions_ctrl_s_save_scoping_focus_rings_and_rail_cap() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "ux-p127", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    // Add an unresolved dependency so Workbench renders the pinned blockers stack.
+    let c1_path = root.join("threads/t1/cards/c1.md");
+    let c1_raw = fs::read_to_string(&c1_path).unwrap();
+    fs::write(
+        &c1_path,
+        c1_raw.replace("deps = []", "deps = [\"missing-dep\"]"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/notes/draft.tex"),
+        "\\documentclass{article}\n\\begin{document}Hi\\end{document}\n",
+    )
+    .unwrap();
+    crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("p1"),
+            citation: "Paper 1 (2025)",
+            kind: SourceKind::Book,
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    crate::library::create_excerpt_with_body(
+        root,
+        "p1",
+        "Theorem 1",
+        Some("1"),
+        None,
+        ExcerptStatus::Draft,
+        Some("Statement."),
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+
+    // 1. KaTeX auto-render excludes raw diff views; Ctrl/Cmd+S targets `data-save-form="1"` only.
+    let wb_html = app.get_ok("/t/t1/c/c1").await;
+    assert!(wb_html.contains(
+        "ignoredClasses: [\"ws-lean-col\", \"ws-diff-col\", \"diff-view\", \"sync-diff-code\"]"
+    ));
+    assert!(wb_html.contains("form[data-save-form=\"1\"]"));
+    assert!(
+        wb_html.contains("action=\"/t/t1/c/c1/save\" class=\"ws-editor-col\" data-save-form=\"1\"")
+    );
+    // Right-rail mutation forms must NOT carry `data-save-form="1"`.
+    assert!(!wb_html.contains("action=\"/t/t1/c/c1/lock-statement\" data-save-form=\"1\""));
+    assert!(wb_html.contains("<div class=\"rr-pinned-stack\">"));
+
+    // 2. Notes, Library, Ledger, and Settings save forms carry `data-save-form="1"`,
+    //    while destructive reset/remove forms do not.
+    let notes_md = app.get_ok("/t/t1/notes?file=scratch.md").await;
+    assert!(notes_md.contains("action=\"/t/t1/notes/save\""));
+    assert!(notes_md.contains("data-save-form=\"1\""));
+    let notes_tex = app.get_ok("/t/t1/notes?file=draft.tex").await;
+    assert!(
+        notes_tex
+            .contains("action=\"/t/t1/notes/save\" class=\"ws-editor-col\" data-save-form=\"1\"")
+    );
+
+    let lib_ex = app.get_ok("/library/p1/e/theorem-1").await;
+    assert!(lib_ex.contains(
+        "action=\"/library/p1/e/theorem-1/save\" class=\"ws-editor-col\" data-save-form=\"1\""
+    ));
+
+    let ledger = app.get_ok("/t/t1/ledger").await;
+    assert!(
+        ledger
+            .contains("id=\"conv-edit-form\" class=\"form-stack conv-form\" data-save-form=\"1\"")
+    );
+    assert!(
+        ledger.contains("id=\"conv-new-form\" class=\"form-stack conv-form\" data-save-form=\"1\"")
+    );
+
+    let settings_local = app.get_ok("/settings?t=t1&section=local").await;
+    assert!(
+        settings_local
+            .contains("<form method=\"post\" action=\"/settings/local\" data-save-form=\"1\">")
+    );
+    assert!(!settings_local.contains("action=\"/settings/driver\" data-save-form=\"1\""));
+    let settings_ws = app.get_ok("/settings?t=t1&section=workspace").await;
+    assert!(
+        settings_ws
+            .contains("<form method=\"post\" action=\"/settings/workspace\" data-save-form=\"1\">")
+    );
+    let settings_thr = app.get_ok("/settings?t=t1&section=thread").await;
+    assert!(
+        settings_thr
+            .contains("<form method=\"post\" action=\"/settings/thread\" data-save-form=\"1\">")
+    );
+
+    // 3. CSS defines `:focus-visible` rings (including `.settings-radio-opt`) and `.rr-pinned-stack` cap.
+    let css = app.get_ok("/assets/app.css").await;
+    assert!(css.contains(".settings-radio-opt input:focus-visible + span"));
+    assert!(css.contains(".rr-pinned-stack {"));
+    assert!(!css.contains("select:focus, input:focus, textarea:focus"));
+}
+
+#[tokio::test]
+async fn inline_saves_browser_form_error_redirects_and_dirty_lifecycle_guards() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "inline-save-test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Card One", CardKind::Claim).unwrap();
+    crate::workspace::create_note(root, "t1", "draft.tex").unwrap();
+    crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("p1"),
+            citation: "Paper 1 (2025)",
+            kind: SourceKind::Book,
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    crate::library::create_excerpt_with_body(
+        root,
+        "p1",
+        "Theorem 1",
+        Some("1"),
+        None,
+        ExcerptStatus::Draft,
+        Some("Statement."),
+    )
+    .unwrap();
+
+    let app = TestApp::local_edit(root);
+    let post_with_accept = |uri: &'static str, body: String, accept: &'static str| {
+        let router = app.router.clone();
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::HOST, "127.0.0.1:8765")
+                        .header(header::ORIGIN, "http://127.0.0.1:8765")
+                        .header(header::ACCEPT, accept)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Inline JSON save contracts for cards, notes, and excerpts (400/409 keep edits; 200 redirects).
+    let card_path = root.join("threads/t1/cards/c1.md");
+    let card_raw = fs::read_to_string(&card_path).unwrap();
+    let card_sha = crate::merkle::sha256_bytes(card_raw.as_bytes());
+
+    let bad_fm = post_with_accept(
+        "/t/t1/c/c1/save",
+        format!("csrf=test-csrf&expected_sha256={card_sha}&raw_text=no+frontmatter"),
+        "application/json",
+    )
+    .await;
+    assert_eq!(bad_fm.status(), StatusCode::BAD_REQUEST);
+    let bad_fm_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(bad_fm).await).unwrap();
+    assert_eq!(bad_fm_json["ok"].as_bool(), Some(false));
+    assert!(
+        bad_fm_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("frontmatter")
+    );
+
+    let stale_card = post_with_accept(
+        "/t/t1/c/c1/save",
+        format!(
+            "csrf=test-csrf&expected_sha256=deadbeef&raw_text={}",
+            percent_encode_query(&card_raw)
+        ),
+        "application/json",
+    )
+    .await;
+    assert_eq!(stale_card.status(), StatusCode::CONFLICT);
+    let stale_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(stale_card).await).unwrap();
+    assert_eq!(stale_json["ok"].as_bool(), Some(false));
+    assert!(
+        stale_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("changed on disk")
+    );
+
+    let ok_card = post_with_accept(
+        "/t/t1/c/c1/save",
+        format!(
+            "csrf=test-csrf&expected_sha256={card_sha}&raw_text={}",
+            percent_encode_query(&format!("{card_raw}\n% edited\n"))
+        ),
+        "application/json",
+    )
+    .await;
+    assert_eq!(ok_card.status(), StatusCode::OK);
+    let ok_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(ok_card).await).unwrap();
+    assert_eq!(ok_json["ok"].as_bool(), Some(true));
+    assert_eq!(ok_json["redirect"].as_str(), Some("/t/t1/c/c1?msg=Saved"));
+
+    let note_path = root.join("threads/t1/notes/draft.tex");
+    let note_raw = fs::read_to_string(&note_path).unwrap();
+    let note_sha = crate::merkle::sha256_bytes(note_raw.as_bytes());
+    let stale_note = post_with_accept(
+        "/t/t1/notes/save",
+        "csrf=test-csrf&file=draft.tex&expected_sha256=stale&raw_text=x".into(),
+        "application/json",
+    )
+    .await;
+    assert_eq!(stale_note.status(), StatusCode::CONFLICT);
+    let ok_note = post_with_accept(
+        "/t/t1/notes/save",
+        format!("csrf=test-csrf&file=draft.tex&expected_sha256={note_sha}&raw_text=hello"),
+        "application/json",
+    )
+    .await;
+    assert_eq!(ok_note.status(), StatusCode::OK);
+    let ok_note_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(ok_note).await).unwrap();
+    assert_eq!(ok_note_json["ok"].as_bool(), Some(true));
+    assert_eq!(
+        ok_note_json["redirect"].as_str(),
+        Some("/t/t1/notes?file=draft.tex&msg=Saved")
+    );
+
+    let ex_path = root.join("library/excerpts/p1/theorem-1.md");
+    let ex_raw = fs::read_to_string(&ex_path).unwrap();
+    let ex_sha = crate::merkle::sha256_bytes(ex_raw.as_bytes());
+    let stale_ex = post_with_accept(
+        "/library/p1/e/theorem-1/save",
+        format!(
+            "csrf=test-csrf&expected_sha256=stale&raw_text={}",
+            percent_encode_query(&ex_raw)
+        ),
+        "application/json",
+    )
+    .await;
+    assert_eq!(stale_ex.status(), StatusCode::CONFLICT);
+    let ok_ex = post_with_accept(
+        "/library/p1/e/theorem-1/save",
+        format!(
+            "csrf=test-csrf&expected_sha256={ex_sha}&verify=1&raw_text={}",
+            percent_encode_query(&ex_raw)
+        ),
+        "application/json",
+    )
+    .await;
+    assert_eq!(ok_ex.status(), StatusCode::OK);
+    let ok_ex_json: serde_json::Value =
+        serde_json::from_str(&TestApp::body_text(ok_ex).await).unwrap();
+    assert_eq!(ok_ex_json["ok"].as_bool(), Some(true));
+    assert!(
+        ok_ex_json["redirect"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Saved%20%26%20verified")
+    );
+
+    // 2. Browser form submits (`Accept: text/html`) redirect with `?err=` instead of tearing down shell,
+    //    while programmatic submits without `Accept: text/html` preserve raw 400 status codes.
+    let bad_conv_api = app
+        .post_form(
+            "/t/t1/conventions/save",
+            "csrf=test-csrf&scope=shared&key=k1&symbol=G&definition=Graph&katex_macro=badmacro",
+        )
+        .await;
+    assert_eq!(bad_conv_api.status(), StatusCode::BAD_REQUEST);
+
+    let bad_conv_html = post_with_accept(
+        "/t/t1/conventions/save",
+        "csrf=test-csrf&scope=shared&key=k1&symbol=G&definition=Graph&katex_macro=badmacro".into(),
+        "text/html,application/xhtml+xml",
+    )
+    .await;
+    assert_eq!(bad_conv_html.status(), StatusCode::SEE_OTHER);
+    let conv_loc = bad_conv_html
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(conv_loc.starts_with("/t/t1/ledger?err="));
+    let ledger_err_html = app.get_ok(conv_loc).await;
+    assert!(ledger_err_html.contains("class=\"conv-flash err\""));
+    assert!(ledger_err_html.contains("Invalid KaTeX macro"));
+
+    let bad_ref_html = post_with_accept(
+        "/t/t1/c/c1/referee",
+        "csrf=test-csrf&verdict=ABSTAIN&reviewer=tester&notes=".into(),
+        "text/html",
+    )
+    .await;
+    assert_eq!(bad_ref_html.status(), StatusCode::SEE_OTHER);
+    assert!(
+        bad_ref_html
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("/t/t1/c/c1?err=")
+    );
+
+    // Record a real ABSTAIN verdict so human sign-off requires a non-empty rationale.
+    let rec_abstain = app
+        .post_form(
+            "/t/t1/c/c1/referee",
+            "csrf=test-csrf&verdict=ABSTAIN&reviewer=tester&notes=Missing+context",
+        )
+        .await;
+    assert_eq!(rec_abstain.status(), StatusCode::SEE_OTHER);
+    let bad_verify_api = app
+        .post_form("/t/t1/c/c1/verify", "csrf=test-csrf&note=")
+        .await;
+    assert_eq!(bad_verify_api.status(), StatusCode::BAD_REQUEST);
+    let bad_verify_html = post_with_accept(
+        "/t/t1/c/c1/verify",
+        "csrf=test-csrf&note=".into(),
+        "text/html",
+    )
+    .await;
+    assert_eq!(bad_verify_html.status(), StatusCode::SEE_OTHER);
+    assert!(
+        bad_verify_html
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("/t/t1/c/c1?err=")
+    );
+
+    let empty_thr_title = app
+        .post_form(
+            "/settings/thread",
+            "csrf=test-csrf&thread=t1&title=+++&mode=hybrid",
+        )
+        .await;
+    assert_eq!(empty_thr_title.status(), StatusCode::SEE_OTHER);
+    assert!(
+        empty_thr_title
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("err=Thread%20title%20cannot%20be%20empty.")
+    );
+
+    // 3. Single shared `#sync-banner` in page_shell on Workbench/Notes/Library/Ledger, `beforeunload`,
+    //    `data-inline-save="1"`, `data-no-dirty="1"` on quick-adds, and `hx-disabled-elt="this"`.
+    for path in [
+        "/t/t1/c/c1",
+        "/t/t1/notes?file=draft.tex",
+        "/library/p1/e/theorem-1",
+        "/t/t1/ledger",
+    ] {
+        let html = app.get_ok(path).await;
+        assert_eq!(
+            html.matches("id=\"sync-banner\"").count(),
+            1,
+            "{path} should render exactly one #sync-banner"
+        );
+        assert!(html.contains("addEventListener(\"beforeunload\""));
+        assert!(html.contains("action=\"/threads/new\" class=\"form-stack\" data-no-dirty=\"1\""));
+    }
+    let wb_html = app.get_ok("/t/t1/c/c1").await;
+    assert!(wb_html.contains("data-inline-save=\"1\""));
+    assert!(wb_html.contains("action=\"/t/t1/cards/new\" class=\"quick-add\" data-no-dirty=\"1\""));
+    assert!(wb_html.contains("action=\"/t/t1/notes/new\" class=\"quick-add\" data-no-dirty=\"1\""));
+    let notes_html = app.get_ok("/t/t1/notes?file=draft.tex").await;
+    assert!(notes_html.contains("hx-disabled-elt=\"this\""));
+    assert!(notes_html.contains("data-compile-warn-dirty=\"1\""));
+    assert!(notes_html.contains("id=\"note-pdf-wrap\""));
+    let ledger_html = app.get_ok("/t/t1/ledger").await;
+    assert!(ledger_html.contains("confirmDiscardConvEdits"));
+    assert!(ledger_html.contains("dbtn.textContent = \"Confirm delete\""));
+}
+
+#[tokio::test]
+async fn board_keyboard_access_live_chip_preservation_and_sync_lifecycle_invariants() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "board-sync-test", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(root, "t1", "c1", "Claim 1", CardKind::Claim).unwrap();
+    crate::workspace::create_note(root, "t1", "paper.tex").unwrap();
+    crate::library::add_reference_source(
+        root,
+        &crate::library::ManualSourceOpts {
+            id: Some("p1"),
+            citation: "Paper 1 (2025)",
+            kind: SourceKind::Book,
+            doi: None,
+            url: None,
+            identifier: None,
+            ref_note: None,
+            bibtex: None,
+            unrefereed: false,
+            transcript: None,
+        },
+    )
+    .unwrap();
+    crate::library::create_excerpt_with_body(
+        root,
+        "p1",
+        "Theorem 1",
+        Some("1"),
+        None,
+        ExcerptStatus::Draft,
+        Some("Statement."),
+    )
+    .unwrap();
+    // Link p1#theorem-1 so a source node renders on the Board alongside c1.
+    crate::workspace::update_claim_link(root, "t1", "c1", "sources", "p1#theorem-1", true).unwrap();
+
+    let app = TestApp::local_edit(root);
+    // Simulate an in-flight referee on t1/c1 so SSR emits `is-ref-running` + `data-static-chip`.
+    app.state.active_referees.lock().unwrap().insert(
+        "t1/c1".into(),
+        ActiveJobInfo::new("ref-test".into(), "REF".into(), "claude".into()),
+    );
+
+    let board = app.get_ok("/t/t1/graph").await;
+    assert!(board.contains("role=\"group\" data-id=\"card:t1/c1\""));
+    assert!(board.contains("<button type=\"button\" class=\"cb-card-title slot-title-2\" aria-pressed=\"false\">Claim 1</button>"));
+    assert!(board.contains("<button type=\"button\" class=\"cb-card-title slot-title-1\" aria-pressed=\"false\">Theorem 1</button>"));
+    assert!(
+        board.contains("button type=\"button\" class=\"cb-src-group-bar\" aria-expanded=\"true\"")
+    );
+    assert!(board.contains("data-static-chip=\""));
+    assert!(board.contains("function ensureLiveChip(sw, stageCode)"));
+    assert!(board.contains("setInterval(tickLiveElapsed, 1000)"));
+    assert!(board.contains("function syncNodeAriaPressed()"));
+    assert!(board.contains("function ensureNodeInView(el)"));
+
+    let wb = app.get_ok("/t/t1/c/c1").await;
+    assert!(wb.contains("data-foot-left-err=\""));
+    assert!(wb.contains("function ensureRailLiveChip(sw, code)"));
+    assert!(wb.contains("setInterval(tickRailElapsed, 1000)"));
+    assert!(wb.contains("applyResponsiveViewMode(true)"));
+    assert!(wb.contains("window.__autocrankJobRedirectTimer"));
+    assert!(wb.contains("window.autocrankEnsureLiveSync"));
+    assert!(wb.contains("function getJobLogEl()"));
+    assert!(wb.contains("var lastPathSearch = location.pathname + location.search;"));
+    assert!(wb.contains("var swarmPollGen = 0;"));
+
+    let notes_job = app.get_ok("/t/t1/notes?file=paper.tex&job=j1").await;
+    assert!(notes_job.contains("window.__autocrankJobES = es;"));
+}
+
+#[tokio::test]
+async fn hostile_fixture_html_escaping_json_ids_and_iframes_hold() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    init_workspace(root, "hostile'\"<script>", "t1", VerificationMode::Hybrid).unwrap();
+    create_card(
+        root,
+        "t1",
+        "c1",
+        "Title'\"\\<!-- <script>alert(1)</script>",
+        CardKind::Claim,
+    )
+    .unwrap();
+    let c1_path = root.join("threads/t1/cards/c1.md");
+    let c1_orig = fs::read_to_string(&c1_path).unwrap();
+    fs::write(
+        &c1_path,
+        format!(
+            "{c1_orig}\n\n[bad](javascript:alert(1)) [ok](https://example.com/?q=[[c1]]) AUTOCRANK&#87;IKISLOT0END\n"
+        ),
+    )
+    .unwrap();
+
+    // Uncompiled .tex proof_file and .lean proof_file cards.
+    fs::write(
+        root.join("threads/t1/notes/draft.tex"),
+        "\\begin{document}Uncompiled\\end{document}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("threads/t1/formal")).unwrap();
+    fs::write(
+        root.join("threads/t1/formal/Check.lean"),
+        "theorem ok : True := trivial\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/cards/c-tex.md"),
+        "+++\ntitle = \"TeX card\"\nproof_file = \"notes/draft.tex\"\n+++\n\n## Statement\n\nS.\n\n## Proof\n\nP.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("threads/t1/cards/c-lean.md"),
+        "+++\ntitle = \"Lean card\"\nproof_file = \"formal/Check.lean\"\n+++\n\n## Statement\n\nS.\n\n## Proof\n\nP.\n",
+    )
+    .unwrap();
+
+    // Shared convention + 2 sources citing it so Ledger exercises multi-paper JSON and escaping.
+    crate::workspace::add_shared_convention(
+        root,
+        "lap",
+        "$\\mathcal{L}$",
+        "Ref [[c1]] and [x](javascript:alert(1)) <!-- <script>x</script>",
+        Some(("\\cL".into(), "\\mathcal{L}".into())),
+        Some("In Paper'\" <!-- <script>".into()),
+    )
+    .unwrap();
+    for (sid, cit) in [("p1", "Paper 1'\" (2024)"), ("p2", "Paper 2 (2025)")] {
+        crate::library::add_reference_source(
+            root,
+            &crate::library::ManualSourceOpts {
+                id: Some(sid),
+                citation: cit,
+                kind: SourceKind::Book,
+                doi: None,
+                url: None,
+                identifier: None,
+                ref_note: None,
+                bibtex: None,
+                unrefereed: false,
+                transcript: None,
+            },
+        )
+        .unwrap();
+        crate::library::create_excerpt_with_meta(
+            root,
+            sid,
+            "Lemma 1",
+            Some("1"),
+            Some(1),
+            None,
+            ExcerptStatus::Draft,
+            Some("Statement."),
+            &[],
+            &["lap".to_string()],
+        )
+        .unwrap();
+    }
+
+    // Record a stale fidelity receipt on c1 (pointing to an older statement hash) to confirm
+    // ReadOnly and StaticExport share tones and stale markers with LocalEdit.
+    let ev = EvidenceFile {
+        statement_history: vec![StatementHistoryEntry {
+            from_statement_hash: Some("old-from".into()),
+            to_statement_hash: "old-stale-hash".into(),
+            recorded_at: chrono::Utc::now(),
+            action: StatementAction::FidelityCheck,
+            reason: Some("Dropped hypothesis".into()),
+            fidelity: Some("weaker".into()),
+            git_sha: None,
+        }],
+        ..EvidenceFile::default()
+    };
+    let ev_dir = root.join(".evidence/t1");
+    fs::create_dir_all(&ev_dir).unwrap();
+    fs::write(
+        ev_dir.join("c1.json"),
+        serde_json::to_string_pretty(&ev).unwrap(),
+    )
+    .unwrap();
+
+    // Initialize a git repo with a hostile single-quoted branch name and no origin to test /sync.
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "a'><img/src=x/onerror=alert(1)>"])
+        .current_dir(root)
+        .status()
+        .unwrap();
+    assert!(git_init.success());
+
+    let app = TestApp::local_edit(root);
+    let pages = [
+        "/t/t1/c/c1",
+        "/t/t1/c/c1?job=foo%0Abar",
+        "/t/t1/c/c-tex",
+        "/t/t1/c/c-lean",
+        "/t/t1/graph",
+        "/t/t1/ledger",
+        "/t/t1/notes?file=draft.tex",
+        "/library",
+        "/library/p1/e/lemma-1",
+        "/settings?t=t1&section=local",
+        "/sync?t=t1",
+    ];
+
+    fn html_unescape_basic(s: &str) -> String {
+        s.replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    }
+
+    for uri in pages {
+        let html = app.get_ok(uri).await;
+        let lower = html.to_ascii_lowercase();
+
+        // 1. Zero javascript: URLs in href/src attributes.
+        assert!(
+            !lower.contains("href=\"javascript:")
+                && !lower.contains("href='javascript:")
+                && !lower.contains("src=\"javascript:")
+                && !lower.contains("src='javascript:"),
+            "javascript: URL leaked on {uri}"
+        );
+        // Zero single-quote onclick XSS on /sync.
+        assert!(
+            !html.contains("onclick='copySyncCmd"),
+            "unsafe single-quoted copySyncCmd onclick on {uri}"
+        );
+        // Zero raw HTML5 double-escape payload inside <script> blocks.
+        assert!(
+            !html.contains("<!-- <script>alert(1)</script>"),
+            "unescaped HTML5 script payload leaked on {uri}"
+        );
+
+        // 2. Every <script type="application/json"> parses cleanly as JSON.
+        let mut srest = html.as_str();
+        while let Some(idx) = srest.find("<script type=\"application/json\"") {
+            let after_open = &srest[idx..];
+            let gt = after_open.find('>').expect("unclosed script tag");
+            let body_start = &after_open[gt + 1..];
+            let end = body_start
+                .find("</script>")
+                .expect("missing </script> for JSON block");
+            let json_text = &body_start[..end];
+            serde_json::from_str::<serde_json::Value>(json_text)
+                .unwrap_or_else(|e| panic!("invalid JSON script block on {uri}: {e}\n{json_text}"));
+            srest = &body_start[end + "</script>".len()..];
+        }
+
+        // 3. Every hx-vals="..." decodes to valid JSON.
+        let mut hrest = html.as_str();
+        while let Some(idx) = hrest.find("hx-vals=\"") {
+            let after = &hrest[idx + 9..];
+            let end = after.find('"').expect("unclosed hx-vals");
+            let decoded = html_unescape_basic(&after[..end]);
+            serde_json::from_str::<serde_json::Value>(&decoded)
+                .unwrap_or_else(|e| panic!("invalid hx-vals JSON on {uri}: {e}\n{decoded}"));
+            hrest = &after[end + 1..];
+        }
+
+        // 4. Zero duplicate static id="..." attributes outside <script>/<style> blocks.
+        let mut stripped = String::with_capacity(html.len());
+        let mut rem = html.as_str();
+        while !rem.is_empty() {
+            let next_sc = rem.find("<script");
+            let next_st = rem.find("<style");
+            let next_tag = match (next_sc, next_st) {
+                (Some(a), Some(b)) => Some((a.min(b), a <= b)),
+                (Some(a), None) => Some((a, true)),
+                (None, Some(b)) => Some((b, false)),
+                (None, None) => None,
+            };
+            match next_tag {
+                Some((pos, is_script)) => {
+                    stripped.push_str(&rem[..pos]);
+                    let close = if is_script { "</script>" } else { "</style>" };
+                    rem = match rem[pos..].find(close) {
+                        Some(end) => &rem[pos + end + close.len()..],
+                        None => "",
+                    };
+                }
+                None => {
+                    stripped.push_str(rem);
+                    break;
+                }
+            }
+        }
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut irest = stripped.as_str();
+        while let Some(idx) = irest.find(" id=\"") {
+            let after = &irest[idx + 5..];
+            let Some(end) = after.find('"') else { break };
+            let id_val = &after[..end];
+            if !id_val.is_empty() {
+                assert!(
+                    seen_ids.insert(id_val.to_string()),
+                    "duplicate DOM id `{id_val}` on {uri}"
+                );
+            }
+            irest = &after[end + 1..];
+        }
+
+        // 5. Every internal <iframe> (src or data-pdf-src) resolves to HTTP 200.
+        let mut frest = stripped.as_str();
+        while let Some(idx) = frest.find("<iframe ") {
+            let tag_end = frest[idx..].find('>').map_or(frest.len(), |e| idx + e);
+            let tag = &frest[idx..tag_end];
+            for attr in [r#"src=""#, r#"data-pdf-src=""#] {
+                if let Some(sidx) = tag.find(attr) {
+                    let after = &tag[sidx + attr.len()..];
+                    if let Some(qend) = after.find('"') {
+                        let clean = after[..qend].split('#').next().unwrap_or("");
+                        if clean.starts_with('/') {
+                            assert_eq!(
+                                app.get_status(clean).await,
+                                StatusCode::OK,
+                                "broken iframe `{clean}` on {uri}"
+                            );
+                        }
+                    }
+                }
+            }
+            frest = &frest[tag_end..];
+        }
+    }
+
+    // Verify ReadOnly and StaticExport fidelity rendering preserve tone (`t-err`) and stale marker.
+    let ro_app = TestApp::read_only(root);
+    let ro_c1 = ro_app.get_ok("/t/t1/c/c1").await;
+    assert!(ro_c1.contains("class=\"small t-err\">(weaker, prior)"));
+    assert!(ro_c1.contains("(from an earlier statement revision)"));
+
+    let out = tempdir().unwrap();
+    crate::export::export_static_site(root, out.path(), false).unwrap();
+    let exp_c1 = fs::read_to_string(out.path().join("t/t1/c/c1/index.html")).unwrap();
+    assert!(exp_c1.contains("class=\"t-err\">weaker</code> (from an earlier statement revision)"));
 }

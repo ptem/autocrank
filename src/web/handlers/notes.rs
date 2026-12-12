@@ -5,8 +5,9 @@ use crate::merkle::evaluate_workspace;
 use crate::runners::compile_pdf;
 use crate::web::views;
 use crate::web::{
-    AppState, append_job_line, load_ws, load_ws_api, next_job_id, percent_encode_query,
-    register_job, require_thread, serve_pdf_file, try_claim_active_job, verify_mutation,
+    AppState, append_job_line, form_error_response, load_ws, load_ws_api, next_job_id,
+    percent_encode_query, register_job, require_thread, save_err_response, save_ok_response,
+    serve_pdf_file, try_claim_active_job, verify_mutation,
 };
 use crate::workspace::{Workspace, create_note, is_valid_slug, safe_join};
 use axum::{
@@ -111,7 +112,12 @@ pub async fn new_note_handler(
             percent_encode_query(&fname)
         ))
         .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => form_error_response(
+            &headers,
+            &format!("/t/{thread}/notes"),
+            StatusCode::BAD_REQUEST,
+            e.to_string(),
+        ),
     }
 }
 
@@ -129,14 +135,14 @@ pub async fn save_note_handler(
     AxPath(thread): AxPath<String>,
     Form(form): Form<SaveNoteForm>,
 ) -> Response {
-    if let Err(e) = verify_mutation(&state, &headers, Some(&form.csrf)) {
-        return e.into_response();
+    if let Err((code, msg)) = verify_mutation(&state, &headers, Some(&form.csrf)) {
+        return save_err_response(&headers, code, msg);
     }
     if !is_valid_slug(&thread) {
-        return (StatusCode::BAD_REQUEST, "Invalid thread slug").into_response();
+        return save_err_response(&headers, StatusCode::BAD_REQUEST, "Invalid thread slug");
     }
     if form.file.contains('/') || form.file.contains('\\') || form.file.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, "Invalid note filename").into_response();
+        return save_err_response(&headers, StatusCode::BAD_REQUEST, "Invalid note filename");
     }
     let allowed_ext = std::path::Path::new(&form.file)
         .extension()
@@ -147,44 +153,46 @@ pub async fn save_note_handler(
                 || e.eq_ignore_ascii_case("typ")
         });
     if !allowed_ext {
-        return (
+        return save_err_response(
+            &headers,
             StatusCode::BAD_REQUEST,
             "Only .md, .tex, and .typ notes can be edited here",
-        )
-            .into_response();
+        );
     }
     let notes_dir = state.root.join("threads").join(&thread).join("notes");
     let path = match safe_join(&notes_dir, &form.file) {
         Ok(p) => p,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => return save_err_response(&headers, StatusCode::BAD_REQUEST, e.to_string()),
     };
     if !path.is_file() {
-        return (
+        return save_err_response(
+            &headers,
             StatusCode::NOT_FOUND,
             "Note file not found (it may have been deleted or renamed).",
-        )
-            .into_response();
+        );
     }
     let existing = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return save_err_response(&headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
     };
     if crate::merkle::sha256_bytes(&existing) != form.expected_sha256 {
-        return (
+        return save_err_response(
+            &headers,
             StatusCode::CONFLICT,
             "Note changed on disk since you opened it (possibly by an agent). Reload to avoid clobbering.",
-        )
-            .into_response();
+        );
     }
     let normalized = form.raw_text.replace("\r\n", "\n");
     if let Err(e) = crate::workspace::atomic_write_bytes(&path, normalized.as_bytes()) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        return save_err_response(&headers, StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    Redirect::to(&format!(
+    let dest = format!(
         "/t/{thread}/notes?file={}&msg=Saved",
         percent_encode_query(&form.file)
-    ))
-    .into_response()
+    );
+    save_ok_response(&headers, &dest)
 }
 
 #[derive(Deserialize)]
@@ -202,13 +210,47 @@ pub async fn compile_pdf_handler(
     let ws = load_ws_api(&state)?;
     match compile_pdf(&ws, &thread, &form.source).await {
         Ok((pdf, _)) => {
+            let pdf_rel = ws
+                .threads
+                .get(&thread)
+                .and_then(|td| pdf.strip_prefix(&td.dir).ok())
+                .or_else(|| pdf.strip_prefix(&ws.root).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| {
+                    std::path::Path::new(form.source.trim_start_matches('/'))
+                        .with_extension("pdf")
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                });
+            let pdf_url = format!(
+                "/t/{}/pdf/{}",
+                percent_encode_query(&thread),
+                pdf_rel
+                    .split('/')
+                    .map(percent_encode_query)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
+            let trigger_val = serde_json::json!({
+                "autocrank:pdf-compiled": {
+                    "pdfUrl": pdf_url,
+                }
+            })
+            .to_string();
             let mut hdrs = HeaderMap::new();
-            hdrs.insert("HX-Refresh", HeaderValue::from_static("true"));
+            if let Ok(hv) = HeaderValue::from_str(&trigger_val) {
+                hdrs.insert("HX-Trigger", hv);
+            }
             Ok((
                 hdrs,
                 Html(format!(
-                    r#"<span style="color:var(--success)">Compiled {}. Refreshing preview...</span>"#,
-                    escape_html(pdf.file_name().unwrap_or_default().to_string_lossy().as_ref())
+                    r#"<span style="color:var(--success)">Compiled {}. Preview updated.</span>"#,
+                    escape_html(
+                        pdf.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .as_ref()
+                    )
                 )),
             )
                 .into_response())

@@ -1,7 +1,7 @@
-use super::shell::{PageChrome, page_shell};
+use super::shell::{PageChrome, card_kind_code, page_shell};
 use crate::graph::excerpt_status_glyph;
 use crate::markdown::{escape_html, render_markdown_in_workspace, render_markdown_with_math};
-use crate::model::{CardKind, Convention};
+use crate::model::Convention;
 use crate::workspace::{ThreadData, Workspace};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -73,15 +73,6 @@ struct LedgerPayload {
     items: Vec<ConvItemPayload>,
 }
 
-fn card_kind_tag(kind: CardKind) -> &'static str {
-    match kind {
-        CardKind::Claim => "CLAIM",
-        CardKind::Definition => "DEF",
-        CardKind::Example => "EX",
-        CardKind::DeadEnd => "DEAD",
-    }
-}
-
 fn short_source_title(citation: &str, id: &str) -> String {
     let trimmed = citation.trim();
     if trimmed.is_empty() {
@@ -94,15 +85,19 @@ fn short_source_title(citation: &str, id: &str) -> String {
     format!("{prefix}...")
 }
 
-fn json_for_script<T: Serialize>(value: &T) -> String {
-    serde_json::to_string(value)
-        .unwrap_or_else(|_| "{}".to_string())
-        .replace("</", "<\\/")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
-
-fn build_shadowed(cv: &Convention, ws: &Workspace, thread_slug: &str) -> ConvShadowedShared {
+fn build_shadowed(
+    cv: &Convention,
+    ws: &Workspace,
+    thread_slug: &str,
+    is_static: bool,
+) -> ConvShadowedShared {
+    let maybe_rewrite = |html: String| -> String {
+        if is_static {
+            crate::export::rewrite_html_links(&html, 3)
+        } else {
+            html
+        }
+    };
     let src_tex = cv
         .source_notation
         .as_deref()
@@ -112,13 +107,17 @@ fn build_shadowed(cv: &Convention, ws: &Workspace, thread_slug: &str) -> ConvSha
     let src_html = if src_tex.is_empty() {
         String::new()
     } else {
-        render_markdown_in_workspace(&src_tex, ws, thread_slug)
+        maybe_rewrite(render_markdown_in_workspace(&src_tex, ws, thread_slug))
     };
     ConvShadowedShared {
         symbol_tex: cv.symbol.clone(),
         symbol_html: render_markdown_with_math(&cv.symbol),
         definition_tex: cv.definition.clone(),
-        definition_html: render_markdown_in_workspace(&cv.definition, ws, thread_slug),
+        definition_html: maybe_rewrite(render_markdown_in_workspace(
+            &cv.definition,
+            ws,
+            thread_slug,
+        )),
         source_notation_tex: src_tex,
         source_notation_html: src_html,
         macro_cmd: cv.katex_macro.as_ref().map(|(k, _)| k.clone()),
@@ -236,6 +235,7 @@ pub fn render_ledger_page(
     ws: &Workspace,
     td: &ThreadData,
     flash: Option<&str>,
+    err_flash: Option<&str>,
     chrome: PageChrome<'_>,
 ) -> String {
     let mode = chrome.mode;
@@ -325,7 +325,7 @@ pub fn render_ledger_page(
                         cards.push(ConvCardRef {
                             thread: ot_slug.clone(),
                             id: cid.clone(),
-                            kind: card_kind_tag(oc.frontmatter.kind),
+                            kind: card_kind_code(oc.frontmatter.kind),
                             title: oc.frontmatter.title.clone(),
                             href: link_for(format!("/t/{ot_slug}/c/{cid}")),
                         });
@@ -338,7 +338,7 @@ pub fn render_ledger_page(
                     cards.push(ConvCardRef {
                         thread: td.slug.clone(),
                         id: cid.clone(),
-                        kind: card_kind_tag(oc.frontmatter.kind),
+                        kind: card_kind_code(oc.frontmatter.kind),
                         title: oc.frontmatter.title.clone(),
                         href: link_for(format!("/t/{}/c/{cid}", td.slug)),
                     });
@@ -363,10 +363,17 @@ pub fn render_ledger_page(
             .map(str::trim)
             .unwrap_or("")
             .to_string();
+        let maybe_rewrite = |html: String| -> String {
+            if is_static {
+                crate::export::rewrite_html_links(&html, 3)
+            } else {
+                html
+            }
+        };
         let src_html = if src_tex.is_empty() {
             String::new()
         } else {
-            render_markdown_in_workspace(&src_tex, ws, &td.slug)
+            maybe_rewrite(render_markdown_in_workspace(&src_tex, ws, &td.slug))
         };
         let anchor = if scope == "shared" {
             format!("shared-conv-{key}")
@@ -381,12 +388,16 @@ pub fn render_ledger_page(
             symbol_tex: cv.symbol.clone(),
             symbol_html: render_markdown_with_math(&cv.symbol),
             definition_tex: cv.definition.clone(),
-            definition_html: render_markdown_in_workspace(&cv.definition, ws, &td.slug),
+            definition_html: maybe_rewrite(render_markdown_in_workspace(
+                &cv.definition,
+                ws,
+                &td.slug,
+            )),
             source_notation_tex: src_tex,
             source_notation_html: src_html,
             macro_cmd: cv.katex_macro.as_ref().map(|(k, _)| k.clone()),
             macro_exp: cv.katex_macro.as_ref().map(|(_, v)| v.clone()),
-            shadowed_shared: shadowed.map(|s| build_shadowed(s, ws, &td.slug)),
+            shadowed_shared: shadowed.map(|s| build_shadowed(s, ws, &td.slug, is_static)),
             cards,
             excerpts,
         });
@@ -529,14 +540,19 @@ pub fn render_ledger_page(
         )
     };
 
-    let flash_html = flash
-        .map(|m| {
-            format!(
-                r#"<div class="conv-flash" id="conv-flash"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" onclick="this.parentElement.remove()" aria-label="Dismiss">&times;</button></div>"#,
-                escape_html(m)
-            )
-        })
-        .unwrap_or_default();
+    let mut flash_html = String::new();
+    if let Some(m) = flash.map(str::trim).filter(|s| !s.is_empty()) {
+        flash_html.push_str(&format!(
+            r#"<div class="conv-flash" id="conv-flash"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" onclick="this.parentElement.remove()" aria-label="Dismiss">&times;</button></div>"#,
+            escape_html(m)
+        ));
+    }
+    if let Some(e) = err_flash.map(str::trim).filter(|s| !s.is_empty()) {
+        flash_html.push_str(&format!(
+            r#"<div class="conv-flash err" id="conv-flash-err" role="alert"><span>{}</span><button type="button" class="btn-ghost ctrl-sm" onclick="this.parentElement.remove()" aria-label="Dismiss">&times;</button></div>"#,
+            escape_html(e)
+        ));
+    }
 
     let ov_btn = if override_count > 0 {
         format!(
@@ -599,7 +615,7 @@ pub fn render_ledger_page(
         format!(
             r#"<div class="conv-panel" data-conv-panel="edit" hidden>
   <div id="conv-edit-banner" class="conv-warn-strip" hidden></div>
-  <form method="post" action="/t/{slug}/conventions/save" id="conv-edit-form" class="form-stack conv-form">
+  <form method="post" action="/t/{slug}/conventions/save" id="conv-edit-form" class="form-stack conv-form" data-save-form="1">
     <input type="hidden" name="csrf" value="{csrf}" />
     <input type="hidden" name="scope" id="conv-edit-scope" value="shared" />
     <input type="hidden" name="key" id="conv-edit-key" value="" />
@@ -633,7 +649,7 @@ pub fn render_ledger_page(
   </form>
 </div>
 <div class="conv-panel" data-conv-panel="new" hidden>
-  <form method="post" action="/t/{slug}/conventions/save" id="conv-new-form" class="form-stack conv-form">
+  <form method="post" action="/t/{slug}/conventions/save" id="conv-new-form" class="form-stack conv-form" data-save-form="1">
     <input type="hidden" name="csrf" value="{csrf}" />
     <div class="conv-form-title">New convention</div>
     <div class="conv-form-row2">
@@ -691,7 +707,7 @@ pub fn render_ledger_page(
         sources,
         items,
     };
-    let payload_json = json_for_script(&payload);
+    let payload_json = crate::web::state::json_for_script(&payload);
 
     let body_inner = format!(
         r##"<div class="shell-3col conv-shell" id="conv-shell">
@@ -851,21 +867,8 @@ pub fn render_ledger_page(
   }}
 
   function renderMath(el, extraMacros) {{
-    if (!el || typeof window.renderMathInElement !== "function") return;
-    var macros = Object.assign({{}}, window.AUTOCRANK_MACROS || {{}}, extraMacros || {{}});
-    try {{
-      window.renderMathInElement(el, {{
-        delimiters: [
-          {{ left: "$$", right: "$$", display: true }},
-          {{ left: "\\[", right: "\\]", display: true }},
-          {{ left: "$", right: "$", display: false }},
-          {{ left: "\\(", right: "\\)", display: false }}
-        ],
-        macros: macros,
-        throwOnError: false,
-        errorColor: "var(--muted)"
-      }});
-    }} catch (_) {{}}
+    if (!el || typeof window.renderAutocrankMath !== "function") return;
+    window.renderAutocrankMath(el, extraMacros);
   }}
 
   function sliceLabel() {{
@@ -953,7 +956,7 @@ pub fn render_ledger_page(
     }});
   }}
 
-  function renderEntryRow(it, rosettaPromoted) {{
+  function renderEntryRow(it, rosettaPromoted, emittedIds) {{
     var cur = curItem();
     var isSel = cur && it.key === cur.key && state.tab !== "new";
     var cls = "conv-entry" + (isSel ? " is-selected" : "") + (it.scope === "override" ? " is-override" : "");
@@ -1004,7 +1007,13 @@ pub fn render_ledger_page(
         (it.source_notation_html ? '<div class="conv-rosetta-line">' + it.source_notation_html + '</div>' : "");
     }}
 
-    return '<div id="' + esc(it.anchor) + '" class="' + cls + '" data-conv-key="' + esc(it.key) + '" role="button" tabindex="0">' +
+    var idAttr = "";
+    if (!emittedIds || !emittedIds[it.anchor]) {{
+      if (emittedIds) emittedIds[it.anchor] = true;
+      idAttr = ' id="' + esc(it.anchor) + '"';
+    }}
+
+    return '<div' + idAttr + ' class="' + cls + '" data-conv-key="' + esc(it.key) + '" role="button" tabindex="0">' +
       '<div class="conv-entry-gutter">' +
         '<div class="conv-entry-sym">' + it.symbol_html + '</div>' +
         '<div class="conv-entry-meta"><span class="conv-entry-key">' + esc(it.key) + '</span>' + macroHtml + scopeCue + '</div>' +
@@ -1030,6 +1039,7 @@ pub fn render_ledger_page(
     var list = filteredItems();
     var singlePaper = state.facet.kind === "source";
     var byPaper = singlePaper || state.groupBy === "source";
+    var emittedIds = Object.create(null);
     var html = "";
 
     if (singlePaper) {{
@@ -1041,7 +1051,7 @@ pub fn render_ledger_page(
       html += '<div class="conv-index-head"><div><h1>' + esc(title) + '</h1><p class="small muted">' + esc(sub) + '</p></div>' +
         (src ? "<a class='btn btn-nav ctrl-sm' href='" + esc(src.href) + "'>Open in Library &rarr;</a>" : "") + '</div>';
       if (list.length) {{
-        html += '<div class="conv-group-list">' + list.map(function (it) {{ return renderEntryRow(it, true); }}).join("") + '</div>';
+        html += '<div class="conv-group-list">' + list.map(function (it) {{ return renderEntryRow(it, true, emittedIds); }}).join("") + '</div>';
       }} else {{
         html += '<div class="conv-empty-slice">No conventions match the current filter.</div>';
       }}
@@ -1071,7 +1081,7 @@ pub fn render_ledger_page(
             '<div class="conv-group-head"><h2>' + esc(sec.title) + '</h2>' +
             '<div class="conv-group-right"><span class="conv-group-path">' + esc(sec.sub) + '</span>' +
             (sec.href ? "<a class='conv-group-link' href='" + esc(sec.href) + "'>Library &rarr;</a>" : "") + '</div></div>' +
-            '<div class="conv-group-list">' + sec.rows.map(function (it) {{ return renderEntryRow(it, true); }}).join("") + '</div>' +
+            '<div class="conv-group-list">' + sec.rows.map(function (it) {{ return renderEntryRow(it, true, emittedIds); }}).join("") + '</div>' +
             '</section>';
         }});
       }}
@@ -1103,14 +1113,14 @@ pub fn render_ledger_page(
         var sh = list.filter(function (x) {{ return x.scope === "shared"; }});
         if (loc.length) {{
           html += '<section class="conv-group"><div class="conv-group-head"><h2>Thread-local &amp; overrides</h2><span class="conv-group-path">threads/' + esc(threadSlug) + '/conventions.toml</span></div>' +
-            '<div class="conv-group-list">' + loc.map(function (it) {{ return renderEntryRow(it, false); }}).join("") + '</div></section>';
+            '<div class="conv-group-list">' + loc.map(function (it) {{ return renderEntryRow(it, false, emittedIds); }}).join("") + '</div></section>';
         }}
         if (sh.length) {{
           html += '<section class="conv-group"><div class="conv-group-head"><h2>Workspace shared</h2><span class="conv-group-path">conventions.toml</span></div>' +
-            '<div class="conv-group-list">' + sh.map(function (it) {{ return renderEntryRow(it, false); }}).join("") + '</div></section>';
+            '<div class="conv-group-list">' + sh.map(function (it) {{ return renderEntryRow(it, false, emittedIds); }}).join("") + '</div></section>';
         }}
       }} else {{
-        html += '<div class="conv-group-list">' + list.map(function (it) {{ return renderEntryRow(it, false); }}).join("") + '</div>';
+        html += '<div class="conv-group-list">' + list.map(function (it) {{ return renderEntryRow(it, false, emittedIds); }}).join("") + '</div>';
       }}
     }}
 
@@ -1240,7 +1250,7 @@ pub fn render_ledger_page(
     if (prBtn) prBtn.addEventListener("click", function () {{
       var f = document.getElementById("conv-promote-form");
       var k = document.getElementById("conv-promote-key");
-      if (f && k) {{ k.value = cur.key; f.submit(); }}
+      if (f && k) {{ k.value = cur.key; window.AUTOCRANK_DIRTY = false; f.submit(); }}
     }});
     var revBtn = document.getElementById("conv-revert-btn");
     if (revBtn) revBtn.addEventListener("click", function () {{
@@ -1260,7 +1270,7 @@ pub fn render_ledger_page(
     var f = document.getElementById("conv-delete-form");
     var sc = document.getElementById("conv-del-scope");
     var k = document.getElementById("conv-del-key");
-    if (f && sc && k) {{ sc.value = scope; k.value = key; f.submit(); }}
+    if (f && sc && k) {{ sc.value = scope; k.value = key; window.AUTOCRANK_DIRTY = false; f.submit(); }}
   }}
 
   function parseMacroInput(raw) {{
@@ -1335,7 +1345,12 @@ pub fn render_ledger_page(
         var dbtn = document.getElementById("conv-edit-del-btn");
         if (dbtn) dbtn.addEventListener("click", function () {{
           var tok = "delete:" + cur.key;
-          if (state.armedAction !== tok) {{ state.armedAction = tok; populateEditForm(); return; }}
+          if (state.armedAction !== tok) {{
+            state.armedAction = tok;
+            dbtn.classList.add("is-on");
+            dbtn.textContent = "Confirm delete";
+            return;
+          }}
           submitDelete(cur.scope === "shared" ? "shared" : "thread", cur.key);
         }});
       }} else if (totalUses(cur) > 0) {{
@@ -1443,8 +1458,18 @@ pub fn render_ledger_page(
     else if (state.tab === "macros") renderMacrosPanel();
   }}
 
+  function confirmDiscardConvEdits(msg) {{
+    if (!window.AUTOCRANK_DIRTY) return true;
+    if (state.tab !== "edit" && state.tab !== "new") return true;
+    if (!window.confirm(msg)) return false;
+    window.AUTOCRANK_DIRTY = false;
+    return true;
+  }}
+
   function setTab(tab) {{
     if ((tab === "edit" || tab === "new") && readOnly) return;
+    if (tab === state.tab) return;
+    if (!confirmDiscardConvEdits("You have unsaved convention edits. Discard them and switch tabs?")) return;
     if (tab !== "edit" && tab !== "new") window.AUTOCRANK_DIRTY = false;
     state.tab = tab;
     state.armedAction = null;
@@ -1459,6 +1484,8 @@ pub fn render_ledger_page(
 
   function selectConv(key, pushHash) {{
     if (!findItem(key)) return;
+    if (key === state.selectedKey && state.tab !== "new") return;
+    if (!confirmDiscardConvEdits("You have unsaved convention edits. Discard them and switch conventions?")) return;
     state.selectedKey = key;
     state.armedAction = null;
     state.editTarget = "effective";
@@ -1477,7 +1504,11 @@ pub fn render_ledger_page(
 
   function openEdit(target) {{
     if (readOnly || !curItem()) return;
-    state.editTarget = target || "effective";
+    var nextTarget = target || "effective";
+    if ((state.tab === "edit" && state.editTarget !== nextTarget) || state.tab === "new") {{
+      if (!confirmDiscardConvEdits("You have unsaved convention edits. Discard them and open editor?")) return;
+    }}
+    state.editTarget = nextTarget;
     state.tab = "edit";
     state.armedAction = null;
     var shell = document.getElementById("conv-shell");
@@ -1491,6 +1522,7 @@ pub fn render_ledger_page(
 
   function openNew() {{
     if (readOnly) return;
+    if (state.tab === "edit" && !confirmDiscardConvEdits("You have unsaved convention edits. Discard them and create a new convention?")) return;
     state.tab = "new";
     state.armedAction = null;
     var shell = document.getElementById("conv-shell");

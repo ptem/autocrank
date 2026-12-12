@@ -13,7 +13,7 @@ use crate::web::{
 use axum::{
     Form,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::HeaderMap,
     response::{Html, IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
@@ -743,7 +743,14 @@ pub async fn save_thread_settings_handler(
     };
     let title = form.title.trim();
     if title.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Thread title cannot be empty").into_response();
+        return Redirect::to(&settings_redirect(
+            Some(&td.slug),
+            "thread",
+            None,
+            None,
+            Some("Thread title cannot be empty."),
+        ))
+        .into_response();
     }
     let Some(mode) = VerificationMode::parse(&form.mode) else {
         return Redirect::to(&settings_redirect(

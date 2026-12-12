@@ -25,6 +25,50 @@ pub fn card_kind_code(kind: CardKind) -> &'static str {
     }
 }
 
+pub(super) fn render_driver_options(
+    drivers: &[(&str, &crate::drivers::DriverConfig)],
+    selected: &str,
+) -> String {
+    let mut out = String::new();
+    for (name, cfg) in drivers {
+        let sel = if *name == selected { " selected" } else { "" };
+        let kind_lbl = match cfg {
+            crate::drivers::DriverConfig::Cli { .. } => "CLI",
+            crate::drivers::DriverConfig::OpenAiCompat { .. } => "API/local",
+            crate::drivers::DriverConfig::Anthropic { .. } => "API",
+        };
+        out.push_str(&format!(
+            r#"<option value="{n}"{sel}>{n} ({kind_lbl})</option>"#,
+            n = escape_html(name),
+        ));
+    }
+    out
+}
+
+pub(super) fn render_priority_badge(
+    raw: CardPriority,
+    effective: CardPriority,
+    low_title: &str,
+) -> String {
+    match effective {
+        CardPriority::High => {
+            let tip = if raw == CardPriority::High {
+                "High frontier priority"
+            } else {
+                "Inherited high frontier priority (blocks a high-priority card)"
+            };
+            format!(r#"<span class="rail-prio is-high" title="{tip}">HIGH</span>"#)
+        }
+        CardPriority::Low => {
+            format!(
+                r#"<span class="rail-prio is-low" title="{}">LOW</span>"#,
+                escape_html(low_title)
+            )
+        }
+        CardPriority::Normal => String::new(),
+    }
+}
+
 /// Renders the unified Quiet-when-clean + Mono Instrument Code status chip (`●`, `● ✓`, `● STALE`, `● GAP`, ...).
 pub fn render_status_chip(tone: &str, code: &str, human_verified: bool) -> String {
     let txt_cls = match tone {
@@ -59,9 +103,7 @@ fn katex_macros_json(ws: &Workspace, td: &ThreadData) -> String {
             map.insert(k.clone(), v.clone());
         }
     }
-    serde_json::to_string(&map)
-        .unwrap_or_else(|_| "{}".into())
-        .replace("</", "<\\/")
+    crate::web::state::json_for_script(&map)
 }
 
 pub(super) fn inline_wordmark_svg() -> String {
@@ -486,6 +528,8 @@ const SOFT_NAV_SCRIPT: &str = r##"
         wbRight.innerHTML = data.right_html || "";
         window.AUTOCRANK_DIRTY = false;
         window.__autocrankPendingReload = false;
+        var wbSyncBanner = document.getElementById("sync-banner");
+        if (wbSyncBanner) wbSyncBanner.classList.remove("visible");
         if (data.title) document.title = data.title;
 
         if (window.htmx && typeof window.htmx.process === "function") {
@@ -503,7 +547,8 @@ const SOFT_NAV_SCRIPT: &str = r##"
         ) {
           setViewMode(prevViewMode, true);
         } else {
-          applyResponsiveViewMode();
+          window.AUTOCRANK_MANUAL_MODE = false;
+          applyResponsiveViewMode(true);
         }
         initRightRailTabs();
 
@@ -535,6 +580,11 @@ const SOFT_NAV_SCRIPT: &str = r##"
         if (opts && opts.push) {
           history.pushState({ autocrankSoft: "wb" }, "", targetUrl);
         }
+        lastPathSearch = location.pathname + location.search;
+        lastHref = location.href;
+        if (typeof window.autocrankEnsureLiveSync === "function") {
+          window.autocrankEnsureLiveSync();
+        }
         if (opts && opts.hash) {
           var anchor = document.getElementById(opts.hash.slice(1));
           if (anchor) {
@@ -563,6 +613,8 @@ const SOFT_NAV_SCRIPT: &str = r##"
         headSlot.innerHTML = data.head_html || "";
         leftSlot.innerHTML = data.left_html || "";
         window.AUTOCRANK_DIRTY = false;
+        var libSyncBanner = document.getElementById("sync-banner");
+        if (libSyncBanner) libSyncBanner.classList.remove("visible");
         if (data.title) document.title = data.title;
         if (typeof data.tree_html === "string" && typeof window.autocrankRefreshLibTree === "function") {
           window.autocrankRefreshLibTree(
@@ -598,7 +650,18 @@ const SOFT_NAV_SCRIPT: &str = r##"
         if (opts && opts.push) {
           history.pushState({ autocrankSoft: "lib" }, "", targetUrl);
         }
+        lastPathSearch = location.pathname + location.search;
+        lastHref = location.href;
+        if (typeof window.autocrankEnsureLiveSync === "function") {
+          window.autocrankEnsureLiveSync();
+        }
       }
+
+      var lastPathSearch = location.pathname + location.search;
+      var lastHref = location.href;
+      window.addEventListener("hashchange", function () {
+        lastHref = location.href;
+      });
 
       function softNavigate(kind, urlObj, opts) {
         if (kind === "lib" && !urlObj.searchParams.has("t")) {
@@ -622,6 +685,10 @@ const SOFT_NAV_SCRIPT: &str = r##"
         if (window.__autocrankJobES) {
           try { window.__autocrankJobES.close(); } catch (_) {}
           window.__autocrankJobES = null;
+        }
+        if (window.__autocrankJobRedirectTimer) {
+          clearTimeout(window.__autocrankJobRedirectTimer);
+          window.__autocrankJobRedirectTimer = null;
         }
 
         var didStartBusy = false;
@@ -653,11 +720,11 @@ const SOFT_NAV_SCRIPT: &str = r##"
             if (seq !== navSeq) return;
             if (opts && opts.preserveScroll) {
               var act = document.activeElement;
-              var libEditing = !!(
-                document.querySelector('#lib-tree details.lib-add-ex[open]') ||
-                (act && act.closest && act.closest('#lib-tree, #lib-search-form') && (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT"))
+              var libEditing = typeof window.__autocrankIsLibTreeEditing === "function" && window.__autocrankIsLibTreeEditing();
+              var activeEditing = !!(
+                act && (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT" || act.isContentEditable)
               );
-              if (window.AUTOCRANK_DIRTY || document.querySelector("dialog[open]") || (act && act.tagName === "TEXTAREA") || libEditing) {
+              if (window.AUTOCRANK_DIRTY || document.querySelector("dialog[open]") || activeEditing || libEditing) {
                 window.__autocrankPendingReload = true;
                 return;
               }
@@ -708,6 +775,15 @@ const SOFT_NAV_SCRIPT: &str = r##"
         try { url = new URL(a.href, location.href); } catch (_) { return; }
         if (url.origin !== location.origin) return;
 
+        var samePathSearch = url.pathname + url.search === location.pathname + location.search;
+        if (!samePathSearch && window.AUTOCRANK_DIRTY) {
+          if (!window.confirm("You have unsaved edits. Discard them and switch views?")) {
+            ev.preventDefault();
+            return;
+          }
+          window.AUTOCRANK_DIRTY = false;
+        }
+
         var allowSoft = !isStaticOrFile() && !a.hasAttribute("data-no-soft-nav");
         var kind = null;
         if (allowSoft) {
@@ -715,21 +791,18 @@ const SOFT_NAV_SCRIPT: &str = r##"
           else if (matchLibraryRoute(url)) kind = "lib";
         }
         if (!kind) {
-          if (url.pathname + url.search !== location.pathname + location.search && typeof window.autocrankBusyNav === "function") {
+          if (!samePathSearch && typeof window.autocrankBusyNav === "function") {
             window.autocrankBusyNav();
           }
           return;
         }
 
         ev.preventDefault();
-        if (url.pathname + url.search === location.pathname + location.search) {
+        if (samePathSearch) {
           if (url.hash) {
             var el = document.getElementById(url.hash.slice(1));
             if (el) { try { el.scrollIntoView({ block: "start" }); } catch (_) {} }
           }
-          return;
-        }
-        if (window.AUTOCRANK_DIRTY && !window.confirm("You have unsaved edits. Discard them and switch views?")) {
           return;
         }
         softNavigate(kind, url, { push: true, preserveScroll: false });
@@ -739,6 +812,20 @@ const SOFT_NAV_SCRIPT: &str = r##"
         if (isStaticOrFile()) return;
         var url;
         try { url = new URL(location.href); } catch (_) { return; }
+        var nextPathSearch = url.pathname + url.search;
+        if (nextPathSearch === lastPathSearch) {
+          lastHref = location.href;
+          return;
+        }
+        if (window.AUTOCRANK_DIRTY) {
+          if (!window.confirm("You have unsaved edits. Discard them and switch views?")) {
+            try { history.pushState(null, "", lastHref); } catch (_) {}
+            return;
+          }
+          window.AUTOCRANK_DIRTY = false;
+        }
+        lastPathSearch = nextPathSearch;
+        lastHref = location.href;
         if (matchWorkbenchCard(url)) {
           softNavigate("wb", url, { push: false, preserveScroll: false });
         } else if (matchLibraryRoute(url)) {
@@ -790,7 +877,7 @@ pub fn page_shell(
             r#"<details class="pop-wrap">
   <summary class="btn" title="Create new thread">+</summary>
   <div class="pop-menu">
-    <form method="post" action="/threads/new" class="form-stack">
+    <form method="post" action="/threads/new" class="form-stack" data-no-dirty="1">
       <input type="hidden" name="csrf" value="{csrf}" />
       <label>Thread title
         <input type="text" name="title" placeholder="e.g. Sphere packing bounds" required />
@@ -916,8 +1003,20 @@ pub fn page_shell(
   <script src="/assets/auto-render.min.js" defer></script>
   <script>
     window.AUTOCRANK_MACROS = {macros_json};
-    function renderAutocrankMath(root) {{
+    window.__autocrankIsLibTreeEditing = function () {{
+      if (document.querySelector('#lib-tree details.lib-add-ex[open]')) return true;
+      var act = document.activeElement;
+      if (!act || !act.closest) return false;
+      return !!(
+        act.closest('#lib-tree, #lib-search-form') &&
+        (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT")
+      );
+    }};
+    function renderAutocrankMath(root, extraMacros) {{
       if (typeof window.renderMathInElement !== "function") return;
+      var macros = extraMacros
+        ? Object.assign({{}}, window.AUTOCRANK_MACROS || {{}}, extraMacros)
+        : (window.AUTOCRANK_MACROS || {{}});
       try {{
         window.renderMathInElement(root || document.body, {{
           delimiters: [
@@ -926,8 +1025,8 @@ pub fn page_shell(
             {{ left: "$", right: "$", display: false }},
             {{ left: "\\(", right: "\\)", display: false }}
           ],
-          ignoredClasses: ["ws-lean-col"],
-          macros: window.AUTOCRANK_MACROS || {{}},
+          ignoredClasses: ["ws-lean-col", "ws-diff-col", "diff-view", "sync-diff-code"],
+          macros: macros,
           throwOnError: false,
           errorColor: "var(--muted)"
         }});
@@ -982,9 +1081,9 @@ pub fn page_shell(
         requestAnimationFrame(function () {{ jumpToLeanLine(idx, line); }});
       }}
     }}
-    function applyResponsiveViewMode() {{
+    function applyResponsiveViewMode(force) {{
       var ws = document.getElementById("split-ws");
-      if (!ws || ws.hasAttribute("data-readonly") || window.AUTOCRANK_MANUAL_MODE) return;
+      if (!ws || ws.hasAttribute("data-readonly") || (!force && window.AUTOCRANK_MANUAL_MODE)) return;
       if (ws.hasAttribute("data-keep-editor")) {{
         setViewMode(window.innerWidth >= 1100 ? "split" : "edit", false);
         return;
@@ -1155,46 +1254,66 @@ pub fn page_shell(
       var nextHidden = !shell.hasAttribute(attr);
       applyRailState(side, nextHidden, window.innerWidth > 1200 || isLib);
     }}
+    function writeClipboardText(text) {{
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {{
+        return navigator.clipboard.writeText(text).catch(function () {{
+          return fallbackCopyText(text);
+        }});
+      }}
+      return fallbackCopyText(text);
+    }}
+    function fallbackCopyText(text) {{
+      return new Promise(function (resolve, reject) {{
+        var ta = document.createElement("textarea");
+        ta.value = String(text == null ? "" : text);
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = false;
+        try {{ ok = document.execCommand("copy"); }} catch (_) {{}}
+        document.body.removeChild(ta);
+        if (ok) resolve();
+        else reject(new Error("copy failed"));
+      }});
+    }}
+    function flashButtonLabel(btn, nextLabel, ms) {{
+      if (!btn) return;
+      if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+      if (btn._copyTimer) clearTimeout(btn._copyTimer);
+      btn.textContent = nextLabel;
+      if (ms > 0) {{
+        btn._copyTimer = setTimeout(function () {{
+          btn._copyTimer = null;
+          if (btn.dataset.origLabel) btn.textContent = btn.dataset.origLabel;
+        }}, ms);
+      }}
+    }}
+    window.autocrankCopyText = function (btn, text, copiedLabel, ms) {{
+      var doneLabel = copiedLabel || "Copied";
+      var delay = typeof ms === "number" ? ms : 1500;
+      return writeClipboardText(text).then(function () {{
+        flashButtonLabel(btn, doneLabel, delay);
+      }}).catch(function () {{
+        flashButtonLabel(btn, "Copy failed", delay);
+      }});
+    }};
     function copyAutocrankRef(el, text) {{
-      if (!navigator.clipboard || !navigator.clipboard.writeText) return;
-      var orig = el.textContent;
-      navigator.clipboard.writeText(text).then(function () {{
-        el.textContent = "copied";
-        setTimeout(function () {{ el.textContent = orig; }}, 1100);
-      }}).catch(function () {{}});
+      window.autocrankCopyText(el, text, "copied", 1100);
     }}
     function copyRefereePrompt(btn, url, copiedLabel) {{
       if (!btn || typeof fetch !== "function") return;
-      var orig = btn.textContent;
       var doneLabel = copiedLabel || "Copied blind prompt";
-      btn.textContent = "Loading...";
+      flashButtonLabel(btn, "Loading...", 0);
       fetch(url, {{ cache: "no-store" }})
         .then(function (r) {{ if (!r.ok) throw new Error("fetch failed"); return r.text(); }})
-        .then(function (txt) {{
-          if (navigator.clipboard && navigator.clipboard.writeText) {{
-            return navigator.clipboard.writeText(txt);
-          }}
-          var ta = document.createElement("textarea");
-          ta.value = txt;
-          ta.style.position = "fixed";
-          ta.style.opacity = "0";
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand("copy");
-          document.body.removeChild(ta);
-        }})
-        .then(function () {{
-          btn.textContent = doneLabel;
-          setTimeout(function () {{ btn.textContent = orig; }}, 1600);
-        }})
-        .catch(function () {{
-          btn.textContent = "Copy failed";
-          setTimeout(function () {{ btn.textContent = orig; }}, 1600);
-        }});
+        .then(function (txt) {{ return writeClipboardText(txt); }})
+        .then(function () {{ flashButtonLabel(btn, doneLabel, 1600); }})
+        .catch(function () {{ flashButtonLabel(btn, "Copy failed", 1600); }});
     }}
     function copyFidelityPrompt(btn, baseUrl, modeSelId, refInputId, errOutId) {{
       if (!btn || typeof fetch !== "function") return;
-      var orig = btn.textContent;
       var errEl = errOutId ? document.getElementById(errOutId) : null;
       if (errEl) {{ errEl.textContent = ""; errEl.hidden = true; }}
       var modeEl = modeSelId ? document.getElementById(modeSelId) : null;
@@ -1205,7 +1324,7 @@ pub fn page_shell(
       if (mode && mode !== "auto") qs.push("mode=" + encodeURIComponent(mode));
       if (mode === "git" && refVal) qs.push("against=" + encodeURIComponent(refVal));
       var url = baseUrl + (qs.length ? "?" + qs.join("&") : "");
-      btn.textContent = "Loading...";
+      flashButtonLabel(btn, "Loading...", 0);
       fetch(url, {{ cache: "no-store" }})
         .then(function (r) {{
           return r.text().then(function (txt) {{
@@ -1213,30 +1332,14 @@ pub fn page_shell(
             return txt;
           }});
         }})
-        .then(function (txt) {{
-          if (navigator.clipboard && navigator.clipboard.writeText) {{
-            return navigator.clipboard.writeText(txt);
-          }}
-          var ta = document.createElement("textarea");
-          ta.value = txt;
-          ta.style.position = "fixed";
-          ta.style.opacity = "0";
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand("copy");
-          document.body.removeChild(ta);
-        }})
-        .then(function () {{
-          btn.textContent = "Copied fidelity prompt";
-          setTimeout(function () {{ btn.textContent = orig; }}, 1600);
-        }})
+        .then(function (txt) {{ return writeClipboardText(txt); }})
+        .then(function () {{ flashButtonLabel(btn, "Copied fidelity prompt", 1600); }})
         .catch(function (e) {{
-          btn.textContent = "Copy failed";
+          flashButtonLabel(btn, "Copy failed", 1600);
           if (errEl) {{
             errEl.textContent = (e && e.message) ? e.message : "Could not build fidelity prompt";
             errEl.hidden = false;
           }}
-          setTimeout(function () {{ btn.textContent = orig; }}, 1600);
         }});
     }}
     document.addEventListener("click", function (ev) {{
@@ -1265,14 +1368,6 @@ pub fn page_shell(
           fidBtn.getAttribute("data-fid-ref-id") || "",
           fidBtn.getAttribute("data-fid-err-id") || ""
         );
-      }}
-    }});
-    document.addEventListener("submit", function (ev) {{
-      var form = ev.target;
-      if (!form || !form.getAttribute) return;
-      var msg = form.getAttribute("data-confirm-msg");
-      if (msg && !window.confirm(msg)) {{
-        ev.preventDefault();
       }}
     }});
     function syncWorkbenchFidelityForm() {{
@@ -1332,6 +1427,102 @@ pub fn page_shell(
     }}
     window.AUTOCRANK_DIRTY = false;
     var pendingUnlinkForm = null;
+    window.addEventListener("beforeunload", function (e) {{
+      if (window.AUTOCRANK_DIRTY) {{
+        e.preventDefault();
+        e.returnValue = "";
+      }}
+    }});
+    function showInlineSaveError(form, msg) {{
+      var ta = form.querySelector('textarea[name="raw_text"]');
+      var host = (ta && ta.parentElement) || form;
+      var box = host.querySelector(".inline-save-alert");
+      if (!box) {{
+        box = document.createElement("div");
+        box.className = "alert error inline-save-alert";
+        box.setAttribute("role", "alert");
+        var span = document.createElement("span");
+        var closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "btn-ghost ctrl-sm";
+        closeBtn.setAttribute("aria-label", "Dismiss error");
+        closeBtn.textContent = "×";
+        closeBtn.addEventListener("click", function () {{ box.remove(); }});
+        box.appendChild(span);
+        box.appendChild(closeBtn);
+        if (ta && ta.parentElement === host) host.insertBefore(box, ta);
+        else host.prepend(box);
+      }}
+      var textEl = box.querySelector("span");
+      if (textEl) textEl.textContent = msg;
+      else box.textContent = msg;
+    }}
+    function clearInlineSaveError(form) {{
+      var box = form.querySelector(".inline-save-alert");
+      if (box) box.remove();
+    }}
+    function submitInlineSaveForm(form, submitter) {{
+      if (form.dataset.inlineSaving === "1") return;
+      form.dataset.inlineSaving = "1";
+      clearInlineSaveError(form);
+      var params = new URLSearchParams();
+      try {{
+        var fd = new FormData(form);
+        fd.forEach(function (val, key) {{
+          if (typeof val === "string") params.append(key, val);
+        }});
+      }} catch (_) {{}}
+      if (submitter && submitter.name && submitter.form === form) {{
+        var alreadyHas = false;
+        params.forEach(function (v, k) {{
+          if (k === submitter.name && v === (submitter.value || "")) alreadyHas = true;
+        }});
+        if (!alreadyHas) params.append(submitter.name, submitter.value || "");
+      }}
+      var submitBtns = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"]'));
+      submitBtns.forEach(function (b) {{ b.disabled = true; }});
+      if (typeof window.autocrankBusyStart === "function") window.autocrankBusyStart();
+      fetch(form.action, {{
+        method: "POST",
+        headers: {{
+          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+          "Accept": "application/json"
+        }},
+        body: params.toString(),
+        cache: "no-store"
+      }})
+        .then(function (resp) {{
+          return resp.text().then(function (txt) {{
+            var parsed = null;
+            try {{ parsed = txt ? JSON.parse(txt) : null; }} catch (_) {{}}
+            return {{ ok: resp.ok, status: resp.status, body: parsed, raw: txt }};
+          }});
+        }})
+        .then(function (res) {{
+          form.dataset.inlineSaving = "0";
+          if (typeof window.autocrankBusyEnd === "function") window.autocrankBusyEnd();
+          if (res.ok && res.body && res.body.ok && res.body.redirect) {{
+            window.AUTOCRANK_DIRTY = false;
+            if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
+            location.assign(res.body.redirect);
+            return;
+          }}
+          submitBtns.forEach(function (b) {{ b.disabled = false; }});
+          var msg = (res.body && typeof res.body.error === "string" && res.body.error)
+            || (res.raw && res.raw.trim())
+            || ("Save failed (HTTP " + res.status + ").");
+          if (res.status === 403 && /csrf/i.test(msg)) {{
+            msg = "Session expired after server restart. Copy your edits, reload the page, and save again.";
+          }}
+          showInlineSaveError(form, msg);
+        }})
+        .catch(function (err) {{
+          form.dataset.inlineSaving = "0";
+          if (typeof window.autocrankBusyEnd === "function") window.autocrankBusyEnd();
+          submitBtns.forEach(function (b) {{ b.disabled = false; }});
+          showInlineSaveError(form, "Save failed: " + (err && err.message ? err.message : String(err)));
+        }});
+    }}
     document.addEventListener("input", function (e) {{
       if (e.target && e.target.closest) {{
         if (e.target.closest("[data-no-dirty]")) return;
@@ -1342,8 +1533,24 @@ pub fn page_shell(
       }}
     }});
     document.addEventListener("submit", function (e) {{
+      if (e.defaultPrevented) return;
       var form = e.target;
-      if (form && form.classList && form.classList.contains("unlink-form") && form.dataset.confirmed !== "1") {{
+      if (!form || !form.getAttribute) return;
+      var msg = form.getAttribute("data-confirm-msg");
+      if (msg && !window.confirm(msg)) {{
+        e.preventDefault();
+        return;
+      }}
+      if (form.getAttribute("data-inline-save") === "1" && typeof fetch === "function") {{
+        e.preventDefault();
+        submitInlineSaveForm(form, e.submitter || null);
+        return;
+      }}
+      if (form.getAttribute("data-save-form") === "1") {{
+        window.AUTOCRANK_DIRTY = false;
+        return;
+      }}
+      if (form.classList && form.classList.contains("unlink-form") && form.dataset.confirmed !== "1") {{
         var dlg = document.getElementById("unlink-dialog");
         if (dlg && typeof dlg.showModal === "function") {{
           e.preventDefault();
@@ -1354,9 +1561,22 @@ pub fn page_shell(
           var bodyEl = document.getElementById("unlink-dialog-body");
           if (titleEl) titleEl.textContent = "Unlink " + kind + "?";
           if (bodyEl) {{
-            bodyEl.textContent = "Remove \"" + label + "\" from this card? This edits the card frontmatter and updates its Merkle hash.";
+            bodyEl.textContent = "Remove \"" + label + "\" from this card? This edits the card frontmatter and updates its Merkle hash."
+              + (window.AUTOCRANK_DIRTY ? " Unsaved editor edits on this page will also be discarded." : "");
           }}
           dlg.showModal();
+          return;
+        }}
+      }}
+      if (
+        window.AUTOCRANK_DIRTY
+        && !form.hasAttribute("hx-post")
+        && !form.hasAttribute("hx-get")
+        && (!form.target || form.target === "_self")
+        && form.dataset.confirmed !== "1"
+      ) {{
+        if (!window.confirm("You have unsaved edits on this page. Submitting will discard them. Continue?")) {{
+          e.preventDefault();
           return;
         }}
       }}
@@ -1367,14 +1587,22 @@ pub fn page_shell(
         var openDlg = document.querySelector("dialog[open]");
         if (openDlg) return;
         var active = document.activeElement;
-        var form = (active && active.closest && active.closest("form[method='post']"))
-          || document.querySelector("form#split-ws[method='post']")
-          || document.querySelector("form.ws-editor-col[method='post']");
+        var form = active && active.closest && active.closest('form[data-save-form="1"]');
+        if (!form || form.closest("[hidden]")) {{
+          form = null;
+          var saveForms = document.querySelectorAll('form[data-save-form="1"]');
+          for (var si = 0; si < saveForms.length; si++) {{
+            if (!saveForms[si].closest("[hidden]")) {{
+              form = saveForms[si];
+              break;
+            }}
+          }}
+        }}
         if (form) {{
           e.preventDefault();
-          window.AUTOCRANK_DIRTY = false;
           if (typeof form.requestSubmit === "function") form.requestSubmit();
           else {{
+            window.AUTOCRANK_DIRTY = false;
             if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
             form.submit();
           }}
@@ -1469,10 +1697,13 @@ pub fn page_shell(
         return;
       }}
 
-      if (window.AUTOCRANK_DIRTY && !window.confirm("You have unsaved edits. Discard them and switch threads?")) {{
-        var curOpt = sel.querySelector("option[selected]");
-        if (curOpt) sel.value = curOpt.value;
-        return;
+      if (window.AUTOCRANK_DIRTY) {{
+        if (!window.confirm("You have unsaved edits. Discard them and switch threads?")) {{
+          var curOpt = sel.querySelector("option[selected]");
+          if (curOpt) sel.value = curOpt.value;
+          return;
+        }}
+        window.AUTOCRANK_DIRTY = false;
       }}
 
       if (!isStatic) {{
@@ -1554,6 +1785,7 @@ pub fn page_shell(
             f.dataset.confirmed = "1";
             if (typeof f.requestSubmit === "function") f.requestSubmit();
             else {{
+              window.AUTOCRANK_DIRTY = false;
               if (typeof window.autocrankBusyNav === "function") window.autocrankBusyNav();
               f.submit();
             }}
@@ -2052,6 +2284,77 @@ pub fn page_shell(
       strip.hidden = false;
       if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
     }};
+    document.addEventListener("htmx:confirm", function (e) {{
+      var elt = e.detail && e.detail.elt;
+      if (elt && elt.getAttribute && elt.getAttribute("data-compile-warn-dirty") === "1" && window.AUTOCRANK_DIRTY) {{
+        if (!window.confirm("You have unsaved edits in this file. Compiling uses the last saved version on disk. Continue?")) {{
+          e.preventDefault();
+        }}
+      }}
+    }});
+    document.addEventListener("htmx:beforeRequest", function (e) {{
+      var elt = e.detail && e.detail.elt;
+      if (elt && elt.getAttribute && elt.getAttribute("data-compile-pdf-btn") === "1") {{
+        var targetSel = elt.getAttribute("hx-target");
+        var out = targetSel ? document.querySelector(targetSel) : null;
+        if (out) out.innerHTML = '<span class="muted">Compiling...</span>';
+      }}
+    }});
+    document.addEventListener("toggle", function (e) {{
+      var d = e.target;
+      if (!d || !d.classList || !d.classList.contains("pdf-drawer") || !d.open) return;
+      var fr = d.querySelector("iframe.pdf-frame[data-pdf-src]");
+      if (fr && !fr.getAttribute("src")) {{
+        fr.setAttribute("src", fr.getAttribute("data-pdf-src") || "");
+        fr.removeAttribute("data-pdf-deferred");
+      }}
+    }}, true);
+    document.addEventListener("autocrank:pdf-compiled", function (e) {{
+      var pdfUrl = e && e.detail && e.detail.pdfUrl;
+      if (!pdfUrl) return;
+      var bustUrl = pdfUrl + (pdfUrl.indexOf("?") === -1 ? "?" : "&") + "t=" + Date.now() + '#navpanes=0&pagemode=none';
+      var noteWrap = document.getElementById("note-pdf-wrap");
+      if (noteWrap) {{
+        var nFrame = noteWrap.querySelector("iframe.pdf-frame");
+        if (nFrame) {{
+          nFrame.src = bustUrl;
+        }} else {{
+          var placeholder = noteWrap.querySelector(".note-pdf-empty");
+          if (placeholder) placeholder.remove();
+          var fr = document.createElement("iframe");
+          fr.className = "pdf-frame";
+          fr.style.flex = "1";
+          fr.style.height = "100%";
+          fr.title = noteWrap.getAttribute("data-pdf-title") || "PDF preview";
+          fr.src = bustUrl;
+          noteWrap.appendChild(fr);
+        }}
+        return;
+      }}
+      var drawer = document.querySelector("details.pdf-drawer");
+      if (drawer) {{
+        var rawLink = drawer.querySelector("[data-pdf-raw-link]");
+        if (rawLink) {{
+          rawLink.href = pdfUrl;
+          rawLink.hidden = false;
+        }}
+        var wbEmpty = drawer.querySelector(".pdf-drawer-empty");
+        if (wbEmpty) wbEmpty.remove();
+        var wFrame = drawer.querySelector("iframe.pdf-frame");
+        if (wFrame) {{
+          wFrame.setAttribute("data-pdf-src", bustUrl);
+          if (drawer.open || !wFrame.hasAttribute("data-pdf-deferred")) {{
+            wFrame.src = bustUrl;
+          }}
+        }} else {{
+          var wfr = document.createElement("iframe");
+          wfr.className = "pdf-frame";
+          wfr.title = "PDF preview";
+          wfr.src = bustUrl;
+          drawer.appendChild(wfr);
+        }}
+      }}
+    }});
     document.addEventListener("htmx:afterSwap", function (e) {{
       renderAutocrankMath(e.detail && e.detail.target);
       if (typeof window.autocrankSyncCookingPans === "function") window.autocrankSyncCookingPans();
@@ -2128,6 +2431,7 @@ pub fn page_shell(
     </header>
     {ro_strip}
     {swarm_strip}
+    {sync_banner}
     {body_inner}
   </div>
   {unlink_dialog}
@@ -2176,32 +2480,34 @@ pub fn page_shell(
           var sd = document.getElementById("cb-swarm-drawer");
           return !!(sp && !sp.hidden && !(sd && sd.hidden));
         }
+        function getJobLogEl() {
+          return document.getElementById("job-live-log") || document.getElementById("note-job-log");
+        }
         function hasActiveJobLog() {
-          if (!document.getElementById("job-live-log")) return false;
+          if (!getJobLogEl()) return false;
           var es = window.__autocrankJobES;
           return !!(es && es.readyState !== 2);
         }
         function isLibTreeEditing() {
-          if (document.querySelector('#lib-tree details.lib-add-ex[open]')) return true;
-          var act = document.activeElement;
-          if (!act || !act.closest) return false;
-          return !!(
-            act.closest('#lib-tree, #lib-search-form') &&
-            (act.tagName === "INPUT" || act.tagName === "TEXTAREA" || act.tagName === "SELECT")
-          );
+          return typeof window.__autocrankIsLibTreeEditing === "function" && window.__autocrankIsLibTreeEditing();
+        }
+        function isTypingInput(el) {
+          if (!el) return false;
+          var tag = el.tagName;
+          return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
         }
         function checkWorkspaceVersion() {
           if (document.visibilityState === "hidden") return;
           var openDialogNow = document.querySelector("dialog[open]");
-          if (window.__autocrankPendingReload && !openDialogNow && !isSwarmLogOpen() && !document.getElementById("job-live-log") && !isLibTreeEditing()) {
-            var typingNow = document.activeElement && document.activeElement.tagName === "TEXTAREA";
+          if (window.__autocrankPendingReload && !openDialogNow && !isSwarmLogOpen() && !getJobLogEl() && !isLibTreeEditing()) {
+            var typingNow = isTypingInput(document.activeElement);
             var openPopNow = document.querySelector("details.pop-wrap[open]");
             if (!window.AUTOCRANK_DIRTY && !typingNow && !openPopNow) {
               window.__autocrankPendingReload = false;
               if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {
                 return;
               }
-              if (pollTimer) clearInterval(pollTimer);
+              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
               reloadPreservingScroll();
               return;
             }
@@ -2213,32 +2519,39 @@ pub fn page_shell(
               if (lastFp === null) { lastFp = fp; return; }
               if (fp !== lastFp) {
                 lastFp = fp;
-                var typing = document.activeElement && document.activeElement.tagName === "TEXTAREA";
+                var typing = isTypingInput(document.activeElement);
                 var openPop = document.querySelector("details.pop-wrap[open]");
                 var openDialog = document.querySelector("dialog[open]");
                 if (hasActiveJobLog()) {
                   return;
-                } else if (document.getElementById("job-live-log")) {
+                } else if (getJobLogEl()) {
                   var jb = document.getElementById("sync-banner");
                   if (jb) jb.classList.add("visible");
+                  else window.__autocrankPendingReload = true;
                 } else if (openDialog || isSwarmLogOpen() || isLibTreeEditing()) {
                   window.__autocrankPendingReload = true;
                 } else if (window.AUTOCRANK_DIRTY || typing || openPop) {
                   var b = document.getElementById("sync-banner");
                   if (b) b.classList.add("visible");
+                  else window.__autocrankPendingReload = true;
                 } else {
                   if (typeof window.autocrankSoftRefreshLibrary === "function" && window.autocrankSoftRefreshLibrary()) {
                     return;
                   }
-                  if (pollTimer) clearInterval(pollTimer);
+                  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
                   reloadPreservingScroll();
                 }
               }
             })
             .catch(function () {});
         }
-        checkWorkspaceVersion();
-        pollTimer = setInterval(checkWorkspaceVersion, 2000);
+        window.autocrankEnsureLiveSync = function () {
+          if (!pollTimer) {
+            checkWorkspaceVersion();
+            pollTimer = setInterval(checkWorkspaceVersion, 2000);
+          }
+        };
+        window.autocrankEnsureLiveSync();
         document.addEventListener("visibilitychange", function () {
           if (document.visibilityState === "visible") checkWorkspaceVersion();
         });
@@ -2249,34 +2562,39 @@ pub fn page_shell(
         } else {
             r#"if (typeof fetch === "function" && location.protocol !== "file:" && !document.getElementById("cb-swarm-drawer")) {
         var stripSwarmTimer = null;
+        var swarmPollGen = 0;
         function pollGlobalSwarm() {
+          var gen = ++swarmPollGen;
+          if (stripSwarmTimer) {
+            clearTimeout(stripSwarmTimer);
+            stripSwarmTimer = null;
+          }
           if (document.visibilityState === "hidden") {
-            stripSwarmTimer = setTimeout(pollGlobalSwarm, 6000);
+            stripSwarmTimer = setTimeout(function () { if (gen === swarmPollGen) pollGlobalSwarm(); }, 6000);
             return;
           }
           fetch("/api/swarm/status", { cache: "no-store" })
             .then(function (r) { return r.ok ? r.json() : null; })
             .then(function (data) {
+              if (gen !== swarmPollGen) return;
               var run = data && data.run ? data.run : null;
               window.autocrankSyncSwarmIndicator(run);
-              stripSwarmTimer = setTimeout(pollGlobalSwarm, (run && run.active) ? 3000 : 10000);
+              stripSwarmTimer = setTimeout(function () { if (gen === swarmPollGen) pollGlobalSwarm(); }, (run && run.active) ? 3000 : 10000);
             })
             .catch(function () {
-              stripSwarmTimer = setTimeout(pollGlobalSwarm, 10000);
+              if (gen !== swarmPollGen) return;
+              stripSwarmTimer = setTimeout(function () { if (gen === swarmPollGen) pollGlobalSwarm(); }, 10000);
             });
         }
         pollGlobalSwarm();
         document.addEventListener("visibilitychange", function () {
           if (document.visibilityState === "visible") {
-            if (stripSwarmTimer) clearTimeout(stripSwarmTimer);
             pollGlobalSwarm();
           }
         });
       }"#
         },
-        csrf_json = serde_json::to_string(csrf_token)
-            .unwrap_or_else(|_| "\"\"".into())
-            .replace("</", "<\\/"),
+        csrf_json = crate::web::state::json_for_script(&csrf_token),
         swarm_strip = if mode.is_read_only() {
             String::new()
         } else {
@@ -2286,6 +2604,15 @@ pub fn page_shell(
                 pan_svg = pan_svg,
                 slug_esc = slug_esc,
             )
+        },
+        sync_banner = if mode.is_static_export() || active_tab == "sync" || active_tab == "settings"
+        {
+            ""
+        } else {
+            r#"<div id="sync-banner" class="sync-banner">
+      <span>Workspace changed on disk while editing.</span>
+      <button type="button" onclick="reloadPreservingScroll()">Reload</button>
+    </div>"#
         },
         mode_label = match mode {
             AccessMode::StaticExport { .. } => "static bundle",
@@ -2432,21 +2759,8 @@ pub(super) fn render_left_rail(
             .get(id)
             .copied()
             .unwrap_or(doc.frontmatter.priority);
-        let prio_tag = match eff_prio {
-            CardPriority::High => {
-                let tip = if doc.frontmatter.priority == CardPriority::High {
-                    "High frontier priority"
-                } else {
-                    "Inherited high frontier priority (blocks a high-priority card)"
-                };
-                format!(r#"<span class="rail-prio is-high" title="{tip}">HIGH</span>"#)
-            }
-            CardPriority::Low => {
-                r#"<span class="rail-prio is-low" title="Low frontier priority">LOW</span>"#
-                    .to_string()
-            }
-            CardPriority::Normal => String::new(),
-        };
+        let prio_tag =
+            render_priority_badge(doc.frontmatter.priority, eff_prio, "Low frontier priority");
         let lock_tag = if st.statement_lock_broken {
             r#"<span class="c-lock is-err" title="Statement lock broken" aria-label="Statement lock broken">&#x1F513;</span>"#
         } else if st.statement_locked {
@@ -2455,35 +2769,7 @@ pub(super) fn render_left_rail(
             ""
         };
         let glyph = crate::graph::card_status_glyph(st);
-        let blocker_ct = usize::from(st.statement_lock_broken)
-            + usize::from(
-                st.has_failed_check
-                    || matches!(
-                        st.state,
-                        EpistemicState::Falsified
-                            | EpistemicState::RefereeGap
-                            | EpistemicState::RefereeAbstain
-                            | EpistemicState::Cycle
-                    ),
-            )
-            + st.taint_entries
-                .iter()
-                .filter(|te| {
-                    let already_summarized = te.kind == TaintKind::StatementLockBroken
-                        || (te.kind == TaintKind::DependencyCycle
-                            && st.state == EpistemicState::Cycle)
-                        || (te.kind == TaintKind::FormalCheckModified
-                            && st.check_modified_since_referee)
-                        || (te.kind == TaintKind::OpenRefereeGap
-                            && st.state == EpistemicState::RefereeGap)
-                        || (te.kind == TaintKind::AbstainSignoffNoteRequired
-                            && st.state == EpistemicState::RefereeAbstain);
-                    matches!(
-                        te.category,
-                        TaintCategory::Structural | TaintCategory::SuspectSource
-                    ) && !already_summarized
-                })
-                .count();
+        let blocker_ct = crate::graph::card_blockers(st, td.evidence.get(id)).len();
         let direct_uses = crate::graph::count_direct_card_uses(ws, &td.slug, id);
         let (foot_left, foot_right, foot_left_err, foot_right_tone) =
             crate::graph::card_slot_telemetry(
@@ -2497,9 +2783,10 @@ pub(super) fn render_left_rail(
         let status_html = render_status_chip(glyph.tone, glyph.quiet_code, glyph.human_verified);
         let card_key_esc = escape_html(&format!("{}/{id}", td.slug));
         let fl_cls = if foot_left_err { "t-err" } else { "t-sub" };
+        let fl_err_flag = if foot_left_err { "1" } else { "0" };
 
         claim_items.push_str(&format!(
-            r#"<a href="{claim_href}" class="scard ws-card st-{st_tone}{act_cls}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{fl_esc}" data-foot-right="{fr_esc}" data-foot-right-tone="{fr_tone}" title="{title_esc} — {state_lbl}">
+            r#"<a href="{claim_href}" class="scard ws-card st-{st_tone}{act_cls}" data-card-key="{card_key_esc}" data-static-tone="st-{st_tone}" data-foot-left="{fl_esc}" data-foot-left-err="{fl_err_flag}" data-foot-right="{fr_esc}" data-foot-right-tone="{fr_tone}" title="{title_esc} — {state_lbl}">
   <div class="top-sweep" aria-hidden="true"></div>
   <div class="slot-top">
     <span class="slot-top-left"><span class="c-kind">{kind_lbl}</span>{rank_tag}{prio_tag}{lock_tag}</span>
@@ -2529,7 +2816,7 @@ pub(super) fn render_left_rail(
         String::new()
     } else {
         format!(
-            r#"<form method="post" action="/t/{slug}/cards/new" class="quick-add">
+            r#"<form method="post" action="/t/{slug}/cards/new" class="quick-add" data-no-dirty="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <select name="kind" class="kind-sel" aria-label="Card kind" title="Card kind">
     <option value="claim">claim</option>
@@ -2641,7 +2928,7 @@ pub(super) fn render_left_rail(
         String::new()
     } else {
         format!(
-            r#"<form method="post" action="/t/{slug}/notes/new" class="quick-add">
+            r#"<form method="post" action="/t/{slug}/notes/new" class="quick-add" data-no-dirty="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="text" name="name" placeholder="New note (.md, .tex, or .typ)..." required />
   <button type="submit">+</button>
@@ -2706,8 +2993,22 @@ pub(super) fn render_left_rail(
     var s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
     return s < 60 ? (s + 's') : (Math.floor(s / 60) + 'm ' + (s % 60) + 's');
   }
-  function spinHtml(code) {
-    return '<span class="st-chip t-live cb-ref-light is-on"><svg class="spin-arc" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="var(--live)" stroke-width="2" stroke-linecap="round"/></svg><span class="live-stage">' + code + '</span></span>';
+  function ensureRailLiveChip(sw, code) {
+    if (!sw) return;
+    var stage = String(code || 'REF');
+    if (sw.getAttribute('data-live-stage') === stage && sw.querySelector('.cb-ref-light')) {
+      return;
+    }
+    var existingStage = sw.querySelector('.cb-ref-light .live-stage');
+    if (existingStage) {
+      existingStage.textContent = stage;
+      sw.setAttribute('data-live-stage', stage);
+      return;
+    }
+    sw.innerHTML = '<span class="st-chip t-live cb-ref-light is-on"><svg class="spin-arc" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M13.5 8A5.5 5.5 0 0 0 8 2.5" stroke="var(--live)" stroke-width="2" stroke-linecap="round"/></svg><span class="live-stage"></span></span>';
+    var lbl = sw.querySelector('.live-stage');
+    if (lbl) lbl.textContent = stage;
+    sw.setAttribute('data-live-stage', stage);
   }
   function paintLive() {
     cards.forEach(function (el) {
@@ -2720,7 +3021,7 @@ pub(super) fn render_left_rail(
       if (info) {
         el.classList.remove('st-ok', 'st-warn', 'st-err', 'st-mute');
         el.classList.add('st-live', 'is-ref-running');
-        if (sw) sw.innerHTML = spinHtml(info.stage_code || 'REF');
+        ensureRailLiveChip(sw, info.stage_code || 'REF');
         if (fl) {
           fl.textContent = info.label || 'referee';
           fl.title = info.full_label || info.label || '';
@@ -2730,12 +3031,16 @@ pub(super) fn render_left_rail(
           fr.textContent = info.started_ms ? fmtElapsed(info.started_ms) : 'live';
           fr.className = 'slot-foot-right mono t-live';
         }
-      } else if (el.classList.contains('st-live')) {
+      } else if (el.classList.contains('st-live') || (sw && sw.hasAttribute('data-live-stage'))) {
         el.classList.remove('st-live', 'is-ref-running');
         el.classList.add(stTone);
-        if (sw) sw.innerHTML = origStatus[ck] || '';
+        if (sw) {
+          sw.removeAttribute('data-live-stage');
+          sw.innerHTML = origStatus[ck] || '';
+        }
         if (fl) {
           fl.textContent = el.getAttribute('data-foot-left') || '';
+          fl.className = 'slot-foot-left mono ' + (el.getAttribute('data-foot-left-err') === '1' ? 't-err' : 't-sub');
           fl.removeAttribute('title');
         }
         if (fr) {
@@ -2743,6 +3048,15 @@ pub(super) fn render_left_rail(
           fr.className = 'slot-foot-right mono ' + (el.getAttribute('data-foot-right-tone') || 't-sub');
         }
       }
+    });
+  }
+  function tickRailElapsed() {
+    if (!Object.keys(activeDetails).length) return;
+    cards.forEach(function (el) {
+      var info = activeDetails[el.getAttribute('data-card-key')];
+      if (!info || !info.started_ms) return;
+      var fr = el.querySelector('.slot-foot-right');
+      if (fr) fr.textContent = fmtElapsed(info.started_ms);
     });
   }
   function poll() {
@@ -2763,9 +3077,7 @@ pub(super) fn render_left_rail(
   }
   poll();
   setInterval(poll, 3500);
-  setInterval(function () {
-    if (Object.keys(activeDetails).length) paintLive();
-  }, 1000);
+  setInterval(tickRailElapsed, 1000);
 })();
 </script>"#.to_string()
     };

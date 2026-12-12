@@ -708,7 +708,7 @@ pub fn render_settings_page(
   </div>
 </div>
 
-<form method="post" action="/settings/local">
+<form method="post" action="/settings/local" data-save-form="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="thread" value="{slug}" />
   <input type="hidden" name="scope" value="{scope_str}" />
@@ -991,7 +991,7 @@ pub fn render_settings_page(
   </div>
 </div>
 
-<form method="post" action="/settings/workspace">
+<form method="post" action="/settings/workspace" data-save-form="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="thread" value="{slug}" />
 
@@ -1123,7 +1123,7 @@ pub fn render_settings_page(
   </div>
 </div>
 
-<form method="post" action="/settings/thread">
+<form method="post" action="/settings/thread" data-save-form="1">
   <input type="hidden" name="csrf" value="{csrf}" />
   <input type="hidden" name="thread" value="{slug}" />
 
@@ -1244,12 +1244,10 @@ pub fn render_settings_page(
 <script>
   function copyFlakePreview(btn) {{
     var el = document.getElementById("flake-preview");
-    if (!el || !navigator.clipboard) return;
-    var orig = btn.textContent;
-    navigator.clipboard.writeText(el.textContent || "").then(function () {{
-      btn.textContent = "Copied";
-      setTimeout(function () {{ btn.textContent = orig; }}, 1500);
-    }}).catch(function () {{}});
+    if (!el) return;
+    if (typeof window.autocrankCopyText === "function") {{
+      window.autocrankCopyText(btn, el.textContent || "", "Copied", 1500);
+    }}
   }}
 </script>"#
             )
