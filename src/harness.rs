@@ -1844,10 +1844,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "legacy integration test; split incrementally"
-    )]
     fn hooks_block_evidence_edits_and_surface_check_errors() {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "hook-demo", "main", VerificationMode::Hybrid).unwrap();
@@ -1929,6 +1925,13 @@ mod tests {
                 .unwrap()
                 .contains(".evidence/")
         );
+    }
+
+    #[test]
+    fn hooks_block_human_only_excerpt_and_bash_mutations() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "hook-demo", "main", VerificationMode::Hybrid).unwrap();
+        let root = dir.path();
 
         // 5. ClaudePre blocks flipping status = "verified" in library/excerpts/, but allows draft edits
         let ex_verify_edit = serde_json::json!({
@@ -2029,6 +2032,13 @@ mod tests {
             evaluate_hook(EditHookEvent::ClaudePreBash, &bash_suspect_flag, root).exit_code,
             0
         );
+    }
+
+    #[test]
+    fn hooks_catch_tamper_bypasses_and_enforce_set_kind_allowlist() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "hook-demo", "main", VerificationMode::Hybrid).unwrap();
+        let root = dir.path();
 
         // 8. ClaudePre catches surgical "draft" -> "verified", unicode escapes, suspect clearing,
         //    post-verification body tamper, provenance laundering, and claim -> definition downgrade!
