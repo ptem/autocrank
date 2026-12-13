@@ -236,32 +236,38 @@ pub fn merge_toml_table_3way(
     theirs: Option<&str>,
     table_key: &str,
 ) -> Result<MergeOutcome<String>> {
-    if ours.is_none() && theirs.is_none() {
-        return Ok(MergeOutcome::Deleted);
-    }
-    if ours == base && theirs.is_none() {
-        return Ok(MergeOutcome::Deleted);
-    }
-    if theirs == base && ours.is_none() {
-        return Ok(MergeOutcome::Deleted);
-    }
-
     let parse_tbl =
         |raw: Option<&str>, label: &str| -> Result<toml::map::Map<String, toml::Value>> {
-            match raw {
-                None => Ok(toml::map::Map::new()),
-                Some(s) if s.trim().is_empty() => Ok(toml::map::Map::new()),
+            let map = match raw {
+                None => toml::map::Map::new(),
+                Some(s) if s.trim().is_empty() => toml::map::Map::new(),
                 Some(s) => {
                     let val: toml::Value =
                         toml::from_str(s).with_context(|| format!("parse {label} TOML"))?;
-                    Ok(val.as_table().cloned().unwrap_or_default())
+                    val.as_table().cloned().unwrap_or_default()
                 }
+            };
+            if let Some(v) = map.get(table_key)
+                && !v.is_table()
+            {
+                anyhow::bail!("{label} TOML key `{table_key}` must be a table");
             }
+            Ok(map)
         };
 
     let b_root = parse_tbl(base, "base")?;
     let o_root = parse_tbl(ours, "ours")?;
     let t_root = parse_tbl(theirs, "theirs")?;
+
+    if ours.is_none() && theirs.is_none() {
+        return Ok(MergeOutcome::Deleted);
+    }
+    if theirs.is_none() && base.is_some() && o_root == b_root {
+        return Ok(MergeOutcome::Deleted);
+    }
+    if ours.is_none() && base.is_some() && t_root == b_root {
+        return Ok(MergeOutcome::Deleted);
+    }
 
     let mut conflicts = Vec::new();
     let mut merged_root = toml::map::Map::new();
@@ -341,7 +347,17 @@ pub fn merge_toml_table_3way(
         return Ok(MergeOutcome::Conflict { reasons: conflicts });
     }
 
-    if !merged_sub.is_empty() || o_root.contains_key(table_key) || t_root.contains_key(table_key) {
+    let b_has = b_root.contains_key(table_key);
+    let o_has = o_root.contains_key(table_key);
+    let t_has = t_root.contains_key(table_key);
+    let keep_empty_table = if o_has == t_has {
+        o_has
+    } else if o_has == b_has {
+        t_has
+    } else {
+        o_has
+    };
+    if !merged_sub.is_empty() || keep_empty_table {
         merged_root.insert(table_key.to_string(), toml::Value::Table(merged_sub));
     }
 
@@ -354,6 +370,14 @@ fn referee_passes_eq(a: &EvidenceFile, b: &EvidenceFile) -> bool {
     a.all_referee_passes() == b.all_referee_passes()
 }
 
+fn canonical_referee_slot(ev: &EvidenceFile) -> (Option<RefereeRecord>, Vec<RefereeRecord>) {
+    if ev.referee_passes.len() == 1 && ev.referee.as_ref() == ev.referee_passes.first() {
+        (ev.referee.clone(), Vec::new())
+    } else {
+        (ev.referee.clone(), ev.referee_passes.clone())
+    }
+}
+
 fn cmp_referee_pass_tie(a: &RefereeRecord, b: &RefereeRecord) -> std::cmp::Ordering {
     a.claim_hash
         .cmp(&b.claim_hash)
@@ -361,14 +385,23 @@ fn cmp_referee_pass_tie(a: &RefereeRecord, b: &RefereeRecord) -> std::cmp::Order
         .then_with(|| a.reviewer.cmp(&b.reviewer))
         .then_with(|| a.driver.cmp(&b.driver))
         .then_with(|| a.model.cmp(&b.model))
+        .then_with(|| a.model_family.cmp(&b.model_family))
+        .then_with(|| a.effort.cmp(&b.effort))
         .then_with(|| a.notes.cmp(&b.notes))
+        .then_with(|| a.recorded_at.cmp(&b.recorded_at))
         .then_with(|| a.check_file_hashes.cmp(&b.check_file_hashes))
+        .then_with(|| a.unanchored_quote.cmp(&b.unanchored_quote))
+        .then_with(|| a.proof_audit.cmp(&b.proof_audit))
+        .then_with(|| a.check_audit.cmp(&b.check_audit))
+        .then_with(|| a.excerpt_coverage.cmp(&b.excerpt_coverage))
         .then_with(|| a.is_check_only_gap().cmp(&b.is_check_only_gap()))
 }
 
 fn cmp_check_tie(a: &CheckReceipt, b: &CheckReceipt) -> std::cmp::Ordering {
     a.ran_at
         .cmp(&b.ran_at)
+        .then_with(|| a.check_id.cmp(&b.check_id))
+        .then_with(|| a.kind.label().cmp(b.kind.label()))
         .then_with(|| a.claim_hash.cmp(&b.claim_hash))
         .then_with(|| a.file_hash.cmp(&b.file_hash))
         .then_with(|| a.passed.cmp(&b.passed))
@@ -379,6 +412,7 @@ fn cmp_check_tie(a: &CheckReceipt, b: &CheckReceipt) -> std::cmp::Ordering {
         .then_with(|| a.lean_axioms.cmp(&b.lean_axioms))
         .then_with(|| a.lean_signature.cmp(&b.lean_signature))
         .then_with(|| a.lean_import_hashes.cmp(&b.lean_import_hashes))
+        .then_with(|| a.spec_hash.cmp(&b.spec_hash))
 }
 
 fn manuscript_severity(v: ManuscriptVerdict) -> u8 {
@@ -532,6 +566,7 @@ fn pick_human_signoff(
         .then_with(|| t.claim_hash.cmp(&o.claim_hash))
         .then_with(|| t.signed_by.cmp(&o.signed_by))
         .then_with(|| t.note.cmp(&o.note))
+        .then_with(|| t.had_override_warnings.cmp(&o.had_override_warnings))
         .then_with(|| t.waived_referee_gap_hash.cmp(&o.waived_referee_gap_hash))
     {
         std::cmp::Ordering::Greater => t.clone(),
@@ -675,11 +710,11 @@ pub fn merge_evidence_3way(
     // 2. Merge `referee` and `referee_passes` (preserving concurrent independent passes conservatively).
     let (merged_referee, merged_referee_passes) =
         if o.referee == t.referee && referee_passes_eq(o, t) {
-            (o.referee.clone(), o.referee_passes.clone())
+            canonical_referee_slot(o)
         } else if o.referee == b.referee && referee_passes_eq(o, b) {
-            (t.referee.clone(), t.referee_passes.clone())
+            canonical_referee_slot(t)
         } else if t.referee == b.referee && referee_passes_eq(t, b) {
-            (o.referee.clone(), o.referee_passes.clone())
+            canonical_referee_slot(o)
         } else {
             merge_referee_passes(o, t, current_merkle_hash, legacy_merkle_hash)
         };
@@ -739,13 +774,14 @@ pub fn merge_evidence_3way(
     // backfill of any legacy failing non-`CX WITNESS` check receipt displaced during the merge.
     let mut merged_check_failure_history = o.check_failure_history.clone();
     merged_check_failure_history.extend(t.check_failure_history.iter().cloned());
+    let pre_backfill_len = merged_check_failure_history.len();
     let is_cx_witness =
         |r: &CheckReceipt| card_kind.is_some_and(|k| is_dead_end_cx_witness(k, r.kind));
     let mut maybe_backfill = |r: &CheckReceipt| {
         if r.passed || is_cx_witness(r) {
             return;
         }
-        if !merged_check_failure_history
+        if !merged_check_failure_history[..pre_backfill_len]
             .iter()
             .any(|e| e.matches_receipt(r))
         {
@@ -2112,5 +2148,856 @@ mod tests {
             merge_toml_table_3way(Some(base_toml), Some(top_a), Some(top_b), "symbols").unwrap(),
             MergeOutcome::Conflict { .. }
         ));
+    }
+
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn usize(&mut self, bound: usize) -> usize {
+            (self.next_u64() as usize) % bound
+        }
+
+        fn bool(&mut self) -> bool {
+            self.next_u64() & 1 == 1
+        }
+
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.usize(items.len())]
+        }
+    }
+
+    fn evidence_exact_eq(a: &EvidenceFile, b: &EvidenceFile) -> bool {
+        let EvidenceFile {
+            checks,
+            check_failure_history,
+            referee,
+            referee_passes,
+            referee_history,
+            statement_history,
+            human_signoff,
+            locked_statement_hash,
+            extra,
+        } = a;
+        *checks == b.checks
+            && *check_failure_history == b.check_failure_history
+            && *referee == b.referee
+            && *referee_passes == b.referee_passes
+            && *referee_history == b.referee_history
+            && *statement_history == b.statement_history
+            && *human_signoff == b.human_signoff
+            && *locked_statement_hash == b.locked_statement_hash
+            && *extra == b.extra
+    }
+
+    fn assert_outcome_eq<T: std::fmt::Debug>(
+        a: &MergeOutcome<T>,
+        b: &MergeOutcome<T>,
+        eq: impl Fn(&T, &T) -> bool,
+        ctx: &str,
+    ) {
+        match (a, b) {
+            (MergeOutcome::Clean(x), MergeOutcome::Clean(y)) => {
+                assert!(eq(x, y), "{ctx}: Clean mismatch\nleft={x:?}\nright={y:?}");
+            }
+            (MergeOutcome::Deleted, MergeOutcome::Deleted) => {}
+            (MergeOutcome::Conflict { reasons: r1 }, MergeOutcome::Conflict { reasons: r2 }) => {
+                assert!(
+                    !r1.is_empty() && r1.len() == r2.len(),
+                    "{ctx}: Conflict reason count mismatch\nleft={r1:?}\nright={r2:?}"
+                );
+            }
+            _ => panic!("{ctx}: variant mismatch\nleft={a:?}\nright={b:?}"),
+        }
+    }
+
+    fn gen_check_receipt(
+        rng: &mut XorShift64,
+        base_ts: chrono::DateTime<Utc>,
+        cid: &str,
+    ) -> CheckReceipt {
+        let hashes = ["H1", "H2", "H3"];
+        let fhashes = ["F1", "F2"];
+        let kinds = [
+            CheckKind::Falsification,
+            CheckKind::Sanity,
+            CheckKind::FormalProof,
+        ];
+        let spec_hashes = [None, Some("S1"), Some("S2")];
+        let passed = rng.bool();
+        let mut lean_import_hashes = BTreeMap::new();
+        if rng.bool() {
+            lean_import_hashes.insert("A.lean".into(), (*rng.pick(&fhashes)).into());
+        }
+        CheckReceipt {
+            check_id: if rng.usize(4) == 0 {
+                "alt".into()
+            } else {
+                cid.into()
+            },
+            kind: *rng.pick(&kinds),
+            claim_hash: (*rng.pick(&hashes)).into(),
+            file_hash: (*rng.pick(&fhashes)).into(),
+            passed,
+            exit_code: if passed { 0 } else { (rng.usize(2) + 1) as i32 },
+            duration_ms: (rng.usize(3) * 10) as u64,
+            ran_at: base_ts + Duration::seconds((rng.usize(3) * 10) as i64),
+            stdout_tail: (*rng.pick(&["", "ok", "err"])).into(),
+            stderr_tail: (*rng.pick(&["", "boom"])).into(),
+            lean_axioms: if rng.bool() {
+                None
+            } else {
+                Some(vec![(*rng.pick(&["propext", "Quot.sound"])).into()])
+            },
+            lean_signature: (*rng.pick(&[None, Some("thm")])).map(str::to_string),
+            lean_import_hashes,
+            spec_hash: (*rng.pick(&spec_hashes)).map(str::to_string),
+        }
+    }
+
+    fn gen_referee_record(rng: &mut XorShift64, base_ts: chrono::DateTime<Utc>) -> RefereeRecord {
+        let hashes = ["H1", "H2", "H3"];
+        let verdicts = [
+            RefereeVerdict::Pass,
+            RefereeVerdict::Abstain,
+            RefereeVerdict::Gap,
+            RefereeVerdict::Fail,
+        ];
+        let subchecks = [
+            None,
+            Some(crate::model::SubcheckStatus::Pass),
+            Some(crate::model::SubcheckStatus::Fail),
+            Some(crate::model::SubcheckStatus::Abstain),
+            Some(crate::model::SubcheckStatus::Na),
+        ];
+        let reviewers = ["rev-a", "rev-b", crate::model::PRECHECK_REVIEWER_ID];
+        let mut check_file_hashes = BTreeMap::new();
+        if rng.bool() {
+            check_file_hashes.insert("c1".into(), (*rng.pick(&["F1", "F2"])).into());
+        }
+        RefereeRecord {
+            verdict: *rng.pick(&verdicts),
+            claim_hash: (*rng.pick(&hashes)).into(),
+            reviewer: (*rng.pick(&reviewers)).into(),
+            driver: (*rng.pick(&[None, Some("claude"), Some("codex")])).map(str::to_string),
+            model: (*rng.pick(&[None, Some("m1"), Some("m2")])).map(str::to_string),
+            model_family: (*rng.pick(&[None, Some("famA"), Some("famB")])).map(str::to_string),
+            effort: (*rng.pick(&[None, Some("low"), Some("high")])).map(str::to_string),
+            notes: (*rng.pick(&["ok", "gap note"])).into(),
+            recorded_at: base_ts + Duration::seconds((rng.usize(3) * 10) as i64),
+            check_file_hashes,
+            unanchored_quote: rng.bool(),
+            proof_audit: *rng.pick(&subchecks),
+            check_audit: *rng.pick(&subchecks),
+            excerpt_coverage: *rng.pick(&subchecks),
+        }
+    }
+
+    fn gen_evidence(
+        rng: &mut XorShift64,
+        base_ts: chrono::DateTime<Utc>,
+        canonical: bool,
+    ) -> EvidenceFile {
+        let mut checks = BTreeMap::new();
+        for cid in ["c1", "c2"] {
+            if rng.bool() {
+                checks.insert(cid.into(), gen_check_receipt(rng, base_ts, cid));
+            }
+        }
+        let (referee, referee_passes) = match rng.usize(4) {
+            0 => (None, Vec::new()),
+            1 => {
+                let r = gen_referee_record(rng, base_ts);
+                let passes = if !canonical && rng.bool() {
+                    vec![r.clone()]
+                } else {
+                    Vec::new()
+                };
+                (Some(r), passes)
+            }
+            2 => {
+                let r1 = gen_referee_record(rng, base_ts);
+                let r2 = gen_referee_record(rng, base_ts);
+                if canonical {
+                    let mut v = vec![r1.clone(), r2];
+                    v.sort_by(|a, b| {
+                        a.recorded_at
+                            .cmp(&b.recorded_at)
+                            .then_with(|| cmp_referee_pass_tie(a, b))
+                    });
+                    v.dedup();
+                    let gov = v
+                        .iter()
+                        .max_by(|a, b| {
+                            a.verdict
+                                .severity()
+                                .cmp(&b.verdict.severity())
+                                .then_with(|| a.recorded_at.cmp(&b.recorded_at))
+                                .then_with(|| cmp_referee_pass_tie(a, b))
+                        })
+                        .cloned();
+                    let stored = if v.len() > 1 { v } else { Vec::new() };
+                    (gov, stored)
+                } else {
+                    (Some(r1.clone()), vec![r1, r2])
+                }
+            }
+            _ => {
+                let r = gen_referee_record(rng, base_ts);
+                (Some(r), Vec::new())
+            }
+        };
+        let human_signoff = if rng.bool() {
+            Some(HumanSignoff {
+                claim_hash: (*rng.pick(&["H1", "H2", "H3"])).into(),
+                note: (*rng.pick(&["ok", "waived"])).into(),
+                signed_at: base_ts + Duration::seconds((rng.usize(3) * 10) as i64),
+                signed_by: (*rng.pick(&[None, Some("alice"), Some("bob")])).map(str::to_string),
+                had_override_warnings: match rng.usize(3) {
+                    0 => Vec::new(),
+                    1 => vec!["w1".into()],
+                    _ => vec!["w2".into()],
+                },
+                waived_referee_gap_hash: (*rng.pick(&[None, Some("G1")])).map(str::to_string),
+            })
+        } else {
+            None
+        };
+        let locked_statement_hash =
+            (*rng.pick(&[None, Some("L1"), Some("L2")])).map(str::to_string);
+        let mut referee_history = Vec::new();
+        for _ in 0..rng.usize(3) {
+            let rec = gen_referee_record(rng, base_ts);
+            referee_history.push(RefereeHistoryEntry::from_record(
+                &rec,
+                (*rng.pick(&[None, Some("ST1")])).map(str::to_string),
+                None,
+            ));
+        }
+        let mut statement_history = Vec::new();
+        for _ in 0..rng.usize(3) {
+            statement_history.push(StatementHistoryEntry {
+                from_statement_hash: (*rng.pick(&[None, Some("ST1")])).map(str::to_string),
+                to_statement_hash: (*rng.pick(&["ST1", "ST2"])).into(),
+                recorded_at: base_ts + Duration::seconds((rng.usize(3) * 10) as i64),
+                action: *rng.pick(&[
+                    StatementAction::Lock,
+                    StatementAction::Unlock,
+                    StatementAction::AcceptedRevision,
+                ]),
+                reason: (*rng.pick(&[None, Some("r1")])).map(str::to_string),
+                fidelity: None,
+                git_sha: None,
+            });
+        }
+        let mut check_failure_history = Vec::new();
+        for _ in 0..rng.usize(3) {
+            let cid = *rng.pick(&["c1", "c2"]);
+            let mut r = gen_check_receipt(rng, base_ts, cid);
+            r.passed = false;
+            check_failure_history.push(CheckFailureEntry::from_receipt(
+                &r,
+                (*rng.pick(&[None, Some("ST1")])).map(str::to_string),
+                (*rng.pick(&[None, Some("g1")])).map(str::to_string),
+            ));
+        }
+        if canonical {
+            sort_and_dedup_referee_history(&mut referee_history);
+            sort_and_dedup_statement_history(&mut statement_history);
+            sort_and_dedup_check_failure_history(&mut check_failure_history);
+        }
+        let mut extra = BTreeMap::new();
+        for k in ["k1", "k2"] {
+            match rng.usize(3) {
+                1 => {
+                    extra.insert(k.into(), serde_json::json!(1));
+                }
+                2 => {
+                    extra.insert(k.into(), serde_json::json!(2));
+                }
+                _ => {}
+            }
+        }
+        EvidenceFile {
+            checks,
+            check_failure_history,
+            referee,
+            referee_passes,
+            referee_history,
+            statement_history,
+            human_signoff,
+            locked_statement_hash,
+            extra,
+        }
+    }
+
+    fn gen_manuscript(
+        rng: &mut XorShift64,
+        base_ts: chrono::DateTime<Utc>,
+    ) -> ManuscriptVerifyReceipt {
+        let mut extra = BTreeMap::new();
+        if rng.bool() {
+            extra.insert("k".into(), serde_json::json!(rng.usize(2)));
+        }
+        ManuscriptVerifyReceipt {
+            rel_path: (*rng.pick(&["notes/a.tex", "notes/b.tex"])).into(),
+            file_hash: (*rng.pick(&["M1", "M2", "M3"])).into(),
+            verdict: *rng.pick(&[
+                ManuscriptVerdict::Pass,
+                ManuscriptVerdict::NeedsRevision,
+                ManuscriptVerdict::Fail,
+            ]),
+            reviewer: (*rng.pick(&["rev1", "rev2"])).into(),
+            must_fix: match rng.usize(3) {
+                0 => Vec::new(),
+                1 => vec!["fix1".into()],
+                _ => vec!["fix2".into()],
+            },
+            ignorable: match rng.usize(2) {
+                0 => Vec::new(),
+                _ => vec!["nit1".into()],
+            },
+            summary: (*rng.pick(&["s1", "s2"])).into(),
+            verified_at: base_ts + Duration::seconds((rng.usize(3) * 10) as i64),
+            extra,
+        }
+    }
+
+    fn gen_excerpt_receipt(
+        rng: &mut XorShift64,
+        base_ts: chrono::DateTime<Utc>,
+    ) -> ExcerptVerifyReceipt {
+        let mut extra = BTreeMap::new();
+        if rng.bool() {
+            extra.insert("k".into(), serde_json::json!(rng.usize(2)));
+        }
+        ExcerptVerifyReceipt {
+            source_id: (*rng.pick(&["p1", "p2"])).into(),
+            excerpt_slug: (*rng.pick(&["e1", "e2"])).into(),
+            body_hash: (*rng.pick(&["E1", "E2", "E3"])).into(),
+            method: *rng.pick(&[
+                ExcerptVerifyMethod::OpenedTexExact,
+                ExcerptVerifyMethod::HumanVerified,
+            ]),
+            verified_at: base_ts + Duration::seconds((rng.usize(3) * 10) as i64),
+            signed_by: (*rng.pick(&[None, Some("alice"), Some("bob")])).map(str::to_string),
+            extra,
+        }
+    }
+
+    fn gen_toml_doc(rng: &mut XorShift64) -> Option<String> {
+        if rng.usize(5) == 0 {
+            return None;
+        }
+        let mut s = String::new();
+        match rng.usize(3) {
+            1 => s.push_str("version = 1\n"),
+            2 => s.push_str("version = 2\n"),
+            _ => {}
+        }
+        let has_table = rng.usize(4) != 0;
+        if has_table {
+            s.push_str("[symbols]\n");
+            for k in ["a", "b", "c"] {
+                match rng.usize(3) {
+                    1 => s.push_str(&format!("{k} = {{ symbol = \"{k}1\" }}\n")),
+                    2 => s.push_str(&format!("{k} = {{ symbol = \"{k}2\" }}\n")),
+                    _ => {}
+                }
+            }
+        }
+        Some(s)
+    }
+
+    #[test]
+    fn property_evidence_merge_commutativity_idempotence_and_conservatism() {
+        let mut rng = XorShift64::new(0xA070_C8A4_0201_2026);
+        let base_ts = Utc::now();
+        let kinds = [None, Some(CardKind::Claim), Some(CardKind::DeadEnd)];
+
+        for iter in 0..400 {
+            let b = if rng.usize(4) == 0 {
+                None
+            } else {
+                Some(gen_evidence(&mut rng, base_ts, false))
+            };
+            let o = if rng.usize(5) == 0 {
+                None
+            } else {
+                Some(gen_evidence(&mut rng, base_ts, false))
+            };
+            let t = if rng.usize(5) == 0 {
+                None
+            } else {
+                Some(gen_evidence(&mut rng, base_ts, false))
+            };
+            let cur_h = *rng.pick(&[None, Some("H1"), Some("H2")]);
+            let leg_h = *rng.pick(&[None, Some("H2"), Some("H3")]);
+            let mut cur_checks = BTreeMap::new();
+            cur_checks.insert("c1".into(), (*rng.pick(&["F1", "F2"])).into());
+            let kind = *rng.pick(&kinds);
+
+            // 1. Strict commutativity: merge(b, o, t) == merge(b, t, o).
+            let ab = merge_evidence_3way(
+                b.as_ref(),
+                o.as_ref(),
+                t.as_ref(),
+                cur_h,
+                leg_h,
+                &cur_checks,
+                kind,
+            );
+            let ba = merge_evidence_3way(
+                b.as_ref(),
+                t.as_ref(),
+                o.as_ref(),
+                cur_h,
+                leg_h,
+                &cur_checks,
+                kind,
+            );
+            assert_outcome_eq(&ab, &ba, evidence_exact_eq, &format!("ev commute #{iter}"));
+
+            // 2. Epistemic conservatism on concurrent check merges: a current failing check on
+            // the same (claim_hash, file_hash) must never be overwritten by a passing check.
+            if let (Some(ov), Some(tv), MergeOutcome::Clean(merged)) = (&o, &t, &ab) {
+                for (cid, cfh) in &cur_checks {
+                    if let (Some(oc), Some(tc), Some(mc)) = (
+                        ov.checks.get(cid),
+                        tv.checks.get(cid),
+                        merged.checks.get(cid),
+                    ) {
+                        let bv = b.as_ref().and_then(|x| x.checks.get(cid));
+                        let concurrent = Some(oc) != bv && Some(tc) != bv && oc != tc;
+                        let oc_cur = hash_matches_current(&oc.claim_hash, cur_h, leg_h)
+                            && oc.file_hash == *cfh;
+                        let tc_cur = hash_matches_current(&tc.claim_hash, cur_h, leg_h)
+                            && tc.file_hash == *cfh;
+                        if concurrent && oc_cur && tc_cur && (!oc.passed || !tc.passed) {
+                            assert!(
+                                !mc.passed,
+                                "ev conservatism #{iter}: passing check overwrote failing check"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3. Canonical idempotence & identity (non-history fields + monotonic histories).
+            let bc = gen_evidence(&mut rng, base_ts, true);
+            let ac = gen_evidence(&mut rng, base_ts, true);
+            let idem = merge_evidence_3way(
+                Some(&bc),
+                Some(&ac),
+                Some(&ac),
+                cur_h,
+                leg_h,
+                &cur_checks,
+                kind,
+            );
+            assert_outcome_eq(
+                &idem,
+                &MergeOutcome::Clean(ac.clone()),
+                evidence_exact_eq,
+                &format!("ev idempotence #{iter}"),
+            );
+
+            let ident = merge_evidence_3way(
+                Some(&bc),
+                Some(&ac),
+                Some(&bc),
+                cur_h,
+                leg_h,
+                &cur_checks,
+                kind,
+            );
+            let MergeOutcome::Clean(m) = ident else {
+                panic!("ev identity #{iter}: expected Clean, got {ident:?}");
+            };
+            assert_eq!(m.checks, ac.checks, "ev identity checks #{iter}");
+            assert_eq!(m.referee, ac.referee, "ev identity referee #{iter}");
+            assert_eq!(
+                m.referee_passes, ac.referee_passes,
+                "ev identity referee_passes #{iter}"
+            );
+            assert_eq!(
+                m.human_signoff, ac.human_signoff,
+                "ev identity signoff #{iter}"
+            );
+            assert_eq!(
+                m.locked_statement_hash, ac.locked_statement_hash,
+                "ev identity lock #{iter}"
+            );
+            assert_eq!(m.extra, ac.extra, "ev identity extra #{iter}");
+            for sh in ac.statement_history.iter().chain(&bc.statement_history) {
+                assert!(
+                    m.statement_history.contains(sh),
+                    "ev identity dropped statement_history #{iter}"
+                );
+            }
+            for cf in ac
+                .check_failure_history
+                .iter()
+                .chain(&bc.check_failure_history)
+            {
+                assert!(
+                    m.check_failure_history
+                        .iter()
+                        .any(|x| x.same_failure_payload(cf)),
+                    "ev identity dropped check_failure_history #{iter}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn property_manuscript_and_excerpt_and_toml_mergers_satisfy_algebraic_laws() {
+        let mut rng = XorShift64::new(0xB17E_5EED_0201_2026);
+        let base_ts = Utc::now();
+
+        for iter in 0..300 {
+            // 1. Manuscript receipts: commutativity, idempotence, identity, conservatism.
+            let mb = if rng.usize(4) == 0 {
+                None
+            } else {
+                Some(gen_manuscript(&mut rng, base_ts))
+            };
+            let mo = if rng.usize(5) == 0 {
+                None
+            } else {
+                Some(gen_manuscript(&mut rng, base_ts))
+            };
+            let mt = if rng.usize(5) == 0 {
+                None
+            } else {
+                Some(gen_manuscript(&mut rng, base_ts))
+            };
+            let cur_mf = *rng.pick(&[None, Some("M1"), Some("M2")]);
+            let m_ab = merge_manuscript_3way(mb.as_ref(), mo.as_ref(), mt.as_ref(), cur_mf);
+            let m_ba = merge_manuscript_3way(mb.as_ref(), mt.as_ref(), mo.as_ref(), cur_mf);
+            assert_outcome_eq(&m_ab, &m_ba, |x, y| x == y, &format!("ms commute #{iter}"));
+            let m_idem = merge_manuscript_3way(mb.as_ref(), mo.as_ref(), mo.as_ref(), cur_mf);
+            let expected_mo = match &mo {
+                Some(v) => MergeOutcome::Clean(v.clone()),
+                None => MergeOutcome::Deleted,
+            };
+            assert_outcome_eq(
+                &m_idem,
+                &expected_mo,
+                |x, y| x == y,
+                &format!("ms idem #{iter}"),
+            );
+            let m_id = merge_manuscript_3way(mb.as_ref(), mo.as_ref(), mb.as_ref(), cur_mf);
+            assert_outcome_eq(
+                &m_id,
+                &expected_mo,
+                |x, y| x == y,
+                &format!("ms id #{iter}"),
+            );
+            if let (Some(o), Some(t), MergeOutcome::Clean(w)) = (&mo, &mt, &m_ab)
+                && mo != mb
+                && mt != mb
+                && cur_mf.is_some_and(|h| o.file_hash == h && t.file_hash == h)
+            {
+                assert!(
+                    manuscript_severity(w.verdict)
+                        >= manuscript_severity(o.verdict).max(manuscript_severity(t.verdict)),
+                    "ms conservatism #{iter}"
+                );
+            }
+
+            // 2. Excerpt verification receipts: commutativity, idempotence, identity, HumanVerified precedence.
+            let eb = if rng.usize(4) == 0 {
+                None
+            } else {
+                Some(gen_excerpt_receipt(&mut rng, base_ts))
+            };
+            let eo = if rng.usize(5) == 0 {
+                None
+            } else {
+                Some(gen_excerpt_receipt(&mut rng, base_ts))
+            };
+            let et = if rng.usize(5) == 0 {
+                None
+            } else {
+                Some(gen_excerpt_receipt(&mut rng, base_ts))
+            };
+            let cur_ef = *rng.pick(&[None, Some("E1"), Some("E2")]);
+            let e_ab = merge_excerpt_receipt_3way(eb.as_ref(), eo.as_ref(), et.as_ref(), cur_ef);
+            let e_ba = merge_excerpt_receipt_3way(eb.as_ref(), et.as_ref(), eo.as_ref(), cur_ef);
+            assert_outcome_eq(&e_ab, &e_ba, |x, y| x == y, &format!("ex commute #{iter}"));
+            let expected_eo = match &eo {
+                Some(v) => MergeOutcome::Clean(v.clone()),
+                None => MergeOutcome::Deleted,
+            };
+            let e_idem = merge_excerpt_receipt_3way(eb.as_ref(), eo.as_ref(), eo.as_ref(), cur_ef);
+            assert_outcome_eq(
+                &e_idem,
+                &expected_eo,
+                |x, y| x == y,
+                &format!("ex idem #{iter}"),
+            );
+            let e_id = merge_excerpt_receipt_3way(eb.as_ref(), eo.as_ref(), eb.as_ref(), cur_ef);
+            assert_outcome_eq(
+                &e_id,
+                &expected_eo,
+                |x, y| x == y,
+                &format!("ex id #{iter}"),
+            );
+            if let (Some(o), Some(t), MergeOutcome::Clean(w)) = (&eo, &et, &e_ab)
+                && eo != eb
+                && et != eb
+                && cur_ef.is_some_and(|h| o.body_hash == h && t.body_hash == h)
+                && (o.method == ExcerptVerifyMethod::HumanVerified
+                    || t.method == ExcerptVerifyMethod::HumanVerified)
+            {
+                assert_eq!(
+                    w.method,
+                    ExcerptVerifyMethod::HumanVerified,
+                    "ex human pref #{iter}"
+                );
+            }
+
+            // 3. TOML table merger: commutativity, idempotence, identity (comparing parsed toml::Value).
+            let tb = gen_toml_doc(&mut rng);
+            let to = gen_toml_doc(&mut rng);
+            let tt = gen_toml_doc(&mut rng);
+            let toml_eq = |x: &String, y: &String| -> bool {
+                let vx: toml::Value = toml::from_str(x).unwrap();
+                let vy: toml::Value = toml::from_str(y).unwrap();
+                vx == vy
+            };
+            let t_ab =
+                merge_toml_table_3way(tb.as_deref(), to.as_deref(), tt.as_deref(), "symbols")
+                    .unwrap();
+            let t_ba =
+                merge_toml_table_3way(tb.as_deref(), tt.as_deref(), to.as_deref(), "symbols")
+                    .unwrap();
+            assert_outcome_eq(&t_ab, &t_ba, toml_eq, &format!("toml commute #{iter}"));
+
+            let expected_to = match &to {
+                Some(s) => MergeOutcome::Clean(s.clone()),
+                None => MergeOutcome::Deleted,
+            };
+            let t_idem =
+                merge_toml_table_3way(tb.as_deref(), to.as_deref(), to.as_deref(), "symbols")
+                    .unwrap();
+            assert_outcome_eq(
+                &t_idem,
+                &expected_to,
+                toml_eq,
+                &format!("toml idem #{iter}"),
+            );
+
+            let t_id =
+                merge_toml_table_3way(tb.as_deref(), to.as_deref(), tb.as_deref(), "symbols")
+                    .unwrap();
+            assert_outcome_eq(&t_id, &expected_to, toml_eq, &format!("toml id #{iter}"));
+        }
+    }
+
+    #[test]
+    fn regression_merge_tie_breakers_canonical_passes_backfill_and_fail_closed_inputs() {
+        let t0 = Utc::now();
+
+        // 1. Check tie-break on check_id, kind, and spec_hash only.
+        let c_base = mk_check("c1", "H1", "F1", true, 0);
+        for mut c_other in [c_base.clone(), c_base.clone(), c_base.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut c)| {
+                match i {
+                    0 => c.check_id = "c2".into(),
+                    1 => c.kind = CheckKind::Sanity,
+                    _ => c.spec_hash = Some("S1".into()),
+                }
+                c
+            })
+        {
+            c_other.ran_at = c_base.ran_at;
+            assert_eq!(
+                pick_check_receipt(&c_base, &c_other, None, None, None),
+                pick_check_receipt(&c_other, &c_base, None, None, None),
+                "pick_check_receipt must be commutative on all CheckReceipt fields"
+            );
+        }
+
+        // 2. Referee pass tie-break on model_family, effort, unanchored_quote, and subcheck fields.
+        let r_base = RefereeRecord {
+            verdict: RefereeVerdict::Pass,
+            claim_hash: "H1".into(),
+            reviewer: "rev".into(),
+            driver: Some("claude".into()),
+            model: Some("m1".into()),
+            model_family: None,
+            effort: None,
+            notes: "ok".into(),
+            recorded_at: t0,
+            check_file_hashes: BTreeMap::new(),
+            unanchored_quote: false,
+            proof_audit: None,
+            check_audit: None,
+            excerpt_coverage: None,
+        };
+        for i in 0..6 {
+            let mut r_other = r_base.clone();
+            match i {
+                0 => r_other.model_family = Some("anthropic".into()),
+                1 => r_other.effort = Some("high".into()),
+                2 => r_other.unanchored_quote = true,
+                3 => r_other.proof_audit = Some(crate::model::SubcheckStatus::Pass),
+                4 => r_other.check_audit = Some(crate::model::SubcheckStatus::Fail),
+                _ => r_other.excerpt_coverage = Some(crate::model::SubcheckStatus::Na),
+            }
+            assert_ne!(
+                cmp_referee_pass_tie(&r_base, &r_other),
+                std::cmp::Ordering::Equal,
+                "cmp_referee_pass_tie must distinguish field variant {i}"
+            );
+            assert_eq!(
+                cmp_referee_pass_tie(&r_base, &r_other),
+                cmp_referee_pass_tie(&r_other, &r_base).reverse()
+            );
+        }
+
+        // 3. HumanSignoff tie-break on had_override_warnings.
+        let h_a = HumanSignoff {
+            claim_hash: "H1".into(),
+            note: "ok".into(),
+            signed_at: t0,
+            signed_by: Some("alice".into()),
+            had_override_warnings: vec!["w1".into()],
+            waived_referee_gap_hash: None,
+        };
+        let mut h_b = h_a.clone();
+        h_b.had_override_warnings = vec!["w2".into()];
+        assert_eq!(
+            pick_human_signoff(&h_a, &h_b, Some("H1"), None),
+            pick_human_signoff(&h_b, &h_a, Some("H1"), None)
+        );
+
+        // 4. Canonical single-pass referee_passes ([] vs [r]) merges commutatively.
+        let ev_empty_passes = EvidenceFile {
+            referee: Some(r_base.clone()),
+            referee_passes: Vec::new(),
+            ..EvidenceFile::default()
+        };
+        let ev_singleton_passes = EvidenceFile {
+            referee: Some(r_base.clone()),
+            referee_passes: vec![r_base],
+            ..EvidenceFile::default()
+        };
+        let MergeOutcome::Clean(m1) = merge_evidence_3way(
+            None,
+            Some(&ev_empty_passes),
+            Some(&ev_singleton_passes),
+            Some("H1"),
+            None,
+            &BTreeMap::new(),
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean referee merge");
+        };
+        let MergeOutcome::Clean(m2) = merge_evidence_3way(
+            None,
+            Some(&ev_singleton_passes),
+            Some(&ev_empty_passes),
+            Some("H1"),
+            None,
+            &BTreeMap::new(),
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean referee merge");
+        };
+        assert!(evidence_exact_eq(&m1, &m2));
+        assert!(m1.referee_passes.is_empty());
+
+        // 5. Dual distinct failing checks with identical ran_at but distinct claim_hash both backfill.
+        let mut fail_a = mk_check("c1", "H1", "F1", false, 0);
+        fail_a.ran_at = t0;
+        let mut fail_b = fail_a.clone();
+        fail_b.claim_hash = "H2".into();
+        let ev_fa = EvidenceFile {
+            checks: BTreeMap::from([("c1".into(), fail_a)]),
+            ..EvidenceFile::default()
+        };
+        let ev_fb = EvidenceFile {
+            checks: BTreeMap::from([("c1".into(), fail_b)]),
+            ..EvidenceFile::default()
+        };
+        let MergeOutcome::Clean(fb_ab) = merge_evidence_3way(
+            None,
+            Some(&ev_fa),
+            Some(&ev_fb),
+            None,
+            None,
+            &BTreeMap::new(),
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean backfill merge");
+        };
+        let MergeOutcome::Clean(fb_ba) = merge_evidence_3way(
+            None,
+            Some(&ev_fb),
+            Some(&ev_fa),
+            None,
+            None,
+            &BTreeMap::new(),
+            Some(CardKind::Claim),
+        ) else {
+            panic!("expected clean backfill merge");
+        };
+        assert!(evidence_exact_eq(&fb_ab, &fb_ba));
+        assert_eq!(fb_ab.check_failure_history.len(), 2);
+
+        // 6. TOML merger: fail closed on corrupt TOML even on delete path, reject non-table scalar,
+        // and do not resurrect an empty deleted [symbols] table.
+        assert!(
+            merge_toml_table_3way(Some("bad = ["), Some("bad = ["), None, "symbols").is_err(),
+            "corrupt TOML must fail closed even when ours == base and theirs is None"
+        );
+        assert!(
+            merge_toml_table_3way(
+                Some("[symbols]\n"),
+                Some("symbols = \"corrupt\"\n"),
+                Some("[symbols]\n"),
+                "symbols"
+            )
+            .is_err(),
+            "non-table scalar at table_key must fail closed"
+        );
+        let MergeOutcome::Clean(no_resurrect) = merge_toml_table_3way(
+            Some("version = 1\n[symbols]\n"),
+            Some("version = 1\n"),
+            Some("version = 1\n[symbols]\n"),
+            "symbols",
+        )
+        .unwrap() else {
+            panic!("expected clean TOML merge");
+        };
+        let parsed: toml::Value = toml::from_str(&no_resurrect).unwrap();
+        assert!(
+            parsed.get("symbols").is_none(),
+            "deleting empty [symbols] must not resurrect it: {no_resurrect:?}"
+        );
+
+        // 7. Corrupt receipt JSON fails closed across EvidenceFile, ManuscriptVerifyReceipt, ExcerptVerifyReceipt.
+        for bad in ["{", "{\"checks\": \"wrong\"}", "{\"referee\": 42}", "null"] {
+            assert!(serde_json::from_str::<EvidenceFile>(bad).is_err());
+            assert!(serde_json::from_str::<ManuscriptVerifyReceipt>(bad).is_err());
+            assert!(serde_json::from_str::<ExcerptVerifyReceipt>(bad).is_err());
+        }
     }
 }
