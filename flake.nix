@@ -20,6 +20,7 @@
             ./src
             ./assets
             ./tests
+            ./docs/cli-reference.md
           ];
         };
 
